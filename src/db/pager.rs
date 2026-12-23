@@ -1569,7 +1569,7 @@ impl Back {
         let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
-        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })?;
         Back::over(map, path, 0, None, aead, context)
     }
 
@@ -1836,7 +1836,10 @@ pub(crate) fn memfile() -> Result<File> {
     // owned by nothing else.
     let fd = unsafe { libc::memfd_create(c"supdb".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
-        return Err(Error::last_os_error());
+        return Err(super::vault::wanted(
+            Error::last_os_error(),
+            "memory files (memfd_create) for what it holds decrypted",
+        ));
     }
     // SAFETY: a descriptor just made and owned here.
     Ok(unsafe { File::from_raw_fd(fd) })

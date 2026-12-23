@@ -718,7 +718,7 @@ src/db/vault.rs	impl Read for&File::fn read_to_string	9	untested
 src/db/vault.rs	fn ext_to_end	8	untested
 src/db/vault.rs	impl Read for File::fn read_exact	8	untested
 src/db/vault.rs	impl Vault::fn persist_form	8	untested
-src/db/vault.rs	fn hard_link	7	untested
+src/db/vault.rs	fn link	7	untested
 src/db/vault.rs	impl Vault::fn map_written	7	untested
 src/db/vault.rs	impl Vault::fn write_envelope_at	7	untested
 src/db/vault.rs	fn copy	6	untested

@@ -685,7 +685,8 @@ impl One {
         )?;
         file.write_all_at(&One::head_page(), 0)?;
         file.set_len(HEAD)?;
-        file.sync_all()?;
+        file.sync_all()
+            .map_err(|e| super::vault::wanted(e, super::vault::SYNCS))?;
         let one = One::over(dir, path, file, HEAD);
         one.alone();
         one.range(HEAD)?;
@@ -777,13 +778,13 @@ impl One {
     /// The table's claim on the data file below `to`, for a later open that
     /// finds it standing (`ranged`): a shared lock of those bytes, of the
     /// description its `flock` is of, and given up with it. A filesystem
-    /// with no such lock has none for any open of the store, which then
+    /// with no such lock, or a process not let ask for one, has none for any open of the store, which then
     /// keeps the whole file.
     #[cfg(target_os = "linux")]
     fn range(&self, to: u64) -> Result<()> {
         let mut l = byte_range(libc::F_RDLCK, 0, to);
         match self.file.with(|f| byte_lock(f, libc::F_OFD_SETLK, &mut l)) {
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => Ok(()),
+            Err(e) if super::vault::not_here(&e) => Ok(()),
             r => r,
         }
     }
@@ -959,7 +960,10 @@ impl One {
     /// The data file's blocks from `from` to `to` reserved and its length
     /// `to`: `fallocate` on Linux, which reserves and writes nothing, so a
     /// device with no room refuses here and not at a page's writeback; the
-    /// length alone elsewhere, and where the filesystem has no such call.
+    /// length alone elsewhere, and where the call is refused for any reason
+    /// but room or a device's failure: a filesystem or a filter of the
+    /// process's that has no such call says so in one of many ways, and a
+    /// store that took its writes is not refused for it.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
         self.range(to)?;
         if self.no_room.load(Ordering::Acquire) != 0 {
@@ -1006,9 +1010,9 @@ impl One {
             let Err(e) = done else {
                 return Ok(());
             };
-            if !matches!(
+            if matches!(
                 e.raw_os_error(),
-                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+                Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EIO | libc::EINTR)
             ) {
                 return Err(e);
             }
@@ -1812,9 +1816,9 @@ impl Using {
             memmap2::MmapOptions::new()
                 .offset(loc.base)
                 .len(len)
-                .map(&own)?
+                .map(&own)
         };
-        Ok((m, hold, loc.base))
+        Ok((super::vault::mapped(m)?, hold, loc.base))
     }
 }
 

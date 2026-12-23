@@ -619,6 +619,67 @@ pub fn written_back(path: impl AsRef<std::path::Path>) {
 
 use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
 
+/// Which calls a filter refuses.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub enum Calls {
+    All(libc::c_long),
+    /// `mmap` of a file, shared: a store's own memory is mapped still.
+    SharedMaps,
+}
+
+/// From here on `calls` made by this thread, and by the threads it starts,
+/// answer `code`.
+#[cfg(target_os = "linux")]
+pub fn refuse(calls: Calls, code: i32) {
+    const LOAD: u16 = 0x20; // the word of the call's record at `k`
+    const EQ: u16 = 0x15;
+    const ANY_BIT: u16 = 0x45;
+    const ANSWER: u16 = 0x06;
+    let op = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
+    let refused = op(ANSWER, 0x0005_0000 | code as u32, 0, 0);
+    let served = op(ANSWER, 0x7fff_0000, 0, 0);
+    // The record: the call's number at 0, its arguments from 16, eight
+    // bytes each.
+    let mut p = match calls {
+        Calls::All(nr) => vec![op(LOAD, 0, 0, 0), op(EQ, nr as u32, 0, 1), refused, served],
+        Calls::SharedMaps => vec![
+            op(LOAD, 0, 0, 0),
+            op(EQ, libc::SYS_mmap as u32, 0, 5),
+            op(LOAD, 16 + 8 * 4, 0, 0),
+            op(EQ, u32::MAX, 3, 0),
+            op(LOAD, 16 + 8 * 3, 0, 0),
+            op(ANY_BIT, libc::MAP_SHARED as u32, 0, 1),
+            refused,
+            served,
+        ],
+    };
+    let prog = libc::sock_fprog {
+        len: p.len() as u16,
+        filter: p.as_mut_ptr(),
+    };
+    // SAFETY: the two calls read `prog` and the instructions it points at,
+    // which stand while they run, and change what this thread may ask.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let r = libc::syscall(libc::SYS_seccomp, 1, 0, &prog);
+        assert_eq!(r, 0, "seccomp: {}", std::io::Error::last_os_error());
+    }
+}
+
+/// `f` on a thread whose `calls` answer `code`.
+#[cfg(target_os = "linux")]
+pub fn under<T: Send>(calls: Calls, code: i32, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            refuse(calls, code);
+            f()
+        })
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
 /// AES-256-GCM, `ring`'s, as the hook takes it: the whole of what a caller
 /// writes.
 pub struct Gcm(LessSafeKey);

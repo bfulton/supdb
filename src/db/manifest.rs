@@ -54,7 +54,8 @@ impl RunMap {
         // can fail. Under a cipher the file is the run's
         // memory file, and `held` keeps the store's cache from giving its
         // pages back for as long as this maps them.
-        let map = unsafe { memmap2::MmapOptions::new().len(cap).map(file.as_os()?)? };
+        let map =
+            vault::mapped(unsafe { memmap2::MmapOptions::new().len(cap).map(file.as_os()?) })?;
         // Under a cipher the mapping reads the run's plaintext.
         held.keep_out_of_core(&map);
         Ok(RunMap { map, _held: held })
@@ -705,8 +706,12 @@ pub(super) const NOT_PUT_BACK: &str =
 /// synced where the creation made it. Under the kernel's key the
 /// directory's policy stays: the kernel sets one on an empty directory and
 /// takes none back. With no lock, nothing was decided under one and nothing
-/// of the store's was made but the directory. `e` is answered; a put back
-/// that fails is said beside it.
+/// of the store's was made but the directory and, where the lock itself was
+/// refused, its file, which stands in no creation's way and is not unlinked
+/// by a process that does not hold it. `e` is answered; a put back that
+/// fails is said beside it, but for a directory's sync where the slot had no
+/// name yet: what a power cut can bring back of the names removed is
+/// then an unfinished creation, which the next one takes.
 ///
 /// The names go in an order that leaves no store part way: a second slot,
 /// which leaves the whole store under its first; the first slot by a
@@ -725,16 +730,22 @@ pub(super) fn put_back(
     lock: Option<StoreLock>,
     e: std::io::Error,
 ) -> std::io::Error {
+    let synced = |d: &Path, slot: bool| match vault::sync_dir(d) {
+        Err(b) if slot => Err(b),
+        _ => Ok(()),
+    };
+    let mut slot = false;
     let back = (|| -> Result<()> {
         if let Some(lock) = lock {
             let [first, second] = MANIFEST_SLOTS;
             let mut names = vault::names(dir)?;
+            slot = names.iter().any(|n| n == first);
             if names.iter().any(|n| n == second) {
                 vault::remove_file(dir.join(second))?;
             }
-            if let Some(slot) = names.iter_mut().find(|n| *n == first) {
+            if let Some(n) = names.iter_mut().find(|n| *n == first) {
                 vault::rename(dir.join(first), dir.join(CREATE_TEMP))?;
-                *slot = CREATE_TEMP.into();
+                *n = CREATE_TEMP.into();
             }
             names.retain(|n| n != StoreLock::NAME && n != second);
             names.sort_by_key(|n| begins_create(n));
@@ -744,12 +755,12 @@ pub(super) fn put_back(
             if !found.lock {
                 lock.unlink(dir)?;
             }
-            vault::sync_dir(dir)?;
+            synced(dir, slot)?;
             if !found.dir {
-                remove_empty(dir)?;
+                remove_empty(dir, |p| synced(p, slot))?;
             }
         } else if !found.dir {
-            remove_empty(dir)?;
+            remove_empty(dir, |p| synced(p, slot))?;
         }
         Ok(())
     })();
@@ -762,11 +773,11 @@ pub(super) fn put_back(
     }
 }
 
-/// `dir` removed and its parent synced where `dir` is empty, and left where
+/// `dir` removed and its parent synced, by `synced`, where `dir` is empty, and left where
 /// it is not: a name in it is another's, made since.
-fn remove_empty(dir: &Path) -> Result<()> {
+fn remove_empty(dir: &Path, synced: impl Fn(&Path) -> Result<()>) -> Result<()> {
     match vault::remove_dir(dir) {
-        Ok(()) => vault::sync_dir(parent_of(dir)),
+        Ok(()) => synced(parent_of(dir)),
         Err(_) if !vault::names(dir)?.is_empty() => Ok(()),
         Err(e) => Err(e),
     }

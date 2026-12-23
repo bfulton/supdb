@@ -1014,6 +1014,7 @@ for g in $groups; do
       for t in \
         a_store_under_a_key_is_ciphertext_on_the_device_and_reads_as_itself \
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
+        a_policy_that_may_not_be_asked_for_is_told_by_the_directorys_attributes \
         a_directory_under_one_key_refuses_a_store_under_another \
         a_wrong_key_refused_leaves_the_store_open_under_it_alone \
         a_store_kept_one_way_is_refused_the_other \

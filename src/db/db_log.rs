@@ -678,7 +678,14 @@ impl Db {
                     {
                         continue;
                     }
-                    r => r?,
+                    // With no links the names stand as the failure left
+                    // them until the next open, which makes each a new
+                    // entry with nothing beside it (`vault::renew_entry`).
+                    r => {
+                        if let vault::Linked::NoLinks(e) = r? {
+                            return Err(e);
+                        }
+                    }
                 }
                 made += 1;
             }

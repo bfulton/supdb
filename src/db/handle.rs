@@ -1435,7 +1435,9 @@ impl StoreLock {
                     dir.display()
                 ),
             ),
-            std::fs::TryLockError::Error(e) => e,
+            std::fs::TryLockError::Error(e) => {
+                vault::wanted(e, "a lock on its `LOCK` file (flock)")
+            }
         }
     }
 

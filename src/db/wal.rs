@@ -2847,7 +2847,7 @@ impl Wal {
         // lock over; nothing in this process writes it while the view
         // stands, and the view is dropped before the caller truncates or
         // appends to the file.
-        let mapped = unsafe { memmap2::Mmap::map(file.as_os()?)? };
+        let mapped = vault::mapped(unsafe { memmap2::Mmap::map(file.as_os()?) })?;
         #[cfg(unix)]
         let _ = mapped.advise(memmap2::Advice::Sequential);
         let buf: &[u8] = &mapped;
@@ -3262,7 +3262,7 @@ impl Wal {
         }
         // SAFETY: as `replay`'s view: a read-only view of a file this open
         // holds the store's lock over, dropped before anything writes it.
-        let mapped = unsafe { memmap2::Mmap::map(file.as_os()?)? };
+        let mapped = vault::mapped(unsafe { memmap2::Mmap::map(file.as_os()?) })?;
         Ok(Wal::named_in(&mapped, id))
     }
 

@@ -890,7 +890,9 @@ impl Db {
         // orphans before any run was taken, and a name the manifest has
         // is a run this open does not finish -- so a file found there is
         // refused and not replaced.
-        vault::hard_link(tmp, dir.join(&name))?;
+        // Where links are refused the piece is a copy, synced before it
+        // has its name.
+        Db::name_run(dir, id, tmp, &name, None)?;
         vault::sync_dir(dir)?;
         // What the finish's pass over the keys composed, for this open's
         // own open of the piece (`Seg::open_landed`): the walk held every
@@ -913,6 +915,54 @@ impl Db {
         )?;
         slots.synced[to] = *mseq;
         Ok(())
+    }
+
+    /// The run's finished file at `tmp` given the name `name` of the
+    /// segment it became, beside its own: a link, so that the two are one
+    /// file, and where links are refused a copy (`copy_run`). `no_links`
+    /// is the store's memory of that refusal, so that a load on such a
+    /// filesystem asks once and not at every run's close.
+    pub(super) fn name_run(
+        dir: &Path,
+        id: u64,
+        tmp: &Path,
+        name: &str,
+        no_links: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        if !no_links.is_some_and(|n| n.load(AtomicOrdering::Relaxed)) {
+            match vault::hard_link(tmp, dir.join(name))? {
+                vault::Linked::Made => return Ok(()),
+                vault::Linked::NoLinks(_) => {
+                    if let Some(n) = no_links {
+                        n.store(true, AtomicOrdering::Relaxed);
+                    }
+                }
+            }
+        }
+        Db::copy_run(dir, id, tmp, name)
+    }
+
+    /// `name_run` with no links: the file copied under a seal's temp name,
+    /// which an open sweeps, synced through the handle that wrote it, and
+    /// renamed. The sync comes before the name, where a link's comes after
+    /// it with the run's own: the run's file is synced by the caller, and
+    /// says nothing of the copy's bytes. The run's file stands until a
+    /// manifest names the segment, as beside a link, so a crash at any
+    /// step finds the run. As a link does, it refuses a name that stands.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn copy_run(dir: &Path, id: u64, tmp: &Path, name: &str) -> Result<()> {
+        let to = dir.join(name);
+        if vault::exists(&to) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("a run's segment has its name already: {}", to.display()),
+            ));
+        }
+        let at = dir.join(format!("seal-{id:08}.tmp"));
+        (vault::copy_synced(tmp, &at).and_then(|_| vault::rename(&at, &to))).inspect_err(|_| {
+            let _ = vault::remove_file(&at);
+        })
     }
 
     /// The runs of ordered ingest an open will walk, each walked to its
@@ -3547,7 +3597,7 @@ impl Db {
                 };
                 let ordf = write_ord_unsynced(&dir, &name, &ord)?;
                 shared.drain_steps.stamp(4);
-                vault::hard_link(&tmp, dir.join(&name))?;
+                Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);
                 let names = vec![name];
                 let _ = readable.facts.set(vec![fact]);
@@ -3614,10 +3664,12 @@ impl Db {
                 };
                 let ordf = write_ord_unsynced(&dir, &name, &ord)?;
                 shared.drain_steps.stamp(4);
-                vault::hard_link(&tmp, dir.join(&name))?;
+                Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);
                 // Phase R, then the fsyncs, as a seal's job orders them; the
-                // link is this job's rename.
+                // link is this job's rename. A copy in the link's place is
+                // synced already, and the run's own file is synced below
+                // either way.
                 let names = vec![name];
                 seal_readable(&shared, readable, &names, vec![fact]);
                 shared.drain_steps.stamp(6);

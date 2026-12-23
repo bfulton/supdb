@@ -165,7 +165,9 @@ const FORM: &[&str] = &[
 /// `context`, `damaged`, `reworded` and `copied`, which keep it or the
 /// raw code under it, and `unmarked`, which takes it
 /// off a failure of files the store does not keep), which says of a sync's answer what a
-/// party that hears it keeps. Any other
+/// party that hears it keeps, and what a call refused for good is told by
+/// and answered with (`Linked`, `takes_no_link`, `not_here`, `wanted`,
+/// `mapped`, `SYNCS`). Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -182,6 +184,8 @@ const DOOR: &[&str] = &[
     "map",
     "rename",
     "hard_link",
+    "Linked",
+    "takes_no_link",
     "remove_file",
     "remove_dir",
     "names",
@@ -207,6 +211,7 @@ const DOOR: &[&str] = &[
     "ride",
     "guard",
     "guarded",
+    "renew_entry",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
@@ -227,6 +232,10 @@ const DOOR: &[&str] = &[
     "reworded",
     "copied",
     "unmarked",
+    "not_here",
+    "wanted",
+    "mapped",
+    "SYNCS",
 ];
 
 /// The stages a line may name.

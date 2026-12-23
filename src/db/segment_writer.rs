@@ -2652,7 +2652,7 @@ impl SegmentWriter {
         // (`resume_run`), past the last good marker and in its head, and
         // the walk's readers take only the records between
         // (`RunWalk::bytes_at`).
-        let map = memmap2::MmapOptions::new().map_raw_read_only(file.as_os()?)?;
+        let map = vault::mapped(memmap2::MmapOptions::new().map_raw_read_only(file.as_os()?))?;
         #[cfg(unix)]
         let _ = map.advise(memmap2::Advice::Sequential);
         // SAFETY: the mapping's own bytes, read-only, of a file this open

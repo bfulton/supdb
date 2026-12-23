@@ -3236,7 +3236,7 @@ impl Maint {
     /// a promotion that fails before its publish leaves the store as it
     /// stood, its links taken back (`unlink_promoted`), and is not made
     /// again at once (`promotion_failed`). A link refused for good
-    /// (`takes_no_link`) is no failure: the merge does without one.
+    /// (`Linked::NoLinks`) is no failure: the merge does without one.
     pub(super) fn apply_promotion(
         &mut self,
         inputs: Vec<String>,
@@ -3283,14 +3283,19 @@ impl Maint {
     }
 
     /// `old` linked under `new` in the store's directory.
-    fn link_name(&self, old: &str, new: &str) -> Result<()> {
+    fn link_name(&self, old: &str, new: &str) -> Result<vault::Linked> {
         #[cfg(test)]
         {
             let (refused, asked) = &self.shared.refuse_links;
             let code = refused.load(AtomicOrdering::Acquire);
             if code != 0 {
                 asked.fetch_add(1, AtomicOrdering::AcqRel);
-                return Err(std::io::Error::from_raw_os_error(code));
+                let e = std::io::Error::from_raw_os_error(code);
+                return if vault::takes_no_link(&e) {
+                    Ok(vault::Linked::NoLinks(e))
+                } else {
+                    Err(e)
+                };
             }
         }
         vault::hard_link(self.dir.join(old), self.dir.join(new))
@@ -3309,8 +3314,10 @@ impl Maint {
         let mut segs = self.segs().to_vec();
         for (si, old, new) in named {
             let si = *si;
-            self.link_name(old, new)
-                .inspect_err(|e| *no_links = takes_no_link(e))?;
+            if let vault::Linked::NoLinks(e) = self.link_name(old, new)? {
+                *no_links = true;
+                return Err(e);
+            }
             *linked += 1;
             // A segment is immutable once open, so the promoted one is
             // opened again under its new name: the partition's fences and

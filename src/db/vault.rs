@@ -656,7 +656,7 @@ impl Key {
     #[cfg(feature = "cipher")]
     fn draw() -> Result<Key> {
         let mut k = Key::zeroed()?;
-        random(&mut k.0[..])?;
+        drawn(&mut k.0[..])?;
         Ok(k)
     }
 
@@ -835,7 +835,7 @@ impl Nonces {
         let forks = super::forked::forks()?;
         let generation = generation();
         let mut prefix = [0u8; 8];
-        random(&mut prefix)?;
+        drawn(&mut prefix)?;
         Ok(Nonces {
             prefix,
             next: 0,
@@ -858,7 +858,7 @@ impl Nonces {
         let forks = super::forked::forks_now();
         let generation = generation();
         if forks != self.forks || generation != self.generation {
-            random(&mut self.prefix)?;
+            drawn(&mut self.prefix)?;
             self.next = 0;
             self.forks = forks;
             self.generation = generation;
@@ -875,7 +875,7 @@ impl Nonces {
         ))]
         if let Some(f) = &mut self.fast {
             if !f.fill(&mut self.prefix) {
-                random(&mut self.prefix)?;
+                drawn(&mut self.prefix)?;
             }
         }
         let mut n = [0u8; NONCE];
@@ -884,7 +884,7 @@ impl Nonces {
         match self.next.checked_add(1) {
             Some(next) => self.next = next,
             None => {
-                random(&mut self.prefix)?;
+                drawn(&mut self.prefix)?;
                 self.next = 0;
             }
         }
@@ -1273,10 +1273,11 @@ fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     {
         let mut f = create_plain(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        f.sync_all().map_err(|e| wanted(e, SYNCS))?;
     }
     std::fs::rename(&tmp, dir.join(MARKER))?;
-    OsFile::open(dir).and_then(|d| d.sync_all())
+    let d = OsFile::open(dir)?;
+    d.sync_all().map_err(|e| wanted(e, DIR_SYNCS))
 }
 
 /// `write_marker` over a marker that stands. The one failure after the new
@@ -2924,7 +2925,7 @@ impl Vault {
         drop(memfile()?);
         let key = Key::draw()?;
         let mut store_id = [0u8; 16];
-        random(&mut store_id)?;
+        drawn(&mut store_id)?;
         // The caller's wrap first: a cipher that cannot answer makes no
         // store, and the directory is left empty.
         let bytes = marker_bytes(cipher, &store_id, 0, &key, "could not wrap the store's key")?;
@@ -3127,9 +3128,9 @@ impl Vault {
     /// tag`, under a key of the seal's own, salt and nonce drawn for it.
     fn seal_store(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         let mut salt = [0u8; SALT];
-        random(&mut salt)?;
+        drawn(&mut salt)?;
         let mut nonce = [0u8; NONCE];
-        random(&mut nonce)?;
+        drawn(&mut nonce)?;
         let aead = self.sealer(&salt)?;
         let mut out = Vec::with_capacity(SALT + NONCE + plain.len() + TAG);
         out.extend_from_slice(&salt);
@@ -3157,7 +3158,7 @@ impl Vault {
     /// nonce drawn whole for it.
     fn wrap_v2(&self, of: &[u8], key: &Key) -> Result<Wrapped> {
         let mut nonce = [0u8; NONCE];
-        random(&mut nonce)?;
+        drawn(&mut nonce)?;
         let w = seal(self.store_v2()?, nonce, of, &key.0[..]);
         Ok(Wrapped::read(&w).expect("a wrap is a wrap's length"))
     }
@@ -3762,7 +3763,7 @@ impl Vault {
                     let mem = entry.mem.ok_or_else(|| Error::from(ErrorKind::NotFound))?;
                     let key = Key::draw()?;
                     let mut token = [0u8; 16];
-                    random(&mut token)?;
+                    drawn(&mut token)?;
                     let disk = Disk {
                         token,
                         wrapped: self.wrap(&Vault::file_aad(&token), &key)?,
@@ -5718,7 +5719,9 @@ impl File {
         match self.kept() {
             // SAFETY: the contract `MmapBytes::open` takes -- the file is
             // not cut under the mapping.
-            Kept::Os(f) => Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(f)? })),
+            Kept::Os(f) => Ok(MmapBytes::from_map(mapped(unsafe {
+                memmap2::Mmap::map(f)
+            })?)),
             Kept::Ext(x) => x.map(),
         }
     }
@@ -6085,8 +6088,8 @@ impl File {
     /// `sync_file_range` with both waits, which reports a writeback error
     /// the descriptor has not yet seen as an fsync does, once, and asks
     /// the filesystem for no journal commit and the device for no flush,
-    /// as an fsync would. Off Linux, where nothing waits for a range, the
-    /// file's sync.
+    /// as an fsync would. Off Linux, where nothing waits for a range, and
+    /// where the call is refused for good, the file's sync.
     pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -6097,10 +6100,14 @@ impl File {
                     | libc::SYNC_FILE_RANGE_WRITE
                     | libc::SYNC_FILE_RANGE_WAIT_AFTER,
             );
-            if rc != 0 {
-                return Err(sync_failed(Error::last_os_error()));
+            if rc == 0 {
+                return Ok(());
             }
-            Ok(())
+            let e = Error::last_os_error();
+            if not_here(&e) {
+                return self.sync_data();
+            }
+            Err(sync_failed(e))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -6786,7 +6793,7 @@ pub(crate) fn sync_slot(
         // A slot is a file of the directory's own.
         None => f.plain().sync_data(),
     }
-    .map_err(sync_failed)?;
+    .map_err(|e| sync_failed(wanted(e, SYNCS)))?;
     note_file("sync_slot", path, f);
     Ok(())
 }
@@ -6863,6 +6870,26 @@ pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
             Some(r) => r.inspect(|_| trace_file_synced(to)),
             None => plain_copy_synced(from, to),
         },
+        // Within a store kept in one file, each side where its name puts
+        // it: the table's files in the data file, the directory's own in
+        // the directory.
+        (Behind::One(o, _), Behind::One(w, _)) if Arc::ptr_eq(&o, &w) => {
+            let (mut src, mut out) = (open(from)?, create(to)?);
+            expect(to, src.len()?);
+            let mut buf = vec![0u8; 1 << 20];
+            let mut n = 0u64;
+            loop {
+                let got = src.read(&mut buf)?;
+                if got == 0 {
+                    break;
+                }
+                out.write_all(&buf[..got])?;
+                n += got as u64;
+            }
+            out.sync_all().map_err(sync_failed)?;
+            trace_file_synced(to);
+            Ok(n)
+        }
         _ => Err(Error::new(
             ErrorKind::Unsupported,
             "a copy of a file of a store under a cipher",
@@ -6915,15 +6942,33 @@ pub(crate) const GUARD_SUFFIX: &str = ".guard";
 /// guard stands until the file goes: its removal or its rename through
 /// the door unlinks the guard first (`unguard`), so a guard never names
 /// the inode under another name, and an open that finds a guard whose
-/// file is not there gives the file its name back from it.
-pub(crate) fn guard(path: &Path) -> Result<()> {
+/// file is not there gives the file its name back from it. Nothing is made
+/// where links are refused for good.
+pub(crate) fn guard(path: &Path) -> Result<Linked> {
     let g = guard_path(path);
     match hard_link(path, &g) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        r => r?,
+        Ok(Linked::Made) => {}
+        r => return r,
     }
     adopt_guard(path);
-    Ok(())
+    Ok(Linked::Made)
+}
+
+/// The entry of the file at `path` made anew, where links are refused and
+/// it can have no guard beside it: renamed to its guard's name and back,
+/// two operations on the directory that the caller's next fsync of it
+/// covers, as it covers a guard's link. The file has one of the two names
+/// at every instant, and a crash between them leaves the guard's, which an
+/// open gives the file its own back from. For an open alone, which nothing
+/// else of the store runs beside: in the store's life another thread
+/// removes or opens the file by its name.
+#[cold]
+#[inline(never)]
+pub(crate) fn renew_entry(path: &Path) -> Result<()> {
+    let g = guard_path(path);
+    rename(path, &g)?;
+    rename(&g, path)
 }
 
 /// A guard an open found beside its file, kept as `guard` keeps one.
@@ -7064,10 +7109,82 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
     }
 }
 
-/// `std::fs::hard_link`.
-pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+/// What came of a link asked for (`hard_link`).
+#[must_use = "what the caller does where links are refused for good"]
+pub(crate) enum Linked {
+    Made,
+    /// Refused as every such link is, by the filesystem, by the kernel or
+    /// by what the process is let ask (`takes_no_link`), with the refusal.
+    /// Asked again it is refused again, so the caller does without: a copy
+    /// where the link was a name for the bytes, a merge where it was a
+    /// partition's, a new entry of the file's own where it was a guard.
+    NoLinks(Error),
+}
+
+/// Whether `e` says that what was asked is not to be had here, whoever asks
+/// it again: a call or a request the filesystem does not have, or one the
+/// kernel or a filter of the process's calls refuses.
+#[cold]
+#[inline(never)]
+pub(crate) fn not_here(e: &Error) -> bool {
+    let codes = [
+        libc::ENOSYS,
+        libc::EOPNOTSUPP,
+        libc::ENOTSUP,
+        libc::ENOTTY,
+        libc::EINVAL,
+        libc::EPERM,
+        libc::EACCES,
+        libc::ENODEV,
+        libc::EBADF,
+        libc::ENOLCK,
+    ];
+    match crate::error::raw_code(e) {
+        Some(c) => codes.contains(&c),
+        None => e.kind() == ErrorKind::Unsupported,
+    }
+}
+
+/// `e`, the refusal of a call a store is not kept without, in words that
+/// say which where it says the call is not to be had here (`not_here`);
+/// any other error as it came.
+#[cold]
+#[inline(never)]
+pub(crate) fn wanted(e: Error, what: &str) -> Error {
+    if !not_here(&e) {
+        return e;
+    }
+    context(e, &format!("a store needs {what}, which is refused here"))
+}
+
+/// Bytes of the kernel's generator (`crypt::random`), or its refusal in
+/// words (`wanted`).
+#[cfg(feature = "cipher")]
+fn drawn(buf: &mut [u8]) -> Result<()> {
+    random(buf).map_err(|e| wanted(e, "the kernel's random bytes (getrandom) for its keys"))
+}
+
+/// Whether a link's refusal says the filesystem, or the file, takes none
+/// at all, so that the same link asked again is refused again.
+#[cold]
+#[inline(never)]
+pub(crate) fn takes_no_link(e: &Error) -> bool {
+    not_here(e) || matches!(e.raw_os_error(), Some(libc::EMLINK | libc::EXDEV))
+}
+
+/// `std::fs::hard_link`, the one way the engine links a file: a refusal for
+/// good is an answer and not an error (`Linked::NoLinks`), so that no
+/// caller asks for a link without saying what it does where there is none.
+pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<Linked> {
+    match link(from.as_ref(), to.as_ref()) {
+        Ok(()) => Ok(Linked::Made),
+        Err(e) if takes_no_link(&e) => Ok(Linked::NoLinks(e)),
+        Err(e) => Err(e),
+    }
+}
+
+fn link(from: &Path, to: &Path) -> Result<()> {
     door("links a file");
-    let (from, to) = (from.as_ref(), to.as_ref());
     match (behind(from), behind(to)) {
         // A file the table holds keeps its home under its new name, whole.
         (Behind::One(o, a), Behind::Fitted(_)) if o.holds(&a) && from.parent() == to.parent() => {
@@ -7075,8 +7192,8 @@ pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<
             o.link(&a, b)
                 .unwrap_or_else(|| Err(Error::other("a link of a file the table lost")))
         }
-        (Behind::Fitted(f), _) => hard_link(f, to),
-        (_, Behind::Fitted(t)) => hard_link(from, t),
+        (Behind::Fitted(f), _) => link(&f, to),
+        (_, Behind::Fitted(t)) => link(from, &t),
         (Behind::Plain, Behind::Plain) => std::fs::hard_link(from, to),
         #[cfg(feature = "cipher")]
         (Behind::Vault(v, a), Behind::Vault(w, b))
@@ -7305,9 +7422,10 @@ pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
     door("syncs a directory");
     let dir = dir.as_ref();
     match under(dir) {
-        Some(v) => OsFile::open(v.real())?.sync_all().map_err(sync_failed)?,
-        None => OsFile::open(dir)?.sync_all().map_err(sync_failed)?,
+        Some(v) => OsFile::open(v.real())?.sync_all(),
+        None => OsFile::open(dir)?.sync_all(),
     }
+    .map_err(dir_sync_failed)?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_dir", dir);
     }
@@ -7407,7 +7525,7 @@ impl HeldDir {
         if seams != 0 {
             return self.sync_seamed(seams).map_err(sync_failed);
         }
-        self.os.sync_all().map_err(sync_failed)
+        self.os.sync_all().map_err(dir_sync_failed)
     }
 
     /// A test's: this party's fsync of the directory failed in a real
@@ -7600,6 +7718,26 @@ pub(crate) fn sync_failed(e: Error) -> Error {
         return e;
     }
     Error::new(e.kind(), SyncFailed(e))
+}
+
+/// `sync_failed` of a directory's fsync, which a filesystem or a filter may
+/// have none of (`wanted`).
+#[cold]
+#[inline(never)]
+fn dir_sync_failed(e: Error) -> Error {
+    sync_failed(wanted(e, DIR_SYNCS))
+}
+
+/// What a store makes its files durable by, in the words of `wanted`.
+pub(crate) const SYNCS: &str = "a sync of its files (fsync and fdatasync)";
+/// The same of its names.
+const DIR_SYNCS: &str = "a sync of its directory (fsync)";
+
+/// A shared mapping of a file made, or its refusal in the words that say
+/// what a store reads its files through (`wanted`).
+#[inline]
+pub(crate) fn mapped<T>(made: Result<T>) -> Result<T> {
+    made.map_err(|e| wanted(e, "shared mappings of its files (mmap)"))
 }
 
 /// Whether `e` is a failed sync or barrier (`SyncFailed`).
@@ -8008,14 +8146,16 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => MmapBytes::open_store(path),
+        Behind::Plain => mapped(MmapBytes::open_store(path)),
         #[cfg(feature = "cipher")]
-        Behind::Vault(v, name) if passes(&name) => MmapBytes::open_store(&v.real().join(name)),
+        Behind::Vault(v, name) if passes(&name) => {
+            mapped(MmapBytes::open_store(&v.real().join(name)))
+        }
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => MmapBytes::open_store(path),
+            None => mapped(MmapBytes::open_store(path)),
         },
     }
 }
@@ -8232,7 +8372,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("direct-00000007.tmp");
         std::fs::write(&f, b"run").unwrap();
-        guard(&f).unwrap();
+        assert!(matches!(guard(&f), Ok(Linked::Made)));
         let g = guard_path(&f);
         assert!(
             g.exists() && guarded(&f),
@@ -8653,7 +8793,8 @@ pub(crate) mod tests {
         put(&d.join(form), &b"a form file ".repeat(2000));
         // The promotion's rename, between the form's write and its
         // envelope.
-        hard_link(d.join(open), d.join(fenced)).unwrap();
+        let made = hard_link(d.join(open), d.join(fenced));
+        assert!(matches!(made, Ok(Linked::Made)));
         remove_file(d.join(open)).unwrap();
         {
             let files = v.files();
@@ -9051,7 +9192,8 @@ pub(crate) mod tests {
         assert_eq!(on_disk(&real), before);
         // A link shares the envelope, and the envelope goes with the last
         // name over it.
-        hard_link(d.join("par-1-key-00750.sup"), d.join("par-1-wide.sup")).unwrap();
+        let made = hard_link(d.join("par-1-key-00750.sup"), d.join("par-1-wide.sup"));
+        assert!(matches!(made, Ok(Linked::Made)));
         assert!(hard_link(d.join("par-1-key-00750.sup"), d.join("par-1-wide.sup")).is_err());
         remove_file(d.join("par-1-key-00750.sup")).unwrap();
         assert!(real.join(disk_name(&token, Kind::Seg)).exists());

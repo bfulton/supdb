@@ -1213,24 +1213,8 @@ pub(super) enum Promotion {
     /// Not made, for a reason of these segments' own.
     Left,
     /// Not made, a link refused as the filesystem refuses every one
-    /// (`takes_no_link`).
+    /// (`vault::takes_no_link`).
     NoLinks,
-}
-
-/// Whether a link's refusal says the filesystem, or the file, takes none
-/// at all, so that the same link asked again is refused again.
-#[cold]
-#[inline(never)]
-pub(super) fn takes_no_link(e: &std::io::Error) -> bool {
-    let never = [
-        libc::EPERM,
-        libc::EOPNOTSUPP,
-        libc::ENOTSUP,
-        libc::ENOSYS,
-        libc::EMLINK,
-        libc::EXDEV,
-    ];
-    e.raw_os_error().is_some_and(|c| never.contains(&c))
 }
 
 /// A merge, or a promotion, that failed and may be made yet: its inputs,
