@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use supdb::{Db, Isolation, Options, ReadAdvice, Reader};
 
 mod common;
-#[cfg(target_os = "linux")]
 use common::beside::Beside;
+#[cfg(target_os = "linux")]
 use common::cached_pages;
 use common::{
     kv, manifest_v3_of, scratch, vf, wait_for, wait_for_with, wait_past, without_the_clock,
