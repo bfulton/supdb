@@ -85,7 +85,7 @@
 <path d="M744.0,232.0 L784.6,233.3 L829.0,233.9 L869.6,234.7 L914.0,235.5 " fill="none" stroke="#12a085" stroke-width="2" stroke-linejoin="round" stroke-dasharray="2,3"/>
 <path d="M744.0,172.4 L784.6,194.3 L829.0,196.6 L869.6,213.2 L914.0,222.4 " fill="none" stroke="#d9730d" stroke-width="2" stroke-linejoin="round" stroke-dasharray="7,3"/>
 <path d="M744.0,124.9 L784.6,168.9 L829.0,169.4 L869.6,201.0 L914.0,216.0 " fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/>
-<text x="12" y="294" font-size="12" font-weight="600">YCSB A, half updates, ops/s</text>
+<text x="12" y="294" font-size="12" font-weight="600">Mix A, half updates, ops/s</text>
 <line x1="56" y1="438.0" x2="234" y2="438.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="51" y="441.5" font-size="10" text-anchor="end" fill="#6b6b6b">0</text>
 <line x1="56" y1="394.7" x2="234" y2="394.7" stroke="#ececec" stroke-width="1"/>
@@ -103,7 +103,7 @@
 <path d="M60.0,400.5 L100.6,409.6 L145.0,410.8 L185.6,413.9 L230.0,419.3 " fill="none" stroke="#12a085" stroke-width="2" stroke-linejoin="round" stroke-dasharray="2,3"/>
 <path d="M60.0,418.9 L100.6,426.0 L145.0,428.9 L185.6,430.8 L230.0,432.6 " fill="none" stroke="#d9730d" stroke-width="2" stroke-linejoin="round" stroke-dasharray="7,3"/>
 <path d="M60.0,352.9 L100.6,368.2 L145.0,370.8 L185.6,373.7 L230.0,374.3 " fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/>
-<text x="240" y="294" font-size="12" font-weight="600">YCSB B, 5% updates, ops/s</text>
+<text x="240" y="294" font-size="12" font-weight="600">Mix B, 5% updates, ops/s</text>
 <line x1="284" y1="438.0" x2="462" y2="438.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="279" y="441.5" font-size="10" text-anchor="end" fill="#6b6b6b">0</text>
 <line x1="284" y1="394.7" x2="462" y2="394.7" stroke="#ececec" stroke-width="1"/>
@@ -121,7 +121,7 @@
 <path d="M288.0,422.6 L328.6,428.6 L373.0,430.4 L413.6,431.3 L458.0,433.0 " fill="none" stroke="#12a085" stroke-width="2" stroke-linejoin="round" stroke-dasharray="2,3"/>
 <path d="M288.0,412.7 L328.6,418.7 L373.0,424.5 L413.6,426.6 L458.0,429.4 " fill="none" stroke="#d9730d" stroke-width="2" stroke-linejoin="round" stroke-dasharray="7,3"/>
 <path d="M288.0,355.9 L328.6,380.3 L373.0,393.0 L413.6,397.7 L458.0,405.6 " fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/>
-<text x="468" y="294" font-size="12" font-weight="600">YCSB F, half RMW, ops/s</text>
+<text x="468" y="294" font-size="12" font-weight="600">Mix F, half RMW, ops/s</text>
 <line x1="512" y1="438.0" x2="690" y2="438.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="507" y="441.5" font-size="10" text-anchor="end" fill="#6b6b6b">0</text>
 <line x1="512" y1="394.7" x2="690" y2="394.7" stroke="#ececec" stroke-width="1"/>

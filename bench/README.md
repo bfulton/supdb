@@ -62,10 +62,10 @@ Linux x86-64 alone, and the script does nothing anywhere else.
 
 ## What the README counts
 
-The suite runs loads, point reads, scans, YCSB's mixes, held snapshots, and
-crash recovery, with durability matched ([`DESIGN.md`](DESIGN.md)).
+The suite runs loads, point reads, scans, YCSB's workloads, mixes in their
+proportions, held snapshots, and crash recovery, with durability matched ([`DESIGN.md`](DESIGN.md)).
 
-The rows are of virtual machines with 4 CPUs (Intel Xeon @ 2.10GHz, Intel Xeon @ 2.30GHz and Intel Xeon @ 2.80GHz) and 16 GB of memory. In memory stores hold 10K to 3M keys, over 7 rounds with every engine in one process, interleaved. Under a memory limit of 1 or 1.25 GiB stores hold 3M to 10M keys, over 3 rounds with each engine's round in a process of its own. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A commit holds 1,000 puts in the loads and 100 updates in YCSB's mixes.
+The rows are of virtual machines with 4 CPUs (Intel Xeon @ 2.10GHz, Intel Xeon @ 2.30GHz and Intel Xeon @ 2.80GHz) and 16 GB of memory. In memory stores hold 10K to 3M keys, over 7 rounds with every engine in one process, interleaved. Under a memory limit of 1 or 1.25 GiB stores hold 3M to 10M keys, over 3 rounds with each engine's round in a process of its own. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A commit holds 1,000 puts in the loads and 100 updates in the mixes.
 
 A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
@@ -92,29 +92,29 @@ Every kind of rate or latency lost under a memory limit, the farthest behind fir
 | While one thread reads and another updates, p99 read latency | FASTER | 3 | 0 | 4 | 0.34x at 3M |
 | In the shuffled load, rate | FASTER | 4 | 0 | 4 | 0.39x at 10M |
 | With eight values a key, read rate | LMDB | 2 | 0 | 4 | 0.46x at 10M |
-| In the mix with adjacent hot keys, F, rate | FASTER | 2 | 0 | 4 | 0.49x at 3M |
+| In mix F with adjacent hot keys, rate | FASTER | 2 | 0 | 4 | 0.49x at 3M |
 | While one thread reads and another updates, median read latency | FASTER | 2 | 0 | 4 | 0.53x at 3M |
-| In the mix with adjacent hot keys, A, rate | FASTER | 1 | 1 | 4 | 0.55x at 3M |
+| In mix A with adjacent hot keys, rate | FASTER | 1 | 1 | 4 | 0.55x at 3M |
 | While one thread reads and another updates, update rate | FASTER | 4 | 0 | 4 | 0.57x at 10M |
 | In the ordered load, p99 commit latency | LMDB | 2 | 0 | 4 | 0.58x at 10M |
 | In scans after a burst of updates, scan rate | LMDB | 2 | 0 | 16 | 0.58x at 10M |
 | In scans after a burst of updates, update rate | FASTER | 2 | 3 | 12 | 0.58x at 10M |
 | While one thread reads and another updates, p99.9 commit latency | LMDB | 0 | 1 | 4 | 0.61x at 3M |
-| In YCSB A, rate | FASTER | 2 | 0 | 4 | 0.62x at 3M |
+| In mix A, rate | FASTER | 2 | 0 | 4 | 0.62x at 3M |
 | With eight values a key, p99 read latency | LMDB | 2 | 0 | 4 | 0.63x at 10M |
-| In YCSB F, rate | FASTER | 2 | 0 | 4 | 0.66x at 3M |
+| In mix F, rate | FASTER | 2 | 0 | 4 | 0.66x at 3M |
 | With eight values a key, p99 read latency | RocksDB | 0 | 1 | 8 | 0.67x at 10M |
 | While one thread reads and another updates, update rate | RocksDB | 2 | 2 | 8 | 0.69x at 3M |
-| In YCSB B, rate | FASTER | 2 | 0 | 4 | 0.71x at 3M |
-| In the mix with adjacent hot keys, D, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
-| In the mix with adjacent hot keys, B, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
-| In YCSB D, rate | FASTER | 2 | 0 | 4 | 0.75x at 3M |
+| In mix B, rate | FASTER | 2 | 0 | 4 | 0.71x at 3M |
+| In mix D with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
+| In mix B with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
+| In mix D, rate | FASTER | 2 | 0 | 4 | 0.75x at 3M |
 | In scans after a burst of updates, scan rate | RocksDB | 1 | 1 | 32 | 0.76x at 10M |
-| In YCSB C, rate | FASTER | 1 | 1 | 4 | 0.79x at 3M |
-| In the mix with adjacent hot keys, C, rate | FASTER | 1 | 0 | 4 | 0.83x at 3M |
+| In mix C, rate | FASTER | 1 | 1 | 4 | 0.79x at 3M |
+| In mix C with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 0.83x at 3M |
 | In point reads, read rate | FASTER | 1 | 0 | 12 | 0.85x at 3M |
-| In YCSB D, rate | LMDB | 0 | 1 | 4 | 0.86x at 3M |
-| In YCSB E, rate | LMDB | 0 | 1 | 4 | 0.92x at 10M |
+| In mix D, rate | LMDB | 0 | 1 | 4 | 0.86x at 3M |
+| In mix E, rate | LMDB | 0 | 1 | 4 | 0.92x at 10M |
 
 ## The documents
 

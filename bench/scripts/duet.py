@@ -93,13 +93,15 @@ CPU = re.compile(r" cpu_us_per_op")
 # and readers beside writers on one CPU, whose rate is the kernel's division of
 # it between them.
 # So is the CPU of a burst, and of readers and writers an operation of both.
-UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s|^(lag-burst|beside|multi) cpu_")
+UNPAIRED = re.compile(
+    r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
+)
 # Read off the store and the calls it made: the same at every run of one
 # build, so one that moved is the change's.
 COUNTS = re.compile(
     r"^load (handed_bytes_per_byte|bytes_on_disk_per_byte)$"
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
-    r"|^snapshot-hold held_disk_bytes_per_byte$"
+    r"|^snapshot-hold kept_disk_bytes_per_byte$"
 )
 
 
@@ -432,7 +434,8 @@ def perf(a, sample=run, pause=time.sleep):
             break
         done += 1
         spun = {q.split()[0] for q in said if CPU.search(q)}
-        if any(RATE.search(q) and q.split()[0] not in spun for q in said):
+        rates = {q.split()[0] for q in said if RATE.search(q)}
+        if any(w not in spun and judged(w + " cpu_us_per_op") for w in rates):
             bare.append(test)
         unsettled += [(test, q, v) for q, v in said.items() if v[0] is None]
         word = "slower?" if slow else "ok" if all(v[0] for v in said.values()) else "not settled"
@@ -527,10 +530,10 @@ def self_test():
     assert verdict("load handed_bytes_per_byte", [-0.005, -0.009] * 4) == "clear"
     # The CPU of every thread is judged, by the rule a rate is.
     assert judged("scan cpu_us_per_op") and judged("scan cpu_us_per_op_3t")
-    assert not judged("beside cpu_us_per_op") and not judged("lag-burst cpu_us_per_op_lag1pct")
+    assert not judged("beside-rewrite cpu_us_per_op") and not judged("lag-burst cpu_us_per_op_upd1pct")
     assert verdict("scan cpu_us_per_op", [-0.05, -0.052] * 9) == "slower"
-    assert judged("scan-lag entries_per_s_lag1pct") and not judged("scan-lag updates_per_s_lag1pct")
-    assert judged("beside updates_per_s") and not judged("beside reads_per_s")
+    assert judged("scan-lag entries_per_s_upd1pct") and not judged("scan-lag updates_per_s_upd1pct")
+    assert judged("beside-rewrite updates_per_s") and not judged("beside-rewrite reads_per_s")
     # A total over as many loads as the run made, and the device's own.
     assert not judged("load secs") and not judged("load commits")
     assert not judged("load device_bytes_per_byte")
@@ -618,6 +621,9 @@ def self_test():
             code, said = go(base, head, *two)
             assert code == end and "scan cpu" not in said, said
             assert said.count("not judged beside the rates of 2 tests, supdb:scan:10000 the first") == 1, said
+        # A workload whose CPU is judged of no side is nothing the suite lacks.
+        mixed = lambda *_: {"beside-rewrite updates_per_s": [rng.gauss(0.0, 0.01)]}
+        assert "not judged" not in go(a, b, "supdb:beside:10000", sample=mixed)[1]
         # A rate one side alone measured is a run that did not compare them.
         code, said = go(a, stand_in("more", 100, more=True), "supdb:scan:10000")
         assert code == 2 and "the two builds measured" in said, said

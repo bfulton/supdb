@@ -150,7 +150,7 @@ pub struct Standing {
 /// every thread, the background's included. A bounded row records it as
 /// two counts, the operating threads' own and the rest of the process's
 /// (`READ_PARTS`, `run::COUNTS`), and this is their sum round by round,
-/// under the parts' own suffix (`_3t`, `_lag10pct`): derived where a row
+/// under the parts' own suffix (`_3t`, `_upd10pct`): derived where a row
 /// is read (`figures::comparisons`), so every row gives it one way.
 pub const READ_AMPLIFICATION: &str = "device_read_bytes_per_op";
 
@@ -165,22 +165,23 @@ fn read_amplification(quantity: &str) -> Option<&str> {
 /// The amplifications a row records under their own names: write, the
 /// load's device bytes written a byte stored; space, the store's files a
 /// byte stored; and space under a held snapshot.
-pub const AMPLIFICATIONS: [&str; 3] =
-    ["device_bytes_per_byte", "bytes_on_disk_per_byte", HELD_DISK];
+pub const AMPLIFICATIONS: [&str; 4] = [
+    "device_bytes_per_byte",
+    "bytes_on_disk_per_byte",
+    "kept_disk_bytes_per_byte",
+    // A banked row's, which read the file's growth alone: a cell of its own.
+    "held_disk_bytes_per_byte",
+];
 
 /// A quantity's name less the suffix of its threads (`_3t`) or of its lag
-/// (`_lag10pct`).
+/// (`_upd10pct`, `run::lag_suffix`).
 pub(crate) fn base(quantity: &str) -> &str {
     let Some((head, tail)) = quantity.rsplit_once('_') else {
         return quantity;
     };
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let threads = tail.strip_suffix('t').is_some_and(number);
-    let lag = tail
-        .strip_prefix("lag")
-        .and_then(|s| s.strip_suffix("pct"))
-        .is_some_and(number);
-    if threads || lag {
+    if threads || crate::run::is_lag_suffix(tail) {
         head
     } else {
         quantity
@@ -204,19 +205,19 @@ pub fn diagnostic(quantity: &str) -> bool {
     !(time || base == READ_AMPLIFICATION || AMPLIFICATIONS.contains(&base))
 }
 
-/// The disk a held snapshot keeps, a byte stored: a cell, and one an engine
-/// that writes nothing beside the snapshot reads zero in.
-const HELD_DISK: &str = "held_disk_bytes_per_byte";
-
 /// What a sample of the quantity is raised to before it is read, where
 /// the quantity has such a floor: read amplification under one byte an
-/// operation is one byte, and the disk a held snapshot keeps under a
-/// hundredth of the bytes stored is a hundredth, so that a cell both arms
-/// read next to nothing in is level, a round with a zero in it has a
-/// factor, and an arm that kept nothing is held against one that did.
+/// operation is one byte, so that a cell both arms read next to nothing
+/// in is level and a round with a zero in it has a factor; and what a held
+/// snapshot kept is no less than the measure's own slack
+/// (`run::HOLD_SLACK`), or in a banked row's cell than a hundredth of the
+/// bytes stored, so that an arm that kept nothing is ahead of one that kept
+/// its store, and not left out.
 fn near_zero(quantity: &str) -> Option<f64> {
-    if base(quantity) == HELD_DISK {
-        return Some(0.01);
+    match base(quantity) {
+        "kept_disk_bytes_per_byte" => return Some(crate::run::HOLD_SLACK),
+        "held_disk_bytes_per_byte" => return Some(0.01),
+        _ => {}
     }
     read_amplification(quantity).map(|_| 1.0)
 }
@@ -1191,6 +1192,21 @@ mod tests {
         assert_eq!(word(true, &[0.0, 50.0, 50.0], &[100.0; 3]), "lost");
     }
 
+    /// An arm whose snapshot kept nothing on disk is ahead of one whose kept
+    /// its store, either way round, and two that kept nothing are level.
+    #[test]
+    fn a_snapshot_that_kept_nothing_stands_ahead_of_one_that_kept_its_store() {
+        let q = "kept_disk_bytes_per_byte";
+        let verdict = |m: &[f64], c: &[f64]| {
+            let of = |samples, whole| Reps { samples, whole };
+            standing(q, of(m, 3), of(c, 3)).map(|s| (s.verdict, s.factor))
+        };
+        let (none, store) = ([0.0; 3], [2.5; 3]);
+        assert_eq!(verdict(&store, &none), Some((Verdict::Lost, 0.02)));
+        assert_eq!(verdict(&none, &store), Some((Verdict::Won, 50.0)));
+        assert_eq!(verdict(&none, &[0.04; 3]), Some((Verdict::Level, 1.0)));
+    }
+
     /// The cells are the times and three amplifications; a bounded
     /// row's counts an operation are diagnostics, under any suffix, and
     /// read amplification, their sum, is not.
@@ -1202,6 +1218,7 @@ mod tests {
             "bg_read_bytes_per_op_3t",
             "majfaults_per_op",
             "refaults_per_op_lag10pct",
+            "refaults_per_op_upd10pct",
             "read_us_per_io",
         ] {
             assert!(diagnostic(q), "{q}");
@@ -1225,6 +1242,7 @@ mod tests {
             "handed_bytes_per_byte",
             "fs_bytes_per_byte",
             "held_memory_bytes_per_byte",
+            "kept_memory_bytes_per_byte",
             "unrecovered_batches",
             "cold_open_read_bytes",
             "cold_open_noverify_read_bytes",
@@ -1241,6 +1259,7 @@ mod tests {
         for q in [
             "ops_per_s_1t",
             "entries_per_s_lag100pct",
+            "entries_per_s_upd100pct",
             "updates_per_s",
             "p50_us",
             "p999_us",
@@ -1249,10 +1268,11 @@ mod tests {
             "cold_open_ms",
             "cold_open_noverify_first_read_us",
             "held_disk_bytes_per_byte",
+            "kept_disk_bytes_per_byte",
         ] {
             assert!(!diagnostic(q), "{q}");
         }
-        assert!(!up("held_disk_bytes_per_byte"));
+        assert!(!up("held_disk_bytes_per_byte") && !up("kept_disk_bytes_per_byte"));
         // An amplification is a cost, read amplification by its parts'
         // direction under its suffix.
         for q in [
@@ -1260,6 +1280,7 @@ mod tests {
             "bytes_on_disk_per_byte",
             READ_AMPLIFICATION,
             "device_read_bytes_per_op_lag1pct",
+            "device_read_bytes_per_op_upd1pct",
         ] {
             assert!(!up(q), "{q}");
         }
@@ -2159,7 +2180,7 @@ mod tests {
                 (
                     "supdb",
                     Durable,
-                    "ycsb-A",
+                    "ycsb1-A",
                     "ops_per_s",
                     30_000,
                     &[100.0, 100.0, 130.0],
@@ -2167,7 +2188,7 @@ mod tests {
                 (
                     "lmdb",
                     Durable,
-                    "ycsb-A",
+                    "ycsb1-A",
                     "ops_per_s",
                     30_000,
                     &[100.0, 101.0, 100.0],
@@ -2175,7 +2196,7 @@ mod tests {
                 (
                     "rocksdb-tuned",
                     Durable,
-                    "ycsb-A",
+                    "ycsb1-A",
                     "ops_per_s",
                     30_000,
                     &[200.0, 200.0, 100.0],

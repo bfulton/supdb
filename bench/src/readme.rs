@@ -200,26 +200,27 @@ type LostAt<'a> = Vec<(usize, usize, &'a str)>;
 /// with no words here, so a workload the suite gains is named before the
 /// README counts its losses.
 fn kind_of(workload: &str, quantity: &str) -> Result<Kind, String> {
-    let mix = |family: &str, letter: &str| format!("in {family} {letter}");
     let at = match workload {
         "load" => "in the ordered load".into(),
         "load-shuffled" => "in the shuffled load".into(),
         "load-put" => "in the ordered load by `put`".into(),
-        "read" => "in point reads".into(),
+        "read" | "read-latency" => "in point reads".into(),
         "read-cold" => "in reads with cold caches".into(),
         "scan" => "in scans".into(),
         "scan-mixed" => "in scans after the mixes".into(),
         "scan-lag" | "lag-burst" => "in scans after a burst of updates".into(),
         "snapshot-hold" => "under a held snapshot".into(),
         "recover" | "recover-shuffled" => "after a crash".into(),
-        "beside" => "while one thread reads and another updates".into(),
-        "multi" | "multi-append" => "with eight values a key".into(),
-        "heldout" | "heldout-append" => "on the held-out workload".into(),
+        "beside" | "beside-rewrite" => "while one thread reads and another updates".into(),
+        "multi" | "multi-append" | "multi-latency" => "with eight values a key".into(),
+        "heldout" | "heldout-append" | "heldout-latency" => "on the held-out workload".into(),
         w => {
-            if let Some(m) = w.strip_prefix("ycsbs-") {
-                mix("YCSB", m)
-            } else if let Some(m) = w.strip_prefix("ycsb-") {
-                mix("the mix with adjacent hot keys,", m)
+            if let Some(m) = w.strip_prefix("ycsb1-") {
+                format!("in YCSB {m}")
+            } else if let Some(m) = w.strip_prefix("mix100s-") {
+                format!("in mix {m}")
+            } else if let Some(m) = w.strip_prefix("mix100-") {
+                format!("in mix {m} with adjacent hot keys")
             } else if w.starts_with("threads-") {
                 "in the mixes from several threads".into()
             } else {
@@ -243,7 +244,8 @@ fn kind_of(workload: &str, quantity: &str) -> Result<Kind, String> {
         "cold_open_first_read_us" => "first read from a cold cache",
         "bytes_on_disk_per_byte" => "stored bytes",
         "device_bytes_per_byte" => "bytes written",
-        "held_disk_bytes_per_byte" => "bytes kept",
+        "kept_disk_bytes_per_byte" => "bytes kept",
+        "held_disk_bytes_per_byte" => "growth of its files",
         "device_read_bytes_per_op" => "bytes read",
         q => return Err(format!("the README has no words for the quantity {q}")),
     };
@@ -354,6 +356,17 @@ fn behind(x: f64) -> String {
     }
 }
 
+/// Where YCSB is.
+const YCSB: &str = "https://github.com/brianfrankcooper/YCSB";
+
+/// Whether the rows hold YCSB's own workloads, a commit an operation, and
+/// not the mixes in its proportions alone.
+fn holds_ycsb(rows: &[Row]) -> bool {
+    rows.iter()
+        .flat_map(|r| &r.measurements)
+        .any(|m| m.workload.starts_with("ycsb1-"))
+}
+
 /// The memory limits of the rows run under one, as a sentence lists them.
 fn limits(rows: &[&Row]) -> String {
     let of: BTreeSet<u64> = rows
@@ -416,9 +429,11 @@ fn capital(s: &str) -> String {
 
 /// A workload's place in the table by workload: a family of mixes is one.
 fn place_of(workload: &str) -> Result<String, String> {
-    Ok(if workload.starts_with("ycsbs-") {
-        "in YCSB's mixes".into()
-    } else if workload.starts_with("ycsb-") {
+    Ok(if workload.starts_with("ycsb1-") {
+        "in YCSB's workloads".into()
+    } else if workload.starts_with("mix100s-") {
+        "in the mixes".into()
+    } else if workload.starts_with("mix100-") {
         "in the mixes with adjacent hot keys".into()
     } else {
         kind_of(workload, "ops_per_s")?.0
@@ -624,11 +639,23 @@ const LZ4: &str = "RocksDB with LZ4";
 const LARGE: u64 = 1_000_000;
 
 /// The table of the most bytes each engine keeps a byte stored: after the
-/// load over every rung, after it from `LARGE` up, and what a held snapshot
-/// keeps beside them.
+/// load over every rung, after it from `LARGE` up, and under a held snapshot
+/// what it keeps, or in rows that did not count it how far the files grew,
+/// which leaves out the pages an engine keeps in a file no longer than it was.
 fn bytes(rows: &[Row]) -> Result<String, String> {
     let engines = ["Supdb", "LMDB", "RocksDB", LZ4, "FASTER"];
     let after = ("load", "bytes_on_disk_per_byte");
+    let kept = ("snapshot-hold", "kept_disk_bytes_per_byte");
+    let grew = ("snapshot-hold", "held_disk_bytes_per_byte");
+    let held = if bytes_per_byte(rows, "Supdb", kept, 0).is_some() {
+        ("Kept for a held snapshot, any size".to_string(), kept, 0)
+    } else {
+        (
+            "Growth of the files under a held snapshot, any size".to_string(),
+            grew,
+            0,
+        )
+    };
     let lines = [
         ("Files after the load, any size".to_string(), after, 0),
         (
@@ -636,11 +663,7 @@ fn bytes(rows: &[Row]) -> Result<String, String> {
             after,
             LARGE,
         ),
-        (
-            "Kept for a held snapshot, any size".to_string(),
-            ("snapshot-hold", "held_disk_bytes_per_byte"),
-            0,
-        ),
+        held,
     ];
     let mut s = format!(
         "| Most bytes on disk per byte stored | {} |\n|---|{}",
@@ -751,12 +774,21 @@ fn setup(rows: &[Row]) -> Result<String, String> {
         (r.compress * 100.0).round() as u64
     })?;
     let commits = agreed(rows, "what a commit holds", |r| r.commits)?;
+    let mut held = vec![
+        format!("{} in the loads", of_a_commit(commits.load, "put")),
+        format!("{} in the mixes", of_a_commit(commits.mix, "update")),
+    ];
+    if holds_ycsb(rows) {
+        held.push(format!(
+            "{} in YCSB's workloads",
+            of_a_commit(commits.ycsb, "write")
+        ));
+    }
     let _ = write!(
         s,
         " {shape}, and values are {value} bytes, {compress}% of them compressible. A commit holds \
-         {} in the loads and {} in YCSB's mixes.",
-        of_a_commit(commits.load, "put"),
-        of_a_commit(commits.ycsb, "update")
+         {}.",
+        listed(&held)
     );
     Ok(s)
 }
@@ -838,14 +870,24 @@ fn brief(rows: &[Row], cells: &[Cell]) -> Result<String, String> {
         "A cell is won when Supdb is more than {}% ahead on average and more than {}% behind in no \
          round. The {} cells are {} different measurements, counted again for each durability, \
          configuration of the competitor and memory limit. The stores hold up to {}, on machines \
-         of {cpus} CPUs, and a commit holds {} in the loads and {} in the mixes.",
+         of {cpus} CPUs, and a commit holds {} in the loads and {} in the mixes. Mixes A to F have \
+         the proportions of [YCSB]({YCSB})'s workloads and, but where their hot keys are adjacent, \
+         its draws; {}.",
         over(),
         under(),
         count(counted(cells).count()),
         count(distinct(cells)),
         listed(&stores),
         of_a_commit(commits.load, "put"),
-        of_a_commit(commits.ycsb, "update")
+        of_a_commit(commits.mix, "update"),
+        if holds_ycsb(rows) {
+            format!(
+                "YCSB's own are counted apart, {} a commit",
+                of_a_commit(commits.ycsb, "write")
+            )
+        } else {
+            "YCSB itself commits each write, and the rows counted here hold none of it".into()
+        }
     ))
 }
 
@@ -1277,6 +1319,33 @@ mod tests {
         assert_eq!((figure(87.24), figure(9.94)), ("87".into(), "9.9".into()));
     }
 
+    /// What a held snapshot kept is said where the rows counted it, and
+    /// where they did not, that the figure is the files' growth.
+    #[test]
+    fn a_held_snapshots_bytes_are_said_as_they_were_counted() {
+        let (load, hold) = ("load", "snapshot-hold");
+        let held = |q: &'static str| {
+            bytes(&[row(&[
+                ("supdb", Durable, load, "bytes_on_disk_per_byte", LARGE, 2.0),
+                (
+                    "supdb",
+                    Durable,
+                    hold,
+                    "held_disk_bytes_per_byte",
+                    LARGE,
+                    5.0,
+                ),
+                ("supdb", Durable, hold, q, LARGE, 7.0),
+            ])])
+            .unwrap()
+        };
+        let old = held("held_memory_bytes_per_byte");
+        assert!(old.contains("| Growth of the files under a held snapshot, any size | 5.0x |"));
+        let new = held("kept_disk_bytes_per_byte");
+        assert!(new.contains("| Kept for a held snapshot, any size | 7.0x |"));
+        assert!(!new.contains("Growth"));
+    }
+
     /// The losses are said to every comparator there is, a kind lost in
     /// more than half its cells by name, one lost in half in the rest, and
     /// a kind with no words is refused.
@@ -1295,8 +1364,8 @@ mod tests {
             ("supdb", Durable, "load", tail, 100_000, 2.0),
             ("lmdb", Durable, "load", tail, 100_000, 3.0),
             ("rocksdb-tuned", Durable, "load", rate, 10_000, 50.0),
-            ("supdb-heldnoframes", Memory, "ycsbs-F", rate, 10_000, 1.0),
-            ("faster", Memory, "ycsbs-F", rate, 10_000, 3.0),
+            ("supdb-heldnoframes", Memory, "mix100s-F", rate, 10_000, 1.0),
+            ("faster", Memory, "mix100s-F", rate, 10_000, 3.0),
         ];
         let said = |ms: &[_]| losses(&cells_of(&[row(ms)]));
         assert_eq!(
@@ -1305,7 +1374,7 @@ mod tests {
              It loses more than half of these kinds:\n\n\
              - To RocksDB: none.\n\
              - To LMDB: in the ordered load, stored bytes (2 of 3).\n\
-             - To FASTER: in YCSB F, rate (1 of 1).\n\n\
+             - To FASTER: in mix F, rate (1 of 1).\n\n\
              The other 1 lost cells are of kinds it loses half of or fewer."
         );
         ms.push(("supdb", Durable, "a-new-one", rate, 10_000, 1.0));
@@ -1387,10 +1456,10 @@ mod tests {
                 ("supdb", Durable, "beside", "p50_us", 3_000_000, 1.0),
                 ("lmdb", Durable, "beside", "p50_us", 3_000_000, 5.0),
                 ("rocksdb-tuned", Durable, "beside", "p50_us", 3_000_000, 5.0),
-                ("supdb", Durable, "ycsbs-A", "ops_per_s", 10_000_000, rate),
-                ("lmdb", Durable, "ycsbs-A", "ops_per_s", 10_000_000, 100.0),
-                ("supdb", Durable, "ycsbs-B", "ops_per_s", 10_000_000, 80.0),
-                ("lmdb", Durable, "ycsbs-B", "ops_per_s", 10_000_000, 100.0),
+                ("supdb", Durable, "mix100s-A", "ops_per_s", 10_000_000, rate),
+                ("lmdb", Durable, "mix100s-A", "ops_per_s", 10_000_000, 100.0),
+                ("supdb", Durable, "ycsb1-B", "ops_per_s", 10_000_000, 80.0),
+                ("lmdb", Durable, "ycsb1-B", "ops_per_s", 10_000_000, 100.0),
                 ("supdb", Durable, "scan", "entries_per_s", 10_000_000, 9.0),
                 ("lmdb", Durable, "scan", "entries_per_s", 10_000_000, 1.0),
                 (
@@ -1419,7 +1488,7 @@ mod tests {
         let mixed = bounded
             .measurements
             .iter_mut()
-            .find(|m| m.arm == "supdb" && m.workload == "ycsbs-B");
+            .find(|m| m.arm == "supdb" && m.workload == "ycsb1-B");
         mixed.unwrap().samples[1] = 110.0;
         let (short, whole) = limited(&[free, bounded]).unwrap();
         assert_eq!(
@@ -1429,14 +1498,15 @@ mod tests {
              more on mixed rounds, and the farthest behind any of them is:\n\n\
              | Under a memory limit | RocksDB | LMDB |\n|---|---|---|\n\
              | While one thread reads and another updates | none of 1 | 1 of 2, 0.020x at 3M |\n\
-             | In YCSB's mixes | not run | 1 of 2 and 1 mixed, 0.50x at 10M |"
+             | In the mixes | not run | 1 of 1, 0.50x at 10M |\n\
+             | In YCSB's workloads | not run | 0 of 1 and 1 mixed, 0.89x at 10M |"
         );
         assert_eq!(
             whole,
             "| Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |\n\
              |---|---|---|---|---|---|\n\
              | While one thread reads and another updates, read rate | LMDB | 1 | 0 | 1 | 0.020x at 3M |\n\
-             | In YCSB A, rate | LMDB | 1 | 0 | 1 | 0.50x at 10M |\n\
+             | In mix A, rate | LMDB | 1 | 0 | 1 | 0.50x at 10M |\n\
              | In YCSB B, rate | LMDB | 0 | 1 | 1 | 0.89x at 10M |"
         );
     }
@@ -1484,12 +1554,21 @@ mod tests {
              interleaved. Under a memory limit of 1.25 GiB stores hold 3M keys, over 3 rounds \
              with each engine's round in a process of its own. Keys are sixteen digits, numbered \
              with no gap, and values are 100 bytes, 50% of them compressible. A commit holds \
-             1,000 puts in the loads and 100 updates in YCSB's mixes."
+             1,000 puts in the loads and 100 updates in the mixes."
         );
-        rows[0].commits.ycsb = 1;
+        rows[0].commits.mix = 1;
         assert!(setup(&rows).unwrap_err().contains("what a commit holds"));
-        rows[1].commits.ycsb = 1;
-        assert!(setup(&rows).unwrap().contains(" and 1 update in YCSB's"));
+        rows[1].commits.mix = 1;
+        assert!(setup(&rows)
+            .unwrap()
+            .ends_with(" and 1 update in the mixes."));
+        let of = |rows: &[Row]| brief(rows, &cells_of(rows)).unwrap();
+        assert!(of(&rows).ends_with("the rows counted here hold none of it."));
+        rows[1].measurements[0].workload = "ycsb1-A".into();
+        assert!(of(&rows).ends_with("YCSB's own are counted apart, 1 write a commit."));
+        assert!(setup(&rows)
+            .unwrap()
+            .ends_with(" in the loads, 1 update in the mixes and 1 write in YCSB's workloads."));
         rows[1].machine.cpus = 8;
         assert!(setup(&rows).unwrap_err().contains("their CPUs"));
     }

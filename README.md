@@ -34,7 +34,7 @@ The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and ma
 
 ## Results
 
-![Supdb, LMDB and RocksDB from ten thousand to a million keys: loads, point reads, scans, three YCSB mixes and the open after a crash](docs/figures/full/latest/full-overview.svg)
+![Supdb, LMDB and RocksDB from ten thousand to a million keys: loads, point reads, scans, three mixes of reads and updates and the open after a crash](docs/figures/full/latest/full-overview.svg)
 
 | Competitor | Won | Mixed win | Level | Mixed loss | Lost |
 |---|---|---|---|---|---|
@@ -42,13 +42,13 @@ The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and ma
 | [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 128 |
 | [FASTER](https://github.com/microsoft/FASTER) | 145 | 55 | 82 | 40 | 124 |
 
-A cell is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. The stores hold up to 3M keys in memory and 10M under a limit of 1 or 1.25 GiB, on machines of 4 CPUs, and a commit holds 1,000 puts in the loads and 100 updates in the mixes. [Benchmarks](bench/README.md#what-the-readme-counts) says how they are run, and every engine is [one build](bench/ARMS.md) with link-time optimization, which a program [sets for itself](docs/rust.md#building).
+A cell is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. The stores hold up to 3M keys in memory and 10M under a limit of 1 or 1.25 GiB, on machines of 4 CPUs, and a commit holds 1,000 puts in the loads and 100 updates in the mixes. Mixes A to F have the proportions of [YCSB](https://github.com/brianfrankcooper/YCSB)'s workloads and, but where their hot keys are adjacent, its draws; YCSB itself commits each write, and the rows counted here hold none of it. [Benchmarks](bench/README.md#what-the-readme-counts) says how they are run, and every engine is [one build](bench/ARMS.md) with link-time optimization, which a program [sets for itself](docs/rust.md#building).
 
 Supdb loses 398 of 2,614 cells: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. It loses more than half of these kinds:
 
-- To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, bytes kept (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
-- To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, bytes kept (12 of 12).
-- To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10), read rate (8 of 10), median read latency (7 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in YCSB F, rate (6 of 10); in the mix with adjacent hot keys, F, rate (6 of 10).
+- To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, growth of its files (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
+- To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, growth of its files (12 of 12).
+- To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10), read rate (8 of 10), median read latency (7 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in mix F, rate (6 of 10); in mix F with adjacent hot keys, rate (6 of 10).
 
 The other 169 lost cells are of kinds it loses half of or fewer.
 
@@ -63,7 +63,7 @@ Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of re
 | In the mixes with adjacent hot keys | none of 48 | none of 24 | 6 of 20 and 1 mixed, 0.49x at 3M |
 | In the ordered load | none of 16 | 2 of 8, 0.58x at 10M | none of 8 |
 | In scans after a burst of updates | 1 of 56 and 1 mixed, 0.76x at 10M | 2 of 28, 0.58x at 10M | 2 of 12 and 3 mixed, 0.58x at 10M |
-| In YCSB's mixes | none of 48 | 0 of 24 and 2 mixed, 0.86x at 3M | 9 of 20 and 1 mixed, 0.62x at 3M |
+| In the mixes | none of 48 | 0 of 24 and 2 mixed, 0.86x at 3M | 9 of 20 and 1 mixed, 0.62x at 3M |
 
 The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opens it in 248 ms, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
 
@@ -71,7 +71,7 @@ The largest store reopened after a crash holds 3M keys. With a cold cache Supdb 
 |---|---|---|---|---|---|
 | Files after the load, any size | 2.2x | 1.2x | 4.7x | 0.6x | 87x |
 | Files after the load, 1M keys and up | 2.2x | 1.1x | 1.0x | 0.6x | 2.3x |
-| Kept for a held snapshot, any size | 5.2x | 1.8x | 1.0x | not run | not run |
+| Growth of the files under a held snapshot, any size | 5.2x | 1.8x | 1.0x | not run | not run |
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
 
