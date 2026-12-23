@@ -2045,6 +2045,57 @@ fn a_sealed_log_cut_inside_its_headers_opens_and_is_begun_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same of a log file of v0.1.0's form, whose header holds no link: cut
+/// inside page 0's header behind a file with records, it is begun again after
+/// the last of those, and the commit made there opens at the next open. The
+/// store is the one v0.1.0 made (`tests/data/v0.1.0/files-cipher`), with the
+/// file its next rotation would begin beside its own.
+#[test]
+fn a_sealed_log_of_the_old_form_cut_inside_its_headers_is_begun_again() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v0.1.0/files-cipher/store");
+    let dir = common::scratch_name("torn-old-header");
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(&fixture).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+    }
+    let opts = || Options {
+        encryption: Encryption::Cipher(StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7)),
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let found = snapshot(&dir);
+    // The store's key, from the marker its first open writes anew.
+    drop(Db::open(&dir, opts()).unwrap());
+    let store = Gcm::new(&store_key_of(&dir, &Gcm::new(&[7; 32])));
+    let before = std::fs::read(fixture.join("wal-00000002")).unwrap();
+    let kind = before[7];
+    assert!(before.starts_with(b"SUPDBWE"), "premise: v0.1.0's form");
+    assert!(before.len() > 92, "premise: records behind both headers");
+    // The header v0.1.0 wrote: the name, the kind, the id and the wrapped
+    // key; and page 0's 16 bytes behind its 76.
+    let id = 3u64.to_le_bytes();
+    let bound = [&b"log\0"[..], &id, &[kind]].concat();
+    let wrap = supdb::crypt::KeyWrap::wrap(&store, &[9; 32], &bound).unwrap();
+    let whole = [&before[..8], &id, &wrap, &before[76..92]].concat();
+    assert_eq!(whole.len(), 92);
+    for cut in [75, 76, 77, 91] {
+        restore(&dir, &found);
+        std::fs::write(dir.join("wal-00000003"), &whole[..cut]).unwrap();
+        let mut db = Db::open(&dir, opts()).unwrap();
+        db.append(b"after", b"x");
+        db.commit().unwrap();
+        drop(db);
+        let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        assert_eq!(db.count(b"after").unwrap(), 1, "cut {cut}: reopened");
+        drop(db);
+        let log = std::fs::read(dir.join("wal-00000003")).unwrap();
+        assert!(log.starts_with(b"SUPDBWF"), "cut {cut}: begun again there");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store under a cipher recycles its log's files (`Options::recycle_wal`):
 /// a file a durable segment has retired is kept under a spare's name and
 /// renamed to be the next log, written in place over its last life's
