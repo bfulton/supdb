@@ -2011,6 +2011,48 @@ fn the_pages_a_failed_sync_lost_read_as_the_device_holds_them_once_given_back() 
     }
 }
 
+/// An ask for a range gives back the lost pages of that range and touches no
+/// other: what another thread wrote beside it meanwhile stands.
+#[test]
+fn an_ask_for_a_range_lays_back_the_lost_pages_of_it_alone() {
+    use std::os::unix::fs::FileExt;
+    let d = scratch("lost-range");
+    std::fs::create_dir_all(&d).unwrap();
+    let s = cutfs::watch(&[&d]);
+    let p = d.join("file");
+    let f = std::fs::File::create(&p).unwrap();
+    f.write_all_at(&[1; 4 * 4096], 0).unwrap();
+    f.sync_all().unwrap();
+    f.write_all_at(&[2; 3 * 4096], 0).unwrap();
+    let mut armed = true;
+    s.fault(Box::new(move |w: &str, _: &Path| {
+        (w == "fdatasync" && std::mem::take(&mut armed)).then_some(libc::EIO)
+    }));
+    f.sync_data().expect_err("the device's error");
+    let ask = |at: i64, len: i64| {
+        // SAFETY: an advice on an open file.
+        let rc = unsafe {
+            use std::os::fd::AsRawFd;
+            libc::posix_fadvise(f.as_raw_fd(), at, len, libc::POSIX_FADV_DONTNEED)
+        };
+        assert_eq!(rc, 0);
+        let b = std::fs::read(&p).unwrap();
+        [0, 1, 2, 3].map(|i| b[i * 4096])
+    };
+    f.write_all_at(&[3; 4096], 3 * 4096).unwrap();
+    assert_eq!(ask(4096, 4096), [2, 1, 2, 3], "the page asked for");
+    assert_eq!(ask(0, 0), [1, 1, 1, 3], "and the rest, to the file's end");
+    f.write_all_at(&[2; 4096], 0).unwrap();
+    f.sync_data().unwrap();
+    assert_eq!(
+        ask(0, 0),
+        [2, 1, 1, 3],
+        "written again, with the bytes lost"
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// An open after a failed sync, with no reboot between, takes nothing as
 /// durable for having read it: what the page cache holds of the write the
 /// device refused reads back clean, an fdatasync answers `Ok` over it, and a

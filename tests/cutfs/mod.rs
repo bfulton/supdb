@@ -1570,6 +1570,21 @@ pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
 }
 
 /// # Safety
+/// libc's `fstatfs`: a watched file stands on a device, whatever the
+/// filesystem the test's directory is on.
+#[no_mangle]
+pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
+    // SAFETY: the system call of the function's own contract.
+    let rc = unsafe { libc::syscall(libc::SYS_fstatfs, fd, st) } as c_int;
+    let watched = || enter(|| find(&fd_path(fd)?)).flatten().is_some();
+    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 && watched() {
+        // SAFETY: the caller's buffer, which the call filled.
+        unsafe { (*st).f_type = libc::EXT4_SUPER_MAGIC };
+    }
+    rc
+}
+
+/// # Safety
 /// libc's `syncfs`: a sync of the directory it is asked through, and of
 /// nothing else here, which is less than the call promises.
 #[no_mangle]
@@ -1688,7 +1703,8 @@ fn written_again(fd: c_int, at: usize, n: usize) {
 
 /// # Safety
 /// libc's `posix_fadvise`: an ask for a file's pages (`DONTNEED`) is a step,
-/// and gives a file a failed sync lost pages of the device's bytes there.
+/// and gives a file a failed sync lost pages of the device's bytes there, of
+/// the whole pages of the range.
 #[no_mangle]
 pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_int) -> c_int {
     // SAFETY: the system call of the function's own contract.
@@ -1706,17 +1722,28 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
         if s.keeps {
             return Some(true);
         }
-        if let Some((_, synced, lost)) = s.lossy.get(&id) {
+        if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
             let now = own_read_fd("an ask for its pages", fd);
             let device = past_loss(synced, lost, now.clone(), false);
-            if device != now {
-                // In place and never cut first: the store may have it mapped.
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(format!("/proc/self/fd/{fd}"))
-                    .and_then(|f| std::os::unix::fs::FileExt::write_all_at(&f, &device, 0))
-                    .expect("cutfs: the device's bytes laid back");
-                s.lossy.remove(&id);
+            // The lost pages of the range alone, each where it lies: another
+            // thread may be writing the file's others, or have it mapped.
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/self/fd/{fd}"))
+                .expect("cutfs: the file opened to lay the device's bytes back");
+            let end = if len == 0 { i64::MAX } else { at + len };
+            for i in (0..now.len()).step_by(4096) {
+                let page = i..(i + 4096).min(now.len());
+                let asked = i as i64 >= at && page.end as i64 <= end.max(at);
+                if asked && device[page.clone()] != now[page.clone()] {
+                    std::os::unix::fs::FileExt::write_all_at(&f, &device[page.clone()], i as u64)
+                        .expect("cutfs: the device's bytes laid back");
+                    // Nothing of it is in the cache alone from here.
+                    if lost.len() < page.end {
+                        lost.resize(page.end, 0);
+                    }
+                    lost[page.clone()].copy_from_slice(&device[page]);
+                }
             }
         }
         Some(false)
