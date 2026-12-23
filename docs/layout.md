@@ -435,7 +435,7 @@ A segment (`seg-`, `par-` and `pcs-` files, and a finished run) is one file:
 | Block table | `blk_off` | `16 + 96·nblocks` |
 | End of file | superblock field 12 | |
 
-Every segment a store writes has this order, called *records first*. Section 6.13 gives the other shapes a reader accepts.
+Every segment a store writes has this order, called *records first*, but for a store opened with `Options::inline_bytes` at 0, whose segments are blocks first. Section 6.13 gives that shape and the others a reader accepts.
 
 ### 6.1 Superblock page
 
@@ -467,7 +467,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 48 | 8 | u64 | 6 `blk_off` | Block table offset, a multiple of 8 | Used. |
 | 56 | 8 | u64 | 7 `blk_stored` | `16 + 96·nblocks` | Used. |
 | 64 | 8 | u64 | 8 `blk_uncompressed` | = field 7 | Must equal field 7. |
-| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. Bits 8-15: the chunk size of the file's chunked blocks (section 6.11) as a power of two, 9 to 16, and 0 for 4096; 12 is not written. 0 in a store. | Any other bit set, or a chunk size the reader does not know: the segment is refused. |
+| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. Bits 8-15: the chunk size of the file's chunked blocks (section 6.11) as a power of two, 9 to 16, and 0 for 4096; 12 is not written. 0 with the default `Options::segment`. | Any other bit set, or a chunk size the reader does not know: the segment is refused. |
 | 80 | 8 | u64 | 10 | 0 | Ignored. |
 | 88 | 8 | u64 | 11 | 0 | Ignored. |
 | 96 | 8 | u64 | 12 `high_water` | File length | A file shorter than this is refused. |
@@ -603,7 +603,7 @@ Every record starts:
 
 If bit 15 of `n` is set and `n` is not exactly `0x8000`, the record is malformed.
 
-**Compact form** (`n == 0x8000`). One run, inline, shorter than 16384 bytes. A record whose one run is inline and under 16384 bytes takes this form.
+**Compact form** (`n == 0x8000`). One run, inline, shorter than 16384 bytes. A record whose one run is inline and under 16384 bytes takes this form, unless `SegmentOptions::compact_records` is off.
 
 | Position | Size | Type | Field |
 |---|---|---|---|
@@ -752,9 +752,9 @@ Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of 
 
 The table carries no checksum of its own.
 
-### 6.13 Shapes a store does not write
+### 6.13 Shapes a store does not write by default
 
-A reader that addresses every region by its offset also reads these shapes. A store writes none of them.
+A reader that addresses every region by its offset also reads these shapes. A store with the default `Options::inline_bytes` writes none of them.
 
 | Shape | Layout |
 |---|---|

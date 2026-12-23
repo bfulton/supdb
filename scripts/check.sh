@@ -510,6 +510,8 @@ for g in $groups; do
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
         --test cipher --test cipher_fds --test crypt --test dirkey
+      # docs/encryption.md's examples, which need the feature.
+      cargo test --profile checked --features cipher --doc
       cipher_ran modes ""
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --test db --test zpages

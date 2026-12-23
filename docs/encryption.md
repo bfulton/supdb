@@ -20,20 +20,23 @@ other way.
 
 A segment published encrypted, and read at the plain file's speed:
 
-```rust
-use supdb::crypt::{self, EncryptOptions, Encrypted};
+```rust,no_run
+use supdb::crypt::{self, Aead, EncryptOptions, Encrypted};
 use supdb::{Blob, MmapBytes};
 
-// `key` is your cipher behind `supdb::crypt::Aead`: supdb ships none.
-// `examples/crypt.rs` is the adapter for AES-256-GCM.
-let mut out = std::fs::File::create("./day.sup.enc")?;
-// Safety: neither file is cut short or written while it is mapped.
-let plain = unsafe { MmapBytes::open(path) }?;
-crypt::encrypt(&plain, &mut out, &key, &EncryptOptions::default())?;
+fn publish(path: &std::path::Path, key: impl Aead) -> supdb::Result<()> {
+    // `key` is your cipher behind `supdb::crypt::Aead`: supdb ships none.
+    // `examples/crypt.rs` is the adapter for AES-256-GCM.
+    let mut out = std::fs::File::create("./day.sup.enc")?;
+    // Safety: neither file is cut short or written while it is mapped.
+    let plain = unsafe { MmapBytes::open(path) }?;
+    crypt::encrypt(&plain, &mut out, &key, &EncryptOptions::default())?;
 
-let stored = unsafe { MmapBytes::open(std::path::Path::new("./day.sup.enc")) }?;
-let seg = Blob::open(Encrypted::open(stored, key)?)?;   // a wrong key fails here
-seg.read_all(b"term", |v| { /* a borrow, as from the plain file */ })?;
+    let stored = unsafe { MmapBytes::open(std::path::Path::new("./day.sup.enc")) }?;
+    let seg = Blob::open(Encrypted::open(stored, key)?)?;   // a wrong key fails here
+    seg.read_all(b"term", |v| { /* a borrow, as from the plain file */ })?;
+    Ok(())
+}
 ```
 
 A reader decrypts each part of the file once, the first time a read touches
@@ -66,14 +69,16 @@ docs have the layout and how many files one key should be used for.
 
 ### Under the kernel's encryption
 
-```rust
+```rust,no_run
 use supdb::{Db, DirKey, Encryption, Options};
 
-let opts = Options {
-    encryption: Encryption::Kernel(DirKey::new(key_bytes)),   // 32 bytes, yours to keep
-    ..Options::default()
-};
-let mut db = Db::create(std::path::Path::new("./store"), opts)?;
+fn create(key_bytes: [u8; 32]) -> supdb::Result<Db> {
+    let opts = Options {
+        encryption: Encryption::Kernel(DirKey::new(key_bytes)),   // 32 bytes, yours to keep
+        ..Options::default()
+    };
+    Db::create(std::path::Path::new("./store"), opts)
+}
 ```
 
 The kernel encrypts the store's directory (Linux's file encryption): every
@@ -97,20 +102,26 @@ It needs the crate's `cipher` feature:
 supdb = { git = "https://github.com/bfulton/supdb", features = ["cipher"] }
 ```
 
-```rust
+```rust,no_run
+use supdb::crypt::Aead;
 use supdb::{Db, Encryption, Options, StoreCipher};
 
-// `Gcm` is your cipher behind `supdb::crypt::Aead`, as for an envelope:
-// once under your key, and as the constructor of one from a key the store
-// draws. `cache_bytes` is the plaintext the store may hold in memory.
-let cipher = StoreCipher::new(Gcm::new(&my_key), Gcm::new)
-    .key_id(1)
-    .cache_bytes(4 << 30);
-let opts = Options {
-    encryption: Encryption::Cipher(cipher),
-    ..Options::default()
-};
-let mut db = Db::create(std::path::Path::new("./store"), opts)?;
+fn create<A>(my_key: [u8; 32], gcm: fn(&[u8; 32]) -> A) -> supdb::Result<Db>
+where
+    A: Aead + Send + Sync + 'static,
+{
+    // `gcm` makes your cipher from a key, as for an envelope: called here with
+    // your key, and by the store with each key it draws. `cache_bytes` is the
+    // plaintext the store may hold in memory.
+    let cipher = StoreCipher::new(gcm(&my_key), gcm)
+        .key_id(1)
+        .cache_bytes(4 << 30);
+    let opts = Options {
+        encryption: Encryption::Cipher(cipher),
+        ..Options::default()
+    };
+    Db::create(std::path::Path::new("./store"), opts)
+}
 ```
 
 Everything the store writes to its directory is sealed and authenticated:
@@ -119,7 +130,9 @@ segment's name in the clear would carry the first bytes of keys, so a
 segment, its ordered index and its form file go under a token instead. The
 log, the manifest's slots, the lock and the marker (`supdb.cipher`) keep
 their names, so a listing shows how many files there are, their sizes and
-how far the log has rotated.
+how far the log has rotated. The log's page headers show the sequences that
+were durable, its records the size of each commit, and the marker the
+store's id and the `key_id`.
 
 **Keys.** Your cipher wraps one key, the store's own, at `create` and
 unwraps it at each `open`, so your key can be slow to reach or kept
@@ -177,52 +190,28 @@ as any store's are.
 
 #### What a change to the directory does
 
-A file's bytes are checked where they are decrypted. What a change to the
-directory made without the key does, each held by the test named
-(`tests/cipher.rs`, or the `vault` module's own):
+A file's bytes are checked where they are decrypted. This is what a change made
+to the directory without the key does. A refused `open` leaves the directory as
+found. `tests/cipher.rs` and the `vault` module's tests hold each row.
 
-- a byte changed in the marker: the `open` is refused
-  (`the_marker_refuses_what_is_not_the_store`);
-- a byte changed in a segment or its ordered index: the read that first
-  wants it answers with an error, and so does every read and every write
-  after it; one
-  changed in a form file takes that form out of service and the store reads
-  the segment instead (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
-  `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store`);
-- a segment's ordered index, or another segment's envelope, put under a
-  segment's name: its first chunk fails its check; a segment put under its
-  index's name fails there, and the index is made again from the segment
-  (`a_file_in_another_kinds_place_fails_its_check`);
-- a byte changed in the newer manifest slot: the `open` takes the older
-  slot, as after a torn write, and opens as the state it names, or is
-  refused where the log no longer reaches back to it
-  (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
-- a byte changed in a log record: the `open` is refused where a page's
-  header names the commit, and otherwise -- the last commit synced -- the
-  log ends before that record, as at a torn write, and the store opens as
-  a state it acknowledged, or, under a mark past it, is refused
-  (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
-  `a_changed_byte_is_refused_or_is_where_the_log_ends`);
-- a byte changed in a log file's header: the `open` is refused, the
-  directory as found; a header the store wrote for another file, which a
-  crash at a rotation leaves, reads as a log with nothing in it
-  (`a_changed_byte_in_a_logs_header_is_refused`,
-  `a_loose_log_chained_in_place_opens_either_side_of_the_write`);
-- a log file put back from a history the store left behind after a cut of
-  it, where a later log file holds records at the sequences it holds past
-  the manifest: the `open` is refused, the directory as found
-  (`a_retired_log_put_back_from_another_history_is_refused`);
-- a log file put back from such a history where nothing after it holds
-  its sequences: each log file's header holds the tag of the last record
-  sealed before it, bound to its key, and a slot names that of the log
-  file it hands on to, so the `open` is refused
-  (`a_log_file_from_another_history_after_a_cut_is_refused`,
-  `a_log_file_from_another_history_behind_its_own_is_refused`);
-- with a mark you hold (below), another store under the same key put in
-  this one's place, and the store taken back to a copy from before the
-  mark, or its log cut at a record's end past it: the `open` is refused,
-  the directory as found
-  (`a_store_behind_the_mark_or_another_store_is_refused`).
+| What is changed | What the store does |
+|---|---|
+| a byte of the marker | the `open` is refused |
+| a byte of a segment's envelope header | the `open` is refused |
+| a byte of a segment's or ordered index's chunk | the read that first wants it is an error, and so is every read and write after it; where the `open` itself reads an index's chunk, the index is made again from the segment |
+| a byte of a form file | the form goes out of service, and reads go to the segment |
+| an index, or another segment, put under a segment's name | its first chunk fails its check |
+| a segment put under its index's name | the check fails, and the index is made again |
+| a byte of the newer manifest slot | the `open` takes the older slot, as after a torn write, or is refused where the log no longer reaches back to it |
+| a slot's version byte, raised | the `open` is refused, as of a newer release's store |
+| a byte of a log record that a page's header names as durable | the `open` is refused |
+| a byte of a later log record | the log ends before it, as at a torn write, or the `open` is refused where a mark names more |
+| a byte of a log file's header | the `open` is refused |
+| a log file from a history the store left behind | the `open` is refused: each log file's header holds the tag of the last record before it, and a slot that of the file it hands on to |
+| the store replaced by another under the same key, or taken back to before a mark you hold | the `open` is refused |
+
+A log header the store wrote for another file, which a crash at a rotation
+leaves, reads as a log with nothing in it.
 
 #### A mark you hold
 

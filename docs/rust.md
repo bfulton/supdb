@@ -15,43 +15,55 @@ reader alone.
 refuses any other. `Db::open` opens a store and refuses a directory that
 holds none.
 
-```rust
+```rust,no_run
 use supdb::{Db, Options};
 
-let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
+fn write() -> supdb::Result<()> {
+    let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
 
-db.append(b"user:42", b"logged in");
-db.append(b"user:42", b"opened report");
-db.put(b"config", b"v2");            // replaces every value of the key
-db.commit()?;                        // the durability point: Err is none of the batch
+    db.append(b"user:42", b"logged in");
+    db.append(b"user:42", b"opened report");
+    db.put(b"config", b"v2");            // replaces every value of the key
+    db.commit()?;                        // the durability point
 
-db.append(b"user:42", b"mistyped");
-db.rollback()?;                      // drop what is staged
+    db.append(b"user:42", b"mistyped");
+    db.rollback()?;                      // drop what is staged
 
-let mut tx = db.begin();             // atomic: all of it or none of it
-tx.append(b"user:42", b"logged out");
-tx.delete(b"config");
-tx.commit()?;                        // or tx.abort()
+    let mut tx = db.begin();             // atomic: all of it or none of it
+    tx.append(b"user:42", b"logged out");
+    tx.delete(b"config");
+    tx.commit()?;                        // or tx.abort()
 
-db.put_if(b"config", None, b"v3")?;  // only where the newest value is the one named
-db.close()?;
+    db.put_if(b"config", None, b"v3")?;  // only where the newest value is the one named
+    db.close()?;
+    Ok(())
+}
 ```
 
 A key is up to 65,535 bytes and orders by its bytes. A key's values keep the
 order they were appended in.
 
+A write is staged until the next commit, and `sync`, `flush` and `close` each
+commit what is staged before they do anything else. Only `rollback`, or a
+crash, drops it.
+
 ## Reads
 
-```rust
-db.read_all(b"user:42", |v| println!("{}", String::from_utf8_lossy(v)))?;
-let n = db.count(b"user:42")?;       // a lookup, not a read
+```rust,no_run
+use supdb::Db;
 
-db.scan(b"user:", 100, |key, value| { /* from a key on, in key order */ })?;
-db.scan_range(b"user:1", b"user:5", 100, |key, value| { /* below an end */ })?;
-db.scan_prefix(b"user:", 100, |key, value| { /* one prefix */ })?;
+fn read(db: &Db) -> supdb::Result<()> {
+    db.read_all(b"user:42", |v| println!("{}", String::from_utf8_lossy(v)))?;
+    let n = db.count(b"user:42")?;       // a lookup, not a read
 
-let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
-// page.next: where the next page starts; None once a page comes back short
+    db.scan(b"user:", 100, |key, value| { /* from a key on, in key order */ })?;
+    db.scan_range(b"user:1", b"user:5", 100, |key, value| { /* below an end */ })?;
+    db.scan_prefix(b"user:", 100, |key, value| { /* one prefix */ })?;
+
+    let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
+    // page.next: where the next page starts; None once a page comes back short
+    Ok(())
+}
 ```
 
 A read lends each value where it lies, for the length of the callback. The
@@ -63,8 +75,8 @@ long it is, and it returns the number of keys it handed over.
 ### Commits
 
 - A durable commit is one log append and one `fdatasync`: the WAL's, or, for
-  keys that arrive above the store's greatest, by `append` or by `put`, the
-  segment they are written into. Batches are atomic, and `Txn` builds one.
+  keys that arrive above the store's greatest while the live table is empty,
+  by `append` or by `put`, the segment they are written into. Batches are atomic, and `Txn` builds one.
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it. `rollback` drops what is
@@ -89,30 +101,20 @@ long it is, and it returns the number of keys it handed over.
 
 ### Damage
 
-- The log is laid in 4096-byte pages, each beginning with a header that
-  names the commits a sync had made durable when it was written; the page
-  a commit begins in is given a new one at each commit. Damage to a commit
-  a header names is refused at the `open`, the directory as found, and so
-  is the log cut short of a commit a header it keeps names. Damage to the
-  last commit synced, which no header names yet, reads as the log's end, as
-  a torn write does, and so does a cut that takes the headers naming what
-  it took.
-- Every data block and every piece of the key index is checksummed: a damaged
-  key index fails the open, and a damaged block fails the read that reaches
-  it, rather than answering wrongly.
+- Damage to a commit that a later write to the log knew was durable is refused
+  at the `open`, with the directory as found. Damage among the commits of the
+  last sync reads as the log's end, as a torn write does.
+- A store's data blocks and key index are checksummed: a damaged key index fails
+  the open, and a damaged block fails the read that reaches it.
 
-### Keys
-
-- Every hash of a key is keyed: each live table draws a seed when it is made,
-  and each segment carries the seed its index was built under, the sealed
-  table's or one its merge drew. A key's slot is nobody's to compute until
-  its keys are all in, so keys chosen to share one cost what random keys do.
+[The design](design.md#crashes) says how.
 
 ### Format versions
 
 A store records its format version in its manifest: 4 for a
 store of files and 5 for a store kept in one file (`supdb::STORE_FORMAT`).
-[`docs/layout.md`](layout.md) gives every file of both to the byte.
+[`docs/layout.md`](layout.md) gives every file of both, in the clear, to the
+byte.
 This release also opens a store of version 2, which v0.1.0 wrote, or 3, a
 v0.1.0 store kept in one file, and rewrites both of its manifest slots in
 this release's version at open, so a release before this one then refuses
@@ -168,22 +170,26 @@ Readers on other threads, beside the writer, with no lock between them: a
 `Reader` has the read API, reads whatever the writer has committed, and
 holds a snapshot when asked to.
 
-```rust
+```rust,no_run
 use supdb::{Db, Isolation, Options};
 
-let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
-let reader = db.reader()?;           // one per thread; `Send`, not `Sync`
-let t = std::thread::spawn(move || {
-    let mut n = 0;
-    reader.read_all(b"user:42", |_v| n += 1).unwrap();   // every commit before it
-    reader.snapshot();               // the store as of now, until `release`
-    reader.scan(b"user:", 100, |_k, _v| {}).unwrap();
-    reader.release();
-    reader.set_isolation(Isolation::Dirty);   // the writer's staged batch too
-    n
-});
-db.append(b"user:42", b"logged in");
-db.commit()?;                        // the reader sees this from here on
+fn beside() -> supdb::Result<()> {
+    let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
+    let reader = db.reader()?;           // one per thread; `Send`, not `Sync`
+    let t = std::thread::spawn(move || {
+        let mut n = 0;
+        reader.read_all(b"user:42", |_v| n += 1).unwrap();   // every commit before it
+        reader.snapshot();               // the store as of now, until `release`
+        reader.scan(b"user:", 100, |_k, _v| {}).unwrap();
+        reader.release();
+        reader.set_isolation(Isolation::Dirty);   // the writer's staged batch too
+        n
+    });
+    db.append(b"user:42", b"logged in");
+    db.commit()?;                    // the reader sees this from here on
+    t.join().unwrap();
+    Ok(())
+}
 ```
 
 ## Checkpoints
@@ -191,13 +197,19 @@ db.commit()?;                        // the reader sees this from here on
 A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
 the store's filesystem, so it costs a flush and takes no space until the
-live store's merges retire what the two share; elsewhere they are copied.
+live store's merges retire what the two share; elsewhere, and from a store
+kept in one file, they are copied.
 A checkpoint is of a store in the clear: under either encryption it is
 refused.
 
-```rust
-db.checkpoint(std::path::Path::new("./store-backup"))?;
-let backup = Db::open(std::path::Path::new("./store-backup"), Options::default())?;
+```rust,no_run
+use supdb::{Db, Options};
+
+fn back_up(db: &mut Db) -> supdb::Result<()> {
+    db.checkpoint(std::path::Path::new("./store-backup"))?;
+    let backup = Db::open(std::path::Path::new("./store-backup"), Options::default())?;
+    Ok(())
+}
 ```
 
 ## A write-once segment
@@ -205,35 +217,34 @@ let backup = Db::open(std::path::Path::new("./store-backup"), Options::default()
 A write-once segment: sorted input in, one immutable file out, read by the
 same reader the store uses.
 
-```rust
+```rust,no_run
 use supdb::{Blob, MmapBytes, SegmentOptions, SegmentWriter};
 
-let path = std::path::Path::new("./day.sup");
-let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
-for (key, values) in sorted_input {   // keys in byte order
-    w.begin(key)?;
-    for v in values { w.value(v); }
-    w.end()?;
-}
-w.finish(1)?;
+fn publish(sorted_input: &[(&[u8], &[&[u8]])]) -> supdb::Result<()> {
+    let path = std::path::Path::new("./day.sup");
+    let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
+    for (key, values) in sorted_input {   // keys in byte order
+        w.begin(key)?;
+        for v in *values { w.value(v); }
+        w.end()?;
+    }
+    w.finish(1)?;
 
-// Safety: nothing cuts the file short or writes it while it is mapped.
-let seg = Blob::open(unsafe { MmapBytes::open(path) }?)?;
-seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
+    // Safety: nothing cuts the file short or writes it while it is mapped.
+    let seg = Blob::open(unsafe { MmapBytes::open(path) }?)?;
+    seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
+    Ok(())
+}
 ```
 
 `finish` syncs the file's bytes. The directory entry is the caller's to make
 durable, by an fsync of the directory.
 
-A segment's head reserve is what lets a reader's first probe cover the index
-without a second round trip, and it has to be sized before the first key is
-written. `supdb::reserve` computes it rather than guessing, so a small segment
-does not carry a large one's worth of zeroes. With the whole input in hand,
-`SegmentWriter::write_sorted` does it for you. Without: run the lengths through
-`reserve::Planner`, which holds aggregates rather than records, then stream
-through `SegmentWriter::create_with(path, opts, write, reserve)`, which takes
-the per-file settings -- compression, inline runs, sync spreading -- and the
-reserve together, since all of them must be set before the first key.
+A segment read over a network can carry copies of its index's small regions at
+its head, so that it opens in one round trip. That room is sized before the
+first key: `SegmentWriter::write_sorted` does it where the whole input is in
+hand, and `supdb::reserve::Planner` computes it for a stream, for
+`SegmentWriter::create_with`.
 
 The same segment reads in a browser, over ranged HTTP from a Web Worker:
 see [the browser reader](../web/README.md).

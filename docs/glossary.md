@@ -66,7 +66,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **superblock.** A segment's first 4,096 bytes: a header, written twice,
   and an extension that says where every region lies (`format::SUPER`).
 - **records first.** The order of a segment a store writes: superblock, key
-  section, blocks, block table (`Layout::RecordsFirst`).
+  section, blocks, block table (`Layout::RecordsFirst`). With
+  `Options::inline_bytes` at 0 the blocks come first (`Layout::BlocksFirst`).
 - **magic.** The bytes at the head of a file that say what it is and at
   which version (`format::MAGIC`).
 - **key section.** The index: header, records, fence, directory, hash table
@@ -173,7 +174,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   `Reader::scan_page`).
 - **torn.** Cut short by a crash. A *torn tail* is a last batch whose check
   fails, where replay stops. A torn manifest slot is passed over for the
-  other (`Sealed::Torn`).
+  other (`manifest_read_all`).
 - **sync policy.** When a commit syncs: at every commit, at every n-th, or
   only when asked (`SyncPolicy`).
 - **rotation.** The live log file swapped for the next one, by size
@@ -399,6 +400,10 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **room.** (1) The memory the process may still use, as the platform
   reports it (`pager::Room`). (2) In a one-file store, free space a writer
   is given (`One::expect`).
+- **nonce.** The number a cipher takes beside the key, which must never repeat
+  under one key (`crypt::Aead`).
+- **token.** The random name a file of a store under a cipher goes by in the
+  directory, bound into its envelope (`vault::disk_name`).
 - **budget.** A bound in bytes on what one owner may hold
   (`StoreCipher::cache_bytes`, `Options::scan_cache_bytes`).
 - **door.** The rule that every file, mapping, advice, sync and `/proc` read
@@ -447,6 +452,18 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
   (`bench/src/engines.rs`).
 - **ladder, rung.** The store sizes a run measures, and one of them.
 - **scale.** Which ladder: `quick`, `full`, or `ooc`, under a memory bound.
+- **bounded row.** A row of the `ooc` scale: each pass runs in a memory cgroup
+  of a given size.
+- **duet.** The engine with a change timed beside the engine without it, two
+  builds run by turns. It gates a merge (`scripts/check.sh perf`).
+- **burst.** A run of updates that the scan passes of the lag sweep follow: one
+  percent of the keys, ten, or all of them.
+- **lag sweep.** The `scan-lag` workload: each burst, timed beside the scans
+  after it.
+- **drain.** The work a `sync` or `flush` finishes before it answers: the
+  run's close, the seals and their landings (`Db::flush_drain`).
+- **refault.** A page the kernel reclaimed under memory pressure and had to
+  read back.
 - **rep.** One repetition of the arms at a rung.
 - **row.** One run's file of raw samples, under `bench/runs/`
   (`bench/src/row.rs`). To *bank* one is to commit it.
