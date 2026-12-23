@@ -72,7 +72,9 @@ trap 'rm -rf "$copy"' EXIT
 trap 'exit 130' INT TERM
 export RUSTFLAGS="-Zsanitizer=thread -Cforce-frame-pointers=yes --cfg supdb_tsan"
 export RUSTDOCFLAGS="-Zsanitizer=thread"
-export TSAN_OPTIONS="halt_on_error=0 report_signal_unsafe=0 second_deadlock_stack=1 report_thread_leaks=0 allocator_may_return_null=1"
+# A child forked beside threads may start its own (tests/lock.rs opens a
+# store in one): at its default the runtime ends such a child there.
+export TSAN_OPTIONS="die_after_fork=0 halt_on_error=0 report_signal_unsafe=0 second_deadlock_stack=1 report_thread_leaks=0 allocator_may_return_null=1"
 unset RUSTUP_TOOLCHAIN
 
 # run NAME SELECT [FILTER...]: one target's tests under the sanitizer in the
