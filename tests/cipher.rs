@@ -2918,7 +2918,9 @@ fn a_stride_build_holds_its_cache_and_not_its_partition() {
 #[test]
 fn a_stated_memory_holds_every_owner_together() {
     let _quiet = one_at_a_time();
-    const STATED: u64 = 80 << 20;
+    // Three tables of four blocks, four megabytes each, and their slabs come
+    // under what the full caches leave: a table's last block passes its part.
+    const STATED: u64 = 84 << 20;
     const KEYS: u32 = 120_000;
     for cipher in [false, true] {
         let what = if cipher { "cipher" } else { "clear" };
@@ -2984,6 +2986,54 @@ fn a_stated_memory_holds_every_owner_together() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A load that reads nothing has the whole room for its tables: the parts of
+/// a memory stated that the block caches and the memos may fill cost it no
+/// seal while nothing has filled them. Counted against the same load of a
+/// store that has neither.
+#[test]
+fn a_load_seals_no_smaller_for_the_caches_nothing_fills() {
+    let _quiet = one_at_a_time();
+    let load = |caches: bool| -> u64 {
+        let dir = common::scratch_name(&format!("unread-{caches}"));
+        let o = Options {
+            memory_budget: Some(64 << 20),
+            sync: supdb::SyncPolicy::EveryN(u32::MAX),
+            scan_block_cache: caches,
+            zpages_memo: caches,
+            encryption: Encryption::Cipher(cipher(55)),
+            ..base()
+        };
+        let mut db = Db::create(&dir, o).unwrap();
+        let mut x = 0x0B17u64;
+        let mut value = [0u8; 100];
+        for i in 0..900_000u64 {
+            for b in value.chunks_mut(4) {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                b.copy_from_slice(&((x >> 32) as u32).to_le_bytes());
+            }
+            let k = i * 2_654_435_761 % 900_000;
+            db.put(format!("key-{k:012}").as_bytes(), &value);
+            if i % 500 == 499 {
+                db.commit().unwrap();
+            }
+        }
+        let own: BTreeMap<_, _> = db.own_bytes().into_iter().collect();
+        let blocks = own["writer's blocks"] + own["handles' blocks"] + own["handles' memos"];
+        assert_eq!(blocks, 0, "nothing read: {own:?}");
+        let sealed = db.seal_waits().seal_sorts;
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        sealed
+    };
+    let (with, without) = (load(true), load(false));
+    println!("seals: {with} with the caches, {without} without");
+    assert!(
+        without >= 10,
+        "{without} seals: the memory binds the tables"
+    );
+    assert!(with <= without + without / 4, "{with} against {without}");
 }
 
 /// The memory a caller states (`Options::memory_budget`) is the plaintext

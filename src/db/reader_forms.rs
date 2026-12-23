@@ -3244,7 +3244,37 @@ impl Reader {
         if own < self.fs().auto_own.get() {
             self.auto_shrunk(own);
         }
+        let own = match self.opts.memory_budget {
+            Some(_) => self.granted(own),
+            None => own,
+        };
         own.max(self.fs().auto_grown.get())
+    }
+
+    /// Of the store's own budget `own`, what a stated memory grants this
+    /// handle's cache, the writer's or the callers' together
+    /// (`StoreBytes::grant`): asked for again where the cache comes near it
+    /// and somebody has not taken what is left. Never nothing, which would
+    /// read as no budget.
+    #[cold]
+    #[inline(never)]
+    fn granted(&self, own: usize) -> usize {
+        let bytes = self.shared.own();
+        let (held, grant) = if self.counted {
+            (&bytes.handles, &bytes.cache_grants[1])
+        } else {
+            (&bytes.writers, &bytes.cache_grants[0])
+        };
+        let grant = || grant.load(AtomicOrdering::Relaxed);
+        let near = held.load(AtomicOrdering::Relaxed) + bytes.cache_seed() as usize > grant();
+        if own > 0 && near && grant() < own {
+            let left = self.shared.budget(&self.opts).map_or(0, |b| b.budget);
+            if left >= bytes.cache_seed() {
+                let st = self.state();
+                room_regrant(&self.opts, &self.shared, &st.mem, &st.segs);
+            }
+        }
+        own.min(grant().max(1))
     }
 
     /// A caller's handle's share of `budget`: what the other callers'
@@ -3330,7 +3360,7 @@ impl Reader {
             0 => self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed),
             given => given,
         };
-        !self.counted && self.fs().cache_bytes.get() <= own
+        !self.counted && self.fs().cache_bytes.get() <= own && self.opts.memory_budget.is_none()
     }
 
     /// The store's own budget is under what this handle's grew from, the

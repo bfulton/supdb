@@ -297,7 +297,9 @@ pub struct Options {
     /// for the file pages. A handle opened once the sixteenth is taken
     /// keeps no group, and decodes one at each read.
     ///
-    /// Three things may pass it. What no owner counts, which a twentieth is
+    /// Four things may pass it. The block a memtable takes as it comes to its
+    /// part, four megabytes at most, and what the commit it is in writes
+    /// after. What no owner counts, which a twentieth is
     /// left for: the segments' own structures, the kernel's part, and the
     /// arrays of a merge and of a build while they run, whatever is
     /// stated. A merge's are under twenty-four bytes for each key it
@@ -3577,7 +3579,7 @@ impl Options {
                     b.anon
                         .saturating_sub(b.gives)
                         .saturating_add(match self.memory_budget {
-                            Some(_) => pool.3.lack(),
+                            Some(memory) => pool.3.grant(memory, self.scan_cache_bytes > 0),
                             None => b.shmem.unwrap_or(0),
                         }),
                     b.kernel.unwrap_or(0),
@@ -3595,10 +3597,9 @@ impl Options {
         // what they hold, so a store whose tables are a small part of its
         // room asks nothing until they are not.
         let back = match (self.memory_budget, step) {
-            // A memory stated counts its owners by their own bytes and by
-            // what each was promised (`StoreBytes::lack`), so nothing grows
-            // unseen between two readings: the step there was the promise
-            // itself, made after the first reading and taken out twice.
+            // A memory stated counts its owners by their own bytes, with what
+            // those that fill are about to take (`StoreBytes::grant`), so
+            // nothing is left for a step to stand for.
             (Some(_), _) => reserve,
             (None, 0) => reserve.max(held),
             (None, step) => reserve.max(step),

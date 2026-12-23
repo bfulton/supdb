@@ -72,8 +72,8 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
 
 /// Every owner of the store's memory is out of what a caller's statement
 /// leaves, by its own bytes, and what an owner takes unasked is left to it
-/// by the ones that ask: the tables' room leaves the block caches their
-/// floors, a block cache that grows leaves those and three tables, and the
+/// by the ones that ask: the tables' room leaves the block caches what they
+/// are granted next, a cache that grows leaves the floors and three tables, and the
 /// plaintext, which the tables do not wait for past its least, leaves both.
 #[test]
 fn every_owner_is_out_of_the_memory_stated() {
@@ -129,12 +129,42 @@ fn every_owner_is_out_of_the_memory_stated() {
     assert_eq!(own.lack(), (34 + 122) << 20, "a budget given is the floor");
     let _ = own.floored(&opts, 10 * MB);
 
-    // The tables' room: a third of what the others and the floors leave,
+    // The tables' room: a third of what the others leave, and what each is
+    // about to take: as much again as it holds, or what is left of its part
+    // (the writer's cache two megabytes, the handles' four, the memos 122);
     // and no step: what they hold has nothing unseen in it.
     let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
     let top = |own: &StoreBytes| opts.room_top(&pool, 0, 0, 0, Platform::Unread(own));
-    let others = STATED / 20 + ((254 + 14 + 122) << 20);
+    let others = STATED / 20 + ((254 + 2 + 4 + 122) << 20);
     assert_eq!(top(&own) as u64, (STATED - others) / 3);
+    let grants = || [0, 1].map(|i| own.cache_grants[i].load(at));
+    assert_eq!(grants(), [4 * MB, 8 * MB], "what each holds twice");
+    // Of owners nothing has filled, a cache's first step and no more.
+    for n in [&own.writers, &own.handles] {
+        n.store(0, at);
+    }
+    own.memos.store(0, at);
+    assert_eq!(own.lack(), (20 + 250) << 20);
+    let seed = 10 * MB as u64 / 16;
+    let others = STATED / 20 + ((254 - 2 - 4 - 128) << 20) + 2 * seed;
+    assert_eq!(top(&own) as u64, (STATED - others) / 3);
+    assert_eq!(grants(), [seed as usize; 2]);
+    // Nothing is granted of what the tables have yet, though they are told;
+    // and a budget the caller gave is promised whole.
+    let tables = own.tables.swap(LEAVES as usize, at);
+    let _ = top(&own);
+    assert_eq!(grants(), [0; 2]);
+    own.tables.store(tables, at);
+    assert_eq!(own.grant(STATED, true), 20 << 20);
+    own.writers.store(2 * MB, at);
+    own.handles.store(4 * MB, at);
+    own.memos.store(128 << 20, at);
+    // Of what is nearly gone each takes no more than half of what is left.
+    let left = zselect::Budget::stated(STATED, own.total()).budget as usize;
+    own.tables.fetch_add(left - 4 * MB, at);
+    let _ = top(&own);
+    assert_eq!(grants(), [4 * MB, 5 * MB]);
+    own.tables.fetch_sub(left - 4 * MB, at);
 
     // The plaintext past its eighth, five hundred megabytes, is no part of
     // what the tables' room is short by.
@@ -159,4 +189,53 @@ fn every_owner_is_out_of_the_memory_stated() {
         own.tables.store(STATED as usize, at);
         assert_eq!(own.plaintext_room(STATED, 0), STATED / 8, "and is left it");
     }
+}
+
+/// A cache of a stated memory holds what it was granted and no more while
+/// nothing is left for it, whatever its part is, and asks for more itself
+/// once there is: no landing reads the room for a store that is only read.
+#[test]
+fn a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more() {
+    let dir = fresh("cache-grant");
+    let opts = Options {
+        memory_budget: Some(64 << 20),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let value = [7u8; 1024];
+    for i in 0..30_000u32 {
+        db.append(&i.to_be_bytes(), &value);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Values above the segments', which a scan reads through the cache.
+    for i in (0..30_000u32).step_by(3) {
+        db.append(&i.to_be_bytes(), b"more");
+    }
+    db.commit().unwrap();
+    let own = db.r.shared.own().clone();
+    let at = AtomicOrdering::Relaxed;
+    let handle = db.reader().unwrap();
+    let scans = |db: &Db| {
+        for _ in 0..12 {
+            for r in [&db.r, &handle] {
+                assert_eq!(r.scan(b"", usize::MAX, |_, _| ()).unwrap(), 30_000);
+            }
+        }
+        [own.writers.load(at), own.handles.load(at)]
+    };
+    let seed = own.cache_seed() as usize;
+    // The tables made to hold everything: nothing is left to grant.
+    own.tables.fetch_add(64 << 20, at);
+    for held in scans(&db) {
+        assert!(held > 0 && held <= 2 * seed, "{held} of a grant of {seed}");
+    }
+    own.tables.fetch_sub(64 << 20, at);
+    for held in scans(&db) {
+        assert!(held > 8 * seed, "{held}, no more than was granted first");
+    }
+    drop(handle);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

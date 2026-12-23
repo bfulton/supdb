@@ -85,6 +85,10 @@ pub(super) struct StoreBytes {
     /// handles' together each: what the owners that grow leave them
     /// (`StoreBytes::lack`).
     pub(super) cache_floor: AtomicUsize,
+    /// Of a memory stated, what each of the two caches may hold of its floor
+    /// as the room was last read (`StoreBytes::grant`), the writer's and the
+    /// handles'.
+    pub(super) cache_grants: [AtomicUsize; 2],
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -183,6 +187,11 @@ impl StoreBytes {
         self.cache_floor.store(floor, AtomicOrdering::Relaxed);
         let memos = opts.memory_budget.map_or(0, zselect::stated_memos);
         self.memos_most.store(memos, AtomicOrdering::Relaxed);
+        // A store that keeps no room grants nothing by its readings.
+        let first = if opts.seal_room { floor / 16 } else { floor };
+        for grant in &self.cache_grants {
+            grant.store(first, AtomicOrdering::Relaxed);
+        }
         AtomicUsize::new(auto)
     }
 
@@ -237,12 +246,60 @@ impl StoreBytes {
     /// What the two block caches and the memos may still take without
     /// asking.
     pub(super) fn lack(&self) -> u64 {
+        self.lacks().iter().map(|(_, lack)| lack).sum()
+    }
+
+    /// A reading of a stated `memory` for the two block caches, in the
+    /// room's order: each is granted as much again as it holds of what it
+    /// lacks, or a sixteenth of its part where it holds less than that, and
+    /// no more of it than half of what nobody has yet, the tables growing
+    /// into the rest. What they and the memos are to have
+    /// is returned, which the tables' room is short by ahead of it
+    /// (`Options::room_top`): an owner no read has filled takes next to none
+    /// of it, and one that fills has its whole part within a few readings. A
+    /// load that reads nothing sealed tables of half the size for the parts
+    /// whole, and waited for the merges of them. The memos' part
+    /// is promised whole from the first memo, and a budget `given` is the
+    /// caller's word and promised whole.
+    pub(super) fn grant(&self, memory: u64, given: bool) -> u64 {
+        let [writers, handles, (held, lack)] = self.lacks();
+        let memos = if held > 0 { lack } else { 0 };
+        if given {
+            return writers.1 + handles.1 + memos;
+        }
+        let seed = self.cache_seed();
+        let mut free = zselect::Budget::stated(memory, self.total()).budget;
+        let mut coming = memos;
+        for ((held, lack), grant) in [writers, handles].into_iter().zip(&self.cache_grants) {
+            let more = lack.min(held.max(seed));
+            coming += more;
+            let now = more.min(free / 2);
+            free -= now;
+            grant.store((held + now) as usize, AtomicOrdering::Relaxed);
+        }
+        coming
+    }
+
+    /// The step a block cache is first granted of its part, and the nearest
+    /// to its grant it comes before it asks for more.
+    pub(super) fn cache_seed(&self) -> u64 {
+        self.cache_floor.load(AtomicOrdering::Relaxed) as u64 / 16
+    }
+
+    /// The two block caches and the memos: what each holds, and what it may
+    /// still take.
+    fn lacks(&self) -> [(u64, u64); 3] {
         let floor = self.cache_floor.load(AtomicOrdering::Relaxed);
-        let caches: u64 = [&self.writers, &self.handles]
-            .map(|n| floor.saturating_sub(n.load(AtomicOrdering::Relaxed)) as u64)
-            .iter()
-            .sum();
-        caches + self.memo_lack(self.memos.load(AtomicOrdering::Relaxed))
+        let cache = |n: &AtomicUsize| {
+            let held = n.load(AtomicOrdering::Relaxed);
+            (held as u64, floor.saturating_sub(held) as u64)
+        };
+        let memos = self.memos.load(AtomicOrdering::Relaxed);
+        [
+            cache(&self.writers),
+            cache(&self.handles),
+            (memos, self.memo_lack(memos)),
+        ]
     }
 
     /// What a block cache that would grow into a stated memory leaves of
@@ -707,6 +764,23 @@ pub(super) fn room_reread(
             t.unpark();
         }
     }
+}
+
+/// The room read again for a block cache that has come to its grant of a
+/// stated memory (`StoreBytes::grant`), and `live`'s top set to what is left
+/// the tables, as `room_reread` does at a landing; the reading is the store's
+/// own counts, and what fell is a cache's and no page of the allocator's.
+#[cold]
+#[inline(never)]
+pub(super) fn room_regrant(
+    opts: &Options,
+    shared: &Shared,
+    live: &MemTable,
+    segs: &[std::sync::Arc<Seg>],
+) {
+    let landings = &shared.seal_counts.publishes;
+    let platform = Platform::Unread(&shared.table_pool.3);
+    opts.room_for(&shared.table_pool, live, segs, landings, platform);
 }
 
 /// How a table's blocks are made, mapped from the kernel and unmapped at
