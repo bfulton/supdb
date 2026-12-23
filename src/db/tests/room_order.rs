@@ -15,6 +15,11 @@ struct Rounds {
     missed: usize,
 }
 
+#[cfg(all(
+    not(any(supdb_emulated, supdb_cover, supdb_tsan)),
+    target_arch = "aarch64",
+    target_os = "macos"
+))]
 impl Rounds {
     fn add(&mut self, o: &Rounds) {
         self.rounds += o.rounds;
@@ -29,10 +34,6 @@ impl Rounds {
 /// holder's whole pass through the order whatever the two threads'
 /// cores and the latency between them.
 const LAGS: usize = 1024;
-
-/// The rounds in the window a run of the bare pair that showed no miss
-/// must have reached before that is a verdict on the processors.
-const WINDOW_FLOOR: usize = 1000;
 
 /// The store-buffering litmus of `Room::ordered`: two threads each
 /// change what a reading reads and ask for one, started together round
@@ -138,17 +139,20 @@ fn a_reading_begins_after_every_ask() {
 
 /// The pair without its fences (`Room::ordered_in`): the holder's
 /// release of the order is a store its load of the ask may pass, and
-/// the asker's ask one its try of the order may pass. On x86-64 every
-/// lock operation is a full barrier and the outcome cannot show; on
-/// arm64 the holder's load passed its release of the order on Apple's
-/// processors, where the lock's release is not followed by the order
-/// an acquiring load after a release store has (Linux's futex lock
-/// gives back with a releasing exchange, which ARMv8 orders before the
-/// load). Runs of three seconds until one shows it, twenty at most,
-/// the outcome asked for on Apple's alone; its line read elsewhere.
-/// A run that showed no miss is a verdict only over `WINDOW_FLOOR`
-/// rounds in the window, asked for everywhere: one that seldom put an
-/// ask there has not tried.
+/// the asker's ask one its try of the order may pass. Compiled where the
+/// processors show it: on Apple's, where the holder's load passes its
+/// release of the order, a thousandth of the rounds miss. On x86-64
+/// every lock operation is a full barrier, and Linux's futex lock gives
+/// back with a releasing exchange, which ARMv8 orders before the load,
+/// so there a run of it could show nothing, whatever the engine did; nor
+/// is it asked for under an emulator or an instrumentation, whose own work
+/// between the store and the load hides it. Runs of three seconds until
+/// one shows it, twenty at most.
+#[cfg(all(
+    not(any(supdb_emulated, supdb_cover, supdb_tsan)),
+    target_arch = "aarch64",
+    target_os = "macos"
+))]
 #[test]
 fn a_reading_and_an_ask_without_the_fences_can_miss_each_other() {
     let _alone = crate::db::spin_alone();
@@ -158,28 +162,9 @@ fn a_reading_and_an_ask_without_the_fences_can_miss_each_other() {
         runs += 1;
     }
     litmus_line(&format!(
-        "room order bare: {} rounds, {} missed, {} with an ask left to the holder, {} in the window{}",
-        all.rounds,
-        all.missed,
-        all.left,
-        all.window,
-        if cfg!(target_arch = "x86_64") {
-            " (x86-64 cannot show it: its lock operations are full barriers)"
-        } else {
-            ""
-        }
+        "room order bare: {} rounds, {} missed, {} with an ask left to the holder, {} in the window",
+        all.rounds, all.missed, all.left, all.window,
     ));
-    assert!(
-        all.missed > 0 || all.window >= WINDOW_FLOOR,
-        "{} asks came in the window the fences close, in {} rounds",
-        all.window,
-        all.rounds
-    );
-    #[cfg(all(
-        not(any(supdb_emulated, supdb_cover)),
-        target_arch = "aarch64",
-        target_os = "macos"
-    ))]
     assert!(
         all.missed > 0,
         "the processors never showed the pair's outcome"
