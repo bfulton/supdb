@@ -11,10 +11,13 @@ The statistic is the suite's own (`bench/src/stats.rs`): the median, and a
 order statistics' interval of it, the range under six samples, ported
 here so that a cell prints what `bench` would.
 
+FASTER is not drawn, nor any arm not named here; `bench cells` counts every
+comparator a row holds.
+
 Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-ingest,
 lmdb-nosync, rocksdb-tuned-nosync the buffered three (a row whose buffered
 RocksDB is the untuned rocksdb-nosync is drawn without it). A row without one of them
-leaves its lines out. The published set is drawn from a full row with
+leaves its lines out. The set is made for a full row with
 `--companion` a quick row, both of those six arms on an otherwise idle
 machine, the quick one first:
 
@@ -541,7 +544,7 @@ def summary_figure(T, cells, sizes, foot, title):
     fig.text(
         0.008,
         1 - 0.5 / h,
-        "×, above 1 means supdb is faster or smaller; bold where the two 95% CIs do not overlap",
+        "×, above 1 means supdb is faster or smaller; bold where the two intervals of the median do not overlap",
         fontsize=10.5,
         va="top",
         color=T["ink2"],
@@ -580,7 +583,8 @@ def summary_figure(T, cells, sizes, foot, title):
         fig,
         T,
         "Ratio of medians, inverted for lower-is-better quantities so above 1 always favours supdb. "
-        "Bold: the two 95% CIs do not overlap; faint: they do. The last two rows are space. " + foot,
+        "Bold: the two intervals of the median do not overlap; faint: they do. An interval of under "
+        "six samples is their range, which covers the median less often than 95%. The last two rows are space. " + foot,
         w,
     )
     return fig
@@ -963,7 +967,7 @@ def captions(cells, top, groups):
 
     T = size_label(top)
     cap = {
-        "fig0-summary": "Every cell of the row as supdb's advantage over each comparator; bold where the 95% CIs do not overlap.",
+        "fig0-summary": "Every cell of the row as supdb's advantage over each comparator; bold where the intervals of the median do not overlap.",
         "fig1-loads": f"Ordered and shuffled loads, operations per second. At {T} keys the durable ordered load reads "
         f"{r('load', 'ops_per_s', 'durable', 'LMDB')} LMDB and {r('load', 'ops_per_s', 'durable', 'RocksDB')} RocksDB; "
         f"the shuffled load {r('load-shuffled', 'ops_per_s', 'durable', 'LMDB')} and {r('load-shuffled', 'ops_per_s', 'durable', 'RocksDB')}.",

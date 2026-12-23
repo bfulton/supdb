@@ -15,7 +15,8 @@
 #        draws from runs/ (scripts/figures.sh --check), and every figure
 #        in the README's results is what `bench cells` counts of the rows
 #        it names, a damaged copy of it refused first (`bench readme`)
-# perf   the engine as it stands against its base (PERF_BASE), every test of
+# perf   the engine as it stands against its base (PERF_BASE, or the commit
+#        ../scripts/base.sh names where it is not set), every test of
 #        the duet's order (scripts/duet.sh), or PERF_MINUTES of them, or
 #        the share PERF_SHARD=I/N names. A timing run: nothing else may be
 #        running on the machine
@@ -218,6 +219,8 @@ for g in $groups; do
         "$bin" figures --runs runs-ci --out runs-ci/figures --scale quick
       else
         # The engine against its base, PERF_BASE, as duets.
+        [ -n "${PERF_BASE:-}" ] || PERF_BASE=$(sh ../scripts/base.sh) || exit 2
+        export PERF_BASE
         sh scripts/duet.sh "${PERF_MINUTES:-all}"
       fi
       ;;

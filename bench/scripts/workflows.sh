@@ -15,7 +15,8 @@
 #
 # Six rules, then:
 #
-#   1. Every `run:` block parses as bash.
+#   1. Every `run:` block parses as bash, and none is folded (`run: >`),
+#      whose lines YAML joins before the shell reads them.
 #   2. No `run:` block contains a `${{ }}` expression. GitHub substitutes
 #      those into the script as text before the shell sees them, so a value
 #      carrying a quote ends the string it landed in and the rest of it runs.
@@ -117,6 +118,12 @@ for wf in ../.github/workflows/*.yml; do
       status=1
     fi
   done < "$work"/index
+
+  if folded=$(grep -nE '^[[:space:]]*(- )?run:[[:space:]]*>' "$wf"); then
+    echo "$wf: a folded run block, which this does not read; write it with |" >&2
+    echo "$folded" | sed 's/^/    /' >&2
+    status=1
+  fi
 
   # The fourth rule: each `workspace -> target` line names a directory
   # whose parent is a cargo workspace's root.

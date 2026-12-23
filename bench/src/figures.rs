@@ -445,21 +445,52 @@ pub const OVERVIEW_FIGURE: &str = "overview";
 /// The overview's arms, in the order its key names them.
 const OVERVIEW_ARMS: [&str; 3] = ["supdb", "lmdb", "rocksdb-tuned"];
 
-/// The overview's panels: workload, quantity and the panel's words.
-const OVERVIEW: [(&str, &str, &str); 8] = [
+/// The overview's panels but its mixes: workload, quantity and words. The
+/// mixes stand before the last.
+const OVERVIEW: [(&str, &str, &str); 5] = [
     ("load", "ops_per_s", "Load in key order, keys/s"),
     ("load-shuffled", "ops_per_s", "Load shuffled, keys/s"),
     ("read", "reads_per_s_1t", "Point reads, reads/s"),
     ("scan", "entries_per_s", "Ordered scans, entries/s"),
-    ("mix100-A", "ops_per_s", "Half updates, 100 a commit, ops/s"),
-    ("mix100-B", "ops_per_s", "5% updates, 100 a commit, ops/s"),
-    ("mix100-F", "ops_per_s", "Half RMW, 100 a commit, ops/s"),
     (
         "recover-shuffled",
         "open_ms",
         "Open after a crash, ms (less is better)",
     ),
 ];
+
+/// The mixes the overview draws, by letter, with their words.
+const OVERVIEW_MIXES: [(char, &str); 3] = [
+    ('A', "half updates"),
+    ('B', "5% updates"),
+    ('F', "half RMW"),
+];
+
+/// The families the overview draws its mixes from, the first the row holds
+/// whole: YCSB's own workloads, and the mixes that draw as YCSB does and
+/// commit a hundred writes at a time, each with the name its panels call it
+/// by.
+const OVERVIEW_FAMILIES: [(&str, &str); 2] = [(crate::ycsb::FAMILY, "YCSB"), ("mix100s", "Mix")];
+
+/// The overview's panels in their order, its mixes of one family.
+fn overview_panels((family, name): (&str, &str)) -> Vec<(String, String, String)> {
+    let own = |(w, q, words): (&str, &str, &str)| (w.into(), q.into(), words.into());
+    let mixes = OVERVIEW_MIXES.map(|(letter, words)| {
+        (
+            format!("{family}-{letter}"),
+            "ops_per_s".into(),
+            format!("{name} {letter}, {words}, ops/s"),
+        )
+    });
+    let (before, after) = OVERVIEW.split_at(4);
+    before
+        .iter()
+        .copied()
+        .map(own)
+        .chain(mixes)
+        .chain(after.iter().copied().map(own))
+        .collect()
+}
 
 /// Small multiples of the durable engines over the ladder, from the newest
 /// row of the suite's shape that holds every panel for every arm over the
@@ -499,11 +530,19 @@ fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rend
 /// The overview of one row, or `None` where a panel lacks an arm or a rung
 /// of the row's ladder.
 fn overview(row: &Row) -> Option<String> {
+    OVERVIEW_FAMILIES
+        .into_iter()
+        .find_map(|family| overview_of(row, family))
+}
+
+/// The overview with its mixes of one family.
+fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
+    let of = overview_panels(family);
     let (comparisons, _) = comparisons(row, &[]);
     let mut panels: Vec<Vec<&Curve>> = Vec::new();
-    for (workload, quantity, _) in OVERVIEW {
+    for (workload, quantity, _) in &of {
         let c = comparisons.iter().find(|c| {
-            asked_today(&c.workload, &c.quantity) == (workload, quantity)
+            asked_today(&c.workload, &c.quantity) == (workload.as_str(), quantity.as_str())
                 && c.guarantee == Guarantee::Durable
         })?;
         panels.push(
@@ -560,8 +599,14 @@ fn overview(row: &Row) -> Option<String> {
         r#"<text x="12" y="46" font-size="11" fill="{MUTED}">{}</text>
 <text x="12" y="61" font-size="11" fill="{MUTED}">{}</text>"#,
         esc(&format!(
-            "One thread, {}-byte values, every commit durable. Across: keys in the store. Median of {reps} rounds; the band is its interval.",
-            row.value_size
+            "One thread, {}-byte values. Commits are durable: {} each in the loads, {}. Across: keys in the store. Median of {reps} rounds, and its interval.",
+            row.value_size,
+            of_a_commit(row.commits.load, "put"),
+            if family.0 == crate::ycsb::FAMILY {
+                format!("{} in YCSB", of_a_commit(row.commits.ycsb, "write"))
+            } else {
+                format!("{} in the mixes", of_a_commit(row.commits.mix, "update"))
+            }
         )),
         esc(&format!(
             "{} · {} · {}-{}-{}",
@@ -573,7 +618,7 @@ fn overview(row: &Row) -> Option<String> {
         ))
     );
     let (lx0, lx1) = ((smin as f64).log10(), (smax as f64).log10());
-    for (i, (curves, (_, _, words))) in panels.iter().zip(OVERVIEW).enumerate() {
+    for (i, (curves, (_, _, words))) in panels.iter().zip(&of).enumerate() {
         let ox = 12.0 + (i % COLS) as f64 * PW + PL;
         let oy = TOP_AT + (i / COLS) as f64 * PH + PT;
         let ymax = curves
@@ -646,6 +691,12 @@ fn overview(row: &Row) -> Option<String> {
     }
     s.push_str("</svg>\n");
     Some(s)
+}
+
+/// What a commit holds, in words: `1,000 puts`, `1 update`.
+pub(crate) fn of_a_commit(n: u64, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{} {what}{s}", crate::readme::count(n as usize))
 }
 
 /// A stroke's dash as an attribute, or nothing for a whole line.
@@ -1157,6 +1208,7 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
         !crate::gate::is_audit(&m.workload)
             && !crate::run::is_ops(&m.quantity)
             && !crate::run::is_secs(&m.quantity)
+            && !crate::run::is_cpu(&m.quantity)
             && !crate::run::is_tail_count(&m.quantity)
             && tail_holds(row, m)
     }) {
@@ -2017,6 +2069,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
         };
@@ -2189,6 +2243,8 @@ mod tests {
                 compress,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
             }
         };
@@ -2343,6 +2399,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements,
             }
         };
@@ -2453,6 +2511,8 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: ms,
         };
         for q in &row.measurements {
@@ -2500,12 +2560,16 @@ mod tests {
     /// every rung, and an arm that prices one mechanism is on no figure.
     #[test]
     fn the_overview_is_of_a_whole_row_and_no_figure_draws_a_mechanisms_arm() {
-        let whole = |leave: Option<(&str, &str, u64)>| {
+        let [ycsb, mixes] = OVERVIEW_FAMILIES;
+        let whole_of = |families: &[(&str, &str)], leave: Option<(&str, &str, u64)>| {
             let mut ms = Vec::new();
-            for (workload, quantity, _) in OVERVIEW {
+            let mut of: Vec<_> = families.iter().flat_map(|f| overview_panels(*f)).collect();
+            of.sort();
+            of.dedup();
+            for (workload, quantity, _) in &of {
                 for (i, arm) in OVERVIEW_ARMS.iter().enumerate() {
                     for size in [10_000, 30_000, 100_000] {
-                        if leave == Some((workload, *arm, size)) {
+                        if leave == Some((workload.as_str(), *arm, size)) {
                             continue;
                         }
                         let v = 1.0e6 / (i + 1) as f64;
@@ -2537,21 +2601,41 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: ms,
             }
         };
+        let whole = |leave: Option<(&str, &str, u64)>| whole_of(&[mixes], leave);
         let svg = overview(&whole(None)).expect("a whole row has its overview");
-        for (_, _, words) in OVERVIEW {
-            assert!(svg.contains(&esc(words)), "a panel says {words:?}");
+        for (_, _, words) in overview_panels(mixes) {
+            assert!(svg.contains(&esc(&words)), "a panel says {words:?}");
         }
+        // YCSB's name is its own workloads', and no mix's that commits a
+        // hundred writes at a time.
+        assert!(!svg.contains("YCSB"));
+        // And what a commit holds is said, as the row was run.
+        assert!(svg.contains(": 1,000 puts each in the loads, 100 updates in the mixes."));
+        let mut one = whole(None);
+        one.commits.mix = 1;
+        assert!(overview(&one)
+            .unwrap()
+            .contains(": 1,000 puts each in the loads, 1 update in the mixes."));
         // A band and a curve an engine a panel.
-        assert_eq!(svg.matches("<path").count(), 2 * 3 * OVERVIEW.len());
-        for (workload, _, _) in OVERVIEW {
+        assert_eq!(svg.matches("<path").count(), 2 * 3 * 8);
+        for (workload, _, _) in overview_panels(mixes) {
             assert!(
-                overview(&whole(Some((workload, "lmdb", 30_000)))).is_none(),
+                overview(&whole(Some((&workload, "lmdb", 30_000)))).is_none(),
                 "{workload} without a rung of one engine"
             );
         }
+        // A row that holds YCSB's own draws those, and one that holds them
+        // in part the mixes.
+        let both = overview(&whole_of(&[ycsb, mixes], None)).unwrap();
+        assert!(both.contains("YCSB A, half updates, ops/s") && !both.contains("Mix A"));
+        assert!(both.contains(": 1,000 puts each in the loads, 1 write in YCSB."));
+        let part = whole_of(&[ycsb, mixes], Some(("ycsb1-B", "lmdb", 30_000)));
+        assert_eq!(overview(&part).unwrap(), svg);
         // One curve of the engine's a guarantee.
         let drawn: Vec<&str> = crate::engines::ARMS_EVERYWHERE
             .into_iter()
@@ -2595,6 +2679,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements,
             }
         };

@@ -9,6 +9,24 @@ It needs Rust 1.95 or later. The engine runs on little-endian Unix. Choosing a l
 encrypting a live store need Linux, and `wasm32-unknown-unknown` gets the
 reader alone.
 
+## Building
+
+A program builds the engine under its own release profile, and cargo's default
+one links without whole-program optimization for a baseline machine, which is
+[slower in every workload measured](measurements.md#the-engine-under-a-dependents-profile).
+The benchmark suite measures the engine built as below, so a program that wants
+the engine it measured sets the same, in its own `Cargo.toml`:
+
+```toml
+[profile.release]
+lto = true
+codegen-units = 1
+```
+
+and, for a machine that has it, `RUSTFLAGS="-Ctarget-cpu=x86-64-v3"`. The engine
+picks the instructions of its checksum and of its compressed form when it runs,
+whatever the target.
+
 ## A store
 
 `Db::create` makes a store in a directory that is absent or empty and

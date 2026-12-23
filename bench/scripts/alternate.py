@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """alternate.py: two builds of the suite priced against each other, a
 process at a time. The pairing gate's one implementation
-(`scripts/check.sh pair` and `quick`, through `bench/scripts/pair-gate.sh`).
+(`scripts/check.sh pair`, through `bench/scripts/pair-gate.sh`).
 
     alternate.py run BASE_BIN HEAD_BIN OUT [--first base|head]
                      [--rounds N] [--plan FILE] [--set VAR=VALUE ...]
