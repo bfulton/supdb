@@ -6216,12 +6216,20 @@ impl File {
 
     /// Whether the file is on a filesystem that keeps it in memory and
     /// writes it to no device: Linux's tmpfs and ramfs.
+    fn in_memory(&self) -> bool {
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        self.filesystem()
+            .is_some_and(|k| [TMPFS_MAGIC, RAMFS_MAGIC].contains(&k))
+    }
+
+    /// The kind of filesystem the file is on, by the kernel's number for it
+    /// (`fstatfs`). None off Linux.
     #[cold]
     #[inline(never)]
-    fn in_memory(&self) -> bool {
+    fn filesystem(&self) -> Option<i64> {
         #[cfg(target_os = "linux")]
         if let Some((fd, ..)) = self.fd_range(0, 0) {
-            const RAMFS_MAGIC: i64 = 0x8584_58f6;
             // SAFETY: the call writes `st`, plain old data of the kernel's
             // layout, over an open descriptor.
             let st = unsafe {
@@ -6229,11 +6237,46 @@ impl File {
                 (libc::fstatfs(fd, &raw mut st) == 0).then_some(st)
             };
             #[allow(clippy::unnecessary_cast)] // its width is the architecture's
-            return st.is_some_and(|s| {
-                [libc::TMPFS_MAGIC as i64, RAMFS_MAGIC].contains(&(s.f_type as i64))
-            });
+            return st.map(|s| s.f_type as i64);
         }
-        false
+        None
+    }
+
+    /// Whether the file is on an overlay whose own layer is memory, as a
+    /// container's may be, which says neither: a file with no name is made
+    /// in `dir`, the file's directory, a page of it written and synced, and
+    /// its pages asked back. Nothing else holds that file, so a page of it
+    /// that stays, the ask having been taken, is memory's.
+    #[cold]
+    #[inline(never)]
+    fn over_memory(&self, dir: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const OVERLAYFS_MAGIC: i64 = 0x794c_7630;
+            if self.filesystem() != Some(OVERLAYFS_MAGIC) {
+                return false;
+            }
+            let asked = || -> Result<Option<u64>> {
+                // Not `store_open`, which gives each open flags of its own.
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_TMPFILE)
+                    .open(dir)
+                    .map(File::os)?;
+                f.write_all_at(&[1; 4096], 0)?;
+                f.sync_all()?;
+                let taken = f.advise(0, 0, libc::POSIX_FADV_DONTNEED) == 0;
+                Ok(f.cached_pages(0, 0).filter(|_| taken))
+            };
+            return matches!(asked(), Ok(Some(n)) if n > 0);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            false
+        }
     }
 
     /// The file's inode number, for a test's seam that names which file a
@@ -6787,7 +6830,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// and go with the rest.
 ///
 /// A filesystem that is memory holds every page and has no writeback to fail:
-/// a file there is taken as it is.
+/// a file there is taken as it is, under an overlay too (`over_memory`).
 ///
 /// Off Linux, where there is neither the advice nor the count, every page is
 /// held.
@@ -6806,7 +6849,7 @@ pub(crate) fn drop_pages(path: impl AsRef<Path>) -> Result<bool> {
     let Some((path, _)) = kept_as(path.as_ref()) else {
         return Ok(false);
     };
-    let f = match open(path) {
+    let f = match open(&path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         f => f?,
     };
@@ -6822,7 +6865,7 @@ pub(crate) fn drop_pages(path: impl AsRef<Path>) -> Result<bool> {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(!f.over_memory(path.parent().unwrap_or(&path)))
 }
 
 /// The file at `path`, whose pages the page cache keeps (`drop_pages`), made

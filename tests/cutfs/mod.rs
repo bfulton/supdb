@@ -1575,10 +1575,15 @@ pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
 pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
     // SAFETY: the system call of the function's own contract.
     let rc = unsafe { libc::syscall(libc::SYS_fstatfs, fd, st) } as c_int;
-    let watched = || enter(|| find(&fd_path(fd)?)).flatten().is_some();
-    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 && watched() {
-        // SAFETY: the caller's buffer, which the call filled.
-        unsafe { (*st).f_type = libc::EXT4_SUPER_MAGIC };
+    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 {
+        let kind = enter(|| {
+            let sid = find(&fd_path(fd)?)?;
+            Some(state().sessions.get(sid)?.as_ref()?.kind)
+        });
+        if let Some(kind) = kind.flatten() {
+            // SAFETY: the caller's buffer, which the call filled.
+            unsafe { (*st).f_type = kind as _ };
+        }
     }
     rc
 }

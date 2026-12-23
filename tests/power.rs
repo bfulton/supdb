@@ -2817,6 +2817,67 @@ fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
     }
 }
 
+/// An overlay names itself and not what its layers are on. Where those are
+/// memory every page stays, there is no device to have lost one, and the open
+/// takes each file as it stands and copies none; where they are not, a file
+/// another process has mapped is copied, as it is without the overlay.
+#[test]
+fn an_overlays_files_are_copied_only_where_its_layer_is_not_memory() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    for (form, o) in forms() {
+        for memory in [true, false] {
+            let tag = format!("overlay-{form}-memory-{memory}");
+            let d = scratch(&tag);
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            db.put(b"in the log", b"v");
+            db.commit().unwrap();
+            db.crash();
+            s.overlay();
+            let logs: Vec<String> = names(&d)
+                .into_iter()
+                .filter(|n| n.starts_with("wal-") && !n.contains('.'))
+                .collect();
+            assert_eq!(logs.len(), 1, "{tag}: premise: {logs:?}");
+            let log = d.join(&logs[0]);
+            let f = std::fs::File::open(&log).unwrap();
+            let len = f.metadata().unwrap().len() as usize;
+            // SAFETY: a read-only shared mapping of an open file, read within
+            // its length and unmapped below.
+            let base = unsafe {
+                let (prot, how) = (libc::PROT_READ, libc::MAP_SHARED);
+                libc::mmap(std::ptr::null_mut(), len, prot, how, f.as_raw_fd(), 0)
+            };
+            assert_ne!(base, libc::MAP_FAILED, "{tag}");
+            // SAFETY: as above: the mapping's first byte.
+            let first = unsafe { std::ptr::read_volatile(base.cast::<u8>()) };
+            assert!(first > 0, "{tag}: premise: a page mapped");
+            if memory {
+                s.keep_pages();
+            }
+            let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
+            let listed = |d: &Path| -> Vec<(String, u64)> {
+                let kept = |n: &String| n.starts_with("wal-") || n.starts_with("manifest");
+                let l = names(d).into_iter().filter(kept);
+                l.map(|n| (n.clone(), ino(&d.join(n)))).collect()
+            };
+            let (before, was) = (listed(&d), ino(&log));
+            let db = Db::open(&d, o.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert_eq!(read_vec(&db, b"in the log"), [b"v".to_vec()], "{tag}");
+            match memory {
+                true => assert_eq!(listed(&d), before, "{tag}: nothing copied"),
+                false => assert_ne!(ino(&log), was, "{tag}: the mapped file copied"),
+            }
+            drop(db);
+            // SAFETY: the mapping made above, no longer read.
+            unsafe { libc::munmap(base, len) };
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// A log set aside whose copy cannot be written leaves no half of one: the
 /// open fails, and once the device takes writes again the copy is whole.
 #[test]
