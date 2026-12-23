@@ -1526,6 +1526,13 @@ such citation to its commit.
   the sawtooth's top. An exact load lengthens misses unless a probe ends
   them early (Robin Hood), a format change. Done when it is priced in
   bytes and in a miss's time.
+- [ ] **A large run's three copies.** A run larger than a block stands three
+  times while it is encoded: as the values were given, as the run, and in
+  its block, three times its length at that moment. The first two are freed
+  once the block has it (`SegmentWriter::free_run`). A run made straight
+  into its block would hold one fewer, and touches every key whose values
+  have one width. Done when that is counted (`sh scripts/cost.sh`) and
+  either written or found dearer.
 
 ### Performance past memory
 
