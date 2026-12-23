@@ -4205,36 +4205,35 @@ fn a_long_run_of_small_partitions_is_joined_once() {
 /// An ascending load over a small store is promoted alone, whichever way
 /// its tables reach their files: the seals of a young store are of a tenth
 /// of it, and no join takes what they land beside, nor the last partition,
-/// whose lower fence the pieces of the load are cut at.
+/// whose lower fence the pieces of the load are cut at. How many partitions
+/// it leaves is the landings' timing (`Reader::seal_threshold`) and is not
+/// held.
 #[test]
 fn an_ordered_load_over_a_small_store_is_joined_by_no_merge() {
     for direct in [true, false] {
-        let mut wrote = Vec::new();
-        for join in [false, true] {
-            let d = scratch(&format!("join-young-{direct}-{join}"));
-            let opts = Options {
-                direct_ingest: direct,
-                join_partitions: join,
-                memory_budget: Some(4 << 30),
-                ..Options::default()
-            };
-            let mut db = Db::create(&d, opts).unwrap();
-            for i in 0..2_000_000u32 {
-                db.append(format!("key-{i:012}").as_bytes(), &[b'v'; 100]);
-                if i % 1_000 == 999 {
-                    db.commit().unwrap();
-                }
-                if i == 39_999 {
-                    db.flush().unwrap();
-                }
+        let d = scratch(&format!("join-young-{direct}"));
+        let opts = Options {
+            direct_ingest: direct,
+            memory_budget: Some(4 << 30),
+            ..Options::default()
+        };
+        assert!(opts.join_partitions, "premise: the store joins");
+        let mut db = Db::create(&d, opts).unwrap();
+        for i in 0..2_000_000u32 {
+            db.append(format!("key-{i:012}").as_bytes(), &[b'v'; 100]);
+            if i % 1_000 == 999 {
+                db.commit().unwrap();
             }
-            db.flush().unwrap();
-            db.settle().unwrap();
-            wrote.push((db.seal_waits().merges, db.levels()));
-            drop(db);
-            let _ = std::fs::remove_dir_all(&d);
+            if i == 39_999 {
+                db.flush().unwrap();
+            }
         }
-        assert_eq!(wrote[0].0, 0, "premise, direct {direct}: {wrote:?}");
-        assert_eq!(wrote[1], wrote[0], "direct {direct}");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (parts, pieces) = db.levels();
+        assert!(parts > 10, "premise, direct {direct}: {parts} partitions");
+        assert_eq!((db.seal_waits().merges, pieces), (0, 0), "direct {direct}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
