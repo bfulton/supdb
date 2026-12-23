@@ -1302,9 +1302,10 @@ pub(super) struct Shared {
     /// Loom's under `cfg(loom)` (`crate::sync`), for the model of a look
     /// beside a publish (`look_stands`).
     pub(super) upkeep_lives: crate::sync::AtomicU64,
-    /// The memory limit the three quantities under it were last resolved
-    /// against, `u64::MAX` for none read: the open's, then the one the
-    /// controller's look finds in its place, or a landing's (`Db::limit_moved`).
+    /// The memory the store may have (`Db::room_of`) that the three
+    /// quantities under it were last resolved against, `u64::MAX` for none
+    /// read: the open's, then what a look finds in its place
+    /// (`Db::limit_moved`).
     pub(super) mem_limit: AtomicU64,
     /// `Options::upkeep_keep_bytes` as resolved against `mem_limit`: the bytes the
     /// tables kept for the upkeep's look may take, `u64::MAX` where

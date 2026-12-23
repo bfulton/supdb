@@ -467,13 +467,11 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
 
 /// What a table's blocks cost while they are out, in the allocator's bytes:
 /// the table's own count, the store's count over every table it has made
-/// and not yet freed, and the table's top, which a block that takes the
-/// table's count to it or past marks the table `full`
-/// (`Reader::room_top`). The top is set once, as the table is made, and
-/// is no bound on what a block may take: the table is sealed at the next
+/// and not yet freed, and the table's top (`Options::room_top`), which is
+/// no bound on what a block may take: the table is sealed at the next
 /// commit, never refused a block.
 /// The ordering of a store-buffering pair's accesses (`Charge::add`,
-/// `Charge::set_top`): sequentially consistent, or relaxed in the bare
+/// `Charge::set_mark`): sequentially consistent, or relaxed in the bare
 /// copy a litmus runs to show what the ordering is for.
 #[inline(always)]
 const fn pair_order<const FENCED: bool>() -> Ordering {
@@ -487,7 +485,11 @@ const fn pair_order<const FENCED: bool>() -> Ordering {
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,
+    /// The top as read from the room, and the count that marks the table
+    /// `full`: the top, or a step short of it where the room is to be read
+    /// again on the way (`set_room`).
     top: AtomicUsize,
+    mark: AtomicUsize,
     /// What the room the top was read from left out for a merge's cuts
     /// (`merge_reserve`), for the census.
     reserve: std::sync::atomic::AtomicU64,
@@ -501,6 +503,7 @@ impl Charge {
         Charge {
             bytes: AtomicUsize::new(0),
             top: AtomicUsize::new(usize::MAX),
+            mark: AtomicUsize::new(usize::MAX),
             reserve: std::sync::atomic::AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             store: store.clone(),
@@ -510,8 +513,8 @@ impl Charge {
     /// `len` bytes taken to the table: a block handed out, or the seal's
     /// copy of the table as it is made (`SnapArena::charged`).
     ///
-    /// The count is written and then the top read, and `set_top` writes the
-    /// top and then reads the count, from another thread -- a landing's, or
+    /// The count is written and then the mark read, and `set_mark` writes the
+    /// mark and then reads the count, from another thread -- a landing's, or
     /// the seal's that made a copy: the store-buffering shape, and with
     /// each side's read free to pass its own write a block could take the
     /// table past a top set beside it with neither marking it full, until
@@ -529,7 +532,7 @@ impl Charge {
     fn add_in<const FENCED: bool>(&self, len: usize) {
         self.store.fetch_add(len, Ordering::Relaxed);
         let now = self.bytes.fetch_add(len, pair_order::<FENCED>()) + len;
-        if now >= self.top.load(pair_order::<FENCED>()) {
+        if now >= self.mark.load(pair_order::<FENCED>()) {
             self.full.store(true, Ordering::Relaxed);
         }
     }
@@ -552,10 +555,25 @@ impl Charge {
     }
 
     /// The table's top set to `top`, read from a room that left `reserve`
-    /// out for a merge's cuts.
+    /// out for a merge's cuts, and the table marked full an eighth of it on
+    /// from here, four megabytes at least: the commit that finds the mark
+    /// and not the top reached reads the room again (`Db::room_floor`). The
+    /// table takes minutes to fill at a slow writer's pace, and what others
+    /// take of the memory meanwhile no landing comes to read.
     pub(crate) fn set_room(&self, top: usize, reserve: u64) {
         self.reserve.store(reserve, Ordering::Relaxed);
-        self.set_top(top);
+        self.top.store(top, Ordering::Relaxed);
+        // Down before the mark moves, which raises it where the count is
+        // there: a block's own raise is lost to neither.
+        self.full.store(false, Ordering::SeqCst);
+        let step = (top / 8).max(4 << 20);
+        let on = self.bytes.load(Ordering::Relaxed).saturating_add(step);
+        self.set_mark(on.min(top));
+    }
+
+    /// Whether the table's blocks have come to the top itself.
+    pub(crate) fn spent(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) >= self.top.load(Ordering::Relaxed)
     }
 
     /// What the room the top was read from left out for a merge's cuts.
@@ -563,24 +581,24 @@ impl Charge {
         self.reserve.load(Ordering::Relaxed)
     }
 
-    /// The table's top set to `top`: full at once where its blocks are
+    /// The mark set to `at`: full at once where the table's blocks are
     /// there already.
-    pub(crate) fn set_top(&self, top: usize) {
-        self.set_top_in::<true>(top)
+    fn set_mark(&self, at: usize) {
+        self.set_mark_in::<true>(at)
     }
 
-    /// `set_top`, its write of the top and its read of the count
+    /// `set_mark`, its write of the mark and its read of the count
     /// sequentially consistent where `FENCED` -- the fence of `add`'s: the
-    /// top written, then the count read -- and relaxed where not.
+    /// mark written, then the count read -- and relaxed where not.
     #[inline(always)]
-    fn set_top_in<const FENCED: bool>(&self, top: usize) {
-        self.top.store(top, pair_order::<FENCED>());
-        if self.bytes.load(pair_order::<FENCED>()) >= top {
+    fn set_mark_in<const FENCED: bool>(&self, at: usize) {
+        self.mark.store(at, pair_order::<FENCED>());
+        if self.bytes.load(pair_order::<FENCED>()) >= at {
             self.full.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Whether a block took the table to its top.
+    /// Whether a block took the table to its mark.
     #[inline]
     pub(crate) fn full(&self) -> bool {
         self.full.load(Ordering::Relaxed)
@@ -2284,12 +2302,12 @@ mod tests {
 
     /// The store-buffering litmus of `Charge`: a block's bytes are added
     /// and the top read (`Charge::add`) while a landing sets the top and
-    /// reads the bytes (`Charge::set_top`), the two started together round
+    /// reads the bytes (`Charge::set_mark`), the two started together round
     /// after round, the block taking the table from under the new top to
     /// past it. The outcome the ordering forbids is a table past its top
     /// that neither marked full. A million rounds, or `secs` seconds where
     /// the box is slow; the rounds run and those missed. `FENCED` false is
-    /// the pair relaxed (`Charge::add_in`, `Charge::set_top_in`).
+    /// the pair relaxed (`Charge::add_in`, `Charge::set_mark_in`).
     fn charge_rounds<const FENCED: bool>(secs: u64) -> (usize, usize) {
         use std::sync::atomic::AtomicPtr;
         use std::sync::Arc;
@@ -2321,7 +2339,7 @@ mod tests {
                     if adds {
                         c.add_in::<FENCED>(8);
                     } else {
-                        c.set_top_in::<FENCED>(8);
+                        c.set_mark_in::<FENCED>(8);
                     }
                     done.fetch_add(1, Ordering::AcqRel);
                 }
@@ -2344,7 +2362,11 @@ mod tests {
             }
             // SAFETY: made above, and both sides are done with it.
             let c = unsafe { Box::from_raw(c) };
-            assert_eq!((c.bytes(), c.top()), (8, 8), "the round's premise");
+            assert_eq!(
+                (c.bytes(), c.mark.load(Ordering::Relaxed)),
+                (8, 8),
+                "the round's premise"
+            );
             missed += usize::from(!c.full());
             c.sub(8);
         }

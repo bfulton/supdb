@@ -10540,6 +10540,12 @@ fn a_memory_limit_that_comes_down_is_followed() {
         assert_eq!((cache, frozen), (128 * MB, 128 * MB), "{what}");
         assert!(top <= 1024 * MB / 3, "{what}: a table's top is {top}");
 
+        // And what a neighbour has taken of the limit since.
+        inject.set_room(1024 * MB, 700 * MB, 68 * MB);
+        step(&mut db, &mut model, 256 * MB);
+        let (cache, frozen, _) = sized(&db);
+        assert_eq!((cache, frozen), (32 * MB, 32 * MB), "{what}: a neighbour's");
+
         // A handle whose cache passes the budget grows into the room there
         // is, and is back at the budget once that has come down.
         inject.set_budget(1 << 40);

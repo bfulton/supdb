@@ -4577,19 +4577,24 @@ impl Maint {
             .or_else(|| self.shared.budget(&self.opts).map(|b| b.budget))
     }
 
-    /// The memory limit of a reading (`Db::limit_of`), followed where it is
-    /// not the one the store is sized by (`Db::limit_moved`).
+    /// What a reading leaves the store (`Db::room_of`), followed where it is
+    /// further from what the store is sized by than a thirty-second of that
+    /// (`Db::limit_moved`): the store's own structures nobody counts move it
+    /// by less at every landing.
     fn limit_note(&self, platform: Option<&zselect::Budget>) {
-        if let Some(limit) = Db::limit_of(&self.opts, platform) {
-            if limit != self.shared.mem_limit.load(AtomicOrdering::Relaxed) {
-                Db::limit_moved(&self.opts, &self.shared, limit);
-            }
+        let own = self.shared.own().total();
+        let Some(limit) = Db::room_of(&self.opts, own, platform) else {
+            return;
+        };
+        let was = self.shared.mem_limit.load(AtomicOrdering::Relaxed);
+        if limit.abs_diff(was) <= was / 32 {
+            return;
         }
+        Db::limit_moved(&self.opts, &self.shared, limit);
     }
 
     /// The limit's look of a store whose form is not the controller's to
-    /// choose, and which has no tick: at a landing, once a second at most,
-    /// a reading being half a dozen small files.
+    /// choose, and which has no tick: at a landing, once a second at most, a reading being half a dozen small files.
     pub(super) fn limit_look(&mut self) {
         if self.z_auto || self.opts.memory_budget.is_some() {
             return;

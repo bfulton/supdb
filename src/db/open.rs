@@ -421,8 +421,10 @@ impl Db {
             // The platform's one reading for the whole create (`Platform`).
             let reading = Platform::read(&opts);
             let platform = Platform::Read(&reading);
+            let sized = Db::sized_by(&opts, reading.as_ref());
+            let sized = Platform::Read(&sized);
             let block_pool: TablePool = (
-                own.keeps(0, opts.block_pool(platform)),
+                own.keeps(0, opts.block_pool(sized)),
                 Some(own.tables.clone()),
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
                 own,
@@ -482,7 +484,7 @@ impl Db {
                 parts_scan,
                 layout,
             };
-            let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
+            let frozen_bytes = Db::resolve_frozen_bytes(&opts, sized);
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -702,14 +704,14 @@ impl Db {
                 upkeep: Lend::default(),
                 upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
                 mem_limit: AtomicU64::new(
-                    Db::limit_of(&opts, reading.as_ref()).unwrap_or(u64::MAX),
+                    Db::room_of(&opts, 0, reading.as_ref()).unwrap_or(u64::MAX),
                 ),
-                keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, platform)),
+                keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, sized)),
                 frozen_bytes: AtomicU64::new(frozen_bytes),
                 seal_div: Db::seal_div_of(&opts),
                 auto_cache_bytes: block_pool
                     .3
-                    .floored(&opts, Db::resolve_auto_cache(&opts, platform)),
+                    .floored(&opts, Db::resolve_auto_cache(&opts, sized)),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
                 cache_growths: AtomicU64::new(0),
@@ -1890,8 +1892,10 @@ impl Db {
         // The platform's one reading for the whole open (`Platform`).
         let reading = Platform::read(&opts);
         let platform = Platform::Read(&reading);
+        let sized = Db::sized_by(&opts, reading.as_ref());
+        let sized = Platform::Read(&sized);
         let block_pool: TablePool = (
-            own.keeps(0, opts.block_pool(platform)),
+            own.keeps(0, opts.block_pool(sized)),
             Some(own.tables.clone()),
             opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
             own,
@@ -2503,7 +2507,7 @@ impl Db {
             parts_scan,
             layout,
         };
-        let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
+        let frozen_bytes = Db::resolve_frozen_bytes(&opts, sized);
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -2724,13 +2728,13 @@ impl Db {
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
-            mem_limit: AtomicU64::new(Db::limit_of(&opts, reading.as_ref()).unwrap_or(u64::MAX)),
-            keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, platform)),
+            mem_limit: AtomicU64::new(Db::room_of(&opts, 0, reading.as_ref()).unwrap_or(u64::MAX)),
+            keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, sized)),
             frozen_bytes: AtomicU64::new(frozen_bytes),
             seal_div: Db::seal_div_of(&opts),
             auto_cache_bytes: block_pool
                 .3
-                .floored(&opts, Db::resolve_auto_cache(&opts, platform)),
+                .floored(&opts, Db::resolve_auto_cache(&opts, sized)),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),

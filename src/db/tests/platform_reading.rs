@@ -214,7 +214,7 @@ fn a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more() {
         db.append(&i.to_be_bytes(), b"more");
     }
     db.commit().unwrap();
-    let own = db.r.shared.own().clone();
+    let own = db.r.shared.own();
     let at = AtomicOrdering::Relaxed;
     let handle = db.reader().unwrap();
     let scans = |db: &Db| {
@@ -238,4 +238,76 @@ fn a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more() {
     drop(handle);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a store may have is its limit less what others hold of it: the
+/// process's other anonymous bytes, the group's shared memory, and nothing
+/// of the store's own; a memory stated is the store's whole.
+#[test]
+fn a_neighbours_memory_is_out_of_what_a_store_is_sized_by() {
+    const LIMIT: u64 = 4 << 30;
+    let opts = Options::default();
+    let read = zselect::Budget {
+        shmem: Some(200 << 20),
+        ..zselect::Budget::of(LIMIT, 2500 << 20, None)
+    };
+    let room = |opts: &Options, own| Db::room_of(opts, own, Some(&read)).unwrap();
+    assert_eq!(room(&opts, 0), LIMIT - (2700 << 20));
+    assert_eq!(room(&opts, 300 << 20), LIMIT - (2400 << 20));
+    assert_eq!(room(&opts, LIMIT), LIMIT, "more counted than is resident");
+    assert_eq!(Db::room_of(&opts, 0, None), None);
+    let sized = Db::sized_by(&opts, Some(&read));
+    assert_eq!(
+        Db::resolve_auto_cache(&opts, Platform::Read(&sized)) as u64,
+        (LIMIT - (2700 << 20)) / 8
+    );
+    let stated = Options {
+        memory_budget: Some(LIMIT),
+        ..Options::default()
+    };
+    assert_eq!(room(&stated, 0), LIMIT);
+}
+
+/// A table that fills with no landing beside it reads the room on the way:
+/// what a neighbour took since the table was made comes off its top.
+#[test]
+fn a_neighbour_that_grows_under_a_table_brings_its_top_down() {
+    for grows in [false, true] {
+        let dir = fresh(&format!("top-on-the-way-{grows}"));
+        let inject = std::sync::Arc::new(zfile::ZInject::new());
+        inject.set_room(120 << 20, 0, 0);
+        let opts = Options {
+            zpages: ZPages::Off,
+            zpages_inject: Some(inject.clone()),
+            seal_bytes: 64 << 20,
+            seal_max_pct: 0,
+            seal_idle: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        // The room read by a freeze and its landing: a top near forty.
+        db.put(b"first", b"v");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.put(b"second", b"v");
+        db.commit().unwrap();
+        let sealed = |db: &Db| {
+            db.shared
+                .seal_counts
+                .room_seals
+                .load(AtomicOrdering::Relaxed)
+        };
+        if grows {
+            inject.set_room(120 << 20, 90 << 20, 0);
+        }
+        for i in (0..20_000u32).rev() {
+            db.put(&i.to_be_bytes(), &[7u8; 1024]);
+            if i % 100 == 0 {
+                db.commit().unwrap();
+            }
+        }
+        assert_eq!(sealed(&db) > 0, grows, "{} seals", sealed(&db));
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

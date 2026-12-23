@@ -2204,22 +2204,50 @@ impl Db {
         }))
     }
 
-    /// The memory limit of a reading of the platform, the seam's where a
-    /// test has set one.
-    pub(super) fn limit_of(opts: &Options, platform: Option<&zselect::Budget>) -> Option<u64> {
-        opts.inject()
-            .and_then(|i| i.room())
-            .flatten()
-            .map(|(limit, ..)| limit)
-            .or(platform.map(|b| b.limit))
+    /// The memory a store whose owners hold `own` may have by a reading of
+    /// the platform, the seam's where a test has set one: the limit less
+    /// what others hold of it that the kernel cannot take back, the rest of
+    /// the process and the group's other processes. A neighbour with two
+    /// gigabytes of four leaves the store eighths of two, and not of four.
+    /// Shared memory is not told apart from a cipher's plaintext, so a store
+    /// under one leaves it out. A memory stated is the store's whole.
+    pub(super) fn room_of(
+        opts: &Options,
+        own: u64,
+        platform: Option<&zselect::Budget>,
+    ) -> Option<u64> {
+        if let Some((limit, others, kernel)) = opts.inject().and_then(|i| i.room()).flatten() {
+            return Some(limit.saturating_sub(others).saturating_sub(kernel));
+        }
+        let b = platform?;
+        if opts.memory_budget.is_some() {
+            return Some(b.limit);
+        }
+        let shmem = match opts.encryption {
+            Encryption::None => b.shmem.unwrap_or(0),
+            #[cfg(feature = "cipher")]
+            _ => 0,
+        };
+        let others = b.anon.saturating_add(shmem).saturating_sub(own);
+        Some(b.limit.saturating_sub(others))
     }
 
-    /// The controller's look, or a landing's, has read `limit` where the store was sized by
-    /// another: what an option leaves to the memory available is resolved
-    /// again, and the room is read at the next freeze or landing, whose
-    /// top the old limit gave. A group's limit moves while its processes
-    /// run, and a store that kept the open's eighths under a smaller one
-    /// was killed at its next burst.
+    /// What an open sizes the store's bounds by, as a reading of a limit
+    /// nobody else holds anything of (`Db::room_of`).
+    pub(super) fn sized_by(
+        opts: &Options,
+        platform: Option<&zselect::Budget>,
+    ) -> Option<zselect::Budget> {
+        Db::room_of(opts, 0, platform).map(|room| zselect::Budget::of(room, 0, None))
+    }
+
+    /// The segment work's look has read `limit` as what the store may have
+    /// (`Db::room_of`) where it was sized by another: what an option leaves
+    /// to the memory available is resolved again, and the room is read
+    /// at the next freeze or landing, whose top the old one gave, or on the
+    /// live table's way to it (`Db::room_floor`). A group's limit moves while its
+    /// processes run, and so does what the others hold of it, and a store
+    /// that kept the open's eighths under less was killed at its next burst.
     #[cold]
     #[inline(never)]
     pub(super) fn limit_moved(opts: &Options, shared: &Shared, limit: u64) {
