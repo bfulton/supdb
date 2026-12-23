@@ -285,7 +285,8 @@ pub struct Options {
     /// the memory (the scan cache's share, the table pool, the frozen
     /// tables' bound, the compact form's budget) is sized by this, with no
     /// refaults counted and no anonymous memory charged against it but, as
-    /// the scan cache grows, the store's own memtables and block cache. For a
+    /// the scan cache grows, the store's own memtables and block cache, what
+    /// idle handles hold of it (`scan_cache_bytes`) among it. For a
     /// caller that knows its memory better than the platform says, and for
     /// a measurement that has to read the same in two runs.
     pub memory_budget: Option<u64>,
@@ -1213,9 +1214,15 @@ pub struct Options {
     pub scan_block_cache: bool,
     /// The most bytes the block cache holds in built blocks: the writer's,
     /// which every handle's scans read while they are whole, and beside
-    /// them the same again for the blocks all the caller's handles build
-    /// for themselves, each held to what the others leave of it and to one
-    /// block where they leave less. Zero, the
+    /// them the same again for the blocks the caller's handles build for
+    /// themselves, together. A handle has of that what the others leave, or
+    /// an even part of it where they leave less: a handle that filled the
+    /// cache before the others came keeps what it built until it next
+    /// builds or drops, and while such handles sit idle the handles hold up
+    /// to twice the budget between them. A handle that holds its part builds
+    /// one block in eight of those its scans come to past it, in place of
+    /// one it held, and merges the rest as with the cache off; one left
+    /// room for fewer than four blocks merges them all. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
     /// the cgroup's bound or of the machine's memory, none where neither can
     /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least

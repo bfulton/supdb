@@ -745,6 +745,9 @@ pub(super) struct FormsState {
     /// (`Reader::cache_budget`).
     pub(super) auto_credit: std::cell::Cell<bool>,
     pub(super) auto_base: std::cell::Cell<usize>,
+    /// The blocks walked for want of room since one was built
+    /// (`Reader::no_room`).
+    pub(super) short_turns: std::cell::Cell<u32>,
     /// When a grant was last held to its place (`Reader::hold_copies_look`).
     pub(super) credit_looked: std::cell::Cell<Option<std::time::Instant>>,
     /// `Shared::tables_landed` as the upkeep thread's pass in flight
@@ -1016,6 +1019,7 @@ impl FormsState {
             snap_stale: std::cell::RefCell::new(SlotSet::default()),
             log_seen: std::cell::Cell::new(0),
             log_gen: std::cell::Cell::new(0),
+            short_turns: std::cell::Cell::new(0),
             snap_entries: std::cell::Cell::new(0),
             ahead: std::cell::RefCell::new(None),
             over: std::cell::RefCell::new(None),

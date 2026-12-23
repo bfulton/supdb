@@ -1288,9 +1288,9 @@ scan_at_probe::scans
 ~land: supdb::db::BuildCtx::deltas_for 0.006
 ~land: supdb::db::BuildCtx::copy_from_deltas 0.003
 ~land: supdb::db::Reader::splice_run 0.002
-# The handles hold the block cache's budget together
-# (`Reader::set_cache_bytes`): each form built or shed moves the handles'
-# sum with the handle's own, and a budget is less what the others hold.
+# The handles hold the block cache's budget together (`Reader::share_of`):
+# each form built or shed asks whether the handle is a caller's, which says
+# in its own slot what it holds.
 ~land: supdb::db::Reader::set_cache_bytes 0.13
 ~land: supdb::db::Reader::cache_over_binds 0.056
 ~land: supdb::db::Reader::list_built_bytes 0.035

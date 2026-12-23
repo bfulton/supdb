@@ -3238,20 +3238,35 @@ impl Reader {
         budget.saturating_sub(others).max(even.min(second)).max(1)
     }
 
-    /// Whether the other handles leave this one room for fewer than
-    /// `SHARE_BLOCKS` blocks of the cache's budget, by what a block of the
-    /// store's keys takes. Forms built into that are shed before a scan
-    /// comes back to them, so none are: a block with keys over it is walked
-    /// in its sources (`WideBlock::short`), as with the cache off. A budget
-    /// that small with no other handle in it is the caller's own choice,
-    /// and holds the block in hand.
+    /// Whether a block with keys over it is walked in its sources
+    /// (`WideBlock::short`), as with the cache off, for want of room for its
+    /// form: where the other handles leave this one a part of the budget
+    /// that is fewer than `SHARE_BLOCKS` blocks, by what a block of the
+    /// store's keys takes, none is built; and where it holds its part
+    /// already, one in `SHARE_TURNS` is, in place of what is shed for it. A
+    /// form built at every visit over a set of blocks larger than the part
+    /// is shed before a scan comes back to it, which costs more than the
+    /// walk it saves; one in a few follows a set that moves. A budget
+    /// too small with no other handle in it is the caller's own choice, and
+    /// every block is built into it.
     #[cold]
     #[inline(never)]
     pub(super) fn no_room(&self) -> bool {
+        let turns = &self.fs().short_turns;
+        let turn = turns.get() + 1;
+        let block = CACHE_BLOCK * self.state().mean_key_bytes;
         let short = || {
             let budget = self.whole_budget();
             let share = self.share_of(budget);
-            share < budget && share < SHARE_BLOCKS * CACHE_BLOCK * self.state().mean_key_bytes
+            if share == budget
+                || share >= SHARE_BLOCKS * block && self.fs().cache_bytes.get() + block <= share
+            {
+                // Room, and the next block asks as well.
+                turns.set(SHARE_TURNS - 1);
+                return false;
+            }
+            turns.set(turn % SHARE_TURNS);
+            share < SHARE_BLOCKS * block || turn < SHARE_TURNS
         };
         // The store's own budget grows first where the memory has the room.
         if self.whole_budget() == 0 || !short() || self.grow_auto_budget() && !short() {
@@ -3261,6 +3276,17 @@ impl Reader {
             self.bind_cache();
         }
         true
+    }
+
+    /// `no_room` asked again for a block walked for want of room, at one
+    /// walk in `SHARE_TURNS`, which the sum over the handles is made at.
+    pub(super) fn room_now(&self) -> bool {
+        let turn = self.fs().short_turns.get() + 1;
+        if turn < SHARE_TURNS {
+            self.fs().short_turns.set(turn);
+            return false;
+        }
+        !self.no_room()
     }
 
     /// What the other callers' handles hold in built blocks, bytes; none

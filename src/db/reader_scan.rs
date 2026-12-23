@@ -344,7 +344,7 @@ impl Reader {
                 let mut room = false;
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     w.walks = w.walks.saturating_add(1);
-                    room = w.short && w.walks.is_power_of_two() && !self.no_room();
+                    room = w.short && self.room_now();
                     recopy = w.covered && w.walks >= 2;
                     if hot_wide && self.wide_copy_pays(w, entries) {
                         recopy = true;

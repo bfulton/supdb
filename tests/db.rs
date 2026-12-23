@@ -20637,6 +20637,44 @@ fn a_handle_beside_idle_ones_has_an_even_part_of_the_cache() {
     assert!(held <= 2 * BUDGET, "{held} bytes held of {BUDGET}");
 }
 
+/// Handles that scan more blocks than their parts of the budget hold build
+/// one in eight of those they come to once they hold their parts, and walk
+/// the rest in their sources: built at every visit, each was shed before a
+/// scan came back to it. What they answer is the store's, and what they hold
+/// is the budget.
+#[test]
+fn handles_at_their_parts_of_the_cache_build_few_blocks_more() {
+    const BUDGET: usize = 1 << 18;
+    let db = overlaid("pool-hot", 40_000, BUDGET, true);
+    let off = overlaid("pool-hot-off", 40_000, BUDGET, false);
+    let handles: Vec<_> = (0..4).map(|_| db.reader().unwrap()).collect();
+    let want = scan_all(&off, b"key-010000", 16_000);
+    let (mut visits, mut first) = (0, 0);
+    for round in 0..4 {
+        for h in &handles {
+            assert!(scan_all(h, b"key-010000", 16_000) == want, "round {round}");
+            visits += 16_000 / 64;
+        }
+        if round == 0 {
+            first = handles.iter().map(|h| copied(h).0).sum();
+        }
+    }
+    let built: u64 = handles.iter().map(|h| copied(h).0).sum();
+    let shed: u64 = handles.iter().map(|h| copied(h).1).sum();
+    assert!(shed > 0, "the premise: the parts are full");
+    assert!(first * 2 < visits / 4, "{first} built in the first round");
+    assert!(
+        built > first && (built - first) * 7 < visits,
+        "{built} built, {first} of them in the first round, over {visits} visits"
+    );
+    let held: usize = handles.iter().map(|h| h.block_cache_bytes()).sum();
+    let largest = handles.iter().map(|h| h.block_cache_largest()).max();
+    assert!(
+        held <= BUDGET + 4 * largest.unwrap(),
+        "{held} held of {BUDGET}"
+    );
+}
+
 /// Handles claimed one after another, each filling its part before the next
 /// comes and idle from then on, hold twice the budget between them at the
 /// most, a block in hand each aside. What is left to the last is under a few
@@ -20677,7 +20715,7 @@ fn a_handle_with_no_room_in_the_cache_copies_no_block() {
         copied(&last)
     );
     drop(idle);
-    for _ in 0..8 {
+    for _ in 0..9 {
         last.scan(b"key-020000", 512, kv(&mut |_, _| {})).unwrap();
     }
     let (built, _) = copied(&last);
