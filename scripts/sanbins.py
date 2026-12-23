@@ -112,6 +112,21 @@ def run(name, path, skips, report, out):
     return None, said
 
 
+def told(log, report):
+    """What a failing binary's log says of it, for a job whose disk is gone
+    with it: each failure, panic and watchdog's line and the first report
+    whole, with the log's last lines."""
+    lines = log.read_text(errors="replace").splitlines()
+    keep = set(range(max(0, len(lines) - 15), len(lines)))
+    for i, l in enumerate(lines):
+        if re.search(r"\.\.\. FAILED$|panicked at |^watchdog: ", l):
+            keep.update(range(i, min(i + 4, len(lines))))
+    first = next((i for i, l in enumerate(lines) if report in l), None)
+    if first is not None:
+        keep.update(range(first, min(first + 90, len(lines))))
+    return "\n".join("  " + lines[i][:300] for i in sorted(keep))
+
+
 def main():
     group, report, out, *leave = sys.argv[1:]
     out = Path(out).resolve()
@@ -138,6 +153,7 @@ def main():
         print(f"{group}: {wrong or said}", flush=True)
         if wrong:
             bad.append(wrong)
+            print(f"{group}: {b}'s log:\n{told(out / f'{b}.log', report)}", flush=True)
         return said
 
     with ThreadPoolExecutor(2) as pool:
