@@ -2464,6 +2464,110 @@ fn a_fall_back_to_a_slot_from_before_any_log_retired_loses_no_synced_commit() {
     }
 }
 
+/// What a kill at each slot write leaves, under a cipher: writes, seals,
+/// syncs, merges and reopens beside each other, the directory copied before
+/// each slot is written. Each copy opens with every commit that had
+/// returned, so the place its newest slot says is behind none it does not
+/// cover, with the log's files kept or recycled, rotated at the seal or
+/// not, in runs of ordered ingest or in frames, and in files or in one
+/// file. With the newer slot damaged it opens with every one of them, or is
+/// refused: a place in a file recycled since says so.
+#[test]
+fn a_kill_at_any_slot_write_leaves_the_place_of_what_the_slot_covers() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    const SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
+    type Kill = (u32, u64, Vec<(String, Vec<u8>)>);
+    let (mut kills, mut refused, mut fell_back) = (0, 0, 0);
+    for set in 0..16 {
+        let on = |bit: u32| set >> bit & 1 == 1;
+        let dir = common::scratch_name(&format!("slot-kills-{set}"));
+        let opts = || Options {
+            seal_bytes: 8 << 10,
+            recycle_wal: on(0),
+            seal_rotates_wal: on(1),
+            direct_ingest: on(2),
+            direct_puts: on(2),
+            one_file: on(3),
+            l0_trigger: 2,
+            ..under(57)
+        };
+        let done = Arc::new(AtomicU32::new(0));
+        let seen: Arc<Mutex<Vec<Kill>>> = Arc::default();
+        let watch = |db: &Db| {
+            let (done, seen, dir) = (done.clone(), seen.clone(), dir.clone());
+            db.watch_slot_writes(Some(Arc::new(move |w: &supdb::db::SlotWrite| {
+                let returned = done.load(SeqCst);
+                let kill = (returned, w.seq, snapshot(&dir));
+                seen.lock().unwrap().push(kill);
+            })));
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for c in 0..240u32 {
+            if c % 80 == 40 {
+                db.crash();
+                db = Db::open(&dir, opts()).unwrap();
+            }
+            if c % 80 == 0 || c % 80 == 40 {
+                watch(&db);
+            }
+            for i in 0..4 {
+                db.put(&k(c * 4 + i), &[c as u8; 60]);
+            }
+            db.put(&k(100_000 + c % 7), &v(c, 0));
+            db.commit().unwrap();
+            done.store(c + 1, SeqCst);
+            match c % 23 {
+                5 => db.seal().unwrap(),
+                11 => db.sync().unwrap(),
+                17 => db.flush().unwrap(),
+                _ => {}
+            }
+        }
+        db.settle().unwrap();
+        db.crash();
+        let opened = |what: &str, n: u32| -> Option<String> {
+            let db = match Db::open(&dir, opts()) {
+                Ok(db) => db,
+                Err(e) => return Some(e.to_string()),
+            };
+            for c in 0..n {
+                for i in 0..4 {
+                    assert_eq!(db.count(&k(c * 4 + i)).unwrap(), 1, "{what}: {c}");
+                }
+            }
+            db.crash();
+            None
+        };
+        let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+        seen.push((240, u64::MAX, snapshot(&dir)));
+        for (n, seq, files) in &seen {
+            kills += 1;
+            let what = format!("set {set}, the slot of {seq}, {n} commits");
+            restore(&dir, files);
+            let e = opened(&what, *n);
+            assert_eq!(e, None, "{what}");
+            for slot in SLOTS {
+                let mut bad = files.clone();
+                let at = bad.iter().position(|(n, _)| n == slot).unwrap();
+                let len = bad[at].1.len();
+                if len == 0 {
+                    continue;
+                }
+                bad[at].1[len / 2] ^= 0x5a;
+                restore(&dir, &bad);
+                match opened(&format!("{what}, {slot} damaged"), *n) {
+                    None => fell_back += 1,
+                    Some(_) => refused += 1,
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    println!("{kills} kills, {fell_back} opened on the other slot, {refused} refused");
+    assert!(kills > 200 && refused > 0 && fell_back > kills, "{kills}");
+}
+
 /// A store dropped without its close, its memory gone with it, opens from
 /// its directory as everything it had committed; and a copy of the
 /// directory taken while the store is open opens beside it, under the same
