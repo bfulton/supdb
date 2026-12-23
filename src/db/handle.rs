@@ -1192,6 +1192,11 @@ pub struct Db {
     /// which goes with the batch it was part of where that batch is
     /// dropped (`rollback`); any other error kept there is answered.
     pub(super) pending_refusal: bool,
+    /// The log is still to say that a run of ordered ingest closed
+    /// unsynced before its next frame (`Db::say_loose_run`): the step was
+    /// refused, its failure or one before it is in `pending_err`, and the
+    /// call that answers that makes the step again.
+    pub(super) run_unsaid: bool,
     /// The store's kept failure, as its answer (`kept_answer`): the first
     /// error after which the device may not hold what the store told it
     /// to. The writer's own -- a failed fdatasync or fsync of the log (the

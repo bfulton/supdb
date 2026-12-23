@@ -216,6 +216,10 @@ impl Db {
             }
             return Ok(());
         }
+        debug_assert!(
+            !self.run_unsaid || !self.wal.staged(),
+            "a batch logged past a run the log does not say closed unsynced"
+        );
         self.wal.mark_commit();
         self.log_trim();
         if let Err(e) = self.wal.write() {

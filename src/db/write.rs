@@ -1252,9 +1252,8 @@ impl Db {
             .mem()
             .truncate_entries(self.wkey.writing(), committed);
         // The run is handed whatever the close answers, so a failure of it
-        // -- the next log file not marked as following a run left loose
-        // (`close_run`) -- is the store's lost durability, which every
-        // commit, sync and flush answers from here (`Db::lost`).
+        // is the store's lost durability, which every commit, sync and
+        // flush answers from here (`Db::lost`).
         if let Err(e) = self.close_direct_under(fresh) {
             let _ = self.keep_lost(e);
         }
@@ -1955,7 +1954,9 @@ impl Db {
     pub(super) fn refuse_commit(&mut self, e: std::io::Error) -> std::io::Error {
         let e = self.answer_pending(e);
         self.pending_refusal = false;
-        self.fail_staged(e)
+        let e = self.fail_staged(e);
+        self.answer_unsaid();
+        e
     }
 
     /// A commit refused by a failure of the store's segment work that no
@@ -2017,7 +2018,7 @@ impl Db {
             return Ok(true);
         }
         self.owe(e);
-        Ok(())
+        Ok(false)
     }
 
     /// A staged batch dropped: counted, and said to the look at the
@@ -2262,6 +2263,9 @@ impl Db {
         let pending = self.pending_err.take();
         let refusal = std::mem::take(&mut self.pending_refusal);
         let dropped = self.drop_staged();
+        if pending.is_some() {
+            self.answer_unsaid();
+        }
         if let Some(l) = &self.lost {
             let e = kept_copy(l);
             self.pending_err = Some(kept_copy(l));
@@ -3475,11 +3479,39 @@ impl Db {
             )));
         }
         self.loose_runs.push(run);
-        // If the log cannot be made to say the run closed unsynced, the
-        // failure is kept, whoever closed the run: the frames after it
-        // would stand past a gap that no header owns, and an open after a
-        // power cut that took the run's end would refuse them.
-        self.wal_after_loose_run().map_err(|e| self.keep_lost(e))
+        self.say_loose_run();
+        Ok(())
+    }
+
+    /// `wal_after_loose_run`, a failure of it owed: no frame goes into the
+    /// log before its header says what it stands past, since an open after
+    /// a power cut that took the run's end would refuse a gap no header
+    /// owns. So the next call that commits anything answers the failure,
+    /// drops its batch, and makes the step again with nothing staged
+    /// (`answer_unsaid`), whoever closed the run. A write of the log that
+    /// could not be put back is kept already (`wal_write_failed`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn say_loose_run(&mut self) {
+        self.run_unsaid = false;
+        let Err(e) = self.wal_after_loose_run() else {
+            return;
+        };
+        if self.lost.is_some() {
+            return;
+        }
+        self.run_unsaid = true;
+        self.pending_err.get_or_insert(e);
+    }
+
+    /// The step a call owes the log (`say_loose_run`), made again by the
+    /// call that has answered its failure, behind the drop of what was
+    /// staged. One that fails again is the next call's to answer.
+    #[inline(never)]
+    pub(super) fn answer_unsaid(&mut self) {
+        if self.run_unsaid && self.lost.is_none() {
+            self.say_loose_run();
+        }
     }
 
     /// The log made to say that a run of ordered ingest closed before its

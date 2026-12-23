@@ -843,6 +843,7 @@ impl Db {
                 share_flip: std::cell::Cell::new(false),
                 pending_err: None,
                 pending_refusal: false,
+                run_unsaid: false,
                 lost: None,
                 fail_log_sync: 0,
                 #[cfg(feature = "testing")]
@@ -2827,6 +2828,7 @@ impl Db {
             share_flip: std::cell::Cell::new(false),
             pending_err: None,
             pending_refusal: false,
+            run_unsaid: false,
             lost: None,
             fail_log_sync: 0,
             #[cfg(feature = "testing")]

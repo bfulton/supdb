@@ -240,9 +240,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   (`Maint::retire_covered`, `Maint::retire_seg`, `RetireList`).
 - **owed.** Left for a later step and recorded where it was left: a sync not
   yet made, a fill not yet done (`Db::owes_sync`).
-- **kept, lost.** A failed sync, a seal that fails, a log write that cannot
-  be cut back, or a log that cannot be made to say a run closed unsynced
-  before it is *kept*: every later commit, `sync`, `flush` and
+- **kept, lost.** A failed sync, a seal that fails, or a log write that
+  cannot be cut back is *kept*: every later commit, `sync`, `flush` and
   `settle` answers it until the store is reopened. Nothing is retried, and
   reads go on. The segment work's own kept failure is a *wedge*
   (`Db::lost`, `Db::keep_lost`, `Shared::wedge`).
