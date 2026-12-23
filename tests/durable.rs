@@ -31,11 +31,16 @@ use common::{kv, scratch, seg_names, vf};
 /// durability is a sync of the data file through its segment's own handle
 /// there (`vault::File::ride`, `One::sync`). A test about the files a store
 /// of files keeps in its directory names that store (`common::files`).
+///
+/// The memory is stated, room for every table a test freezes: sized by a
+/// machine with little of it, the writer waited for room in the frozen list
+/// behind landings the test itself held, and never came back.
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
         // A put here is a write to the log (`common::options`).
         direct_puts: false,
+        memory_budget: Some(8 << 30),
         ..Options::default()
     }
 }

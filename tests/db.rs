@@ -21625,27 +21625,6 @@ fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The holds on a merge's landing and on the plan let go from a thread of
-/// the test's own, `after` from now, through a handle: for a test whose
-/// writer waits on what a hold keeps from happening. The join answers the
-/// instant just before the holds were let go, so a test can hold a wait's
-/// end to the release that ended it.
-fn merge_holds_off_after(
-    db: &Db,
-    after: std::time::Duration,
-) -> std::thread::JoinHandle<std::time::Instant> {
-    let h = db.reader().unwrap();
-    std::thread::spawn(move || {
-        // Time on purpose: the writer's wait is held this long, and the
-        // callers read its length (`room_piece_wait_max_ms_n`, the seal's
-        // own time), which no count can stand for.
-        std::thread::sleep(after);
-        let at = std::time::Instant::now();
-        h.hold_merges_from_handle(false, false);
-        at
-    })
-}
-
 /// A merge held at its landing, let go once the writer is parked on it,
 /// by a thread with a handle that stands from before the first load: the
 /// writer parked is the test's own thread, and starts nobody. The thread
@@ -21876,7 +21855,6 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
         db.seal()
     };
     let until = |what: &str, f: &dyn Fn() -> bool| wait_for(what, f);
-    let hold = std::time::Duration::from_millis(200);
     // What the writer's next seal does behind the held plan.
     let behind = |db: &mut Db, what: &str| {
         assert_eq!(db.stats().merges_in_flight, 0, "{what}: no merge in flight");
@@ -21893,14 +21871,25 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
             );
         }
         let waits = census(db, "room_piece_waits_n");
-        let release = merge_holds_off_after(db, hold);
-        let t = std::time::Instant::now();
+        // The plan let go once the writer is parked for it: the pieces
+        // stand past the allowance before the load, and nothing lands
+        // until then, so its first park is the pieces'.
+        let (h, parks) = (db.reader().unwrap(), db.wake_counts().room.0);
+        let release = std::thread::spawn(move || {
+            wait_then_go_on(|| {
+                wait_past("the writer's park behind the plan", parks, || {
+                    h.wake_counts().room.0
+                });
+            });
+            let at = std::time::Instant::now();
+            h.hold_merges_from_handle(false, false);
+            at
+        });
         piece(db).unwrap();
-        let waited = t.elapsed();
-        release.join().unwrap();
+        let handed = std::time::Instant::now();
         assert!(
-            waited >= hold * 3 / 4,
-            "{what}: the seal was handed {waited:?} on, the plan unmade"
+            handed >= release.join().unwrap(),
+            "{what}: the seal was handed with the plan unmade"
         );
         assert!(
             census(db, "room_piece_waits_n") > waits,
@@ -28385,8 +28374,17 @@ fn a_flush_owed_anything_waits_for_its_seals_fsync() {
         assert!(db.in_flight().0, "the held seal is between its phases");
         assert_eq!(db.levels(), (1, 0), "the held seal is the first partition");
         drain_load(&mut db, second);
-        let _release = db.release_seal_durable_after(std::time::Duration::from_secs(1));
+        let (h, joins) = (db.reader().unwrap(), db.seal_joins_begun());
+        let release = std::thread::spawn(move || {
+            wait_then_go_on(|| {
+                wait_past("the flush's join of the held seal", joins, || {
+                    h.seal_joins_begun()
+                });
+            });
+            h.hold_seal_durable_from_handle(false);
+        });
         db.flush().unwrap();
+        release.join().unwrap();
         assert_eq!(
             db.seal_waits().drains_early,
             0,
@@ -28999,7 +28997,15 @@ fn idle(h: &Reader) -> supdb::db::IdleWakes {
 /// A store at rest, written, flushed and read, with its threads asleep:
 /// the segment work's loop asleep and the upkeep thread too, waited for by
 /// their counts. Returns the handle the test reads through.
-fn store_at_rest(name: &str, opts: Options) -> (PathBuf, Db, Reader) {
+///
+/// The controller's reading of the machine is held: room for every byte, and
+/// a memory group that refaults nothing. Read off the machine, a neighbour's
+/// refaults took the controller out of the phase the loop sleeps in
+/// (`Maint::idle_now`) for as long as they lasted.
+fn store_at_rest(name: &str, mut opts: Options) -> (PathBuf, Db, Reader) {
+    let inject = opts.zpages_inject.get_or_insert_with(Default::default);
+    inject.set_budget(1 << 50);
+    inject.set_refault_rate(0.0);
     let d = scratch(name);
     let mut db = Db::create(&d, opts).unwrap();
     for i in 0..20_000u32 {

@@ -2316,6 +2316,16 @@ impl Reader {
         (self.segs().len() - self.l0_len(), self.l0_len())
     }
 
+    /// A test's: the joins of a seal's thread begun (`Maint::land_front`),
+    /// from any handle, so a thread other than the writer's knows a flush is
+    /// at the seal a hold keeps from its fsyncs: that wait is the thread's
+    /// join, and no park of a wait that wakes end.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_joins_begun(&self) -> u64 {
+        self.shared.seal_joins_begun.load(AtomicOrdering::Acquire)
+    }
+
     /// A test's: `Db::hold_seal_durable` from a handle, so a thread other
     /// than the writer's can lift the hold while the writer waits in a
     /// flush for the seal it holds.

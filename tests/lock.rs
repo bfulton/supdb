@@ -170,6 +170,16 @@ fn alone(me: &str) -> bool {
     false
 }
 
+/// What a forked child leaves with once it has done all it was to do. No
+/// other end of it gives this: a runtime that ends the child where it
+/// starts a thread left with a success of its own.
+#[cfg(target_os = "linux")]
+const SAID: i32 = 42;
+
+/// What a forked child's wait says where it left with `SAID`.
+#[cfg(target_os = "linux")]
+const DONE: i32 = SAID << 8;
+
 /// A forked child's copy of an open store promises nothing and writes
 /// nothing: every call of it that promises durability is refused, a batch
 /// past the run writer's buffer stays off the run's file, and its drop
@@ -327,7 +337,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             }
         }));
         // SAFETY: ends the child.
-        unsafe { libc::_exit(if ran.is_ok() { 0 } else { 99 }) };
+        unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
     }
     for i in 1..5 {
         batch(&mut db, i, b"parent").unwrap();
@@ -352,7 +362,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     let mut status = 0;
     // SAFETY: this test's own child, waited for once.
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    assert_eq!(status, 0, "{tag}: the child's step, or its signal");
+    assert_eq!(status, DONE, "{tag}: the child's step, or its signal");
     assert!(logs() == before, "{tag}: the child wrote the log");
     db.hold_upkeep_pass(false);
     for i in 5..8 {
@@ -436,14 +446,14 @@ fn a_forked_child_opens_a_store_its_parent_has_closed() {
                 std::mem::forget(kept);
             }));
             // SAFETY: ends the child.
-            unsafe { libc::_exit(if ran.is_ok() { 0 } else { 99 }) };
+            unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
         }
         db.close().unwrap();
         go_w.write_all(&[1]).unwrap();
         let mut status = 0;
         // SAFETY: this test's own child, waited for once.
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-        assert_eq!(status, 0, "{tag}: the child's end");
+        assert_eq!(status, DONE, "{tag}: the child's end");
         let db = Db::open(&d, opts()).unwrap();
         let n = db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
         assert_eq!(n, 51, "{tag}");
@@ -511,13 +521,13 @@ fn a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one() {
             assert!(e.is_err(), "the parent's handle read in the child");
         }));
         // SAFETY: as above.
-        unsafe { libc::_exit(if ran.is_ok() { 0 } else { 99 }) };
+        unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
     }
     whole(&r, 1);
     let mut status = 0;
     // SAFETY: this test's own child, waited for once.
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    assert_eq!(status, 0, "the child's end");
+    assert_eq!(status, DONE, "the child's end");
     whole(&r, 1);
     drop(r);
     let db = Db::open(&own, opts(true)).unwrap();
@@ -566,7 +576,13 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
         // Of the call before it, which failed part way.
         let end = w.finish(1).is_err();
         // SAFETY: ends the child.
-        unsafe { libc::_exit(i32::from(!put) + 2 * i32::from(!end)) };
+        unsafe {
+            libc::_exit(if put && end {
+                SAID
+            } else {
+                i32::from(!put) + 2 * i32::from(!end)
+            })
+        };
     }
     put(&mut w, 2000..6000, 1).unwrap();
     w.finish(1).unwrap();
@@ -576,6 +592,6 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
     // SAFETY: this test's own child, waited for once.
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     assert!(whole == std::fs::read(&p).unwrap(), "the child wrote it");
-    assert_eq!(status, 0, "the child's calls");
+    assert_eq!(status, DONE, "the child's calls");
     let _ = std::fs::remove_dir_all(&d);
 }
