@@ -66,6 +66,20 @@ docs have the layout and how many files one key should be used for.
 `Options::encryption` says how: `Encryption::None`, the default,
 `Encryption::Kernel` or `Encryption::Cipher`.
 
+### Backing up an encrypted store
+
+`Db::checkpoint` is refused under either encryption. Close the store and copy
+its whole directory.
+
+- **Under a cipher** the copy is ciphertext. It needs every file, the marker
+  `supdb.cipher` among them, and opens as the store did when it was copied:
+  under the key that was yours then, whatever `cipher_rewrap` has done to the
+  original since. Keep that key for as long as the copy. A
+  [mark](#a-mark-you-hold) opens it only if it was taken no later than the copy.
+- **Under the kernel's encryption** a copy is plaintext, since files are read
+  through the key, and it opens with `Encryption::None`. Keep it on storage that
+  is encrypted itself.
+
 ### Under the kernel's encryption
 
 ```rust,no_run

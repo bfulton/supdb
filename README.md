@@ -184,7 +184,7 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 
 - **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every commit its sync policy had made durable must be there after, and none in part.
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
-- **Damage:** files [altered with their checksums recomputed](tests/forged.rs) must make no reader panic or hang, and are refused where a check covers what was altered.
+- **Damage:** a segment [altered with its checksums recomputed](tests/forged.rs) must make no segment reader panic or hang. [Files built to mislead](tests/hostile.rs) must be read right or refused, by each of them.
 - **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish, the retire lists, a shared table's stripes and a close, and the whole suite on ARM, whose memory order is weaker.
 - **Unsafe code:** reading through `mmap` and sharing memory between threads without locks take a lot of it. The address sanitizer checks what the tests reach, and [Miri](scripts/miri.sh) the key index, the block decoder and a segment's reads.
 - **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, reads every checked-in store in the clear, those 0.1.0 wrote among them, and must find in each the keys and values that were written.

@@ -834,6 +834,17 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   compaction filters; and tracing a store's operations and replaying them
   against another. Done for each when the owner has turned it down here, or it
   is built with a test, a section of the guide and a cell in the suite.
+- **One copy of a scan for every closure.** `Reader::scan` and the calls like it
+  take the callback by value, so a program compiles the scan again at each call
+  site. In a program of five scans on this repository's build host, each site
+  past the first took about 5 s of compile time and 0.4 MB, and nearly nothing
+  where each was passed as a `&mut dyn FnMut`. Done when the public calls share
+  one body, or a count of the scan's instructions says what the shared body
+  costs a key and the choice is the caller's by name.
+- **A checkpoint of an encrypted store.** `Db::checkpoint` is refused under
+  either encryption, so a backup is a copy of the closed store's directory. Done
+  when an open store under a caller's cipher makes one, held by a test that
+  cuts the power at each step.
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.

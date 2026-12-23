@@ -90,6 +90,9 @@ fn read(db: &Db) -> supdb::Result<()> {
 
 A read lends each value where it lies, for the length of the callback. The
 limit of a scan counts keys, and it returns the number of keys it handed over.
+The compiler makes a copy of the scan for each closure a program passes, which a
+program with many call sites pays in build time and size. Passed as a
+`&mut dyn FnMut(&[u8], &[u8])`, they share one copy.
 Under `Isolation::Latest` and `Isolation::Snapshot` a scan or a cursor sees each
 commit whole or not at all, however long it runs. Under `Isolation::Dirty` it
 sees the writer's staged batch as far as it had come when the read began, and
@@ -181,9 +184,10 @@ misread it, so a reader refuses the file rather than serving wrong bytes.
 
 A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's
-`LOCK`, and the lock goes with the process that holds it. A close gives it
-up at once, whether or not a child the process forked still holds a copy of
-its descriptors.
+`LOCK`. A close gives the lock up at once, whether or not a child the process
+forked still holds a copy of its descriptors. A process that dies without a
+close gives it up as it ends, unless a child it forked is still running: the
+lock is then held until that child ends or calls `exec`.
 
 A store does not cross a `fork`. In the child, every call of an inherited
 `Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,
@@ -289,8 +293,9 @@ refused until the store is reopened.
 
 ## Errors
 
-Every call answers with `supdb::Error`, whose `kind()` is what a program
-matches on and whose text names the step that failed:
+Every call of a store answers with `supdb::Error`, whose `kind()` is what a
+program matches on. Where the system refused a step, `raw_os_error()` has its
+code, and the text may be the system's words alone, with no file named:
 
 | `ErrorKind` | What happened |
 |---|---|
@@ -305,6 +310,25 @@ matches on and whose text names the step that failed:
 | `Internal` | a fault of the library's own |
 
 A mistake in a call is never reported as damage.
+
+### When the disk is full
+
+What a full disk refuses says what to do next. In each case the error a call
+answers is `Io`, with `raw_os_error()` 28 (`ENOSPC`), or `Kept`:
+
+- **A commit's own write.** The commit answers `Io` and none of its batch is in
+  the store. Once there is room, stage the batch again and commit it: the store
+  goes on without being reopened.
+- **A seal's segment, or a manifest slot.** The store keeps the failure. Every
+  commit, `sync`, `flush`, `settle` and `close` after it answers `Kept`, and
+  freeing space changes nothing until the store is dropped and opened again.
+  Reads go on. The open replays the log, so every commit that was durable is
+  there.
+- **A merge's output.** No commit fails, and the merge is made again later.
+
+A commit can also answer a failure that came before it: any other failure of
+the store's own thread, such as a damaged segment met by a merge, is answered
+once by the next commit, which commits nothing. Stage its batch again.
 
 ## Readers on other threads
 
@@ -323,6 +347,10 @@ handle while one of its cursors stands, is part of that read or cursor and sees
 the state it began with, unless the callback has changed the handle's isolation
 since or taken a snapshot. A thread that keeps a cursor and wants the latest
 state reads through a second handle (`Db::reader`).
+
+A `Db` has the same read calls, and its own reads always see everything it has
+written, what is staged included. `snapshot`, `set_isolation` and `release` do
+nothing on a `Db`: they are a reader's.
 
 ```rust,no_run
 use supdb::{Db, Isolation, Options};
@@ -354,7 +382,8 @@ the store's filesystem and that filesystem has hard links, so it costs a flush
 and takes no space until the live store's merges retire what the two share;
 elsewhere, and from a store kept in one file, they are copied.
 A checkpoint is of a store in the clear: under either encryption it is
-refused.
+refused, and the store is [copied while it is
+closed](encryption.md#backing-up-an-encrypted-store).
 
 ```rust,no_run
 use supdb::{Db, Options};
