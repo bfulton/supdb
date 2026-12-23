@@ -199,8 +199,10 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
 ' "$root" "$copy/$file" || fail "the red input $name did not apply"
   rlog="$work/red-$name.log"
   # A target directory of its own: one shared with the tree's took the
-  # tree's build of the crate for the copy's.
-  run "$copy" "$work/target-red" "$rlog" "$model" -- --exact
+  # tree's build of the crate for the copy's. Not optimised: each copy is
+  # the whole library built for one model, which fails early.
+  (export CARGO_PROFILE_CHECKED_OPT_LEVEL=0
+    run "$copy" "$work/target-red" "$rlog" "$model" -- --exact)
   [ $? != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
   grep -q "^test $model \.\.\. FAILED$" "$rlog" ||
     fail "the red input $name: $model did not run ($rlog)"
