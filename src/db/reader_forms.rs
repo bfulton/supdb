@@ -1785,7 +1785,9 @@ impl Reader {
     }
 
     /// Whether the forms kept for pins alone come to more than a quarter of
-    /// the cache's budget: the replaced ones that wait, and, where a
+    /// the cache's budget, as given or as the store opened with and not as
+    /// it has grown since into room that comes and goes
+    /// (`grow_auto_budget`): the replaced ones that wait, and, where a
     /// caller's pin stands that will hold them, the published ones the
     /// writer has replaced in its own table since its last publish
     /// (`Shared::forms_over`), which that publish retires. Past it nothing
@@ -1797,7 +1799,7 @@ impl Reader {
     /// cursor's or a long scan's, costs that and the forms it found,
     /// however long it stands beside commits, and nobody waits for it.
     pub(super) fn held_forms_past(&self) -> bool {
-        let most = self.whole_budget() / 4;
+        let most = self.opts.scan_cache_bytes.max(self.shared.auto_cache_bytes) / 4;
         let retired = self
             .shared
             .retired_forms

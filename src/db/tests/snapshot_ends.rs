@@ -1423,13 +1423,38 @@ fn forms_allocated(db: &Db) -> usize {
 #[test]
 fn a_pass_beside_a_standing_cursor_copies_a_share_of_the_forms() {
     let budget = 800 << 10;
-    let (dir, mut db) = published(
+    copies_a_share(
         "snapshot-ends-pass",
+        budget,
         Options {
             scan_cache_bytes: budget,
             ..inline()
         },
     );
+}
+
+/// The share is of the store's own budget as it opened, and not of what
+/// that has grown to since from room that may have gone
+/// (`Reader::grow_auto_budget`).
+#[test]
+fn a_grown_budget_lets_a_standing_cursor_hold_no_more() {
+    let budget = 400 << 10;
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_budget(64 << 20);
+    copies_a_share(
+        "snapshot-ends-grown",
+        budget,
+        Options {
+            scan_cache_auto_bytes: budget,
+            scan_cache_auto_room: true,
+            zpages_inject: Some(inject),
+            ..inline()
+        },
+    );
+}
+
+fn copies_a_share(name: &str, budget: usize, opts: Options) {
+    let (dir, mut db) = published(name, opts);
     let sh = db.shared.clone();
     let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
     // The forms copies of what the table holds, and published.
@@ -1438,10 +1463,24 @@ fn a_pass_beside_a_standing_cursor_copies_a_share_of_the_forms() {
         sees(db, round);
         db.put(&5u32.to_be_bytes(), &[round; 100]);
         db.commit().unwrap();
+        let _op = db.op();
+        db.state().forms_bytes.load(AtomicOrdering::Relaxed)
     };
-    filed(&mut db, 2);
+    // With no pin in the way every form is copied and published again.
+    filed(&mut db, 1);
+    let stood = filed(&mut db, 2);
+    assert_eq!(filed(&mut db, 2), stood);
     let before = forms_allocated(&db);
-    assert!(before > budget / 2, "premise: {before} bytes of forms");
+    assert!(
+        before > budget / 2 && stood == before,
+        "premise: {before} bytes of forms, {stood} published"
+    );
+    let grown = budget < before;
+    assert_eq!(
+        db.stats().reader.cache_growths > 0,
+        grown,
+        "premise: the budget grew"
+    );
     let mut c = r.cursor(b"", usize::MAX);
     assert!(c.next_value().unwrap().is_some());
     let mut most = 0;
@@ -1467,14 +1506,9 @@ fn a_pass_beside_a_standing_cursor_copies_a_share_of_the_forms() {
     assert_eq!(waits(&sh), [0; 5]);
     // With the pin gone the writes are filed and published as before it.
     filed(&mut db, 9);
-    let after = forms_allocated(&db);
-    assert!(after > before / 2, "filed again: {after} of {before}");
-    let published = {
-        let _op = db.op();
-        db.state().forms_bytes.load(AtomicOrdering::Relaxed)
-    };
-    assert!(published > before / 2, "published again: {published}");
-    sees(&o, 9);
+    assert_eq!(filed(&mut db, 10), stood, "published again");
+    assert_eq!(forms_allocated(&db), before, "filed again");
+    sees(&o, 10);
     drop((r, o));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
