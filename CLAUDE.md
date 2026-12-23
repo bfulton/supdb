@@ -112,8 +112,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - `lint` type-checks every target for macOS from Linux. A Linux-only call,
   and a test that makes a store under a cipher, go behind
   `cfg(target_os = "linux")`.
-- A switch's green (`SUPDB_TEST_STRIDE`, `SUPDB_TEST_ONEFILE`) is read after
-  a count that its mechanism fired. The fuzz runs past the gate's ranges
+- A switch's green (`SUPDB_TEST_STRIDE`, `SUPDB_TEST_ONEFILE`,
+  `SUPDB_TEST_FIRST_READ`) is read after a count that its mechanism fired. The fuzz runs past the gate's ranges
   under `ZFUZZ_CIPHER=1` and `ZFUZZ_ONEFILE=1` before a change is called
   done.
 - A merge clean by text is read for where one side's mechanism answers an
