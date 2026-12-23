@@ -418,7 +418,12 @@ its commits. A call that spans seconds is counted in the second it ended in,
 so a stall is seconds with nothing in them. A second is of the run's own
 clock, from its first operation, and the last part of one is dropped. Every
 commit is timed and one read in sixteen (`line::READS`), alike for every arm,
-so the slowest read of a second is the slowest of those. A run is said
+so the slowest read of a second is the slowest of those. The clock's price is
+why: beside one read timed in 1,024, every read timed added 85 to 260 ns to
+Supdb's point reads of a store in memory, 13 to 78 in a hundred, and at most
+115 ns to LMDB's; one in sixteen was inside the spread of three runs for both
+(`bench long --workloads moves --arms supdb,lmdb --size 1000000 --secs 2
+--runs 1 --every N` at `088aedda`, N of 1, 16 and 1,024). A run is said
 by its median second, its worst, the share of its seconds under half the
 median, and the device's bytes.
 
