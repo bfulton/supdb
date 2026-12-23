@@ -1511,6 +1511,23 @@ such citation to its commit.
 
 ### Performance past memory
 
+- [ ] **The commit that syncs under `SyncPolicy::EveryN` syncs every log
+  file since the last sync, one after another.** `Db::sync_wal` pays for
+  the directory, then for each file a rotation closed unsynced
+  (`Db::loose_wals`), then for the live one, all inside one commit. On a
+  device that is slow for each request that commit waits many times as
+  long as any other, and some of the files it waits for are given up
+  while it waits: a seal has landed, its manifest slot is synced, and the
+  file is renamed to a spare or removed, while the sync goes on through
+  the description kept for it. Two levers. A closed file's writeback
+  started as the file closes, with no wait and no promise, so that the
+  sync finds little left to write. And a file the segment work has retired
+  (`Shared::covered_retired`), which it marks only behind a slot sync that
+  returned `Ok`, passed over at its turn, as one no longer found by its
+  name already is. Done when a load under `EveryN` on a device slow for
+  each request, a test or script of the tree, reads its longest commit
+  with each lever and without, and what helps is in, with a power cut at
+  each step of the changed sync.
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.
