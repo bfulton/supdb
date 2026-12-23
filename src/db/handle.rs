@@ -761,9 +761,6 @@ pub(super) struct FormsState {
     pub(super) pass_unit: std::cell::Cell<u64>,
     /// The ask in `abandoned` was the pass's own pin's, not the writer's.
     pub(super) abandon_pinned: std::cell::Cell<bool>,
-    /// A handle was claimed while writes were staged, so
-    /// the next commit publishes whether or not a scan preceded it.
-    pub(super) publish_due: std::cell::Cell<bool>,
     /// The state's scan count at the last commit this handle
     /// maintained the canonical forms at; a commit with the count
     /// unmoved maintains nothing.
@@ -976,7 +973,6 @@ impl FormsState {
             pass_landed: std::cell::Cell::new(0),
             pass_unit: std::cell::Cell::new(0),
             abandon_pinned: std::cell::Cell::new(false),
-            publish_due: std::cell::Cell::new(false),
             scans_seen: std::cell::Cell::new(0),
             scans_life_seen: std::cell::Cell::new(0),
             writes_seen: std::cell::Cell::new(0),

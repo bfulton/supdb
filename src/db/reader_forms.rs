@@ -1820,7 +1820,7 @@ impl Reader {
     /// are current to the whole log, and every dirty block published at
     /// the log's length. Only when nothing is staged -- the writer's own
     /// scans settle staged writes into its tables, and a handle must not
-    /// find those -- and otherwise at the next commit.
+    /// find those -- and otherwise at the commit after the handle's scan.
     pub(super) fn publish_for_handle(&self) {
         if self.slot.is_some() || !self.cache_on() {
             return;
@@ -1828,9 +1828,6 @@ impl Reader {
         let st = self.state();
         let mem = self.mem();
         if mem.log_len() != mem.committed_log() {
-            if self.opts.commit_forms() && self.fs().dirty_any.get() {
-                self.fs().publish_due.set(true);
-            }
             return;
         }
         // The log read and the batch settled first, which is the order a
@@ -2567,8 +2564,8 @@ impl Reader {
         // and the scans after it ran at 0.74x.
         // Outrun since the last scan, the upkeep gave its forms up: far,
         // whatever the count of writes.
-        let far = !reads_around(life, writes - self.fs().writes_at_scan.get(), keys)
-            || self.shared.outran();
+        let outran = self.shared.outran();
+        let far = outran || !reads_around(life, writes - self.fs().writes_at_scan.get(), keys);
         // Far from any scan nothing is filed unless the hand-over forces
         // it: what a commit files here is dropped at the next landing
         // before anything reads it, and the one-shot reasons below keep
@@ -2578,7 +2575,10 @@ impl Reader {
         // again at every landing, anonymous memory of the store's own
         // size, which killed the load under a gibibyte where the shape
         // that filed nothing ran in a third of the memory.
-        if far && !self.force_due.get() {
+        // Forms given up are not filed into even then: made again with no
+        // scan since, they would stand published from tables the giving up
+        // takes for gone (`give_up_carried`).
+        if outran || (far && !self.force_due.get()) {
             self.settle_refuse(consume, 1);
             return Some(false);
         }
@@ -2594,11 +2594,6 @@ impl Reader {
             self.fs().ahead.borrow().as_ref().is_some_and(|a| {
                 !a.done.get() && a.posted.load(std::sync::atomic::Ordering::Acquire)
             });
-        let publish_due = if consume {
-            self.fs().publish_due.replace(false)
-        } else {
-            self.fs().publish_due.get()
-        };
         // A freeze since the last look that left the tables to be carried
         // across it (`Options::freeze_settles` off), with the frozen table's
         // writes to settle: the look's to make, near a scan, as a burst's
@@ -2619,7 +2614,6 @@ impl Reader {
             || backlog >= bound
             || burst
             || posted
-            || publish_due
             || (froze && !far);
         if owed && !other && consume {
             self.shared

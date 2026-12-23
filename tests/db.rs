@@ -1280,12 +1280,14 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
 /// with no read, as a burst's before its scans; the wait with a scan after
 /// it that walked as much as the wait would build; and a read with a wait
 /// short of the building. A scan of a few entries pays back a block's
-/// worth, and the forms go.
+/// worth, and the forms go. Where every commit has the thread file it
+/// (`Held`), a commit after has it file nothing.
 #[test]
 fn forms_nobody_scans_stand_down_until_a_scan() {
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Case {
         Handle,
+        Held,
         Writer,
         NoRead,
         Scanned,
@@ -1294,6 +1296,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
     }
     for case in [
         Case::Handle,
+        Case::Held,
         Case::Writer,
         Case::NoRead,
         Case::Scanned,
@@ -1304,7 +1307,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         let mut db = Db::create(
             &d,
             Options {
-                upkeep: supdb::Upkeep::Background(1),
+                upkeep: supdb::Upkeep::Background(if case == Case::Held { 3 } else { 1 }),
                 ..common::options()
             },
         )
@@ -1353,7 +1356,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
             _ => 3_600_000_000_000,
         });
         match case {
-            Case::Handle | Case::Short => {
+            Case::Handle | Case::Held | Case::Short => {
                 assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
             }
             Case::Writer => {
@@ -1372,7 +1375,10 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         let gave0 = db.stats().upkeep_abandons;
         write(&mut db, &mut model, 2, b"c");
         db.settle().unwrap();
-        let down = matches!(case, Case::Handle | Case::Writer | Case::ScannedLittle);
+        let down = matches!(
+            case,
+            Case::Handle | Case::Held | Case::Writer | Case::ScannedLittle
+        );
         assert_eq!(
             db.stats().upkeep_abandons_unscanned,
             u64::from(down),
@@ -9763,7 +9769,7 @@ fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
     db.flush().unwrap();
     db.settle().unwrap();
     // A handle's forms are published at the commit after the scan.
-    let held = db.reader().unwrap();
+    let held = scanning_reader(&db);
     let mut n = 0;
     db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
     assert_eq!(n, 20_000);
@@ -9844,7 +9850,7 @@ fn given_up_beside_a_landing(case: Landed) {
     db.commit().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
-    let r = db.reader().unwrap();
+    let r = scanning_reader(&db);
     // A frozen table whose seal waits to land, and the forms filed and
     // published into the state it waits in.
     db.hold_seal_landing(true);
@@ -9984,6 +9990,14 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
     release.join().unwrap();
 }
 
+/// A handle the forms are published for: one that has scanned, if an
+/// entry alone.
+fn scanning_reader(db: &Db) -> Reader {
+    let r = db.reader().unwrap();
+    r.scan(b"", 1, kv(&mut |_, _| ())).unwrap();
+    r
+}
+
 /// A store a handle is live on, whose writer holds a form for as many
 /// blocks as a small budget has room for and has published them, then
 /// scanned from elsewhere until the blocks it holds have been shed and
@@ -10045,6 +10059,8 @@ fn shed_over_published_forms_with(
     // The claim publishes the forms the writer holds.
     let r = db.reader().unwrap();
     assert!(db.canonical_forms().0 > 0, "published at the claim");
+    // And its scan has the commits after publish what they patch.
+    r.scan(b"", 1, kv(&mut |_, _| ())).unwrap();
     for round in 0..8u32 {
         for start in (0..3000u32).step_by(250) {
             db.scan(
@@ -15305,7 +15321,7 @@ fn a_buffered_commit_near_reads_files_its_burst_and_lends_a_small_batch() {
     assert!(db.levels().0 > 0, "partitions for the forms to hang on");
     // A handle live throughout: the forms are published only while one
     // is, and the position they are published at is what says who filed.
-    let live = db.reader().unwrap();
+    let live = scanning_reader(&db);
     let mut want: HashMap<u32, String> = HashMap::new();
     let check = |db: &Db, want: &HashMap<u32, String>, when: &str| {
         let verify = |k: &[u8], v: &[u8], who: &str| {
@@ -15421,7 +15437,7 @@ fn a_held_logs_burst_is_lent_and_never_waited_for() {
         db.commit().unwrap();
         db.flush().unwrap();
         assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-        let live = db.reader().unwrap();
+        let live = scanning_reader(&db);
         let mut want: HashMap<u32, String> = HashMap::new();
         let check = |db: &Db, want: &HashMap<u32, String>, when: &str| {
             let verify = |k: &[u8], v: &[u8], who: &str| {
@@ -15618,7 +15634,7 @@ fn a_burst_filed_in_the_commit_leaves_its_builds_to_the_walk() {
         db.commit().unwrap();
         db.flush().unwrap();
         assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-        let live = db.reader().unwrap();
+        let live = scanning_reader(&db);
         let mut want: HashMap<u32, String> = HashMap::new();
         let check = |db: &Db, want: &HashMap<u32, String>, when: &str| {
             let verify = |k: &[u8], v: &[u8], who: &str| {
@@ -15724,7 +15740,7 @@ fn a_commit_that_syncs_lends_its_burst_to_the_thread() {
     db.commit().unwrap();
     db.flush().unwrap();
     assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-    let live = db.reader().unwrap();
+    let live = scanning_reader(&db);
     let mut want: HashMap<u32, String> = HashMap::new();
     let mut sink = 0usize;
     // A handle's scan: reads around, and a scan since the writer's last
@@ -16677,7 +16693,7 @@ fn the_writers_own_handle_builds_its_own_forms() {
         // A handle the forms are published for, a scan over the state so
         // the commit after it has something to maintain for, then writes,
         // then the commit that maintains.
-        let _handle = db.reader().unwrap();
+        let _handle = scanning_reader(&db);
         db.scan(key(0).as_bytes(), 1500, kv(&mut |_k, v| sink += v.len()))
             .unwrap();
         for k in (0..1500u32).step_by(5) {
@@ -16877,7 +16893,7 @@ fn a_write_burst_is_settled_once_its_backlog_passes_the_bound() {
         assert!(db.levels().0 > 1, "several partitions");
         // A handle the forms are published for, and one scan and a
         // commit, so the forms exist and are current.
-        let _handle = db.reader().unwrap();
+        let _handle = scanning_reader(&db);
         let mut sink = 0usize;
         db.scan(key(0).as_bytes(), 1500, kv(&mut |_k, v| sink += v.len()))
             .unwrap();
@@ -16958,7 +16974,7 @@ fn the_settle_bound_is_a_share_of_the_partitions_keys() {
             parts > 1 && pieces > 0,
             "partitions and pieces: {parts}, {pieces}"
         );
-        let _handle = db.reader().unwrap();
+        let _handle = scanning_reader(&db);
         let mut sink = 0usize;
         db.scan(key(0).as_bytes(), 1500, kv(&mut |_k, v| sink += v.len()))
             .unwrap();
@@ -17733,7 +17749,7 @@ fn the_builder_ahead_starts_out_of_core_once_the_state_is_scanned() {
             m.append(&mut db, &key(k), "v1");
         }
         db.commit().unwrap();
-        let _handle = db.reader().unwrap();
+        let _handle = scanning_reader(&db);
         db.seal().unwrap();
         db.settle().unwrap();
         assert_eq!(db.canonical_forms().0, 0, "the seal emptied the table");
@@ -17941,7 +17957,7 @@ fn the_forms_are_published_when_a_handle_asks() {
     m.check(&db, "the writer beside it");
     drop(r);
     // Staged writes when a handle is claimed: nothing published until
-    // the commit, which then publishes whether or not a scan preceded.
+    // the commit after a scan of the handle's.
     for k in (3..1500u32).step_by(11) {
         m.append(&mut db, &key(k), "staged");
     }
@@ -17953,10 +17969,11 @@ fn the_forms_are_published_when_a_handle_asks() {
         published,
         "staged writes: not published at the claim"
     );
+    r.scan(b"", 1, kv(&mut |_, _| ())).unwrap();
     db.commit().unwrap();
     assert!(
         db.forms_position() > published,
-        "published at the commit after the claim"
+        "published at the commit after the handle's scan"
     );
     let r2 = db.reader().unwrap();
     m.check(&r2, "a handle after the commit, over the forms");
@@ -18148,7 +18165,7 @@ fn a_replacing_write_patches_a_copy_in_place() {
     m.flushed();
     db.settle().unwrap();
     assert!(db.levels().0 > 1, "several partitions");
-    let _handle = db.reader().unwrap();
+    let _handle = scanning_reader(&db);
     let mut sink = 0usize;
     // Every key replaced once: each block's deltas grow past the dense
     // bound and the commit's fill builds the block as a copy.
@@ -24416,7 +24433,7 @@ fn a_seek_counts_its_directory_hint_once_a_scan_and_the_threads_pass_none() {
     db.flush().unwrap();
     assert!(db.levels().0 > 0, "a partition to seek in");
     assert_eq!(db.dir_prefetches(), 0, "nothing scanned yet");
-    let live = db.reader().unwrap();
+    let live = scanning_reader(&db);
     assert_eq!(live.dir_prefetches(), 0);
     let mut sink = 0usize;
     for i in 0..5u32 {
@@ -24468,7 +24485,7 @@ fn a_seek_counts_its_directory_hint_once_a_scan_and_the_threads_pass_none() {
     db.commit().unwrap();
     db.flush().unwrap();
     assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-    let live = db.reader().unwrap();
+    let live = scanning_reader(&db);
     // Reads around, through the handle: the commit lends the burst.
     live.scan(&key(0), keys as usize, kv(&mut |_k, v| sink += v.len()))
         .unwrap();
