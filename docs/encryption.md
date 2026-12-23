@@ -74,8 +74,9 @@ plaintext; `open` refuses a directory that is not under the key it was
 given. It needs a filesystem with the feature (ext4 or f2fs with `encrypt`
 on) and protects the device: file contents and names, not sizes, and not
 against whoever can read the files while the kernel holds the key
-(`supdb::dirkey::lock` gives it up). The `supdb::dirkey` module docs have
-the rest.
+(`supdb::dirkey::lock` gives it up, and nothing else does: not the store's
+close, nor a refused `create` or `open`). The `supdb::dirkey` module docs
+have the rest.
 
 ### Under a cipher you supply
 
@@ -273,4 +274,5 @@ wherever Linux does, authenticates, leaves files that are ciphertext
 wherever they are copied, and reads through a cache you size. It is one or
 the other: a store under both would encrypt every byte twice for nothing,
 so the option takes one, and a store kept one way is refused when it is
-opened the other.
+opened the other. An encrypted directory opens with `Encryption::None` too
+for as long as the kernel holds its key.
