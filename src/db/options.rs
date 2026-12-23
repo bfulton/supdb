@@ -293,7 +293,8 @@ pub struct Options {
     /// a measurement that has to read the same in two runs.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
-    /// partitioning merge, 4 by default.
+    /// partitioning merge, 4 by default. Fewer are merged where the deletes
+    /// in them come to a quarter of the range's keys.
     pub l0_trigger: usize,
     /// The measurement instrument: false keeps every segment in the
     /// unrouted L0 fan, which is milestone 3's behaviour exactly.
@@ -305,7 +306,7 @@ pub struct Options {
     /// instead of a Bloom check on each of several overlapping ones, at the
     /// price of a second pass over what was just sealed inside the flush. Off,
     /// the flush promotes what it can by link and leaves the rest to the
-    /// background merges, which start once a range holds `l0_trigger` pieces.
+    /// background merges, which start once a range is due one (`l0_trigger`).
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the
@@ -371,7 +372,8 @@ pub struct Options {
     /// the end; it hands them a piece at a time
     /// (`SegmentOptions::write_piece`), so a value below one syncs at each. Zero,
     /// the default, leaves them to the writer's helper thread
-    /// (`SegmentOptions::sync_ahead`) and the end.
+    /// (`SegmentOptions::sync_ahead`) and the end. A run of ordered ingest
+    /// takes none: its commits' syncs are its spread.
     pub seal_sync_every: usize,
     /// Promote pieces instead of merging them when nothing needs merging:
     /// a range's pieces whose keys all lie above its partition's last key,

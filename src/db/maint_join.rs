@@ -109,7 +109,6 @@ impl Maint {
                 let empty = p.blob.keys() == 0;
                 if (i + 1 == np && !last)
                     || (!empty && p.data >= small)
-                    || p.bare
                     || out.contains(&p.name)
                     || !free()
                 {
@@ -147,7 +146,10 @@ impl Maint {
                 Promotion::NoLinks => {}
             }
         }
-        let Some(run) = join_run(&sizes, pb / 2) else {
+        // What one output holds: a partition's target, and the key section's
+        // limit as a merge cuts at it, since a file holds its records.
+        let cap = pb.min(self.opts.segment.max_recs() as u64 / 4 * 3);
+        let Some(run) = join_run(&sizes, cap) else {
             return Ok(false);
         };
         let (names, fences): (Vec<String>, Vec<Fence>) = self.segs()[run]
