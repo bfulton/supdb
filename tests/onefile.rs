@@ -1549,6 +1549,37 @@ fn a_place_holding_another_partitions_keys_is_refused_past_a_torn_slot() {
     );
 }
 
+/// Partitions whose names are longer than a directory takes, by fences of
+/// keys that share 250 bytes, are held to those fences whole past a torn
+/// slot: a store with nothing wrong opens with every key.
+#[test]
+fn a_store_of_names_past_what_a_directory_takes_opens_whole_past_a_torn_slot() {
+    let d = scratch("long-names");
+    let long = |i: u32| [&[b'p'; 250][..], &key(i)].concat();
+    let opts = Options {
+        seal_bytes: 8 << 20,
+        ..small(false)
+    };
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for j in 0..1000u32 {
+        let i = j * 7919 % 1000;
+        db.put(&long(i), &[b'v'; 100]);
+        model.insert(long(i), vec![b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = segments(&d, "par-");
+    let past = parts.iter().filter(|p| p.0.len() > 255).count();
+    assert!(past >= 3, "premise: names past 255 bytes: {past}");
+    db.crash();
+    tear_a_publish(&d);
+    let db = Db::open(&d, opts).unwrap();
+    assert!(db.slot_fell_back(), "premise: a slot was passed over");
+    assert_eq!(dump(&db), model);
+}
+
 /// A partition written again over its own fences at its own length is told
 /// from the older one by its first page, which carries the seed its job
 /// drew: put in the older one's place, under a slot and a log from before
