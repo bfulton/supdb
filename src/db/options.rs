@@ -3421,9 +3421,10 @@ impl Options {
             );
         }
         let t = if shared {
+            let cap = cap.max(4 * SHARED_STRIDE);
             MemTable::new_shared(
                 self.block_shape(pool),
-                cap.max(4 * SHARED_STRIDE),
+                cap,
                 match self.shared_index_slots {
                     0 => 2 * cap.min((room.top() / 2).max(SEAL_CAP_FLOOR)) / SHARED_ENTRY_BYTES,
                     slots => slots,

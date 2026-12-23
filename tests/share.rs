@@ -1879,7 +1879,10 @@ fn the_table_installed_for_the_handles_fits_a_room_under_its_cap() {
             "{what}: {n} values, {held} held of a top of {top}"
         );
         let laid = n * (len as u64 + 64);
-        assert!(laid > (3 * mb / 4).max(top / 4), "{what}: refused at {n} values");
+        assert!(
+            laid > (3 * mb / 4).max(top / 4),
+            "{what}: refused at {n} values"
+        );
         db.commit().unwrap();
         assert!(w.put(b"past the commit", b"v").unwrap(), "{what}");
         assert_eq!(db.count(b"fill-00000000").unwrap(), 1, "{what}");
@@ -1887,6 +1890,29 @@ fn the_table_installed_for_the_handles_fits_a_room_under_its_cap() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A table of the least cap, four strides, takes the entries that fill it:
+/// its index is sized for the cap it has, whatever less the seal's bytes ask.
+#[test]
+fn a_table_of_the_least_cap_is_full_by_its_bytes() {
+    let (d, mut db, _) = loaded(
+        "whole-least",
+        Options {
+            seal_bytes: 32 << 10,
+            ..options()
+        },
+    );
+    let w = db.writer().unwrap();
+    let mut n = 0;
+    while w.put(format!("least-{n:06}").as_bytes(), b"").unwrap() {
+        n += 1;
+    }
+    assert!(n >= (256 << 10) / 64 / 2, "full at {n} keys");
+    drop(w);
+    db.commit().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The table the writer installs for its handles is made whole before it
