@@ -700,3 +700,11 @@ more than the default build and a directory:
   not a disk's.
 - The write-once `supdb-segment` and its siblings run `load`, `read` and
   `scan` alone.
+
+`supdb-zpages`, `supdb-zpagesrecordraw` and `supdb-zstrideforced` hold a
+second form from the start, the compact form under each of its codings and the
+stride form where a partition qualifies, which it does at any width it is
+given. `supdb-nozpages`, of the rosters, holds none. Each is the default in
+everything else, its block cache, its budget and its filters, and
+`bench long --workloads moves` reads the default's choice of layout against
+the four.

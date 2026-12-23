@@ -74,6 +74,39 @@ fn the_plan_follows_the_arms_the_rungs_and_the_keys_asked_for() {
     assert_eq!(arms, want);
 }
 
+/// A bounded row is without an arm its bound has no room for, and refuses
+/// one named: under a quarter of a gigabyte FASTER has no log beside its
+/// index at either rung, and under five it has.
+#[test]
+fn a_bound_leaves_out_an_arm_it_has_no_room_for() {
+    let ooc = |bound: &str, more: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_bench"))
+            .args(["run", "--scale", "ooc", "--print-plan", "--bound", bound])
+            .args(more)
+            .output()
+            .unwrap();
+        let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), said(&out.stdout), said(&out.stderr))
+    };
+    let (small, large) = ("268435456", "1342177280");
+    let (code, all, err) = ooc(large, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, less, err) = ooc(small, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let line = |text: &str| text.lines().next().unwrap().to_string();
+    assert_eq!(line(&less), line(&all).replace(",faster", ""));
+    if !engines::ARMS.contains(&"faster") {
+        return;
+    }
+    assert_ne!(line(&less), line(&all));
+    let (code, _, err) = ooc(small, &["--arms", "supdb,faster"]);
+    assert_eq!(code, Some(2));
+    assert!(
+        err.contains("at 3000000 keys a bound of 268435456"),
+        "{err}"
+    );
+}
+
 /// What `run` refuses, `--print-plan` refuses alike, with nothing printed:
 /// a plan is the run's under every option.
 #[test]
@@ -106,7 +139,8 @@ fn the_plan_is_refused_where_the_run_is() {
 
 /// The plan under `--value-size` is the run's: a real run at the smallest
 /// rung measures exactly the arms and rungs its plan printed, and no arm
-/// that cannot take the records.
+/// that cannot take the records. The run is of a load and the reads alone,
+/// of a millisecond each: what is held is the rows and not what is in them.
 #[test]
 fn a_runs_rows_are_its_plan() {
     let opts = [
@@ -127,7 +161,8 @@ fn a_runs_rows_are_its_plan() {
     let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_bench"))
-        .args(["run", "--scale", "quick", "--reps", "1", "--out"])
+        .args(["run", "--scale", "quick", "--reps", "1"])
+        .args(["--passes", "load,read", "--min-pass-ms", "1", "--out"])
         .arg(dir.join("runs"))
         .args(opts)
         .env("TMPDIR", &tmp)
@@ -138,12 +173,14 @@ fn a_runs_rows_are_its_plan() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let rows: Vec<_> = std::fs::read_dir(dir.join("runs/quick"))
+    let rows: Vec<_> = std::fs::read_dir(dir.join("runs/passes/quick"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = supdb_bench::row::Row::read(&rows[0]).unwrap();
+    let short = supdb_bench::gate::short_passes(&row);
+    assert!(!short.is_empty(), "every pass lasted the series' least");
     let mut got: Vec<(String, u64)> = row
         .measurements
         .iter()

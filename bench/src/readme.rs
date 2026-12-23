@@ -224,6 +224,7 @@ fn kind_of(workload: &str, quantity: &str) -> Result<Kind, String> {
         "load-shuffled" => "in the shuffled load".into(),
         "load-put" => "in the ordered load by `put`".into(),
         "read" | "read-latency" => "in point reads".into(),
+        "read-absent" => "in point reads of absent keys".into(),
         "read-cold" => "in reads with cold caches".into(),
         "scan" => "in scans".into(),
         "scan-mixed" => "in scans after the mixes".into(),
@@ -1088,24 +1089,96 @@ fn reopen(rows: &[Row]) -> Result<String, String> {
     ))
 }
 
+/// Whether an arm is one of an engine's as a table of the most of
+/// something names engines.
+fn in_table(engine: &str, arm: &str) -> bool {
+    let lz4 = arm.ends_with("-lz4");
+    match engine {
+        "Supdb" => OWN.contains(&arm),
+        LZ4 => cells::COMPARATORS.contains(&arm) && lz4,
+        e => cells::COMPARATORS.contains(&arm) && !lz4 && engine_of(arm) == Some(e),
+    }
+}
+
 /// The most an engine's files take per byte stored, over the rows and
 /// every rung from `from` keys up: the median of an arm's rounds, the
 /// greatest arm's. Supdb's arms are the guarantees' own (`OWN`), and
 /// RocksDB's compressed arms are an engine of their own here.
 pub fn bytes_per_byte(rows: &[Row], engine: &str, of: (&str, &str), from: u64) -> Option<f64> {
-    let ours = |arm: &str| -> bool {
-        let lz4 = arm.ends_with("-lz4");
-        match engine {
-            "Supdb" => OWN.contains(&arm),
-            LZ4 => cells::COMPARATORS.contains(&arm) && lz4,
-            e => cells::COMPARATORS.contains(&arm) && !lz4 && engine_of(arm) == Some(e),
-        }
-    };
     rows.iter()
         .flat_map(|r| medians(r, of.0, of.1))
-        .filter(|(a, _, z, _)| ours(a) && *z >= from)
+        .filter(|(a, _, z, _)| in_table(engine, a) && *z >= from)
         .map(|(_, _, _, v)| v)
         .reduce(f64::max)
+}
+
+/// The table of the most memory each engine holds a byte stored, at the
+/// largest store of each kind of row: its anonymous bytes and the page cache
+/// of its files, after the load and across mix A. None where no row holds
+/// the counts.
+fn held_in_memory(rows: &[Row]) -> Option<String> {
+    let engines = ["Supdb", "LMDB", "RocksDB", LZ4, "FASTER"];
+    let mut lines = String::new();
+    for (limited, kind) in [(false, "In memory"), (true, "Under a memory limit")] {
+        let of: Vec<&Row> = (rows.iter())
+            .filter(|r| r.machine.mem_limit_bytes.is_some() == limited)
+            .collect();
+        let quantities = [
+            ("after the load, anonymous", "anon_peak_bytes_load"),
+            ("after the load, page cache", "cache_bytes_load"),
+            ("across mix A, anonymous", "anon_peak_bytes_mix"),
+            ("across mix A, page cache", "cache_bytes_mix"),
+        ];
+        for (words, quantity) in quantities {
+            let held = || {
+                let all = of.iter().map(|r| (r.keys.key_len() + r.value_size, r));
+                all.flat_map(|(record, r)| {
+                    medians(r, crate::memory::WORKLOAD, quantity).map(move |(arm, _, size, v)| {
+                        (arm, size, v / (size as f64 * record as f64))
+                    })
+                })
+            };
+            // A rung every pass was killed at is one with an answer too.
+            let killed = of.iter().flat_map(|r| &r.memory_killed);
+            let sizes = held().map(|h| h.1).chain(killed.map(|k| k.size));
+            let Some(top) = sizes.max() else {
+                continue;
+            };
+            let _ = write!(lines, "\n| {kind}, {} keys, {words} |", keys(top));
+            for e in engines {
+                // Killed in one rep is killed: the reps that lived are of
+                // the least it needed.
+                let mut killed = of.iter().flat_map(|r| &r.memory_killed);
+                if killed.any(|k| k.size == top && in_table(e, &k.arm)) {
+                    lines.push_str(" killed |");
+                    continue;
+                }
+                let most = held()
+                    .filter(|(arm, size, _)| *size == top && in_table(e, arm))
+                    .map(|h| h.2)
+                    .reduce(f64::max);
+                let _ = match most {
+                    Some(v) => write!(lines, " {}x |", figure(v)),
+                    None => write!(lines, " not run |"),
+                };
+            }
+        }
+    }
+    // What the word means, where the table has it.
+    let word = match lines.contains(" killed |") {
+        true => {
+            "\n\nKilled is an engine whose store and program together passed the limit in the pass \
+             that reads what is held."
+        }
+        false => "",
+    };
+    (!lines.is_empty()).then(|| {
+        format!(
+            "| Most memory held per byte stored | {} |\n|---|{}{lines}{word}",
+            engines.join(" | "),
+            "---|".repeat(engines.len())
+        )
+    })
 }
 
 /// RocksDB's compressed arms, as the table of bytes names them.
@@ -2213,8 +2286,11 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
         method("every kind lost under a memory limit", limited_whole),
         method("the open after a crash", reopen(rows)?),
         method("the table of bytes", bytes(rows)?),
-        method("what another machine gives", band.table()?),
     ]);
+    if let Some(text) = held_in_memory(rows) {
+        said.push(method("the table of memory", text));
+    }
+    said.push(method("what another machine gives", band.table()?));
     Ok(said)
 }
 
@@ -3124,6 +3200,78 @@ mod tests {
         let new = held("kept_disk_bytes_per_byte");
         assert!(new.contains("| Kept for a held snapshot, any size | 7.0x |"));
         assert!(!new.contains("Growth"));
+    }
+
+    /// Memory is said at the largest store of each kind of row, as the most
+    /// of an engine's arms a byte stored, and not at all by rows without it.
+    #[test]
+    fn the_most_memory_is_of_the_largest_store() {
+        const RECORD: f64 = 116.0;
+        let (anon, cache) = ("anon_peak_bytes_mix", "cache_bytes_mix");
+        let of = |arm, q, size: u64, x: f64| {
+            let g = Durable;
+            (arm, g, "memory", q, size, x * size as f64 * RECORD)
+        };
+        let of = row(&[
+            of("supdb", anon, 100_000, 9.0),
+            of("supdb", anon, LARGE, 2.0),
+            of("supdb-ingest", anon, LARGE, 3.0),
+            of("supdb-nozpages", anon, LARGE, 8.0),
+            of("lmdb", cache, LARGE, 1.0),
+        ]);
+        let said = held_in_memory(std::slice::from_ref(&of)).unwrap();
+        let lines: Vec<&str> = said.lines().skip(2).collect();
+        assert_eq!(
+            lines,
+            [
+                "| In memory, 1M keys, across mix A, anonymous | 3.0x | not run | not run | \
+                 not run | not run |",
+                "| In memory, 1M keys, across mix A, page cache | not run | 1.0x | not run | \
+                 not run | not run |",
+            ]
+        );
+        // An arm the limit killed in a rep of it is said to be killed, though
+        // another rep left a cell.
+        let mut limited = of.clone();
+        limited.machine.mem_limit_bytes = Some(1 << 28);
+        limited.memory_killed = vec![crate::row::Kill {
+            arm: "supdb".into(),
+            size: LARGE,
+            rep: 1,
+            after_phase: None,
+            rss_bytes: None,
+            cache_bytes: None,
+            utc: String::new(),
+            retaken: false,
+            memory: true,
+        }];
+        let said = held_in_memory(&[of, limited.clone()]).unwrap();
+        for line in [
+            "| In memory, 1M keys, across mix A, anonymous | 3.0x | not run |",
+            "| Under a memory limit, 1M keys, across mix A, anonymous | killed | not run |",
+            "| Under a memory limit, 1M keys, across mix A, page cache | killed | 1.0x |",
+        ] {
+            assert!(said.contains(line), "{said}");
+        }
+        assert_eq!(
+            said.matches("Killed is an engine whose store and program")
+                .count(),
+            1
+        );
+        // A kill at a smaller store is not the largest one's, which stood.
+        let mut smaller = limited.clone();
+        smaller.memory_killed[0].size = 100_000;
+        let said = held_in_memory(&[smaller]).unwrap();
+        let line = "| Under a memory limit, 1M keys, across mix A, anonymous | 3.0x | not run |";
+        assert!(said.contains(line), "{said}");
+        // And where the kill is all there is of its rung.
+        limited.memory_killed[0].size = 3 * LARGE;
+        let said = held_in_memory(&[limited]).unwrap();
+        let line =
+            "| Under a memory limit, 3M keys, after the load, anonymous | killed | not run |";
+        assert!(said.contains(line), "{said}");
+        let none = row(&[("supdb", Durable, "load", "ops_per_s", LARGE, 2.0)]);
+        assert_eq!(held_in_memory(&[none]), None);
     }
 
     /// The losses are said to every comparator there is, a kind lost in

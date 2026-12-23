@@ -531,6 +531,34 @@ pub trait Engine {
         None
     }
 
+    /// What the engine has done on its own since its store opened, by name,
+    /// each a count that only grows: what a line of `line` is marked with
+    /// where one moved. supdb's seals joined, partition merges landed, the
+    /// nanoseconds its writer waited and its controller's switches of
+    /// layout (`Db::seal_waits`, `Db::zpage_counts`); RocksDB's flushes,
+    /// compactions and stalled microseconds (its `cfstats` and `dbstats`).
+    /// Read once a second beside a timed pass, so it takes nothing from the
+    /// writer. Empty for an engine that starts no work of its own (LMDB,
+    /// FASTER).
+    fn marks(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
+    /// What stands over the store now, by name, each a level and not a
+    /// count: the data not yet folded into the store's settled shape, and
+    /// for supdb the layout its partitions are read in. Read where `marks`
+    /// is, and again once the engine has settled.
+    fn standing(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
+    /// Delete a batch of keys and commit it under the arm's guarantee: the
+    /// shrink of the moving workload (`moves`), which an engine that does
+    /// not answer cannot run.
+    fn delete_batch(&mut self, _keys: &[&[u8]]) -> Res<()> {
+        Err(format!("{} deletes nothing here", self.name()))
+    }
+
     /// The entries the engine holds in its in-memory write buffers rather
     /// than in its table files (RocksDB's active and immutable memtables):
     /// read after the load, the count that says the reads after it are
@@ -2109,6 +2137,32 @@ impl Policy {
         Policy {
             zpages_prefetch: true,
             ..Policy::cache64_tofit_zstride()
+        }
+    }
+
+    /// `supdb-zpages`: the default with the block-coded form forced, and
+    /// nothing else moved: its cache, its budget and the drop of the raw
+    /// pages stay the engine's.
+    fn zpages_forced() -> Policy {
+        Policy {
+            zpages: true,
+            ..Policy::default()
+        }
+    }
+
+    /// `supdb-zpagesrecordraw`: the same with the record coding.
+    fn zpages_record_raw_forced() -> Policy {
+        Policy {
+            zrawtails: true,
+            ..Policy::zpages_forced()
+        }
+    }
+
+    /// `supdb-zstrideforced`: the same with the stride form.
+    fn zstride_forced() -> Policy {
+        Policy {
+            zstride: Some(supdb::ZStride::Forced),
+            ..Policy::zpages_forced()
         }
     }
 
@@ -4091,6 +4145,24 @@ impl Supdb {
     /// priced beside it.
     pub fn create_cache64_tofit_zpages(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(path, Policy::cache64_tofit_zpages())
+    }
+
+    /// The default with one layout forced on every partition, for the choice
+    /// it makes to be read against (`moves`): `supdb-zpages`, and beside it
+    /// `supdb-zpagesrecordraw` and `supdb-zstrideforced`. The raw form
+    /// alone is `supdb-nozpages`.
+    pub fn create_zpages_forced(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::zpages_forced())
+    }
+
+    /// `supdb-zpagesrecordraw`: the record coding forced.
+    pub fn create_zpages_record_raw_forced(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::zpages_record_raw_forced())
+    }
+
+    /// `supdb-zstrideforced`: the stride form forced.
+    pub fn create_zstride_forced(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(path, Policy::zstride_forced())
     }
 
     /// `supdb-cache64tofitzpages` with the stride form forced beside the
@@ -6405,6 +6477,15 @@ impl Engine for Supdb {
         if self.zpages_auto && self.zpages_buildeager {
             return "supdb-nocacheautozpageseager";
         }
+        if self.zpages && self.block_cache {
+            return if zstride {
+                "supdb-zstrideforced"
+            } else if self.zrawtails {
+                "supdb-zpagesrecordraw"
+            } else {
+                "supdb-zpages"
+            };
+        }
         if self.zpages && zstride {
             return if self.zpages_prefetch {
                 "supdb-nocachezstrideprefetch"
@@ -7309,6 +7390,49 @@ impl Engine for Supdb {
             let w = db.seal_waits();
             w.joins + w.merges
         })
+    }
+    /// `formless_reads` and `formless_scans` are what the gate sent to the
+    /// form files and a partition had none for. What the gate serves raw the
+    /// engine counts nowhere: it is the operations less the forms' own.
+    fn marks(&self) -> Vec<(&'static str, u64)> {
+        let Some(db) = self.db.as_ref() else {
+            return Vec::new();
+        };
+        let w = db.seal_waits();
+        let z = db.zpage_counts();
+        vec![
+            ("flushes", w.joins),
+            ("merges", w.merges),
+            ("stall_us", (w.join_wait_ns + w.frozen_byte_wait_ns) / 1000),
+            ("to_compact", z.sel_installs),
+            ("to_raw", z.sel_exit_e1 + z.sel_exit_e2 + z.sel_exit_e3),
+            ("form_reads", z.reads),
+            ("formless_reads", z.rawserves + z.fallbacks),
+            ("stride_reads", z.stride_reads),
+            ("form_scans", z.scans),
+            ("formless_scans", z.raw_scans),
+        ]
+    }
+    fn standing(&self) -> Vec<(&'static str, u64)> {
+        let Some(db) = self.db.as_ref() else {
+            return Vec::new();
+        };
+        let z = db.zpage_counts();
+        vec![
+            ("unsealed_keys", db.unsealed_keys() as u64),
+            ("pieces", db.levels().1 as u64),
+            ("partitions", z.partitions),
+            ("form_files", z.form_files),
+            ("stride_files", z.stride_files),
+            ("phase", u64::from(z.phase)),
+        ]
+    }
+    fn delete_batch(&mut self, keys: &[&[u8]]) -> Res<()> {
+        let db = self.db.as_mut().ok_or("db closed")?;
+        for k in keys {
+            db.delete(k);
+        }
+        db.commit().map_err(|e| e.to_string())
     }
     fn background(&self) -> Vec<(&'static str, u64)> {
         self.db.as_ref().map_or_else(Vec::new, |db| {
@@ -8725,6 +8849,42 @@ impl Engine for Rocks {
             .unwrap_or_default();
         rocks_stall_counts(&text)
     }
+    fn marks(&self) -> Vec<(&'static str, u64)> {
+        let text = self
+            .db
+            .property_value("rocksdb.cfstats-no-file-histogram")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // Level 0's jobs are the flushes, and every other job a compaction.
+        let all = rocks_comp_count(&text).unwrap_or(0);
+        let flushes = rocks_comp_count_of(&text, "L0").unwrap_or(0);
+        vec![
+            ("flushes", flushes),
+            ("merges", all.saturating_sub(flushes)),
+            ("stall_us", self.write_stall_us().unwrap_or(0)),
+        ]
+    }
+    fn standing(&self) -> Vec<(&'static str, u64)> {
+        let int = |p: &str| self.db.property_int_value(p).ok().flatten().unwrap_or(0);
+        vec![
+            ("unsealed_keys", self.memtable_entries().unwrap_or(0)),
+            ("l0_files", int("rocksdb.num-files-at-level0")),
+            (
+                "pending_bytes",
+                int("rocksdb.estimate-pending-compaction-bytes"),
+            ),
+        ]
+    }
+    fn delete_batch(&mut self, keys: &[&[u8]]) -> Res<()> {
+        let mut b = rocksdb::WriteBatch::default();
+        for k in keys {
+            b.delete(k);
+        }
+        let mut wo = rocksdb::WriteOptions::default();
+        wo.set_sync(self.sync);
+        self.db.write_opt(b, &wo).map_err(|e| e.to_string())
+    }
     fn rewrites(&self) -> Option<u64> {
         let text = self
             .db
@@ -8785,7 +8945,16 @@ fn rocks_stall_counts(text: &str) -> Vec<(&'static str, u64)> {
 /// writes, none with a space in it), or none where there is no such row.
 #[cfg(feature = "rocksdb")]
 fn rocks_comp_count(text: &str) -> Option<u64> {
-    let row = text.lines().find(|l| l.trim_start().starts_with("Sum "))?;
+    rocks_comp_count_of(text, "Sum")
+}
+
+/// The same field of the first row named `of`: `L0`, whose jobs are the
+/// flushes and the compactions within level 0, or `Sum`.
+#[cfg(feature = "rocksdb")]
+fn rocks_comp_count_of(text: &str, of: &str) -> Option<u64> {
+    let row = text
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some(of))?;
     let f: Vec<&str> = row.split_whitespace().collect();
     f.len().checked_sub(6).and_then(|i| f[i].parse().ok())
 }
@@ -9138,6 +9307,14 @@ impl Engine for Lmdb {
         self.appended += appended;
         Ok(())
     }
+    fn delete_batch(&mut self, keys: &[&[u8]]) -> Res<()> {
+        self.txn = None;
+        let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
+        for k in keys {
+            self.db.delete(&mut w, k).map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())
+    }
     fn ordered_load(&mut self, on: bool) -> Res<()> {
         self.ordered = on;
         Ok(())
@@ -9385,6 +9562,24 @@ fn shared_table_bytes() -> usize {
     (keys * record * 2).min(u32::MAX as u64 - 1) as usize
 }
 
+/// The buckets of FASTER's index under a bound: one to two keys, down to a
+/// power of two.
+fn faster_table(keys: u64) -> u64 {
+    let half = (keys / 2).max(1024);
+    if half.is_power_of_two() {
+        half
+    } else {
+        half.next_power_of_two() / 2
+    }
+}
+
+/// The bytes of FASTER's index for `keys` under a bound, and the least it
+/// takes whatever its index: its two overflow pages and its smallest log.
+pub fn faster_least(keys: u64) -> (u64, u64) {
+    let least = FASTER_OVERFLOW + (FASTER_HEAD_PAGES + 2) * FASTER_PAGE;
+    (faster_table(keys) * FASTER_BUCKET, least)
+}
+
 /// FASTER's sizes for a store of `keys` keys: its hash index's buckets, the
 /// bytes of its log held in memory, and the fraction of those pages it
 /// updates in place, the rest read-only and copied to the tail on update.
@@ -9412,7 +9607,6 @@ fn shared_table_bytes() -> usize {
 /// is refused rather than sized into a store that cannot hold its own
 /// minimum.
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
-    const BUCKET: u64 = 64;
     const PAGE: u64 = FASTER_PAGE;
     const HEAD_PAGES: u64 = FASTER_HEAD_PAGES;
     const FRACTION: f64 = 0.9;
@@ -9425,15 +9619,9 @@ pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
         let log = (keys * record * 4).div_ceil(gib).max(1) * gib;
         return Ok((table, log, FRACTION));
     };
-    let half = (keys / 2).max(1024);
-    let table = if half.is_power_of_two() {
-        half
-    } else {
-        half.next_power_of_two() / 2
-    };
-    const OVERFLOW_PAGES: u64 = 2 * (1 << 20) * BUCKET;
+    let table = faster_table(keys);
     let left = bound
-        .checked_sub(table * BUCKET + OVERFLOW_PAGES + bound / 8)
+        .checked_sub(table * FASTER_BUCKET + FASTER_OVERFLOW + bound / 8)
         .ok_or_else(|| format!("a bound of {bound} bytes leaves FASTER no log beside its index"))?;
     let pages = left / PAGE;
     // At least two mutable pages beside the read-only ones.
@@ -9469,9 +9657,13 @@ fn faster_cache_sizes((table, log, _): (u64, u64, f64)) -> Res<((u64, u64, f64),
     Ok(((table, left * FASTER_PAGE, mutable), cache * FASTER_PAGE))
 }
 
-/// A page of FASTER's log, and the read-only ones it needs.
+/// A page of FASTER's log, and the read-only ones it needs, which stand beside
+/// two mutable ones at the least; a bucket of its index, and the two pages of
+/// overflow buckets the index opens with.
 const FASTER_PAGE: u64 = 32 << 20;
 const FASTER_HEAD_PAGES: u64 = 4;
+const FASTER_BUCKET: u64 = 64;
+const FASTER_OVERFLOW: u64 = 2 * (1 << 20) * FASTER_BUCKET;
 
 #[cfg(faster)]
 mod faster_ffi {
@@ -10334,6 +10526,9 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-nocacheordread"
         | "supdb-cursor"
         | "supdb-nocachezpages"
+        | "supdb-zpages"
+        | "supdb-zpagesrecordraw"
+        | "supdb-zstrideforced"
         | "supdb-nocachezpagesnodrop"
         | "supdb-nocachezpagesnowarm"
         | "supdb-nocachezpagesnomemo"
@@ -10695,6 +10890,26 @@ pub fn left_out(key: usize, value: usize) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Why `arm` has no store of one of `rungs` keys under a bound of so many
+/// bytes, or none where it has each. FASTER's arms are the ones given their
+/// memory before they open (`faster_sizes`), the index sized to the keys, and
+/// of the log's a read cache takes its part (`faster_cache_sizes`).
+pub fn no_room(arm: &str, rungs: &[u64], bound: Option<u64>) -> Option<String> {
+    if !arm.starts_with("faster") {
+        return None;
+    }
+    let cached = arm == "faster-readcache" && bound.is_some();
+    let why = |keys: &u64| {
+        let sizes = faster_sizes(*keys, bound);
+        let e = match sizes {
+            Ok(of) if cached => faster_cache_sizes(of).err()?,
+            of => of.err()?,
+        };
+        Some(format!("at {keys} keys {e}"))
+    };
+    rungs.iter().find_map(why)
+}
+
 /// Why FASTER's arm, the one `takes_record` leaves out, cannot take a
 /// record of `key` and `value` bytes.
 pub fn why_not(key: usize, value: usize) -> String {
@@ -10765,6 +10980,9 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-nocacheordread" => supdb_arm(Supdb::create_nocache_ordread, dir)?,
         "supdb-cursor" => Box::new(SupdbCursor::create(dir)?),
         "supdb-nocachezpages" => supdb_arm(Supdb::create_nocache_zpages, dir)?,
+        "supdb-zpages" => supdb_arm(Supdb::create_zpages_forced, dir)?,
+        "supdb-zpagesrecordraw" => supdb_arm(Supdb::create_zpages_record_raw_forced, dir)?,
+        "supdb-zstrideforced" => supdb_arm(Supdb::create_zstride_forced, dir)?,
         "supdb-nocachezpagesnodrop" => supdb_arm(Supdb::create_nocache_zpages_nodrop, dir)?,
         "supdb-nocachezpagesnowarm" => supdb_arm(Supdb::create_nocache_zpages_nowarm, dir)?,
         "supdb-nocachezpagesnomemo" => supdb_arm(Supdb::create_nocache_zpages_nomemo, dir)?,
@@ -16106,6 +16324,92 @@ mod tests {
         }
         drop(base);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An arm has no room where any rung's store has none, and it is named;
+    /// one that takes its memory as it goes is never refused for it.
+    #[test]
+    fn an_arm_has_room_for_every_rung_or_none() {
+        let (quarter, five) = (Some(256 << 20), Some(1280 << 20));
+        let rungs = [3_000_000, 10_000_000];
+        assert_eq!(no_room("faster", &rungs, five), None);
+        assert_eq!(no_room("faster", &rungs, None), None);
+        assert_eq!(no_room("supdb", &rungs, quarter), None);
+        let why = no_room("faster", &rungs, quarter).unwrap();
+        assert!(why.starts_with("at 3000000 keys a bound of"), "{why}");
+        let last = no_room("faster", &[1_000, 100_000_000], five).unwrap();
+        assert!(last.starts_with("at 100000000 keys"), "{last}");
+        // The arm with a read cache wants the room of two logs, and has all
+        // it asks where nothing bounds it.
+        let between = Some(768 << 20);
+        assert_eq!(no_room("faster", &rungs[1..], between), None);
+        let why = no_room("faster-readcache", &rungs[1..], between).unwrap();
+        assert!(why.contains("leave none for a read cache"), "{why}");
+        assert_eq!(no_room("faster-readcache", &rungs, five), None);
+        assert_eq!(no_room("faster-readcache", &rungs, None), None);
+    }
+
+    /// Each arm that forces a layout is the default but for the options that
+    /// name the layout, read off the options the engine is opened with, so
+    /// that a line of `moves` prices the layout and not a cache or a budget
+    /// moved with it.
+    #[test]
+    fn each_forced_layout_is_the_default_but_for_the_layout() {
+        let lines = |arm: &str| -> Vec<String> {
+            let shape = shape_of(arm).unwrap_or_else(|| panic!("{arm} opens no shape"));
+            // The options, and then what the suite's own wrapper keeps, of
+            // which one says that the arm's reads are held to its form.
+            let (options, wrapper) = shape.split_once(" } | ").expect("options and wrapper");
+            assert!(wrapper.contains(" zpages "), "{wrapper}");
+            let wrapper = wrapper.replace(" zpages true", " zpages false");
+            let of = options.split(", ").chain([wrapper.as_str()]);
+            of.map(str::to_string).collect()
+        };
+        let base = lines("supdb");
+        for (arm, moves) in [
+            ("supdb-nozpages", &["zpages: Off"][..]),
+            (
+                "supdb-zpages",
+                &[
+                    "zpages: Always",
+                    "zpages_stride: Off",
+                    "zpages_stride_room: false",
+                ],
+            ),
+            (
+                "supdb-zpagesrecordraw",
+                &[
+                    "zpages: Always",
+                    "zpages_raw_tails: true",
+                    "zpages_stride: Off",
+                    "zpages_stride_room: false",
+                ],
+            ),
+            (
+                "supdb-zstrideforced",
+                &["zpages: Always", "zpages_stride_room: false"],
+            ),
+        ] {
+            let mine = lines(arm);
+            assert_eq!(mine.len(), base.len(), "{arm}");
+            let mut moved: Vec<&str> = (mine.iter().zip(&base))
+                .filter(|(m, b)| m != b)
+                .map(|(m, _)| m.as_str())
+                .collect();
+            moved.sort_unstable();
+            assert_eq!(moved, moves, "{arm}");
+            assert_eq!(guarantee(arm), guarantee("supdb"), "{arm}");
+            let root = std::env::temp_dir().join(format!(
+                "supdb-bench-forcedlayout-{arm}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let e = open(arm, &root, 1).unwrap();
+            assert_eq!(e.name(), arm);
+            drop(e);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// The stride form's arms are each another arm's policy with one field

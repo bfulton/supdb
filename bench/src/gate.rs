@@ -106,6 +106,8 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // What a supdb recovery replayed, and the threshold its live table
         // is held to (`is_record`): named, and judged by nobody.
         "replayed_log_bytes" | "replayed_table_bytes" | "seal_threshold_bytes" => false,
+        // What an engine holds in memory (`memory`).
+        q if is_memory(q) => false,
         // The audit's (`is_audit`): named, and judged by nobody.
         "group_bytes" | "process_bytes" => false,
         "room_above_bytes"
@@ -252,10 +254,20 @@ pub fn is_comparator(arm: &str) -> bool {
 /// A cell of a row: its workload, arm, rung and quantity.
 type CellKey = (String, String, Option<u64>, String);
 
+/// Whether a quantity is a point's of what an engine holds in memory
+/// (`memory::Memory::quantities`).
+pub fn is_memory(quantity: &str) -> bool {
+    ["anon_peak_bytes_", "cache_bytes_"].iter().any(|p| {
+        let point = quantity.strip_prefix(p);
+        point.is_some_and(|p| crate::memory::POINTS.contains(&p))
+    })
+}
+
 /// The disk-byte quantities, shown in the row and the report and judged by
 /// nothing: the load's device bytes, its two parts, and the bytes on disk.
 /// Disk bytes are a price the design is willing to pay for its rates
 /// (`bench/DESIGN.md`), so no row fails on them, whichever way they move.
+/// What an engine holds in memory is beside them.
 pub fn judged_by_nothing(quantity: &str) -> bool {
     matches!(
         quantity,
@@ -263,7 +275,8 @@ pub fn judged_by_nothing(quantity: &str) -> bool {
             | "handed_bytes_per_byte"
             | "fs_bytes_per_byte"
             | "bytes_on_disk_per_byte"
-    ) || crate::run::is_ops(quantity)
+    ) || is_memory(quantity)
+        || crate::run::is_ops(quantity)
         || crate::run::is_secs(quantity)
         || crate::run::is_cpu(quantity)
         || crate::run::is_tail_count(quantity)
@@ -334,6 +347,9 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// The row's kills, a retaken rep's among them: any one fails it.
     pub killed: Vec<Kill>,
+    /// The memory passes killed (`Row::memory_killed`), named and no
+    /// failure: a verdict of what the arm holds, and of none of its rates.
+    pub memory_killed: Vec<Kill>,
     /// The row's refused cold cells (`Row::cold_refused`), printed.
     pub cold_refused: Vec<ColdRefused>,
     /// The arms and rungs whose cold cell was refused in every rep, which
@@ -640,6 +656,12 @@ impl Report {
                 self.killed.len(),
                 if self.killed.len() == 1 { "" } else { "es" },
                 which.join("; ")
+            ));
+        }
+        for k in &self.memory_killed {
+            out.push_str(&format!(
+                "memory: killed under the bound: {}; its own pass stands\n",
+                k.describe()
             ));
         }
         if !self.empty.is_empty() {
@@ -1072,6 +1094,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         prior_rows: window.len(),
         findings,
         killed: row.killed.clone(),
+        memory_killed: row.memory_killed.clone(),
         cold_refused: row.cold_refused.clone(),
         cold_refused_every_rep: every_rep_refused(row),
         empty: empty_phases(row),
@@ -1236,6 +1259,7 @@ mod tests {
             scale: Scale::Quick,
             machine: machine(cpus),
             killed: vec![],
+            memory_killed: vec![],
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
@@ -1469,6 +1493,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine: machine(4),
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -1575,6 +1600,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine: machine(4),
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -1599,6 +1625,65 @@ mod tests {
         let text = rep.render();
         assert!(!rep.regressed(), "{text}");
         assert_eq!(rep.comparators_low().len(), 1, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What an arm holds is shown and judged by nothing, and a kill in the
+    /// memory pass is named and fails nothing: every other cell is judged
+    /// as it was.
+    #[test]
+    fn a_kill_in_the_memory_pass_is_named_and_fails_nothing() {
+        let dir = fixture_with_control(WINDOW);
+        let held = |v: f64| Measurement {
+            workload: crate::memory::WORKLOAD.into(),
+            arm: "supdb".into(),
+            guarantee: Guarantee::Durable,
+            size: Some(10_000),
+            quantity: "anon_peak_bytes_mix".into(),
+            unit: "bytes".into(),
+            samples: vec![v; 5],
+        };
+        let kill = crate::row::Kill {
+            arm: "supdb".into(),
+            size: 10_000,
+            rep: 1,
+            after_phase: Some("memory_load".into()),
+            rss_bytes: None,
+            cache_bytes: None,
+            utc: "u".into(),
+            retaken: false,
+            memory: true,
+        };
+        let mut rows: Vec<std::path::PathBuf> = (std::fs::read_dir(dir.join("quick")).unwrap())
+            .map(|e| e.unwrap().path())
+            .collect();
+        rows.sort();
+        for path in &rows {
+            let mut r = Row::read(path).unwrap();
+            r.measurements.push(held(1e6));
+            std::fs::write(path, serde_json::to_string(&r).unwrap()).unwrap();
+        }
+        let mut worse = with_control(
+            row(
+                "20260201T000000Z",
+                4,
+                [100.0, 101.0, 99.5, 100.2, 100.8],
+                [5.0, 5.1, 5.0, 5.2, 4.9],
+            ),
+            1_000_000.0,
+            9.0e9,
+            3_000_000.0,
+            1.44,
+        );
+        worse.measurements.push(held(5e6));
+        worse.memory_killed = vec![kill];
+        let rep = gate(&worse, &dir).unwrap();
+        let text = rep.render();
+        assert!(!rep.failed(), "{text}");
+        let said = "memory: killed under the bound: supdb in its memory pass at rep 1 of 10000 \
+                    keys after its load; its own pass stands";
+        assert!(text.contains(said), "{text}");
+        assert!(!text.contains("KILLED"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1713,6 +1798,7 @@ mod tests {
             cache_bytes: None,
             utc: "u".into(),
             retaken,
+            memory: false,
         };
         for (killed, line) in [
             (
@@ -2602,6 +2688,19 @@ mod tests {
         assert!(is_floor("seek-floor") && is_floor("seek-floor-again"));
         assert!(is_floor("mem-floor") && is_floor("chase-floor") && is_floor("wal-floor-rung"));
         assert!(is_seek_floor("seek-floor-again") && !is_seek_floor("page-floor"));
+    }
+
+    /// What an engine holds in memory is a cost at every point it is read,
+    /// and a point nobody reads has no direction.
+    #[test]
+    fn what_is_held_in_memory_is_a_cost_at_every_point() {
+        for of in ["anon_peak_bytes", "cache_bytes"] {
+            for point in crate::memory::POINTS {
+                let q = format!("{of}_{point}");
+                assert_eq!(higher_is_better(&q), Some(false), "{q}");
+            }
+            assert_eq!(higher_is_better(&format!("{of}_nowhere")), None);
+        }
     }
 
     #[test]

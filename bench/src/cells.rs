@@ -1060,6 +1060,7 @@ mod tests {
             scale: Scale::Quick,
             machine: machine(),
             killed: vec![],
+            memory_killed: vec![],
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,

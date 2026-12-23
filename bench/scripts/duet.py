@@ -106,6 +106,8 @@ UNTIMED = {
     "read-cold": "it holds the machine to be steady",
     "read-threaded": "its threads contend across cores, and a duet has one",
     "mixes-threaded": "its threads contend across cores, and a duet has one",
+    "read-absent": "its threads contend across cores, and a duet has one",
+    "memory": "it reads bytes held, and no rate",
     "beside-paced": "its writer keeps to a clock, whatever its engine could take",
     "ycsb": "its workloads that write sync at each one, which is the device's rate",
 }
@@ -757,7 +759,14 @@ def self_test():
         rs = f.read()
     names = re.search(r"pub const NAMES: \[&'static str; \d+\] = \[(.*?)\];", rs, re.S).group(1)
     names = [n.strip() for n in names.split(",") if n.strip()]
-    names = [n[1:-1] if n[0] == '"' else re.search(rf'pub const {n}: &str = "(.*?)";', rs).group(1) for n in names]
+
+    def constant(name):
+        # A name of run.rs's own, or of the module it is taken from.
+        module, _, name = name.rpartition("::")
+        with open(beside(f"../src/{module or 'run'}.rs")) as f:
+            return re.search(rf'pub const {name}: &str = "(.*?)";', f.read()).group(1)
+
+    names = [n[1:-1] if n[0] == '"' else constant(n) for n in names]
     assert not set(PASSES) & set(UNTIMED)
     assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
     with open(beside("../src/engines.rs")) as f:

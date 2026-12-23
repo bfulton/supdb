@@ -25,15 +25,16 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const INK: &str = "#1b1b1b";
-const BLUE: &str = "#1f5fa8";
+pub(crate) const INK: &str = "#1b1b1b";
+pub(crate) const BLUE: &str = "#1f5fa8";
 const ORANGE: &str = "#d9730d";
 const GREEN: &str = "#12a085";
 const MAGENTA: &str = "#b8327a";
-const GREY: &str = "#8c8c8c";
-const RULE: &str = "#c8c8c8";
-const MUTED: &str = "#6b6b6b";
-const FONT: &str = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+pub(crate) const GREY: &str = "#8c8c8c";
+pub(crate) const RULE: &str = "#c8c8c8";
+pub(crate) const MUTED: &str = "#6b6b6b";
+pub(crate) const FONT: &str =
+    "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
 
 const W: f64 = 760.0;
 const H: f64 = 420.0;
@@ -43,7 +44,7 @@ const TOP: f64 = 88.0;
 const BOTTOM: f64 = 48.0;
 
 /// How an arm is drawn: its engine's colour, and a dash.
-fn style(arm: &str) -> (&'static str, &'static str) {
+pub(crate) fn style(arm: &str) -> (&'static str, &'static str) {
     match arm {
         "supdb" | "supdb-nosync" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes"
         | "supdb-heldpart" => (BLUE, ""),
@@ -74,10 +75,13 @@ fn is_a_curve(arm: &str, arms: &[String]) -> bool {
 }
 
 /// The comparator's name as a reader knows it.
-fn pretty(arm: &str) -> &'static str {
+pub(crate) fn pretty(arm: &str) -> &'static str {
     match arm {
         "supdb" => "supdb",
         "supdb-nozpages" => "supdb (no compact form)",
+        "supdb-zpages" => "supdb (compact form)",
+        "supdb-zpagesrecordraw" => "supdb (record-coded form)",
+        "supdb-zstrideforced" => "supdb (stride form)",
         "supdb-noadvice" => "supdb (no advice)",
         "supdb-nocache" => "supdb (no block cache)",
         "supdb-forms" => "supdb (forms at ingest)",
@@ -132,6 +136,8 @@ fn workload_noun(w: &str) -> &'static str {
         "heldout" => "Reads of the held-out keys",
         "heldout-latency" => "Reads of the held-out keys, each timed",
         "read-cold" => "Point reads, cold: every core's caches walked over before each 256 gets, each key read once",
+        crate::absent::WORKLOAD => "Point reads of keys the store does not hold",
+        crate::memory::WORKLOAD => "What the engine holds in memory",
         "scan" => "Ordered scans",
         "scan-mixed" => "Ordered scans on the store the mixes leave",
         "scan-lag" => "Ordered scans against merge lag",
@@ -742,7 +748,7 @@ pub(crate) fn of_a_commit(n: u64, what: &str) -> String {
 }
 
 /// A stroke's dash as an attribute, or nothing for a whole line.
-fn dash_attr(dash: &str) -> String {
+pub(crate) fn dash_attr(dash: &str) -> String {
     if dash.is_empty() {
         String::new()
     } else {
@@ -1797,6 +1803,19 @@ fn message(
         "kept_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
         "held_disk_bytes_per_byte" => "file growth under the hold per byte".to_string(),
         "held_memory_bytes_per_byte" => "anonymous growth under the hold per byte".to_string(),
+        q if crate::gate::is_memory(q) => {
+            let (what, point) = q.split_once("_bytes_").unwrap_or((q, ""));
+            let what = match what {
+                "cache" => "page cache of its files",
+                _ => "anonymous bytes at their peak",
+            };
+            match point {
+                "load" => format!("{what} across the load"),
+                "read" => format!("{what} across the point reads"),
+                "scan" => format!("{what} across the scans"),
+                _ => format!("{what} across mix A"),
+            }
+        }
         q => match (
             q.strip_prefix(READ_AMPLIFICATION),
             crate::run::threads_of(q),
@@ -1891,7 +1910,7 @@ fn nice_axis(max: f64) -> (f64, Vec<f64>) {
     (top, ticks)
 }
 
-fn si(v: f64) -> String {
+pub(crate) fn si(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
@@ -1913,7 +1932,7 @@ fn si(v: f64) -> String {
     format!("{s}{suf}")
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -2166,6 +2185,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2341,6 +2361,7 @@ mod tests {
                 scale: Scale::Ooc,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2383,6 +2404,18 @@ mod tests {
             b.guarantee = Guarantee::Buffered;
             b.samples = vec![9.0e9; 3];
             r.measurements.push(b);
+            // A memory pass killed there, which is no kill of the arm.
+            r.memory_killed = vec![crate::row::Kill {
+                arm: "supdb".to_string(),
+                size: 10_000_000,
+                rep: 1,
+                after_phase: None,
+                rss_bytes: None,
+                cache_bytes: None,
+                utc: utc.to_string(),
+                retaken: false,
+                memory: true,
+            }];
             std::fs::write(&path, serde_json::to_string(&r).unwrap()).unwrap();
         }
         // Ten times the bound at the same commit, where the bound killed
@@ -2398,6 +2431,7 @@ mod tests {
             cache_bytes: None,
             utc: "20260102T050000Z".to_string(),
             retaken: false,
+            memory: false,
         }];
         killed.write(&runs).unwrap();
         assert!(runs
@@ -2424,6 +2458,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("supdb killed after scan_2t"), "{text}");
+        assert_eq!(text.matches("killed").count(), 2, "{text}");
         assert!(text.contains(">10×<"), "{text}");
         assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
         assert!(std::fs::read_to_string(&c0).unwrap().contains("/c0"));
@@ -2498,6 +2533,7 @@ mod tests {
                 scale: Scale::Full,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2611,6 +2647,7 @@ mod tests {
             scale: Scale::Quick,
             machine,
             killed: vec![],
+            memory_killed: vec![],
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
@@ -2702,6 +2739,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine: crate::env::capture(),
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2821,6 +2859,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,

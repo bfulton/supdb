@@ -230,12 +230,23 @@ pub struct Kill {
     /// fit whatever the retake did. Absent from the file for any other.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retaken: bool,
+    /// The kill fell in the arm's memory pass (`memory`), a store and a
+    /// process of its own after the arm's pass had stood: in a row under a
+    /// limit it is among `Row::memory_killed` and not `Row::killed`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory: bool,
 }
 
 impl Kill {
     /// The phase the pass had finished, for a line that names it.
     pub fn after(&self) -> String {
         match &self.after_phase {
+            Some(p) if self.memory => match p.rsplit('_').next() {
+                Some("load") => " after its load".into(),
+                Some("read") => " after its reads".into(),
+                Some("scan") => " after its scans".into(),
+                _ => " after its mix".into(),
+            },
             Some(p) => format!(" after {p}"),
             None => " in its first phase".to_string(),
         }
@@ -245,8 +256,13 @@ impl Kill {
     /// it fell after, and whether its rep was taken again.
     pub fn describe(&self) -> String {
         format!(
-            "{} at rep {} of {} keys{}{}",
+            "{}{} at rep {} of {} keys{}{}",
             self.arm,
+            if self.memory {
+                " in its memory pass"
+            } else {
+                ""
+            },
             self.rep,
             self.size,
             self.after(),
@@ -286,6 +302,13 @@ pub struct Row {
     /// the file, for a row every pass of which ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub killed: Vec<Kill>,
+    /// The memory passes the row's limit killed (`Kill::memory`); with no
+    /// limit such a kill is the machine's, and is in `killed`. The arm's
+    /// own pass stood beside each, so the row is where it would be without
+    /// it, and what the reps that lived held is not said: it is of the least
+    /// the arm needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_killed: Vec<Kill>,
     /// The cold cells the premise refused (`ColdRefused`), each no sample.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cold_refused: Vec<ColdRefused>,
@@ -611,6 +634,7 @@ mod tests {
                 filesystem: Some("ext4 rw,relatime".into()),
             },
             killed: vec![],
+            memory_killed: vec![],
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,

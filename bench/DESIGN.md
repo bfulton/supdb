@@ -58,6 +58,7 @@ bytes unless a row says otherwise.
 | `load-shuffled` | the same keys in shuffled order | ops/s; p99 of a commit; device bytes per byte stored |
 | `load-put` | `load` again on a store of its own, by the call that replaces a key's value | ops/s; p99 of a commit |
 | `read` | uniform point reads over the loaded keys, on one thread and on several | reads/s for each thread count |
+| `read-absent` | uniform point reads of keys that are not there, on a store of its own ([Absent keys](#absent-keys)) | reads/s for each thread count |
 | `read-latency` | point reads on one thread again, each timed, a million at most | p99 of a read |
 | `scan` | scans of 100 entries from uniform starts, on one thread and on several | entries/s for each thread count |
 | `ycsb1-A..F` | YCSB's six core workloads, one operation a commit, on stores of their own ([YCSB](#ycsb)) | ops/s for each |
@@ -72,6 +73,7 @@ bytes unless a row says otherwise.
 | `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit; device bytes per byte updated |
 | `beside-10k`, `beside-30k`, `beside-100k` | the same reads while the writer is offered that many updates a second (`beside-paced` among the passes) | reads/s; p50, p99 and p99.9 of a read; p99 of a commit from when it was due, at 100,000 |
 | `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
+| `memory` | an ordered load, point reads, scans and mix A in a process of their own ([Memory](#memory)) | peak anonymous bytes and page cache at each |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
 A read or a scan consumes what it returns: every value is copied into the
@@ -113,6 +115,10 @@ is banked at the scale.
 A row of another value length is a series of its own too (`--value-size
 1024`). At 100 bytes every supdb value lies inline in its index record
 (`Options::inline_bytes` is 256); at 1,024 every one is in a value block.
+Such a row asks whether the engines' order holds for larger values. It is
+`bench run --scale full --top 1000000 --value-size 1024`: it stops at a
+million keys, a gigabyte of values, for the hours a larger store would take.
+FASTER is not in it, since its binding takes values of 100 bytes alone.
 
 ### Sizes
 
@@ -264,6 +270,39 @@ attempts read (`Row::cold_refused`); a cell refused in every rep fails the
 row. There is no cell where the host names no last-level cache, or under a
 bound.
 
+### Absent keys
+
+`read-absent` reads keys the store does not hold (`absent.rs`). The store has
+gaps: it holds every other key of the middle of a range. Half the draws fall
+in a gap, a quarter below the first key and a quarter above the last. The
+second half can be answered from an engine's bounds, and the first only by
+what the engine keeps for the purpose or by a search.
+
+Each engine has what it ships for it, as its arm has in every pass: RocksDB a
+Bloom filter of ten bits a key in each table; supdb the same on each level-0
+piece, and in its partitions, which have none, the eight bits of a key's hash
+in each slot of their index; FASTER the hash bits its index keeps. LMDB ships nothing and searches its
+tree. The one-thread cell reads through a handle as the threaded ones do. A
+read that finds a value fails the pass.
+
+### Memory
+
+`memory` is an arm and a rep in a process of its own, on a store of its own
+(`memory.rs`): the ordered load and its sync, the point reads, the scans, and
+mix A of the second family. At the end of each it records two quantities.
+
+- `anon_peak_bytes_*`: the most anonymous memory (`RssAnon`) the process held
+  across the phase, sampled every five milliseconds. The harness's own few
+  megabytes are in it, alike for every arm.
+- `cache_bytes_*`: the page cache charged to the process's group, from its
+  `memory.stat`, as the phase ends, and at its most across the mix.
+
+An engine that maps its files is answered for by the second, and one that
+reads them into a cache of its own by the first, so they are read together.
+In memory the group's limit is the machine's memory. A host that lets the run
+make no group has no cell of the page cache. Both are recorded beside the
+bytes on disk, and neither is a cell or judged by the gate.
+
 ### Lag, snapshots and tails
 
 `scan-lag` times each burst beside the scans after it. One engine converts a
@@ -400,6 +439,114 @@ bounded row is read with them in mind:
 
 [`EVIDENCE.md`](EVIDENCE.md) has the counts behind each.
 
+### Long passes
+
+A pass of a row lasts seconds, and says nothing of what an engine does by the
+minute. `bench long` runs one workload for ten minutes and records every
+second of it (`long.rs`, `line.rs`). Its rows are its own, under `runs/long/`:
+no gate judges them, and they are in no count of cells.
+
+| workload | shape |
+|---|---|
+| `mix100s-A`, `mix100s-E` | the suite's mixes, a hundred writes a commit |
+| `updates-uniform` | uniform updates of the loaded store, the suite's batch a commit |
+| `ycsb1-A` | mix A with a commit a write |
+| `moves` | a store whose best layout changes under it |
+
+A second is its operations, its slowest call, and the p99 of its reads and of
+its commits. A call that spans seconds is counted in the second it ended in,
+so a stall is seconds with nothing in them. A second is of the run's own
+clock, from its first operation, and the last part of one is dropped. Every
+commit is timed and one read in sixteen (`line::READS`), alike for every arm,
+so the slowest read of a second is the slowest of those. The clock's price is
+why: beside one read timed in 1,024, every read timed added 85 to 260 ns to
+Supdb's point reads of a store in memory, 13 to 78 in a hundred, and at most
+115 ns to LMDB's; one in sixteen was inside the spread of three runs for both
+(`bench long --workloads moves --arms supdb,lmdb --size 1000000 --secs 2
+--runs 1 --every N` at `088aedda`, N of 1, 16 and 1,024). A run is said
+by its mean rate, its median second and its worst, the share of its seconds
+under half the mean, the longest run of them with nothing done, and the
+device's bytes. The share is of the mean and not of the median, since an
+engine that stalls for more than half its seconds has a median of nothing.
+
+A run is refused where its engine was not asked for what the workload's name
+says: the kinds of operation in their shares, the records of a commit, and an
+end by the clock (`long::did_its_work`). A phase of `moves` is held to its
+kinds, to the whole of its writes, to no commit handed over before its time,
+and to its length (`moves::did`).
+
+What an engine owes at the end is measured one way: the bytes the device took
+from the stop until the engine has nothing left to do by its own rules, and
+the time that took. For supdb that is its `sync` and `settle`, for RocksDB
+`WaitForCompact` after a flush, for LMDB its `sync` alone. FASTER has a
+checkpoint, which the suite asks for and its arm's promise does not: what it
+writes is what a user who asked would wait for. The engine's own word of what
+stood over it at the stop is in the row beside it (`Engine::standing`).
+The stop is read once the filesystem is synced, and an engine's own threads go
+on through that sync, so a merge under way at the stop is partly counted as
+the pass's: the sync's seconds are in the row (`stop_sync_secs`).
+
+The device's bytes are the whole device's. A sitting counts them over ten idle
+seconds before its first run, and the row holds the count (`idle_bytes`).
+
+A run its limit killed is a result: the row has the seconds it had run, by the
+clock of the process that started it, and the figure says so.
+
+A sitting stops anywhere and is taken up by `--row ROW`, which runs what the
+row lacks of `--runs`. A workload is taken whole on one machine, and the
+workloads can be shared out, a row each (`--workloads`): a row takes no run of
+another machine's class.
+
+A tenth of the way in, a run whose store has grown at a rate the disk has no
+room for stops and says how much it would need.
+
+Beside each second are the engine's own counts, as marks:
+
+| mark | supdb | RocksDB |
+|---|---|---|
+| flush | seals joined (`Db::seal_waits`) | the `Comp(cnt)` of level 0 in `cfstats` |
+| merge | merges joined (`Db::seal_waits`) | the `Comp(cnt)` of the levels below |
+| stall | the writer's waits on a seal and on frozen bytes | the stall micros of `dbstats` |
+| layout switch | the controller's installs and exits (`Db::zpage_counts`) | none |
+
+LMDB and FASTER start no work in the background, so they have no mark.
+
+Each run is a process of its own, in a group of its own where it is under a
+limit. The runs are drawn apart and never averaged, each with its own marks,
+and the figure says how many a line stands on. The limited sitting is at a quarter of the store's
+records. FASTER is in none at ten million keys: with no index at all, its two
+overflow pages and its smallest log take more than the limit. An arm
+that cannot run a workload is named in the row and has an empty panel in the
+figure, each with why.
+
+`moves` prices the choice of layout. One store grows past the limit, turns
+from point reads to scans and back, and shrinks by deletes, in phases kept to
+the clock, so that every arm's store holds the same keys at the same second.
+It runs under the default and under each layout held from the start
+([`ARMS.md`](ARMS.md)). A held layout's sum is the time it would need for the
+operations the default made in each phase, over the time the default took:
+under one it was the better choice in advance, and over one the worse. The
+default is ahead in a run where every held layout's sum is over one or its run
+was killed, and the figure counts such runs, of those every held layout has a
+run beside. A phase begins where the arm has
+finished its writes, inside a second as a rule, so its rate is of its own
+operations over its own time.
+
+What each phase is expected to favour, written before its first run under a
+limit was read:
+
+| phase | expected | because |
+|---|---|---|
+| `small-reads` | the stride form | the fifth fits in memory in every form, and the stride form finds a value by arithmetic with the fewest bytes touched |
+| `grow` | the raw form | it builds nothing beside the segments the inserts already write |
+| `reads`, `reads-again` | a compact form | the store is past the limit, a read is a fault or it is not, and the smallest form keeps the most of it resident |
+| `scans` | the compact form | a page read from the device holds the most entries |
+| `shrink` | the raw form | as `grow`, the deletes being writes |
+| `small-again` | the stride form | as `small-reads`, once the deleted keys are merged away |
+
+`bench long --show ROW --figures DIR` prints a row's tables and draws its
+figures.
+
 ## Arms
 
 An arm is a shipping supdb configuration or the comparator a user would
@@ -509,6 +656,11 @@ ladder cannot pass.
   alone, and lives under `runs/ooc/`.
 - **A pass the kernel kills is a cell of the row**, named by the phase it fell
   after, and the run goes on. Such a row is written under `runs/killed/`.
+- **A kill in the `memory` pass is that pass's alone.** The arm's own pass has
+  stood by then, so the row is the series' with every cell of it, the kill is
+  named (`Row::memory_killed`), and the table of memory says "killed" for the
+  arm at that size, whatever its other reps held. With no limit on the row it
+  is the machine's kill, and fails the row as any other does.
 
 The roster is the default, the options whose difference is what a read past
 the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
@@ -520,6 +672,9 @@ beside `supdb-heldpart`. It runs under 1.25 GiB at three and ten
 million keys, and under 1 GiB at ten million: under the first LMDB's file at
 ten million keys is at the edge of fitting, where a few megabytes move its
 rates by half, and under the second it is clearly out of core.
+
+A bound with no room for FASTER's index and six pages of its log leaves its
+arm out of the roster, and the row says why (`engines::no_room`).
 
 Where the store is many times its bound, the full rewrite's burst runs at the
 merges' pace ([Acceptable losses](#acceptable-losses)).
@@ -758,7 +913,8 @@ else. A change that takes a cell away names it in `gate::TAKEN_AWAY`.
 A row with a pass killed under its bound fails whatever its cells read,
 and the gate names each kill: its roster did not fit the bound, which is
 the number to move. That holds a kill in a rep the run cut and took
-again, which the row keeps beside the retake's cells.
+again, which the row keeps beside the retake's cells. A kill in the `memory`
+pass of a row under a limit is named and fails nothing: what an arm holds is judged by nothing.
 
 ### The machine is judged first
 
