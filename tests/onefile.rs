@@ -250,6 +250,83 @@ fn a_reader_holding_a_retired_segment_reads_it_whatever_was_written_since_in(
 }
 
 #[test]
+fn a_handle_past_its_store_reads_what_it_held_whatever_a_later_open_writes() {
+    a_handle_past_its_store_reads_what_it_held_in(small, "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg(feature = "cipher")]
+fn a_handle_past_its_store_reads_what_it_held_whatever_a_later_open_writes_under_a_cipher() {
+    a_handle_past_its_store_reads_what_it_held_in(sealed_small, "sealed-");
+}
+
+/// A handle that outlives its store reads on, as it does over a store of
+/// files, whose unlinked files stand while they are mapped: a later open of
+/// the store writes over nothing it may read, neither the segments retired
+/// before the close, which its snapshot alone holds, nor those the later
+/// open retires. The handle dropped, the room is used again.
+fn a_handle_past_its_store_reads_what_it_held_in(small: fn(bool) -> Options, tag: &str) {
+    let d = scratch(&format!("{tag}outlived"));
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, small(true)).unwrap();
+    load(&mut db, &mut model, 3000, "old");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let old = model.clone();
+    // One whose segments the store retires before it closes, and one whose
+    // segments the store closes with.
+    let held = db.reader().unwrap();
+    held.snapshot();
+    load(&mut db, &mut model, 3000, "mid");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let mid = model.clone();
+    let last = db.reader().unwrap();
+    last.snapshot();
+    drop(db);
+
+    let mut db = Db::open(&d, small(true)).unwrap();
+    assert!(db.stats().one.unwrap().waiting > 0);
+    for round in 0..6 {
+        load(&mut db, &mut model, 3000, &format!("new{round}"));
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert!(
+        db.stats().one.unwrap().reused > 0,
+        "the premise: the later open writes over room of its own"
+    );
+    for (r, want) in [(held, old), (last, mid)] {
+        let mut seen = BTreeMap::new();
+        r.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| {
+                seen.insert(k.to_vec(), v.to_vec());
+            }),
+        )
+        .unwrap();
+        assert_eq!(seen, want, "a handle read room written over");
+    }
+    assert_eq!(dump(&db), model);
+    let end = db.stats().one.unwrap().end;
+    for round in 0..6 {
+        load(&mut db, &mut model, 3000, &format!("then{round}"));
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    let c = db.stats().one.unwrap();
+    assert!(
+        c.end <= end + (512 << 10),
+        "the handles' room never came back: {end} and then {c:?}"
+    );
+    assert_eq!(dump(&db), model);
+    db.close().unwrap();
+    assert_eq!(dump(&Db::open(&d, small(true)).unwrap()), model);
+}
+
+#[test]
 fn a_store_killed_at_a_landing_reads_every_commit() {
     a_store_killed_at_a_landing_reads_every_commit_in(small, "");
 }
