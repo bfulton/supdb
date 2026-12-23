@@ -605,7 +605,7 @@ pub fn zpg_mapped_inodes(dir: &std::path::Path) -> Vec<(u64, String)> {
 /// permissions, offset, device and inode, the padding before it trimmed;
 /// none for an anonymous mapping.
 #[cfg(target_os = "linux")]
-fn maps_path(line: &str) -> Option<&str> {
+pub fn maps_path(line: &str) -> Option<&str> {
     let mut rest = line;
     for _ in 0..5 {
         rest = rest.trim_start();
