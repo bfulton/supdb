@@ -525,6 +525,8 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The last sync's commits under one barrier a sync.** Damage among the
   commits of the very last sync before a crash reads as a torn tail, not as
   damage. It buys the durable ordered load a second sync it does not make.
+  A store reopened under `EveryN` or `Explicit` reads damage among the commits
+  it replayed so too, until a commit stands behind its first sync.
 - **The durable ordered load's drain.** Supdb's `sync` makes the run's
   segment and ordered index before it answers, a share of the load's time at
   small sizes. It buys the reads after it, which answer from a routed

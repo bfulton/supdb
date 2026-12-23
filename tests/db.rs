@@ -8178,6 +8178,78 @@ fn damage_after_the_return_is_read_as_a_store_checked_at_its_open_reads_it() {
     let _ = std::fs::remove_dir_all(&at_open);
 }
 
+/// The bytes from `off` of `key` changed to `to` on the device, in the one
+/// record that holds it beside `value`.
+fn change_key(d: &std::path::Path, key: &[u8], value: &[u8], off: usize, to: &[u8]) {
+    let mut damaged = 0;
+    // The record of the level-0 piece's is the key beside its value, in a
+    // segment's file or in the one file under `SUPDB_TEST_ONEFILE`.
+    for n in common::store_names(d) {
+        if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
+            continue;
+        }
+        // A name the one file holds is no file of the directory's.
+        let path = d.join(&n);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let Some(at) = bytes.windows(value.len()).position(|w| w == value) else {
+            continue;
+        };
+        let near = &bytes[at.saturating_sub(64)..at];
+        if let Some(at) = near
+            .windows(key.len())
+            .rposition(|w| w == key)
+            .map(|i| at.saturating_sub(64) + i)
+        {
+            use std::io::{Seek, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(std::io::SeekFrom::Start((at + off) as u64)).unwrap();
+            f.write_all(to).unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1, "the piece's key found and changed");
+}
+
+/// The store counts its greatest key from each segment's last, which an
+/// open under `AtFirstRead` reads through the piece checks: a last key
+/// damaged while the store was closed is refused there, as a first key is.
+/// Taken unchecked, a lower one let a put of a key the store holds be laid
+/// as an append beside its old value.
+#[test]
+fn a_damaged_last_key_is_refused_by_an_open_that_checks_at_first_read() {
+    let d = scratch("last-first-read");
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        compact: false,
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    // The second over the first, so that it stays a level-0 piece, which
+    // is what an open leaves to its reads.
+    for (from, val) in [(0..3000u32, "first"), (0..6000, "above")] {
+        for k in from {
+            let key = format!("key-{k:05}");
+            db.put(key.as_bytes(), format!("{val}-{k:05}").as_bytes());
+        }
+        db.commit().unwrap();
+        if val == "first" {
+            db.flush().unwrap();
+        }
+    }
+    db.close().unwrap();
+    Db::open(&d, o.clone()).unwrap().close().unwrap();
+    change_key(&d, b"key-05999", b"above-05999", 5, b"1");
+    let e = Db::open(&d, o)
+        .err()
+        .expect("opened over a damaged last key");
+    assert!(e.to_string().contains("checksum mismatch in piece"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store of a partition and a level-0 piece of several pieces of keys
 /// over it, written under `AtFirstRead`, with a byte of a key in a piece of
 /// the level-0 piece's key section changed on the device after its close,
@@ -8209,36 +8281,7 @@ fn damaged_first_read_store(name: &str) -> (std::path::PathBuf, Db) {
     db.close().unwrap();
     // A key of the piece, in a piece of keys between its first and its
     // last, which the open reads.
-    let mut damaged = 0;
-    // The record of the level-0 piece's is the key beside its value, in a
-    // segment's file or in the one file under `SUPDB_TEST_ONEFILE`.
-    for n in common::store_names(&d) {
-        if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
-            continue;
-        }
-        // A name the one file holds is no file of the directory's.
-        let path = d.join(&n);
-        if !path.is_file() {
-            continue;
-        }
-        let bytes = std::fs::read(&path).unwrap();
-        let Some(value) = bytes.windows(11).position(|w| w == b"again-01501") else {
-            continue;
-        };
-        let near = &bytes[value.saturating_sub(64)..value];
-        if let Some(at) = near
-            .windows(9)
-            .rposition(|w| w == b"key-01501")
-            .map(|i| value.saturating_sub(64) + i)
-        {
-            use std::io::{Seek, Write};
-            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            f.seek(std::io::SeekFrom::Start(at as u64 + 4)).unwrap();
-            f.write_all(b"1").unwrap();
-            damaged += 1;
-        }
-    }
-    assert_eq!(damaged, 1, "the piece's key found and changed");
+    change_key(&d, b"key-01501", b"again-01501", 4, b"1");
     // The premise: the change is in a key piece, which the open refuses
     // when it checks.
     let refused = Db::open(

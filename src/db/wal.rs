@@ -145,7 +145,8 @@ pub(super) struct Wal {
     /// file before this one is synced too, to what the file was handed
     /// (`handed`); and set by the open to what it knows durable.
     pub(super) durable: u64,
-    /// The sequence after the last commit handed to the file.
+    /// The sequence after the last commit handed to the file, or replayed
+    /// from it or from one before it.
     pub(super) handed: u64,
     /// The bytes of a write laid around its page headers.
     #[cfg(feature = "cipher")]
@@ -224,7 +225,7 @@ pub(super) struct Wal {
     /// frame left in a recycled file by its previous life -- written under
     /// another id -- fails its check and replay stops at the true tail.
     pub(super) seed: u32,
-    /// Whether the header says the file before this one was left with
+    /// Whether the header says a file before this one was left with
     /// frames no sync had covered when this one began (`WAL_LOOSE`), or a
     /// run of ordered ingest before its first frame with records none had
     /// (`WAL_LOOSE_RUN`), so a gap at that boundary reads as the log's
@@ -234,9 +235,9 @@ pub(super) struct Wal {
     /// Whether the header is `WAL_LOOSE_RUN`, so a second run closing
     /// loose before the file's first frame rewrites nothing.
     pub(super) after_run: bool,
-    /// Where such a run this process closed ends, the file's first
-    /// sequence: what `chain` names in the file's first page. Zero for a
-    /// file behind none.
+    /// Where such a run this process closed ends, before this file or
+    /// before one rotated since with no sync between: what `chain` names in
+    /// the file's first page. Zero for a file behind none.
     pub(super) run_end: u64,
     /// Whether a sync of this file this process issued returned, which
     /// `synced` does not say of a file an open took on: what a place in it
@@ -360,7 +361,7 @@ pub(super) const WAL_AHEAD_COMMIT: u64 = 32 << 10;
 /// gap in the sequence at the file's start means. `WAL_CHAINED`: every
 /// frame of the file before it was behind a barrier when this one began,
 /// or there was no file before it, so a gap there is a record lost and the
-/// open refuses. `WAL_LOOSE`: the file before it still held frames no sync
+/// open refuses. `WAL_LOOSE`: a file before it still held frames no sync
 /// had covered when this one began, frames a power loss can take while
 /// keeping this file's, so a gap there is where the log ends. A rotation
 /// writes the kind the policy left it, and the first sync by policy after
@@ -465,7 +466,7 @@ impl LogWalk {
 
 /// The kind byte's bit for a file laid in pages (`WAL_PAGE`): every page
 /// begins with a header that says how far the log was durable when the
-/// page was begun (`wal_page_header`), and the frames, or under a cipher
+/// page was last written (`wal_page_header`), and the frames, or under a cipher
 /// the sealed records, are laid around the headers as one stream.
 pub(super) const WAL_PAGED: u8 = 0x10;
 /// A log file's page, and the header at its first byte -- in page 0, past
@@ -987,6 +988,8 @@ pub(super) const FAIL_SYNC_LIVE: u8 = 1;
 pub(super) const FAIL_SYNC_LOOSE: u8 = 2;
 pub(super) const FAIL_SYNC_DIR: u8 = 4;
 pub(super) const WATCH_SYNC_LIVE: u8 = 8;
+/// The handle a loose rotation keeps of the file it closes is refused.
+pub(super) const FAIL_KEEP_LOOSE: u8 = 16;
 
 /// The most plaintext one sealed log record holds: its length's word.
 #[cfg(feature = "cipher")]
@@ -1695,9 +1698,10 @@ impl Wal {
             id,
             paged,
             durable,
-            // What the walk ended at: this process has synced none of it,
-            // and its first sync of the log covers all of it.
-            handed: seq,
+            // What the walk ended at: this process has synced none of it, and
+            // its first sync of the log covers all of it, this file's
+            // commits and those of a file before it.
+            handed: seq.max(durable),
             #[cfg(feature = "cipher")]
             laid: Vec::new(),
             pages: 0,
@@ -4092,6 +4096,26 @@ pub(super) struct LooseRun {
     /// presync, made through the same open -- which the sync that covers
     /// the run answers, since that open is told nothing more.
     pub(super) failed: Option<std::io::Error>,
+    /// The word of the run's writer's helper, which syncs the file too: a
+    /// failure only its own sync was told, as Linux tells a failed flush of
+    /// the device, is the answer of the sync that covers the run. Read here,
+    /// the writer gone to the seal's thread and the helper at a sync still.
+    pub(super) helper: Option<std::sync::Arc<HelperShared>>,
+}
+
+impl LooseRun {
+    /// The run's file synced, and neither this open nor the helper told of
+    /// a failure.
+    pub(super) fn sync(&mut self) -> Result<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
+        self.file.sync_data()?;
+        match self.helper.as_ref().and_then(|h| h.failure()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 /// One partition as `Db::partition_ranges` gives it.

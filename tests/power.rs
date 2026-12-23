@@ -3531,9 +3531,17 @@ fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
 
 /// A seal over more partitions than it holds files open for syncs the
 /// pieces it closes on the way as it does the rest: once it is settled a
-/// power cut that leaves only what a sync covered takes none of them.
+/// power cut that leaves only what a sync covered takes none of them. And
+/// a failed sync of one it closed on the way is answered, and named by no
+/// manifest: the store opens past the cut to every commit all the same.
 #[test]
 fn a_seal_across_many_partitions_syncs_every_piece() {
+    a_seal_across_many_partitions(false);
+    a_seal_across_many_partitions(true);
+}
+
+fn a_seal_across_many_partitions(fails: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     const N: usize = 16_000;
     let d = scratch("seal-many");
     let opts = |l0_trigger| Options {
@@ -3558,10 +3566,23 @@ fn a_seal_across_many_partitions_syncs_every_piece() {
         db.put(&key(i), b"over");
     }
     db.commit().unwrap();
-    db.seal().unwrap();
-    db.settle().unwrap();
-    let pieces = db.levels().1;
-    assert!(pieces > 130, "premise: a seal of {pieces} pieces");
+    let synced = std::sync::Arc::new(AtomicU64::new(0));
+    let n = synced.clone();
+    s.fault(Box::new(move |w, p| {
+        let first = w == "fsync" && named(p, "pcs-") && n.fetch_add(1, SeqCst) == 0;
+        (first && fails).then_some(libc::EIO)
+    }));
+    let sealed = db.seal().and_then(|()| db.settle());
+    if fails {
+        let e = sealed.expect_err("a seal over a piece's failed sync");
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+        assert_eq!(synced.load(SeqCst), 1, "no piece synced past the failure");
+    } else {
+        sealed.unwrap();
+        let pieces = db.levels().1;
+        assert!(pieces > 130, "premise: a seal of {pieces} pieces");
+        assert_eq!(synced.load(SeqCst), pieces as u64, "a sync a piece");
+    }
     db.crash();
     s.restore(Mode::Drop);
     let db = Db::open(&d, opts(1000)).unwrap();
@@ -6922,6 +6943,247 @@ fn a_checkpoints_copy_whose_sync_fails_is_answered_and_leaves_nothing() {
     }
     drop(back);
     let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A loose log file is synced through the description its frames were
+/// written through, which a writeback error of them is told to: where the
+/// rotation is refused the handle it keeps of the file, it is refused
+/// whole and made again by a later commit, and the sync answers the
+/// failure. Rotated without the handle, the file was opened again for its
+/// sync, which answered `Ok` over every commit the device had lost.
+#[test]
+fn a_rotation_refused_its_files_handle_loses_no_failure_of_the_file() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let d = scratch("loose-handle");
+    let opts = Options {
+        seal_rotates_wal: false,
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        direct_ingest: false,
+        ..common::files(every(u32::MAX))
+    };
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::create(&d, opts).unwrap();
+    db.hold_seal_landing(true);
+    let first = db.wal_durable().0;
+    let lost = std::sync::Arc::new(AtomicU64::new(0));
+    let (l, of) = (lost.clone(), first.clone());
+    s.fail_writeback(Box::new(move |w, p| {
+        w.contains("write") && p.ends_with(of.file_name().unwrap()) && l.fetch_add(1, SeqCst) > 9
+    }));
+    db.fail_next_loose_wal_handle();
+    let mut refused = 0;
+    let mut i = 0;
+    while db.seal_waits().wal_rotations == 0 {
+        db.append(&key(i), &[7; 200]);
+        if let Err(e) = db.commit() {
+            assert!(e.to_string().contains("was not duplicated"), "{e}");
+            assert_eq!(db.wal_durable().0, first, "the log goes on in its file");
+            refused += 1;
+        }
+        i += 1;
+        assert!(i < 10_000, "the log never rotated");
+    }
+    assert_eq!(refused, 1, "the refused rotation is answered once");
+    assert!(
+        lost.load(SeqCst) > 9 && db.seal_waits().rotated_unsynced > 0,
+        "premise: a loose file with writes the device lost"
+    );
+    let e = db.sync().expect_err("a sync over writes the device lost");
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    db.crash();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store under `EveryN(u32::MAX)` whose runs grow to tens of megabytes, and
+/// a commit of `keys` further ascending keys of two hundred bytes.
+#[cfg(target_os = "linux")]
+fn long_runs(d: &Path) -> (Options, Db) {
+    let opts = Options {
+        seal_bytes: 64 << 20,
+        ..common::files(every(u32::MAX))
+    };
+    let db = Db::create(d, opts.clone()).unwrap();
+    (opts, db)
+}
+
+#[cfg(target_os = "linux")]
+fn long_key(i: usize) -> Vec<u8> {
+    format!("key {i:08}").into_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn long_commit(db: &mut Db, n: &mut usize, keys: usize) -> supdb::Result<()> {
+    for i in *n..*n + keys {
+        db.append(&long_key(i), &[7; 200]);
+    }
+    db.commit()?;
+    *n += keys;
+    Ok(())
+}
+
+/// A run's blocks are given up behind a writeback its helper waited for,
+/// and none behind one the device refused, the first or a later one. The
+/// refusal is told once, to the helper's wait, and every wait and sync
+/// after it answers `Ok`: the store keeps it all the same, in the device's
+/// own code, and answers it to the next commit and to every call after.
+/// The refused batch is read by nothing, every record committed before is
+/// still read, and a power cut then leaves a prefix.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_run_gives_up_no_block_behind_a_refused_writeback() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for (nth, code) in [(1, libc::EIO), (3, libc::ENOSPC)] {
+        let d = scratch(&format!("run-back-{nth}"));
+        let s = cutfs::watch(&[&d]);
+        let (opts, mut db) = long_runs(&d);
+        let waits = AtomicU64::new(0);
+        s.fault(Box::new(move |w, p| {
+            (w == "sync_file_range"
+                && named(p, "direct-")
+                && waits.fetch_add(1, Ordering::SeqCst) + 1 == nth)
+                .then_some(code)
+        }));
+        let mut n = 0;
+        let mut told = None;
+        common::wait_for("a commit answering the refused writeback", || {
+            told = long_commit(&mut db, &mut n, 1000).err();
+            told.is_some()
+        });
+        assert_eq!(s.faults(), 1, "{nth}: premise: the device refused once");
+        let e = told.unwrap();
+        assert_eq!(e.raw_os_error(), Some(code), "{nth}: {e}");
+        let gone = db.stream_recycled();
+        assert!(gone < nth, "{nth}: a block given up behind it");
+        long_commit(&mut db, &mut n, 1).expect_err("a commit after a kept failure");
+        db.sync().expect_err("a sync after a kept failure");
+        assert_eq!(db.stream_recycled(), gone, "{nth}: a block given up since");
+        for i in (0..n).step_by(97).chain([n - 1]) {
+            assert_eq!(read_vec(&db, &long_key(i)), [[7; 200]], "{nth}: key {i}");
+        }
+        assert!(read_vec(&db, &long_key(n)).is_empty(), "{nth}: refused");
+        s.cut_now();
+        db.crash();
+        s.restore(Mode::Drop);
+        let db = Db::open(&d, opts).unwrap();
+        let there = |i| !read_vec(&db, &long_key(i)).is_empty();
+        let kept = (0..n).take_while(|&i| there(i)).count();
+        assert!((kept..n + 1000).all(|i| !there(i)), "{nth}: no prefix");
+        db.crash();
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Where a wait for a range says nothing of the bytes -- an overlay mount,
+/// whose files answer it `0` with nothing written, or a system without the
+/// call -- a sync says it, and no block is given up but behind one. The
+/// helper makes the one sync in the wait's place and then one for each
+/// `sync_ahead`, not one for each wait, and nothing is refused.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_runs_blocks_go_behind_a_sync_where_no_wait_for_a_range_is_believed() {
+    for (tag, code) in [
+        ("overlay", None),
+        ("nosys", Some(libc::ENOSYS)),
+        ("inval", Some(libc::EINVAL)),
+    ] {
+        let d = scratch(&format!("run-norange-{tag}"));
+        let s = cutfs::watch(&[&d]);
+        let (opts, mut db) = long_runs(&d);
+        match code {
+            None => s.overlay(),
+            Some(e) => s.fault(Box::new(move |w, p| {
+                (w == "sync_file_range" && named(p, "direct-")).then_some(e)
+            })),
+        }
+        let mut n = 0;
+        common::wait_for("a block given up", || {
+            long_commit(&mut db, &mut n, 1000).unwrap();
+            db.stream_recycled() > 0
+        });
+        while db.run_written_and_held().unwrap().0 < 20 << 20 {
+            long_commit(&mut db, &mut n, 1000).unwrap();
+            let gone = db.stream_recycled() << 20;
+            let (synced, _) = db.run_device_synced().unwrap();
+            assert!(gone <= synced, "{tag}: {gone} given up, {synced} synced");
+        }
+        let (_, syncs) = db.run_device_synced().unwrap();
+        assert!((1..=3).contains(&syncs), "{tag}: {syncs} syncs");
+        db.sync().unwrap();
+        s.cut_now();
+        db.crash();
+        s.restore(Mode::Drop);
+        let db = Db::open(&d, opts).unwrap();
+        for i in (0..n).step_by(97).chain([n - 1]) {
+            assert_eq!(read_vec(&db, &long_key(i)), [[7; 200]], "{tag}: key {i}");
+        }
+        db.crash();
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A run's helper makes the sync its bytes are due for ahead of a wait for
+/// a range: on a device no faster than the writer a wait is due at every
+/// turn, and the sync would be left to the run's close. The third wait is
+/// held until the writer is past `sync_ahead`, and the call after it is the
+/// sync. Each wait covers the megabyte it was made of and gives up no block
+/// past it, whatever has landed.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_runs_helper_syncs_by_its_bytes_whatever_waits_are_due() {
+    use std::sync::{mpsc, Arc, Mutex};
+    let d = scratch("run-back-turn");
+    let s = cutfs::watch(&[&d]);
+    let (_, mut db) = long_runs(&d);
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (go, held) = mpsc::channel::<()>();
+    let (c, held) = (calls.clone(), Mutex::new(held));
+    s.before_sync(Arc::new(move |w, p| {
+        if named(p, "direct-") && (w == "sync_file_range" || w == "fdatasync") {
+            let made = {
+                let mut c = c.lock().unwrap();
+                c.push(w.to_string());
+                c.len()
+            };
+            if made <= 3 {
+                let wait = std::time::Duration::from_secs(50);
+                let _ = held.lock().unwrap().recv_timeout(wait);
+            }
+        }
+    }));
+    let mut n = 0;
+    let mut grow = |db: &mut Db, to: u64| {
+        while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
+            long_commit(db, &mut n, 1000).unwrap();
+        }
+    };
+    let made = |n: usize| {
+        common::wait_for("the helper's next call", || {
+            calls.lock().unwrap().len() >= n
+        });
+    };
+    // Short of `sync_ahead`, so that what is due is a wait.
+    grow(&mut db, 6 << 20);
+    made(1);
+    (0..2).for_each(|_| go.send(()).unwrap());
+    made(3);
+    let to = db.run_written_and_held().unwrap().0 + 1;
+    grow(&mut db, to);
+    assert_eq!(db.stream_recycled(), 1, "two megabytes were waited for");
+    grow(&mut db, 12 << 20);
+    go.send(()).unwrap();
+    made(4);
+    assert_eq!(
+        calls.lock().unwrap()[2..4],
+        ["sync_file_range", "fdatasync"],
+        "the sync is due by the bytes"
+    );
+    db.crash();
+    drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -2582,7 +2582,8 @@ impl Db {
         // from, and otherwise what the headers and the slot say already.
         // Left at those where the open had synced the rest, a store of
         // one commit a life never named one, and a record lost before its
-        // last read as the log's end.
+        // last read as the log's end. A name behind no barrier yet, lost,
+        // takes this header with it.
         let known = if loose_wals.is_empty() && settled {
             from
         } else {

@@ -1878,6 +1878,15 @@ impl Db {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
     }
 
+    /// A test's: the next loose rotation is refused the handle it keeps of
+    /// the file it closes (`Db::rotate_wal`), as at the process's limit of
+    /// open files.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_loose_wal_handle(&mut self) {
+        self.fail_log_sync |= FAIL_KEEP_LOOSE;
+    }
+
     /// A test's: under a cipher, the record at `record` (from 0) among the
     /// records of the live log's next sealed write fails to be written,
     /// those before it on the file, as a write refused part way through a
@@ -2052,7 +2061,14 @@ impl Db {
     pub fn run_device_synced(&self) -> Option<(u64, u64)> {
         self.direct.as_ref().map(|d| {
             let out = &d.w.0.out;
-            (out.file_synced(), out.flushes.load(AtomicOrdering::Relaxed))
+            let helper = out
+                .helper
+                .as_ref()
+                .map_or(0, |h| h.shared.synced.load(AtomicOrdering::Acquire));
+            (
+                out.synced.max(helper),
+                out.flushes.load(AtomicOrdering::Relaxed),
+            )
         })
     }
 
