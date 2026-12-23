@@ -3437,13 +3437,12 @@ impl Pins {
         }
     }
 
-    /// Slot `i`'s pin taken in. Its epoch is read first and its end after:
-    /// the end is taken away before a snapshot's unpin, so an epoch read of
-    /// a later pin of the slot is one whose end is read as that pin left
-    /// it. The other way round, the end of the slot's last snapshot was
-    /// read with the pin of its next, which had loaded what that end is
-    /// short of. An epoch of the last pin read with the end of the next is
-    /// a pin that holds what either does.
+    /// Slot `i`'s pin taken in, its epoch and its end. Two words, which a
+    /// snapshot's release and the slot's next pin may change between the
+    /// two reads: what is judged was replaced before either is read
+    /// (`RetireList::sweep`), so a pin made since holds none of it, and one
+    /// that stood before both reads is read as it stands, or as its walk
+    /// or its release has left it, with no end.
     #[inline(always)]
     pub(super) fn take(&mut self, i: usize, s: &Slot) {
         let v = s.epoch.load(AtomicOrdering::SeqCst);
@@ -4500,8 +4499,13 @@ impl Readers {
     /// The pair is held by `quiet_litmus`'s release case, its two halves
     /// and nothing between; the sequentially consistent clear of the
     /// snapshot's flag before this unpin is not relied on.
+    ///
+    /// The end goes first, so that the slot's next pin has none until its
+    /// own snapshot sets it: under the last one's, a sweep would free what
+    /// the next had loaded and was published past it.
     pub(super) fn unpin_snapshot(&self, s: &Slot) {
         pager::debug_pinned(false);
+        s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
         s.epoch.store(u64::MAX, AtomicOrdering::SeqCst);
     }
 

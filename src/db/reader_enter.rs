@@ -1421,11 +1421,9 @@ impl Reader {
             // The count the idle took back, for the unpin to take.
             pager::debug_pinned(true);
         }
-        // Before the unpin, so that the slot's next pin is read with no end
-        // of this one's (`Pins::take`).
+        // The slot's own goes with the unpin (`Readers::unpin_snapshot`).
         self.upto.set(u64::MAX);
         self.reached.set(0);
-        self.shared.readers.reopen_at(self.own());
         // Before the unpin: from here the slot's pin is an operation's.
         self.shared.write_counts[slot]
             .snapshot

@@ -28,9 +28,10 @@
 #   the publish       the compare-and-swap an unconditional swap
 #                     (`publish_over`): two publishers both replace the
 #                     state one of them read, which is retired twice;
-#   a snapshot's end  the end of a slot's pin read before the pin
-#                     (`Pins::take`): the end of the slot's last snapshot
-#                     with the pin of its next, whose state the sweep frees;
+#   a snapshot's end  the end left in the slot by a release
+#                     (`Readers::unpin_snapshot`): the pin of the slot's next
+#                     snapshot stands under it, and the sweep frees the state
+#                     that one loaded;
 #                     its store as it is taken away a release
 #                     (`Readers::reopen_at`): the walk loads what a sweep
 #                     that read the end still there frees; and a snapshot
@@ -151,7 +152,7 @@ db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
-db::loom_models::a_snapshots_end_is_never_read_with_the_next_ones_pin
+db::loom_models::a_snapshots_end_is_gone_before_the_next_ones_pin
 db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
@@ -317,16 +318,12 @@ red walk src/db.rs db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_w
             self.walk_past(&mut pins);
 EOF
 
-red end src/db.rs db::loom_models::a_snapshots_end_is_never_read_with_the_next_ones_pin \
-  "Causality violation" <<'EOF'
-        let v = s.epoch.load(AtomicOrdering::SeqCst);
-        if v != 0 && v < self.oldest {
-            match s.upto.load(AtomicOrdering::SeqCst) {
+red end src/db.rs db::loom_models::a_snapshots_end_is_gone_before_the_next_ones_pin \
+  "a pinned reader read a freed state" <<'EOF'
+        pager::debug_pinned(false);
+        s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
 =>
-        let upto = s.upto.load(AtomicOrdering::SeqCst);
-        let v = s.epoch.load(AtomicOrdering::SeqCst);
-        if v != 0 && v < self.oldest {
-            match upto {
+        pager::debug_pinned(false);
 EOF
 
 red reopen src/db.rs db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads \

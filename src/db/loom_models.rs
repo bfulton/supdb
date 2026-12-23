@@ -229,9 +229,9 @@ impl World {
 
     /// A snapshot's walk of what is replaced in place in the state it holds
     /// (`Reader::reach`): the end taken away, the word loaded and what it
-    /// named read, and the end put back; then the release. The model's one
-    /// pointer is that word here, so the snapshot loads nothing by it as it
-    /// is taken.
+    /// named read, and the end put back, the snapshot standing on. The
+    /// model's one pointer is that word here, so the snapshot loads nothing
+    /// by it as it is taken.
     fn snapshot_walk(&self, slot: usize) {
         let s = &self.readers.slots[slot];
         self.readers.pin(slot);
@@ -240,11 +240,9 @@ impl World {
         self.readers.reopen_at(s);
         read(self.state.load(Acquire));
         self.readers.reclose_at(s, end);
-        self.release(slot);
     }
 
     fn release(&self, slot: usize) {
-        self.readers.reopen_at(&self.readers.slots[slot]);
         self.snapshots[slot].store(false, SeqCst);
         let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
         release_and_sweep(&self.readers, &self.readers.slots[slot], &lists);
@@ -392,12 +390,12 @@ fn a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind() {
 }
 
 /// Two snapshots of one handle, one after the other, beside two publishes:
-/// each reads the state it loaded until its release. The sweep judges a
-/// slot by its pin and its end, two words, and the end it reads with the
-/// second snapshot's pin is that one's or none, never the first's, which
-/// is short of the state the second loaded (`Pins::take`).
+/// each reads the state it loaded until its release. The first's end goes
+/// before its pin (`Readers::unpin_snapshot`): the second's pin stands with
+/// its own end or none, never the first's, which is short of the state the
+/// second loads.
 #[test]
-fn a_snapshots_end_is_never_read_with_the_next_ones_pin() {
+fn a_snapshots_end_is_gone_before_the_next_ones_pin() {
     model(2, || {
         let w = World::new(2);
         let (rs, ws) = (w.claim(), w.claim());
@@ -418,9 +416,9 @@ fn a_snapshots_end_is_never_read_with_the_next_ones_pin() {
 /// the snapshot's end: the end is taken away before the word is loaded
 /// (`Readers::reopen_at`), so that either the sweep of what was replaced
 /// finds a pin with no end, or the walk loads what replaced it. And what
-/// the walk held is freed though the walk's end sweeps nothing: the quiet
-/// sweep counts a snapshot with no end as a read in flight
-/// (`Readers::read_in_flight`).
+/// the walk held is freed though the walk's end sweeps nothing and the
+/// snapshot stands on: the quiet sweep counts a snapshot with no end as a
+/// read in flight (`Readers::read_in_flight`).
 #[test]
 fn a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads() {
     model(3, || {
@@ -432,6 +430,7 @@ fn a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads() {
         w.quiet();
         reader.join().unwrap();
         w.settled(1);
+        w.release(rs);
     });
 }
 
