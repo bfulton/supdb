@@ -2,7 +2,22 @@
 
 use super::*;
 
+#[cfg(test)]
+std::thread_local! {
+    /// A test's: the segments this thread asked whether they are level-0
+    /// pieces (`Seg::is_piece`).
+    pub(super) static PIECES_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Seg {
+    /// Whether this segment is a level-0 piece and not a partition.
+    #[inline]
+    pub(super) fn is_piece(&self) -> bool {
+        #[cfg(test)]
+        PIECES_ASKED.with(|n| n.set(n.get() + 1));
+        self.level == 0
+    }
+
     /// What this segment's values alone come to where its keys are of its
     /// first key's width: its payload, keys and values, less a key of that
     /// width for each of its keys. The stride form's size for a partition

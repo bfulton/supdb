@@ -1914,6 +1914,13 @@ impl State {
         self.replaced().len()
     }
 
+    /// Whether a level-0 piece stands: the last segment is one, or none is,
+    /// the partitions sorting first (`sort_segs`).
+    #[inline]
+    pub(super) fn pieces_stand(&self) -> bool {
+        self.segs.last().is_some_and(|s| s.is_piece())
+    }
+
     /// The level-0 pieces a read of a key in partition `at` consults.
     #[inline]
     pub(super) fn pieces_over(&self, np: usize, at: usize) -> &[std::sync::Arc<Seg>] {

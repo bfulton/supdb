@@ -3520,7 +3520,7 @@ impl Reader {
         // routed flush this is the shape the store is in. An earlier
         // version had this path, a refactor dropped it, and the scan axis
         // paid for it.
-        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+        if !self.state().segs_bare && !self.state().pieces_stand() {
             return self.scan_partitions(from, limit, mc, unsealed, f);
         }
         self.scan_merged(from, limit, mc, unsealed, f)
@@ -3582,7 +3582,7 @@ impl Reader {
     ) -> Result<usize> {
         let unsealed = self.nested_snapshot()?;
         let mc = unsealed.cursor(from);
-        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+        if !self.state().segs_bare && !self.state().pieces_stand() {
             return self.scan_partitions(from, limit, mc, &unsealed, f);
         }
         self.scan_merged(from, limit, mc, &unsealed, f)

@@ -105,3 +105,65 @@ fn a_walk_under_random_advice_is_counted() {
     drop(blob);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A scan that walks without the block cache learns whether a level-0 piece
+/// stands from one segment, over a store of a few partitions as over one of
+/// many, with a piece standing and with none, and from inside another scan's
+/// callback; and it answers every key.
+#[test]
+fn a_scan_asks_one_segment_whether_a_piece_stands() {
+    let mut parts = Vec::new();
+    for n in [2_000u32, 40_000] {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-pieces-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            zpages: ZPages::Off,
+            scan_block_cache: false,
+            partition_bytes: Some(16 << 10),
+            l0_trigger: 100,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let key = |i: u32| format!("key-{i:06}").into_bytes();
+        for i in 0..n {
+            db.append(&key(i), &[b'v'; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        parts.push(db.levels().0);
+        for piece in [false, true] {
+            if piece {
+                db.append(&key(7), b"w");
+                db.commit().unwrap();
+                db.seal().unwrap();
+                db.settle().unwrap();
+            }
+            assert_eq!(db.levels().1, usize::from(piece), "premise");
+            let r = db.reader().unwrap();
+            let asked = || segment_open::PIECES_ASKED.with(std::cell::Cell::get);
+            let before = asked();
+            let mut got = Vec::new();
+            r.scan(&key(5), 10, |k, _| {
+                if got.last().is_none_or(|l: &Vec<u8>| l != k) {
+                    got.push(k.to_vec());
+                }
+            })
+            .unwrap();
+            assert_eq!(asked() - before, 1, "{n} keys, a piece {piece}");
+            assert_eq!(got, (5..15).map(key).collect::<Vec<_>>());
+            // From inside a scan's callback, a scan of its own.
+            let (before, mut inner) = (asked(), 0);
+            r.scan(&key(5), 1, |_, _| {
+                inner += r.scan(&key(20), 10, |_, _| {}).unwrap();
+            })
+            .unwrap();
+            assert_eq!(inner, 10);
+            assert_eq!(asked() - before, 2, "{n} keys, a piece {piece}: inside");
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(parts[1] >= 8 * parts[0].max(1), "premise: {parts:?}");
+}
