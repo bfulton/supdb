@@ -175,14 +175,13 @@ impl Db {
     /// for. What would do any of it as it drops is leaked: the log, whose
     /// drop writes what it holds, says so by `stray`; the vault stops its
     /// cache's thread; a run's writer and the segment work join theirs,
-    /// which a C library answers in a child as it likes; and the shared
-    /// state's memory goes back through locks another thread may have held
-    /// at the fork.
+    /// which a C library answers in a child as it likes; and their memory
+    /// goes back through locks another thread may have held at the fork, as
+    /// the shared state's would, which the segment work holds a share of.
     #[cold]
     #[inline(never)]
     pub(super) fn drop_in_child(&mut self) {
         self.wal.stray = true;
-        std::mem::forget(self.r.shared.clone());
         std::mem::forget(self.direct.take());
         #[cfg(feature = "cipher")]
         std::mem::forget(self.vault.take());

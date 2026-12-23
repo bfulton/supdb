@@ -90,6 +90,8 @@ fn a_store_opened_by_a_relative_path_stays_in_its_directory() {
             if shape == "files" {
                 // And in the middle of a checkpoint, at the slot of the
                 // flush it begins with, by another thread's change.
+                // Nothing is in flight to write one before the call.
+                db.settle().unwrap();
                 let to = here.clone();
                 db.watch_slot_writes(Some(std::sync::Arc::new(move |_| {
                     std::env::set_current_dir(&to).unwrap();
