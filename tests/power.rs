@@ -2027,6 +2027,19 @@ fn every_failed_beside(
     park: Option<fn(&str, &Path) -> bool>,
     loose: bool,
 ) -> (u64, u64) {
+    every_failed_as(name, opts, n, libc::EIO, hits, park, loose)
+}
+
+/// `every_failed_beside`, each failure answered as `errno`.
+fn every_failed_as(
+    name: &str,
+    opts: Options,
+    n: usize,
+    errno: i32,
+    hits: fn(&str, &Path) -> bool,
+    park: Option<fn(&str, &Path) -> bool>,
+    loose: bool,
+) -> (u64, u64) {
     let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let by_failure = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut owed = 0;
@@ -2111,7 +2124,7 @@ fn every_failed_beside(
                         left -= 1;
                         if left == 0 {
                             made.store(true, std::sync::atomic::Ordering::Release);
-                            return Some(libc::EIO);
+                            return Some(errno);
                         }
                     }
                     None
@@ -2626,6 +2639,117 @@ fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
     every_failed("fail-dir", common::files(base()), 24, |w, p| {
         w == "fsync" && p.is_dir()
     });
+}
+
+/// A device out of space at each write in turn of a seal's segments, and of
+/// a manifest slot, of a store of separate files: kept, as a failed sync of
+/// theirs is, and nothing a call promised is lost.
+#[test]
+fn a_full_device_at_a_write_of_a_seal_or_a_slot_is_kept() {
+    let full = |name, hits| {
+        every_failed_as(
+            name,
+            common::files(base()),
+            24,
+            libc::ENOSPC,
+            hits,
+            None,
+            false,
+        )
+    };
+    full("full-seal", |w, p| {
+        writes_to(w)
+            && !on_a_merge()
+            && ["seal-", "pcs-", "seg-", "ord-"]
+                .iter()
+                .any(|n| named(p, n))
+    });
+    full("full-slot", |w, p| writes_to(w) && named(p, "manifest"));
+}
+
+/// Whether the call writes a file's bytes, the layer's own steps aside.
+fn writes_to(w: &str) -> bool {
+    w.contains("write") && w != "writeback"
+}
+
+/// Whether this is a merge's thread: a seal's writes an index of the same
+/// name.
+fn on_a_merge() -> bool {
+    std::thread::current().name() == Some("supdb-merge")
+}
+
+/// A device out of space at each write in turn of a merge's outputs, a
+/// partition's or its index's: every commit goes on, the merge is made again
+/// once there is room, by a flush that answers `Ok`, and a power cut after
+/// it leaves every commit.
+#[test]
+fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
+    const COMMITS: usize = 24;
+    let opts = common::files(base());
+    let d = scratch("full-merge");
+    let s = cutfs::watch(&[&d]);
+    let (mut met, mut answered) = (0, 0);
+    for k in 1.. {
+        clear(&d);
+        s.restore(Mode::Drop);
+        let faults = s.faults();
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut left = k;
+        s.fault(Box::new(move |w, p| {
+            let out = named(p, "par-") || named(p, "ord-");
+            if left == 0 || !out || !writes_to(w) || !on_a_merge() {
+                return None;
+            }
+            left -= 1;
+            (left == 0).then_some(libc::ENOSPC)
+        }));
+        let mut full = 0;
+        let mut told = |what: &str, r: supdb::Result<()>| {
+            if let Err(e) = r {
+                assert_eq!(
+                    e.raw_os_error(),
+                    Some(libc::ENOSPC),
+                    "write {k}, {what}: {e}"
+                );
+                full += 1;
+            }
+        };
+        for c in 0..COMMITS {
+            write(&mut db, c);
+            db.commit()
+                .unwrap_or_else(|e| panic!("write {k}: commit {c}: {e}"));
+            match c % 7 {
+                3 => told("a seal", db.seal()),
+                5 => told("a flush", db.flush()),
+                _ => (),
+            }
+        }
+        told("a flush", db.flush());
+        let hit = s.faults() - faults;
+        assert!(hit <= 1, "write {k}: one write refused, and {hit} were");
+        assert_eq!(
+            full, hit,
+            "write {k}: refused, and answered this many times"
+        );
+        db.flush()
+            .unwrap_or_else(|e| panic!("write {k}: a flush with room again: {e}"));
+        db.settle().unwrap();
+        assert_eq!(db.levels().1, 0, "write {k}: every piece merged");
+        s.cut_now();
+        drop(db);
+        s.restore(Mode::Drop);
+        holds_a_prefix(&d, &opts, COMMITS, COMMITS).unwrap_or_else(|e| panic!("write {k}: {e}"));
+        met += hit;
+        answered += full;
+        // The history that makes fewer such writes than `k`.
+        if hit == 0 {
+            break;
+        }
+    }
+    eprintln!("full-merge: {met} writes refused, {answered} answered by a call");
+    assert!(met > 3, "premise: a merge's writes were refused: {met}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A seal over more partitions than it holds files open for syncs the
