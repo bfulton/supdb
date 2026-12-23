@@ -1,6 +1,7 @@
 use super::{
     slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite,
-    TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, RECYCLE_KEEP, SLOT_TENTATIVE,
+    TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, RECYCLE_KEEP, RECYCLE_LENGTHS,
+    SLOT_TENTATIVE,
 };
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
@@ -1585,7 +1586,7 @@ fn a_writers_ranges_for_reuse_follow_the_lengths_it_writes() {
         }
         assert_eq!(n, RECYCLE_BATCH, "length {len}");
         assert!(
-            l.ready.is_empty() && l.kept == 0,
+            l.kept == 0 && l.more.is_empty() && l.ready.len() <= RECYCLE_LENGTHS,
             "a queue of nothing stands"
         );
     }
@@ -1593,10 +1594,26 @@ fn a_writers_ranges_for_reuse_follow_the_lengths_it_writes() {
     // the last batches gave.
     for len in 1..=5 * RECYCLE_KEEP {
         retire(&mut l, len, 1);
-        assert!(l.kept <= RECYCLE_KEEP && l.ready.len() <= l.kept);
+        assert!(l.kept <= RECYCLE_KEEP && l.more.len() <= l.kept);
+        assert!(l.ready.len() <= RECYCLE_LENGTHS);
     }
-    let held: usize = l.ready.iter().map(|(_, q)| q.len()).sum();
-    assert_eq!(held, l.kept);
+    let held = |l: &TableLocal| -> usize {
+        let first: usize = l.ready.iter().map(|(_, q)| q.len()).sum();
+        first + l.more.values().map(|q| q.len()).sum::<usize>()
+    };
+    assert_eq!(held(&l), l.kept);
+    // Every length past the first gives back what it holds.
+    retire(&mut l, 1, 2 * RECYCLE_BATCH);
+    let lens: Vec<(usize, usize)> = l.more.iter().map(|(&n, q)| (n, q.len())).collect();
+    assert!(lens.len() > RECYCLE_LENGTHS, "the premise");
+    for (len, n) in lens {
+        for _ in 0..n {
+            assert!(l.reuse(len).is_some(), "length {len}");
+        }
+        assert!(l.reuse(len).is_none(), "length {len}, spent");
+    }
+    assert!(l.more.is_empty());
+    assert_eq!(held(&l), l.kept);
 }
 
 /// A table whose writer's values change length goes on reusing: it stops

@@ -2707,6 +2707,23 @@ impl Reader {
         self.move_to(self.isolation_now());
     }
 
+    /// This handle's slot, `slot`, listed among the writers' from its first
+    /// write on.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn first_write(&self, slot: usize) {
+        self.wrote_shared.set(true);
+        let mut w = self
+            .shared
+            .writer_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A slot another handle held keeps that handle's count, which
+        // `writes_departed` took as well when it left: the sum counts
+        // it twice from here, and still moves only by a write.
+        w.push(slot);
+    }
+
     /// Whether this handle may write the shared live table, its slot among
     /// the writers a freeze waits out before its first write begins; the
     /// slot's words, for the write to say it is in flight.
@@ -2732,16 +2749,8 @@ impl Reader {
         }
         let words = &self.shared.write_counts[slot];
         let writes = &words.count;
-        if !self.wrote_shared.replace(true) {
-            let mut w = self
-                .shared
-                .writer_slots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // A slot another handle held keeps that handle's count, which
-            // `writes_departed` took as well when it left: the sum counts
-            // it twice from here, and still moves only by a write.
-            w.push(slot);
+        if !self.wrote_shared.get() {
+            self.first_write(slot);
         }
         writes.store(
             writes.load(AtomicOrdering::Relaxed).wrapping_add(1),

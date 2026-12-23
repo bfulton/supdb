@@ -852,10 +852,13 @@ pub(crate) struct TableLocal {
     /// range of one length at the front of a shared queue held back every
     /// reuse of another: a delete's tombstone, every ninety-seventh write
     /// of the writers' test, stood in front of the puts' pairs until the
-    /// next delete took it, and the table grew 24 MB over 64 keys. A length
-    /// with no range left has no queue: a put finds its own among those
-    /// that have, with its key's lock held.
-    pub(super) ready: std::collections::BTreeMap<usize, std::collections::VecDeque<(usize, u64)>>,
+    /// next delete took it, and the table grew 24 MB over 64 keys. The
+    /// first lengths, `RECYCLE_LENGTHS` at most, walked by a put with its
+    /// key's lock held; one whose queue is empty gives its place to the
+    /// next length to come.
+    pub(super) ready: Vec<(usize, ReadyRanges)>,
+    /// The queues of the lengths past those, none of them empty.
+    pub(super) more: std::collections::BTreeMap<usize, ReadyRanges>,
     /// The ready ranges kept, over every length.
     pub(super) kept: usize,
     /// The epochs this writer's last bumps made, oldest first, at most half
@@ -882,6 +885,34 @@ pub(super) static SHARED_UID: AtomicU64 = AtomicU64::new(1);
 /// a writer whose replaced lengths never come back holds no unbounded list,
 /// and reuses the lengths it goes on to write.
 pub(super) const RECYCLE_KEEP: usize = 1 << 14;
+
+/// The lengths whose ranges a put finds by a walk (`TableLocal::ready`).
+pub(super) const RECYCLE_LENGTHS: usize = 16;
+
+/// Ranges of one length ready for reuse, oldest first, each with the epoch
+/// it was retired at (`TableLocal::ready`).
+pub(super) type ReadyRanges = std::collections::VecDeque<(usize, u64)>;
+
+/// The queue of the length `len`, which is none of `ready`'s: its own past
+/// them, the place of a length that has none left, or a new one.
+#[cold]
+#[inline(never)]
+pub(super) fn ready_queue<'a>(
+    ready: &'a mut Vec<(usize, ReadyRanges)>,
+    more: &'a mut std::collections::BTreeMap<usize, ReadyRanges>,
+    len: usize,
+) -> &'a mut ReadyRanges {
+    if more.contains_key(&len) || ready.len() == RECYCLE_LENGTHS {
+        let free = ready.iter().position(|(_, q)| q.is_empty());
+        let Some(i) = free.filter(|_| !more.contains_key(&len)) else {
+            return more.entry(len).or_default();
+        };
+        ready[i].0 = len;
+        return &mut ready[i].1;
+    }
+    ready.push((len, ReadyRanges::new()));
+    &mut ready.last_mut().expect("just pushed").1
+}
 
 impl TableLocal {
     /// `off..off + len` of the value arena, which the chain this writer
@@ -916,7 +947,11 @@ impl TableLocal {
             }
             self.kept += self.retired.len();
             for (o, l) in self.retired.drain(..) {
-                self.ready.entry(l).or_default().push_back((o, tag));
+                let q = match self.ready.iter().position(|(n, _)| *n == l) {
+                    Some(i) => &mut self.ready[i].1,
+                    None => ready_queue(&mut self.ready, &mut self.more, l),
+                };
+                q.push_back((o, tag));
             }
         }
     }
@@ -928,11 +963,16 @@ impl TableLocal {
     #[inline(never)]
     pub(super) fn forget_old(&mut self) {
         let from = self.tags.front().copied().unwrap_or(0);
-        self.ready.retain(|_, q| {
+        let forget = |q: &mut ReadyRanges| {
             q.drain(..q.partition_point(|&(_, tag)| tag < from));
-            !q.is_empty()
+            q.len()
+        };
+        self.kept = self.ready.iter_mut().map(|(_, q)| forget(q)).sum();
+        self.more.retain(|_, q| {
+            let n = forget(q);
+            self.kept += n;
+            n > 0
         });
-        self.kept = self.ready.values().map(|q| q.len()).sum();
     }
 
     /// A range of `len` bytes a reader can no longer be reading, where the
@@ -941,14 +981,30 @@ impl TableLocal {
     /// The last reading of the pins, taken where the ranges were made ready
     /// (`retire`), answers for every range the queues hold.
     pub(super) fn reuse(&mut self, len: usize) -> Option<usize> {
-        let q = self.ready.get_mut(&len)?;
+        let Some((_, q)) = self.ready.iter_mut().find(|(n, _)| *n == len) else {
+            return self.reuse_more(len);
+        };
+        let &(off, tag) = q.front()?;
+        if tag > self.oldest {
+            return None;
+        }
+        q.pop_front();
+        self.kept -= 1;
+        Some(off)
+    }
+
+    /// `reuse` of a length past the first.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reuse_more(&mut self, len: usize) -> Option<usize> {
+        let q = self.more.get_mut(&len)?;
         let &(off, tag) = q.front()?;
         if tag > self.oldest {
             return None;
         }
         q.pop_front();
         if q.is_empty() {
-            self.ready.remove(&len);
+            self.more.remove(&len);
         }
         self.kept -= 1;
         Some(off)

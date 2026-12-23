@@ -1853,8 +1853,8 @@ pub(super) struct WriteInFlight<'a> {
 /// after it: a write that read the table open pinned before the freeze's
 /// bump, and the freeze reads the pin, and with it the word, before it
 /// reads the word. A write inside an operation pins nothing, and fences
-/// for itself (`write_nests`)
-/// (`loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for`).
+/// for itself (`write_nests`): the model is
+/// `loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for`.
 #[inline(always)]
 pub(super) fn write_begins(word: &crate::sync::AtomicBool) -> WriteInFlight<'_> {
     // The handle's own word: no other thread writes it.
