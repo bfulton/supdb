@@ -181,6 +181,12 @@ fn a_writer_holds_the_smaller_of_its_blocks_and_its_records() {
             Box::new(|i| vec![if i < 200 { 1024 } else { 200 }]),
         ),
         (
+            "a few blocks behind",
+            4000,
+            2,
+            Box::new(|i| vec![if (200..3980).contains(&i) { 200 } else { 1024 }]),
+        ),
+        (
             "inline, then blocks",
             1500,
             1,

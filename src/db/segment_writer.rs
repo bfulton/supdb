@@ -2372,11 +2372,12 @@ impl SegmentWriter {
     /// `put_encoded` over a batch of `n` records laid one after another in
     /// the caller's stream, accounted at once: `first` and `last` the
     /// batch's first and last keys, `rec_bytes` and `payload` the sums of
-    /// its records' lengths and of their keys' and values' bytes. What `put_encoded` counts of each record, the
-    /// count and the last key kept and nothing else of a key, summed: for
-    /// a writer whose keys are deferred (`set_deferred_keys`) alone, and a
-    /// caller whose batch holds its keys in increasing order -- the table
-    /// a direct run streams from, which takes each key above its last.
+    /// its records' lengths and of their keys' and values' bytes. What
+    /// `put_encoded` counts of each record, the count and the last key kept
+    /// and nothing else of a key, summed: for a writer whose keys are
+    /// deferred (`set_deferred_keys`) alone, and a caller whose batch holds
+    /// its keys in increasing order -- the table a direct run streams from,
+    /// which takes each key above its last.
     // Always inline: a call from the direct run's commit otherwise, once
     // the seal's lay became its second caller (`put_laid_run`).
     #[inline(always)]
@@ -3740,9 +3741,9 @@ impl SegmentWriter {
     /// A batch of `n` records the caller laid one after another in `recs`
     /// with `lay_one`, keys in increasing order from `first` to `last`,
     /// `payload` their keys' and values' bytes: accounted at once
-    /// (`put_encoded_run`) and written in one write, the bytes `put_one` would have written a record at a time. For a
-    /// writer whose keys are deferred and that marks no commits
-    /// (`Options::seal_lays_runs`).
+    /// (`put_encoded_run`) and written in one write, the bytes `put_one`
+    /// would have written a record at a time. For a writer whose keys are
+    /// deferred and that marks no commits (`Options::seal_lays_runs`).
     pub(crate) fn put_laid_run(
         &mut self,
         recs: &[u8],
