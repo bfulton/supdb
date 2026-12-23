@@ -24822,12 +24822,14 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
     }
 }
 
-/// A segment's superblock flags (field 9 of both slots) set to `flags`
-/// under a forged FNV, as a newer writer's file would carry them.
-fn forge_flags(path: &std::path::Path, flags: u64) {
+/// Word `word` of both of a segment's superblock slots -- 9 is the flags, 16
+/// the magic -- set to `to` under a forged FNV, as another release's file
+/// would carry it.
+fn forge_superblock(path: &std::path::Path, word: usize, to: u64) {
     let mut b = std::fs::read(path).unwrap();
     for slot in [0usize, 512] {
-        b[slot + 72..slot + 80].copy_from_slice(&flags.to_le_bytes());
+        let at = slot + word * 8;
+        b[at..at + 8].copy_from_slice(&to.to_le_bytes());
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &x in &b[slot..slot + 136] {
             h ^= x as u64;
@@ -24855,16 +24857,23 @@ fn dir_files(d: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     v
 }
 
-/// A segment carrying a superblock flag this release does not know is a
-/// newer writer's: named by the manifest, or named pending by its newest
+/// A segment carrying a superblock flag this release does not know, or whose
+/// slots hold under a version of the magic it does not read, is another
+/// release's: named by the manifest, or named pending by its newest
 /// slot, the store is refused as `Unsupported` -- not taken for damage, and
 /// a pending one not swept as a torn seal -- with every file as it was;
 /// unnamed, it is swept as any unnamed segment is, the store whole from its
 /// log.
 #[test]
-fn a_segment_of_a_newer_writers_flags_is_refused_or_swept_by_where_it_stands() {
-    for at in ["named", "pending", "unnamed"] {
-        let d = scratch(&format!("newer-flags-{at}"));
+fn a_segment_of_another_release_is_refused_or_swept_by_where_it_stands() {
+    // The superblock's flags word and its magic's version.
+    let magic = 0x5355_5044_4200_0008u64;
+    let forged = [(9, 1 << 7), (16, magic + 1), (16, magic - 2)];
+    for (at, (word, to)) in ["named", "pending", "unnamed"]
+        .into_iter()
+        .flat_map(|at| forged.map(|f| (at, f)))
+    {
+        let d = scratch(&format!("another-release-{at}-{to:x}"));
         let opts = Options {
             seal_bytes: 1 << 20,
             manifest_pending: at == "pending",
@@ -24900,18 +24909,23 @@ fn a_segment_of_a_newer_writers_flags_is_refused_or_swept_by_where_it_stands() {
             .into_iter()
             .find(|n| !before.contains(n))
             .unwrap_or_else(|| common::seg_names(&d).pop().expect("a segment"));
-        forge_flags(&d.join(&seg), 1 << 7);
+        forge_superblock(&d.join(&seg), word, to);
         let found = dir_files(&d);
         match Db::open(&d, opts.clone()) {
             Ok(db) if at == "unnamed" => {
                 m.check(&db, "the unnamed segment swept, the log replayed");
                 assert!(!d.join(&seg).exists(), "the unnamed segment is swept");
             }
-            Ok(_) => panic!("{at}: a segment of a newer writer's flags opened"),
+            Ok(_) => panic!("{at}: a segment of another release opened"),
             Err(e) => {
                 assert_ne!(at, "unnamed", "an unnamed segment refused the store: {e}");
                 assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{at}: {e}");
                 assert!(e.to_string().contains(&seg), "{at}: names {seg}: {e}");
+                // A flag is a newer writer's; a version may be an older one's.
+                assert!(
+                    word == 9 || !e.to_string().contains("newer"),
+                    "{at}: of which age: {e}"
+                );
                 assert!(
                     dir_files(&d) == found,
                     "{at}: a refused open changed the directory"
