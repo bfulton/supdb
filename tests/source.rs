@@ -5611,29 +5611,19 @@ fn a_fuzz_range_that_ran_no_test_is_red() {
     let fuzz = |l: &&&str| l.contains("--test fuzz") || l.contains(" fuzz_range -- ");
     let outside = code[..at].iter().chain(&code[end..]).filter(fuzz).count();
     assert_eq!(outside, 0, "a range of the fuzz past fuzz_seeds");
-    let dir = std::env::temp_dir().join(format!("supdb-next-fuzz-seeds-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("a directory");
+    // `env`, which starts cargo there, stood in for by what cargo says.
     let ran = |said: &str| {
-        let cargo = dir.join("cargo");
-        std::fs::write(&cargo, format!("#!/bin/sh\ncat <<'E'\n{said}\nE\n")).expect("cargo");
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&cargo, mode).expect("its mode");
-        let path = std::env::var("PATH").expect("a PATH");
         let run = format!(
-            "{}\nfuzz_seeds fuzz_range cipher ZFUZZ_FROM=0",
+            "{}\nenv() {{ printf '{said}\\n'; }}\nfuzz_seeds fuzz_range cipher ZFUZZ_FROM=0",
             code[at..=end].join("\n")
         );
         let out = std::process::Command::new("sh")
             .args(["-euc", &run])
-            .env("PATH", format!("{}:{path}", dir.display()))
             .output();
         out.expect("sh runs").status.success()
     };
-    let (one, none) = (
-        ran("running 1 test\ntest fuzz_range ... ok"),
-        ran("running 0 tests\n\ntest result: ok. 0 passed; 0 failed"),
-    );
-    std::fs::remove_dir_all(&dir).expect("the directory removed");
+    let one = ran("running 1 test\\ntest fuzz_range ... ok");
+    let none = ran("running 0 tests\\n\\ntest result: ok. 0 passed; 0 failed");
     assert!(one, "a range that ran is red");
     assert!(!none, "a range that ran nothing is green");
 }
