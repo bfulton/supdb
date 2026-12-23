@@ -7714,7 +7714,8 @@ pub(super) struct BuildPlan {
     pub parse: bool,
     pub parse_chains: u32,
     /// The pages the build writes checked through the engine's own decoder
-    /// (`FillScratch::own_decode`), the one the store's readers take.
+    /// (`FillScratch::own_decode`, `Dec::Own`): the same bytes and the same
+    /// refusals as the flat loop the store's readers take.
     pub own_decode: bool,
     /// A build on a thread of its own looks here once a page: set, the
     /// build stops, removes its temp file and answers `Outcome::Cancelled`.
@@ -7890,8 +7891,8 @@ impl BuildPlan {
 /// build and loop the rebuild.
 ///
 /// The file is written to `out` with `.tmp` appended, in pieces, the
-/// resident part and the trailer last, and renamed into place, unsynced: a
-/// derived file the store regenerates. The raw records are dropped from the
+/// resident part and the trailer last, and renamed into place, synced first
+/// in a store of files: a derived file the store regenerates. The raw records are dropped from the
 /// page cache behind the walk, a window at a time, where the plan says so.
 ///
 /// A partition is declined, with no file written, for a record region
@@ -9843,7 +9844,8 @@ impl StrideBody {
     /// page of a sparse form's numbers, a page a search may read: its
     /// numbers ascend, each rank of it that is a sample is that sample --
     /// the first of all the codec's base with them, which the samples
-    /// begin at (`StrideBody::with_row`) -- the form's last number is the
+    /// begin at (`StrideBody::with_row`) -- its last is under the next
+    /// page's first, the form's last number is the
     /// trailer's, and nothing follows the last. The CRC alone would let a
     /// file whose samples and numbers disagree, each under a good
     /// checksum, send a key's search to a run the key is not in and answer
@@ -9881,6 +9883,17 @@ impl StrideBody {
             return false;
         }
         let step = STRIDE_SAMPLE as usize;
+        // A page's ranks are a multiple of the samples', so the number the
+        // next page begins with is a sample.
+        let next = first + held as u64;
+        if next < n
+            && self
+                .samples
+                .get(next as usize / step)
+                .is_none_or(|s| number(held - 1) >= *s)
+        {
+            return false;
+        }
         (0..held)
             .step_by(step)
             .all(|i| self.samples.get((first as usize + i) / step) == Some(&number(i)))
@@ -18542,7 +18555,8 @@ mod tests {
     /// of order, two equal -- and past the last key's number, and a byte
     /// between the row and the samples where the row's words end off a
     /// multiple of eight. A page of numbers, at its check, with every other
-    /// page passing: two numbers out of order, two equal, a number that is
+    /// page passing: two numbers out of order, two equal, a page's last not
+    /// under the next page's first, a number that is
     /// a sample moved and still in order, a byte past the last number, and
     /// a last number that is not the trailer's. The read-back refuses most
     /// of these by another route as well, the key at a rank
@@ -18601,7 +18615,7 @@ mod tests {
             assert_eq!(StrideBody::from_bytes(&b).err(), Some(no), "{name}");
         }
         // The pages of numbers: `v`, `v + 1` and `v + 2`.
-        let pages_of: [(&str, u32, Option<u32>, Edit); 6] = [
+        let pages_of: [(&str, u32, Option<u32>, Edit); 7] = [
             ("two out of order", 1, Some(1), |b, _, l| {
                 let at = l.k_off() + 8 * 517;
                 let (x, y) = (word(b, at), word(b, at + 8));
@@ -18619,6 +18633,16 @@ mod tests {
                 assert!(x + 1 < word(b, at + 8));
                 put(b, at, x + 1)
             }),
+            (
+                "a page's last number the next page's first",
+                1,
+                Some(1),
+                |b, _, l| {
+                    let at = l.k_off() + 8 * 1023;
+                    let next = word(b, at + 8);
+                    put(b, at, next)
+                },
+            ),
             ("a byte past the last number", 2, Some(2), |b, _, l| {
                 let at = l.k_off() + 8 * 1500;
                 assert!(at < l.res_off);
