@@ -2010,9 +2010,13 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// And what the merges' writers hold of their outputs, `MERGE_PARALLEL` of
 /// them at once: the smaller of an output's blocks and its records
 /// (`SegmentWriter::hold_records`), so of a range's the smaller of what its
-/// inputs have, and half an output, `limit` bytes, at the most. Nothing for
-/// inputs with no block: where their runs join into runs a block takes, the
-/// output's records are held, a key and an extent each.
+/// inputs have, and half an output, `limit` bytes, at the most.
+///
+/// It leaves out inputs with no block whose runs join into runs a block
+/// takes: the output's records are held then, a key and an extent each,
+/// about three megabytes of a full partition of eight hundred bytes a key.
+/// Nothing known before the merge tells such inputs from those of any
+/// shuffled load, whose merges hold nothing.
 #[cold]
 #[inline(never)]
 pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize) -> u64 {
