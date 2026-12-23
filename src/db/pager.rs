@@ -6402,8 +6402,9 @@ mod tests {
         /// evictor's clear is a release store and its look a relaxed load,
         /// which x86-64 and aarch64 both let pass the store. Rounds until
         /// some show it, twenty million at most (`litmus::missed_of`). Under
-        /// qemu-user, which orders the guest's accesses its own way, the
-        /// outcome is not asked for (`supdb_emulated`).
+        /// qemu-user, which orders the guest's accesses its own way, and under
+        /// the cover group's instrumentation the outcome is not asked for
+        /// (`supdb_emulated`, `supdb_cover`).
         #[test]
         fn a_fills_telling_and_a_look_without_the_fence_can_miss_each_other() {
             let _alone = litmus::alone();
@@ -6411,7 +6412,7 @@ mod tests {
             litmus::line(&format!(
                 "cache telling bare: {ran} rounds, {missed} missed"
             ));
-            #[cfg(not(supdb_emulated))]
+            #[cfg(not(any(supdb_emulated, supdb_cover)))]
             assert!(missed > 0, "the processors never showed the pair's outcome");
         }
 
