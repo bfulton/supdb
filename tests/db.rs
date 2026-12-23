@@ -11775,6 +11775,314 @@ fn a_hot_wide_block_is_copied_and_kept_past_the_bound() {
     }
 }
 
+/// A store of 200 keys of one hundred-byte value in one partition, all but
+/// `long`, whose values come to `bytes` in values of `each`.
+fn long_run_store(name: &str, long: &[u32], bytes: usize, each: usize) -> (Db, ScanModel) {
+    let opts = Options {
+        seal_bytes: 1 << 28,
+        partition_bytes: Some(1 << 30),
+        scan_block_cache: true,
+        scan_cache_ahead: false,
+        forms_settle_backlog_pct: 0,
+        upkeep: supdb::Upkeep::Inline,
+        ..common::options()
+    };
+    let mut db = Db::create(&scratch(name), opts).unwrap();
+    let mut m = ScanModel::default();
+    let val = "v".repeat(each);
+    for k in 0..200u32 {
+        if long.contains(&k) {
+            for _ in 0..bytes / each {
+                m.append(&mut db, &format!("key-{k:05}"), &val);
+            }
+        } else {
+            m.append(&mut db, &format!("key-{k:05}"), &"s".repeat(100));
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    m.flushed();
+    assert_eq!(db.levels(), (1, 0), "one partition and nothing over it");
+    (db, m)
+}
+
+/// A block's form copies no run past a bound: a scan of one key beside a
+/// list of twenty megabytes copies none of the list, and an append to the
+/// list writes none of it again, whether the block has one key over the
+/// partition (deltas), twenty (a copy) or a form from before the write. The
+/// block is walked in its sources, by the writer and by a handle, however
+/// many walks it has taken.
+#[test]
+fn a_long_run_is_walked_in_its_sources_and_copied_into_no_form() {
+    for dense in [false, true] {
+        let state = format!("dense {dense}");
+        let (mut db, mut m) = long_run_store("long-run", &[5], 20 << 20, 1000);
+        let r = db.reader().unwrap();
+        let key = |k: u32| format!("key-{k:05}");
+        // The other keys' own values and room for their forms.
+        let small = 1 << 20;
+        m.append(&mut db, &key(5), "first");
+        if dense {
+            for k in 10..30 {
+                m.append(&mut db, &key(k), "over");
+            }
+        }
+        db.commit().unwrap();
+        for (h, who) in [(&*db, "the writer"), (&r, "a handle")] {
+            for walk in 0..4 {
+                m.check_one(h, key(4).as_bytes(), 1, &state);
+                assert!(
+                    h.block_cache_bytes() < small,
+                    "{state}, {who}: {} bytes of forms at walk {walk}",
+                    h.block_cache_bytes()
+                );
+                m.check_one(h, key(3).as_bytes(), 4, &state);
+            }
+            assert_eq!(h.block_cache_wide(), 1, "{state}, {who}: the block is wide");
+        }
+        let (base, filed) = (db.form_bounds().0, db.forms_position());
+        for i in 0..30 {
+            m.append(&mut db, &key(5), &format!("more {i}"));
+            m.append(&mut db, &key(150), &format!("beside {i}"));
+            db.commit().unwrap();
+            m.check_one(&r, key(4).as_bytes(), 1, &state);
+            m.check_one(&db, key(4).as_bytes(), 1, &state);
+            assert!(db.block_cache_bytes() < small && r.block_cache_bytes() < small);
+        }
+        assert_ne!(db.forms_position(), filed, "{state}: the writes were filed");
+        let wrote = db.form_bounds().0 - base;
+        assert!(wrote > 0, "{state}: the short run beside it is in a form");
+        assert!(
+            wrote < 30 * 2000,
+            "{state}: thirty appends wrote {wrote} bytes of runs into forms"
+        );
+        assert_eq!(
+            db.form_bounds().1,
+            0,
+            "{state}: the list is refused by its length, no value of it read"
+        );
+        m.check(&db, &state);
+        m.check(&r, &state);
+        held(&db, 0);
+    }
+}
+
+/// A long run a level-0 piece holds, and one the live table does, are no
+/// form's either: the piece's found by its length with none of it read,
+/// and the table's chain read no further than a form could hold.
+#[test]
+fn a_long_run_above_the_partition_is_copied_into_no_form() {
+    for sealed in [true, false] {
+        for over in [0, 20] {
+            let state = format!("sealed {sealed}, {over} keys over the partition beside it");
+            let (mut db, mut m) = long_run_store("long-above", &[], 0, 1);
+            let r = db.reader().unwrap();
+            let key = |k: u32| format!("key-{k:05}");
+            // A form of the block first, which the long run then outgrows.
+            m.append(&mut db, &key(5), "first");
+            db.commit().unwrap();
+            m.check_one(&db, key(4).as_bytes(), 1, &state);
+            for _ in 0..600 {
+                m.append(&mut db, &key(5), &"a".repeat(1000));
+            }
+            for k in 10..10 + over {
+                m.append(&mut db, &key(k), "over");
+            }
+            db.commit().unwrap();
+            if sealed {
+                db.seal().unwrap();
+                db.settle().unwrap();
+                assert_eq!(db.levels(), (1, 1), "{state}: a piece over the partition");
+                m.append(&mut db, &key(5), "live");
+                db.commit().unwrap();
+            }
+            let base = db.form_bounds().1;
+            for _ in 0..3 {
+                m.check_one(&db, key(4).as_bytes(), 40, &state);
+                m.check_one(&r, key(4).as_bytes(), 40, &state);
+            }
+            assert_eq!(db.block_cache_wide(), 1, "{state}: the block is wide");
+            assert!(db.block_cache_bytes() < 1 << 20, "{state}");
+            if sealed {
+                assert_eq!(db.form_bounds().1, base, "{state}: no value read");
+            }
+            // Walked however often, it is not tried for a copy again.
+            let base = db.form_bounds().1;
+            for _ in 0..200 {
+                m.check_one(&db, key(4).as_bytes(), 40, &state);
+            }
+            assert_eq!(db.form_bounds().1, base, "{state}: no copy begun");
+            m.append(&mut db, &key(5), "last");
+            db.commit().unwrap();
+            m.check(&db, &state);
+            m.check(&r, &state);
+            held(&db, 0);
+        }
+    }
+}
+
+/// A run that grows past what a form copies takes its block out of the form
+/// that held it: from deltas, and from a copy.
+#[test]
+fn a_run_that_outgrows_its_form_takes_the_block_wide() {
+    for (dense, masked) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = format!("dense {dense}, over a delete {masked}");
+        // Four appends of a thousand bytes under the 256 KiB a form copies,
+        // the partition's or the live table's after a delete.
+        let (mut db, mut m) = long_run_store("run-grows", &[5], 254_000, 1000);
+        let r = db.reader().unwrap();
+        let key = |k: u32| format!("key-{k:05}");
+        if masked {
+            m.delete(&mut db, &key(5));
+            for _ in 0..254 {
+                m.append(&mut db, &key(5), &"q".repeat(1000));
+            }
+        }
+        m.append(&mut db, &key(5), &"a".repeat(1000));
+        if dense {
+            for k in 10..30 {
+                m.append(&mut db, &key(k), "over");
+            }
+        }
+        db.commit().unwrap();
+        m.check(&db, &state);
+        let (_, sparse, copies, wide) = db.block_cache_kinds();
+        assert_eq!(
+            (sparse, copies, wide),
+            if dense { (0, 1, 0) } else { (1, 0, 0) },
+            "{state}: the block has a form"
+        );
+        for _ in 0..12 {
+            let wrote = db.form_bounds().0;
+            m.append(&mut db, &key(5), &"b".repeat(1000));
+            db.commit().unwrap();
+            let wrote = db.form_bounds().0 - wrote;
+            assert!(wrote <= 256 << 10, "{state}: a run of {wrote} bytes");
+            m.check_one(&db, key(3).as_bytes(), 40, &state);
+            m.check_one(&r, key(3).as_bytes(), 40, &state);
+        }
+        assert_eq!(db.block_cache_wide(), 1, "{state}: the block is wide");
+        assert!(db.block_cache_bytes() < 1 << 20);
+        m.check(&db, &state);
+        m.check(&r, &state);
+        held(&db, 0);
+    }
+}
+
+/// A write to a long record of the partition's, in a block whose form is of
+/// other keys, reads none of the record to find that no form takes it.
+#[test]
+fn a_write_to_a_long_record_reads_none_of_it_for_a_form() {
+    let (mut db, mut m) = long_run_store("long-patched", &[5], 1 << 20, 1000);
+    let key = |k: u32| format!("key-{k:05}");
+    m.append(&mut db, &key(9), "over");
+    db.commit().unwrap();
+    m.check_one(&db, key(4).as_bytes(), 1, "deltas");
+    let (_, sparse, copies, wide) = db.block_cache_kinds();
+    assert_eq!((sparse, copies, wide), (1, 0, 0), "the block has a form");
+    m.append(&mut db, &key(5), "last");
+    db.commit().unwrap();
+    m.check_one(&db, key(4).as_bytes(), 1, "written");
+    assert_eq!(db.block_cache_wide(), 1, "the block is wide");
+    assert_eq!(db.form_bounds().1, 0, "no value of the record read");
+    m.check(&db, "written");
+    held(&db, 0);
+}
+
+/// A form grown by writes, every run of it short enough, is dropped once it
+/// passes twice what one is built to hold, and stands until then.
+#[test]
+fn a_form_writes_grew_past_twice_its_room_is_dropped() {
+    let (mut db, mut m) = long_run_store("form-grows", &[], 0, 1);
+    let key = |k: u32| format!("key-{k:05}");
+    for k in 10..30 {
+        m.append(&mut db, &key(k), "over");
+    }
+    db.commit().unwrap();
+    m.check_one(&db, key(4).as_bytes(), 1, "copy");
+    assert_eq!(db.block_cache_kinds().2, 1, "the block is copied");
+    // A new key of two hundred kilobytes a turn, which leaves nothing of the
+    // form behind: past the two megabytes a form is built to hold in the
+    // eleventh, past four in the twenty-first.
+    for turn in 1..=24 {
+        m.append(
+            &mut db,
+            &format!("key-00010-{turn:02}"),
+            &"g".repeat(200_000),
+        );
+        db.commit().unwrap();
+        let copies = db.block_cache_kinds().2;
+        if turn <= 18 {
+            assert_eq!(copies, 1, "turn {turn}: the copy stands");
+        }
+    }
+    assert_eq!(db.block_cache_kinds().2, 0, "the copy is dropped");
+    m.check_one(&db, key(4).as_bytes(), 1, "grown");
+    assert_eq!(db.block_cache_wide(), 1, "the block is wide");
+    m.check(&db, "grown");
+    held(&db, 0);
+}
+
+/// The runs of a block are bounded together too: twenty keys of two hundred
+/// thousand bytes each, every one short enough for a form, are a block no
+/// form copies, whichever of the block's keys are written -- the long ones
+/// into deltas, short ones into a copy that would take the long records
+/// with it, or deltas converted to that copy -- and wherever the long runs
+/// lie, in the partition or in the live table.
+#[test]
+fn a_block_of_many_long_runs_is_walked_in_its_sources() {
+    let long: Vec<u32> = (0..20).collect();
+    let over: [(&str, Vec<u32>); 4] = [
+        ("long deltas", (0..12).collect()),
+        ("long chains", (0..12).collect()),
+        ("short keys in a copy", (30..50).collect()),
+        ("deltas converted", Vec::new()),
+    ];
+    for (state, over) in over {
+        let chains = state == "long chains";
+        let parted: &[u32] = if chains { &[] } else { &long };
+        let (mut db, mut m) = long_run_store("many-long", parted, 200_000, 1000);
+        let r = db.reader().unwrap();
+        let key = |k: u32| format!("key-{k:05}");
+        for &k in over.iter().filter(|_| chains) {
+            for _ in 0..200 {
+                m.append(&mut db, &key(k), &"c".repeat(1000));
+            }
+        }
+        for &k in &over {
+            m.append(&mut db, &key(k), "over");
+        }
+        db.commit().unwrap();
+        if over.is_empty() {
+            // A few keys at a time, so the form is deltas until a settle
+            // takes it to a copy's count.
+            for k in 30..50 {
+                m.append(&mut db, &key(k), "over");
+                db.commit().unwrap();
+                m.check_one(&db, key(30).as_bytes(), 30, state);
+                m.check_one(&r, key(30).as_bytes(), 30, state);
+            }
+        }
+        for _ in 0..3 {
+            m.check_one(&db, b"", usize::MAX, state);
+            m.check_one(&r, b"", usize::MAX, state);
+        }
+        assert_eq!(db.block_cache_wide(), 1, "{state}: the block is wide");
+        if !chains {
+            assert_eq!(db.form_bounds().1, 0, "{state}: by their lengths alone");
+        }
+        assert!(
+            db.block_cache_bytes() < 1 << 20,
+            "{state}: {} bytes of forms",
+            db.block_cache_bytes()
+        );
+        m.check(&db, state);
+        m.check(&r, state);
+        held(&db, 0);
+    }
+}
+
 /// A hot wide block's copy is bought once the keys its earlier walks
 /// merged reach the entries the copy will merge, every source's run over
 /// the block and its records (`Reader::wide_copy_pays`): six

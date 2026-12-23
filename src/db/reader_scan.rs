@@ -332,7 +332,7 @@ impl Reader {
                 let mut wide_copy = false;
                 let mut wide_rent: Option<u64> = None;
                 let hot_wide = self.opts.forms_copy_hot_wide()
-                    && matches!(table.slots[b].as_deref(), Some(Cached::Wide(w)) if !w.covered);
+                    && matches!(table.slots[b].as_deref(), Some(Cached::Wide(w)) if !w.covered && !w.heavy);
                 // The copy's merge: every source's run over the block and
                 // the block's records.
                 let entries = if hot_wide {
@@ -1092,6 +1092,19 @@ impl Reader {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    /// The bytes of the runs settles have written into the store's forms,
+    /// and the values builds and settles read of a run past what a form
+    /// holds, for a test to hold a write's cost and a build's to a bound.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn form_bounds(&self) -> (u64, u64) {
+        let ld = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed);
+        (
+            ld(&self.shared.settle_run_bytes),
+            ld(&self.shared.forms_refused),
+        )
     }
 
     /// PROTOTYPE: how many blocks the cache holds as wide, for a test to

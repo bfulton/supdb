@@ -309,6 +309,9 @@ make that cheap:
   stretch of 64 partition records that a scan reads beneath unsealed
   writes, it keeps one sorted, merged copy, so the next scan walks that
   where it would merge again. The copies are kept current with each commit.
+  A stretch with a key whose values pass 256 KiB, or whose values together
+  pass a few megabytes, is copied nowhere and merged at each scan, so
+  neither a scan beside a long list nor an append to it copies the list.
 
 ## Amplification
 

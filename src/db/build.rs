@@ -191,12 +191,65 @@ impl<'s> BuildCtx<'s> {
         self.rd.opts.copy_packed
     }
     /// A copy as its build finished it, counted where it came out packed.
-    pub(super) fn built(&self, build: CopyBuild) -> CachedBlock {
-        let blk = build.finish();
+    /// None where it came to more than a form holds.
+    pub(super) fn built(&self, build: CopyBuild) -> Option<CachedBlock> {
+        self.refused(build.refused);
+        let blk = build.finish()?;
         if blk.fixed.is_some() {
             self.rd.fs().copy_packs.add(0, 1);
         }
-        blk
+        Some(blk)
+    }
+    /// The values a build was handed past what its form holds, counted
+    /// (`Reader::form_bounds`): a long run is refused by its extents, and
+    /// what comes to one is a memtable's chain or a sum of short runs.
+    pub(super) fn refused(&self, n: u64) {
+        if n > 0 {
+            self.rd
+                .shared
+                .forms_refused
+                .fetch_add(n, AtomicOrdering::Relaxed);
+        }
+    }
+    /// The form of a block whose keys are too many, or whose values too
+    /// many bytes (`heavy`), for one that copies them: walked in its
+    /// sources, a scan's window at a time.
+    fn wide_form(&self, table: &BlockTable, b: usize, covered: bool, heavy: bool) -> Cached {
+        Cached::Wide(WideBlock {
+            sorted: self.sorted_filed(&table.added[b]),
+            seen: table.added[b].len(),
+            covered,
+            walks: 0,
+            rent_keys: 0,
+            heavy,
+        })
+    }
+    /// Whether the runs the overlay's keys hold in the level-0 pieces are
+    /// few enough bytes for a form to copy, by the extents alone: a long
+    /// run is found by its length and not by reading it. Taken off `left`,
+    /// the bytes the form may still hold. A piece whose every run lies in
+    /// its index has none long.
+    pub(super) fn held_fits(src: Sources, ov: &Overlay, left: &mut usize) -> bool {
+        ov.held.iter().all(|&(_, j, rank, _)| {
+            let p = &src.l0[j];
+            !p.blob.has_blocks()
+                || p.raw()
+                    .exts_at(rank)
+                    .is_none_or(|(_, exts)| run_fits(run_bytes(&exts), left))
+        })
+    }
+    /// Whether a copy of the ranks under the overlay reads few enough bytes
+    /// from the segments for a form to hold, by the extents alone. A record
+    /// the overlay masks is counted with the rest.
+    fn copy_fits(
+        src: Sources,
+        pr: &mut PartReader<'_>,
+        ranks: std::ops::Range<usize>,
+        ov: &Overlay,
+        left: &mut usize,
+    ) -> bool {
+        BuildCtx::held_fits(src, ov, left)
+            && (!src.seg.blob.has_blocks() || ranks.into_iter().all(|r| pr.run_fits(r, left)))
     }
     /// PROTOTYPE: where a partition's block boundaries fall in every
     /// level-0 piece meeting its range, and in the snapshot of unsealed
@@ -1392,29 +1445,29 @@ impl<'s> BuildCtx<'s> {
             return Ok(Cached::Clean);
         }
         if (floor > WIDE && !self.wide_copy) || covered {
-            return Ok(Cached::Wide(WideBlock {
-                sorted: self.sorted_filed(&table.added[b]),
-                seen: table.added[b].len(),
-                covered: floor <= WIDE,
-                walks: 0,
-                rent_keys: 0,
-            }));
+            return Ok(self.wide_form(table, b, floor <= WIDE, false));
         }
         let ov = self.overlay_all(src, table, b, unsealed)?;
         if ov.over.is_empty() {
             return Ok(Cached::Clean);
         }
         if ov.over.len() < self.dense_from {
-            return Ok(Cached::Sparse(self.deltas_for(src, pr, lo..hi, &ov)?));
+            return Ok(match self.deltas_for(src, pr, lo..hi, &ov)? {
+                Some(sb) => Cached::Sparse(sb),
+                None => self.wide_form(table, b, false, true),
+            });
         }
-        let mut cb = self.copy_block(src, pr, lo..hi, &ov)?;
+        let room = form_room(hi - lo + ov.over.len());
+        let Some(mut cb) = self.copy_block(src, pr, lo..hi, &ov, room)? else {
+            return Ok(self.wide_form(table, b, false, true));
+        };
         cb.wide = self.wide_copy && floor > WIDE;
         Ok(Cached::Block(cb))
     }
     /// PROTOTYPE: the overlay's keys resolved against the partition once:
     /// where each cuts the walk, and its values from every source that
     /// holds it, the partition's own for an equal key first, packed into
-    /// one block.
+    /// one block; none where they are more bytes than a form copies.
     /// The chain-offset scratch `emit_over` fills, taken from the forms
     /// state and given back after the walk or the build that used it:
     /// `live_offs_into` allocates nothing after its buffer has grown
@@ -1439,8 +1492,14 @@ impl<'s> BuildCtx<'s> {
         pr: &mut PartReader<'_>,
         ranks: std::ops::Range<usize>,
         ov: &Overlay,
-    ) -> Result<SparseBlock> {
+    ) -> Result<Option<SparseBlock>> {
         let hi = ranks.end;
+        let room = form_room(ov.over.len());
+        let mut left = room;
+        if !BuildCtx::held_fits(src, ov, &mut left) {
+            return Ok(None);
+        }
+        let blocks = src.seg.blob.has_blocks();
         let mut em = Emit {
             tombs: self.tombs,
             scratch: self.take_offs(),
@@ -1454,6 +1513,8 @@ impl<'s> BuildCtx<'s> {
             vals: Vec::with_capacity(ov.over.len() * 128),
         };
         let mut rank = ranks.start;
+        let mut fits = true;
+        let mut refused = 0u64;
         for (oi, o) in ov.over.iter().enumerate() {
             let (cut, at) = if o.cut != u32::MAX {
                 BuildCtx::cut_known(o.cut, rank, hi)
@@ -1461,12 +1522,22 @@ impl<'s> BuildCtx<'s> {
                 pr.cut(rank, hi, o.key)
             };
             let same = cut < hi && at == Ordering::Equal;
+            if same && blocks && !pr.run_fits(cut, &mut left) {
+                fits = false;
+                break;
+            }
             let key_at = blk.keys.len() as u32;
             blk.keys.extend_from_slice(o.key);
             let at = blk.vals.len() as u32;
+            // The run's end at the most.
+            let end = (blk.vals.len() + FORM_RUN_MAX).min(room.saturating_sub(blk.keys.len()));
             let vals = &mut blk.vals;
             self.emit_over(
                 &mut |_, v: &[u8]| {
+                    if vals.len() + 4 + v.len() > end {
+                        refused += 1;
+                        return;
+                    }
                     vals.extend_from_slice(&(v.len() as u32).to_le_bytes());
                     vals.extend_from_slice(v);
                 },
@@ -1476,6 +1547,9 @@ impl<'s> BuildCtx<'s> {
                 same.then_some((cut, &mut *pr)),
                 src,
             )?;
+            if refused > 0 {
+                break;
+            }
             blk.ents.push(DeltaEnt {
                 key: (key_at, o.key.len() as u32),
                 cut: cut as u32,
@@ -1485,10 +1559,14 @@ impl<'s> BuildCtx<'s> {
             rank = cut + same as usize;
         }
         self.give_offs(em.scratch);
+        self.refused(refused);
+        if !fits || refused > 0 {
+            return Ok(None);
+        }
         if self.fit {
             blk.fit();
         }
-        Ok(blk)
+        Ok(Some(blk))
     }
     /// A run's positions over a block from the cursor on, at most
     /// `limit` of them: `s0..s1` are the run's positions over the block.
@@ -1656,17 +1734,24 @@ impl<'s> BuildCtx<'s> {
         let hi = ((b + 1) * CACHE_BLOCK).min(src.seg.blob.keys());
         let ov = self.overlay_all(src, table, b, unsealed)?;
         let mut pr = PartReader::new(self.rd, src.seg);
-        self.copy_block(src, &mut pr, lo..hi, &ov)
+        let blk = self.copy_block(src, &mut pr, lo..hi, &ov, usize::MAX)?;
+        blk.ok_or_else(|| err("block cache: a copy with no bound was refused"))
     }
     /// PROTOTYPE: the merged copy of the ranks with the overlay laid over
-    /// them.
+    /// them; none where its keys and values come to more than `room` bytes
+    /// or one key's to more than a form copies (`FORM_RUN_MAX`), and a copy
+    /// whatever they come to where `room` is `usize::MAX`.
     pub(super) fn copy_block(
         &self,
         src: Sources,
         pr: &mut PartReader<'_>,
         ranks: std::ops::Range<usize>,
         ov: &Overlay,
-    ) -> Result<CachedBlock> {
+        room: usize,
+    ) -> Result<Option<CachedBlock>> {
+        if room != usize::MAX && !BuildCtx::copy_fits(src, pr, ranks.clone(), ov, &mut { room }) {
+            return Ok(None);
+        }
         // Every key once, then its values: the walk's `on_key` opens an
         // entry on a key change, and a key without values still gets one.
         // The two closures never run at once; the cell is for the borrow
@@ -1678,6 +1763,7 @@ impl<'s> BuildCtx<'s> {
             src.seg.keyseq,
             (n * 16, n * 128, n),
             self.packs(),
+            room,
         ));
         let mut current: Vec<u8> = Vec::with_capacity(32);
         let mut open = false;
@@ -1705,7 +1791,9 @@ impl<'s> BuildCtx<'s> {
         if open {
             build.end();
         }
-        let mut blk = self.built(build);
+        let Some(mut blk) = self.built(build) else {
+            return Ok(None);
+        };
         // Every overlay key an update of a record at its cut, and a key
         // emitted per record: a tombstone that took a record out leaves the
         // copy searched. The walk answers each key's cut exactly, carried or
@@ -1715,21 +1803,27 @@ impl<'s> BuildCtx<'s> {
         if self.fit {
             blk.fit();
         }
-        Ok(blk)
+        Ok(Some(blk))
     }
     /// The merged copy of the ranks with a sparse form's deltas laid over
     /// them: the form's keys at their cuts, each with the run the form
     /// holds, and the partition's records between, streamed. What
     /// `copy_block` builds over the overlay, from the form instead of
-    /// from the sources.
+    /// from the sources. None where it comes to more than a form holds.
     pub(super) fn copy_from_deltas(
         &self,
         src: Sources,
         ranks: std::ops::Range<usize>,
         sb: &SparseBlock,
-    ) -> Result<CachedBlock> {
+    ) -> Result<Option<CachedBlock>> {
         let seg = src.seg;
         let (lo, hi) = (ranks.start, ranks.end);
+        let mut pr = PartReader::new(self.rd, seg);
+        let room = form_room(hi - lo + sb.ents.len());
+        let mut left = room;
+        if seg.blob.has_blocks() && !ranks.into_iter().all(|r| pr.run_fits(r, &mut left)) {
+            return Ok(None);
+        }
         // Sized to the form plus the records it does not replace: a copy
         // with room for a record's worth more per record fits no chunk the
         // forms before it freed and faults in fresh pages for the whole
@@ -1743,6 +1837,7 @@ impl<'s> BuildCtx<'s> {
                 sb.ents.len() + kept,
             ),
             self.packs(),
+            room,
         );
         // Every key once, then its values, as `copy_block` opens them: an
         // entry opens on a key change, and a key without values -- a
@@ -1751,7 +1846,6 @@ impl<'s> BuildCtx<'s> {
         let mut open = false;
         let mut rank = lo;
         let mut updates = true;
-        let mut pr = PartReader::new(self.rd, seg);
         let mut stream = |blk: &mut CopyBuild,
                           current: &mut Vec<u8>,
                           open: &mut bool,
@@ -1802,7 +1896,9 @@ impl<'s> BuildCtx<'s> {
         if open {
             blk.end();
         }
-        let mut blk = self.built(blk);
+        let Some(mut blk) = self.built(blk) else {
+            return Ok(None);
+        };
         // Every delta an update of a record, and a key emitted per record:
         // `copy_block`'s rule, which the form's cuts answer exactly.
         blk.identity = updates && blk.len() == hi - lo;
@@ -1812,7 +1908,7 @@ impl<'s> BuildCtx<'s> {
         // A test's: what the copy holds and has room for (`race_held`).
         #[cfg(test)]
         race_held::copied_from_deltas(self.fit, &blk);
-        Ok(blk)
+        Ok(Some(blk))
     }
     /// The first rank in `rank..end` whose key is not below `uk`, or `end`,
     /// with how that rank's key compares to `uk` -- `Equal` for the key
@@ -1855,6 +1951,21 @@ impl<'s> BuildCtx<'s> {
             }
         }
     }
+}
+
+/// The bytes of the runs a record's extents name.
+pub(super) fn run_bytes(exts: &[crate::index::Ext]) -> u64 {
+    exts.iter().map(|e| e.len as u64).sum()
+}
+
+/// Whether a run of `bytes` is one a form may copy, and fits in what is
+/// `left` of the form's, which it is taken off.
+fn run_fits(bytes: u64, left: &mut usize) -> bool {
+    if bytes > FORM_RUN_MAX.min(*left) as u64 {
+        return false;
+    }
+    *left -= bytes as usize;
+    true
 }
 
 /// The most records a held cursor steps over to reach the rank a read
@@ -2112,6 +2223,19 @@ impl<'a> PartReader<'a> {
             }
         }
         self.rd.cache_values(self.seg, rank, f)
+    }
+
+    /// Whether the record at `rank` holds a run a form may copy, and one
+    /// that fits what `left` says of the form's bytes, which it is taken
+    /// off: by the record's extents, with none of its values read.
+    #[inline(never)]
+    pub(super) fn run_fits(&mut self, rank: usize, left: &mut usize) -> bool {
+        let bytes = match self.cursor_at(rank, 1) {
+            Some(c) => c.run_bytes(),
+            None => self.seg.raw().exts_at(rank).map(|(_, e)| run_bytes(&e)),
+        };
+        // A record that does not resolve is the read's to name.
+        bytes.is_none_or(|n| run_fits(n, left))
     }
 
     /// The cursor's counts filed on the handle's line, as a partition

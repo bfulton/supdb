@@ -558,7 +558,7 @@ mod copy_build_tests {
     /// feed one: an entry opened at a key, its values pushed, and closed at
     /// the next key or the end.
     fn build(entries: &[(&[u8], &[&[u8]])], packed: bool) -> CachedBlock {
-        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed);
+        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed, usize::MAX);
         let mut open = false;
         for (k, vals) in entries {
             if open {
@@ -573,7 +573,7 @@ mod copy_build_tests {
         if open {
             b.end();
         }
-        b.finish()
+        b.finish().expect("no bound to pass")
     }
 
     /// What a copy holds, read through the accessors either shape answers.

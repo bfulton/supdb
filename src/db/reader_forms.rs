@@ -1664,6 +1664,7 @@ impl Reader {
             covered: false,
             walks: 0,
             rent_keys: 0,
+            heavy: false,
         }));
         // A mark is every reader's to build at any position, so its own
         // position is no reader's business.
@@ -3034,7 +3035,7 @@ impl Reader {
                         // sources have no key for at all; such a copy is
                         // held to what the two emit.
                         #[cfg(debug_assertions)]
-                        {
+                        if let Some(copied) = &copied {
                             let again = ctx.copy_of_sources(src, table, b, unsealed)?;
                             debug_assert!(
                                 copied.agrees(&again)
@@ -3044,7 +3045,12 @@ impl Reader {
                             );
                         }
                         self.shared.forms_events[12].fetch_add(1, AtomicOrdering::Relaxed);
-                        Cached::Block(copied)
+                        match copied {
+                            Some(copied) => Cached::Block(copied),
+                            // More bytes than a form holds: the block is
+                            // its sources' to walk.
+                            None => ctx.materialize(src, None, table, b, unsealed)?,
+                        }
                     } else {
                         self.shared.forms_events[5].fetch_add(1, AtomicOrdering::Relaxed);
                         ctx.materialize(src, None, table, b, unsealed)?
@@ -4355,6 +4361,12 @@ impl Reader {
         let t = std::time::Instant::now();
         let copied = ctx.copy_from_deltas(src, lo..hi, sb)?;
         drop(ctx);
+        // More bytes than a form holds: the block's next build finds it so
+        // and holds it wide.
+        let Some(copied) = copied else {
+            self.unlist(at, b, table);
+            return Ok(());
+        };
         self.shared
             .convert_build_ns
             .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
@@ -4457,6 +4469,8 @@ impl Reader {
         let mut run_scratch = self.fs().settle_run.borrow_mut();
         let run: &mut Vec<u8> = &mut run_scratch;
         run.clear();
+        let mut fits = true;
+        let mut refused = 0u64;
         if masked || lone {
             // Counted where the chain is the run for the lone key's sake.
             if !masked {
@@ -4473,6 +4487,10 @@ impl Reader {
             // every key: 88,742 of the lag point's 88,744.
             for &off in offs.iter() {
                 let v = from.value_at(off);
+                if run.len() + 4 + v.len() > FORM_RUN_MAX {
+                    refused += 1;
+                    break;
+                }
                 run.extend_from_slice(&(v.len() as u32).to_le_bytes());
                 run.extend_from_slice(v);
             }
@@ -4480,7 +4498,7 @@ impl Reader {
             // in a checked build: the claim is that no older source holds
             // the key, and the walk is what would find one.
             #[cfg(debug_assertions)]
-            if lone && !masked {
+            if lone && !masked && refused == 0 {
                 let mut check: Vec<u8> = Vec::new();
                 let ctx = self.build_ctx();
                 let ov = Overlay {
@@ -4543,23 +4561,41 @@ impl Reader {
                 stale: &ctx.stale,
                 cut: false,
             };
-            let mut em = Emit {
-                tombs,
-                scratch: std::mem::take(&mut *offs),
-            };
             let mut pr = PartReader::new(self, src.seg);
-            ctx.emit_over(
-                &mut |_, v: &[u8]| {
-                    run.extend_from_slice(&(v.len() as u32).to_le_bytes());
-                    run.extend_from_slice(v);
-                },
-                &mut em,
-                &ov,
-                0,
-                same.then_some((c, &mut pr)),
-                src,
-            )?;
-            *offs = em.scratch;
+            // The partition's share of the run by its extents first: a run
+            // too long for a form is found so with none of it read. A run a
+            // piece holds was a table's as the block's form took it.
+            let mut left = FORM_RUN_MAX;
+            fits = !same || !seg.blob.has_blocks() || pr.run_fits(c, &mut left);
+            if fits {
+                let mut em = Emit {
+                    tombs,
+                    scratch: std::mem::take(&mut *offs),
+                };
+                ctx.emit_over(
+                    &mut |_, v: &[u8]| {
+                        if run.len() + 4 + v.len() > FORM_RUN_MAX {
+                            refused += 1;
+                            return;
+                        }
+                        run.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        run.extend_from_slice(v);
+                    },
+                    &mut em,
+                    &ov,
+                    0,
+                    same.then_some((c, &mut pr)),
+                    src,
+                )?;
+                *offs = em.scratch;
+            }
+        }
+        // More of a key's values than a form copies: the block goes, and
+        // its next build holds it wide, which a write leaves alone.
+        if !fits || refused > 0 {
+            self.build_ctx().refused(refused);
+            self.unlist(at, b, table);
+            return Ok(());
         }
         self.splice_run(at, b, table, key, (c, same), run)?;
         // A patch is what grows a form in a burst, and nothing shed for
@@ -4580,8 +4616,9 @@ impl Reader {
     /// `b`'s form as the key's whole run: over the run it replaces where it
     /// fits, appended where it does not, inserted where the form lacks the
     /// key; a clean block becomes the one-delta sparse form. The form's
-    /// bytes are re-counted, a form grown past twice its live bytes is
-    /// unlisted for a rebuild, and a sparse form grown dense asks the fill
+    /// bytes are re-counted, a form grown past twice its live bytes, or
+    /// past twice what one is built to hold (`form_room`), is unlisted for
+    /// a rebuild, and a sparse form grown dense asks the fill
     /// to convert it.
     ///
     /// Out of line: `patch_block` returns before it for a block with no
@@ -4598,6 +4635,15 @@ impl Reader {
         run: &[u8],
     ) -> Result<()> {
         let (c, same) = cut;
+        #[cfg(feature = "testing")]
+        self.shared
+            .settle_run_bytes
+            .fetch_add(run.len() as u64, AtomicOrdering::Relaxed);
+        let (ents, held) = table.slots[b].as_deref().map_or((0, 0), Cached::copied);
+        if held + key.len() + run.len() > 2 * form_room(ents) {
+            self.unlist(at, b, table);
+            return Ok(());
+        }
         let before = table.slots[b].as_ref().map_or(0, |c| self.fbytes(c));
         let was_clean = matches!(table.slots[b].as_deref(), Some(Cached::Clean));
         let mut bloated = false;

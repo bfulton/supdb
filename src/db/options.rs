@@ -1204,8 +1204,10 @@ pub struct Options {
     /// scans read over unsealed keys, so a scan over them walks one sorted copy
     /// instead of merging the partition with the writes above it; on by
     /// default. A block is built at a scan's first read of it and kept current
-    /// with the writes to the keys it owns. What the cache costs is memory,
-    /// bounded by `scan_cache_bytes`. Off, every scan merges.
+    /// with the writes to the keys it owns. A block with a key whose values
+    /// pass 256 KiB, or whose values together pass a few megabytes, is merged
+    /// at each scan and not copied. What the cache costs is memory, bounded by
+    /// `scan_cache_bytes`. Off, every scan merges.
     pub scan_block_cache: bool,
     /// The most bytes the block cache holds in built blocks. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
