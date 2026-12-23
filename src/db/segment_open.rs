@@ -1473,6 +1473,125 @@ mod taken_over_tests {
         }
     }
 
+    /// The return reads the state it replaces inside an operation of its
+    /// own: held between its load of the state and its use of it, with the
+    /// writer publishing over that state and sweeping meanwhile, the state
+    /// stands in the retire list and is not freed until the return is done.
+    #[test]
+    fn a_state_a_return_has_loaded_outlives_the_writers_publish_over_it() {
+        let d = scratch("return-pinned");
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, 0..3000);
+        drop(db);
+        let mut db = Db::open(&d, opts()).unwrap();
+        // The segment work on a thread of its own, as in the background.
+        let away = MaintHome::Away(MaintAway {
+            tx: None,
+            thread: None,
+            handle: None,
+        });
+        let MaintHome::Here(mut maint) = std::mem::replace(&mut db.maint, away) else {
+            unreachable!("premise: the segment work inline")
+        };
+        let shared = db.shared.clone();
+        Db::set_hold_bit(&shared.kept_hold, 1, true);
+        let kept = std::thread::scope(|s| {
+            let step = s.spawn(|| {
+                while !maint.key_check_step(std::time::Duration::from_secs(60)) {}
+                maint
+            });
+            while shared.kept_holding.load(AtomicOrdering::Acquire) & 1 == 0 {
+                assert!(!step.is_finished(), "premise: the return reached its hold");
+                std::thread::yield_now();
+            }
+            {
+                let _op = db.op();
+                let table = db.mem().clone();
+                let fresh = Arc::new(db.fresh_table().unwrap());
+                assert!(
+                    db.freeze_swap(&table, fresh),
+                    "premise: the writer publishes"
+                );
+            }
+            db.sweep_retired_states();
+            let kept = shared.retired.len();
+            Db::set_hold_bit(&shared.kept_hold, 1, false);
+            db.maint = MaintHome::Here(step.join().unwrap());
+            kept
+        });
+        assert_eq!(
+            kept, 1,
+            "the state the return had loaded was freed under it"
+        );
+        let n = db.read_all(b"key-00000", |v| assert_eq!(v, [b'v'; 100]));
+        assert_eq!(n.unwrap(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The segment work is not at rest while a segment is on checks a turn
+    /// would verify or return, and is at rest again where what is left is on
+    /// its checks for the open's life: a piece that failed, a return refused.
+    #[test]
+    fn the_segment_work_rests_only_with_no_checks_owed() {
+        let d = scratch("checks-owed");
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, 0..3000);
+        drop(db);
+        let rests = |db: &mut Db| {
+            db.with_maint(|m| {
+                // What a turn's other looks take before this one.
+                m.idle_life = m.scan_life();
+                m.run_spare_look();
+                Ok(m.idle_now())
+            })
+            .unwrap()
+        };
+        let lazies = |db: &Db, f: &dyn Fn(&SegLazy)| {
+            let _entered = db.entered();
+            let on: Vec<_> = db.segs().iter().filter_map(|s| s.lazy.as_ref()).collect();
+            assert!(!on.is_empty(), "premise: segments on their checks");
+            on.iter().for_each(|l| f(l));
+        };
+        let at_open = Options {
+            key_check: KeyCheck::AtOpen,
+            ..opts()
+        };
+        let mut db = Db::open(&d, at_open).unwrap();
+        assert!(rests(&mut db), "premise: a store on no check rests");
+        drop(db);
+        // Pieces left, then every piece verified and no segment returned.
+        let mut db = Db::open(&d, opts()).unwrap();
+        assert!(!rests(&mut db), "pieces left to verify");
+        // Refused for the open's life.
+        lazies(&db, &|l| l.no_return.store(true, AtomicOrdering::Relaxed));
+        assert!(rests(&mut db), "no return left to make");
+        // One of them owed again.
+        lazies(&db, &|l| l.no_return.store(false, AtomicOrdering::Relaxed));
+        assert!(!rests(&mut db));
+        // A piece of each failed: read from bytes that are not the
+        // section's.
+        lazies(&db, &|l| {
+            let checks = l.keys.as_ref().expect("premise: on its checks");
+            let last = checks.pieces() - 1;
+            assert!(!checks.is_verified(last), "premise: a piece left");
+            assert!(!checks.ensure_piece(&[], last));
+        });
+        assert!(rests(&mut db), "nothing of a damaged section is owed");
+        drop(db);
+        // The turns' own end: returned, then the route taken down.
+        let mut db = Db::open(&d, opts()).unwrap();
+        while db
+            .with_maint(|m| Ok(m.key_check_step(KEY_CHECK_STEP)))
+            .unwrap()
+        {
+            assert!(!rests(&mut db), "a turn is owed until the route is down");
+        }
+        assert!(rests(&mut db), "every segment returned");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A partition whose fence closes under a piece promoted above it is
     /// opened again under its new name with every mark the store left on
     /// it. What stands on its fences starts empty: the identity of its key

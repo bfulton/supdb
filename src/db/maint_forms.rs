@@ -199,6 +199,30 @@ impl Maint {
         verified > 0 || returned
     }
 
+    /// Whether a turn of `key_check_step` has something to do: a segment on
+    /// its checks that is not on them for the open's life, or none left and
+    /// the store's route through them still up. A segment stays on its
+    /// checks for the open's life where a piece failed or its return was
+    /// refused, and the route of a store with damage stays up: neither is
+    /// work, and a store of nothing else sleeps.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn key_checks_owed(&self) -> bool {
+        let _op = self.op();
+        let mut on_checks = self
+            .segs()
+            .iter()
+            .filter_map(|s| s.lazy.as_ref())
+            .filter_map(|l| l.keys.as_ref().map(|checks| (l, checks)))
+            .peekable();
+        if on_checks.peek().is_none() {
+            return self.shared.store_checks.damage().is_none();
+        }
+        on_checks.any(|(l, checks)| {
+            checks.failed().is_none() && !l.no_return.load(AtomicOrdering::Relaxed)
+        })
+    }
+
     /// The segments `ready`, every piece of each verified, each replaced by
     /// itself read on the plain mapping (`Seg::returned`) and published in
     /// its place. A segment that cannot be returned keeps its checks for

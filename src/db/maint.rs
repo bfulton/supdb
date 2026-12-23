@@ -486,6 +486,11 @@ impl Maint {
         {
             return false;
         }
+        // Pieces of a key section to verify, or a segment to return
+        // (`key_check_step`).
+        if sh.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0 && self.key_checks_owed() {
+            return false;
+        }
         // A scan the idle plan has not looked at.
         if self.opts.merge_plan_idle
             && self.opts.merge_chains()
@@ -2313,6 +2318,12 @@ impl Maint {
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
         loop {
             let cur_p = self.shared.state.load(AtomicOrdering::Acquire);
+            // The library's own tests' hold: a publish that lands no table
+            // held between its load of the state and its use of it.
+            #[cfg(test)]
+            if landed.is_none() {
+                Db::kept_held(&self.shared, 1);
+            }
             // SAFETY: this handle is pinned for its operation, and a state
             // is freed only past every pinned slot.
             let cur = unsafe { &*cur_p };
