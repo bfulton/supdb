@@ -119,8 +119,8 @@ Where the store is about as large as its memory limit, the second layout is wort
 
 | Keys | Point reads | Scans |
 |---|---|---|
-| Numbered | 12x (6.1 to 22) | 12x (7.2 to 23) |
-| Random ids | 5.2x (2.9 to 10) | 8.4x (3.6 to 18) |
+| Numbered | 12x (6.11 to 22) | 12x (7.16 to 23) |
+| Random ids | 5.15x (2.88 to 10) | 8.37x (3.57 to 18) |
 
 RocksDB was opened alike for both kinds of row, and not as in the rows above: with four write buffers of 128 MiB, which nothing flushed after a load, so in a small store its reads were of memory and its open after a crash replayed the whole load.
 
@@ -165,10 +165,10 @@ Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of re
 | Under a memory limit | RocksDB | LMDB | FASTER |
 |---|---|---|---|
 | While one thread reads and another updates | 16 of 56 and 8 mixed, by 30x | 6 of 28 and 5 mixed, by 412x | 22 of 28 and 2 mixed, by 63x |
-| In the shuffled load | none of 16 | none of 8 | 8 of 8, by 6.2x |
-| In point reads | none of 32 | none of 16 | 3 of 16, by 3.1x |
-| With eight values a key | 0 of 24 and 1 mixed, by 1.50x | 4 of 12, by 2.2x | not run |
-| In the mixes with adjacent hot keys, and D with uniform keys | none of 48 | none of 24 | 6 of 20 and 1 mixed, by 2.1x |
+| In the shuffled load | none of 16 | none of 8 | 8 of 8, by 6.20x |
+| In point reads | none of 32 | none of 16 | 3 of 16, by 3.11x |
+| With eight values a key | 0 of 24 and 1 mixed, by 1.50x | 4 of 12, by 2.18x | not run |
+| In the mixes with adjacent hot keys, and D with uniform keys | none of 48 | none of 24 | 6 of 20 and 1 mixed, by 2.05x |
 | In the ordered load | none of 16 | 2 of 8, by 1.74x | none of 8 |
 | In scans after a burst of updates | 1 of 56 and 1 mixed, by 1.31x | 2 of 28, by 1.73x | 2 of 12 and 3 mixed, by 1.71x |
 | In the mixes | none of 48 | 0 of 24 and 2 mixed, by 1.17x | 9 of 20 and 1 mixed, by 1.62x |
@@ -188,18 +188,18 @@ Every kind of rate or latency lost under a memory limit, the farthest behind fir
 | While one thread reads and another updates, p99.9 read latency | FASTER | 3 | 1 | 4 | 37x at 3M |
 | While one thread reads and another updates, p99.9 read latency | RocksDB | 2 | 2 | 8 | 30x at 3M |
 | While one thread reads and another updates, p99 read latency | RocksDB | 3 | 0 | 8 | 14x at 3M |
-| While one thread reads and another updates, p99.9 commit latency | RocksDB | 3 | 4 | 8 | 9.5x at 3M |
-| While one thread reads and another updates, p99 commit latency | FASTER | 4 | 0 | 4 | 7.5x at 3M |
-| While one thread reads and another updates, p99 commit latency | RocksDB | 4 | 0 | 8 | 6.4x at 3M |
-| In the shuffled load, p99 commit latency | FASTER | 4 | 0 | 4 | 6.2x at 3M |
-| While one thread reads and another updates, median read latency | LMDB | 3 | 0 | 4 | 5.8x at 3M |
-| While one thread reads and another updates, read rate | RocksDB | 2 | 0 | 8 | 5.4x at 3M |
-| While one thread reads and another updates, read rate | FASTER | 2 | 1 | 4 | 4.3x at 3M |
-| In point reads, p99 read latency | FASTER | 2 | 0 | 4 | 3.1x at 3M |
-| While one thread reads and another updates, p99 read latency | FASTER | 3 | 0 | 4 | 2.9x at 3M |
-| In the shuffled load, rate | FASTER | 4 | 0 | 4 | 2.5x at 10M |
-| With eight values a key, read rate | LMDB | 2 | 0 | 4 | 2.2x at 10M |
-| In mix F with adjacent hot keys, rate | FASTER | 2 | 0 | 4 | 2.1x at 3M |
+| While one thread reads and another updates, p99.9 commit latency | RocksDB | 3 | 4 | 8 | 9.48x at 3M |
+| While one thread reads and another updates, p99 commit latency | FASTER | 4 | 0 | 4 | 7.51x at 3M |
+| While one thread reads and another updates, p99 commit latency | RocksDB | 4 | 0 | 8 | 6.42x at 3M |
+| In the shuffled load, p99 commit latency | FASTER | 4 | 0 | 4 | 6.20x at 3M |
+| While one thread reads and another updates, median read latency | LMDB | 3 | 0 | 4 | 5.78x at 3M |
+| While one thread reads and another updates, read rate | RocksDB | 2 | 0 | 8 | 5.39x at 3M |
+| While one thread reads and another updates, read rate | FASTER | 2 | 1 | 4 | 4.31x at 3M |
+| In point reads, p99 read latency | FASTER | 2 | 0 | 4 | 3.11x at 3M |
+| While one thread reads and another updates, p99 read latency | FASTER | 3 | 0 | 4 | 2.94x at 3M |
+| In the shuffled load, rate | FASTER | 4 | 0 | 4 | 2.53x at 10M |
+| With eight values a key, read rate | LMDB | 2 | 0 | 4 | 2.18x at 10M |
+| In mix F with adjacent hot keys, rate | FASTER | 2 | 0 | 4 | 2.05x at 3M |
 | While one thread reads and another updates, median read latency | FASTER | 2 | 0 | 4 | 1.90x at 3M |
 | In mix A with adjacent hot keys, rate | FASTER | 1 | 1 | 4 | 1.81x at 3M |
 | While one thread reads and another updates, update rate | FASTER | 4 | 0 | 4 | 1.76x at 10M |

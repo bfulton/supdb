@@ -1118,8 +1118,9 @@ comparator's in the direction the quantity is good.
 - **Unpaired**: the two arms' samples are not of the same rounds, as after a
   refused cold cell. It has no verdict.
 
-A cell of a rate offered that one arm alone held is that arm's, its factor the
-updates the two made.
+A cell of a rate offered that one arm alone held is that arm's, and has no
+ratio, since the two were not measured beside the same writes: it is counted,
+and is in no mean, no range and no figure of how far a cell moves.
 
 `bench cells` lists and counts them, and the figures' titles are worded by them,
 from one function (`cells::standing`). The rule takes no account of chance:

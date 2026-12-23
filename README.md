@@ -88,7 +88,7 @@ Supdb's rate over the competitor's, so that under 1x is behind:
 | Reads beside a writer | 1.6x (1.2 to 2.2) | 2.6x (1.7 to 4.0) | 2.6x (1.7 to 4.0) | 1.2x (0.80 to 1.8) |
 | Updates beside a reader | 41x (35 to 48) | 2.1x (2.0 to 2.2) | 2.2x (2.1 to 2.2) | 0.62x (0.57 to 0.67) |
 
-Each is the geometric mean over sizes, limits and threads, with the range after it, an open being its time turned over. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. At 3M keys, 0.26 and 0.32 of the memory limit, these fall behind, to less than half of their factor in memory: shuffled load (0.47x of FASTER's) and reads beside a writer (0.062x of LMDB's); and these are behind a competitor that no row in memory holds: reads beside a writer (0.72x of RocksDB with LZ4's) and updates beside a reader (0.74x of RocksDB with LZ4's).
+Each is the geometric mean over sizes, limits and threads, with the range after it, an open's rate being one over its time. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. At 3M keys, 0.26 and 0.32 of the memory limit, these fall behind, to less than half of their factor in memory: shuffled load (0.47x of FASTER's) and reads beside a writer (0.062x of LMDB's); and these are behind a competitor that no row in memory holds: reads beside a writer (0.72x of RocksDB with LZ4's) and updates beside a reader (0.74x of RocksDB with LZ4's).
 
 <!-- /printed -->
 
@@ -151,16 +151,16 @@ What a choice is worth is Supdb's rate over its own with the choice taken away, 
 
 | Taken away | Rate | In memory, 10K to 3M keys | 3M keys, 0.26 and 0.32 of the memory limit | 10M keys, 0.86 and 1.08 of the memory limit |
 |---|---|---|---|---|
-| The second layout | Point reads | 0.99x (0.89 to 1.08) | 1.00x (0.95 to 1.10) | 15x (7.8 to 26) |
+| The second layout | Point reads | 0.99x (0.89 to 1.08) | 1.00x (0.95 to 1.10) | 15x (7.75 to 26) |
 |  | Scans | 0.97x (0.83 to 1.15) | 0.97x (0.94 to 1.05) | 17x (10 to 33) |
-|  | Mixes A to F | 1.03x (0.85 to 1.22) | 1.00x (0.60 to 1.30) | 8.1x (3.1 to 15) |
-|  | Reads beside a writer | 0.96x (0.85 to 1.05) | 0.24x (0.13 to 0.45) | 3.6x (2.4 to 5.3) |
-|  | Updates beside a reader | 0.98x (0.88 to 1.09) | 2.1x (1.90 to 2.3) | 3.0x (2.7 to 3.3) |
+|  | Mixes A to F | 1.03x (0.85 to 1.22) | 1.00x (0.60 to 1.30) | 8.12x (3.15 to 15) |
+|  | Reads beside a writer | 0.96x (0.85 to 1.05) | 0.24x (0.13 to 0.45) | 3.59x (2.44 to 5.29) |
+|  | Updates beside a reader | 0.98x (0.88 to 1.09) | 2.10x (1.90 to 2.32) | 2.99x (2.71 to 3.30) |
 |  | Ordered load | 0.97x (0.86 to 1.08) | 1.11x (1.08 to 1.14) | 0.87x (0.86 to 0.87) |
 |  | Shuffled load | 0.97x (0.88 to 1.10) | 0.98x (0.94 to 1.03) | 0.87x (0.77 to 0.97) |
-| The cache of merged scans | Scans after a burst of updates | 2.2x (0.84 to 17) | 3.0x (0.88 to 15) | 0.98x (0.78 to 1.11) |
+| The cache of merged scans | Scans after a burst of updates | 2.24x (0.84 to 17) | 2.97x (0.88 to 15) | 0.98x (0.78 to 1.11) |
 |  | Updates in the burst | 0.73x (0.48 to 1.08) | 0.50x (0.36 to 0.83) | 0.98x (0.73 to 1.20) |
-|  | Mixes A to F | 1.17x (0.76 to 5.3) | 0.99x (0.48 to 2.6) | 1.03x (0.76 to 1.49) |
+|  | Mixes A to F | 1.17x (0.76 to 5.29) | 0.99x (0.48 to 2.59) | 1.03x (0.76 to 1.49) |
 |  | Reads beside a writer | 1.03x (0.94 to 1.11) | 0.041x (0.012 to 0.14) | 1.01x (0.89 to 1.16) |
 |  | Updates beside a reader | 0.40x (0.20 to 0.90) | 0.39x (0.38 to 0.39) | 0.98x (0.95 to 1.01) |
 

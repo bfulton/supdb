@@ -124,15 +124,18 @@ pub struct Moved {
     pub most: f64,
 }
 
-/// How far the cells of a kind moved, or of every kind; none where there is
-/// no cell of it.
+/// How far the cells of a kind moved, or of every kind; none where no cell of
+/// it has a ratio on both machines. A cell that went to the arm that alone
+/// held the rate offered has none, and is in the counts.
 pub fn moved(pairs: &[Pair], kind: Option<Kind>) -> Option<Moved> {
     let of: Vec<&Pair> = pairs
         .iter()
         .filter(|p| kind.is_none_or(|k| p.kind() == k))
         .collect();
-    let by = Samples::new(of.iter().map(|p| p.moved()).collect());
-    (!of.is_empty()).then(|| Moved {
+    let sized = |p: &&&Pair| !(p.here.standing.by_rate || p.there.standing.by_rate);
+    let by: Vec<f64> = of.iter().filter(sized).map(|p| p.moved()).collect();
+    let by = (!by.is_empty()).then(|| Samples::new(by))?;
+    Some(Moved {
         cells: of.len(),
         crossed: of.iter().filter(|p| p.crossed()).count(),
         turned: (of.iter())
@@ -226,6 +229,19 @@ mod tests {
             here: cell(quantity, a.0, a.1),
             there: cell(quantity, b.0, b.1),
         }
+    }
+
+    /// A cell of a rate that one arm alone held is counted, and moves by no
+    /// ratio.
+    #[test]
+    fn a_cell_of_a_rate_one_arm_held_moves_by_no_ratio() {
+        use Verdict::{Lost, Won};
+        let mut held = pair("reads_per_s", (Won, 25.0), (Lost, 0.04));
+        held.there.standing.by_rate = true;
+        let plain = pair("reads_per_s", (Won, 3.0), (Won, 2.0));
+        let m = moved(&[held.clone(), plain], None).unwrap();
+        assert_eq!((m.cells, m.crossed, m.turned, m.most), (2, 1, 1, 1.5));
+        assert_eq!(moved(&[held], None), None);
     }
 
     /// A factor moves by the same ratio whichever machine it is read on
