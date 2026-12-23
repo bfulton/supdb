@@ -1706,11 +1706,6 @@ impl Maint {
     /// asked in pushes out one asked before it and the pages the scans were
     /// reading, and the scans then wait behind the whole of it.
     pub(super) fn z_rewarm_look(&mut self, now: std::time::Duration) {
-        if self.z_rewarm.as_ref().is_some_and(|h| h.is_finished()) {
-            if let Some(h) = self.z_rewarm.take() {
-                let _ = h.join();
-            }
-        }
         let life = self.scan_life();
         if life == self.z_rewarm_life {
             self.z_rewarm_quiet.get_or_insert(now);
@@ -1874,7 +1869,7 @@ impl Maint {
         now: std::time::Duration,
     ) -> bool {
         let given = self.shared.room_given.swap(0, AtomicOrdering::Relaxed);
-        self.z_refill = self.z_refill.max(given / zselect::PAGE);
+        self.z_refill = self.z_refill.max(given.div_ceil(zselect::PAGE));
         let filling = self.z_refill > 0;
         // In FITS the census takes no reading: the counter is read here
         // while a refill is on, from where it stands as one begins.
@@ -1905,31 +1900,45 @@ impl Maint {
     }
 
     /// Whether the faults of the census's reads are to be ended by the forms
-    /// standing down and not by the compact form: the misfit is the block
-    /// cache's bytes (`z_misfit_is_the_caches`), the upkeep has filed into
-    /// its forms within the last second, and no scan has come since the
-    /// last step. A writer that commits is what has the turn to give the
-    /// forms up at; with none the form is bought as ever. The
-    /// time the faults took is then counted beside the writer's waits
-    /// toward giving the forms up (`Db::unscanned_look`).
-    pub(super) fn z_faults_are_the_caches(&mut self, now: std::time::Duration) -> bool {
+    /// standing down and not by the compact form, which then waits to be
+    /// bought. They are the block cache's where the misfit is its bytes
+    /// (`z_misfit_is_the_caches`) and a commit has filed into its forms
+    /// within the last second: a writer that commits is what has the turn
+    /// to give them up at. What point reads that faulted waited is then
+    /// owed beside the writer's waits (`Db::unscanned_look`). And the forms
+    /// do stand down for it only where that outgrows what the scans pay
+    /// back (`Outgrown`). With scans that use what they cost, nothing would
+    /// end the faults but the form.
+    pub(super) fn z_faults_are_the_caches(
+        &mut self,
+        census: &zselect::Census,
+        now: std::time::Duration,
+    ) -> bool {
         let sh = self.shared.clone();
         let total = self.z_census_last.waited();
         let waited = total.saturating_sub(std::mem::replace(&mut self.z_waited, total));
-        let passes = sh.upkeep.passes.load(AtomicOrdering::Relaxed);
-        if passes != self.z_kept.0 {
-            self.z_kept = (passes, now);
+        let walked = sh.blocks_walked.load(AtomicOrdering::Relaxed);
+        let paid = walked
+            .saturating_sub(std::mem::replace(&mut self.z_walked, walked))
+            .saturating_mul(FORM_BUILD_NS);
+        let filed = sh
+            .upkeep
+            .passes
+            .load(AtomicOrdering::Relaxed)
+            .wrapping_add(sh.upkeep.hold_ns.load(AtomicOrdering::Relaxed));
+        if filed != self.z_kept.0 {
+            self.z_kept = (filed, now);
         }
-        let scans = sh.scans_all();
-        if std::mem::replace(&mut self.z_kept_scans, scans) != scans
-            || now.saturating_sub(self.z_kept.1) > zselect::S1_PERIOD
+        let caches = !(now.saturating_sub(self.z_kept.1) > zselect::S1_PERIOD
             || !self.z_misfit_caches
-            || sh.cache_seen.load(AtomicOrdering::Relaxed) == 0
-        {
-            return false;
-        }
-        sh.fault_ns.fetch_add(waited, AtomicOrdering::Relaxed);
-        true
+            || sh.cache_seen.load(AtomicOrdering::Relaxed) == 0);
+        let owed = if caches && census.reads.faults > 0 {
+            waited
+        } else {
+            0
+        };
+        sh.fault_ns.fetch_add(owed, AtomicOrdering::Relaxed);
+        self.z_outgrown.step(now, owed, paid) && caches
     }
 
     /// The raw form's files asked for whole once the memory of forms given
@@ -1938,13 +1947,14 @@ impl Maint {
     /// records out, and left to the reads they come back a random fault
     /// each. One such thread at a time, a rewarm's included.
     pub(super) fn z_refill_look(&mut self) {
-        if !self.shared.refill_due.load(AtomicOrdering::Acquire) {
+        // Collected here under every policy: a finished thread left standing
+        // keeps an idle store's loop awake (`idle_now`).
+        if self.z_rewarm.as_ref().is_some_and(|h| h.is_finished()) {
+            self.z_rewarm_join();
+        }
+        if self.z_rewarm.is_some() || !self.shared.refill_due.load(AtomicOrdering::Acquire) {
             return;
         }
-        if self.z_rewarm.as_ref().is_some_and(|h| !h.is_finished()) {
-            return;
-        }
-        self.z_rewarm_join();
         self.shared.refill_due.store(false, AtomicOrdering::Relaxed);
         self.z_refill_came = None;
         zfile::ZEvents::add(&self.shared.z.refills, 1);
@@ -2445,7 +2455,7 @@ impl Maint {
             build,
             footprint,
             rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
-            displaced: self.z_faults_are_the_caches(now),
+            displaced: self.z_faults_are_the_caches(&census, now),
             refilling: self.z_refilling(&census, now),
         };
         let d = self.zsel.step(&input);

@@ -145,6 +145,9 @@ pub struct Reader {
     /// The commit -- generation and committed log length -- this handle
     /// last signalled a scan at, so it signals once per commit.
     pub(super) signalled: std::cell::Cell<(u64, usize)>,
+    /// The blocks this handle's scans have walked and not yet added to the
+    /// store's count (`Shared::blocks_walked`).
+    pub(super) walked: std::cell::Cell<u64>,
     /// Under `Options::seal_idle`, the commits this handle last said a
     /// scan and a point read at, and the writer's own counts of each.
     pub(super) mode_note: ModeNote,

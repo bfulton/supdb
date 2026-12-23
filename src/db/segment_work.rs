@@ -1385,7 +1385,10 @@ pub(super) struct Maint {
     /// and the store's scans at the last step
     /// (`Maint::z_faults_are_the_caches`).
     pub(super) z_kept: (u64, std::time::Duration),
-    pub(super) z_kept_scans: u64,
+    /// What point reads waited on the block cache's faults against what
+    /// scans paid back, and the blocks walked at the last step.
+    pub(super) z_outgrown: Outgrown,
+    pub(super) z_walked: u64,
     /// `ZCensusSums::waited` then.
     pub(super) z_waited: u64,
     pub(super) z_census_slots: Vec<u64>,

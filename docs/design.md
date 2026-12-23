@@ -475,9 +475,9 @@ and merges, each by one compare-and-swap.
 Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
-reader is pinned before the bump. Neither side waits for the other, but for
-a store under a cipher, where the cache waits for readers before it frees
-plaintext it lent them.
+reader is pinned before the bump. Neither side waits for the other: a pin
+holds memory and nothing else. Only a cipher's cache waits for readers,
+before it frees plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially
@@ -496,8 +496,9 @@ The threads of a store:
 - the **upkeep thread**, which keeps the block cache current. That work is
   the writer's, lent: one atomic word says who holds it, and the writer
   never takes a lock the upkeep thread holds. The forms are
-  given up where reads come, none a scan, and have cost the writer and the
-  reads more waiting than building them again would, until the next scan;
+  given up until the next scan where the writer and point reads have waited
+  for them longer, past what scans used, than building them again takes,
+  and for an eighth of the time or on faults alone;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is
   written;

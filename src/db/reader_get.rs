@@ -3474,6 +3474,7 @@ impl Reader {
         // three, for a number nothing read.
         if use_cache {
             let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
+            self.note_walked(seen);
             // A walk that stopped at a window cut short of its sources says
             // so in its count's top bit (`WALK_CUT`), which no count of keys
             // reaches: one test of the answer in hand, where a compare with

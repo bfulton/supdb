@@ -15149,7 +15149,7 @@ fn the_raw_files_come_back_into_the_room_of_forms_given_up() {
         }
         // A tick of refaults short of the pages given up, the ones past
         // them, and the next: the last is no refill.
-        let pages = held / 4096;
+        let pages = held.div_ceil(4096);
         assert!(pages > 2, "{what}: {held} bytes of forms");
         advance_tick(&db, std::time::Duration::from_millis(100));
         assert!(
@@ -15244,8 +15244,8 @@ enum Beside {
     WritesInside,
     /// Nothing.
     Alone,
-    /// A commit and a scan a window.
-    Scans,
+    /// A commit and a scan of one entry a window.
+    ScansLittle,
     /// A commit a window, the records past the budget without the cache.
     Misfit,
 }
@@ -15256,14 +15256,14 @@ enum Beside {
 /// falls among them, which ends the faults, and buys no compact form.
 /// Faults that go on past that are not the cache's and buy it. With no
 /// commit the upkeep keeps nothing current and the writer has no turn to
-/// give anything up at, with scans the cache is wanted, and with records
+/// give anything up at, and with records
 /// that do not fit without it giving it up answers nothing: there the same
 /// faults buy the form.
 #[cfg(target_os = "linux")]
 #[test]
 fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
     use Beside::*;
-    for beside in [Writes, WritesInside, Alone, Scans, Misfit] {
+    for beside in [Writes, WritesInside, ScansLittle, Alone, Misfit] {
         let what = format!("{beside:?}");
         let (dir, mut db, model, inject) = auto_store_with(
             &format!("auto-cache-faults-{beside:?}"),
@@ -15303,7 +15303,7 @@ fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
             if until_up && db.upkeep_outran() {
                 return;
             }
-            if beside == Scans {
+            if beside == ScansLittle {
                 assert_eq!(db.scan(b"", 1, kv(&mut |_, _| {})).unwrap(), 1);
             }
             reads(&r, &keys, &inject, 640, &mut at, 3);
@@ -15321,7 +15321,7 @@ fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
             turn(&mut db, turns, true);
         }
         let c = db.zpage_counts();
-        if matches!(beside, Writes | WritesInside) {
+        if matches!(beside, Writes | WritesInside | ScansLittle) {
             assert!(db.upkeep_outran(), "{what}: given up in {turns}: {c:?}");
             assert_eq!((c.phase, c.sel_builds), (1, 0), "{what}: {c:?}");
             assert_eq!(db.stats().upkeep_abandons_unscanned, 1, "{what}");

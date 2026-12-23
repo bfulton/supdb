@@ -1225,7 +1225,9 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
 /// it no more, and nothing is filed until a scan, which takes them back and
 /// reads every write. Each of the rule's terms alone keeps them: the wait
 /// with no read, as a burst's before its scans; the wait with a scan after
-/// it; and a read with a wait short of the building.
+/// it that walked as much as the wait would build; and a read with a wait
+/// short of the building. A scan of a few entries pays back a block's
+/// worth, and the forms go.
 #[test]
 fn forms_nobody_scans_stand_down_until_a_scan() {
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1234,6 +1236,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         Writer,
         NoRead,
         Scanned,
+        ScannedLittle,
         Short,
     }
     for case in [
@@ -1241,6 +1244,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         Case::Writer,
         Case::NoRead,
         Case::Scanned,
+        Case::ScannedLittle,
         Case::Short,
     ] {
         let d = scratch(&format!("unscanned-{case:?}"));
@@ -1290,10 +1294,10 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         let built = u64::from(keys).div_ceil(64) * 4_000;
         // An hour's wait passes any share of the writer's time; a wait short
         // of the building does not reach the rule's first term.
-        db.add_upkeep_wait(if case == Case::Short {
-            built / 2
-        } else {
-            3_600_000_000_000
+        db.add_upkeep_wait(match case {
+            Case::Short => built / 2,
+            Case::Scanned => built,
+            _ => 3_600_000_000_000,
         });
         match case {
             Case::Handle | Case::Short => {
@@ -1305,13 +1309,17 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
             Case::NoRead => {}
             Case::Scanned => {
                 assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+                assert!(whole(&r) == model);
+            }
+            Case::ScannedLittle => {
+                assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
                 assert_eq!(r.scan(&key(7), 5, kv(&mut |_, _| {})).unwrap(), 5);
             }
         }
         let gave0 = db.stats().upkeep_abandons;
         write(&mut db, &mut model, 2, b"c");
         db.settle().unwrap();
-        let down = matches!(case, Case::Handle | Case::Writer);
+        let down = matches!(case, Case::Handle | Case::Writer | Case::ScannedLittle);
         assert_eq!(
             db.stats().upkeep_abandons_unscanned,
             u64::from(down),
@@ -1342,6 +1350,110 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         assert!(whole(&r) == model && whole(&db) == model, "{case:?}: after");
         drop(r);
         drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A batch the writer files itself, where its commit does not sync, is a
+/// wait for the filing as the thread's is: with a point reader and no scan
+/// the forms are given up, and the commits after file nothing.
+#[test]
+fn the_writers_own_filing_counts_toward_standing_down() {
+    let d = scratch("unscanned-own-filing");
+    let mut db = Db::create(
+        &d,
+        Options {
+            upkeep: supdb::Upkeep::Background(1),
+            sync: supdb::SyncPolicy::EveryN(1_000_000),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let keys = 20_000u32;
+    let key = |i: u32| format!("k{:08}", i % keys).into_bytes();
+    for i in 0..keys {
+        db.put(&key(i), b"a");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    let mut n = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, keys);
+    // Each batch a key in twenty, through far more commits than the
+    // filing of a store's worth takes.
+    let mut at = 0u32;
+    let mut commits = 0;
+    while !db.upkeep_outran() && commits < 2_000 {
+        for _ in 0..1_000 {
+            at += 7;
+            db.put(&key(at), b"b");
+        }
+        db.commit().unwrap();
+        commits += 1;
+        assert_eq!(r.read_all(&key(at), vf(&mut |_| {})).unwrap(), 1);
+        // The store stays near its scan by the count of writes alone.
+        if at / 7 > keys {
+            break;
+        }
+    }
+    db.settle().unwrap();
+    assert!(
+        db.stats().upkeep_abandons_unscanned == 1 && db.upkeep_outran(),
+        "given up within {commits} commits"
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Forms given up leave an idle store asleep whatever serves its point
+/// reads: the thread that asks the raw files back is collected under every
+/// policy, not the controller's alone.
+#[test]
+fn a_store_sleeps_again_after_its_forms_are_given_up() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let _trims = trim_lock();
+    for zpages in [
+        supdb::ZPages::Auto,
+        supdb::ZPages::Off,
+        supdb::ZPages::Always,
+    ] {
+        let what = format!("{zpages:?}");
+        let (d, mut db, h) = store_at_rest(
+            &format!("idle-given-up-{zpages:?}"),
+            Options {
+                zpages,
+                upkeep: supdb::Upkeep::Background(1),
+                forms_trim_bytes: 1,
+                ..common::options()
+            },
+        );
+        db.put(&1u32.to_be_bytes(), b"b");
+        db.commit().unwrap();
+        let mut n = 0u32;
+        db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+        assert!(n >= 20_000);
+        db.put(&2u32.to_be_bytes(), b"b");
+        db.commit().unwrap();
+        db.add_upkeep_wait(3_600_000_000_000);
+        assert_eq!(h.read_all(&7u32.to_be_bytes(), vf(&mut |_| {})).unwrap(), 1);
+        db.put(&3u32.to_be_bytes(), b"b");
+        db.commit().unwrap();
+        wait_for(&format!("{what}: the refill's look"), || {
+            db.zpage_counts().refills == 1
+        });
+        let sleeps = |h: &Reader| {
+            let c = idle(h);
+            c.sleeps + c.clock_sleeps
+        };
+        let seen = sleeps(&h);
+        wait_past(&format!("{what}: asleep after it"), seen, || sleeps(&h));
+        drop(h);
+        db.close().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 }

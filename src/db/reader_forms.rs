@@ -496,11 +496,11 @@ impl Reader {
         self.drop_blocks_for(why);
         self.shared.cache_seen.store(0, AtomicOrdering::Relaxed);
         let stride = self.opts.forms_trim_bytes;
+        self.shared
+            .room_given
+            .fetch_add(bytes as u64, AtomicOrdering::Relaxed);
         if stride > 0 && bytes >= stride {
             start_trimmer(&self.shared, &self.opts);
-            self.shared
-                .room_given
-                .fetch_add(bytes as u64, AtomicOrdering::Relaxed);
             self.shared
                 .trim_waiting
                 .fetch_add(bytes, AtomicOrdering::Relaxed);
@@ -1607,6 +1607,28 @@ impl Reader {
                 }
             }
         }
+    }
+
+    /// The blocks a scan of `seen` entries walked, counted toward what the
+    /// forms save (`Unscanned`): kept by the handle and added to the
+    /// store's count `WALKED_SAID` at a time, the writer's at its commit.
+    /// `seen` may carry `WALK_CUT`, which the walk's going on is left to
+    /// drop.
+    #[inline(always)]
+    pub(super) fn note_walked(&self, seen: usize) {
+        let n = self.walked.get() + ((seen & !WALK_CUT) / CACHE_BLOCK) as u64 + 1;
+        self.walked.set(n);
+        if n >= WALKED_SAID {
+            self.say_walked();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn say_walked(&self) {
+        self.shared
+            .blocks_walked
+            .fetch_add(self.walked.take(), AtomicOrdering::Relaxed);
     }
 
     /// A scan said to the regimes that follow scans, as the block path

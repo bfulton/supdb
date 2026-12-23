@@ -73,9 +73,10 @@
 //! (see the bullet on the model's error), and a form bought against that
 //! word is left by E3 or by a trial. Refaults the store's own block cache
 //! makes are the exception: while its copies keep the records out and are on
-//! the way to standing down ([`Input::displaced`]), and while the records
-//! come back into the room they leave ([`Input::refilling`]), the term is
-//! off and no rent is paid, since the room answers them and a form does not.
+//! the way to standing down ([`Input::displaced`]) nothing is bought, and
+//! while the records come back into the room they leave
+//! ([`Input::refilling`]) the term is off and the rent forgiven, since the
+//! room answers them and a form does not.
 //!
 //! The caller steps once per [`CENSUS_INTERVAL`]. The rings that hold a
 //! window of history are sized for that cadence; a caller that steps faster
@@ -1105,13 +1106,14 @@ pub struct Input {
     /// supersedes. The selector as shipped reads nothing of it.
     pub rewriting: bool,
     /// The interval's refaults are of records the block cache's copies keep
-    /// out, and the forms are on the way to standing down for it. No evidence
-    /// is taken of the interval, the rent paid up to it is forgiven, and its
-    /// refaults are no pressure.
+    /// out, and the forms are on the way to standing down for it. Rent is
+    /// paid as ever and nothing is bought: given up, their room answers the
+    /// faults ([`Input::refilling`]); kept, the rent stands.
     pub displaced: bool,
     /// The interval's refaults are records coming back into the room of
-    /// forms given up: read as [`Input::displaced`]'s are, and a model that
-    /// reads the store to fit in that room is believed at its first
+    /// forms given up. No evidence is taken of the interval, the rent paid
+    /// up to it is forgiven, and its refaults are no pressure; and a model
+    /// that reads the store to fit in that room is believed at its first
     /// reading, since the readings that suspected were of the forms' room.
     pub refilling: bool,
 }
@@ -1496,8 +1498,7 @@ pub struct ZSelect {
     /// Records have come back into the room of forms given up
     /// ([`Input::refilling`]) since the model was last read.
     regained: bool,
-    /// The last step whose refaults were the block cache's doing
-    /// ([`Input::displaced`], [`Input::refilling`]).
+    /// The last step whose refaults were a refill ([`Input::refilling`]).
     refilled: Option<Duration>,
     last_switch: Option<Duration>,
     /// Whether the first build is bought at SUSPECT on the model's
@@ -1816,7 +1817,7 @@ impl ZSelect {
                 .ops
                 .saturating_add(input.census.scans.ops)
                 >= MIN_EVIDENCE_OPS;
-        if input.displaced || input.refilling {
+        if input.refilling {
             self.refilled = Some(now);
             self.excess = 0.0;
         }
@@ -2038,8 +2039,8 @@ impl ZSelect {
     }
 
     /// The pressure term: the group's refaults are above the threshold at the
-    /// latest reading, and the second it was taken over held none of the
-    /// block cache's making ([`Input::displaced`], [`Input::refilling`]).
+    /// latest reading, and the second it was taken over held no refill
+    /// ([`Input::refilling`]).
     fn pressure(&self) -> bool {
         let refilled = self
             .refilled
@@ -2230,7 +2231,7 @@ impl ZSelect {
         }
         let ev = self.evidence(&input.census, now);
         self.accumulate(&ev, now);
-        if self.build_clause(now, &ev) {
+        if !input.displaced && self.build_clause(now, &ev) {
             self.phase = Phase::Building;
             self.build_started = now;
             self.vanished = 0;

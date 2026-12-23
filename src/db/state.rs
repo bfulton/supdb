@@ -1339,6 +1339,9 @@ pub(super) struct Shared {
     /// whether it has been made and the records are to be asked back into
     /// its room (`Maint::z_refill_look`).
     pub(super) room_given: AtomicU64,
+    /// The blocks the store's scans have walked by the block path
+    /// (`Reader::note_walked`): what the forms' upkeep is weighed against.
+    pub(super) blocks_walked: AtomicU64,
     /// Nanoseconds the reads have waited on faults the block cache's own
     /// bytes made (`Maint::z_faults_are_the_caches`).
     pub(super) fault_ns: AtomicU64,
