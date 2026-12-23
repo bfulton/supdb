@@ -78,6 +78,12 @@ the open, and refuses a newer one by its version.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store opened under
   `KeyCheck::AtFirstRead`, where it read as absent.
+- A batch of more than one memtable addresses is refused at its `commit`, where
+  it panicked. One whose keys pass what a segment's key section holds is sealed
+  in several segments, where the store acknowledged it and then took no other
+  commit.
+- A scan or a seal over 4 GiB of unsealed keys answers an error, where it
+  panicked.
 
 ## 0.1.0 (2026-12-03)
 

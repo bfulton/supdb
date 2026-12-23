@@ -376,6 +376,18 @@ commit named with it, which `git fetch origin
   `1701c3f`, and a point read counts 24 instructions more
   (`release/findings/unsafe.md` at `07dec03b`). Done when the update pairs
   level and the read counts no more, with ThreadSanitizer green.
+- **A large value in a shared table made whole at its install.** A value over
+  half a block is laid past the blocks made ahead
+  (`ByteArena::reserve_shared_large`), which cover the table's cap, so one such
+  value ends the table with the rest of its blocks unused. In a table of 64 MiB
+  made ahead, one value of 3 MiB left room for none of 20,000 puts of 1,000
+  bytes; a table not made ahead took them all. Done when a large value costs a
+  table made ahead no more than its own bytes.
+- **The bytes an overwrite in place keeps for a rollback.** Under
+  `put_in_place` with no frames, `Undo` keeps a key's old bytes at each
+  overwrite of a batch, where the first is all a rollback needs, and the
+  commit's bound charges such a put 4 bytes. Done when a batch keeps the first
+  copy of a key alone, or its bound counts every copy.
 
 ### Performance past memory
 
