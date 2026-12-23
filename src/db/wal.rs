@@ -4104,8 +4104,10 @@ pub(super) struct LooseRun {
     pub(super) failed: Option<std::io::Error>,
     /// The word of the run's writer's helper, which syncs the file too: a
     /// failure only its own sync was told, as Linux tells a failed flush of
-    /// the device, is the answer of the sync that covers the run. Read here,
-    /// the writer gone to the seal's thread and the helper at a sync still.
+    /// the device, is the answer of the sync that covers the run, where it
+    /// is stored as that sync returns. Read here, the writer gone to the
+    /// seal's thread and the helper at a sync still, which is not waited
+    /// for (`AlignedWriter::synced_all`).
     pub(super) helper: Option<std::sync::Arc<HelperShared>>,
 }
 

@@ -6970,6 +6970,7 @@ fn a_run_gives_up_no_block_a_sync_has_not_covered() {
 /// unsynced, and long before it syncs: with no sync of the run made, all
 /// but its last blocks are given up and read from the file.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_run_gives_its_blocks_up_behind_their_writeback() {
     let key = |i: u32| format!("key-{i:06}").into_bytes();
     let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
@@ -6978,7 +6979,13 @@ fn a_run_gives_its_blocks_up_behind_their_writeback() {
         ("explicit", SyncPolicy::Explicit),
     ] {
         let d = scratch(&format!("dur-run-back-{tag}"));
-        let mut db = Db::create(&d, sr_opts(policy, base())).unwrap();
+        // On a filesystem that waits for no range the helper syncs the file,
+        // and says a range was waited for.
+        let fault = std::sync::Arc::new(HelperFault::default());
+        fault.answer_ranges(true);
+        let mut opts = sr_opts(policy, base());
+        opts.segment.helper_fault = Some(fault);
+        let mut db = Db::create(&d, opts).unwrap();
         let mut n = 0;
         let mut commit = |db: &mut Db, keys: u32| {
             for i in n..n + keys {
