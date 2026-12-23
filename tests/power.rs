@@ -2158,9 +2158,17 @@ fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
 
 /// A seal over more partitions than it holds files open for syncs the
 /// pieces it closes on the way as it does the rest: once it is settled a
-/// power cut that leaves only what a sync covered takes none of them.
+/// power cut that leaves only what a sync covered takes none of them. And
+/// a failed sync of one it closed on the way is answered, and named by no
+/// manifest: the store opens past the cut to every commit all the same.
 #[test]
 fn a_seal_across_many_partitions_syncs_every_piece() {
+    a_seal_across_many_partitions(false);
+    a_seal_across_many_partitions(true);
+}
+
+fn a_seal_across_many_partitions(fails: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     const N: usize = 16_000;
     let d = scratch("seal-many");
     let opts = |l0_trigger| Options {
@@ -2185,10 +2193,23 @@ fn a_seal_across_many_partitions_syncs_every_piece() {
         db.put(&key(i), b"over");
     }
     db.commit().unwrap();
-    db.seal().unwrap();
-    db.settle().unwrap();
-    let pieces = db.levels().1;
-    assert!(pieces > 130, "premise: a seal of {pieces} pieces");
+    let synced = std::sync::Arc::new(AtomicU64::new(0));
+    let n = synced.clone();
+    s.fault(Box::new(move |w, p| {
+        let first = w == "fsync" && named(p, "pcs-") && n.fetch_add(1, SeqCst) == 0;
+        (first && fails).then_some(libc::EIO)
+    }));
+    let sealed = db.seal().and_then(|()| db.settle());
+    if fails {
+        let e = sealed.expect_err("a seal over a piece's failed sync");
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+        assert_eq!(synced.load(SeqCst), 1, "no piece synced past the failure");
+    } else {
+        sealed.unwrap();
+        let pieces = db.levels().1;
+        assert!(pieces > 130, "premise: a seal of {pieces} pieces");
+        assert_eq!(synced.load(SeqCst), pieces as u64, "a sync a piece");
+    }
     db.crash();
     s.restore(Mode::Drop);
     let db = Db::open(&d, opts(1000)).unwrap();
