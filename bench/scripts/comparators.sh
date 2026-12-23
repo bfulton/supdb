@@ -118,16 +118,18 @@ t=$(sh scripts/target.sh) || exit 2
 # The tools at the quick ladder's rungs. db_bench: the options `bench
 # db-bench-flags` prints from the arm's own code,
 # the load in synced batches of a thousand, N point reads, and seeks with
-# 99 nexts each for the suite's scans of a hundred entries. The suite's
-# load waits for the compactions its flushes queued and fillseq does not,
-# so the tool's load is the faster by that wait. lmdb_bench: the suite's
+# 99 nexts each for the suite's scans of a hundred entries. The arm's load
+# ends in a flush and the wait for what it queued, so that its reads are of
+# files, and db_bench is told the same: without it every rung here is read
+# from the first memtable. It prints no time for its flush, which its store's
+# `LOG` holds and the table adds to its load. lmdb_bench: the suite's
 # map size and shapes, `MDB_APPEND` at its ordered load as the suite's,
 # in its own doc.
 for n in 10000 30000 100000 300000; do
   rm -rf "$out/tools/dbb"
   opts=$("$t/release/bench" db-bench-flags rocksdb-tuned "$n") || exit 2
   # shellcheck disable=SC2086 # a list of flags
-  if ! "$db_bench" --benchmarks=fillseq,readrandom,seekrandom --num="$n" --reads="$n" \
+  if ! "$db_bench" --benchmarks=fillseq,flush,waitforcompaction,readrandom,seekrandom --num="$n" --reads="$n" \
       --key_size=16 --value_size=100 --batch_size=1000 --sync=1 --seek_nexts=99 \
       $opts --threads=1 \
       --verify_checksum=0 --statistics=0 --histogram=0 --db="$out/tools/dbb" \
@@ -136,6 +138,7 @@ for n in 10000 30000 100000 300000; do
     tail -n 20 "$out/tools/rocksdb-$n.txt" >&2
     exit 2
   fi
+  grep EVENT_LOG "$out/tools/dbb/LOG" > "$out/tools/rocksdb-$n-events.txt" || exit 2
   rm -rf "$out/tools/lmdb" && mkdir -p "$out/tools/lmdb" || exit 2
   # `lmdb_map_gb`: three times the payload, at least 8 GB; 8 at every quick rung.
   if ! "$out/tools/lmdb_bench" "$out/tools/lmdb" "$n" 8 1000 100 > "$out/tools/lmdb-$n.txt" 2>&1; then
