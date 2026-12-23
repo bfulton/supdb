@@ -5250,11 +5250,7 @@ fn one_pass(
         // The lag store's files are still here where that store was built.
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let mut e = engines::open_sized(
-            arm,
-            dir,
-            &pass_sizing(plan, size, map_gb, plan.value_size as u64),
-        )?;
+        let mut e = engines::open_sized(arm, dir, &threads_sizing(plan, size, map_gb))?;
         load(e.as_mut(), size, plan, payload, Batch::flush, |i| i)?;
         release_freed_memory();
         let per_thread = plan.divided(size);
@@ -6090,6 +6086,17 @@ fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Si
         batch: plan.batch as u64,
         key: plan.keys.key_len() as u64,
         prefix: 0,
+        log_whole: false,
+    }
+}
+
+/// The sizing of the `threads` store: a pass's own, with FASTER's log whole
+/// from the open, since that store's load is not timed and the first touches
+/// of supdb's table are taken outside the clock too.
+fn threads_sizing(plan: &Plan, size: u64, map_gb: usize) -> engines::Sizing {
+    engines::Sizing {
+        log_whole: true,
+        ..pass_sizing(plan, size, map_gb, plan.value_size as u64)
     }
 }
 
@@ -9935,6 +9942,15 @@ pub fn full_top(mem_total_kb: u64, record: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// The store whose load no clock is on is the one FASTER's log stands
+    /// whole in: a timed load pays for its own pages, on both sides.
+    #[test]
+    fn only_the_threads_store_has_its_log_whole_from_the_open() {
+        let p = Plan::new(Scale::Quick, vec![], 10_000, 4);
+        assert!(threads_sizing(&p, 10_000, 1).log_whole);
+        assert!(!pass_sizing(&p, 10_000, 1, 100).log_whole);
+    }
+
     /// The watch's line says what the census says: each of the twelve
     /// lengths of the most bytes with its count, resident megabytes and
     /// idle blocks, the rest summed, and the resident total over every

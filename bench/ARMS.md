@@ -122,14 +122,21 @@ updates in place. Its promise is weaker than a buffered commit's and it has
 no stronger one to configure. A write is in the process's memory when it
 returns and reaches the device at a checkpoint, so a process that is killed
 loses what it wrote since, where a buffered arm's every commit is in the
-kernel. That is a guarantee of its own, `supdb-held` the engine's arm of
-it. It has no ordered scan and the arm does not reopen a store, so it runs
-no scan workload, no mix E and no recovery workload, and its row has no
-cell there. A load's window ends where the arm's guarantee is met,
-which for FASTER is a checkpoint of its log, written in whole pages of
-32 MiB. Read-modify-write in the `threads` workloads is FASTER's own single
-operation, supdb's a read and a put no other thread's write of the key
-comes between, and a read and then a write for every other arm.
+kernel. That is a guarantee of its own, `supdb-held` the engine's arm of it.
+It has no ordered scan and the arm does not reopen a store, so it runs no
+scan workload, no mix E and no recovery workload, and its row has no cell
+there. A load's window ends where the arm's guarantee is met, which for
+FASTER is a checkpoint of its log, written in whole pages of 32 MiB through
+`O_DIRECT`, with no flush asked of the device, where supdb's arm ends in an
+`fdatasync`. The checkpoint is FASTER's fold-over, which makes every record
+then in the log read-only: a key's first update after it is copied to the
+tail and its later ones are made in place. A store recovers from an index
+checkpoint and a log checkpoint of one version, so the index checkpointed at
+the open serves the first `sync`, which writes the log alone, and a later
+`sync` checkpoints both. Read-modify-write in the `threads` workloads is
+FASTER's own single operation, supdb's a read and a put no other thread's
+write of the key comes between, and a read and then a write for every other
+arm.
 
 A store larger than memory is what FASTER's log is made for -- its tail
 in memory, the rest read from the device with `O_DIRECT`, past the page
@@ -137,8 +144,8 @@ cache -- and it sizes its index and that tail at open and reads nothing
 of the group it runs in, so the pass tells it the bound beside the key
 count and it divides the bound as a user of it would
 (`engines::faster_sizes`): the index at its own benchmark's ratio rounded
-down, the 64 MiB page of overflow buckets it allocates at open, a quarter
-of the bound for the process, and the rest to the log in whole pages.
+down, the two 64 MiB pages of overflow buckets it allocates at open, an
+eighth of the bound for the process, and the rest to the log in whole pages.
 
 The store is not a crate. `scripts/faster.sh` fetches its sources at the
 commit `vendor/faster/PIN` names and installs the libraries they link, and
@@ -159,21 +166,25 @@ where `faster` is and in no other, the pair being what it is measured for.
 that covers them drops unwritten, kept for pricing.
 
 Its live table follows who writes it (`Options::share_on_write`, the
-engine's under this log): the one writer's, with the block cache, the
-upkeep thread and ordered ingest, until a thread's handle writes, and then
-one every handle writes at once with no lock between them, sized from the
+engine's under this log): the one writer's, with the block cache, the upkeep
+thread and ordered ingest, until a thread's handle writes, and then one
+every handle writes at once with no lock between them, sized from the
 store's keys as FASTER's log is, until the handles have gone and the writer
 has left it. So in the `threads` workloads its threads write through their
 own handles, as FASTER's sessions do, and in every other workload it is the
-arm it was. The handles are claimed as handles that write, where the
-threads are given them and outside every clock (`Db::writer`,
+arm it was. The handles are claimed as handles that write, where the threads
+are given them and outside every clock (`Db::writer`,
 `Engine::thread_writers`): the claim installs the shared table and makes it
-whole, its index and its arena populated, as FASTER's log and index stand
-from its open, so that a cell times its operations and not the first
-touches of a table made inside it. `supdb-heldnoshare` is that arm with the
-table the one writer's whoever writes, its threads taking the writer in
-turn; and `supdb-heldsharedbig` is the arm whose every table is shared,
-with what a shared table refuses turned off for the store's life.
+whole, its index and its arena populated, so that a cell times its
+operations and not the first touches of a table made inside it. FASTER's
+store for those workloads is opened with its log allocated and zeroed whole
+(`Sizing::log_whole`, FASTER's own `pre_allocate_log`), for the same reason:
+left to itself it takes each 32 MiB page as its tail comes near, on the
+thread that moves it. Everywhere else its log grows inside the clock of the
+load that fills it, as supdb's table does. `supdb-heldnoshare` is that arm
+with the table the one writer's whoever writes, its threads taking the
+writer in turn; and `supdb-heldsharedbig` is the arm whose every table is
+shared, with what a shared table refuses turned off for the store's life.
 `supdb-heldhandle` makes the arm's own updates a write at a time through
 such a handle, with no batch behind a commit, which is the one isolation
 level FASTER has, and never leaves the shared table. All three are for

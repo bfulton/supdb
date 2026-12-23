@@ -28,16 +28,21 @@
 //   it returns, so the caller's buffer is filled when it returns.
 // - Durability is CPR's, as FASTER runs it: an index checkpoint once, on
 //   the store as opened (`fkv_checkpoint_index`, before anything is
-//   timed), and at each `sync` a hybrid-log checkpoint (`fkv_checkpoint`,
-//   FASTER's fold-over), returning when it is on the device. Recovery
-//   takes the index checkpoint and replays the log from it, so the
-//   log-only checkpoint is a durability point on its own; a full one at
-//   every sync would also rewrite the index, which FASTER does not ask.
+//   timed), and at the first `sync` a hybrid-log checkpoint
+//   (`fkv_checkpoint`, FASTER's fold-over), returning when FASTER's writes
+//   of it are done. Recovery takes an index and a log checkpoint of one
+//   version, and each checkpoint of the log moves the version on, so the
+//   index taken at the open serves the first log checkpoint alone: a later
+//   `sync` takes a full checkpoint, index and log. FASTER writes with
+//   `O_DIRECT` and asks the device for no flush, so what a drive holds in
+//   a volatile cache is its own.
 
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "core/faster.h"
 #include "device/file_system_disk.h"
@@ -220,7 +225,16 @@ class RmwContext : public IAsyncContext {
   int* found_;
 };
 
-typedef FasterKv<Key, Value, disk_t> store_t;
+/// The store, and the checkpoints a recovery of it would name.
+class store_t : public FasterKv<Key, Value, disk_t> {
+ public:
+  using FasterKv<Key, Value, disk_t>::FasterKv;
+  /// Whether the index checkpoint is of the version the next checkpoint of
+  /// the log takes, so that one of the log alone recovers with it.
+  bool index_fresh = false;
+  Guid index_token;
+  Guid log_token;
+};
 
 static constexpr uint64_t kRefreshInterval = 64;
 static constexpr uint64_t kCompletePendingInterval = 1600;
@@ -235,6 +249,9 @@ static inline void tick(store_t* s) {
   }
 }
 
+/// FASTER's checkpoint callbacks carry no context, so one checkpoint runs at
+/// a time whatever the stores.
+static std::mutex g_checkpoint;
 static std::atomic<int> g_index_done{ 0 };
 static std::atomic<int> g_log_done{ 0 };
 static void index_cb(Status result) { g_index_done.store(result == Status::Ok ? 1 : -1); }
@@ -246,13 +263,18 @@ extern "C" {
 /// buckets (a power of two), `log_bytes` of the hybrid log in memory (a
 /// multiple of the log's page size) and `mutable_fraction` of those pages
 /// updated in place, the rest read-only and copied to the tail on update.
-/// Null on failure.
+/// With `pre_allocate` every page of the log in memory is allocated and
+/// zeroed here (FASTER's own setting); without, the first two are, and each
+/// later one by the thread whose write moves the tail on to the page before
+/// it. Null on failure.
 void* fkv_open(const char* dir, uint64_t table_size, uint64_t log_bytes,
-               double mutable_fraction) {
+               double mutable_fraction, int pre_allocate) {
   try {
     std::string path{ dir };
     if (path.empty() || path.back() != '/') path.push_back('/');
-    return new store_t{ table_size, log_bytes, path, mutable_fraction };
+    return new store_t{ table_size, log_bytes, path, mutable_fraction,
+                        FASTER::core::DEFAULT_READ_CACHE_CONFIG,
+                        FASTER::core::DEFAULT_HLOG_COMPACTION_CONFIG, pre_allocate != 0 };
   } catch (...) {
     return nullptr;
   }
@@ -268,17 +290,23 @@ void fkv_stop_session(void* h) {
   s->StopSession();
 }
 
-/// 0, or -1 if FASTER refused the write.
+/// 0, or -1 if FASTER refused the write, at once or where it went pending.
 int fkv_upsert(void* h, const uint8_t* key, const uint8_t* value) {
   auto* s = static_cast<store_t*>(h);
   UpsertContext ctx{ key, value };
+  static thread_local Status pending;
+  pending = Status::Pending;
   auto cb = [](IAsyncContext* ctxt, Status result) {
     CallbackContext<UpsertContext> context{ ctxt };
+    pending = result;
   };
   Status r = s->Upsert(ctx, cb, ++tl_serial);
-  if (r == Status::Pending) s->CompletePending(true);
+  if (r == Status::Pending) {
+    s->CompletePending(true);
+    r = pending;
+  }
   tick(s);
-  return (r == Status::Ok || r == Status::Pending) ? 0 : -1;
+  return r == Status::Ok ? 0 : -1;
 }
 
 /// The value's bytes into `out` (kValue of them): 1, 0 if the key is not
@@ -314,44 +342,81 @@ int fkv_read(void* h, const uint8_t* key, uint8_t* out) {
 int fkv_rmw(void* h, const uint8_t* key, const uint8_t* value, uint8_t* out) {
   auto* s = static_cast<store_t*>(h);
   static thread_local int found;
+  static thread_local Status pending;
   found = -1;
+  pending = Status::Pending;
   RmwContext ctx{ key, value, out, &found };
   auto cb = [](IAsyncContext* ctxt, Status result) {
     CallbackContext<RmwContext> context{ ctxt };
+    pending = result;
   };
   Status r = s->Rmw(ctx, cb, ++tl_serial);
-  if (r == Status::Pending) s->CompletePending(true);
+  if (r == Status::Pending) {
+    s->CompletePending(true);
+    r = pending;
+  }
   tick(s);
-  return (r == Status::Ok || r == Status::Pending) ? found : -1;
+  return r == Status::Ok ? found : -1;
+}
+
+/// Waits for the checkpoint `s` has begun: its log, and its index where
+/// `with_index`. 0 once each is written, -1 if either failed.
+static int checkpointed(store_t* s, bool with_log, bool with_index) {
+  while ((with_log && g_log_done.load() == 0) || (with_index && g_index_done.load() == 0)) {
+    s->CompletePending(false);
+    s->Refresh();
+  }
+  s->CompletePending(true);
+  bool ok = (!with_log || g_log_done.load() == 1) && (!with_index || g_index_done.load() == 1);
+  return ok ? 0 : -1;
 }
 
 /// An index checkpoint, waited for: once, on the store as opened.
 int fkv_checkpoint_index(void* h) {
   auto* s = static_cast<store_t*>(h);
+  std::lock_guard<std::mutex> one{ g_checkpoint };
   g_index_done.store(0);
-  Guid token;
-  if (!s->CheckpointIndex(index_cb, token)) return -1;
-  while (g_index_done.load() == 0) {
-    s->CompletePending(false);
-    s->Refresh();
-  }
-  s->CompletePending(true);
-  return g_index_done.load() == 1 ? 0 : -1;
+  if (!s->CheckpointIndex(index_cb, s->index_token)) return -1;
+  if (checkpointed(s, false, true) != 0) return -1;
+  s->index_fresh = true;
+  return 0;
 }
 
-/// A hybrid-log checkpoint, waited for: 0 once it is on the device, -1 if
-/// FASTER would not start one or it failed.
+/// A checkpoint the store recovers to, waited for: of the log alone where
+/// the index's is fresh, else of both. 0 once FASTER has written it, -1 if
+/// it would not start one or one failed.
 int fkv_checkpoint(void* h) {
   auto* s = static_cast<store_t*>(h);
+  std::lock_guard<std::mutex> one{ g_checkpoint };
+  bool log_only = s->index_fresh;
+  s->index_fresh = false;
+  g_index_done.store(0);
   g_log_done.store(0);
-  Guid token;
-  if (!s->CheckpointHybridLog(log_cb, token)) return -1;
-  while (g_log_done.load() == 0) {
-    s->CompletePending(false);
-    s->Refresh();
+  if (log_only) {
+    if (!s->CheckpointHybridLog(log_cb, s->log_token)) return -1;
+  } else {
+    if (!s->Checkpoint(index_cb, log_cb, s->log_token)) return -1;
+    s->index_token = s->log_token;
   }
-  s->CompletePending(true);
-  return g_log_done.load() == 1 ? 0 : -1;
+  return checkpointed(s, true, !log_only);
+}
+
+/// The tokens of the last checkpoint `fkv_checkpoint` took, as text of 37
+/// bytes each, the index's and the log's.
+void fkv_tokens(void* h, char* index, char* log) {
+  auto* s = static_cast<store_t*>(h);
+  std::memcpy(index, s->index_token.ToString().c_str(), 37);
+  std::memcpy(log, s->log_token.ToString().c_str(), 37);
+}
+
+/// A store just opened over a closed one's directory, recovered to the
+/// checkpoint those tokens name, before a session is begun on it: 0, or
+/// FASTER's status.
+int fkv_recover(void* h, const char* index, const char* log) {
+  auto* s = static_cast<store_t*>(h);
+  uint32_t version;
+  std::vector<Guid> sessions;
+  return static_cast<int>(s->Recover(Guid::Parse(index), Guid::Parse(log), version, sessions));
 }
 
 }  // extern "C"

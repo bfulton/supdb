@@ -166,11 +166,12 @@ reader that answered from another store would post a rate like any other. An
 engine's background threads are its own: the count is of threads reading.
 
 `threads` runs on a store loaded fresh for it, each thread's updates
-committed a hundred at a time. It is FASTER's own benchmark, so an in-core
-row runs it for the arms of FASTER's guarantee, and `--passes
-mixes-threaded` for every arm. A read-modify-write is atomic where the
-engine has one, as supdb and FASTER have (`Reader::rmw`, `Rmw`); elsewhere it
-is a get and a put.
+committed a hundred at a time. Its mixes are those of FASTER's own
+benchmark, which takes no checkpoint between its load and its run where this
+store is synced first, so an in-core row runs it for the arms of FASTER's
+guarantee, and `--passes mixes-threaded` for every arm. A read-modify-write
+is atomic where the engine has one, as supdb and FASTER have (`Reader::rmw`,
+`Rmw`); elsewhere it is a get and a put.
 
 ### Mixes
 

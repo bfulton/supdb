@@ -7222,8 +7222,9 @@ impl Engine for Supdb {
         // its handle as a shared one does, and its handles are claimed as
         // handles that write (`Db::writer`): the first claim installs the
         // shared table (`Options::share_on_write`), here, where the
-        // threads are given their handles, as FASTER's log stands from its
-        // open. A refused write still commits and writes again
+        // threads are given their handles, outside the clock, as FASTER's
+        // log is allocated whole at its store's open (`Sizing::log_whole`).
+        // A refused write still commits and writes again
         // (`SupdbSharedWriter::freeze`): a table that fills is frozen so.
         let shared = self.shared || db.shares();
         let mut readers = Vec::with_capacity(n);
@@ -8903,6 +8904,13 @@ pub struct Sizing {
     /// is chosen for it (`multimap_form`): RocksDB opens with a fixed
     /// prefix extractor of that length and prefix Bloom filters.
     pub prefix: u64,
+    /// Whether FASTER's log is to stand whole in memory from the open, every
+    /// page allocated and zeroed there (its own `pre_allocate_log`): said of
+    /// the `threads` store, whose load is not timed, so that no pass over it
+    /// pays for a page's first touch, as supdb's shared table is populated
+    /// outside its clock (`Engine::thread_writers`). A store whose load is
+    /// timed takes its pages as the log grows, inside the load's clock.
+    pub log_whole: bool,
 }
 
 impl Sizing {
@@ -8940,32 +8948,6 @@ fn sized<T>(s: &Sizing, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// FASTER's sizes for a store of `keys` keys: its hash index's buckets, the
-/// bytes of its log held in memory, and the fraction of those pages it
-/// updates in place, the rest read-only and copied to the tail on update.
-///
-/// In core, what its own benchmark does (`cc/benchmark-dir/benchmark.cc`):
-/// half as many 64-byte buckets as keys, rounded up to the power of two the
-/// index requires, and a log four times the records' bytes, so the whole
-/// store is in memory and in its mutable region, at the default fraction of
-/// 0.9 -- which needs four read-only pages of 32 MiB beside the mutable
-/// ones, so a log of at least 1 GiB.
-///
-/// Under a bound, the division a user of it would make, since FASTER
-/// allocates both at open, reads its log's files with `O_DIRECT` and so has
-/// no page cache to lean on, and is killed past the bound: the index at the
-/// same ratio rounded down instead, so it never takes the half of a bound a
-/// rounding up gives it at ten million keys (512 MiB); the page of overflow
-/// buckets the index allocates and zeroes at open, 2^20 of them at 64 bytes
-/// (`MallocFixedPageSize`), 64 MiB whatever the keys; a quarter of the bound
-/// left for the process around it; and the rest to the log, in whole pages,
-/// at the default fraction or less, to keep the four read-only pages the
-/// log needs. The quarter is measured, not chosen: sized with an eighth and
-/// no overflow page, the arm was killed seven seconds into its load at ten
-/// million keys under 1 GiB, and the probe's own process held 1,034-1,066
-/// MiB through the same load where the index and the log were 896
-/// (`POINT_OPS_BOUND`). A bound too small for that is refused rather than
-/// sized into a store that cannot hold its own minimum.
 /// A shared arm's shape beside `supdb-heldshared`'s
 /// (`Supdb::create_held_shared`): its table sized as FASTER's log,
 /// `supdb-heldsharedbig`, and that with its index sized from its cap,
@@ -9016,6 +8998,31 @@ fn shared_table_bytes() -> usize {
     (keys * record * 2) as usize
 }
 
+/// FASTER's sizes for a store of `keys` keys: its hash index's buckets, the
+/// bytes of its log held in memory, and the fraction of those pages it
+/// updates in place, the rest read-only and copied to the tail on update.
+///
+/// In core, what its own benchmark does (`cc/benchmark-dir/benchmark.cc`):
+/// half as many 64-byte buckets as keys, rounded up to the power of two the
+/// index requires, and a log four times the records' bytes, so the whole
+/// store is in memory, and in its mutable region until a checkpoint makes
+/// what is there read-only, at the default fraction of 0.9 -- which needs
+/// four read-only pages of 32 MiB beside the mutable ones, so a log of at
+/// least 1 GiB.
+///
+/// Under a bound, the division a user of it would make, since FASTER fixes
+/// both sizes at open and its log fills to its size, reads its log's files
+/// with `O_DIRECT` and so has no page cache to lean on, and is killed past
+/// the bound: the index at the same ratio rounded down instead, so it never
+/// takes the half of a bound a rounding up gives it at ten million keys
+/// (512 MiB); the two pages of overflow buckets the index allocates and
+/// zeroes at open, 2^20 of them at 64 bytes each (`MallocFixedPageSize`,
+/// whose first allocation adds the page after it), 128 MiB whatever the
+/// keys; an eighth of the bound left for the process around it; and the
+/// rest to the log, in whole pages, at the default fraction or less, to
+/// keep the four read-only pages the log needs. A bound too small for that
+/// is refused rather than sized into a store that cannot hold its own
+/// minimum.
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
     const BUCKET: u64 = 64;
     const PAGE: u64 = 32 << 20;
@@ -9036,9 +9043,9 @@ pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
     } else {
         half.next_power_of_two() / 2
     };
-    const OVERFLOW_PAGE: u64 = (1 << 20) * BUCKET;
+    const OVERFLOW_PAGES: u64 = 2 * (1 << 20) * BUCKET;
     let left = bound
-        .checked_sub(table * BUCKET + OVERFLOW_PAGE + bound / 4)
+        .checked_sub(table * BUCKET + OVERFLOW_PAGES + bound / 8)
         .ok_or_else(|| format!("a bound of {bound} bytes leaves FASTER no log beside its index"))?;
     let pages = left / PAGE;
     // At least two mutable pages beside the read-only ones.
@@ -9064,6 +9071,7 @@ mod faster_ffi {
             table_size: u64,
             log_bytes: u64,
             mutable_fraction: f64,
+            pre_allocate: c_int,
         ) -> *mut c_void;
         pub fn fkv_close(h: *mut c_void);
         pub fn fkv_start_session(h: *mut c_void);
@@ -9073,6 +9081,10 @@ mod faster_ffi {
         pub fn fkv_rmw(h: *mut c_void, key: *const u8, value: *const u8, out: *mut u8) -> c_int;
         pub fn fkv_checkpoint(h: *mut c_void) -> c_int;
         pub fn fkv_checkpoint_index(h: *mut c_void) -> c_int;
+        #[cfg(test)]
+        pub fn fkv_tokens(h: *mut c_void, index: *mut c_char, log: *mut c_char);
+        #[cfg(test)]
+        pub fn fkv_recover(h: *mut c_void, index: *const c_char, log: *const c_char) -> c_int;
     }
 }
 
@@ -9088,8 +9100,9 @@ mod faster_ffi {
 /// it more, so it sits in neither the durable group nor the buffered one,
 /// whose every commit is in the kernel. Its durability point is a
 /// checkpoint, as CPR runs it: the index checkpointed once on the store as
-/// opened, outside every timed window, and the hybrid log at each `sync`
-/// (waited for), which is where the buffered arms reach the device too.
+/// opened, outside every timed window, the hybrid log at the first `sync`
+/// (waited for), and both at a later one, since a recovery takes the two of
+/// one version. That is where the buffered arms reach the device too.
 /// The log goes to the device by FASTER's own direct, asynchronous writes,
 /// in whole pages of 32 MiB, so a load's window, which ends at `sync`,
 /// carries one such write at the least. It has no ordered scan, so it runs
@@ -9102,7 +9115,9 @@ mod faster_ffi {
 /// Sized as FASTER's own benchmark sizes it: a hash index of half the
 /// store's keys in buckets, rounded up to a power of two, and the hybrid
 /// log's memory at four times the store's records, so every rung the
-/// in-memory scales run stays in memory and updates in place.
+/// in-memory scales run stays in memory. A `sync` is a fold-over checkpoint,
+/// which makes every record then in the log read-only: the first update of
+/// a key after it is a copy to the tail, and the later ones are in place.
 #[cfg(faster)]
 pub struct Faster {
     h: FasterHandle,
@@ -9153,7 +9168,8 @@ impl Faster {
         let (table, log, mutable) = faster_sizes(keys, sizing().bound)?;
         let dir =
             std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        let h = unsafe { faster_ffi::fkv_open(dir.as_ptr(), table, log, mutable) };
+        let whole = sizing().log_whole as std::os::raw::c_int;
+        let h = unsafe { faster_ffi::fkv_open(dir.as_ptr(), table, log, mutable, whole) };
         if h.is_null() {
             return Err(format!(
                 "FASTER would not open a store at {}",
@@ -12467,19 +12483,19 @@ mod tests {
             faster_sizes(10_000_000, None).unwrap(),
             (8_388_608, 6 << 30, 0.9)
         );
-        // Under a bound: the index rounded down, its overflow page, a quarter
-        // left, and the rest in whole pages with exactly four read-only ones
+        // Under a bound: the index rounded down, its two overflow pages, an
+        // eighth left, and the rest in whole pages with exactly four read-only ones
         // where the default fraction would leave fewer, as FASTER counts them.
         for (keys, bound, table, pages) in [
-            (10_000_000u64, 1024 * MIB, 4_194_304u64, 14u64),
-            (10_000_000, 1280 * MIB, 4_194_304, 20),
-            (3_000_000, 1024 * MIB, 1_048_576, 20),
-            (1_000_000, 4096 * MIB, 262_144, 93),
-            (10_000_000, 768 * MIB, 4_194_304, 8),
+            (10_000_000u64, 1024 * MIB, 4_194_304u64, 16u64),
+            (10_000_000, 1280 * MIB, 4_194_304, 23),
+            (3_000_000, 1024 * MIB, 1_048_576, 22),
+            (1_000_000, 4096 * MIB, 262_144, 107),
+            (10_000_000, 768 * MIB, 4_194_304, 9),
         ] {
             let (t, log, f) = faster_sizes(keys, Some(bound)).unwrap();
             assert_eq!((t, log), (table, pages * 32 * MIB), "{keys} under {bound}");
-            assert!(t * 64 + 64 * MIB + log + bound / 4 <= bound);
+            assert!(t * 64 + 128 * MIB + log + bound / 8 <= bound);
             let mutable = (f * pages as f64) as u64;
             assert!(
                 mutable >= 2 && pages - mutable >= 4,
@@ -12494,6 +12510,99 @@ mod tests {
         // A bound with no room for six pages beside the index is refused.
         assert!(faster_sizes(10_000_000, Some(400 * MIB)).is_err());
         assert!(faster_sizes(1_000_000, Some(200 * MIB)).is_err());
+    }
+
+    /// The minor faults of this thread.
+    #[cfg(faster)]
+    fn faults() -> i64 {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) }, 0);
+        u.ru_minflt
+    }
+
+    #[cfg(faster)]
+    fn sixteen(i: u64) -> [u8; 16] {
+        format!("{i:016}").into_bytes().try_into().unwrap()
+    }
+
+    /// Every `sync` of the FASTER arm is a point its store recovers to: the
+    /// first, whose log checkpoint goes with the index's of the open, and a
+    /// later one, which checkpoints both. The store closed and opened again
+    /// is given each checkpoint's tokens and answers with that sync's
+    /// values.
+    #[cfg(faster)]
+    #[test]
+    fn a_faster_store_recovers_to_each_of_its_syncs() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-fasterrec-{}", std::process::id()));
+        let n = 5_000u64;
+        for syncs in 1..=3u8 {
+            let _ = std::fs::remove_dir_all(&root);
+            let mut e = Faster::create(&root).unwrap();
+            for round in 1..=syncs {
+                for i in 0..n {
+                    e.write_batch(&[(&sixteen(i), &[round; FASTER_VALUE])])
+                        .unwrap();
+                }
+                e.sync().unwrap();
+            }
+            let (mut index, mut log) = ([0 as std::os::raw::c_char; 37], [0; 37]);
+            unsafe { faster_ffi::fkv_tokens(e.h.0, index.as_mut_ptr(), log.as_mut_ptr()) };
+            drop(e);
+            let (table, bytes, mutable) = faster_sizes(1 << 20, None).unwrap();
+            let dir = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
+            unsafe {
+                let h = faster_ffi::fkv_open(dir.as_ptr(), table, bytes, mutable, 0);
+                assert!(!h.is_null());
+                assert_eq!(
+                    faster_ffi::fkv_recover(h, index.as_ptr(), log.as_ptr()),
+                    0,
+                    "{syncs} syncs: FASTER refused its own checkpoint"
+                );
+                faster_ffi::fkv_start_session(h);
+                let mut out = [0u8; FASTER_VALUE];
+                for i in 0..n {
+                    let k = sixteen(i);
+                    assert_eq!(faster_ffi::fkv_read(h, k.as_ptr(), out.as_mut_ptr()), 1);
+                    assert_eq!(out, [syncs; FASTER_VALUE], "key {i} after {syncs} syncs");
+                }
+                faster_ffi::fkv_stop_session(h);
+                faster_ffi::fkv_close(h);
+            }
+            assert_eq!(index == log, syncs > 1, "the index with a later sync's log");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A FASTER store told to stand whole takes no page of its log in a
+    /// write after its open, and one not told takes them as its tail moves:
+    /// a page of 32 MiB is 8,192 first touches of the writer's.
+    #[cfg(faster)]
+    #[test]
+    fn a_faster_log_told_to_stand_whole_takes_no_page_after_its_open() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-fasterlog-{}", std::process::id()));
+        for whole in [true, false] {
+            let _ = std::fs::remove_dir_all(&root);
+            let sizing = Sizing {
+                keys: 600_000,
+                log_whole: whole,
+                ..Sizing::map(1)
+            };
+            let mut e = sized(&sizing, || Faster::create(&root)).unwrap();
+            // The index's buckets touched by a first pass over the keys.
+            let mut written = 0u64;
+            let before = faults();
+            for i in 0..600_000u64 {
+                e.write_batch(&[(&sixteen(i), &[1; FASTER_VALUE])]).unwrap();
+                written += 136;
+            }
+            let took = faults() - before;
+            assert!(written > 2 * (32 << 20), "past the two pages of an open");
+            assert_eq!(took < 8192, whole, "{took} faults, whole: {whole}");
+            drop(e);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
