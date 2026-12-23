@@ -580,3 +580,4 @@ tests/data/cost-entries.txt	Reader::seals_at_landing_hold	0	1	a test seam (testi
 tests/data/couplings.txt	src/db.rs cipher test	106	108	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs crypt test	57	59	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs vault::tests test	39	40	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs cipher code	32	33	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)

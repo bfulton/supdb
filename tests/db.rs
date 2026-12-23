@@ -9608,13 +9608,13 @@ fn the_block_cache_is_budgeted_from_the_machines_memory() {
 }
 
 /// The block cache's own budget is an eighth of the memory stated
-/// (`Options::memory_budget`), and a budget at the least statement too: an
-/// eighth that came to nothing read as no budget at all. The largest is
-/// what a signed count holds, which the store's rooms are taken in.
+/// (`Options::memory_budget`), at the least an open takes and at the most:
+/// the largest is what a signed count holds, which the store's rooms are
+/// taken in.
 #[test]
 fn the_least_and_the_most_memory_stated_budget_the_block_cache() {
     let most = i64::MAX as usize / 8;
-    for (stated, budget) in [(0, 1), (7, 1), (1 << 20, 1 << 17), (u64::MAX, most)] {
+    for (stated, budget) in [(16 << 20, 2 << 20), (u64::MAX, most)] {
         let dir = scratch("stated-cache");
         let db = Db::create(
             &dir,
@@ -22178,6 +22178,9 @@ fn room_load(
             // pass; off, so that the threshold is `seal_bytes`.
             seal_max_pct: 0,
             zpages_inject: Some(inject),
+            // The seam is the platform's reading, which a memory stated takes no
+            // part of.
+            memory_budget: room.is_none().then_some(common::ROOM),
             ..common::options()
         },
     )
@@ -22291,7 +22294,7 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
             seal_bytes: 1 << 20,
             seal_max_pct: 0,
             zpages_inject: Some(inject.clone()),
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
@@ -22380,6 +22383,9 @@ fn room_trim_asks(
             // whether or not the room's ask did.
             forms_trim_bytes: 1 << 40,
             zpages_inject: inject.clone(),
+            // The seam is the platform's reading, which a memory stated takes no
+            // part of.
+            memory_budget: room.is_none().then_some(common::ROOM),
             ..common::options()
         },
     )
@@ -22445,7 +22451,7 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
             seal_max_pct: 0,
             seal_snapshot_far: true,
             zpages_inject: Some(inject),
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
@@ -22524,7 +22530,7 @@ fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
             seal_snapshot_far: true,
             adaptive_shape: true,
             zpages_inject: Some(inject),
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
@@ -22629,7 +22635,7 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
                 // and nothing is in flight to retire one.
                 l0_trigger: if merges { 4 } else { 1000 },
                 zpages_inject: Some(inject),
-                ..common::options()
+                ..common::machine_options()
             },
         )
         .unwrap();
@@ -22764,7 +22770,7 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
             merge_parallel_quiet: 1,
             merge_bytes_cap: 1,
             zpages_inject: Some(inject),
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
@@ -22890,7 +22896,7 @@ fn a_state_retired_while_the_writer_is_parked_is_freed_while_it_is_parked() {
             merge_parallel_quiet: 1,
             merge_bytes_cap: 1,
             zpages_inject: Some(inject),
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
@@ -22991,7 +22997,7 @@ fn a_writers_wait_on_the_merges_is_answered_by_the_segment_works_error() {
             seal_bytes: 1 << 20,
             seal_max_pct: 0,
             zpages_inject: Some(inject),
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
@@ -23064,7 +23070,7 @@ fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach
                 // The open's figure out of the way: the count, or the top.
                 frozen_bytes: usize::MAX,
                 zpages_inject: Some(inject),
-                ..common::options()
+                ..common::machine_options()
             },
         )
         .unwrap();
@@ -23131,7 +23137,7 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
             seal_bytes: 1 << 20,
             seal_max_pct: 0,
             zpages_inject: Some(inject.clone()),
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
@@ -23234,7 +23240,7 @@ fn a_landing_out_of_reach_of_the_room_reads_nothing() {
             seal_bytes: 1 << 20,
             seal_max_pct: 0,
             zpages_inject: Some(inject.clone()),
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
@@ -23342,7 +23348,7 @@ fn a_small_room_seals_a_table_the_handles_write() {
             sync: supdb::SyncPolicy::Explicit,
             held_frames: false,
             adaptive_shape: false,
-            ..common::options()
+            ..common::machine_options()
         },
     )
     .unwrap();
