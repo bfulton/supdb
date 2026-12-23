@@ -3308,6 +3308,41 @@ fn another_threads_read_of_a_key_an_rmw_writes_over_waits_for_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A value a read-modify-write is too long to write over in place is put
+/// beside the old one: no overwrite is counted, and another thread's read
+/// made while the closure runs waits for nothing and reads the new value
+/// whole, as the closure is given the old one.
+#[test]
+fn a_long_value_an_rmw_replaces_is_put_beside_the_old_one() {
+    let _w = Watchdog::arm("a read beside a long value's rmw waited on it");
+    let d = scratch("rmw-beside");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let (r, other) = (db.reader().unwrap(), db.reader().unwrap());
+    // Held, so that an overwrite in place would wait for good.
+    db.reader().unwrap().hold_rewrites(true);
+    for len in [257, 1000] {
+        let key = [b"long-", &(len as u32).to_be_bytes()[..]].concat();
+        let (first, second) = (vec![b'a'; len], vec![b'b'; len]);
+        assert!(r.put(&key, &first).unwrap());
+        let mut given = Vec::new();
+        assert!(r
+            .rmw(&key, &second, |v| {
+                given.push(v.to_vec());
+                let (reads, key) = (db.reader().unwrap(), &key);
+                let read = std::thread::scope(|s| {
+                    s.spawn(move || handle_values(&reads, key)).join().unwrap()
+                });
+                assert_eq!(read, vec![second.clone()], "{len} bytes");
+            })
+            .unwrap());
+        assert_eq!(r.rewrites_made(), 0, "{len} bytes in place");
+        assert_eq!(given, vec![first], "{len} bytes: the value replaced");
+        assert_eq!(handle_values(&other, &key), vec![second], "{len} bytes");
+    }
+    drop((r, other, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A handle past the reader table's first 256 slots writes the shared
 /// table as any handle does: its slot's count of shared writes is in the
 /// chunk the table made beside its slot (`Grown::reach`).
