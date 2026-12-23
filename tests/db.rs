@@ -478,6 +478,75 @@ fn a_cursors_page_is_bounded_by_its_bytes() {
     assert_eq!(small, 1024 * 8, "the small ones' page");
 }
 
+/// A page ends at the first key past its bytes, so the keys a store's mean
+/// says nothing of are not copied ahead: large values before many small ones,
+/// which bring the mean to a few bytes, then a key whose values alone pass
+/// the page and are one page's. What a page had no room for is walked again
+/// by the next, which is asked for as many keys as the last one held.
+#[test]
+fn a_cursors_page_ends_at_the_key_that_fills_it() {
+    const PAGE: usize = 1 << 20;
+    let big = vec![b'v'; 128 << 10];
+    let mut db = Db::create(&scratch("cursorfull"), common::options()).unwrap();
+    for i in 0..64u32 {
+        db.append(&ckey(i), &big);
+    }
+    for _ in 0..12 {
+        db.append(b"d", &big);
+    }
+    for i in 0..60_000u32 {
+        db.append(format!("e{i:06}").as_bytes(), b"s");
+    }
+    db.commit().unwrap();
+    for at in ["the live table", "a segment"] {
+        let want = scan_all(&db, b"", usize::MAX);
+        for limit in [usize::MAX, 40, 65] {
+            let want: Vec<_> = {
+                let mut keys = 0;
+                let mut last: Option<&[u8]> = None;
+                want.iter()
+                    .take_while(|(k, _)| {
+                        keys += usize::from(last != Some(k));
+                        last = Some(k);
+                        keys <= limit
+                    })
+                    .collect()
+            };
+            let mut c = db.cursor(b"", limit);
+            let (mut n, mut most, mut whole) = (0, 0, 0);
+            while let Some((k, v)) = c.next_value().unwrap() {
+                assert!(
+                    (k, v) == (&want[n].0[..], &want[n].1[..]),
+                    "{at}: value {n}"
+                );
+                n += 1;
+                if k == b"d" {
+                    whole = whole.max(c.page_bytes());
+                } else {
+                    most = most.max(c.page_bytes());
+                }
+            }
+            assert_eq!(n, want.len(), "{at}, {limit} keys");
+            assert!(
+                most > PAGE / 2 && most <= PAGE + PAGE / 8 + 16,
+                "{at}: a page of {most} bytes"
+            );
+            if limit > 64 {
+                assert!(
+                    whole > 12 * big.len(),
+                    "{at}: a key's values are one page's"
+                );
+            }
+            // The first page is asked for the most keys one takes, by the
+            // small ones' mean, and those after it for about what they hold.
+            let again = c.walked() - limit.min(60_065);
+            assert!(again <= 1024 + 64, "{at}: {again} keys walked twice");
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+}
+
 /// A cursor hands over what the scan hands its callback, value for value,
 /// in every shape a store is read in -- the live table alone, segments with
 /// the table over them, several values a key, deletes, the empty key and a
@@ -6397,6 +6466,18 @@ fn a_long_range_gives_up_the_random_advice_and_a_short_one_keeps_it() {
             "a prefix of one key asked for readahead"
         );
     }
+    // A cursor, whose limit says no more of what its caller will take.
+    let mut c = db.cursor(b"", usize::MAX);
+    c.next_value().unwrap().unwrap();
+    assert!(
+        db.advice_random(),
+        "a cursor's first page asked for readahead"
+    );
+    while c.next_value().unwrap().is_some() {}
+    assert!(
+        !db.advice_random(),
+        "a cursor walked to its end asked for none"
+    );
 }
 
 /// The span a scan's readahead is asked from counts the values a segment

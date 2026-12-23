@@ -3126,7 +3126,7 @@ impl Reader {
             entered: Some(entered),
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
-            span: limit,
+            walked: 0,
             page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
