@@ -20612,6 +20612,45 @@ fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same over a run with no frame of the log beside it: the open's table
+/// is empty, and begins behind the run.
+#[test]
+fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run_alone() {
+    let d = scratch("dur-in-place-run-alone");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        wal_hold_bytes: 0,
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"m", b"of-a-run");
+    db.commit().unwrap();
+    assert!(db.runs_unsynced().0.is_some(), "premise: a run");
+    db.sync().unwrap();
+    db.crash();
+    assert!(
+        open_run(&d),
+        "premise: the run's file is the open's to take"
+    );
+    let mut db = Db::open(&d, opts).unwrap();
+    db.put(b"d", b"in-place");
+    db.commit().unwrap();
+    let before = whole(&db);
+    assert_eq!(before.len(), 2, "premise: the run and the log");
+    db.put(b"d", b"XXXXXXXX");
+    assert!(db.puts_in_place() > 0, "premise: overwritten in place");
+    db.rollback().unwrap();
+    assert_eq!(whole(&db), before, "the rollback");
+    db.put(b"d", b"after---");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A table made again from a log that does not reach the last commit --
 /// here the live log file gone from under the store -- is no table: the
 /// drop fails, the failure is kept, and nothing commits until a reopen.

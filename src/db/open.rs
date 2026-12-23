@@ -2092,6 +2092,11 @@ impl Db {
         // after. The builder ahead of the reader found it missing, reading
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
+        // A table the replay laid nothing in begins where the walk ended:
+        // numbers a run holds and no frame does are behind it.
+        if mem.is_empty() {
+            mem.from.store(from, AtomicOrdering::Relaxed);
+        }
         // Where the table is to be made again from the log
         // (`Db::remake_live`) and the numbers of a run stand among what the
         // replay laid into it, it is sealed as well: the log alone does not
