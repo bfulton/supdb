@@ -93,6 +93,8 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
             let bad = wrong(&r, KEYS);
             passes.fetch_add(1, SeqCst);
             if last || !bad.is_empty() {
+                // No pass comes after this one: the hold ends.
+                passes.store(u64::MAX, SeqCst);
                 return bad;
             }
         })
@@ -105,13 +107,16 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
             if w == "fsync" && a_segment(p) {
                 let from = passes.load(SeqCst);
                 common::wait_for("the reader's passes", || {
-                    passes.load(SeqCst) >= from + PASSES
+                    passes.load(SeqCst) >= from.saturating_add(PASSES)
                 });
                 held.fetch_add(1, SeqCst);
             }
         })
     });
     let told = db.flush();
+    // A flush answered before the fsync has failed, as it is at an early
+    // landing, is read past the failure all the same.
+    common::wait_for("the pages lost", || s.evicted() > 0);
     stop.store(true, SeqCst);
     let bad = t.join().unwrap();
     assert_eq!(
@@ -120,14 +125,13 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
         "premise: the runs closed on the writer"
     );
     assert!(held.load(SeqCst) > 0, "premise: the fsync was held");
-    assert!(s.evicted() > 0, "premise: a failed sync lost pages");
-    assert!(told.is_err(), "the flush over a failed fsync answered Ok");
     assert!(
         bad.is_empty(),
         "{} wrong, the first {:?}",
         bad.len(),
         bad[0]
     );
+    assert!(told.is_err(), "the flush over a failed fsync answered Ok");
     drop(db);
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
