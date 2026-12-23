@@ -777,7 +777,7 @@ impl Plan {
     /// unbounded.
     pub fn store_to_bound(&self, size: u64) -> Option<f64> {
         let bound = self.bound_bytes()?;
-        Some(size as f64 * (KEY_SIZE + self.value_size) as f64 / bound as f64)
+        Some(size as f64 * (self.keys.key_len() + self.value_size) as f64 / bound as f64)
     }
 
     /// The plan a pass at `size` keys runs under: this one, but where the
@@ -2499,20 +2499,11 @@ pub fn run(
     let mut banked = true;
     for &size in &rungs {
         // Refuse a rung that cannot fit before starting it, rather than
-        // dying part way through. A pass rebuilds its store and the store is
-        // removed after, so the peak is one arm's records plus what its
-        // compaction holds while rewriting them. Three times, measured
-        // rather than guessed: 3.12x at 300k keys and 3.09x at a million,
-        // sampled while the pass ran. It is the small rungs that set that
-        // ratio -- at a hundred million the same measurement read about
-        // 1.9x, because a seal of fixed size amortises over more keys -- so
-        // this is conservative for the expensive rungs and exact for the
-        // cheap ones. If it refuses a rung you believe fits, the message
-        // names both numbers. The host carrying these runs reached 967 of
-        // 994 GB used, and a rung that dies on ENOSPC costs every hour it
-        // had already spent. A rung the ledger holds whole runs nothing
-        // and is not refused.
-        let need = size * (plan.keys.key_len() + plan.value_size) as u64 * 3;
+        // dying part way through: a rung that dies on a full disk costs
+        // every hour it had already spent. If it refuses a rung you believe
+        // fits, the message names both numbers. A rung the ledger holds
+        // whole runs nothing and is not refused.
+        let need = disk_need(plan, size);
         if todo.iter().any(|(sz, _, _)| *sz == size) {
             if let Some(free) = free_bytes(root) {
                 if free < need {
@@ -5494,7 +5485,7 @@ fn one_pass(
         // both its quantities are read from `/proc` -- the files removed
         // and still held (`held_deleted_bytes`) and the anonymous bytes --
         // and read zero elsewhere, a hold that held nothing.
-        if passes.lag && plan.bound.is_none() && cfg!(target_os = "linux") {
+        if holds_a_snapshot(plan) {
             snapshot_held = snapshot_hold(e.as_mut(), arm, dir, size, &km, plan, payload)?;
         }
         drop(e);
@@ -10424,6 +10415,27 @@ fn resident_bytes() -> Option<u64> {
     Some(pages * u64::try_from(page).ok()?)
 }
 
+/// The disk a pass at `size` keys may hold at once: one arm's store with
+/// what its engine keeps while it rewrites itself, a multiple of the
+/// records, beside `DISK_FIXED` for the logs and files whose size is not
+/// the store's. The held rewrite (`snapshot_hold`), which leaves the store
+/// its snapshot keeps beside the new one, takes the larger multiple.
+/// Both multiples are read off sampled runs of the default arms.
+fn disk_need(plan: &Plan, size: u64) -> u64 {
+    let records = size * (plan.keys.key_len() + plan.value_size) as u64;
+    let times = if holds_a_snapshot(plan) { 7 } else { 3 };
+    records * times + DISK_FIXED
+}
+
+const DISK_FIXED: u64 = 128 << 20;
+
+/// Whether the plan's passes end in the rewrite under a held snapshot: in
+/// core alone, on the store the sweep leaves, and on Linux alone, where a
+/// deleted file still open is counted.
+fn holds_a_snapshot(plan: &Plan) -> bool {
+    plan.passes.lag && plan.bound.is_none() && cfg!(target_os = "linux")
+}
+
 /// Free bytes on the filesystem holding `dir`, or None if it cannot be read.
 fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
@@ -11860,6 +11872,36 @@ mod tests {
             assert_eq!(resident(f), 0, "{} kept pages past the drop", f.display());
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The room a rung is asked for follows what its passes stand on the
+    /// disk at once: a rewrite under a held snapshot keeps the old store
+    /// beside the new one, and a small store's logs are not in proportion.
+    #[test]
+    fn a_rungs_disk_need_follows_its_passes() {
+        let mut plan = Plan::new(Scale::Full, vec![], 1_000_000, 4);
+        assert!(plan.passes.lag && plan.bound.is_none());
+        let held = if cfg!(target_os = "linux") { 7 } else { 3 };
+        assert_eq!(
+            disk_need(&plan, 1_000_000),
+            116_000_000 * held + (128 << 20)
+        );
+        plan.keys = KeyShape::Long;
+        assert_eq!(
+            disk_need(&plan, 1_000_000),
+            164_000_000 * held + (128 << 20)
+        );
+        plan.keys = KeyShape::Numbered;
+        let mut without = plan.clone();
+        without.passes.lag = false;
+        assert_eq!(disk_need(&without, 10_000), 1_160_000 * 3 + (128 << 20));
+        plan.bound = Some(
+            serde_json::from_str(
+                r#"{"group":"/nonexistent","parent":"/nonexistent","limit":1073741824}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(disk_need(&plan, 10_000), 1_160_000 * 3 + (128 << 20));
     }
 
     /// The recovery check counts the tail of batches a store does not hold
@@ -13354,6 +13396,12 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(p.at_rung(3_000_000).ops_div, 10);
+        // The ratio is of the plan's own records, whatever its keys' length.
+        let ids = p.store_to_bound(30_000_000).unwrap();
+        p.keys = KeyShape::Long;
+        let long = p.store_to_bound(30_000_000).unwrap();
+        p.keys = KeyShape::Numbered;
+        assert!((long / ids - 164.0 / 116.0).abs() < 1e-9, "{long} {ids}");
         assert_eq!(p.at_rung(10_000_000).ops_div, 11);
         assert!(
             !p.at_rung(10_000_000).ratio_div,

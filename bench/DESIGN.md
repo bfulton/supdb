@@ -475,8 +475,11 @@ kept for the row. The floors are taken again at every sitting, and the row
 records where each began (`Row::resumptions`), since a resume cannot make two
 sittings one host.
 
-One store stands at a time, so a run's peak on disk is one arm's store. A rung
-the filesystem cannot hold is refused before it starts.
+One arm's store stands at a time, but for a cold open's copy of it, so a run's
+peak on disk is one store and what its engine keeps while it is rewritten,
+under a held snapshot above all. A rung whose peak the filesystem cannot hold
+is refused before it starts: three times the rung's records, or seven where
+the held rewrite runs, and 128 MiB for logs.
 
 ### Choosing between two arms
 
