@@ -5311,6 +5311,46 @@ fn a_check_that_stops_running_in_ci_is_seen() {
     assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
 }
 
+/// The gate's ranges of the fuzz go through one function of check.sh
+/// (`fuzz_seeds`), which is red where the test it names did not run: libtest
+/// answers 0 to a filter that matches nothing.
+#[test]
+fn a_fuzz_range_that_ran_no_test_is_red() {
+    let sh = std::fs::read_to_string(root().join("scripts/check.sh")).expect("check.sh reads");
+    let code: Vec<&str> = sh.lines().filter(|l| !l.trim().starts_with('#')).collect();
+    let at = code.iter().position(|l| l.starts_with("fuzz_seeds() {"));
+    let at = at.expect("check.sh has no fuzz_seeds");
+    let end = at + code[at..].iter().position(|l| *l == "}").expect("its end");
+    let fuzz = |l: &&&str| l.contains("--test fuzz") || l.contains(" fuzz_range -- ");
+    let outside = code[..at].iter().chain(&code[end..]).filter(fuzz).count();
+    assert_eq!(outside, 0, "a range of the fuzz past fuzz_seeds");
+    let dir = std::env::temp_dir().join(format!("supdb-next-fuzz-seeds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let ran = |said: &str| {
+        let cargo = dir.join("cargo");
+        std::fs::write(&cargo, format!("#!/bin/sh\ncat <<'E'\n{said}\nE\n")).expect("cargo");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&cargo, mode).expect("its mode");
+        let path = std::env::var("PATH").expect("a PATH");
+        let run = format!(
+            "{}\nfuzz_seeds fuzz_range cipher ZFUZZ_FROM=0",
+            code[at..=end].join("\n")
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-euc", &run])
+            .env("PATH", format!("{}:{path}", dir.display()))
+            .output();
+        out.expect("sh runs").status.success()
+    };
+    let (one, none) = (
+        ran("running 1 test\ntest fuzz_range ... ok"),
+        ran("running 0 tests\n\ntest result: ok. 0 passed; 0 failed"),
+    );
+    std::fs::remove_dir_all(&dir).expect("the directory removed");
+    assert!(one, "a range that ran is red");
+    assert!(!none, "a range that ran nothing is green");
+}
+
 // ---------------------------------------------------------------------------
 // The seal's tokens (`CLAUDE.md`, *The door and the wall*). The compiler refuses a whole
 // borrow outside its reader because only that reader can make the token the

@@ -295,7 +295,7 @@
 #            mechanism fired; a failing range's seeds, switches, commit, log
 #            and stores are kept under target/fuzz and the group is red. Not
 #            in the default set: it runs for as long as it is given.
-#            .github/workflows/fuzz.yml runs it on a schedule, a job a set
+#            .github/workflows/fuzz.yml runs it after a merge and by hand, a job a set
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -410,14 +410,31 @@ targets_but() { # name...
     esac
   done
 }
+# A range of the differential fuzz: the test, the build's features (or
+# nothing), then the switches and the seeds as `env` takes them. The range is
+# held to having run, since a test renamed is a run of none, which is green.
+fuzz_seeds() { # test features [NAME=VALUE...]
+  t=$1 features=$2
+  shift 2
+  out=$(env "$@" cargo test --profile checked ${features:+--features "$features"} \
+    --test fuzz "$t" -- --exact 2>&1) || {
+    printf '%s\n' "$out"
+    exit 1
+  }
+  printf '%s\n' "$out"
+  printf '%s\n' "$out" | grep -q "^test $t \.\.\. ok" || {
+    echo "fuzz: the range $t did not run" >&2
+    exit 1
+  }
+}
 fuzz_ranges() {
   # The differential fuzz with handles that write, every seed's log
   # held with no frames: the live table goes to the shared one and
   # back many times a seed, the block cache on in every seed, and a
   # range that reached no flip, or no close of a table by its scans,
   # fails.
-  ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-    cargo test --profile checked --test fuzz fuzz_range -- --exact
+  fuzz_seeds fuzz_range "" ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 \
+    ZFUZZ_TO=24
   # The differential fuzz with batches dropped: by a rollback, by a
   # commit whose log write fails, and by a commit of a batch with a
   # write refused for its size, under every sync policy, with the
@@ -425,9 +442,8 @@ fuzz_ranges() {
   # with a step of the segment work failed, answered and the stores
   # reopened. A range that dropped no batch out of a table, never came
   # one of the three ways, or failed no step of a kind, fails.
-  ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
-    ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-    cargo test --profile checked --test fuzz fuzz_range -- --exact
+  fuzz_seeds fuzz_range "" ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+    ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
   # The same, the store under a cipher: its sealed log and runs fail
   # and put back as a store in the clear does, each way counted. On
   # Linux, the one platform a store under a cipher is made on (its
@@ -437,17 +453,16 @@ fuzz_ranges() {
   # onefile groups' build, so that the gate builds the fuzz once more
   # and no more.
   if [ "$(uname -s)" = Linux ]; then
-    ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
-      ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-      cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+    fuzz_seeds fuzz_range cipher ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all \
+      ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
   fi
   # The differential fuzz with the `z` store's key sections checked as
   # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
   # at its open, with the block cache on and the options varied. A
   # range whose reopens left no segment on its checks, or returned
   # none to the plain mapping, fails.
-  ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-    cargo test --profile checked --test fuzz fuzz_range -- --exact
+  fuzz_seeds fuzz_range "" ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+    ZFUZZ_FROM=0 ZFUZZ_TO=24
 }
 supdev_tests() {
   # The developer command's tests (supdev/): its verbs against
@@ -517,10 +532,10 @@ for g in $groups; do
         --test db --test zpages
       SUPDB_TEST_ONEFILE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --test db --test onefile
-      ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
-      ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+      fuzz_seeds fuzz_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all \
+        ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
       ;;
     stride)
       say "stride"
@@ -531,14 +546,14 @@ for g in $groups; do
       # shellcheck disable=SC2046
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --lib $(targets_but)
-      ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
-      ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
-      ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
-      ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
+      fuzz_seeds fuzz_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 \
+        ZFUZZ_TO=24
+      fuzz_seeds concurrent_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=4
+      fuzz_seeds fuzz_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds concurrent_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
+        ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=4
       cipher_ran stride SUPDB_TEST_STRIDE=1
       ;;
     onefile)
@@ -571,17 +586,16 @@ for g in $groups; do
         echo "onefile: the fault binary's count of its stores in one file did not run" >&2
         exit 1
       }
-      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
-      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
-      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
-        ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
-      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_ZPAGES=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
-      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+      fuzz_seeds fuzz_range cipher TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds concurrent_range cipher TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=4
+      fuzz_seeds fuzz_range cipher TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 \
+        ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 \
+        ZFUZZ_ZPAGES=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 \
+        ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
       cipher_ran onefile "TMPDIR=$one_tmp SUPDB_TEST_ONEFILE=1"
       rm -rf "$one_tmp"
       ;;
