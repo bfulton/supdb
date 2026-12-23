@@ -27,6 +27,7 @@ usage:
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench cells [--runs DIR] [--scale quick|full|ooc] [--counts]
   bench cells --fixed|--encrypted ROW.json... [--counts]
+  bench cells --beside ROW.json MINE.json [--counts]
   bench readme [README.md] [--red|--print]
   bench machine
   bench stamp
@@ -414,7 +415,39 @@ fn rows_named(a: &Args) -> Result<Vec<(String, row::Row)>, String> {
     }
 }
 
+/// One row's cells beside another's, as far as the two machines moved them
+/// (`band`).
+fn cells_beside(a: &Args) -> Result<(), String> {
+    let rows = rows_named(a)?;
+    let [(ours, here), (theirs, there)] = &rows[..] else {
+        return Err(format!("--beside takes two rows, not {}", rows.len()));
+    };
+    let pairs = supdb_bench::band::beside(here, there);
+    if pairs.is_empty() {
+        return Err("the two rows share no cell".into());
+    }
+    println!(
+        "{ours} {}\n{theirs} {}",
+        here.file_name(),
+        there.file_name()
+    );
+    if here.sha != there.sha {
+        println!("of two commits, so what moved is not the machine's alone");
+    }
+    print!("{}", supdb_bench::band::render(&pairs, !a.has("--counts")));
+    Ok(())
+}
+
 fn cmd_cells(a: Args) -> i32 {
+    if a.has("--beside") {
+        return match cells_beside(&a) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("cells: {e}");
+                2
+            }
+        };
+    }
     if a.has("--fixed") || a.has("--encrypted") {
         let rows = match rows_named(&a) {
             Ok(r) => r,
@@ -531,7 +564,18 @@ fn cmd_readme(a: Args) -> i32 {
         }
         Ok(wrong) if wrong.is_empty() => {
             println!("readme: every figure and every comparator, here and in {}, is a passage the rows give", readme::METHOD);
-            0
+            match readme::notes(&text, dir) {
+                Ok(notes) => {
+                    for n in notes {
+                        println!("readme: note: {n}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("readme: {e}");
+                    1
+                }
+            }
         }
         Ok(wrong) => {
             for w in &wrong {
