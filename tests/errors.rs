@@ -299,6 +299,43 @@ fn value(db: &Db) -> Vec<u8> {
     v
 }
 
+/// A mistake in a call to a `SegmentWriter` is `Refused`, by each of its
+/// calls: no byte of a file is wrong for it.
+#[test]
+fn a_misuse_of_a_segment_writer_is_not_damage() {
+    let dir = scratch("segment-misuse");
+    let _ = std::fs::create_dir_all(&dir);
+    let make = |inline: usize| {
+        let mut w =
+            supdb::SegmentWriter::create(&dir.join("s.sup"), &supdb::SegmentOptions::default())
+                .unwrap();
+        w.set_inline_max(inline);
+        w
+    };
+    let refused = |r: supdb::Result<()>, words: &str| {
+        let e = r.expect_err(words);
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains(words), "{words}: {e}");
+    };
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let mut w = make(256);
+    refused(w.mark(), "a writer not set to mark");
+    refused(w.end(), "end without begin");
+    refused(w.begin(&long), "longer than 65,535");
+    refused(w.put_one(&long, b"v"), "longer than 65,535");
+    w.begin(b"b").unwrap();
+    refused(w.begin(b"c"), "begin while a key is open");
+    refused(w.put_one(b"c", b"v"), "begin while a key is open");
+    refused(w.mark(), "mark while a key is open");
+    w.end().unwrap();
+    refused(w.begin(b"a"), "strictly increasing");
+    refused(w.put_one(b"b", b"v"), "strictly increasing");
+    w.begin(b"c").unwrap();
+    refused(w.finish(1), "a key still open");
+    refused(make(0).mark(), "records-first");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A call the store does not take is `Refused` and a combination of options
 /// it does not make `Unsupported`, neither of them damage: a caller who acts
 /// on `Damaged` restores a backup, and nothing here is wrong with the store.
