@@ -139,6 +139,11 @@ mod model {
                     after(order);
                     r
                 }
+                pub(crate) fn fetch_or(&self, v: $t, order: Ordering) -> $t {
+                    let r = self.0.fetch_or(v, order);
+                    after(order);
+                    r
+                }
                 pub(crate) fn fetch_sub(&self, v: $t, order: Ordering) -> $t {
                     let r = self.0.fetch_sub(v, order);
                     after(order);
