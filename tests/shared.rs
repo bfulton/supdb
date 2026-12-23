@@ -566,11 +566,11 @@ fn a_freeze_settles_its_table_only_once_an_overwrite_in_flight_is_through() {
 /// A hold's microseconds past every test's end: one that is lifted.
 const HELD: u64 = 600_000_000;
 
-/// The writer's flush beside a write that is held: it has not returned
-/// while the write is, and does once `release` has let the write go. The
-/// freeze is seen to come to its wait for the writers first, by the grace's
-/// hold there; the sleep after it is for a flush that waits for nobody to
-/// return in, and one that waits is never failed by it.
+/// The writer's flush beside a write that is held: it comes to wait for the
+/// write, has not returned while the write is held, and does once `release`
+/// has let the write go. A flush that waits for nobody returns, which ends
+/// the wait for it to come to one. The grace's hold is what clears the word
+/// of a wait before this one.
 fn flush_waits_for(
     db: &mut Db,
     gate: supdb::Reader,
@@ -591,7 +591,10 @@ fn flush_waits_for(
                 gate.shared_grace_holding()
             });
             gate.release_shared_grace();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            wait_for(
+                "the freeze to wait for the write, or the flush to return",
+                || gate.shared_grace_waits() || back.load(SeqCst),
+            );
             assert!(!back.load(SeqCst), "the flush did not wait for {what}");
         });
         db.flush().unwrap();

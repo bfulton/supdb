@@ -2500,15 +2500,8 @@ impl Reader {
             .shared_writes_held
             .fetch_add(1, AtomicOrdering::AcqRel);
         let t = std::time::Instant::now();
-        while t.elapsed() < most
-            && self
-                .shared
-                .shared_write_hold_us
-                .load(AtomicOrdering::Acquire)
-                != 0
-        {
-            std::thread::sleep(std::time::Duration::from_millis(1).min(most));
-        }
+        let held = &self.shared.shared_write_hold_us;
+        hold_wait(|| t.elapsed() < most && held.load(AtomicOrdering::Acquire) != 0);
     }
 
     /// A test's: lifts `Db::hold_shared_writes` from the thread of a
@@ -2527,6 +2520,14 @@ impl Reader {
     #[doc(hidden)]
     pub fn shared_grace_holding(&self) -> bool {
         self.shared.shared_grace_hold.load(AtomicOrdering::Acquire) & 2 != 0
+    }
+
+    /// A test's: whether a freeze waits for a handle's write in flight, the
+    /// hold of `Db::hold_shared_grace` lifted since.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn shared_grace_waits(&self) -> bool {
+        self.shared.shared_grace_hold.load(AtomicOrdering::Acquire) & 64 != 0
     }
 
     /// A test's: lets a grace held at `Db::hold_shared_grace` go on, from

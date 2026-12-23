@@ -1998,7 +1998,7 @@ impl Db {
             while hold.load(AtomicOrdering::Acquire) & 1 != 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            hold.fetch_and(!2, AtomicOrdering::AcqRel);
+            hold.fetch_and(!(2 | 64), AtomicOrdering::AcqRel);
         }
         let rd = &self.shared.readers;
         rd.bump();
@@ -2013,6 +2013,9 @@ impl Db {
                 if spins < 64 {
                     std::hint::spin_loop();
                 } else {
+                    if spins == 64 {
+                        hold.fetch_or(64, AtomicOrdering::AcqRel);
+                    }
                     std::thread::yield_now();
                 }
             }

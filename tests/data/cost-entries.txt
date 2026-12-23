@@ -411,6 +411,7 @@ Reader::rewrite_holding	-	main #30-#33: a test seam or a counter: reads or sets 
 Reader::rewrites_made	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_closed_holding	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_grace_holding	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::shared_grace_waits	-	a test seam: reads whether a freeze waits for a handle's write in flight, at no key, entry, block or step of an operation
 Reader::shared_len_carried	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_writes_held	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::sharing_read	-	a test seam that reads whether the state a handle holds stands a shared table that may still be written, read by tests/share.rs, at no key, entry, block or step of an operation
