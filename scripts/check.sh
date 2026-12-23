@@ -45,11 +45,11 @@
 #            its child's verdict by stand-in children
 #   unit     the library's unit tests but its litmus tests, which wait
 #            for a race to show and take minutes: the `dev` tier
-#   test-sync, test-durable, test-rest, test-fuzz
-#            the test group in parts, each a CI job's worth: the sync and
-#            power-cut enumerations; the crash and store tests; every other
-#            target but the unit tests, one added included; and the fuzz's
-#            ranges
+#   test-sync, test-power, test-durable, test-rest, test-fuzz
+#            the test group in parts, each a CI job's worth: every sync
+#            failed in turn; the power cuts; the crash and store tests;
+#            every other target but the unit tests, one added included; and
+#            the fuzz's ranges
 #   unit-cipher
 #            the unit group's tests on the library built with its cipher,
 #            some of which only that build has
@@ -339,7 +339,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
-CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs perf=20m"
+CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
@@ -553,7 +553,11 @@ for g in $groups; do
       ;;
     test-sync)
       say "test-sync"
-      cargo test --profile checked --no-fail-fast --test everysync --test power
+      cargo test --profile checked --no-fail-fast --test everysync
+      ;;
+    test-power)
+      say "test-power"
+      cargo test --profile checked --no-fail-fast --test power
       ;;
     test-durable)
       say "test-durable"
@@ -1076,7 +1080,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac
