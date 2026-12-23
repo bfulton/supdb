@@ -123,38 +123,81 @@ fn what_dropped_handles_free_goes_back_every_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A close gives back what the process holds free, past a stride, and the
-/// next one too.
+/// A close gives back what its store freed, past a stride, and the next
+/// one too.
 #[test]
-fn a_close_gives_back_what_is_free() {
+fn a_close_gives_back_what_its_store_freed() {
     if !Db::trim_supported() {
         return;
     }
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    // The allocator's threshold for a mapping of its own raised past the
+    // keepers' two megabytes.
+    drop(dead_arena(MB));
     for round in 0..3 {
-        let dir = scratch("trims-close");
-        let db = Db::create(
-            &dir,
-            Options {
-                // No thread to give anything back before the close does.
-                upkeep: supdb::Upkeep::Inline,
-                publish_in_background: false,
-                ..common::options()
-            },
-        )
-        .unwrap();
-        let keeper = dead_arena(64 * MB);
+        let (dir, mut db) = closing_store();
+        let keys = 40_000;
+        written_twice(&mut db, keys);
+        Db::trim_now();
+        let base = beyond();
+        let (handles, keepers): (Vec<_>, Vec<_>) = built(&db, keys).into_iter().unzip();
+        drop(handles);
         let open = beyond();
-        assert!(open > 48 * MB, "premise: round {round}: {open}");
+        assert!(
+            open > base + 24 * MB,
+            "premise: round {round}: {base} -> {open}"
+        );
+        assert_eq!(db.stats().reader.forms_trims, 0, "premise: no trim before");
         drop(db);
         let closed = beyond();
         assert!(
-            closed + 40 * MB < open,
+            closed + 16 * MB < open,
             "round {round}: {open} before the close and {closed} after"
         );
-        drop(keeper);
+        drop(keepers);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A close leaves the program's own free memory where it is: giving it back
+/// takes the lock of every arena, for as long as the program's heap is
+/// large, for a store that held next to nothing.
+#[test]
+fn a_close_leaves_what_the_program_freed() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, mut db) = closing_store();
+    written_twice(&mut db, 100);
+    let keeper = dead_arena(64 * MB);
+    let open = beyond();
+    assert!(open > 48 * MB, "premise: {open}");
+    drop(db);
+    let closed = beyond();
+    assert!(
+        closed + 16 * MB > open,
+        "{open} before the close and {closed} after"
+    );
+    drop(keeper);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store with no thread to give anything back before its close does.
+fn closing_store() -> (std::path::PathBuf, Db) {
+    let dir = scratch("trims-close");
+    let db = Db::create(
+        &dir,
+        Options {
+            upkeep: supdb::Upkeep::Inline,
+            publish_in_background: false,
+            forms_trim_bytes: 4 * MB,
+            seal_bytes: 256 << 20,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    (dir, db)
 }
 
 /// Handles with the forms of a store of `keys` keys, each built on a thread

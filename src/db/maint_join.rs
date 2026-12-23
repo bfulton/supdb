@@ -927,6 +927,8 @@ impl Maint {
 /// it is `Db::crash`'s.
 impl Drop for Db {
     fn drop(&mut self) {
+        let left = self.shared.handles_freed.load(AtomicOrdering::Relaxed);
+        self.trim_at_close.own = self.shared.own_bytes(left + self.fs().cache_bytes.get());
         let _op = self.op();
         self.end_writes();
         // A test's holds on the seal thread, on the form's builder, on the

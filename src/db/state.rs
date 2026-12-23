@@ -1465,6 +1465,11 @@ pub(super) struct Shared {
     /// (`Reader::leave_forms`) since the segment work last looked at what
     /// is resident.
     pub(super) handles_freed: AtomicUsize,
+    /// The most the store has held in its caches since its last trim, with
+    /// what its handles freed, as the segment work's looks found it
+    /// (`Shared::own_bytes`): the most of the allocator's free memory that
+    /// is the store's own, and what its close trims by (`TrimAtClose`).
+    pub(super) own_most: AtomicUsize,
     /// The looks the thread made at the allocator, those that trimmed and
     /// those that found too little free to, and the time they took
     /// altogether, in nanoseconds.
@@ -1623,7 +1628,8 @@ pub(super) mod heap {
     /// Free chunks' resident pages, mostly; the stacks and the binary's data
     /// are a constant a difference of two readings absorbs, and an
     /// allocation not yet touched counts as in use and not as resident, so
-    /// the reading runs under the truth and never over it. None where either reading cannot be had.
+    /// the reading runs under the truth and never over it. None where either
+    /// reading cannot be had.
     /// The allocator's count walks every free chunk under its arena's lock.
     pub fn resident() -> Option<super::Resident> {
         let f = mallinfo2()?;
@@ -1853,6 +1859,9 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     if let Some(gave) = gave {
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
         shared
+            .own_most
+            .store(shared.cached_bytes(), AtomicOrdering::Relaxed);
+        shared
             .trim_returned
             .fetch_add(gave as u64, AtomicOrdering::Relaxed);
     }
@@ -1863,24 +1872,37 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
 }
 
 /// The trim of a store that closes, dropped after everything the store
-/// owned (`Db::_trim_at_close`), whose memory is the allocator's by then: the
+/// owned (`Db::trim_at_close`), whose memory is the allocator's by then: the
 /// free pages given back where they are a stride more than the last close
-/// left, a handle's still open keeping what it keeps.
-pub(super) struct TrimAtClose(pub(super) usize);
+/// left, a handle's still open keeping what it keeps. Only for a store that
+/// held a stride since its last trim (`own`): the look and the trim each
+/// take the lock of every arena in turn, and hold it for as long as what
+/// the whole program has free in it takes to walk.
+pub(super) struct TrimAtClose {
+    pub(super) stride: usize,
+    /// `Shared::own_bytes`, as the store began to close.
+    pub(super) own: usize,
+}
+
+impl TrimAtClose {
+    pub(super) fn new(stride: usize) -> TrimAtClose {
+        TrimAtClose { stride, own: 0 }
+    }
+}
 
 impl Drop for TrimAtClose {
     fn drop(&mut self) {
         static LEFT: AtomicUsize = AtomicUsize::new(0);
-        let (stride, left) = (self.0, LEFT.load(AtomicOrdering::Relaxed));
-        let due = |bytes: Option<usize>, left: usize| {
-            stride > 0 && bytes.is_some_and(|b| b >= left.saturating_add(stride))
-        };
-        if !due(heap::resident_anon(), 0) {
+        let stride = self.stride;
+        if stride == 0 || self.own < stride {
             return;
         }
-        let held = heap::resident_beyond_use();
-        let mut left = held.map_or(left, |h| h.min(left));
-        if due(held, left) {
+        let left = LEFT.load(AtomicOrdering::Relaxed);
+        let Some(held) = heap::resident_beyond_use() else {
+            return;
+        };
+        let mut left = left.min(held);
+        if held >= left.saturating_add(stride) {
             heap::trim();
             left = heap::resident_beyond_use().unwrap_or(left);
         }
@@ -2674,6 +2696,15 @@ impl Shared {
     /// look at what is resident before it sleeps, or to be woken to.
     pub(super) fn handles_freed_due(&self, stride: usize) -> bool {
         stride > 0 && self.handles_freed.load(AtomicOrdering::SeqCst) >= stride.div_ceil(2)
+    }
+
+    /// The most the store has held since its last trim, now counted in:
+    /// what the caches hold and `left`, what the handles that went freed.
+    pub(super) fn own_bytes(&self, left: usize) -> usize {
+        let now = self.cached_bytes() + left;
+        self.own_most
+            .fetch_max(now, AtomicOrdering::Relaxed)
+            .max(now)
     }
 
     /// What the caches hold, the writer's as its last pass saw it, and the

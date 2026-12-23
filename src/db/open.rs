@@ -741,6 +741,7 @@ impl Db {
                 trim_for_room: std::sync::atomic::AtomicBool::new(false),
                 trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
                 handles_freed: AtomicUsize::new(0),
+                own_most: AtomicUsize::new(0),
                 trim_looks: AtomicU64::new(0),
                 trim_ns: AtomicU64::new(0),
                 fit_swept: AtomicUsize::new(0),
@@ -845,7 +846,7 @@ impl Db {
             // the `Db` it returns.
             let wkey = unsafe { WriterKey::new() };
             let direct_inline = Db::direct_inline_of(&r.opts);
-            let trim_at_close = TrimAtClose(r.opts.forms_trim_bytes);
+            let trim_at_close = TrimAtClose::new(r.opts.forms_trim_bytes);
             let mut db = Db {
                 dir_held: vault::hold_dir(dir)?,
                 r,
@@ -868,7 +869,7 @@ impl Db {
                     ..Undo::default()
                 },
                 run_seed: None,
-                _trim_at_close: trim_at_close,
+                trim_at_close,
                 direct: None,
                 mem_handed: None,
                 read_mode: (0, 0, true),
@@ -2810,6 +2811,7 @@ impl Db {
             trim_for_room: std::sync::atomic::AtomicBool::new(false),
             trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
             handles_freed: AtomicUsize::new(0),
+            own_most: AtomicUsize::new(0),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -2909,7 +2911,7 @@ impl Db {
             needs_log,
         )?));
         let direct_inline = Db::direct_inline_of(&r.opts);
-        let trim_at_close = TrimAtClose(r.opts.forms_trim_bytes);
+        let trim_at_close = TrimAtClose::new(r.opts.forms_trim_bytes);
         let mut db = Db {
             dir_held: vault::hold_dir(dir)?,
             r,
@@ -2932,7 +2934,7 @@ impl Db {
                 ..Undo::default()
             },
             run_seed: None,
-            _trim_at_close: trim_at_close,
+            trim_at_close,
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),

@@ -1380,7 +1380,7 @@ pub struct Db {
     /// Last, so that it goes when everything the store owned has gone, the
     /// lock included: a trim takes as long as the free memory is large, and
     /// a second open waits for none of it.
-    pub(super) _trim_at_close: TrimAtClose,
+    pub(super) trim_at_close: TrimAtClose,
 }
 
 /// A store's lock: `LOCK` in its directory, held under an exclusive
