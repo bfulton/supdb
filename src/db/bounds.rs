@@ -360,7 +360,7 @@ mod tests {
             seal_bytes: 0,
             ..Options::default()
         };
-        assert_eq!(o.partition_target(), PARTITION_LEAST);
+        assert_eq!(o.partition_limit() as u64, PARTITION_LEAST);
         let name = format!("supdb-next-bounds-piece-{}", std::process::id());
         let path = std::env::temp_dir().join(name);
         let of = SegmentOptions {

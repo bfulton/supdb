@@ -488,6 +488,40 @@ fn a_refused_shared_slab_block_refuses_a_handles_write() {
     a_refused_shared_write("shared-slab", BlockSite::SlabCell);
 }
 
+/// The published snapshot, extended by the keys a scan finds since, is
+/// refused its arena's next block by the kernel and by the allocator, and
+/// the scan after extends the same arena with the block mapped: the block is
+/// given back as it was made, when the seal lets the snapshot go.
+#[test]
+fn a_snapshots_block_refused_once_is_made_and_given_back() {
+    let d = common::scratch("snapshot-once");
+    let o = opts();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    // Keys of twenty bytes, so that the snapshot's first block is as long as
+    // the shortest one mapped, and its second twice that.
+    let key = |i: usize| format!("key-{i:016}").into_bytes();
+    let h = db.reader().unwrap();
+    let mut expect = Store::new();
+    for batch in [0..6_000, 6_000..9_000] {
+        for i in batch.clone() {
+            db.put(&key(i), b"v");
+            expect.insert(key(i), vec![b"v".to_vec()]);
+        }
+        db.commit().unwrap();
+        if batch.start != 0 {
+            db.refuse_blocks(BlockSite::Snapshot, 0, 2);
+            h.scan(b"", usize::MAX, kv(&mut |_, _| {}))
+                .expect_err("the premise: the second block refused both ways");
+        }
+        assert_eq!(all(&h), expect);
+    }
+    drop(h);
+    db.flush().unwrap();
+    assert_eq!(all(&db), expect);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A handle's read-modify-write of a key the table holds, by a value of
 /// another length that needs a block of the value arena's, each refused: the
 /// refusal is its answer, its closure is not called, and the key holds what

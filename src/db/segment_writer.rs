@@ -103,6 +103,10 @@ pub(super) struct AlignedWriter {
     /// `SegmentOptions::helper_fault`, handed to the helper and asked by
     /// the writer's syncs (`RUN_FAULT_WB`).
     pub(super) helper_fault: Option<std::sync::Arc<HelperFault>>,
+    /// The forks behind the process that made the writer: a child of it
+    /// writes nothing to the file, which a batch the child never commits
+    /// would otherwise reach (`db::forked`).
+    pub(super) forks: u64,
 }
 
 /// The pieces of the key section the helper hashed: `crcs[i]` is the CRC
@@ -120,7 +124,8 @@ impl AlignedWriter {
         piece: usize,
         ahead: u64,
         maps: blocks::PieceMaps,
-    ) -> AlignedWriter {
+    ) -> Result<AlignedWriter> {
+        let forks = forked::forks()?;
         // A store's is checked where it opens; a writer made alone has its
         // options from its caller unasked.
         let piece = piece.clamp(4096, bounds::WRITE_PIECE_MOST);
@@ -132,7 +137,7 @@ impl AlignedWriter {
         if placed {
             file.hint_writes(true);
         }
-        AlignedWriter {
+        Ok(AlignedWriter {
             file,
             buf: blocks::PieceBuf::with_capacity(piece, blocks::Site::WriterBuf, maps),
             written: 0,
@@ -160,8 +165,9 @@ impl AlignedWriter {
             fault: if placed { RUN_FILE_PLACED } else { 0 },
             fail_helper: None,
             helper_fault: None,
+            forks,
             held_err: None,
-        }
+        })
     }
 
     /// The buffer written at `at` by a writer with something to answer
@@ -745,6 +751,9 @@ impl AlignedWriter {
     /// hint over the head alone wrote its page to the device once early
     /// and again at the finish's patch.
     pub(super) fn write_buf_with(&mut self, hint: bool) -> std::io::Result<()> {
+        if self.forks != forked::forks_now() {
+            return Err(forked::refusal());
+        }
         let at = self.written;
         let held = self.stream_held();
         if held > 0 {
@@ -1503,8 +1512,17 @@ impl RunWalk {
         RunWalk::BASE as u64 + head.recs_len as u64 == self.end
     }
 
-    /// Whether any marker standing whole in the file, inside the walk or
-    /// past it, names bytes a returned sync had covered
+    /// Whether the file's first page says a sync of it returned
+    /// (`RUN_SYNCED_OFF`).
+    pub(super) fn said_synced(&self) -> bool {
+        // SAFETY: as `names_a_sync`.
+        self.map.as_ref().is_some_and(|m| {
+            run_said_synced(unsafe { std::slice::from_raw_parts(m.as_ptr(), m.len()) })
+        })
+    }
+
+    /// Whether the file's first page says so, or any marker standing whole in the file, inside
+    /// the walk or past it, names bytes a returned sync had covered
     /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
     /// with it the note in its first bytes.
     pub(super) fn names_a_sync(&self) -> bool {
@@ -1514,6 +1532,9 @@ impl RunWalk {
         // SAFETY: the walk's own read-only mapping of the file, which
         // nothing writes while the open that walked it decides.
         let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        if self.said_synced() {
+            return true;
+        }
         if self.seed.is_some() {
             return RunWalk::named_from(buf, RunWalk::BASE, self.seed) > RunWalk::BASE as u64;
         }
@@ -1724,6 +1745,8 @@ pub struct SegmentWriter {
     /// A seeded run's seed (`RUN_NOTE_SEEDED`), written back with its note;
     /// none for any other writer.
     pub(super) mark_seed: Option<u64>,
+    /// Whether the file says a sync of it returned (`say_synced`).
+    pub(super) said_synced: bool,
     /// The word every marker's CRC is xored with: the seed's CRC
     /// (`seed_crc`), taken once where the seed is set, and zero for a
     /// writer with none.
@@ -1989,7 +2012,7 @@ impl SegmentWriter {
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
         let mut out =
-            AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.piece_maps());
+            AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.piece_maps())?;
         // The writer hashes the section's pieces itself until the helper
         // runs, as their bytes are buffered and hot.
         out.own_on = true;
@@ -2041,6 +2064,7 @@ impl SegmentWriter {
             marks: false,
             mark_crc: 0,
             mark_seed: None,
+            said_synced: false,
             mark_base: 0,
             mark_start: 0,
             mark_synced: 0,
@@ -2224,10 +2248,10 @@ impl SegmentWriter {
         value_len: u32,
     ) -> Result<()> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(misuse("segment writer: begin while a key is open"));
         }
         if key.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(misuse("segment writer: key longer than 65,535 bytes"));
         }
         let below_last = match self.deferred {
             Some(n) => n > 0 && key <= self.last_key.as_slice(),
@@ -2237,12 +2261,12 @@ impl SegmentWriter {
             },
         };
         if below_last {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: keys must arrive in strictly increasing order",
             ));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a streamed record needs the records-first layout",
             ));
         }
@@ -2267,7 +2291,7 @@ impl SegmentWriter {
         }
         self.recs_len += rec_len;
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(RECS_REFUSED));
+            return Err(misuse(RECS_REFUSED));
         }
         Ok(())
     }
@@ -2298,7 +2322,7 @@ impl SegmentWriter {
             return Ok(());
         }
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(misuse("segment writer: begin while a key is open"));
         }
         let Some(had) = self.deferred else {
             return Err(err(
@@ -2306,17 +2330,17 @@ impl SegmentWriter {
             ));
         };
         if first.len() > u16::MAX as usize || last.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(misuse("segment writer: key longer than 65,535 bytes"));
         }
         if (had > 0 && first <= self.last_key.as_slice())
             || if n == 1 { first != last } else { first >= last }
         {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: keys must arrive in strictly increasing order",
             ));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a streamed record needs the records-first layout",
             ));
         }
@@ -2337,7 +2361,7 @@ impl SegmentWriter {
         self.deferred = Some(had + n);
         self.recs_len += rec_bytes;
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(RECS_REFUSED));
+            return Err(misuse(RECS_REFUSED));
         }
         Ok(())
     }
@@ -2363,15 +2387,15 @@ impl SegmentWriter {
     /// byte for byte.
     pub(super) fn mark_stream(&mut self, w: Writing<'_>, src: &ByteArena) -> Result<()> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: mark while a key is open"));
+            return Err(misuse("segment writer: mark while a key is open"));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a marker needs the records-first layout",
             ));
         }
         if !self.marks {
-            return Err(err("segment writer: mark on a writer not set to mark"));
+            return Err(misuse("segment writer: mark on a writer not set to mark"));
         }
         debug_assert!(
             self.batch_buf.is_empty(),
@@ -2626,7 +2650,7 @@ impl SegmentWriter {
         // (`resume_run`), past the last good marker and in its head, and
         // the walk's readers take only the records between
         // (`RunWalk::bytes_at`).
-        let map = memmap2::MmapOptions::new().map_raw_read_only(file.as_os()?)?;
+        let map = vault::mapped(memmap2::MmapOptions::new().map_raw_read_only(file.as_os()?))?;
         #[cfg(unix)]
         let _ = map.advise(memmap2::Advice::Sequential);
         // SAFETY: the mapping's own bytes, read-only, of a file this open
@@ -2802,7 +2826,7 @@ impl SegmentWriter {
         // No helper thread and no row kept as the bytes land: the records
         // were written by another process, so the finish reads the
         // section back for its checksum row (`row_for`).
-        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.piece_maps());
+        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.piece_maps())?;
         out.written = run.end;
         let mut w = SegmentWriter::over(out, opts);
         w.pos = run.end;
@@ -2818,6 +2842,7 @@ impl SegmentWriter {
         // The seed the run's note carries, written back with it, and the
         // CRC the next batch starts from where the run goes on.
         w.mark_seed = run.seed;
+        w.said_synced = run.said_synced();
         w.mark_base = run.seed.map_or(0, seed_crc);
         Ok(w)
     }
@@ -2855,6 +2880,24 @@ impl SegmentWriter {
         self.run_start = Some((seq, chained));
         self.mark_seed = Some(seed);
         self.mark_base = seed_crc(seed);
+        Ok(())
+    }
+
+    /// The run's file made to say a sync of it returned (`RUN_SYNCED_OFF`),
+    /// by the caller whose sync did, once a run. A write that fails here is
+    /// kept as a failed sync is: the commits the sync covered are on the
+    /// device, and what the file now holds is not known.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn say_synced(&mut self) -> Result<()> {
+        let (start, _) = self
+            .run_start
+            .ok_or_else(|| err("segment writer: a file that is no run's says no sync"))?;
+        let said = head_note(RUN_SYNCED_MAGIC, start);
+        self.out
+            .patch_head(RUN_SYNCED_OFF, &said[..24])
+            .map_err(|e| self.out.lose(e))?;
+        self.said_synced = true;
         Ok(())
     }
 
@@ -4178,6 +4221,10 @@ impl SegmentWriter {
             page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES].copy_from_slice(&note);
             if self.mark_seed.is_some() {
                 page[RUN_NOTE_COPY..RUN_NOTE_COPY + RUN_NOTE_BYTES].copy_from_slice(&note);
+            }
+            if self.said_synced {
+                let said = head_note(RUN_SYNCED_MAGIC, start);
+                page[RUN_SYNCED_OFF..RUN_SYNCED_OFF + 24].copy_from_slice(&said[..24]);
             }
         } else if let Some(end) = self.merge_end {
             page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]

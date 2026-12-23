@@ -180,6 +180,12 @@ pub trait Bytes {
     /// whole at every lookup, which for a source that decrypts what it is
     /// asked for is the section decrypted. `Blob` holds such a source's
     /// sections by offset and reads them through `flatindex::Pieces`.
+    ///
+    /// Each range is lent where its address and its offset agree modulo
+    /// eight, as they do in a mapping: a record's extents are read where
+    /// they lie, and a record lent anywhere else does not read. A source
+    /// that lends whole is held to that by the open, which copies a section
+    /// lent otherwise.
     fn piecewise(&self) -> bool {
         false
     }
@@ -189,7 +195,7 @@ pub trait Bytes {
     /// lies in -- before it is lent. `Blob::open` reads this: over a source
     /// that lends by the piece it skips the key section's checksum row
     /// where the answer is yes, and verifies the row a piece at a time
-    /// where it is no. The ordered index (`OrdIndex::open`) skips its
+    /// where it is no. The ordered index (`OrdIndex::over`) skips its
     /// checksum over any source that lends by the piece without asking
     /// this, since its one such source is a paged mapping (`vault::map`),
     /// which answers yes. `false` is always a correct answer.
@@ -346,6 +352,18 @@ pub fn take<'a, B: Bytes + ?Sized>(
         // checker cannot see that the `Some` arm does not also need `scratch`.
         return Ok(src.slice_at(off, len).unwrap());
     }
+    copy_out(src, off, len, scratch)?;
+    Ok(&scratch[..])
+}
+
+/// Read `len` bytes at `off` into `scratch`, which holds them and nothing
+/// else after.
+pub(crate) fn copy_out<B: Bytes + ?Sized>(
+    src: &B,
+    off: u64,
+    len: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
     // Checked before the scratch is sized: `len` is a length out of the
     // file, and a source that would refuse the read must not be asked to
     // back it first. Off the borrowing path, which `slice_at` has checked.
@@ -353,12 +371,45 @@ pub fn take<'a, B: Bytes + ?Sized>(
         .checked_add(len as u64)
         .is_none_or(|end| end > src.len())
     {
-        return Err(crate::Error::from(short(off, len, src.len())));
+        return Err(short(off, len, src.len()));
     }
     scratch.clear();
-    scratch.resize(len, 0);
-    src.read_at(off, scratch)?;
-    Ok(&scratch[..])
+    fill(scratch, len)?;
+    src.read_at(off, scratch)
+}
+
+/// `v` grown to `n` of its elements, zeroed, or an error that names the
+/// length where the process has no room for them: a length out of a file
+/// may be more than an address space holds, as in a browser's module.
+pub(crate) fn fill<T: Default + Clone>(v: &mut Vec<T>, n: usize) -> Result<()> {
+    if v.try_reserve(n.saturating_sub(v.len())).is_err() {
+        return Err(no_room(n.saturating_mul(std::mem::size_of::<T>())));
+    }
+    v.resize(n, T::default());
+    Ok(())
+}
+
+/// `n` zeroes, by `fill` in a browser's module, whose memory ends at 4 GiB
+/// and which ends itself where it cannot grow. A process's own allocator
+/// has the pages zeroed already.
+#[inline]
+pub(crate) fn zeroes<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
+    if cfg!(target_family = "wasm") {
+        let mut v = Vec::new();
+        fill(&mut v, n)?;
+        return Ok(v);
+    }
+    Ok(vec![T::default(); n])
+}
+
+/// The error of a length there is no memory for.
+#[cold]
+#[inline(never)]
+pub(crate) fn no_room(bytes: usize) -> Error {
+    Error::new(
+        ErrorKind::OutOfMemory,
+        format!("no memory for {bytes} bytes at once"),
+    )
 }
 
 pub(crate) fn short(off: u64, want: usize, have: u64) -> Error {
@@ -674,6 +725,62 @@ pub(crate) struct BaseAddressToken(());
 #[cfg(not(target_family = "wasm"))]
 pub const WILLNEED_PIECE: usize = 128 << 10;
 
+/// The refusal of what stands at `path`, a name of a store's: damage, as a
+/// file's bytes can be.
+#[cold]
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn not_of_a_store(path: &std::path::Path, what: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{} is {what}, not a file of a store", path.display()),
+    )
+}
+
+/// A file of a store opened by `how`: what every open of one by its name
+/// goes through, a creation's included.
+///
+/// A final symlink is not followed: a store makes none, so a name of its
+/// own that is one was put there by someone who can write the directory, to
+/// point a read or a write of the store's at a file outside it. The names
+/// the store joins are each a plain file of the directory
+/// (`db::vault::plain_name`), so an open cannot leave it by a name; this is
+/// the other way out. And nothing opened waits: an open
+/// of a pipe waits for its other end, for good where none comes, so it is
+/// opened without waiting and refused by what it is.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn store_open(
+    how: &mut std::fs::OpenOptions,
+    path: &std::path::Path,
+) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match how
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(match e.raw_os_error() {
+                    Some(libc::ELOOP) => not_of_a_store(path, "a symbolic link"),
+                    // A pipe with no reader, or a socket.
+                    Some(libc::ENXIO) => not_of_a_store(path, "a pipe or a socket"),
+                    _ => e,
+                });
+            }
+        };
+        // A directory opens and answers every read with the system's own
+        // refusal, so it is left to that.
+        let kind = file.metadata()?.file_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(not_of_a_store(path, "a pipe or a device"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    how.open(path)
+}
+
 #[cfg(not(target_family = "wasm"))]
 impl MmapBytes {
     /// The file at `path`, mapped for reading.
@@ -697,25 +804,9 @@ impl MmapBytes {
     /// named never again, and another process's change is the host's to
     /// keep from it (`docs/rust.md`).
     ///
-    /// Opened without following a final symlink (`O_NOFOLLOW`): a store
-    /// makes no symlink, so a store file that is one was put there by
-    /// someone who can write the directory, to point a read of the store's
-    /// own at a file outside it. The names the store joins are each a plain
-    /// file of the directory (`db::vault::plain_name`), so a read cannot
-    /// leave the directory by a name; this is the other way out, closed on
-    /// the one path a segment, an index or a form file is mapped through
-    /// (`vault::map`).
+    /// Opened as every file of a store is (`store_open`).
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)?
-        };
-        #[cfg(not(unix))]
-        let file = std::fs::File::open(path)?;
+        let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the store's contract, above.
         Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
     }
@@ -956,26 +1047,42 @@ pub fn os_page_size() -> usize {
     usize::try_from(n).unwrap_or(4096).max(1)
 }
 
-/// The system pages that hold a byte of the addresses `at`, whole. Taken
-/// of the addresses and not of offsets in a mapping, whose first byte lies
-/// inside a page where what it maps does: a file inside another's
+/// The pages of `page` bytes that hold a byte of the addresses `at`, whole.
+/// Taken of the addresses and not of offsets in a mapping, whose first byte
+/// lies inside a page where what it maps does: a file inside another's
 /// (`onefile`) may lie at any four kilobytes, and a page may be larger.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn pages_of(at: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    let page = os_page_size();
+fn pages_over(at: std::ops::Range<usize>, page: usize) -> std::ops::Range<usize> {
     at.start / page * page..at.end.next_multiple_of(page)
 }
 
-/// The system pages wholly inside the addresses `at`, empty where none is
-/// (`pages_of`).
+/// The pages of `page` bytes wholly inside the addresses `at`, empty where
+/// none is (`pages_over`): the kernel refuses an advice that starts anywhere
+/// but at one.
+#[cfg(any(
+    target_os = "linux",
+    all(feature = "cipher", not(target_family = "wasm"))
+))]
+fn pages_within(at: std::ops::Range<usize>, page: usize) -> std::ops::Range<usize> {
+    let Some(from) = at.start.checked_next_multiple_of(page) else {
+        return at.end..at.end;
+    };
+    from..(at.end / page * page).max(from)
+}
+
+/// `pages_over` of the system's pages.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn pages_of(at: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    pages_over(at, os_page_size())
+}
+
+/// `pages_within` of the system's pages.
 #[cfg(any(
     target_os = "linux",
     all(feature = "cipher", not(target_family = "wasm"))
 ))]
 pub(crate) fn pages_inside(at: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    let page = os_page_size();
-    let from = at.start.next_multiple_of(page);
-    from..(at.end / page * page).max(from)
+    pages_within(at, os_page_size())
 }
 
 /// Whether this process's page tables map each page from the one holding
@@ -1196,8 +1303,10 @@ impl Bytes for MmapBytes {
             // mapping this value owns: it drops this process's page-table
             // entries for the range and changes no byte, and a later touch
             // faults the page back from the file, so a borrow into the
-            // mapping reads the same bytes after it as before. A paged
-            // mapping lends nothing here and is not advised.
+            // mapping reads the same bytes after it as before. From the
+            // start of the page the bytes begin in, which the mapping holds
+            // (`pages_inside`). A paged mapping lends nothing here and is
+            // not advised.
             unsafe {
                 libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
             }
@@ -1297,6 +1406,49 @@ pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pages an advice covers begin and end at pages of the address
+    /// space, whatever the mapping's bytes begin at: with pages of 64 KiB,
+    /// a part of a file that begins 4096 bytes into one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pages_an_advice_covers_are_the_addresses_own() {
+        const P: usize = 64 << 10;
+        let base = 0x7f00_0000_0000 + 4096;
+        for (off, len, want) in [
+            (0, 3 * P, Some((1, 3))),
+            (P - 4096, P, Some((1, 2))),
+            (P - 4095, P, None),
+            (0, P, None),
+            (P, 0, None),
+        ] {
+            let want = want.map(|(a, b)| base - 4096 + a * P..base - 4096 + b * P);
+            let got = pages_within(base + off..base + off + len, P);
+            let got = (!got.is_empty()).then_some(got);
+            assert_eq!(got, want, "{len} bytes at {off}");
+        }
+        assert!(pages_within(usize::MAX - 5..usize::MAX, P).is_empty());
+    }
+
+    /// The pages a range lies on begin where the address's page does,
+    /// wherever in a page the mapping's bytes begin: `mincore` refuses an
+    /// address inside one.
+    #[cfg(unix)]
+    #[test]
+    fn the_pages_a_range_lies_on_begin_at_a_pages_address() {
+        const P: usize = 16 << 10;
+        let at = 7 * P;
+        for (start, end, want) in [
+            (at, at + 1, (at, 1)),
+            (at + 4096, at + P, (at, 1)),
+            (at + 4096, at + P + 1, (at, 2)),
+            (at + P - 1, at + 3 * P, (at, 3)),
+            (at + P, at + 3 * P, (at + P, 2)),
+        ] {
+            let want = want.0..want.0 + want.1 * P;
+            assert_eq!(pages_over(start..end, P), want, "{start}..{end}");
+        }
+    }
 
     /// Every page a byte of the range lies in counts, from the first one's
     /// start, and nothing past the mapping does: a file of three pages and a

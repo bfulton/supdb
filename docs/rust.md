@@ -149,7 +149,32 @@ or from the same one, fails at once while the first holds the store's
 up at once, whether or not a child the process forked still holds a copy of
 its descriptors.
 
+A store does not cross a `fork`. In the child, every call of an inherited
+`Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,
+`close`) answers an error, whatever its parent is doing, and dropping it
+writes nothing and waits for nothing. Nothing else of it, a read included,
+is to be called there: it may wait for a thread the child does not have, and
+under a cipher every read through an inherited handle is refused
+(`ErrorKind::Refused`), since the memory the plaintext is in is the parent's
+too. The child ends with `exec` or `_exit`. To open a store in the child,
+close every store the parent has open before the fork: a store's own threads
+may otherwise hold a lock as the process forks, and the child waits for it. A
+child made by the `clone` system call directly, past the C library, is not
+seen, and is not to touch the store at all.
+
+### Who can read a store's files
+
+A store makes its directory and its files with the modes the process's
+umask leaves, as any program does: under the usual one, 022, every user of
+the machine can read them, a store under the kernel's key among them while
+the kernel holds the key. Where others use the machine, make the directory
+first with mode 0700 and create the store in it, or set the umask to 077.
+
 ### A store's files
+
+A relative path is resolved when the store is created or opened, so the
+process may change its working directory after. The store's directory is not
+to be renamed or moved while the store is open.
 
 A store's files are the store's alone while it is open. Its segments are
 read through mappings, so a page a read reaches that the file no longer
@@ -175,7 +200,7 @@ matches on and whose text names the step that failed:
 | `Locked` | the store is open elsewhere |
 | `Refused` | the call was wrong: a key too long, a write out of place |
 | `Unsupported` | a format, an option out of its bounds or a combination of options this release does not take |
-| `WrongKey` | the cipher does not fit the store |
+| `WrongKey` | the key or the cipher does not fit the store |
 | `Kept` | an earlier failed sync or seal, answered until the store is reopened |
 | `Internal` | a fault of the library's own |
 
@@ -229,6 +254,7 @@ use supdb::{Blob, MmapBytes, SegmentOptions, SegmentWriter};
 
 let path = std::path::Path::new("./day.sup");
 let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
+w.set_inline_max(256);                // values up to this long lie in the index; 0, none
 for (key, values) in sorted_input {   // keys in byte order
     w.begin(key)?;
     for v in values { w.value(v); }
