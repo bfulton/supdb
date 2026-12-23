@@ -1369,6 +1369,13 @@ impl Disk {
         disk_name(&self.token, self.kind)
     }
 
+    /// The name it is written under before it has its own
+    /// (`Vault::env_named`).
+    #[cfg(feature = "cipher")]
+    fn tmp_name(&self) -> String {
+        format!("{}{ENVELOPE_TMP}", self.name())
+    }
+
     #[cfg(feature = "cipher")]
     fn same(&self, other: &Disk) -> bool {
         self.token == other.token && self.kind == other.kind
@@ -3776,7 +3783,7 @@ impl Vault {
                     mem.with(|f| self.write_envelope(f, &disk, &key, true))
                         .inspect_err(|_| {
                             if let Some((_, odisk, _)) = &ahead {
-                                self.env_remove(&odisk.name());
+                                self.env_remove(&odisk.tmp_name());
                             }
                         })?;
                     made = true;
@@ -3874,20 +3881,21 @@ impl Vault {
         let keep = self.keeps(&mem);
         // Under a temp name until it is written, and in a directory synced:
         // a manifest on the device may name the segment already, whose
-        // token names the index, and an envelope is taken by its header
-        // and first piece alone.
+        // token names the index, an envelope is taken by its header and
+        // first piece alone, and a view of the index before this one may
+        // still map the file the name has.
         let own = self.one().is_none();
-        let name = odisk.name();
-        let tmp = format!("{name}{ENVELOPE_TMP}");
+        let tmp = odisk.tmp_name();
         mem.with(|f| self.write_envelope_at(f, &tmp, &odisk, key, own))?;
-        self.env_rename(&tmp, &name)
-            .inspect_err(|_| self.env_remove(&tmp))?;
         Ok(Some((mem, odisk, keep)))
     }
 
-    /// `ord`, whose envelope `ord_envelope` wrote, named by it and handed
-    /// to the cache (`settled`), where the store still holds the memory
-    /// file under that name.
+    /// `ord`, whose envelope `ord_envelope` wrote, the envelope given its
+    /// name and `ord` named by it and handed to the cache (`settled`), where
+    /// the store still holds the memory file under that name; else the
+    /// envelope is nobody's and goes. The rename and the naming are under
+    /// one lock, as `remove`'s look for another holder of an envelope and
+    /// its unlink are.
     fn ord_settled(
         &self,
         ord: &str,
@@ -3896,20 +3904,39 @@ impl Vault {
         keep: bool,
     ) -> Result<()> {
         let mut files = self.files();
-        let mut held = false;
-        if let Some(e) = files.get_mut(ord) {
-            if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)) {
-                e.disk = Some(odisk.clone());
-                held = true;
-            }
-        }
-        if held {
+        if self.env_named(&mut files, ord, mem, odisk)? {
             self.settled(&mut files, ord, mem, odisk, keep)?;
-        } else {
-            // Removed while its envelope was written: nobody's.
-            self.env_remove(&odisk.name());
         }
         Ok(())
+    }
+
+    /// The envelope written under `disk`'s temp name renamed to its name and
+    /// `name` said to have it, where `files` still holds `mem` under `name`;
+    /// else the envelope removed. Whether it was named. Under the table's
+    /// lock, `files`, so that an unlink of a file that had the envelope's
+    /// name before (`remove`) comes before both or after both, and takes
+    /// the envelope before this one or none.
+    fn env_named(
+        &self,
+        files: &mut HashMap<String, Entry>,
+        name: &str,
+        mem: &Arc<Descriptor>,
+        disk: &Disk,
+    ) -> Result<bool> {
+        let tmp = disk.tmp_name();
+        match files.get_mut(name) {
+            Some(e) if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)) => {
+                self.env_rename(&tmp, &disk.name())
+                    .inspect_err(|_| self.env_remove(&tmp))?;
+                e.disk = Some(disk.clone());
+                Ok(true)
+            }
+            _ => {
+                // Removed while its envelope was written: nobody's.
+                self.env_remove(&tmp);
+                Ok(false)
+            }
+        }
     }
 
     /// `seg`'s compact form, the file the store holds as `form`, written to
@@ -3973,8 +4000,7 @@ impl Vault {
             ..sdisk
         };
         let keep = cold.is_none() && self.keeps(&mem);
-        let name = zdisk.name();
-        let tmp = format!("{name}{ENVELOPE_TMP}");
+        let tmp = zdisk.tmp_name();
         mem.with(|f| self.write_envelope_at(f, &tmp, &zdisk, &key, sync))?;
         let mut dropped = Dropped::default();
         if let Some(skip) = cold {
@@ -3989,23 +4015,11 @@ impl Vault {
                 })?;
             }
         }
-        self.env_rename(&tmp, &name).inspect_err(|_| {
-            self.env_remove(&tmp);
-        })?;
         let mut files = self.files();
-        let held = match files.get_mut(form) {
-            Some(e) if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mem)) => {
-                e.disk = Some(zdisk.clone());
-                true
-            }
-            _ => false,
-        };
+        let held = self.env_named(&mut files, form, &mem, &zdisk)?;
         if held {
             // Under the one lock with the naming above, as a segment's is.
             self.settled(&mut files, form, &mem, &zdisk, keep)?;
-        } else {
-            // Removed while its envelope was written: nobody's.
-            self.env_remove(&name);
         }
         Ok((held, dropped))
     }
@@ -9139,6 +9153,45 @@ pub(crate) mod tests {
         // And with the last name, it goes.
         remove_file(d.join("zpg-1.zpg")).unwrap();
         assert_eq!(forms(&real), 0);
+    }
+
+    /// An ordered index composed again for a segment that has its envelope,
+    /// as an open under `KeyCheck::AtFirstRead` does, leaves the view the
+    /// segment keeps of the one before reading what it read: the second
+    /// envelope is a file of its own, as a form's is.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn an_index_composed_again_leaves_the_view_over_the_first_reading_the_first() {
+        for in_one in [false, true] {
+            let real = dir(&format!("ordagain-{in_one}"));
+            let held = Vault::create(&real, &cipher(4).cache_bytes(4096)).unwrap();
+            if in_one {
+                held.vault().keep_in(One::create(&real).unwrap());
+            }
+            let (d, v) = (held.dir(), held.vault());
+            let first = b"the index as it was, ".repeat(2000);
+            let second = b"the index composed again, ".repeat(3000);
+            put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
+            put(&d.join("ord-1.oidx"), &first);
+            let pairs = pair("par-1.sup", Some("ord-1.oidx"));
+            v.persist(&pairs, false).unwrap();
+            // A view with nothing of it read yet.
+            let old = map(d.join("ord-1.oidx")).unwrap();
+            put(&d.join("ord-1.oidx.tmp"), &second);
+            rename(d.join("ord-1.oidx.tmp"), d.join("ord-1.oidx")).unwrap();
+            v.persist(&pairs, true).unwrap();
+            {
+                let _held = v.pager().hold();
+                let mut got = vec![0u8; first.len()];
+                old.read_at(0, &mut got).unwrap();
+                assert!(got == first, "in one file {in_one}: other bytes");
+            }
+            v.pager().check().unwrap();
+            assert!(read(d.join("ord-1.oidx")).unwrap() == second);
+            drop(old);
+            drop(held);
+            let _ = std::fs::remove_dir_all(&real);
+        }
     }
 
     /// A room gives way at once to what its store announces: the bytes

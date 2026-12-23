@@ -3052,14 +3052,20 @@ fn an_ordered_index_the_device_refuses_fails_its_landing_and_is_read_by_nobody()
     // Under a cipher the index is an envelope, read back by the piece.
     let arms = [("clear", common::files(base()))];
     let sealed = ciphered([("cipher", common::files(base()))]);
-    for (arm, form, thread) in arms
-        .into_iter()
-        .chain(sealed)
-        .flat_map(|(a, o)| [(a, o.clone(), false), (a, o, true)])
-    {
+    // The index's bytes refused, and its sync alone, each on a thread of
+    // the store's and inline.
+    for ((arm, form), thread, call) in arms.into_iter().chain(sealed).flat_map(|a| {
+        [
+            (false, "write"),
+            (true, "write"),
+            (false, "sync"),
+            (true, "sync"),
+        ]
+        .map(|(thread, call)| (a.clone(), thread, call))
+    }) {
         for by in ["seal", "run", "merge"] {
-            let tag = format!("{arm}, thread {thread}, a {by}");
-            let d = scratch(&format!("refused-ord-{arm}-{thread}-{by}"));
+            let tag = format!("{arm}, thread {thread}, a {by}, its {call} refused");
+            let d = scratch(&format!("refused-ord-{arm}-{thread}-{by}-{call}"));
             let run = by == "run";
             let opts = Options {
                 publish_in_background: thread,
@@ -3094,11 +3100,11 @@ fn an_ordered_index_the_device_refuses_fails_its_landing_and_is_read_by_nobody()
             // the seal's it folds.
             let wrote = Arc::new(Mutex::new(Vec::<String>::new()));
             let (w, at) = (wrote.clone(), usize::from(by == "merge"));
-            s.fail_writeback(Box::new(move |c, p| {
+            let refused = move |c: &str, p: &Path| {
                 let n = p.to_string_lossy();
                 let sealed = n.trim_end_matches(".tmp").ends_with(".o");
                 let index = named(p, "ord-") || sealed;
-                if !(c.contains("write") && index) {
+                if !(c.contains(call) && !c.contains("range") && index) {
                     return false;
                 }
                 let n = p.file_name().unwrap().to_string_lossy();
@@ -3108,9 +3114,15 @@ fn an_ordered_index_the_device_refuses_fails_its_landing_and_is_read_by_nobody()
                     w.push(n.clone());
                 }
                 w.iter().position(|x| *x == n) >= Some(at)
-            }));
+            };
+            if call == "write" {
+                s.fail_writeback(Box::new(refused));
+            } else {
+                s.fault(Box::new(move |c, p| refused(c, p).then_some(libc::EIO)));
+            }
             let told = db.flush().and_then(|()| db.settle());
             s.fail_writeback(Box::new(|_, _| false));
+            s.fault(Box::new(|_, _| None));
             let wrote = wrote.lock().unwrap().clone();
             assert!(wrote.len() > at, "{tag}: premise: refused {wrote:?}");
             let right = |db: &Db, when: &str| {

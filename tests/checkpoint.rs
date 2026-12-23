@@ -161,6 +161,41 @@ fn a_checkpoint_reads_what_the_store_read_at_the_call_and_is_a_store_of_its_own(
     }
 }
 
+/// A checkpoint opened beside its live store, which has every file of both
+/// mapped, copies none: each ordered index is the live store's file before
+/// the open and after it, and none is made again.
+#[test]
+fn a_checkpoint_opened_beside_its_store_shares_every_ordered_index_still() {
+    let (d, c) = dirs("shares-indexes");
+    let opts = common::files(small(true));
+    let mut db = a_store_with_everything(&d, opts.clone());
+    db.checkpoint(&c).unwrap();
+    let ords = |at: &Path| {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(at).unwrap() {
+            let e = e.unwrap();
+            let n = e.file_name().into_string().unwrap();
+            if n.starts_with("ord-") {
+                v.push((n, e.metadata().unwrap().ino()));
+            }
+        }
+        v.sort();
+        v
+    };
+    let linked = ords(&c);
+    let live = ords(&d);
+    assert!(linked.len() >= 2, "premise: {linked:?}");
+    assert!(linked.iter().all(|o| live.contains(o)), "{linked:?}");
+    let ck = Db::open(&c, opts).unwrap();
+    assert_eq!(dump(&ck), dump(&db));
+    assert_eq!(ck.ord_rebuilt(), 0);
+    assert_eq!(ords(&c), linked, "opened");
+    drop(ck);
+    assert_eq!(ords(&c), linked, "and closed");
+    drop(db);
+    let _ = std::fs::remove_dir_all(root_of(&d));
+}
+
 #[test]
 fn a_checkpoint_shares_its_segments_and_outlives_the_merges_that_retire_them() {
     let (d, c) = dirs("outlives");
