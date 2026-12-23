@@ -1640,6 +1640,9 @@ pub struct Cursor<'a> {
     pub(super) left: usize,
     /// The whole scan's length, by which each page's walk is advised.
     pub(super) span: usize,
+    /// The most keys the next page walks: `SCAN_REST`, and under a cipher as
+    /// many as a scan walks between its rests (`Reader::rest_keys`).
+    pub(super) page: usize,
     /// The page's copies.
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
@@ -1727,7 +1730,7 @@ impl Cursor<'_> {
         }))
     }
 
-    /// The next page, walked in the cursor's state: at most `SCAN_REST`
+    /// The next page, walked in the cursor's state: at most `page`
     /// keys, as a long scan under a cipher walks between its rests. The
     /// read ends at the call after the page that reached the scan's end or
     /// its limit, which finds nothing left, and at an error.
@@ -1755,7 +1758,7 @@ impl Cursor<'_> {
             r.set_view(self.view);
             was
         });
-        let want = self.left.min(SCAN_REST);
+        let want = self.left.min(self.page);
         let CursorBufs { buf, items } = &mut self.bufs;
         // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
         // 32-bit one (`MAX_VALUE_LEN`).
@@ -1808,14 +1811,18 @@ impl Cursor<'_> {
         let last = self.bufs.items.last().expect("a page of keys");
         let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
         next.push(0);
-        self.next = Some(next);
         // A rest, where nothing but cursors is in progress on the handle
         // (`Reader::only_cursors`).
         if r.only_cursors() {
-            self.rest = Some(r.unlend());
+            let rest = r.unlend();
+            if rest.0.is_some() {
+                self.page = r.rest_keys(&next, (n, self.bufs.buf.len() as u64));
+            }
+            self.rest = Some(rest);
         } else if borrowed {
             r.shared.readers.page_idle_at(r.own());
         }
+        self.next = Some(next);
         Ok(())
     }
 

@@ -694,6 +694,9 @@ pub(crate) struct Pager {
     /// caller holds, which may outlive it. The evictor is stopped by the
     /// last to go (`leave`).
     users: AtomicUsize,
+    /// The process the evictor runs in: a child it forked has a copy of the
+    /// cache and no such thread (`leave`).
+    pid: u32,
     /// The evictor's thread id, from its first look; 0 before it, and off
     /// Linux.
     tid: AtomicI64,
@@ -779,6 +782,7 @@ impl Pager {
             thread: Mutex::new(None),
             refused: Mutex::new(None),
             users: AtomicUsize::new(1),
+            pid: std::process::id(),
             tid: AtomicI64::new(0),
             counts: Counts::default(),
         });
@@ -1082,9 +1086,16 @@ impl Pager {
     /// handle that outlives its store reads within the budget as it did.
     /// Called with the leaver's share of the store still held, so that the
     /// evictor, which takes one for a moment (`PagerGrace`), is never the
-    /// last to let go of it.
+    /// last to let go of it. In a child the process forked there is no
+    /// evictor to stop, and its locks are as the fork found them.
     pub(crate) fn leave(&self) {
         if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if self.pid != std::process::id() {
+                if let Ok(mut t) = self.thread.try_lock() {
+                    std::mem::forget(t.take());
+                }
+                return;
+            }
             self.stop();
             self.set_grace(None);
         }

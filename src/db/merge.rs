@@ -336,7 +336,9 @@ pub(super) fn merge_dir_sync(counts: Option<&Shared>, dir_held: &mut vault::Held
 /// What a merge's walk does at each of its steps about the cache its
 /// inputs are read through (`merge_ranks`): nothing, for a plain store's,
 /// whose inputs are the page cache's; a rest of its hold every
-/// `MERGE_REST` steps, for a store's under a cipher (`pager::Hold`). A
+/// `MERGE_REST` steps, or sooner where a pass waits on it or its streams
+/// have written their share (`Hold::wanted`), for a store's under a cipher
+/// (`pager::Hold`). A
 /// type and not a value, so the walk a plain store's merge runs has no
 /// step counted and nothing asked.
 pub(super) trait MergeRest: Copy {

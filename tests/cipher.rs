@@ -1397,9 +1397,10 @@ fn noise(i: u32, n: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A long scan of wide values rests by their bytes and not at a count of
-/// keys, which here are sixty megabytes: the cache is held to its budget
-/// and what the scan reads between two rests.
+/// A scan of wide values rests by their bytes and not at a count of keys,
+/// which here are sixty megabytes: the cache is held to its budget and what
+/// the scan reads between two rests, whether the scan ends at the store's
+/// end, at a count of keys, at a prefix's or a range's, or is a cursor.
 #[test]
 fn a_scan_of_wide_values_keeps_the_cache_to_its_budget() {
     let _quiet = one_at_a_time();
@@ -1418,27 +1419,89 @@ fn a_scan_of_wide_values_keeps_the_cache_to_its_budget() {
     }
     db.flush().unwrap();
     db.settle().unwrap();
-    // Opened again, so that what the cache holds is what the scan read.
     drop(db);
-    let db = Db::open(&dir, o).unwrap();
-    let mut n = 0;
-    db.scan(
-        b"",
-        usize::MAX,
-        kv(&mut |key, val| {
+    for (what, want) in [
+        ("whole", 1500),
+        ("counted", 1000),
+        ("prefix", 1500),
+        ("range", 1200),
+        ("cursor", 1500),
+    ] {
+        // Opened again, so that what the cache holds is what the scan read.
+        let db = Db::open(&dir, o.clone()).unwrap();
+        let mut n = 0;
+        let mut see = |key: &[u8], val: &[u8]| {
             assert_eq!(key, k(n).as_slice());
             assert_eq!(val, noise(n, 64 << 10));
             n += 1;
-        }),
+        };
+        match what {
+            "whole" => db.scan(b"", usize::MAX, kv(&mut see)).map(drop),
+            "counted" => db.scan(b"", 1000, kv(&mut see)).map(drop),
+            "prefix" => db
+                .scan_prefix(&k(0)[..1], usize::MAX, kv(&mut see))
+                .map(drop),
+            "range" => db
+                .scan_range(b"", &k(1200), usize::MAX, kv(&mut see))
+                .map(drop),
+            _ => {
+                let mut c = db.cursor(b"", usize::MAX);
+                while let Some((key, val)) = c.next_value().unwrap() {
+                    see(key, val);
+                }
+                Ok(())
+            }
+        }
+        .unwrap();
+        assert_eq!(n, want, "{what}");
+        let c = db.cipher_counts().unwrap().cache;
+        assert!(c.evicted_units > 0, "{what}: nothing was given back: {c:?}");
+        assert!(
+            c.peak < 32 << 20,
+            "{what}: the scan held what it read past its budget: {c:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The last handle dropped in a child the process forked: the cache's thread
+/// is the parent's, so there is none to stop there, and the drop ends.
+#[test]
+fn the_last_handle_dropped_in_a_forked_child_ends() {
+    let _quiet = one_at_a_time();
+    let dir = common::scratch_name("forked-handle");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(cipher(12)),
+            ..small()
+        },
     )
     .unwrap();
-    assert_eq!(n, 1500);
-    let c = db.cipher_counts().unwrap().cache;
-    assert!(c.evicted_units > 0, "nothing was given back: {c:?}");
-    assert!(
-        c.peak < 32 << 20,
-        "the scan held what it read past its budget: {c:?}"
-    );
+    db.put(&k(0), b"v");
+    db.flush().unwrap();
+    let r = db.reader().unwrap();
+    drop(db);
+    // SAFETY: the child drops one value and leaves by `_exit`, or by the
+    // alarm's signal where the drop does not end.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        // SAFETY: as above.
+        unsafe { libc::alarm(20) };
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(r))).is_ok();
+        // SAFETY: as above.
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    assert!(child > 0, "no child");
+    let mut status = 0;
+    // SAFETY: a wait for the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0, "the child's drop panicked or never ended");
+    let mut got = 0;
+    r.read_all(&k(0), common::vf(&mut |_| got += 1)).unwrap();
+    assert_eq!(got, 1);
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A build of a form over records no page holds rests at each of them, as
