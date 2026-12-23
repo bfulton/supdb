@@ -616,8 +616,9 @@ pub(super) struct MemTable {
     /// replaced by a larger one when the file outgrows it; the one
     /// replaced is retired under the readers' epoch as an index is.
     pub(super) run: AtomicPtr<RunMap>,
-    /// The run's file length the writer has pushed to the file, which no
-    /// committed reference reaches past.
+    /// The length of the run's file its mapping is read below: what a sync
+    /// of it covered, of batches that are committed. Behind it alone are
+    /// blocks given up.
     pub(super) run_flushed: AtomicU64,
     pub(super) retired_runs: WriterOnly<Vec<(u64, Box<RunMap>)>>,
     /// Under `stream`: the stream's blocks are
@@ -1081,6 +1082,20 @@ pub(super) enum Expect<'a> {
     /// (`MemTable::copy_chain`: the values, and whether a tombstone ends
     /// them), or no record at all.
     Live(Option<(&'a ChainCopy, bool)>),
+}
+
+/// One look at a key's chain in the live table (`MemTable::look`): what a
+/// read takes the tombstone that masks the older sources from, and the
+/// values it hands over after them. The entry names the chain's head as it
+/// stood, and nothing behind a head changes, but in a table that rewrites
+/// in place, whose chain is copied, and whether a tombstone cut it noted.
+/// Looked at once for the mask and again for the values, a read that a put
+/// lands inside of answers the replaced values and the new one together,
+/// which the key never held. The copy lies behind a pointer, since every
+/// read of a chain carries the look and few tables rewrite.
+pub(super) struct Look<'a> {
+    pub(super) e: Entry<'a>,
+    pub(super) copy: Option<Box<(ChainCopy, bool)>>,
 }
 
 /// The words a writer changes one key's chain through (`MemTable::key_cells`).
@@ -1601,7 +1616,9 @@ pub(super) struct Entry<'a> {
 /// known by its place in the read's run of pieces, the first sixty-four.
 #[derive(Default)]
 pub(super) struct Probed<'a> {
-    pub(super) mem: Option<Option<Entry<'a>>>,
+    /// The live table's, its chain looked at once, for the tombstone and
+    /// for the values alike (`Look`).
+    pub(super) mem: Option<Option<Look<'a>>>,
     pub(super) frozen: [Option<Option<Entry<'a>>>; FROZEN_CAP],
     /// The pieces the pass found without the key: its filter or its index
     /// said no.
@@ -5972,8 +5989,8 @@ impl MemTable {
         }
         let base = self.stream_base.load(AtomicOrdering::Acquire) as usize;
         let end = base + at + len;
-        // Not a debug assertion: past the pushed length the mapping may
-        // hold no page, and the kernel's answer to that is a signal.
+        // Not a debug assertion: past that length the mapping may hold no
+        // page, and the kernel's answer to that is a signal.
         assert!(
             end as u64 <= self.run_flushed.load(AtomicOrdering::Acquire),
             "a recycled block's bytes are on the file"
@@ -6038,7 +6055,7 @@ impl MemTable {
     }
 
     /// Writer, `stream` with `recycle`, once a commit: the stream's
-    /// blocks wholly below the file's `written` bytes given up, their
+    /// blocks wholly below the file's `written` bytes, synced, given up, their
     /// records read through the run's mapping from here on
     /// (`ByteArena::recycle_below`), the mapping covering `written` and
     /// `run_flushed` published at it first. Returns the blocks taken.
@@ -6257,7 +6274,7 @@ impl MemTable {
         }
     }
 
-    /// Writer: the file length every committed reference stays below.
+    /// Writer: the file length every read through its mapping stays below.
     pub(super) fn set_run_flushed(&self, len: u64) {
         self.run_flushed.store(len, AtomicOrdering::Release);
     }
@@ -7475,30 +7492,58 @@ impl MemTable {
         }
     }
 
-    /// Entry `e`'s live values, oldest first, to `f`, where a tombstone ends
-    /// them, as `live_offs_into` and `value_at` read them -- through a copy
-    /// under the record's lock where the table rewrites (`copy_chain`).
-    /// Whether a tombstone cut the chain.
-    pub(super) fn live_values(
+    /// Entry `e`'s chain as it stands, for whatever a read asks of it after
+    /// (`Look`).
+    #[inline]
+    pub(super) fn look<'t>(&self, e: Entry<'t>) -> Look<'t> {
+        Look {
+            e,
+            copy: if self.rewrites_now() {
+                Some(self.look_copied(e))
+            } else {
+                None
+            },
+        }
+    }
+
+    /// `look` in a table that rewrites in place.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn look_copied(&self, e: Entry<'_>) -> Box<(ChainCopy, bool)> {
+        let mut copy = ChainCopy::default();
+        let tomb = self.copy_chain(e, &mut copy);
+        Box::new((copy, tomb))
+    }
+
+    /// Whether a tombstone sits in the chain `l` looked at, below `wm`.
+    #[inline]
+    pub(super) fn look_tomb(&self, l: &Look<'_>, wm: u64) -> bool {
+        match &l.copy {
+            Some(c) => c.1,
+            None => self.has_tomb(l.e, wm),
+        }
+    }
+
+    /// The live values of the chain `l` looked at, oldest first, to `f`,
+    /// from its newest tombstone on, as `live_offs_into` and `value_at` read
+    /// them, or from the copy the look made.
+    pub(super) fn look_values(
         &self,
-        e: Entry<'_>,
+        l: &Look<'_>,
         wm: u64,
         scratch: &mut Vec<usize>,
-        copy: &mut ChainCopy,
         mut f: impl FnMut(&[u8]),
-    ) -> bool {
-        if self.rewrites_now() {
-            let tomb = self.copy_chain(e, copy);
-            for v in copy.values() {
+    ) {
+        if let Some(c) = &l.copy {
+            for v in c.0.values() {
                 f(v);
             }
-            return tomb;
+            return;
         }
-        let tomb = self.live_offs_into(e, scratch, wm);
+        self.live_offs_into(l.e, scratch, wm);
         for &off in scratch.iter() {
             f(self.value_at(off));
         }
-        tomb
     }
 
     /// Shared: the bytes of a chain that is one put's -- a tombstone over

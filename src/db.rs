@@ -538,8 +538,7 @@ mod table_ends;
 /// The lib's spinning litmus tests, one at a time: each starts threads
 /// that spin on each other's stores round after round, and two at once
 /// on a box of four cores leave a round's threads descheduled a quantum at
-/// a time (`room_order`'s litmus ran 752 rounds in its three seconds beside
-/// `quiet_litmus`'s, a million alone).
+/// a time.
 #[cfg(test)]
 pub(crate) fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
     static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());

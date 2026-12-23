@@ -2652,6 +2652,9 @@ impl Wal {
                 }
             };
             let head = wal_sealed_len(&enc);
+            // Cut inside page 0's header: begun again by the open that goes
+            // on in it (`Wal::open_append`).
+            let cut = kind & WAL_PAGED != 0 && buf.len() < head + WAL_PAGE_HEAD;
             // A paged file's records read where they lie, around its page
             // headers (`vault::LogStream`), into the frames they open to.
             let paged = kind & WAL_PAGED != 0;
@@ -2801,9 +2804,10 @@ impl Wal {
             // What follows the file is the last record the walk kept, which
             // the open cuts the file back to and the writer appends after: the
             // tag the writer sealed last, in a file a later one was begun
-            // after. A file it kept nothing of leaves what came before it,
-            // whatever its header says: one of v0.1.0's holds no link. Its
-            // own link stands where the walk began here.
+            // after. A file the open begins again leaves what came before
+            // it, as its own link says or, of v0.1.0's form, cannot. Whole,
+            // one of that form with no record leaves nothing: the file
+            // after it is held to none, and may say zeroes.
             let kept = opened
                 .ends
                 .iter()
@@ -2812,8 +2816,11 @@ impl Wal {
                 .map(|&(_, end)| end);
             *link = kept
                 .map(|end| buf.tag_before(end as usize))
-                .or(follows)
-                .or(enc.link());
+                .or(if mismatched {
+                    follows
+                } else {
+                    enc.link().or(follows.filter(|_| cut))
+                });
             let valid = kept.unwrap_or(head as u64);
             Ok((next, file_end(valid), ended))
         };

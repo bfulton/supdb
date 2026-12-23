@@ -314,3 +314,30 @@ scan_at_probe::scans
 ~shared_rmw_resized: alloc::collections::vec_deque::VecDeque::grow 0.005
 ~shared_rmw_resized: alloc::raw_vec::RawVec::grow_one (over the engine) 0.0075
 ~land: supdb::db::Db::seal_table 0.005
+# One look at a key's chain in the live table (`MemTable::look`) finds the
+# tombstone that masks the older sources and the values after it, so a read, a
+# count or a scan that a put lands inside answers one version of the key.
++read_s,read_z: supdb::db::Reader::read_sources 7.01
++work: supdb::db::Reader::read_sources 0.34
++work: supdb::db::Reader::count 2.84
++work: supdb::db::Reader::emit_unsealed 5.05
++work: supdb::db::Reader::scan 2.41
++land: supdb::db::BuildCtx::copy_block 9.6
+# A form copies a bounded number of bytes (`form_room`, `FORM_RUN_MAX`), so a
+# scan and an append beside a key with a long list copy none of the list: a
+# compare a value built, one a key's run and one a patch.
++land: supdb::db::CopyBuild::push 1.01
++land: supdb::db::CopyBuild::new 0.08
++land: supdb::db::BuildCtx::built 0.5
++land: supdb::db::BuildCtx::materialize 0.134
++land: supdb::db::BuildCtx::deltas_for 0.006
++land: supdb::db::BuildCtx::copy_from_deltas 0.003
++land: supdb::db::Reader::splice_run 0.002
+# The handles hold the block cache's budget together (`Reader::share_of`): each
+# form built or shed asks whether the handle is a caller's, which says in its
+# own slot what it holds.
++land: supdb::db::Reader::set_cache_bytes 0.13
++land: supdb::db::Reader::cache_over_binds 0.056
++land: supdb::db::Reader::list_built_bytes 0.035
++land: supdb::db::Reader::shed 0.009
++land: supdb::db::Reader::held_bytes 0.0025

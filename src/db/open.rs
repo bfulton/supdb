@@ -299,7 +299,10 @@ impl Db {
                 Encryption::Cipher(cipher) => {
                     lock = Some(go_ahead(dir)?);
                     cipher_controller(&mut opts);
-                    held = Some(vault::Vault::create(dir, &cipher)?);
+                    held = Some(vault::Vault::create(
+                        dir,
+                        &cipher.within(opts.stated_room()),
+                    )?);
                 }
             }
             // Under the kernel's key the lock once its policy is set, and
@@ -615,6 +618,7 @@ impl Db {
                 shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
                 writer_slots: std::sync::Mutex::new(Vec::new()),
                 write_counts: Grown::new(WriteCount::new),
+                slots_claimed: AtomicUsize::new(0),
                 writes_departed: AtomicU64::new(0),
                 writer_pin: AtomicUsize::new(usize::MAX),
                 share_idle: Default::default(),
@@ -685,6 +689,10 @@ impl Db {
                 snap_sealed: AtomicU64::new(0),
                 snap_on_table: AtomicU64::new(0),
                 apply_abandons: AtomicU64::new(0),
+                #[cfg(feature = "testing")]
+                settle_run_bytes: AtomicU64::new(0),
+                #[cfg(feature = "testing")]
+                forms_refused: AtomicU64::new(0),
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
                 upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
@@ -1098,7 +1106,7 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
-                Some(vault::Vault::open(dir, &cipher)?)
+                Some(vault::Vault::open(dir, &cipher.within(opts.stated_room()))?)
             }
         };
         // The lock on the directory itself, once the encryption the store
@@ -2659,6 +2667,7 @@ impl Db {
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
             writer_slots: std::sync::Mutex::new(Vec::new()),
             write_counts: Grown::new(WriteCount::new),
+            slots_claimed: AtomicUsize::new(0),
             writes_departed: AtomicU64::new(0),
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
@@ -2733,6 +2742,10 @@ impl Db {
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
             apply_abandons: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            settle_run_bytes: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            forms_refused: AtomicU64::new(0),
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),

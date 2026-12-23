@@ -558,11 +558,12 @@ fn checkpoint_tmp(dest: &Path) -> PathBuf {
     dest.with_file_name(n)
 }
 
-/// A checkpoint that returned is durable, read off the calls themselves
-/// (`Db::trace_dir_io`): its slot made under the temp name, the temp
-/// directory's entries synced behind it, and then, after the rename, the
-/// parent's entry for the name, last of everything the checkpoint does --
-/// so a power cut after the return finds the store under its name, whole.
+/// The order of a checkpoint's calls that `Db::trace_dir_io` records: its
+/// slot opened under the temp name, the temp directory's entries synced
+/// behind it, and the parent's last of everything. The rename and the
+/// slot's own sync are not in that record; the cut at every step of a
+/// checkpoint is tests/power.rs's
+/// (`a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned`).
 #[test]
 fn a_checkpoint_is_durable_once_it_returns() {
     let (d, c) = dirs("durable");

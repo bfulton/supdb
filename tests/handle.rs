@@ -718,6 +718,184 @@ fn a_scan_set_back_to_latest_inside_a_dirty_scan_reads_the_commit() {
     }
 }
 
+/// A read under `Dirty` that a put of its key lands inside answers one
+/// version of the key: what it held as the read came to it, or the put's
+/// value alone, never values the put replaced beside the one that replaced
+/// them. The put is made from the read's own callback at the first value,
+/// which is the partition's, over a key with nothing in the live table, one
+/// append there, and more than a point read keeps on its frame; by point
+/// read and by scan, through the block cache, over a partition alone and
+/// under a piece, with a tombstone in the store and without.
+#[test]
+fn a_dirty_read_a_put_lands_inside_answers_one_version() {
+    let k = |i: usize| format!("k{i:05}").into_bytes();
+    for (cache, piece, deleted, appends) in [false, true]
+        .into_iter()
+        .flat_map(|c| [false, true].map(|p| (c, p)))
+        .flat_map(|(c, p)| [false, true].map(|d| (c, p, d)))
+        .flat_map(|(c, p, d)| [0usize, 1, 9].map(|a| (c, p, d, a)))
+    {
+        // A point read, a scan from the key, and a scan that comes to the key
+        // after the put, and before it to another key written since: with the
+        // handle's snapshot taken by the scan, and taken before the last
+        // writes; and that scan with the put made inside the walk of the
+        // key's own block, which a long value keeps in no form.
+        for by in [
+            "read",
+            "scan",
+            "scan to it",
+            "kept, scan to it",
+            "kept, wide, scan to it",
+        ] {
+            let wide = by == "kept, wide, scan to it";
+            let what = format!(
+                "{by}, cache {cache}, piece {piece}, a delete {deleted}, {appends} appends"
+            );
+            let opts = Options {
+                scan_block_cache: cache,
+                zpages: supdb::ZPages::Off,
+                ..common::options()
+            };
+            let dir = common::scratch("one-version");
+            let mut db = Db::create(&dir, opts).unwrap();
+            for i in 0..1000 {
+                db.append(&k(i), b"p");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            if piece {
+                // A piece over the partition's range, of another key's.
+                db.append(&k(950), b"q");
+                db.commit().unwrap();
+                db.seal().unwrap();
+                db.settle().unwrap();
+                assert_eq!(db.levels(), (1, 1), "{what}");
+            }
+            if deleted {
+                db.delete(&k(0));
+            }
+            let r = db.reader().unwrap();
+            r.set_isolation(Isolation::Dirty);
+            // Past the first of the scan's blocks, so that its block is
+            // built after the callback has run.
+            let key = k(900);
+            if wide {
+                db.append(&k(898), &vec![b'w'; 300 << 10]);
+            }
+            for i in 0..appends {
+                db.append(&key, format!("a{i}").as_bytes());
+                if by.starts_with("kept") && i == 0 {
+                    db.commit().unwrap();
+                    r.scan(&k(0), 10, kv(&mut |_, _| ())).unwrap();
+                }
+            }
+            let to_it = by.ends_with("scan to it");
+            db.append(&k(if to_it { 750 } else { 1 }), b"beside");
+            // Left staged under the kept snapshot, which a commit's state
+            // would replace; a `Dirty` read takes them all the same.
+            if !by.starts_with("kept") {
+                db.commit().unwrap();
+            }
+            let old: Vec<Vec<u8>> = std::iter::once(b"p".to_vec())
+                .chain((0..appends).map(|i| format!("a{i}").into_bytes()))
+                .collect();
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            let mut wrote = false;
+            let mut on = |of: &[u8], v: &[u8]| {
+                if of == key {
+                    got.push(v.to_vec());
+                }
+                if (!to_it || of == k(if wide { 897 } else { 800 }))
+                    && !std::mem::replace(&mut wrote, true)
+                {
+                    db.put(&key, b"new");
+                }
+            };
+            if by == "read" {
+                r.read_all(&key, vf(&mut |v| on(&key, v))).unwrap();
+            } else {
+                let from = if to_it { k(700) } else { key.clone() };
+                r.scan(&from, 250, kv(&mut on)).unwrap();
+                assert_eq!(
+                    r.block_cache_bytes() > 0,
+                    cache && (to_it || appends > 0 || piece),
+                    "{what}: the path"
+                );
+                let held = usize::from(wide && cache);
+                assert_eq!(r.block_cache_wide(), held, "{what}: a wide block");
+            }
+            assert!(
+                got == old || got == [b"new".to_vec()],
+                "{what}: {:?}",
+                got.iter()
+                    .map(|v| String::from_utf8_lossy(v))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                Call::Read(key.clone()).plain(&r),
+                Answer::Read(1, vec![b"new".to_vec()]),
+                "{what}: the read after it"
+            );
+            drop(r);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// What counts a handle's block cache answers from inside a scan's callback,
+/// which holds the table of the partition it walks: over the blocks of the
+/// other partitions, and of them all once the scan is done.
+#[test]
+fn the_block_caches_counts_are_answered_inside_a_scan() {
+    let mut db = Db::create(
+        &common::scratch("counts-inside"),
+        Options {
+            zpages: supdb::ZPages::Off,
+            partition_bytes: Some(64 << 10),
+            seal_bytes: 1 << 30,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let k = |i: usize| format!("k{i:05}").into_bytes();
+    for i in 0..4000 {
+        db.append(&k(i), &[b'p'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 1 && db.levels().1 == 0, "partitions");
+    for i in 0..4000 {
+        db.append(&k(i), b"q");
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    r.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap();
+    let counts = |r: &supdb::Reader| {
+        let (clean, sparse, copies, wide) = r.block_cache_kinds();
+        let (blocks, bytes) = r.block_cache_size();
+        assert_eq!(blocks, clean + sparse + copies + wide);
+        assert_eq!(r.block_cache_wide(), wide);
+        assert!(r.block_cache_largest() <= bytes);
+        assert!(r.block_cache_packed().1 <= copies && r.block_cache_identity().0 <= copies);
+        let walked = r.forms_by_partition();
+        let walked = walked.iter().filter(|l| l.contains("walked")).count();
+        (blocks, bytes, walked)
+    };
+    let all = counts(&r);
+    assert!(all.0 > 0 && all.1 == r.block_cache_bytes() && all.2 == 0);
+    let mut inside = None;
+    r.scan(b"", 1, kv(&mut |_, _| inside = Some(counts(&r))))
+        .unwrap();
+    let inside = inside.unwrap();
+    assert!(
+        inside.0 > 0 && inside.0 < all.0 && inside.2 == 1,
+        "{inside:?} inside, {all:?} after"
+    );
+}
+
 /// A handle's census of its memory taken from inside a scan's callback,
 /// which holds the handle's snapshot for its walk: it answers, and the
 /// scan goes on as it began.

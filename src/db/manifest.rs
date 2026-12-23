@@ -46,10 +46,12 @@ impl RunMap {
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     pub(super) fn open(path: &Path, cap: usize) -> Result<RunMap> {
         let (file, held) = vault::open_mapped(path)?;
-        // SAFETY: the file is appended to and never truncated or edited in
-        // the record bytes while a table maps it (`SegmentWriter` patches
-        // only its head reserve, which no reference names), and a read
-        // stays below `run_flushed`. Under a cipher the file is the run's
+        // SAFETY: the file is appended to, and edited in no record bytes
+        // while a table maps it (`SegmentWriter` patches only its head
+        // reserve, which no reference names); it is cut only behind the
+        // last commit's marker (`Db::unwrite_run_batch`), and a read stays
+        // below `run_flushed`, which a commit publishes once nothing of it
+        // can fail. Under a cipher the file is the run's
         // memory file, and `held` keeps the store's cache from giving its
         // pages back for as long as this maps them.
         let map = unsafe { memmap2::MmapOptions::new().len(cap).map(file.as_os()?)? };
@@ -312,6 +314,12 @@ pub(super) fn check_options(opts: &Options) -> Result<()> {
                 most.map_or_else(|| "more".to_string(), |m| m.to_string())
             )));
         }
+    }
+    if opts.sync == SyncPolicy::EveryN(0) {
+        return Err(unsupported(
+            "SyncPolicy::EveryN(0) names no commit to sync at: SyncPolicy::Always syncs at \
+             each, and SyncPolicy::Explicit at none",
+        ));
     }
     if !opts.held_frames && !matches!(opts.sync, SyncPolicy::Explicit) {
         return Err(unsupported(
@@ -726,8 +734,11 @@ pub(super) fn put_back(
         }
         if !found.dir && vault::names(dir)?.is_empty() {
             vault::remove_dir(dir)?;
-            if let Some(parent) = dir.parent() {
-                vault::sync_dir(parent)?;
+            match dir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => vault::sync_dir(p)?,
+                // A name of one component, in the working directory.
+                Some(_) => vault::sync_dir(".")?,
+                None => {}
             }
         }
         Ok(())

@@ -341,8 +341,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **block cache.** A cache of merged scan results, not of disk blocks: for a
   stretch of a partition that scans read beneath unsealed keys, one sorted
   copy. A block is *clean*, with no unsealed key in it; *sparse*, with a
-  few; a merged copy; or *wide*, the open last block, merged as it is walked
-  (`Cached`, `Options::scan_block_cache`, `BlockTable`).
+  few; a merged copy; or *wide*, merged as it is walked: the open last block,
+  and any whose values are more bytes than a form copies (`Cached`,
+  `Options::scan_block_cache`, `BlockTable`).
 - **shed.** Evict a block of the block cache, the least recently used of a
   few sampled (`Options::scan_cache_bytes`).
 - **upkeep.** Keeping the block cache and the scan snapshot current with

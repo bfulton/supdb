@@ -1123,6 +1123,97 @@ fn a_handles_rmw_reads_what_the_key_held_and_puts_its_value() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A read through one handle that another's put lands inside answers one
+/// version of the key: the values it held, or the put's alone. The put is
+/// made from the read's own callback, at the partition's value, over a key
+/// the shared table lacks, one it holds an append of, and one it holds more
+/// of than a point read keeps on its frame, over the partition's value or
+/// over a put; by point read, by a scan from the key and by one that comes to
+/// it after the put; through a handle and through the writer; with a
+/// tombstone in the store and without, over a partition and over a piece
+/// alone.
+#[test]
+fn a_read_a_put_lands_inside_answers_one_version() {
+    let _w = Watchdog::arm("a read with a put inside it waited a minute");
+    for deleted in [false, true] {
+        for sealed in [false, true] {
+            for appends in [0usize, 1, 9] {
+                for (by, writer, over) in ["read", "scan", "scan to it"]
+                    .into_iter()
+                    .flat_map(|b| [false, true].map(|w| (b, w)))
+                    .flat_map(|(b, w)| [false, true].map(|o| (b, w, o)))
+                {
+                    let what = format!(
+                        "{by}, the writer's {writer}, over a put {over}, a delete {deleted}, \
+                             a piece alone {sealed}, {appends} appends"
+                    );
+                    let d = scratch("oneversion");
+                    let mut db = Db::create(&d, options(1 << 20)).unwrap();
+                    db.append(b"h", b"h");
+                    db.append(b"k", b"p");
+                    db.append(b"z", b"z");
+                    if deleted {
+                        db.delete(b"a");
+                    }
+                    db.commit().unwrap();
+                    if sealed {
+                        db.seal().unwrap();
+                    } else {
+                        db.flush().unwrap();
+                    }
+                    db.settle().unwrap();
+                    let (r1, r2) = (db.reader().unwrap(), db.reader().unwrap());
+                    assert!(r2.append(b"other", b"o").unwrap(), "{what}");
+                    if deleted {
+                        assert!(r2.delete(b"gone").unwrap(), "{what}");
+                    }
+                    if over {
+                        assert!(r2.put(b"k", b"p").unwrap());
+                    }
+                    for i in 0..appends {
+                        assert!(r2.append(b"k", format!("a{i}").as_bytes()).unwrap());
+                    }
+                    let old: Vec<Vec<u8>> = std::iter::once(b"p".to_vec())
+                        .chain((0..appends).map(|i| format!("a{i}").into_bytes()))
+                        .collect();
+                    let r1: &supdb::Reader = if writer { &db } else { &r1 };
+                    assert_eq!(handle_values(r1, b"k"), old, "{what}: the fixture");
+                    let mut got: Vec<Vec<u8>> = Vec::new();
+                    let mut wrote = false;
+                    let mut on = |k: &[u8], v: &[u8]| {
+                        if k == b"k" {
+                            got.push(v.to_vec());
+                        }
+                        if !std::mem::replace(&mut wrote, true) {
+                            assert!(r2.put(b"k", b"new").unwrap(), "{what}");
+                        }
+                    };
+                    match by {
+                        "read" => {
+                            r1.read_all(b"k", vf(&mut |v| on(b"k", v))).unwrap();
+                        }
+                        _ => {
+                            let from = if by == "scan" { b"k" } else { b"h" };
+                            r1.scan(from, 2, common::kv(&mut on)).unwrap();
+                        }
+                    }
+                    let new = [b"new".to_vec()];
+                    assert!(
+                        got == old || got == new,
+                        "{what}: {:?}",
+                        got.iter()
+                            .map(|v| String::from_utf8_lossy(v))
+                            .collect::<Vec<_>>()
+                    );
+                    drop((r1, r2));
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&d);
+                }
+            }
+        }
+    }
+}
+
 /// A closure that panics in a read-modify-write leaves the put standing
 /// and its key free: the panic passes through `rmw`, and the next read and
 /// the next writes of the key, by this handle and by another, are made. On

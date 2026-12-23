@@ -970,6 +970,12 @@ impl SegBlob {
         self.0.index_bytes()
     }
 
+    /// Whether any run lies in a data block: where none does, each is in
+    /// its record and no longer than `Options::inline_bytes`.
+    pub(super) fn has_blocks(&self) -> bool {
+        self.0.blocks() > 0
+    }
+
     pub(super) fn advise_random(&self) {
         self.0.advise_random();
     }
@@ -1855,6 +1861,10 @@ pub(super) const RUN_FAULT_TWICE: u8 = 4;
 /// The next write's first `pwritev` writes half of its first part and
 /// answers that count, as a short write does, and the loop goes on.
 pub(super) const RUN_FAULT_SHORT: u8 = 5;
+/// The next write past the file's head that ends off a block, a commit's
+/// tail behind its whole pieces, fails having written nothing.
+#[cfg(all(test, feature = "testing"))]
+pub(super) const RUN_FAULT_TAIL: u8 = 6;
 /// The bits of `AlignedWriter::fault` a test's seam sets.
 pub(super) const RUN_FAULT_SEAM: u8 = 0x07;
 /// A test's writeback error is set on the writer (`HelperFault`): every
@@ -1868,8 +1878,19 @@ pub(super) const RUN_FAULT_WB: u8 = 0x10;
 /// under those compares call a file of the directory's own with no look
 /// at its kind (`vault::File::plain`).
 pub(super) const RUN_FILE_PLACED: u8 = 0x08;
+/// A write failed in the middle of a segment's batch or block, whose file
+/// and records no longer agree (`cut_short`); never reset.
+pub(super) const RUN_ATTN_SHORT: u8 = 0x20;
 /// An fdatasync of the file failed (`AlignedWriter::lose`); never reset.
 pub(super) const RUN_ATTN_LOST: u8 = 0x80;
+
+/// What a segment writer answers from a write that failed part way on
+/// (`RUN_ATTN_SHORT`).
+#[cold]
+#[inline(never)]
+pub(super) fn cut_short() -> std::io::Error {
+    misuse("segment writer: a call after one that failed in the middle of a write")
+}
 
 /// A write the device refused, on its way to the caller: a cold call,
 /// so that the path that answers it lies off the write's own
