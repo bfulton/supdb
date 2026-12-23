@@ -7197,6 +7197,56 @@ fn an_open_verifies_the_key_sections_unless_told_not_to() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store whose key sections are checked as they are read reads them by
+/// the piece, and reads a record of 33 MiB there as any other: after a
+/// reopen the long value and the keys on either side of it read by key and
+/// by a scan. The background check, which would give the reader the section
+/// whole, is kept from running (`publish_in_background`).
+#[test]
+fn a_long_record_of_a_section_checked_as_it_is_read_reads_whole() {
+    let dir = scratch("long-by-the-piece");
+    let opts = Options {
+        inline_bytes: 64 << 20,
+        key_check: supdb::KeyCheck::AtFirstRead,
+        publish_in_background: false,
+        ..common::options()
+    };
+    let long: Vec<u8> = (0..(33u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.put(b"a", b"short");
+    db.put(b"b", &long);
+    db.put(b"c", b"after");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&dir, opts).unwrap();
+    assert!(
+        db.segments_checked_as_read() > 0,
+        "the open left the segment on its checks"
+    );
+    let got = read_vec(&db, b"b");
+    assert_eq!(got.len(), 1, "the long key's values");
+    assert!(got[0] == long, "the long value whole");
+    assert_eq!(read_vec(&db, b"c"), [b"after".to_vec()]);
+    let mut keys = Vec::new();
+    db.scan(
+        b"",
+        10,
+        common::kv(&mut |k, v| keys.push((k.to_vec(), v.len()))),
+    )
+    .unwrap();
+    assert_eq!(
+        keys,
+        [
+            (b"a".to_vec(), 5),
+            (b"b".to_vec(), long.len()),
+            (b"c".to_vec(), 5)
+        ]
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Checked at a piece's first read (`KeyCheck::AtFirstRead`), the store
 /// with a damaged record opens, the open having read the section's header
 /// alone; a key whose record lies in a sound piece answers its value; the

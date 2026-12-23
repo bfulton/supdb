@@ -653,11 +653,11 @@ pub(super) struct Shared {
     pub(super) store_checks: std::sync::Arc<crate::flatindex::StoreChecks>,
     /// The bits every handle's two bytes take at its constructor's end
     /// (`Reader::paged_bits`): `ATTN_PAGED` where the store is under a
-    /// cipher (`pager`), and `ATTN_LAZY` where its open left pieces of its
-    /// segments' key sections to their reads (`KeyCheck::AtFirstRead`),
-    /// whose reads then end through the slow end that answers a piece's
-    /// failure. Set at the open; `ATTN_LAZY` goes once no segment's
-    /// pieces are left to its reads (`Maint::key_check_step`), and a
+    /// cipher (`pager`), and `ATTN_LAZY` where its open left a segment on
+    /// the checks of its key section (`KeyCheck::AtFirstRead`), whose
+    /// reads then end through the slow end that answers a piece's
+    /// failure. Set at the open; `ATTN_LAZY` goes once every segment is
+    /// returned to the plain mapping (`Maint::key_check_step`), and a
     /// handle then drops it at its next slow end (`Reader::lazy_end`).
     pub(super) attn_bits: std::sync::atomic::AtomicU8,
     /// The partitions the open walked for a record with no value, the slot

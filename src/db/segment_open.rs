@@ -211,12 +211,12 @@ impl Seg {
             .unwrap_or(0.0)
     }
 
-    /// Whether pieces of the key section are left to a read's first touch.
-    pub(super) fn key_checks_pending(&self) -> bool {
-        self.lazy
-            .as_ref()
-            .and_then(|l| l.keys.as_ref())
-            .is_some_and(|c| !c.all())
+    /// Whether the key section is read by the piece on its checks: from an
+    /// open under `KeyCheck::AtFirstRead` until the segment's return to the
+    /// plain mapping (`Maint::key_check_step`), a section whose every piece
+    /// the open itself verified included.
+    pub(super) fn on_key_checks(&self) -> bool {
+        self.lazy.as_ref().is_some_and(|l| l.keys.is_some())
     }
 
     /// The record region's place in the segment's file, where the file is
@@ -1430,6 +1430,47 @@ mod taken_over_tests {
         drop(_entered);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A segment of one piece, which its open verified whole as it read the
+    /// first key, is returned to the plain mapping as one of more is: a
+    /// settle leaves neither on its checks.
+    #[test]
+    fn a_segment_its_open_verified_whole_is_returned() {
+        for (keys, pending) in [(1, false), (3000, true)] {
+            let d = scratch(&format!("whole-{keys}"));
+            let mut db = Db::create(&d, opts()).unwrap();
+            load(&mut db, 0..keys);
+            drop(db);
+            let held = Options {
+                publish_in_background: false,
+                ..opts()
+            };
+            let mut db = Db::open(&d, held).unwrap();
+            {
+                let _entered = db.entered();
+                assert!(!db.segs().is_empty(), "premise: a segment");
+                assert!(
+                    db.segs().iter().all(|s| s.lazy.is_some()),
+                    "premise: opened on its checks"
+                );
+                let left = db.segs().iter().any(|s| {
+                    let lazy = s.lazy.as_ref().and_then(|l| l.keys.as_ref());
+                    lazy.is_some_and(|c| !c.all())
+                });
+                assert_eq!(left, pending, "premise: pieces left of {keys} keys");
+            }
+            db.settle().unwrap();
+            {
+                let _entered = db.entered();
+                assert!(
+                    db.segs().iter().all(|s| s.lazy.is_none()),
+                    "{keys} keys: on its checks after a settle"
+                );
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     /// A partition whose fence closes under a piece promoted above it is
