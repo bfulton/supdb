@@ -147,8 +147,7 @@ the open, and refuses a newer one by its version.
   refuses a store with no log file, and damage to a commit that a later write
   knew was durable.
 - A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
-  far as it had come. Where the writer leaves an ordered load meanwhile, it may
-  miss some of the batch.
+  far as it had come, also where the writer leaves an ordered load meanwhile.
 - Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer

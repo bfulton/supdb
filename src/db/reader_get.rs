@@ -2680,7 +2680,7 @@ impl Reader {
         mut f: F,
     ) -> Result<u64> {
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = BELOW || mem.is_empty();
+        let mem_empty = BELOW || mem.holds_none();
         // The key's word once under the live table's seed (`KeyWord`),
         // and under its own by each other source, a fold of two multiplies
         // for the suite's keys: each source hashing the key itself by FNV, a byte at a time and a multiply a
