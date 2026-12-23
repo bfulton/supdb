@@ -525,6 +525,9 @@ mod put_index;
 #[path = "db/tests/dirty.rs"]
 mod dirty;
 #[cfg(test)]
+#[path = "db/tests/kept_memory.rs"]
+mod kept_memory;
+#[cfg(test)]
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;
 

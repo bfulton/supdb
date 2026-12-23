@@ -140,7 +140,7 @@ pub(super) fn bound_pieces_of(
 
 /// A block's run of each base, oldest first, with the cuts its bounds
 /// carry: `None` past the bases or for a base without bounds.
-pub(super) type FrozenRuns<'c> = [Option<(std::ops::Range<usize>, &'c [AtomicU32])>; MAX_FROZEN];
+pub(super) type FrozenRuns<'c> = [Option<(std::ops::Range<usize>, Cuts<'c>)>; MAX_FROZEN];
 
 /// PROTOTYPE: what building a cached block reads, and nothing the cache
 /// keeps: the segments, the live and the frozen memtables, and whether any
@@ -355,13 +355,7 @@ impl<'s> BuildCtx<'s> {
             |i, bound| unsealed.advance_below(i, bound),
             |r, out| rd.cache_key_at(seg, r, out),
         )?;
-        let cuts = (0..unsealed.len())
-            .map(|_| AtomicU32::new(u32::MAX))
-            .collect();
-        let ready = (0..nblocks)
-            .map(|_| std::sync::atomic::AtomicBool::new(false))
-            .collect();
-        let sb = std::sync::Arc::new(SnapBounds { at, cuts, ready });
+        let sb = std::sync::Arc::new(SnapBounds::new(at));
         unsealed.bounds.put(against, sb.clone());
         Ok(sb)
     }
@@ -376,7 +370,7 @@ impl<'s> BuildCtx<'s> {
         &'a self,
         unsealed: &'a Snapshot,
         snap: std::ops::Range<usize>,
-        cuts: &[AtomicU32],
+        cuts: Cuts<'_>,
         frozen: &FrozenRuns<'_>,
         filed: &[(u32, u32)],
         sorted: bool,
@@ -387,7 +381,7 @@ impl<'s> BuildCtx<'s> {
         }
         let run = |s: &'a Snapshot,
                    r: std::ops::Range<usize>,
-                   cuts: &[AtomicU32],
+                   cuts: Cuts<'_>,
                    uk: &dyn Fn(&SnapKey) -> UKey| {
             let mut out: Vec<Over<'a>> = Vec::with_capacity(r.len());
             for i in r {
@@ -397,9 +391,7 @@ impl<'s> BuildCtx<'s> {
                 out.push(Over {
                     key: k,
                     sk: Some(uk(sk)),
-                    cut: cuts
-                        .get(i)
-                        .map_or(u32::MAX, |c| c.load(AtomicOrdering::Relaxed)),
+                    cut: cuts.of(i),
                     pieces: 0..0,
                 });
             }
@@ -413,7 +405,7 @@ impl<'s> BuildCtx<'s> {
             if fr.is_empty() {
                 continue;
             }
-            let fout = run(base, fr.clone(), fcuts, &|e| {
+            let fout = run(base, fr.clone(), *fcuts, &|e| {
                 debug_assert_eq!(e.mem, u32::MAX, "a base holds no live entry");
                 UKey::frozen(i, e.frozen, e.frun)
             })?;
@@ -471,7 +463,7 @@ impl<'s> BuildCtx<'s> {
         &'a self,
         unsealed: &'a Snapshot,
         snap: std::ops::Range<usize>,
-        cuts: &[AtomicU32],
+        cuts: Cuts<'_>,
         frozen: &FrozenRuns<'_>,
         filed: &[(u32, u32)],
         cap: usize,
@@ -479,7 +471,7 @@ impl<'s> BuildCtx<'s> {
         // A source: a run of a snapshot (a base's, `Some(i)`, or the live
         // one's) or the filed keys, with its head's key and prefix.
         enum Run<'s, 'c> {
-            Snap(&'s Snapshot, Option<usize>, &'c [AtomicU32]),
+            Snap(&'s Snapshot, Option<usize>, Cuts<'c>),
             Filed(&'c [(u32, u32)]),
         }
         // A source and its head: the key, its prefix, its entry and its cut,
@@ -515,9 +507,7 @@ impl<'s> BuildCtx<'s> {
                             UKey::live(e.mem, e.lrun)
                         }
                     };
-                    src.cut = sc
-                        .get(src.at)
-                        .map_or(u32::MAX, |c| c.load(AtomicOrdering::Relaxed));
+                    src.cut = sc.of(src.at);
                 }
                 Run::Filed(f) => {
                     let (slot, c) = f[src.at];
@@ -533,7 +523,7 @@ impl<'s> BuildCtx<'s> {
             Vec::with_capacity(MAX_FROZEN + 2);
         for (i, (base, f)) in unsealed.bases.iter().zip(frozen).enumerate() {
             if let Some((fr, fcuts)) = f {
-                runs.push((Run::Snap(base, Some(i), fcuts), fr.clone()));
+                runs.push((Run::Snap(base, Some(i), *fcuts), fr.clone()));
             }
         }
         runs.push((Run::Snap(unsealed, None, cuts), snap));
