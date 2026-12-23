@@ -132,58 +132,82 @@ fn a_dirty_scan_a_put_lands_inside_hands_over_one_version() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// What a pass of the upkeep thread that was cut leaves of a frozen table's
-/// writes (`FormsState::owe_frozen`) is filed by the next scan where the
-/// live log holds nothing past where it was read: the read of the log finds
-/// what is owed all the same. A write read and not filed stands in for the
-/// frozen table's, kept with its table as a freeze's carry keeps one.
+/// A pass that yields (`Options::upkeep_yields`) and that the writer wants
+/// its upkeep back from is cut, and what it leaves of a frozen table's writes
+/// is owed with nothing new in the live table's log: the scan after it finds
+/// no write to read, and files the rest all the same. The pass is run here,
+/// on an understudy, with the ask made before it, over writes read from the
+/// log and kept with their table as a freeze's carry keeps them.
 #[test]
-fn what_a_cut_pass_owes_is_filed_with_nothing_new_in_the_log() {
+fn a_cut_pass_leaves_a_frozen_tables_writes_owed_with_nothing_new_to_read() {
+    const KEYS: u32 = 2000;
     let d = std::env::temp_dir().join(format!("supdb-next-owed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
+        upkeep_yields: true,
         scan_cache_ahead: false,
-        // The commits file nothing themselves.
-        commit_forms: false,
         forms_settle_every: false,
         forms_settle_backlog_pct: 0,
         ..Options::default()
     };
     let mut db = Db::create(&d, opts).unwrap();
-    for k in 0..2000u32 {
-        db.append(format!("k{k:04}").as_bytes(), b"p");
-    }
-    db.commit().unwrap();
+    let write = |db: &mut Db, v: &[u8]| {
+        for k in 0..KEYS {
+            db.append(format!("k{k:05}").as_bytes(), v);
+        }
+        db.commit().unwrap();
+    };
+    write(&mut db, b"p");
     db.flush().unwrap();
     db.settle().unwrap();
-    db.append(b"k0100", b"a");
-    db.commit().unwrap();
-    let scan = |db: &Db| {
-        let mut out: Vec<Vec<u8>> = Vec::new();
-        db.scan(b"k0100", 1, |_: &[u8], v: &[u8]| out.push(v.to_vec()))
-            .unwrap();
-        out
-    };
-    assert_eq!(scan(&db), [b"p".to_vec(), b"a".to_vec()], "a form of it");
-    db.append(b"k0100", b"b");
-    db.commit().unwrap();
-    {
+    db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| ()).unwrap();
+    // The commit after a scan files its writes, and the one after it, with
+    // no scan between, none.
+    write(&mut db, b"a");
+    write(&mut db, b"b");
+    let to = {
         let _in = db.r.entered();
-        assert!(db.r.sync_log(), "the write read");
-        let fs = db.r.fs();
+        assert!(db.r.sync_log(), "the writes read");
+        let (fs, st) = (db.r.fs(), db.r.state());
         let read = std::mem::take(&mut *fs.pending.borrow_mut());
-        assert_eq!(read.len(), 1, "the premise: read, and filed nowhere");
-        fs.pending_frozen
-            .borrow_mut()
-            .push((db.r.state().mem.clone(), read));
-        assert!(!db.r.sync_log(), "nothing new in the log");
-        fs.owe_frozen();
-        // Owed once, however often it is said.
-        fs.owe_frozen();
-    }
-    assert_eq!(scan(&db), [b"p".to_vec(), b"a".to_vec(), b"b".to_vec()]);
-    assert!(db.r.fs().pending_frozen.borrow().is_empty());
+        assert_eq!(read.len(), KEYS as usize, "the premise: filed nowhere");
+        fs.pending_frozen.borrow_mut().push((st.mem.clone(), read));
+        let (log, len, wm) = st.mem.committed_at();
+        UpkeepTo {
+            gen: st.gen,
+            log,
+            len,
+            wm,
+            force: true,
+            lent: 0,
+            big: 0,
+            lives: st.lives,
+        }
+    };
+    let mut thread = db.understudy();
+    let fs = db.r.lend_fs().unwrap();
+    let word = &db.shared.upkeep.state;
+    word.fetch_or(LEND_WANT, AtomicOrdering::AcqRel);
+    let (fs, ran, whole) = thread.upkeep_pass(fs, to);
+    word.fetch_and(!LEND_WANT, AtomicOrdering::AcqRel);
+    assert!(ran && !whole, "the pass ran and was cut: {ran} {whole}");
+    let left: usize = fs.pending_frozen.borrow().iter().map(|t| t.1.len()).sum();
+    assert_eq!(left, KEYS as usize, "cut before its first step");
+    *db.r.fs.0.get_mut() = Some(fs);
+    let (mut n, mut bad) = (0, 0);
+    let mut got: Vec<u8> = Vec::new();
+    db.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
+        got.extend_from_slice(v);
+        n += 1;
+        if n % 3 == 0 {
+            bad += usize::from(got != b"pab");
+            got.clear();
+        }
+    })
+    .unwrap();
+    assert_eq!((n, bad), (3 * KEYS as usize, 0), "values, and keys misread");
+    drop(thread);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

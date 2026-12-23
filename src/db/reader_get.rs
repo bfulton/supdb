@@ -3624,9 +3624,6 @@ impl Reader {
     pub(super) fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
-        if self.fs().log_gen.get() != st.gen && self.fs().take_frozen_owed() {
-            moved = true;
-        }
         if self.fs().log_gen.get() != st.gen && self.rebase_tables(st) {
             moved = true;
         } else if self.fs().log_gen.get() != st.gen {

@@ -1227,9 +1227,10 @@ impl Reader {
             whole = !self.fs().log_short.replace(false);
             // What a cut left of the frozen tables' tails is owed by the
             // next read of the log, whoever makes it, the live table
-            // written or not.
+            // written or not: read as of no state, it carries the tables to
+            // its own (`rebase_tables`) and says that it moved.
             if !self.fs().pending_frozen.borrow().is_empty() {
-                self.fs().owe_frozen();
+                self.fs().log_gen.set(u64::MAX);
             }
             self.fs().pass_batch.set(0);
             self.sweep_retired_forms();
