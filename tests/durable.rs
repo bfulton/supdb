@@ -20695,6 +20695,129 @@ fn merge_refused(opts: Options, name: &str) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A batch acknowledged whole whose records pass the key section's limit
+/// is one table, and its seal writes it in pieces under the limit: over an
+/// empty store and over a partition, by the records laid a batch at a time
+/// and one by one, with keys of many values and of none, with the segment
+/// work on a thread, in one file, and as the log an open replays. The store
+/// takes commits after it, and reads the same through a reopen.
+#[test]
+fn a_batch_past_the_key_sections_limit_seals_in_pieces_under_it() {
+    const CAP: usize = 72 << 10;
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Shape {
+        Empty,
+        OverAPartition,
+        Chains,
+        NoCopy,
+        Replayed,
+    }
+    let base = |bg: bool, lays: bool| {
+        let mut o = capped(CAP, bg);
+        o.direct_ingest = false;
+        o.merge_past_recs = false;
+        o.seal_lays_runs = lays;
+        o
+    };
+    let mut cases = vec![
+        ("laid", Shape::Empty, base(false, true)),
+        ("one-by-one", Shape::Empty, base(false, false)),
+        ("bg", Shape::Empty, base(true, true)),
+        ("partition", Shape::OverAPartition, base(false, true)),
+        ("chains", Shape::Chains, base(false, true)),
+        ("replayed", Shape::Replayed, base(false, true)),
+    ];
+    // Its seal the commit's own, far from every scan, which copies nothing
+    // and walks the table (`Options::seal_snapshot_far`).
+    cases.push(("no-copy", Shape::NoCopy, base(false, true)));
+    let mut one = base(false, true);
+    one.one_file = true;
+    cases.push(("one", Shape::Empty, one));
+    let key = |i: u32| format!("k{i:05}").into_bytes();
+    let dump = |db: &Db| {
+        let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        db.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+        )
+        .unwrap();
+        got
+    };
+    for (name, shape, o) in cases {
+        let chains = matches!(shape, Shape::Chains | Shape::NoCopy);
+        let d = scratch(&format!("dur-batch-past-{name}"));
+        let mut lowered = o.clone();
+        if shape == Shape::Replayed {
+            // Written under the limit as it is, and opened under the test's.
+            lowered.segment.max_recs = Options::default().segment.max_recs;
+            lowered.seal_bytes = 1 << 30;
+        }
+        let mut db = Db::create(&d, lowered).unwrap();
+        let mut want = std::collections::BTreeMap::new();
+        if shape == Shape::OverAPartition {
+            for i in [500, 1500, 2500] {
+                db.append(&key(i), b"before");
+                want.insert(key(i), vec![b"before".to_vec()]);
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+            assert_eq!(db.partition_ranges().len(), 1, "{name}: the premise");
+        }
+        if shape != Shape::NoCopy {
+            assert!(dump(&db).len() == want.len(), "{name}: before");
+        }
+        for i in (0..4000u32).rev() {
+            let k = key(i);
+            let vals: &mut Vec<Vec<u8>> = want.entry(k.clone()).or_default();
+            if chains && i % 7 == 0 {
+                db.delete(&k);
+                continue;
+            }
+            for j in 0..if chains { 1 + i % 4 } else { 1 } {
+                let v = format!("{i:020}{j:020}").into_bytes();
+                db.append(&k, &v);
+                vals.push(v);
+            }
+        }
+        db.commit()
+            .unwrap_or_else(|e| panic!("{name}: the batch: {e}"));
+        if shape == Shape::Replayed {
+            assert_eq!(common::seg_names(&d).len(), 0, "{name}: the premise");
+            drop(db);
+            db = Db::open(&d, o.clone()).unwrap();
+        }
+        db.flush().unwrap_or_else(|e| panic!("{name}: flush: {e}"));
+        db.settle()
+            .unwrap_or_else(|e| panic!("{name}: settle: {e}"));
+        let copies = db.stats().seal_table_snapshots;
+        assert_eq!(copies == 0, shape == Shape::NoCopy, "{name}: the premise");
+        let mut flat: Vec<(Vec<u8>, Vec<u8>)> = want
+            .iter()
+            .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+            .collect();
+        assert!(dump(&db) == flat, "{name}: the batch reads");
+        assert!(db.segments() > 1, "{name}: the premise, a seal cut");
+        for round in 0..2 {
+            db.append(&key(9000 + round), b"after");
+            flat.push((key(9000 + round), b"after".to_vec()));
+            db.flush().unwrap_or_else(|e| panic!("{name}: after: {e}"));
+            db.settle().unwrap_or_else(|e| panic!("{name}: after: {e}"));
+            assert!(dump(&db) == flat, "{name}: and what came after");
+            drop(db);
+            db = Db::open(&d, o.clone()).unwrap();
+            assert!(dump(&db) == flat, "{name}: reopened");
+            for (k, v) in flat.iter().step_by(97) {
+                let mut got = Vec::new();
+                db.read_all(k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+                assert!(got.contains(v), "{name}: a point read");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The smallest records -- the empty key, empty values, keys of one and three bytes --
 /// under a key section's limit a test lowered: a load, flushes, merges and
 /// the splits of partitions grown past it, in the clear, with the segment

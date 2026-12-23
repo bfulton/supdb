@@ -3,6 +3,47 @@
 
 use super::*;
 
+/// `ranges` with each cut ahead of a key whose record could take its
+/// piece's key section past `cap`, as a merge cuts its output
+/// (`Emitter::cut`): a batch committed whole is one table, whatever its
+/// size. `key_at` and `record` are the table's `n` keys in order and the
+/// most each one's record takes; `cuts` is how many pieces more were
+/// numbered.
+#[cold]
+#[inline(never)]
+fn cut_ranges<'a>(
+    ranges: Vec<Fence>,
+    n: usize,
+    cap: usize,
+    cuts: usize,
+    key_at: &dyn Fn(usize) -> &'a [u8],
+    record: &mut dyn FnMut(usize) -> usize,
+) -> Result<Vec<Fence>> {
+    let most = ranges.len() + cuts;
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (mut lo, hi) in ranges {
+        let mut section = 0;
+        while at < n {
+            let k = key_at(at);
+            if hi.as_ref().is_some_and(|h| k >= h.as_slice()) {
+                break;
+            }
+            let len = record(at);
+            if section > 0 && section + len > cap {
+                let join = cut_join(Some(key_at(at - 1)), k)?;
+                out.push((std::mem::replace(&mut lo, join.clone()), Some(join)));
+                section = 0;
+            }
+            section += len;
+            at += 1;
+        }
+        out.push((lo, hi));
+    }
+    debug_assert!(out.len() <= most, "{} pieces of {most}", out.len());
+    Ok(out)
+}
+
 impl Db {
     /// Freeze the memtable and hand the frozen table to a thread that writes it as one immutable segment in today's store
     /// format, in two phases. Readable: the segment's index and then the
@@ -652,13 +693,23 @@ impl Db {
             .filter(|s| s.level > 0)
             .map(|s| (s.lo.clone(), s.hi.clone()))
             .collect();
-        let first_id = self
-            .shared
-            .next_seg
-            .fetch_add(fences.len().max(1) as u64, AtomicOrdering::Relaxed);
         let dir = self.dir.clone();
         let mut opts = Db::segment_opts(&self.opts);
         self.shared.job_buffers(&mut opts);
+        // The pieces a batch past the key section's limit takes over its
+        // ranges' one each (`cut_ranges`), numbered here with the rest: any
+        // two that a cut parts hold over the limit between them.
+        let recs_cap = opts.max_recs().min(flatindex::MAX_RECS);
+        let recs = table.records_most(self.opts.inline_bytes);
+        let cuts = if recs > recs_cap {
+            recs.div_ceil(recs_cap) * 2
+        } else {
+            0
+        };
+        let first_id = self
+            .shared
+            .next_seg
+            .fetch_add((fences.len().max(1) + cuts) as u64, AtomicOrdering::Relaxed);
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
@@ -876,6 +927,29 @@ impl Db {
                 vec![(Vec::new(), None)]
             } else {
                 fences
+            };
+            let ranges = if cuts == 0 {
+                ranges
+            } else {
+                // A key's record at the most: its writes', or a run's that
+                // goes to a block.
+                let most = record_past_key(inline_max);
+                let mut offs = Vec::new();
+                let mut record = |at: usize| {
+                    let (writes, bytes) = match stream {
+                        Some(s) => {
+                            let (n, v) = s.arena.run(s.ents[at].frun);
+                            (n as usize, v.len())
+                        }
+                        None => {
+                            mem.live_offs_into(mem.entry(order[at] as usize), &mut offs, SEE_ALL);
+                            let bytes = offs.iter().map(|&o| mem.value_at(o).len()).sum();
+                            (offs.len(), bytes)
+                        }
+                    };
+                    key_at(at).len() + (RECORD_OVERHEAD * writes.max(1) + bytes).min(most)
+                };
+                cut_ranges(ranges, order.len(), recs_cap, cuts, &key_at, &mut record)?
             };
             let mut names = Vec::new();
             let mut facts = Vec::new();

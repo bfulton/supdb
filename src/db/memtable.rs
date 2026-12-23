@@ -6471,6 +6471,19 @@ impl MemTable {
         }
     }
 
+    /// The bytes of a segment's records the table's entries take at the
+    /// most, a run up to `inline_max` bytes inline: by its writes, as
+    /// `note_records` counts them, and by its keys where a shared table
+    /// counts no writes.
+    pub(super) fn records_most(&self, inline_max: usize) -> usize {
+        let past = if self.shared.is_some() {
+            self.len().saturating_mul(record_past_key(inline_max))
+        } else {
+            RECORD_OVERHEAD * self.log_len()
+        };
+        past.saturating_add(self.key_bytes() + self.value_bytes())
+    }
+
     /// Shared: `w` to `key` from the writer whose strides `l` holds, beside
     /// every other writer; false, and nothing written, where the table is
     /// full and is the owner's to freeze. See `SharedTable`. `rd` is the
