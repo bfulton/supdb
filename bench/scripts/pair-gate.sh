@@ -273,7 +273,8 @@ CARGO
   # file of it not committed, one deleted, each file's time the copy's, and
   # nothing of the head's suite.
   bh() { (cd "$R" && PATH="$r/bin:$PATH" TMPDIR="$st" CARGO_TARGET_DIR="$r/duet" sh bench/scripts/pair-gate.sh --build-head "$1"); }
-  sed -i 's|^{ cat|{ ls ../src; find ../src -newer "$0" -name lib.rs; cat|' "$r/bin/cargo" || exit 2
+  # Written beside and copied over: `sed -i` takes a suffix on macOS.
+  sed 's|^{ cat|{ ls ../src; find ../src -newer "$0" -name lib.rs; cat|' "$r/bin/cargo" > "$r/cargo" && cat "$r/cargo" > "$r/bin/cargo" || exit 2
   echo "engine head, edited" > "$R/src/lib.rs" && touch -t 200101010000 "$R/src/lib.rs" && echo y > "$R/src/fresh.rs" && rm "$R/src/gone.rs" || exit 2
   bin=$(bh "$A" 2>"$r/err") && [ "$bin" = "$(cd "$r/duet" && pwd -P)/release/bench" ] \
     && grep -q "^engine head, edited$" "$bin" && grep -q "^suite base$" "$bin" && grep -q "^fresh.rs$" "$bin" \

@@ -526,3 +526,4 @@ tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-fi
 tests/data/door.txt	thread src/db/vault.rs *	1	2	a writer of a cipher store's marker tries the directory's lock for a bounded time, asleep between its tries, where it waited for good on whoever held it
 tests/data/door.txt	allow src/db.rs checkpoint_claim	0	1	a checkpoint's directory is claimed by one call, which makes it or takes over what a crash left there: the caller's destination, which is no store's file, by the system's own calls
 tests/data/unreached.txt	src/db.rs impl Db::fn zpages_settle	0	16	the lines Db::zpages_settle_with held, moved with its body into the one function that called it
+tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam (testing) that keeps a builder ahead waiting with the forms it has built in hand (tests/settle.rs, src/db/tests/race_held.rs), at no key, entry, block or step of an operation
