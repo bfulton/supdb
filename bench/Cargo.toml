@@ -94,7 +94,7 @@ snap = { version = "1", optional = true }
 # every example and test binary -- not the codec the engine ships, and the
 # decode is the largest fixed cost of a read from the z form. The cross-check
 # is the feature below.
-lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 
 [build-dependencies]
 # For FASTER's C++ store and its shim (`vendor/faster`), for LZAV under

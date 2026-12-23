@@ -1166,6 +1166,10 @@ pub struct Db {
     /// seal in the same commit chooses the next table by (`seal_live`).
     pub(super) share_seen: u64,
     pub(super) share_wrote: bool,
+    /// Whether the seal the look at the handles made has dropped the batch
+    /// staged behind it (`Db::share`, `Db::note_dropped`): the commit that
+    /// looked answers that failure itself (`share_look_failed`).
+    pub(super) look_dropped: bool,
     /// A shared table has been frozen since `max_key` was last brought up
     /// to the store (`refresh_max_key`): a handle's write, and the
     /// writer's own into a shared table, moves no `max_key`, so the keys
@@ -1192,6 +1196,11 @@ pub struct Db {
     /// which goes with the batch it was part of where that batch is
     /// dropped (`rollback`); any other error kept there is answered.
     pub(super) pending_refusal: bool,
+    /// The log is still to say that a run of ordered ingest closed
+    /// unsynced before its next frame (`Db::say_loose_run`): the step was
+    /// refused, its failure or one before it is in `pending_err`, and the
+    /// call that answers that makes the step again.
+    pub(super) run_unsaid: bool,
     /// The store's kept failure, as its answer (`kept_answer`): the first
     /// error after which the device may not hold what the store told it
     /// to. The writer's own -- a failed fdatasync or fsync of the log (the
@@ -1248,9 +1257,12 @@ pub struct Db {
     /// and before the first the commits the open replayed from files of
     /// the log it did not sync (`Db::open`): read back is not synced.
     pub(super) unsynced: u32,
-    /// The sequence below which every commit was durable when a `flush`
-    /// last returned: its segments named by a slot on the device. Beside
-    /// the log's own (`Wal::durable`), what a mark says (`cipher_mark`).
+    /// The sequence below which every commit was durable when a `flush` or
+    /// a `sync` last returned, and before the first the caller's own word
+    /// for it, the mark the open was held to (`StoreCipher::expect`).
+    /// Beside the log's own (`Wal::durable`), which an open starts at what
+    /// the files name and not at where its replay ended, what a mark says
+    /// (`cipher_mark`).
     pub(super) flushed: u64,
     /// The sequence the last commit with no frames ended at
     /// (`Options::held_frames` off): that commit and every one before it

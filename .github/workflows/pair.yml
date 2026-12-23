@@ -5,8 +5,8 @@ name: pair
 # over the arms, passes and rungs a person names (scripts/check.sh pair:
 # bench/scripts/pair-gate.sh, after the gate has been shown to fail a build
 # made a tenth slower by hand and to pass the head against itself). Run by
-# hand: every pull request's run pairs the whole quick row already (the
-# quick jobs of ci.yml), and this is for a shape that row does not take.
+# hand: every pull request's run times the engine against its base as duets
+# (the `perf` job of ci.yml), and this is for a shape those do not take.
 # The base left empty is the merge-base of the run's head and main
 # (scripts/base.sh).
 

@@ -94,8 +94,10 @@ impl Db {
     /// sequence below which every commit was durable when the last call
     /// that promises durability returned -- a `sync`, a `flush`, a commit
     /// the policy synced -- and nothing past that, so a crash takes nothing
-    /// it names. Read after such a call returned; nothing for a store not
-    /// under a cipher.
+    /// it names. Read after such a call returned: straight after an open it
+    /// is what the store's files say, or the mark the open was held to
+    /// where that is later, and a `sync` brings it to every commit the open
+    /// found. Nothing for a store not under a cipher.
     pub fn cipher_mark(&self) -> Option<vault::CipherMark> {
         let v = self.vault.as_ref()?;
         Some(vault::CipherMark::new(
@@ -214,6 +216,10 @@ impl Db {
             }
             return Ok(());
         }
+        debug_assert!(
+            !self.run_unsaid || !self.wal.staged(),
+            "a frame past a run the log does not say closed unsynced"
+        );
         self.wal.mark_commit();
         self.log_trim();
         if let Err(e) = self.wal.write() {
@@ -477,7 +483,15 @@ impl Db {
             t.push((vault::real(&self.wal.path), Some(self.wal.synced)));
         }
         self.wal.drop_synced();
-        self.unsynced = 0;
+        // Every commit is covered but those of an open run whose file is
+        // their log, and watched, which its own sync counts (`sync_run`).
+        let run = self
+            .direct
+            .as_ref()
+            .is_some_and(|d| d.unsynced && d.watch.is_some());
+        if !run {
+            self.unsynced = 0;
+        }
         Ok(())
     }
 

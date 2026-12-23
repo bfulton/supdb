@@ -831,6 +831,14 @@ Benchmarking* (2020), with one CPU for their two.
   build: the bytes a load hands to the files and those it leaves there, and
   the bytes an open reads and replays. One that grew by a hundredth is the
   change's, and one that was not the same at every run is held to the signs.
+- **Times** are judged by the same rule, less being better and printed as the
+  rate they make, so twice the time is -50%: the open of a store a run left
+  (`recover open_ms`) and the slowest hundredth of a load's commits
+  (`commit_p99_us`). One run of either says less than a rate's does, so what
+  is ruled out before it is settled is ten in a hundred of an open and
+  twenty-five of a tail (`TIMES`, `scripts/duet.py`).
+- **The passes** are the suite's (`Passes::NAMES`), each timed or left out by
+  name with its reason, and the self-test fails on one that is neither.
 - **The order** is the tests that failed on GitHub most recently (each failed
   run leaves their names as its annotations), then those that failed most
   before there was that record (`scripts/duet-seed.txt`), then the rest, the
@@ -847,8 +855,12 @@ Benchmarking* (2020), with one CPU for their two.
   would declare it.
 - **What it cannot see**: threads that contend across cores, since they share
   one; the rate of readers beside a writer, which on one CPU is the
-  kernel's division of it; a cold read; a burst of updates too short to
-  share; and the comparators, which the builds leave out.
+  kernel's division of it, and the tails there; a cold read, a cold open and
+  the first read after an open, which are the device's answer; the tail of a
+  read; a burst of updates too short to share; a write made by a call of its
+  own (`Db::put`, `Db::append`), since the suite writes in batches; and the
+  comparators, which the builds leave out. The `cost` group counts the
+  instructions of the writes made one a call (its `work` probe) on `main`.
 
 ## Figures
 
