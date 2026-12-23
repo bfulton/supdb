@@ -195,9 +195,10 @@ fn a_scan_asks_one_segment_whether_a_piece_stands() {
 }
 
 /// A walk that asked the store's word in a phase of long scans, and found
-/// the phase ended or a fill begun by the time it holds the list, advises
-/// nothing and lists nothing: the look that puts back what is listed may
-/// have been and gone.
+/// the phase ended by the time it holds the list, advises nothing and lists
+/// nothing: the look that puts back what is listed may have been and gone.
+/// In a fill it lists what it walks and asks nothing of the kernel, which
+/// the fill has.
 #[test]
 fn a_phase_ended_before_the_list_is_held_advises_nothing() {
     let dir = std::env::temp_dir().join(format!("supdb-next-phase-late-{}", std::process::id()));
@@ -221,15 +222,37 @@ fn a_phase_ended_before_the_list_is_held_advises_nothing() {
         listed
     };
     let word = &r.shared.advice;
-    for ended in [ADVICE_FAR, ADVICE_FILL, ADVICE_FAR | ADVICE_FILL] {
+    let asked = || r.shared.z.seg_advices.load(AtomicOrdering::Relaxed);
+    let before = asked();
+    for ended in [ADVICE_FAR, ADVICE_FAR | ADVICE_FILL] {
         word.store(ended, AtomicOrdering::Relaxed);
         assert_eq!(left(), 0, "{ended}");
     }
+    assert_eq!(asked(), before);
     word.store(0, AtomicOrdering::Relaxed);
     assert_eq!(left(), 1, "in the phase");
+    assert_eq!(asked(), before + 1);
     word.store(ADVICE_FAR, AtomicOrdering::Relaxed);
     r.far_again();
     assert_eq!(r.shared.near().len(), 0, "put back");
+    let before = asked();
+    word.store(ADVICE_FILL, AtomicOrdering::Relaxed);
+    assert_eq!(left(), 1, "in a fill");
+    assert_eq!(asked(), before, "the fill's advice");
+    // The fill asks for every segment as it begins, a scan's among them,
+    // which may have been listed in the fill's word.
+    r.advise_fill(true);
+    assert_eq!(asked() - before, r.segs().len() as u64, "a fill begun");
+    // A stretch of commits that ends in a fill and a phase of scans leaves
+    // what it had to the scans, which take it for theirs already.
+    r.shared.near().clear();
+    r.segs()[0].near.store(false, AtomicOrdering::Relaxed);
+    word.store(ADVICE_FAR, AtomicOrdering::Relaxed);
+    assert!(r.quiet_begins(&r.segs()[0]), "a stretch");
+    word.store(ADVICE_FILL, AtomicOrdering::Relaxed);
+    r.quiet_ends(&r.segs()[0]);
+    assert_eq!(left(), 1, "the scan's");
+    assert_eq!(r.shared.near().len(), 1, "listed");
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

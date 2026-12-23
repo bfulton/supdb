@@ -5376,6 +5376,41 @@ fn a_stretch_of_commits_with_no_read_leaves_the_segments_the_kernels_advice() {
     assert_eq!(normal(&db), segs, "the fill's");
     assert_eq!(fill(&db, 0), (1, 1), "premise: the room gone");
     assert_eq!(normal(&db), 0, "put back with the fill");
+    // One that ends under a long scan leaves what the scan walks its
+    // advice, for the point read that ends the phase to put back.
+    for p in common::store_paths(&dir) {
+        if p.to_string_lossy().ends_with(".sup") {
+            unmap_pages(&p);
+            evict(&p);
+        }
+    }
+    assert_eq!(fill(&db, 1 << 30), (2, 1), "premise: a second fill");
+    assert!(db.advice_random(), "premise: a phase of point reads");
+    let mut under = None;
+    r.scan(
+        b"",
+        5_000,
+        common::kv(&mut |_, _| {
+            under.get_or_insert_with(|| (fill(&db, 0), normal(&db)));
+        }),
+    )
+    .unwrap();
+    assert_eq!(under, Some(((2, 2), 1)), "the partition the scan is in");
+    assert!(normal(&db) > 1, "and those it came to");
+    point(&db);
+    assert_eq!(normal(&db), 0, "put back");
+    // A handle's reads under a snapshot are of a table that takes no commit
+    // once a seal has frozen it.
+    r.snapshot();
+    slow(&mut db, &mut commits, "a snapshot");
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    slow(&mut db, &mut commits, "a snapshot's table frozen");
+    r.release();
+    commits(&mut db, false);
+    assert_eq!(normal(&db), STEP, "the snapshot given up");
+    db.hold_seal_landing(false);
+    drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

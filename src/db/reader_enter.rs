@@ -1599,11 +1599,10 @@ impl Reader {
     }
 
     /// Partition `pi` entered by a scan that has left the one before it:
-    /// one test of the store's word, which says a phase of long scans in no
-    /// fill.
+    /// one test of the store's word, which says a phase of long scans.
     #[inline(always)]
     pub(super) fn scan_enter(&self, pi: usize) {
-        if self.shared.advice.load(AtomicOrdering::Relaxed) & (ADVICE_FAR | ADVICE_FILL) == 0 {
+        if self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR == 0 {
             self.scan_enters(pi, false);
         }
     }
@@ -1620,6 +1619,10 @@ impl Reader {
     /// last look at the list, or not advised at all. `first` where the scan
     /// begins here: pieces not aligned to a partition are read whole by the
     /// one scan, and asked of there alone.
+    ///
+    /// In a fill, which gives every segment the kernel's advice, they are
+    /// listed and nothing is asked of the kernel: the fill may end under
+    /// the scan, and leaves the listed ones their advice (`advise_fill`).
     #[cold]
     #[inline(never)]
     pub(super) fn scan_enters(&self, pi: usize, first: bool) {
@@ -1641,15 +1644,18 @@ impl Reader {
             return;
         }
         let mut near = self.shared.near();
-        if self.shared.advice.load(AtomicOrdering::Relaxed) & (ADVICE_FAR | ADVICE_FILL) != 0 {
+        let word = self.shared.advice.load(AtomicOrdering::Relaxed);
+        if word & ADVICE_FAR != 0 {
             return;
         }
         for s in part.into_iter().chain(pieces) {
             if s.near.swap(true, AtomicOrdering::Relaxed) {
                 continue;
             }
-            s.blob.advise_normal();
-            zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+            if word & ADVICE_FILL == 0 {
+                s.blob.advise_normal();
+                zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+            }
             list_seg(&mut near, s);
         }
     }
@@ -1708,11 +1714,8 @@ impl Reader {
     pub(super) fn quiet_ends(&self, s: &std::sync::Arc<Seg>) {
         let mut near = self.shared.near();
         let word = self.shared.advice.load(AtomicOrdering::Relaxed);
-        if word & ADVICE_FILL != 0 {
-            s.near.store(false, AtomicOrdering::Relaxed);
-            return;
-        }
-        if let Some(z) = s.z.get() {
+        let filling = word & ADVICE_FILL != 0;
+        if let Some(z) = s.z.get().filter(|_| !filling) {
             z.advise(true);
         }
         if word & ADVICE_FAR == 0 {
@@ -1720,6 +1723,9 @@ impl Reader {
             return;
         }
         s.near.store(false, AtomicOrdering::Relaxed);
+        if filling {
+            return;
+        }
         s.blob.advise_random();
         zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
     }
@@ -1729,7 +1735,9 @@ impl Reader {
     /// far apart again. By the segment work alone, which also opens every
     /// segment published while the store runs, so none is opened by one
     /// word and published under another. The segments a phase of long scans
-    /// has listed stay theirs.
+    /// has listed stay theirs at its end; at its beginning they are asked
+    /// for with the rest, since a scan that lists one from here on leaves
+    /// the asking to this.
     pub(super) fn advise_fill(&self, on: bool) {
         let word = &self.shared.advice;
         {
@@ -1743,7 +1751,7 @@ impl Reader {
         self.advise_forms(!on);
         for s in self.segs() {
             let _near = self.shared.near();
-            if s.near.load(AtomicOrdering::Relaxed) {
+            if !on && s.near.load(AtomicOrdering::Relaxed) {
                 continue;
             }
             if on {
