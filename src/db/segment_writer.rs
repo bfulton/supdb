@@ -1177,7 +1177,8 @@ impl HelperSeams {
         if self.fail.is_some() || self.fault.as_ref().is_some_and(|f| f.armed()) {
             return self.sync(dup).map(|()| true);
         }
-        dup.written_back(at, len)
+        let ranges = self.fault.as_ref().is_some_and(|f| f.ranges());
+        dup.written_back(at, len).map(|alone| alone || ranges)
     }
 
     #[cold]
@@ -4675,6 +4676,7 @@ pub struct HelperFault {
     pub(super) hold_row: std::sync::atomic::AtomicBool,
     pub(super) looked: std::sync::atomic::AtomicBool,
     pub(super) handed: std::sync::atomic::AtomicBool,
+    pub(super) ranges: std::sync::atomic::AtomicBool,
     /// A duplicate of the description the error was reported to, the
     /// helper's.
     pub(super) met: std::sync::Mutex<Option<vault::File>>,
@@ -4710,6 +4712,9 @@ impl HelperFault {
         match *self {}
     }
     pub(super) fn before_row(&self) {
+        match *self {}
+    }
+    pub(super) fn ranges(&self) -> bool {
         match *self {}
     }
     pub(super) fn row_handed(&self) {
@@ -4779,6 +4784,17 @@ impl HelperFault {
             return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
         }
         Ok(())
+    }
+
+    /// The helper's waits for a range are answered as the range's alone
+    /// while `on`, on a filesystem or a system too that answers them by the
+    /// file's sync (`vault::File::written_back`).
+    pub fn answer_ranges(&self, on: bool) {
+        self.ranges.store(on, AtomicOrdering::Release);
+    }
+
+    pub(super) fn ranges(&self) -> bool {
+        self.ranges.load(AtomicOrdering::Acquire)
     }
 
     /// Waits for `flag`, which a thread that runs sets.

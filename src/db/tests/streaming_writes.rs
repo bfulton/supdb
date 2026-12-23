@@ -129,8 +129,10 @@ fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
         let mut out = AlignedWriter::new(file, PIECE as usize, ahead, maps).unwrap();
         out.back = back;
         out.section = section;
-        // Its syncs and waits the seam's, which every filesystem answers.
-        out.helper_fault = Some(std::sync::Arc::new(HelperFault::default()));
+        // Every filesystem answers its waits, by a sync where by no range.
+        let fault = std::sync::Arc::new(HelperFault::default());
+        fault.answer_ranges(true);
+        out.helper_fault = Some(fault);
         let (mut done, mut woken) = (0, 0);
         while out.written < end {
             // A whole piece, which is written at once: one landing.
