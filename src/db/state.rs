@@ -1666,23 +1666,35 @@ pub(super) fn trim_due(held: usize, floor: usize, stride: usize) -> (usize, bool
     (floor, held >= floor.saturating_add(stride))
 }
 
+/// One look at what the allocator holds free (`free`), and the pages given
+/// back (`trim`) where that is due (`trim_due`): the floor of the next
+/// look, and whether they were. No more than was free before the trim
+/// counts as given back: what a thread frees while the trim runs may lie in
+/// an arena it has passed. None where the allocator cannot say.
+pub(super) fn trim_look(
+    floor: usize,
+    stride: usize,
+    free: impl Fn() -> Option<usize>,
+    trim: impl FnOnce(),
+) -> Option<(usize, bool)> {
+    let held = free()?;
+    let (floor, due) = trim_due(held, floor, stride);
+    if !due {
+        return Some((floor, false));
+    }
+    trim();
+    Some((free().map_or(held, |left| left.min(held)), true))
+}
+
 /// Give the system the pages the allocator holds free, if it holds
-/// `stride` more than it did when it was last asked to (`trim_due`), by
+/// `stride` more than it did when it was last asked to (`trim_look`), by
 /// its free count (`heap::free_bytes`). Pages, not chunks: glibc releases
 /// the whole pages inside every free chunk of every arena, not only a
 /// heap's top.
 pub(super) fn trim_free_memory(shared: &Shared, stride: usize) {
     let t = std::time::Instant::now();
-    let Some(held) = heap::free_bytes() else {
-        return;
-    };
-    let (floor, due) = trim_due(
-        held,
-        shared.trim_floor.load(AtomicOrdering::Relaxed),
-        stride,
-    );
-    shared.trim_floor.store(floor, AtomicOrdering::Relaxed);
-    if due {
+    let floor = shared.trim_floor.load(AtomicOrdering::Relaxed);
+    let look = trim_look(floor, stride, heap::free_bytes, || {
         let before = heap::resident_beyond_use();
         heap::trim();
         if let (Some(b), Some(a)) = (before, heap::resident_beyond_use()) {
@@ -1690,8 +1702,12 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize) {
                 .trim_returned
                 .fetch_add(b.saturating_sub(a) as u64, AtomicOrdering::Relaxed);
         }
-        let left = heap::free_bytes().unwrap_or(held);
-        shared.trim_floor.store(left, AtomicOrdering::Relaxed);
+    });
+    let Some((floor, trimmed)) = look else {
+        return;
+    };
+    shared.trim_floor.store(floor, AtomicOrdering::Relaxed);
+    if trimmed {
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
     }
     shared.trim_looks.fetch_add(1, AtomicOrdering::Relaxed);
