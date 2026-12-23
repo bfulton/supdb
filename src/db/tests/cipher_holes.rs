@@ -1460,3 +1460,63 @@ fn a_log_replayed_into_several_tables_is_found_from_each_ones_slot() {
         });
     }
 }
+
+/// A table the replay fills that ends in the log file the open began in,
+/// whose covered records have a hole: the slot that covers the table says
+/// the place the open began from and not the file's head, so that the next
+/// open reads from there too and holds every commit.
+#[test]
+fn a_table_filled_in_the_file_of_the_slots_place_leaves_the_place() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-hole-tables-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let o = || Options {
+        seal_bytes: 256 << 20,
+        ..opts()
+    };
+    let (covered, bigs) = (14, 4);
+    let mut db = Db::create(&dir, o()).unwrap();
+    let mut records = Vec::new();
+    for c in 0..covered {
+        let at = db.wal_durable().2 as usize;
+        db.put(&key(c), &val(c));
+        db.commit().unwrap();
+        records.push((at, db.wal_durable().2 as usize));
+    }
+    db.seal().unwrap();
+    db.settle().unwrap();
+    for i in 0..bigs {
+        db.put(format!("m{i}").as_bytes(), &vec![i as u8; 3 << 20]);
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    let log = db.wal_durable().0;
+    assert_eq!(log, Db::wal_path(&dir, 0), "the premise: one log file");
+    db.crash();
+    let mut bytes = std::fs::read(&log).unwrap();
+    let end = records[4].0;
+    assert!(end < WAL_PAGE as usize, "the premise: the hole in one page");
+    bytes[records[1].0..end].fill(0);
+    std::fs::write(&log, &bytes).unwrap();
+    table_ends::ARENA_TOP.with(|t| t.set(3));
+    for open in 0..3 {
+        let mut db = Db::open(&dir, o()).unwrap_or_else(|e| panic!("open {open}: {e}"));
+        db.settle().unwrap();
+        let sealed = db.shared.seal_counts.joins.load(AtomicOrdering::Relaxed);
+        assert_eq!(
+            sealed,
+            if open == 0 { bigs as u64 - 1 } else { 0 },
+            "{open}"
+        );
+        holds(&db, covered).unwrap_or_else(|e| panic!("open {open}: {e}"));
+        for i in 0..bigs {
+            let mut got = Vec::new();
+            db.read_all(format!("m{i}").as_bytes(), |v| got.push((v.len(), v[0])))
+                .unwrap();
+            assert_eq!(got, [(3 << 20, i as u8)], "open {open}: m{i}");
+        }
+        db.crash();
+        assert!(log.exists(), "the file the last table is in stands");
+    }
+    table_ends::ARENA_TOP.with(|t| t.set(ARENA_BLOCKS));
+    let _ = std::fs::remove_dir_all(&dir);
+}

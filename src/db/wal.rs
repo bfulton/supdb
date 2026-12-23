@@ -2503,8 +2503,9 @@ impl Wal {
     }
 
     /// Under a cipher, the log's place where a table an open's replay filled
-    /// ends, at `seq`, a record of the log file `id`: the file's head, which
-    /// every record ahead of holds a sequence below. The slot that covers the
+    /// ends, at `seq`, a record of the log file `id`, which the open has
+    /// `synced` or not: the file's head, which every record ahead of holds a
+    /// sequence below. The slot that covers the
     /// table and no more says it, and leaves the file standing, whose records
     /// end past it; the place the open began from may be in a file the slot
     /// retires. None for a file of v0.1.0's form, which is read whole and past
@@ -2512,7 +2513,7 @@ impl Wal {
     #[cfg(feature = "cipher")]
     #[cold]
     #[inline(never)]
-    pub(super) fn note_head(dir: &Path, id: u64, seq: u64) -> Result<()> {
+    pub(super) fn note_head(dir: &Path, id: u64, seq: u64, synced: bool) -> Result<()> {
         let Some(v) = vault::under(dir) else {
             return Ok(());
         };
@@ -2528,7 +2529,7 @@ impl Wal {
                     at: wal_sealed_len(&enc) as u64,
                     tag: link,
                     exact: false,
-                    synced: false,
+                    synced,
                 };
                 v.note_place(seq, place);
             }

@@ -3,7 +3,7 @@ use super::*;
 thread_local! {
     /// The blocks an arena this thread makes may hold, for a test that
     /// reaches the end of one: sixteen gigabytes of values otherwise.
-    static ARENA_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(ARENA_BLOCKS) };
+    pub(super) static ARENA_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(ARENA_BLOCKS) };
 }
 
 /// `ByteArena::top` of an arena this thread makes; see `ARENA_TOP`.

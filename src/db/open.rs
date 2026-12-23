@@ -2069,6 +2069,10 @@ impl Db {
         let mut link = None;
         let mut walked = false;
         let mut links: Vec<Option<After>> = Vec::with_capacity(wal_ids.len());
+        // The log files the tables the replay filled end in, each with the
+        // sequence the first of them there ends below (`Wal::note_head`).
+        #[cfg(feature = "cipher")]
+        let mut heads: Vec<(u64, u64)> = Vec::new();
         for (i, &id) in wal_ids.iter().enumerate() {
             let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| wal_ids[b]), id, &mut link)?;
             if matches!(walk, LogWalk::Covered) {
@@ -2159,7 +2163,12 @@ impl Db {
             }
             #[cfg(feature = "cipher")]
             if let Some(&(_, end)) = filled.get(had) {
-                Wal::note_head(dir, id, end)?;
+                // In the file the slot's place is in that place stands, the
+                // nearest below the table's end: what is before it is not
+                // to be read.
+                if !matches!(walk, LogWalk::From(_)) {
+                    heads.push((id, end));
+                }
             }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
@@ -2219,6 +2228,10 @@ impl Db {
                 &mut open_synced,
                 &mut wal_opened,
             )?;
+        }
+        #[cfg(feature = "cipher")]
+        for (id, end) in heads {
+            Wal::note_head(dir, id, end, log_synced.contains(&id))?;
         }
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before a log
