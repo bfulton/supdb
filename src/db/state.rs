@@ -1991,6 +1991,16 @@ pub(super) struct RetireList<T> {
     /// and take weakened fail it (`scripts/loom.sh`'s red input
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
+    /// The epoch of the oldest pin when a sweep last put items back, every
+    /// one of them replaced past it; `u64::MAX` before any has. What is
+    /// replaced after is replaced past it too, so while a pin at it stands
+    /// there is nothing in the list to free, but for an item whose tag was
+    /// taken before that pin and which came to the list after that sweep:
+    /// it waits for the pin to go. A sweep that finds the pin standing
+    /// (`Readers::stands`) leaves the list as it is: read whole at every
+    /// operation's end, a list a long read holds cost each operation what
+    /// every publish since the read began had left in it.
+    pub(super) kept_past: crate::sync::AtomicU64,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2012,6 +2022,12 @@ thread_local! {
     pub(super) static ON_UPKEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the retired items this thread's sweeps read.
+    pub(super) static SWEPT_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct RetireNode<T> {
     pub(super) epoch: u64,
     /// Never read: held to be dropped.
@@ -2026,6 +2042,7 @@ impl<T> RetireList<T> {
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
             asks: crate::sync::AtomicU64::new(0),
+            kept_past: crate::sync::AtomicU64::new(u64::MAX),
             #[cfg(feature = "testing")]
             taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -2128,6 +2145,31 @@ impl<T> RetireList<T> {
         }
     }
 
+    /// A sweep that takes the list whatever stood at the last one.
+    #[cfg(test)]
+    pub(super) fn sweep(&self, oldest: impl FnMut(u64) -> u64) {
+        self.sweep_unless(|_| false, oldest);
+    }
+
+    /// Whether the pin the last sweep kept everything past stands still, by
+    /// `stands`: nothing in the list is to be freed (`kept_past`). A sweep
+    /// a test is to hold with the list taken takes it.
+    fn all_held(&self, stands: &impl Fn(u64) -> bool) -> bool {
+        #[cfg(feature = "testing")]
+        if self.taken_hold.load(AtomicOrdering::Acquire) & TAKEN_HOLD != 0
+            && ON_UPKEEP.with(|t| t.get())
+        {
+            return false;
+        }
+        let past = self.kept_past.load(AtomicOrdering::Relaxed);
+        past != u64::MAX && stands(past)
+    }
+
+    /// `sweep_unless` by the pins of `rd`.
+    pub(super) fn sweep_past(&self, rd: &Readers) {
+        self.sweep_unless(|at| rd.stands(at), |low| rd.oldest_for(low));
+    }
+
     /// Drop every item no reader pinned at `oldest()` or later can reach
     /// -- `oldest` answering the oldest epoch a reader is pinned at -- and
     /// keep the rest. The list is taken before the pins are read, never
@@ -2140,7 +2182,17 @@ impl<T> RetireList<T> {
     /// nothing, and `oldest` is where the sweep's barrier is: it is told
     /// the lowest tag in the list, so it can answer without one when no
     /// pin it can see is at or past that tag (`Readers::oldest_for`).
-    pub(super) fn sweep(&self, mut oldest: impl FnMut(u64) -> u64) {
+    ///
+    /// `stands` says whether a pin at an epoch still stands, and where one
+    /// does at the epoch the last sweep kept everything past (`kept_past`)
+    /// the list is not taken. Asked after this sweep is counted, as the
+    /// pins are read after it: of two leaves that each read the other's pin
+    /// standing, the one counted later reads the other's unpin.
+    pub(super) fn sweep_unless(
+        &self,
+        stands: impl Fn(u64) -> bool,
+        mut oldest: impl FnMut(u64) -> u64,
+    ) {
         // Nothing retired, in the list or in a sweep's hands.
         if self.len.load(AtomicOrdering::Relaxed) == 0 {
             return;
@@ -2148,6 +2200,9 @@ impl<T> RetireList<T> {
         // Said before the list is taken, and so after the unpin this sweep
         // follows (`asks`).
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if self.all_held(&stands) {
+            return;
+        }
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
             if p.is_null() {
@@ -2160,6 +2215,8 @@ impl<T> RetireList<T> {
             let mut lowest = u64::MAX;
             let mut q = p;
             while !q.is_null() {
+                #[cfg(test)]
+                SWEPT_READ.with(|n| n.set(n.get() + 1));
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
                 unsafe {
@@ -2192,6 +2249,7 @@ impl<T> RetireList<T> {
             if first.is_null() {
                 return;
             }
+            self.kept_past.store(oldest, AtomicOrdering::Relaxed);
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
             // in these hands, or came after the put back and has it now:

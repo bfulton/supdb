@@ -905,7 +905,7 @@ pub(super) fn z_take_cell(shared: &Shared, seg: &Seg, drop: bool) -> bool {
         unsafe { &*p }.drop_cache();
     }
     shared.retired_z.push(tag, RetiredZ(p));
-    shared.retired_z.sweep(|low| shared.readers.oldest_for(low));
+    shared.retired_z.sweep_past(&shared.readers);
     shared.owe();
     true
 }

@@ -49,9 +49,7 @@ impl Maint {
         // pinned before it: here and nowhere else, before this look pins,
         // and whatever the gate reads now.
         if self.shared.retired_heads.len() > 0 {
-            self.shared
-                .retired_heads
-                .sweep(|low| self.shared.readers.oldest_for(low));
+            self.shared.retired_heads.sweep_past(&self.shared.readers);
         }
         if !self.opts.heads_owned {
             return;
@@ -5265,7 +5263,7 @@ impl Maint {
                         if !old.is_null() {
                             let tag = shared.readers.bump();
                             shared.retired_z.push(tag, RetiredZ(old));
-                            shared.retired_z.sweep(|low| shared.readers.oldest_for(low));
+                            shared.retired_z.sweep_past(&shared.readers);
                             shared.owe();
                         }
                         ev.built(&built);

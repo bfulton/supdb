@@ -355,3 +355,51 @@ fn a_publish_of_the_forms_goes_over_the_blocks_marked() {
     assert!(few > 0, "premise: a commit publishes a form");
     assert!(many <= few + 4, "{many} blocks asked, {few} of few");
 }
+
+/// An operation's end under a standing cursor reads none of what was
+/// replaced since the cursor began: there is nothing there to free.
+#[test]
+fn an_operation_beside_a_cursor_reads_none_of_the_replaced_states() {
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        publish_in_background: false,
+        l0_trigger: 1000,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let (mut db, d, _) = partitioned("standing", 2, opts);
+    let h = db.reader().unwrap();
+    let mut c = h.cursor(b"", usize::MAX);
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        for i in 0..20 {
+            db.put(&key(i), b"again");
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        // The first end after a publish may look for the pin once.
+        db.put(&key(3), b"again");
+        held.push(db.shared.retired.len());
+        let read = over(&SWEPT_READ, || {
+            for i in 0..50 {
+                db.put(&key(i), b"again");
+            }
+            assert!(db.count(&key(3)).unwrap() > 0);
+        });
+        assert_eq!(read, 0, "over {held:?} replaced");
+    }
+    assert!(
+        held[0] >= 10 && held[1] >= held[0] + 10,
+        "premise: {held:?}"
+    );
+    assert!(c.next_value().unwrap().is_some(), "the cursor reads on");
+    drop(c);
+    drop(h);
+    db.put(&key(3), b"again");
+    db.commit().unwrap();
+    db.put(&key(3), b"again");
+    assert_eq!(db.shared.retired.len(), 0, "freed once the cursor is gone");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -4139,6 +4139,23 @@ impl Readers {
         self.oldest_walk(lowest)
     }
 
+    /// Whether the pin the last walk found oldest was taken at `at` and
+    /// still stands: read with no barrier, as `oldest_for` reads it, and
+    /// trusted as it is there, to say that nothing is freed. A pin in a
+    /// chunk past the first array is not looked for.
+    pub(super) fn stands(&self, at: u64) -> bool {
+        let slot = self.block_slot.load(AtomicOrdering::Relaxed);
+        let standing = self
+            .slots
+            .first()
+            .get(slot)
+            .is_some_and(|s| s.epoch.load(AtomicOrdering::Relaxed) == at);
+        if standing {
+            self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        standing
+    }
+
     /// `oldest_for` where the remembered pin does not answer: the walk of
     /// every slot, behind the barrier where the plain walk frees nothing,
     /// and the lowest pin it finds remembered. Out of line, so that the

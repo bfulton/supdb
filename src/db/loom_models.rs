@@ -135,15 +135,18 @@ impl World {
     fn leave(&self, slot: usize) {
         self.readers.unpin(slot);
         if self.retired.len() > 0 {
-            self.retired.sweep(|low| {
-                let pre = self.readers.block_slot.load(Relaxed);
-                let o = self.readers.oldest_for(low);
-                let post = self.readers.block_slot.load(Relaxed);
-                self.log.lock().unwrap().push(format!(
-                    "slot {slot} sweep low {low} oldest {o} block {pre}->{post}"
-                ));
-                o
-            });
+            self.retired.sweep_unless(
+                |at| self.readers.stands(at),
+                |low| {
+                    let pre = self.readers.block_slot.load(Relaxed);
+                    let o = self.readers.oldest_for(low);
+                    let post = self.readers.block_slot.load(Relaxed);
+                    self.log.lock().unwrap().push(format!(
+                        "slot {slot} sweep low {low} oldest {o} block {pre}->{post}"
+                    ));
+                    o
+                },
+            );
             let len = self.retired.len();
             self.log
                 .lock()
@@ -548,9 +551,38 @@ fn a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind() {
         let (r, l) = (rd.clone(), list.clone());
         let leaver = loom::thread::spawn(move || {
             r.unpin(slot);
-            l.sweep(|low| r.oldest_for(low));
+            l.sweep_past(&r);
         });
-        list.sweep(|low| rd.oldest_for(low));
+        list.sweep_past(&rd);
+        leaver.join().unwrap();
+        assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
+/// Two readers leaving at once, each with its leave's sweep, over an item
+/// both their pins hold and a sweep has kept past the older: the one whose
+/// sweep finds that pin standing leaves the list as it is
+/// (`RetireList::kept_past`), and the item is freed all the same, by the
+/// other's sweep, which reads the first one's unpin.
+#[test]
+fn a_leave_that_reads_no_list_beside_another_leaves_nothing_behind() {
+    model(2, || {
+        let rd = Arc::new(Readers::with_slots(false, 2));
+        let list = Arc::new(RetireList::<u64>::new());
+        let old = rd.claim_in(0..2).expect("a slot");
+        rd.pin(old);
+        let young = rd.claim_in(0..2).expect("a slot");
+        rd.pin(young);
+        list.push(rd.bump(), 0);
+        list.sweep_past(&rd);
+        assert_eq!(list.len(), 1, "premise: kept past the pins");
+        let (r, l) = (rd.clone(), list.clone());
+        let leaver = loom::thread::spawn(move || {
+            r.unpin(young);
+            l.sweep_past(&r);
+        });
+        rd.unpin(old);
+        list.sweep_past(&rd);
         leaver.join().unwrap();
         assert_eq!(list.len(), 0, "an item left behind past every pin");
     });

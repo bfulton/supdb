@@ -1281,9 +1281,7 @@ impl Reader {
         }
         // Replaced in the state; one is dropped, and so freed, once every
         // handle that could be between the load and the clone has left.
-        self.shared
-            .retired_snaps
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_snaps.sweep_past(&self.shared.readers);
     }
 
     /// The replaced states no pinned reader can still be walking.
@@ -1292,9 +1290,7 @@ impl Reader {
     // instructions of every read's end.
     #[inline(never)]
     pub(super) fn sweep_retired_states(&self) {
-        self.shared
-            .retired
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired.sweep_past(&self.shared.readers);
     }
 
     /// The form files taken out of their cells that no pinned reader can
@@ -1307,9 +1303,7 @@ impl Reader {
         if self.shared.retired_z.len() == 0 {
             return;
         }
-        self.shared
-            .retired_z
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_z.sweep_past(&self.shared.readers);
     }
 
     /// Free the replaced canonical forms no pinned reader can
@@ -1325,9 +1319,7 @@ impl Reader {
         self.shared.readers.bump();
         // Replaced by the writer and unreachable since; one is dropped,
         // and so freed, once every reader that could hold it has left.
-        self.shared
-            .retired_forms
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_forms.sweep_past(&self.shared.readers);
     }
 
     /// The sweep at the end of an operation (`Options::forms_fit_sweep`):

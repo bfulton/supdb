@@ -1865,7 +1865,7 @@ impl<T> QuietList for RetireList<T> {
         RetireList::len_quiet(self)
     }
     fn sweep_past(&self, rd: &Readers) {
-        self.sweep(|low| rd.oldest_for(low));
+        RetireList::sweep_past(self, rd);
     }
 }
 
@@ -2130,7 +2130,7 @@ pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T)
 pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, item: T) {
     let tag = readers.bump();
     list.push(tag, item);
-    list.sweep(|low| readers.oldest_for(low));
+    list.sweep_past(readers);
 }
 
 /// `p` published over `cur` in what readers follow, or nothing where
