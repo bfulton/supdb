@@ -1492,9 +1492,7 @@ impl Db {
         // the mark goes.
         if held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK) {
             for n in &listed {
-                let ours = (n.starts_with("wal-") && !n.ends_with(".aside"))
-                    || (n.starts_with("direct-") && n.ends_with(".tmp"));
-                if ours {
+                if Db::log_id(n).is_some() || Db::run_id(n).is_some() {
                     vault::guard(&dir.join(n))?;
                 }
             }
@@ -1624,11 +1622,7 @@ impl Db {
         let mut stale_deletes = 0u64;
         for name in &listed {
             let name = name.clone();
-            if let Some(id) = name
-                .strip_prefix("direct-")
-                .and_then(|r| r.strip_suffix(".tmp"))
-                .and_then(|r| r.parse::<u64>().ok())
-            {
+            if let Some(id) = Db::run_id(&name) {
                 direct_tmps.push((id, dir.join(&name)));
             } else if let Some((a, b)) = Db::cov_range(&name) {
                 if b <= sealed {
@@ -1741,13 +1735,7 @@ impl Db {
             }
         }
         if !runs.is_empty() {
-            let mut chain: Vec<u64> = Vec::new();
-            for name in &listed {
-                if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
-                    chain.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
-                }
-            }
-            chain.sort_unstable();
+            let chain = Db::log_ids(&listed);
             // What the log holds before a run is made durable before the
             // run's piece is: a piece is synced and named in the manifest,
             // and frames that a killed process left in the page cache
@@ -1853,16 +1841,14 @@ impl Db {
             vault::sync_dir(dir)?;
         }
         (slot, synced) = (slots.slot, slots.synced);
-        let mut wal_ids: Vec<u64> = Vec::new();
+        let mut wal_ids = Db::log_ids(&listed);
         // Every spare the open finds, and log files after the one the log
         // ended at: removed once the open has decided the store is what
         // it reads, with everything else it removes.
         let mut spare_extra: Vec<PathBuf> = Vec::new();
         let mut wal_later: Vec<u64> = Vec::new();
         for name in &listed {
-            if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
-                wal_ids.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
-            } else if name.starts_with("spare-") {
+            if Db::spare_id(name).is_some() {
                 // A retired log kept for recycling, by a life before this
                 // one: never this life's pool. Once an open has decided
                 // where history ends, nothing on the device that can later
@@ -1881,7 +1867,6 @@ impl Db {
                 spare_extra.push(dir.join(name));
             }
         }
-        wal_ids.sort_unstable();
         // The platform's one reading for the whole open (`Platform`).
         let reading = Platform::read(&opts);
         let platform = Platform::Read(&reading);

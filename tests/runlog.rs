@@ -1931,6 +1931,85 @@ fn a_run_begun_behind_a_sync_refuses_a_gap_before_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A run begun over commits no sync had covered says nothing of them, and
+/// neither does the slot. The sync that covers it covers the run before it
+/// too, and the live log file's first page then names both: the history
+/// ending inside the first run is refused by that page, where the second
+/// run alone would go as the tail of a crash.
+#[test]
+fn a_run_synced_past_where_the_history_ends_is_refused() {
+    let d = scratch("synced-past");
+    let everyn = || Options {
+        sync: SyncPolicy::EveryN(3),
+        seal_bytes: 1 << 20,
+        adaptive_shape: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, everyn()).unwrap();
+    db.hold_seal_landing(true);
+    ordered_batch(&mut db, 0);
+    ordered_batch(&mut db, 1);
+    db.seal().unwrap();
+    assert_eq!(
+        db.runs_unsynced(),
+        (None, 1),
+        "premise: begun over a loose run"
+    );
+    ordered_batch(&mut db, 2);
+    ordered_batch(&mut db, 3);
+    db.crash();
+    let runs = begun_runs(&d);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    // A byte of the first run's second batch.
+    let first = d.join(&runs[0]);
+    let mut bytes = std::fs::read(&first).unwrap();
+    let whole = bytes.clone();
+    let at = bytes.len() * 3 / 4;
+    bytes[at] ^= 1;
+    std::fs::write(&first, &bytes).unwrap();
+    let before = names(&d, "");
+    let e = Db::open(&d, everyn()).err().expect("refused");
+    assert!(e.to_string().contains("a durable commit is missing"), "{e}");
+    assert_eq!(names(&d, ""), before, "the refusal removed a file");
+    // The first run gone whole, which leaves nothing of it to say so.
+    std::fs::remove_file(&first).unwrap();
+    let before = names(&d, "");
+    let e = Db::open(&d, everyn()).err().expect("refused");
+    assert!(e.to_string().contains("a durable commit is missing"), "{e}");
+    assert_eq!(names(&d, ""), before, "the refusal removed a file");
+    std::fs::write(&first, &whole).unwrap();
+    let db = Db::open(&d, everyn()).unwrap();
+    assert!((0..4).all(|b| holds(&db, b)), "whole again, it reads whole");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two runs that start at one sequence are a run and its copy under
+/// another run's name. The open refused them after it had taken one into a
+/// piece, in words that named neither; it names both, the directory as
+/// found.
+#[test]
+fn a_run_copied_under_another_runs_name_is_refused_by_name() {
+    let d = scratch("run-copied");
+    let mut db = Db::create(&d, inline(buffered())).unwrap();
+    ordered_batch(&mut db, 0);
+    ordered_batch(&mut db, 1);
+    db.crash();
+    let runs = begun_runs(&d);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let copy = "direct-00000077.tmp";
+    std::fs::copy(d.join(&runs[0]), d.join(copy)).unwrap();
+    let before = names(&d, "");
+    let e = Db::open(&d, buffered()).err().expect("refused").to_string();
+    assert!(e.contains(&runs[0]) && e.contains(copy), "{e}");
+    assert_eq!(names(&d, ""), before, "the refusal changed the directory");
+    std::fs::remove_file(d.join(copy)).unwrap();
+    let db = Db::open(&d, buffered()).unwrap();
+    assert!(holds(&db, 0) && holds(&db, 1));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run says everything before it was synced only where it was. Two
 /// states a writer reaches with nothing in its lists and something
 /// unsynced all the same: frames a reopen replayed, which a killed writer

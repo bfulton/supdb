@@ -104,13 +104,15 @@ The last sequence has literals only and no offset. The container always gives th
 
 ### 2.1 Every name
 
+A number in a name of a log, a spare, a run or a `cov-` range is written with exactly the digits its grammar gives. A file whose name differs in any byte is not the store's: the open passes over it and leaves it.
+
 | Name | Grammar | What it is | Format 5 |
 |---|---|---|---|
 | `LOCK` | literal | The store's lock, held by `flock`. 0 bytes; never read. | directory |
 | `manifest` | literal | Manifest slot 0 (section 3). | directory |
 | `manifest.alt` | literal | Manifest slot 1. | directory |
 | `manifest.tmp` | literal | A creation's first slot before its rename. | directory |
-| `wal-<id>` | `wal-{id:08}` | A log file (section 5). `id` is the text after `wal-`, as a decimal `u64`. | directory |
+| `wal-<id>` | `wal-{id:08}` | A log file (section 5). | directory |
 | `wal-<id>.aside` | `wal-{id:08}.aside` | A copy of a log whose first sector read zero. Never replayed. | directory |
 | `spare-<id>` | `spare-{id:08}` | A log file kept for reuse. Never replayed; the open removes it. | directory |
 | `seg-<id>-<end>.sup` | `seg-{id:08}-{end:016}.sup` | A segment of level 0 that holds the writes below sequence `end`. | extent |

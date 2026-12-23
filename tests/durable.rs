@@ -17651,6 +17651,53 @@ fn log_dir_of(d: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// A file whose name is not one the store writes is a stranger's, whatever
+/// it begins with: `wal-0` beside `wal-00000000` was read as the same log a
+/// second time, and the retirement of the one removed the other; and a
+/// copy with an ending of its own refused every open in words that named no
+/// file. Each is passed over and left as it is, and the store reads and
+/// writes on.
+#[test]
+fn a_file_beside_the_log_under_a_name_the_store_does_not_write_is_left_alone() {
+    let d = scratch("strangers");
+    let opts = young(&d);
+    let log = std::fs::read(d.join("wal-00000000")).unwrap();
+    let strangers = [
+        "wal-0",
+        "wal-000000000",
+        "wal-+0000000",
+        "wal-00000000.bak",
+        "wal-00000003 copy",
+        "spare-0",
+        "spare-00000001.bak",
+        "direct-0.tmp",
+        "direct-00000000.tmp.bak",
+        "cov-0-9",
+        "cov-0000000000000000-0000000000000009.bak",
+    ];
+    for n in strangers {
+        std::fs::write(d.join(n), &log).unwrap();
+    }
+    for life in 0..3u32 {
+        let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("life {life}: {e}"));
+        for k in 0..3 + life {
+            assert_eq!(db.count(key(k).as_bytes()).unwrap(), 1, "life {life}: {k}");
+        }
+        db.put(key(3 + life).as_bytes(), b"v0");
+        db.commit().unwrap();
+        // The second life retires the log the names are near.
+        if life == 1 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        db.crash();
+        for n in strangers {
+            assert!(std::fs::read(d.join(n)).unwrap() == log, "life {life}: {n}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Every bit of a log file's name and kind, changed one at a time under a
 /// young store: the open refuses with the directory as found, or reads
 /// every commit. The bit that says the file is in pages, cleared, had the

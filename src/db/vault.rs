@@ -1155,7 +1155,7 @@ fn first_bound(dir: &Path) -> Result<u64> {
         let Some(id) = name
             .to_str()
             .and_then(|n| n.strip_prefix("wal-"))
-            .and_then(|n| n.parse::<u64>().ok())
+            .and_then(|n| n.parse::<u64>().ok().filter(|id| n == format!("{id:08}")))
         else {
             continue;
         };
