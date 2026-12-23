@@ -491,23 +491,32 @@ impl Seg {
         // Before the ordered index, which an open that finds it to be of
         // other bytes writes again from these.
         if first.is_some_and(|first| !Db::name_fits(name, first, last)) {
+            // Said of keys no checksum was asked of: those first, all of them
+            // where the index is another file's too. Beside its own index, a
+            // key whose piece is damaged says nothing of the file's range,
+            // and the reads of that piece answer for it.
             if row != KeyRow::Verify {
-                // Said of keys no checksum was asked of: those first.
-                return Seg::open_full(
-                    dir,
-                    name,
-                    random,
-                    advise_ord,
-                    verify,
-                    KeyRow::Verify,
-                    facts,
-                );
+                let own = key_row_crc(&blob).is_ok_and(|crc| {
+                    crate::ordindex::OrdIndex::open_bound(&dir.join(&oname), blob.keys(), crc)
+                        .is_ok()
+                });
+                if !own {
+                    return Seg::open_full(
+                        dir,
+                        name,
+                        random,
+                        advise_ord,
+                        verify,
+                        KeyRow::Verify,
+                        facts,
+                    );
+                }
             }
-            return Err(Seg::refused(
-                dir,
-                name,
-                err("it holds keys outside the range its name gives, as another segment's file does"),
-            ));
+            if row == KeyRow::Verify || !Db::holds_keys_of(dir, name, Db::name_fits) {
+                let why = "it holds keys outside the range its name gives, \
+                           as another segment's file does";
+                return Err(Seg::refused(dir, name, err(why)));
+            }
         }
         let (mut ord, ord_rebuilt) =
             Seg::open_ord(dir, name, &oname, &blob, random, row == KeyRow::Landing)

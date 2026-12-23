@@ -10308,10 +10308,13 @@ fn an_open_after_an_opens_own_failed_sync_names_only_what_the_device_holds() {
             let d = scratch(&format!("open-lost-{form}"));
             let life = Options {
                 sync: SyncPolicy::EveryN(u32::MAX),
+                // No seal takes the log the open after this life syncs.
+                seal_bytes: 64 << 20,
                 ..no_runs(o.clone())
             };
             let opts = Options {
                 sync,
+                seal_bytes: o.seal_bytes,
                 ..life.clone()
             };
             // A batch is longer than two pages of the log.

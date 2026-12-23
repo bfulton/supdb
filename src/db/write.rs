@@ -488,6 +488,19 @@ impl Db {
     /// open or its reads answer as such; one with no key has none out of its
     /// range.
     fn holds_its_range(dir: &Path, name: &str) -> bool {
+        Db::holds_keys_of(dir, name, |name, first, last| {
+            Db::name_takes(name, first) && Db::name_low(name).is_none_or(|lo| last >= lo.as_slice())
+        })
+    }
+
+    /// Whether the first and last keys of the segment named `name` are ones
+    /// `fits` takes, each read through its pieces' checksums. True where they
+    /// cannot be read, or it has none.
+    pub(super) fn holds_keys_of(
+        dir: &Path,
+        name: &str,
+        fits: impl Fn(&str, &[u8], &[u8]) -> bool,
+    ) -> bool {
         let unchecked = crate::blob::BlobOptions {
             verify_index: false,
             ..Default::default()
@@ -503,7 +516,7 @@ impl Db {
         let (Some(first), Some(last)) = (b.key_at(0), last) else {
             return true;
         };
-        Db::name_takes(name, first) && Db::name_low(name).is_none_or(|lo| last >= lo.as_slice())
+        fits(name, first, last)
     }
 
     /// The open's refusal of a segment the slot it takes does not name,

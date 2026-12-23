@@ -369,7 +369,6 @@ src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind
 src/db/vault.rs	LogCipher::<item>	log record	code	3	S6	one of them the impl of the build without the cipher, whose log cipher is a type nothing makes
 src/db/vault.rs	LogCipher::reaches	log record	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db/vault.rs	a_log_record_opens_only_behind_the_one_it_was_sealed_after	log record	test	4	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db/vault.rs	an_envelope_that_fails_leaves_no_file	kind of form file	test	2	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	seg/ord/form ident	test	10	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	enum LogCipher	log record	code	1	S6	the build without the cipher: a log's cipher a type nothing makes, so every branch on one folds away
 src/db/vault.rs	LogCipher::new	log record	code	2	S6	
@@ -545,7 +544,8 @@ src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of
 src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)
 src/db.rs	Db::create	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Db::drop_in_child	vault (field or module word)	code	1	stays	the child's drop leaks the parent's vault: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
-src/db.rs	Db::drop_pages	vault::under	code	1	stays	an open takes an ordered index from the device in a store in the clear alone: under a cipher its envelope is synced, and each chunk held to its tag
+src/db.rs	Db::pending_whole	vault::under	code	1	stays	an open holds a handle of each pending segment for its sync in a store in the clear alone: under a cipher the envelope was synced before the slot named it
+src/db.rs	write_ord_ahead	vault::under	code	1	stays	an ordered index has its name once it is synced: under a cipher that is its envelope's, and the memory file has it at once
 src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Reader::drop	pager	code	1	stays	a caller's handle dropped: under a cipher the cache counts its users, and the last ends its evictor
 src/db.rs	Reader::new_reader	pager	code	2	stays	a caller's handle made: under a cipher its looks are rests, written with its other fields (CLAUDE.md, the plain store price: a handle made), and the cache counts it among its users

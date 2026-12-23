@@ -240,24 +240,30 @@ fn a_seals_directory_is_synced_beside_its_segment() {
         let dirs = Arc::new(AtomicU64::new(0));
         let held = Arc::new(AtomicU64::new(0));
         let beside = Arc::new(AtomicBool::new(false));
+        // The directory's fsyncs that began with the segment's name in it: one
+        // may answer before the segment's own begins.
+        let named = Arc::new(AtomicBool::new(false));
         s.after_sync({
-            let (dirs, d) = (dirs.clone(), d.clone());
+            let (dirs, named, d) = (dirs.clone(), named.clone(), d.clone());
             Arc::new(move |_: &str, p: &Path, _, _| {
-                if p == d {
+                if p == d && named.load(SeqCst) {
                     dirs.fetch_add(1, SeqCst);
                 }
             })
         });
         s.before_sync({
             let (dirs, held, beside) = (dirs.clone(), held.clone(), beside.clone());
+            let (named, d) = (named.clone(), d.clone());
             Arc::new(move |w: &str, p: &Path| {
+                if p == d && !common::seg_names(&d).is_empty() {
+                    named.store(true, SeqCst);
+                }
                 // The seal's, the first: a merge the settle runs syncs its
                 // outputs with no directory's beside.
                 if w == "fsync" && a_segment(p) && held.fetch_add(1, SeqCst) == 0 {
-                    let from = dirs.load(SeqCst);
                     // Caught, since a panic cannot leave the layer.
                     let seen = std::panic::catch_unwind(|| {
-                        common::wait_for("the directory's fsync", || dirs.load(SeqCst) > from);
+                        common::wait_for("the directory's fsync", || dirs.load(SeqCst) > 0);
                     });
                     beside.store(seen.is_ok(), SeqCst);
                 }

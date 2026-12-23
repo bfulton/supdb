@@ -593,6 +593,7 @@ fn forge_block_at(b: &mut [u8], i: usize, off: usize) {
 fn a_block_over_the_key_section_is_refused_and_every_order_of_them_opens() {
     let dir = common::scratch("hostile-orders");
     let mut all = shapes();
+    let common_shapes = all.len();
     // The section alone, and one whose blocks outgrew its records before its
     // records outgrew them.
     for long in [0usize, 100] {
@@ -618,6 +619,10 @@ fn a_block_over_the_key_section_is_refused_and_every_order_of_them_opens() {
     }
     let mut orders = std::collections::BTreeSet::new();
     for (i, (good, m)) in all.iter().enumerate() {
+        // The browser reader's cases of these two name their models.
+        if i >= common_shapes {
+            dump_model(i, m);
+        }
         let (ko, _) = key_section(good);
         let len = u64::from_le_bytes(good[32..40].try_into().unwrap()) as usize;
         let n = blocks_of(good);
