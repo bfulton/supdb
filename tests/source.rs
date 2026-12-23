@@ -6370,6 +6370,21 @@ fn the_loom_groups_list_names_every_model() {
     let mut listed: Vec<&str> = list.split('"').next().expect("its end").lines().collect();
     listed.sort();
     assert_eq!(models, listed);
+    // Its models are explored under their own bounds, whatever the caller's
+    // shell says, and a red input's smaller one reaches each.
+    let unset = "unset SUPDB_LOOM_PREEMPTIONS LOOM_MAX_PERMUTATIONS LOOM_MAX_DURATION LOOM_CHECKPOINT_FILE\n";
+    let first = script.find("\nrun \"$root\"").expect("the tree's run");
+    assert!(script[..first].contains(unset), "a caller's bound is kept");
+    let bounded = |f: &str| {
+        let text = std::fs::read_to_string(root().join(f)).expect("read");
+        text.matches("preemption_bound = ").count()
+    };
+    assert_eq!(bounded("src/db/loom_models.rs"), 1);
+    assert_eq!(
+        bounded("src/db/pager.rs"),
+        0,
+        "a model with a bound of its own"
+    );
     let red = script.replace("\\\n", "");
     for m in &models {
         let has = |l: &str| l.starts_with("red ") && l.split_whitespace().any(|w| w == m);

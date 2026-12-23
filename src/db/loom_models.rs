@@ -262,7 +262,9 @@ impl Drop for World {
     }
 }
 
-fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
+/// One model explored under `threads_preempted` preemptions at the most: every
+/// model of the group's, the cache's too.
+pub(super) fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
     let mut b = loom::model::Builder::new();
     // A red input is explored under a smaller bound first (`scripts/loom.sh`):
     // what fails there is an interleaving this bound has as well.
