@@ -561,3 +561,4 @@ tests/data/couplings.txt	src/db/pager.rs path out of the encryption modules code
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix code	3	4	the temp name a file whose pages an open cannot give back is copied through
 tests/data/couplings.txt	src/db/vault.rs passes( code	27	28	an open under a cipher takes from the device the file itself where its name passes, and its envelope where not (vault::from_device)
 tests/data/couplings.txt	src/db/vault.rs path out of the encryption modules code	4	7	rewrap writes the marker over under the store's lock (StoreLock); and the nonces a process draws ask its one count of its forks as they are made and as each is taken (Nonces::new, Nonces::take, db::forked)
+tests/data/sleeps.txt	tests/cipher.rs a_copy_beside_a_store_that_goes_on_is_of_one_moment	0	1	paces a directory's steps against copies made beside it in real time, so that a copy is overtaken in its middle

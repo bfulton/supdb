@@ -102,7 +102,6 @@ Db::wal_ahead_counts	-	a test seam or a counter: reads or sets the store's bookk
 Db::crash	-	a test seam: drops the store as a crash would
 Db::close	-	closes a store, once a store
 Db::zpages_settle	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::zpages_settle_with	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::forms_off_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::forms_off_stale_exits	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::convert_us	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
