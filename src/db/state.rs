@@ -2349,6 +2349,22 @@ impl Shared {
         self.seal_wakers.wake();
     }
 
+    /// What waits for a reader to leave that a sweep at an operation's end
+    /// frees (`Reader::sweep_at_leave`): the count that sweep leaves
+    /// behind, and the one the next end compares with it.
+    #[inline]
+    pub(super) fn fit_waiting(&self) -> usize {
+        self.retired_snaps.len() + self.retired_forms.len() + self.retired_z.len()
+    }
+
+    /// The calling thread's panic, where a test asked for one at `bit`.
+    #[cfg(test)]
+    pub(super) fn panics_here(&self, bit: u8) {
+        if self.panics.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {
+            panic!("a test's panic of the store's thread, {bit}");
+        }
+    }
+
     /// A thread of the store's to be made, by its name. In the tests'
     /// build one that `refuse_threads` names by `bit` asks for a stack no
     /// address space holds, so that the kernel refuses it as it does past a

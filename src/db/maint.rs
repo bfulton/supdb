@@ -49,8 +49,6 @@ impl Maint {
                 Ok(None) => continue,
                 Ok(Some(job)) => {
                     self.handle(job);
-                    // A merge the job joined is owed no plan by it.
-                    self.plan_made();
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -88,9 +86,58 @@ impl Maint {
             .maint_cpu_ns
             .store(thread_cpu_ns(), AtomicOrdering::Relaxed);
         self.stop();
+        false
     }
 
+    /// The segment work past a panic of its own thread: nothing is landed,
+    /// planned or written for the rest of the open, whose seal queue has
+    /// stopped (`Db::go_away`), an ask is refused, and at the close every
+    /// thread the work had in flight, and every seal handed since, is
+    /// joined. The channel is kept until the writer drops its end, since a
+    /// seal in it would be let go with it. Whether it ended at the tests'
+    /// crash, as `run` answers.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn end_unwound(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) -> bool {
+        loop {
+            if self.shared.life.dead() {
+                return true;
+            }
+            match rx.try_recv() {
+                Ok(MaintJob::Seal(job)) => self.sealing.push_back(job),
+                Ok(MaintJob::Ask(_, reply)) => {
+                    let _ = reply.send(Err(err("the store's segment work has stopped")));
+                }
+                #[cfg(feature = "testing")]
+                Ok(MaintJob::Pause(..) | MaintJob::Panic) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                // Woken by the writer's sends, its close and a crash.
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::park_timeout(IDLE_FOREVER)
+                }
+            }
+        }
+        self.join_forms();
+        for job in std::mem::take(&mut self.sealing) {
+            let _ = job.handle.join();
+        }
+        // What a merge wrote is left to the open's sweep: the work's own
+        // record of what is live is as the panic left it.
+        for m in std::mem::take(&mut self.compacting) {
+            let _ = m.handle.join();
+        }
+        self.join_finishes();
+        false
+    }
+
+    /// One job of the writer's, wherever the loop found it. A merge the job
+    /// joined is owed no plan by it.
     pub(super) fn handle(&mut self, job: MaintJob) {
+        self.do_job(job);
+        self.plan_made();
+    }
+
+    fn do_job(&mut self, job: MaintJob) {
         let op = self.op();
         match job {
             MaintJob::Seal(job) => {

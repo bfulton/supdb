@@ -1302,7 +1302,7 @@ impl Reader {
     #[inline(never)]
     pub(super) fn sweep_at_leave(&self) {
         let sh = &self.shared;
-        let waiting = sh.retired_snaps.len() + sh.retired_forms.len() + sh.retired_z.len();
+        let waiting = sh.fit_waiting();
         if waiting == 0 {
             // The count a later sweep compares with is of this list, not
             // of one that has emptied since.
@@ -1317,10 +1317,8 @@ impl Reader {
             return;
         }
         self.sweep_retired_forms();
-        sh.fit_swept.store(
-            sh.retired_snaps.len() + sh.retired_forms.len(),
-            AtomicOrdering::Relaxed,
-        );
+        sh.fit_swept
+            .store(sh.fit_waiting(), AtomicOrdering::Relaxed);
         sh.fit_skips.store(0, AtomicOrdering::Relaxed);
     }
 

@@ -534,3 +534,52 @@ fn a_form_file_built_for_an_output_that_is_gone_is_removed() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A job the segment work finds on its way to a sleep (`second_look_due`)
+/// is owed no plan once it is handled, as one its turn takes is not: a
+/// flush whose merge failed left the plan it was joined for owed, no turn
+/// after it made one, and the writer's next freeze waited for that plan
+/// with the pieces standing over their share of the room.
+#[test]
+fn a_job_found_on_the_way_to_a_sleep_leaves_no_plan_owed() {
+    let d = scratch("late-job");
+    let mut db = Db::create(
+        &d,
+        Options {
+            memory_budget: Some(1 << 30),
+            ..opts()
+        },
+    )
+    .unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let sh = db.shared.clone();
+    let owed = || {
+        let room = sh.table_pool.2.as_ref().expect("premise: a room");
+        &room.plan_owed
+    };
+    let late = sh.idle.late_jobs.load(AtomicOrdering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (reply, answer) = std::sync::mpsc::channel();
+    tx.send(MaintJob::Ask(MaintAsk::Settle, reply)).unwrap();
+    owed().store(true, AtomicOrdering::Release);
+    db.with_maint(|m| {
+        // The second look in a row that finds the store at rest reads the
+        // jobs again.
+        for _ in 0..4 {
+            m.second_look_due(std::time::Instant::now(), &rx);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        sh.idle.late_jobs.load(AtomicOrdering::Relaxed) > late,
+        "premise: found on the way to a sleep"
+    );
+    answer.try_recv().expect("answered").unwrap();
+    assert!(!owed().load(AtomicOrdering::Acquire));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
