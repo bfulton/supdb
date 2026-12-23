@@ -644,6 +644,59 @@ fn a_writer_whose_put_failed_part_way_finishes_no_file() {
     }
 }
 
+/// A write refused at each place a caller can meet one, over the shapes a
+/// writer takes: a file whose finish answers `Ok` holds every key given to
+/// it, the one whose call failed included, or the finish is refused. With
+/// nothing refused it is `Ok`.
+#[test]
+fn a_finish_answers_ok_over_every_key_or_not_at_all() {
+    let dir = common::scratch("short-file");
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let (mut refused, mut whole) = (0, 0);
+    // A piece a write is made for at once, and one only a sync writes.
+    let shapes = [0, 256, 4096].map(|inline| [(inline, 4096), (inline, 1 << 20)]);
+    for (inline, piece) in shapes.into_iter().flatten() {
+        for sync_every in [0, 4096, 16384] {
+            for reserve in [0, 16384] {
+                for at in [0u32, 1, 7, 8, 40, u32::MAX] {
+                    let what = format!("{inline} {piece} {sync_every} {reserve} {at}");
+                    let o = SegmentOptions {
+                        write_piece: piece,
+                        sync_ahead: 0,
+                        block_size: 4096,
+                        ..opts()
+                    };
+                    let p = dir.join("s.sup");
+                    let mut w = SegmentWriter::create(&p, &o).unwrap();
+                    w.set_inline_max(inline);
+                    w.set_sync_every(sync_every);
+                    w.set_head_reserve(reserve);
+                    let mut failed = 0;
+                    for i in 0..60 {
+                        if i == at {
+                            w.fail_next_write();
+                        }
+                        failed += u32::from(w.put_one(&key(i), &[b'v'; 1000]).is_err());
+                    }
+                    assert!(failed <= 1, "{what}: one write is refused");
+                    match w.finish(1) {
+                        Err(e) => {
+                            assert!(at != u32::MAX, "{what}: {e}");
+                            refused += 1;
+                        }
+                        Ok(_) => {
+                            whole += 1;
+                            assert_eq!(open(&p).keys(), 60, "{what}: Ok over a short file");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused > 0 && whole > 0, "premise: {refused} and {whole}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An fdatasync of `set_sync_every`'s that failed is kept as `sync`'s own
 /// is: Linux answers it once, so a finish that synced again over the blocks
 /// it lost would answer `Ok`.

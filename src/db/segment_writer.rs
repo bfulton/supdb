@@ -1686,6 +1686,9 @@ pub struct SegmentWriter {
     pub(super) parallel_index: bool,
     /// fdatasync every this many block bytes; zero for the end only.
     pub(super) sync_every: u64,
+    /// A spread sync failed inside `end` (`flush_block`), whose key is in
+    /// the file's blocks and not in its records.
+    pub(super) short: bool,
     pub(super) since_sync: u64,
     /// Runs up to this many bytes go into the record's tail instead of a
     /// block (`Ext::INLINE`); zero keeps every run in blocks.
@@ -2013,6 +2016,7 @@ impl SegmentWriter {
             last: 0,
             parallel_index: opts.parallel_index,
             sync_every: 0,
+            short: false,
             since_sync: 0,
             inline_max: 0,
             max_extent: u32::MAX as usize,
@@ -3552,7 +3556,11 @@ impl SegmentWriter {
             self.since_sync += bytes.len() as u64;
             if self.since_sync >= self.sync_every {
                 // `sync` keeps a failed fdatasync, so the finish answers it.
-                self.sync().map_err(std::io::Error::from)?;
+                // And one whose write failed leaves the caller's key out.
+                if let Err(e) = self.sync() {
+                    self.short = true;
+                    return Err(std::io::Error::from(e));
+                }
                 self.since_sync = 0;
             }
         }
@@ -3826,7 +3834,9 @@ impl SegmentWriter {
         // Every byte the keys were counted by is on its way to the file and
         // no other: a write that failed part way through a record or a block
         // leaves the two apart, and every offset past it wrong.
-        if self.out.pos() + (self.out.buf.len() + self.batch_buf.len()) as u64 != self.pos {
+        if self.short
+            || self.out.pos() + (self.out.buf.len() + self.batch_buf.len()) as u64 != self.pos
+        {
             return Err(misuse(
                 "segment writer: finish after a call that failed in the middle of a write",
             ));
