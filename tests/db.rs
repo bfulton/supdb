@@ -9740,6 +9740,140 @@ fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
     assert_eq!(db.forms_waiting_trim(), 0, "asked once");
 }
 
+/// Forms given up by a pass whose state a landing has replaced: the
+/// landing carried the published copies into the state it made, which the
+/// pass, pinned to the one before, does not drop from. They are dropped
+/// there too, and the trim is asked once no state holds any. Asked with
+/// the pass's own copies alone gone, it looks at memory not free yet, and
+/// nothing asks again. The pass's end drops them where it landed during
+/// the pass, with no commit after. Where the landing swapped its state in
+/// after, the next commit's pass does; and a freeze that replaces the
+/// state first leaves them to whoever is pinned to it, a snapshot here.
+#[test]
+fn forms_given_up_beside_a_landing_are_trimmed_once_no_state_holds_them() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let _trims = trim_lock();
+    for landed in [
+        Landed::DuringThePass,
+        Landed::BeforeACommit,
+        Landed::BeforeAFreeze,
+    ] {
+        given_up_beside_a_landing(landed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Landed {
+    DuringThePass,
+    BeforeACommit,
+    BeforeAFreeze,
+}
+
+fn given_up_beside_a_landing(case: Landed) {
+    let d = scratch(&format!("trim-past-landing-{case:?}"));
+    let mut db = Db::create(
+        &d,
+        Options {
+            upkeep: supdb::Upkeep::Background(1),
+            seal_bytes: 256 << 10,
+            forms_trim_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: u32| format!("k{:08}", i % 20_000).into_bytes();
+    for i in 0..20_000 {
+        db.put(&key(i), b"a");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    // A frozen table whose seal waits to land, and the forms filed and
+    // published into the state it waits in.
+    db.hold_seal_landing(true);
+    let lives0 = db.upkeep_abandon_state().2;
+    let mut at = 0u32;
+    while db.upkeep_abandon_state().2 == lives0 {
+        for _ in 0..100 {
+            at += 37;
+            db.put(&key(at), b"b");
+        }
+        db.commit().unwrap();
+    }
+    let mut n = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, 20_000);
+    wait_for("forms published", || {
+        db.put(&key(1), b"b");
+        db.commit().unwrap();
+        db.forms_in_states().0 > 0
+    });
+    // A pass pinned to that state, asked to give them up.
+    db.hold_upkeep_pinned(true);
+    db.put(&key(2), b"c");
+    db.commit().unwrap();
+    wait_for("the pass began", || db.upkeep_holding());
+    db.add_upkeep_wait(3_600_000_000_000);
+    assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+    db.put(&key(3), b"d");
+    db.commit().unwrap();
+    // The landing: past the pass while it runs, or its state made while
+    // the pass runs and swapped in once it has ended.
+    let during = case == Landed::DuringThePass;
+    let landed = db.tables_landed();
+    db.hold_landing_swap(!during);
+    db.hold_seal_landing(false);
+    if during {
+        wait_past("the frozen table's landing", landed, || db.tables_landed());
+        assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
+    } else {
+        wait_for("the landing's state made", || db.landing_holding());
+    }
+    db.hold_trim(during);
+    let begun = db.forms_trims_begun();
+    db.hold_upkeep_pinned(false);
+    if !during {
+        wait_for("the forms given up", || db.upkeep_outran());
+        db.hold_landing_swap(false);
+        wait_past("the frozen table's landing", landed, || db.tables_landed());
+        assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
+        // The trim the pass's own copies are owed is asked with no commit.
+        wait_past("the pass's trim", begun, || db.forms_trims_begun());
+        assert_eq!(db.forms_waiting_trim(), 0);
+    }
+    let begun = if during {
+        begun
+    } else {
+        db.forms_trims_begun()
+    };
+    match case {
+        Landed::DuringThePass => {}
+        Landed::BeforeACommit => {
+            db.put(&key(4), b"e");
+            db.commit().unwrap();
+        }
+        Landed::BeforeAFreeze => {
+            r.snapshot();
+            db.flush().unwrap();
+            assert_eq!(db.forms_in_states(), (0, true), "the snapshot's state");
+            assert!(db.forms_waiting_trim() > 0, "a trim is owed for it");
+            r.release();
+            db.put(&key(4), b"e");
+            db.commit().unwrap();
+        }
+    }
+    wait_past("the trim", begun, || db.forms_trims_begun());
+    assert!(db.upkeep_outran(), "the forms were given up");
+    assert_eq!(db.forms_in_states(), (0, false), "free before the trim");
+    db.hold_trim(false);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A trim in progress holds nothing of the segment work: the trim is a
 /// thread's of its own, and a seal's landing and a flush's answer, which
 /// wait on the segment work's thread, do not wait for it. The trim thread

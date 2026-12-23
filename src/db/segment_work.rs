@@ -1661,8 +1661,18 @@ impl std::ops::Deref for Maint {
 }
 
 /// `old`, replaced in the state pointer by its caller, retired at an epoch
-/// the bump makes and freed once no reader is pinned before it.
+/// the bump makes and freed once no reader is pinned before it. Forms it
+/// holds with the store's given up are memory a trim is owed for, once the
+/// state is freed (`Shared::trim_swept`): the look that drops what a landing
+/// carried (`Reader::give_up_carried`) reads the state that stands.
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
+    if shared.outran() {
+        // SAFETY: the caller's until it is retired below.
+        let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
+        shared
+            .trim_waiting
+            .fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
     // SAFETY: the caller swapped it out of the state pointer and owns it.
     retire_in(&shared.readers, &shared.retired, unsafe {
         Box::from_raw(old)

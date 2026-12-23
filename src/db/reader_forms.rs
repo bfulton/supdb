@@ -495,10 +495,39 @@ impl Reader {
         let bytes = self.fs().cache_bytes.get();
         self.drop_blocks_for(why);
         self.shared.cache_seen.store(0, AtomicOrdering::Relaxed);
-        let stride = self.opts.forms_trim_bytes;
         self.shared
             .room_given
             .fetch_add(bytes as u64, AtomicOrdering::Relaxed);
+        self.trim_given_up(bytes);
+    }
+
+    /// Forms given up that a landing had carried into the state it
+    /// published meanwhile (`State::carry_published`), dropped from there
+    /// too: the giving up drops from the state its pass is pinned to. For
+    /// the thread at its pass's end, inside the operation: a landing past
+    /// this look is the next pass's, which the next commit lends, since a
+    /// writer files nothing itself with the store outrun.
+    pub(super) fn give_up_carried(&self) {
+        if !self.shared.outran() {
+            return;
+        }
+        let p = self.shared.state.load(AtomicOrdering::Acquire);
+        // SAFETY: published, and this operation is pinned.
+        let bytes = unsafe { &*p }.forms_bytes.load(AtomicOrdering::Relaxed);
+        if bytes == 0 {
+            return;
+        }
+        if !self.held.load(AtomicOrdering::Relaxed).is_null() {
+            self.held.store(p, AtomicOrdering::Relaxed);
+        }
+        self.retract_published();
+        self.trim_given_up(bytes);
+    }
+
+    /// The trim owed for `bytes` of forms given up, where they come to the
+    /// stride: asked once no copy of them stands (`Shared::trim_swept`).
+    fn trim_given_up(&self, bytes: usize) {
+        let stride = self.opts.forms_trim_bytes;
         if stride > 0 && bytes >= stride {
             start_trimmer(&self.shared, &self.opts);
             self.shared

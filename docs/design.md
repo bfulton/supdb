@@ -497,7 +497,7 @@ The threads of a store:
   the writer's, lent: one atomic word says who holds it, and the writer
   never takes a lock the upkeep thread holds. The forms are
   given up until the next scan where the writer and point reads have waited
-  for them longer, past what scans used, than building them again takes,
+  for them longer, less what scans used, than a rebuild takes,
   and for an eighth of the time or on faults alone;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is

@@ -1925,7 +1925,7 @@ thread_local! {
 
 pub(super) struct RetireNode<T> {
     pub(super) epoch: u64,
-    /// Never read: held to be dropped.
+    /// Held to be dropped.
     pub(super) _item: T,
     pub(super) next: *mut RetireNode<T>,
 }
@@ -2051,10 +2051,20 @@ impl<T> RetireList<T> {
     /// nothing, and `oldest` is where the sweep's barrier is: it is told
     /// the lowest tag in the list, so it can answer without one when no
     /// pin it can see is at or past that tag (`Readers::oldest_for`).
-    pub(super) fn sweep(&self, mut oldest: impl FnMut(u64) -> u64) {
+    pub(super) fn sweep(&self, oldest: impl FnMut(u64) -> u64) {
+        self.sweep_holding(oldest, |_| false);
+    }
+
+    /// `sweep`, and whether an item `holds` may be left: one this sweep
+    /// kept, or whatever another sweep has in its hands.
+    pub(super) fn sweep_holding(
+        &self,
+        mut oldest: impl FnMut(u64) -> u64,
+        mut holds: impl FnMut(&T) -> bool,
+    ) -> bool {
         // Nothing retired, in the list or in a sweep's hands.
         if self.len.load(AtomicOrdering::Relaxed) == 0 {
-            return;
+            return false;
         }
         // Said before the list is taken, and so after the unpin this sweep
         // follows (`asks`).
@@ -2066,7 +2076,7 @@ impl<T> RetireList<T> {
                 // put back what it keeps, or being pushed by a thread
                 // that sweeps after.
                 self.found_taken.fetch_add(1, AtomicOrdering::Relaxed);
-                return;
+                return true;
             }
             let mut lowest = u64::MAX;
             let mut q = p;
@@ -2083,6 +2093,7 @@ impl<T> RetireList<T> {
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
             let mut freed = 0;
+            let mut held = false;
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
@@ -2091,6 +2102,7 @@ impl<T> RetireList<T> {
                     drop(unsafe { Box::from_raw(p) });
                     freed += 1;
                 } else {
+                    held |= holds(unsafe { &(*p)._item });
                     unsafe { (*p).next = first };
                     if first.is_null() {
                         last = p;
@@ -2101,7 +2113,7 @@ impl<T> RetireList<T> {
             }
             self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
             if first.is_null() {
-                return;
+                return false;
             }
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
@@ -2110,7 +2122,7 @@ impl<T> RetireList<T> {
             // taken.
             let now = self.asks.load(AtomicOrdering::SeqCst);
             if now == said {
-                return;
+                return held;
             }
             said = now;
         }
@@ -2271,10 +2283,16 @@ impl Shared {
     }
 
     /// The look for forms given up (`Reader::give_up_blocks`), asked where
-    /// nothing waits in the list that held their published copies.
+    /// nothing waits in the list that held their published copies and no
+    /// replaced state holds a copy a landing carried
+    /// (`State::carry_published`).
     pub(super) fn trim_swept(&self) {
         if self.trim_waiting.load(AtomicOrdering::Relaxed) > 0
             && self.retired_forms.len() == 0
+            && !self.retired.sweep_holding(
+                |low| self.readers.oldest_for(low),
+                |st| st.forms_bytes.load(AtomicOrdering::Relaxed) > 0,
+            )
             && self.trim_waiting.swap(0, AtomicOrdering::Relaxed) > 0
         {
             self.trim_refills.store(true, AtomicOrdering::Release);

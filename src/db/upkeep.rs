@@ -1249,6 +1249,7 @@ impl Reader {
             self.abandon_forms();
             whole = !self.fs().log_short.replace(false);
             self.fs().pass_batch.set(0);
+            self.give_up_carried();
             self.sweep_retired_forms();
             done
         } else {
@@ -2528,6 +2529,22 @@ impl Db {
         } else {
             hold.fetch_and(!bit, AtomicOrdering::AcqRel);
         }
+    }
+
+    /// The bytes of forms the state readers follow holds published, and
+    /// whether a replaced state not freed yet holds any: for a test.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn forms_in_states(&self) -> (usize, bool) {
+        let _e = self.entered();
+        let mut retired = false;
+        self.shared
+            .retired
+            .census(|s| retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0);
+        (
+            self.state().forms_bytes.load(AtomicOrdering::Relaxed),
+            retired,
+        )
     }
 
     /// The bytes of forms given up and not yet free, a read's pin holding
