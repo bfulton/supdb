@@ -686,6 +686,7 @@ impl Db {
                 fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
                 maint_err: AtomicPtr::new(std::ptr::null_mut()),
                 maint_stop: std::sync::atomic::AtomicBool::new(false),
+                forked: forked::Forked::new(),
                 spare_wal: AtomicPtr::new(spare_wal),
                 spare_run: std::sync::Mutex::new(spare_run),
                 spare_run_first: std::sync::atomic::AtomicBool::new(spare_run_first),
@@ -742,6 +743,7 @@ impl Db {
                 trim_begun: AtomicU64::new(0),
             });
             // The cache's evictor waits out this table's readers from here on
+            shared.list()?;
             // (`PagerGrace`), before any thread of the store exists to read
             // under a pin: set after them, a thread started in between read
             // under a pin nobody waited for.
@@ -2676,6 +2678,7 @@ impl Db {
             fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
             maint_err: AtomicPtr::new(std::ptr::null_mut()),
             maint_stop: std::sync::atomic::AtomicBool::new(false),
+            forked: forked::Forked::new(),
             spare_wal: AtomicPtr::new(spare_wal),
             spare_run: std::sync::Mutex::new(spare_run),
             spare_run_first: std::sync::atomic::AtomicBool::new(spare_run_first),
@@ -2732,6 +2735,7 @@ impl Db {
             trim_begun: AtomicU64::new(0),
         });
         // The cache's evictor waits out this table's readers from here on
+        shared.list()?;
         // (`PagerGrace`), before any thread of the store exists to read
         // under a pin: set after them, a thread started in between read
         // under a pin nobody waited for.

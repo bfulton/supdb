@@ -802,43 +802,11 @@ fn vmclock_page(path: &Path) -> Option<usize> {
     }
 }
 
-/// How many times a process of this line has been the child of a `fork`,
-/// raised in each child before `fork` returns there (`pthread_atfork`).
-#[cfg(feature = "cipher")]
-static FORKS: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "cipher")]
-extern "C" fn forked() {
-    FORKS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// `FORKS`, with the count's raise asked for in every child from now on;
-/// an error where the platform would not register the handler, since
-/// nonces drawn then are a child's for the taking.
-///
-/// A child the C library makes runs the handler (`fork`, the Python
-/// `multiprocessing` default). One made by the `clone` system call
-/// directly, past the library, does not, and goes on from its parent's
-/// count, as a copy of the process the process cannot see does.
-#[cfg(feature = "cipher")]
-fn forks() -> Result<u64> {
-    static ASKED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    // SAFETY: a handler that only adds to an atomic, which is what a child
-    // of a fork may do before it execs.
-    let asked = *ASKED.get_or_init(|| unsafe { libc::pthread_atfork(None, None, Some(forked)) });
-    if asked != 0 {
-        return Err(Error::other(format!(
-            "a store under a cipher could not watch for a fork (pthread_atfork: {asked})"
-        )));
-    }
-    Ok(FORKS.load(Ordering::Relaxed))
-}
-
 #[cfg(feature = "cipher")]
 impl Nonces {
     #[cfg(feature = "cipher")]
     fn new() -> Result<Nonces> {
-        let forks = forks()?;
+        let forks = super::forked::forks()?;
         let generation = generation();
         let mut prefix = [0u8; 8];
         random(&mut prefix)?;
@@ -861,7 +829,7 @@ impl Nonces {
 
     #[cfg(feature = "cipher")]
     fn take(&mut self) -> Result<[u8; NONCE]> {
-        let forks = FORKS.load(Ordering::Relaxed);
+        let forks = super::forked::forks_now();
         let generation = generation();
         if forks != self.forks || generation != self.generation {
             random(&mut self.prefix)?;

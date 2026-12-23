@@ -103,6 +103,10 @@ pub(super) struct AlignedWriter {
     /// `SegmentOptions::helper_fault`, handed to the helper and asked by
     /// the writer's syncs (`RUN_FAULT_WB`).
     pub(super) helper_fault: Option<std::sync::Arc<HelperFault>>,
+    /// The forks behind the process that made the writer: a child of it
+    /// writes nothing to the file, which a batch the child never commits
+    /// would otherwise reach (`db::forked`).
+    pub(super) forks: u64,
 }
 
 /// The pieces of the key section the helper hashed: `crcs[i]` is the CRC
@@ -162,6 +166,7 @@ impl AlignedWriter {
         }
     }
 
+            forks: forked::forks_now(),
     /// The buffer written at `at` by a writer with something to answer
     /// (`fault`): through the write's own compare (`pwritev_all`), or, for
     /// a file of a store's data file with nothing else to answer, its
@@ -729,6 +734,9 @@ impl AlignedWriter {
         let held = self.stream_held();
         if held > 0 {
             // The stream's tail, held for a whole piece, ahead of the
+        if self.forks != forked::forks_now() {
+            return Err(forked::refusal());
+        }
             // buffer's bytes in one write: the close's records and the
             // index behind them as the buffer path writes them, one write
             // and the folios it makes.

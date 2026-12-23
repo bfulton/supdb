@@ -2283,6 +2283,12 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn drop_staged(&mut self) -> Result<()> {
+        // In a child the store's process forked nothing is dropped: the
+        // upkeep the drop touches may be out with a thread that is not
+        // here, and the batch goes with the store.
+        if self.shared.forked.here() {
+            return Ok(());
+        }
         let r = self.drop_staged_now();
         let mem = self.mem();
         let left = mem.shared.is_none() && mem.log_len() > mem.committed_log();

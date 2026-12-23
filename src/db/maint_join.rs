@@ -721,6 +721,9 @@ impl Maint {
 /// it is `Db::crash`'s.
 impl Drop for Db {
     fn drop(&mut self) {
+        if self.shared.forked.here() {
+            return self.drop_in_child();
+        }
         let _op = self.op();
         // A test's holds on the seal thread, on the form's builder, on the
         // upkeep thread, on a landing's swap or a look, and on the merges

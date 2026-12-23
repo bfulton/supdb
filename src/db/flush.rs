@@ -1127,6 +1127,10 @@ impl Db {
         if let Some(l) = &self.lost {
             return Err(crate::Error::from(kept_copy(l)));
         }
+        // No join answers in a child the store's process forked.
+        if self.shared.forked.here() {
+            return Err(crate::Error::from(self.keep_wedged()));
+        }
         // A failed fdatasync of the open run's file by the writer's helper,
         // which the writer hears at its next sync of the run and a settle
         // syncs nothing of: kept here as that sync keeps it (`run_failed`).
