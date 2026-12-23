@@ -31,6 +31,7 @@ fn write() -> supdb::Result<()> {
 
     let mut tx = db.begin();             // atomic: all of it or none of it
     tx.append(b"user:42", b"logged out");
+    tx.put(b"user:43", b"logged in");
     tx.delete(b"config");
     tx.commit()?;                        // or tx.abort()
 
@@ -243,6 +244,12 @@ fn publish(sorted_input: &[(&[u8], &[&[u8]])]) -> supdb::Result<()> {
     Ok(())
 }
 ```
+
+Nobody uses the file before `finish` has answered `Ok`. A key a call refuses
+(`ErrorKind::Refused`: out of order, a duplicate, too long) is not in the file,
+and the writer goes on to the next. After any other error `finish` answers `Ok`
+only over a file with nothing missing; where it does not, make the segment again
+from the input.
 
 `finish` syncs the file's bytes. The directory entry is the caller's to make
 durable, by an fsync of the directory.

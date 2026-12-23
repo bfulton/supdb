@@ -23,11 +23,25 @@ the open, and refuses a newer one by its version.
   the open, at the first read of each piece, or never.
 - `Db::cipher_mark`: a mark a caller keeps outside a store under a cipher,
   by which its next open refuses an older copy of it.
+- `Db::rollback`: drops what is staged.
+- `Txn::put`: replaces a key's values, as `Db::put` does.
+- `Options::memory_budget`: the memory the store may take, stated by the
+  caller.
 
 ### Changed
 
+- A `commit` that answers `Err` leaves nothing staged. 0.1.0 kept the batch of
+  a refused log write, or of a commit that answered an earlier failure, for the
+  next `commit`. A caller that retried by calling `commit` again stages the
+  batch again first, or it commits an empty batch and is answered `Ok`.
+- A transaction refused for a size drops what was staged before `begin` as
+  well, as any commit that fails does.
 - Every fallible call answers `supdb::Error`, whose `ErrorKind` tells damage
-  from misuse, a refused store and a failure of the system's.
+  from misuse, a refused store and a failure of the system's. A mistake in a
+  call to a `SegmentWriter` is `ErrorKind::Refused`.
+- `SegmentWriter::finish` refuses a segment that is not what its caller wrote:
+  after a write or a sync that failed, and where the inline limit, the head
+  reserve or the marking changed after the first key.
 - `Db::create` and `Db::open` remove nothing they did not make: a directory
   that is not a store is refused and left as found.
 - A `put` of a key above every key in the store is written as an append is,
@@ -37,6 +51,18 @@ the open, and refuses a newer one by its version.
   implements `DerefMut`.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
+- `lz4_flex` is asked for without its `frame` feature, so a dependent builds
+  one crate fewer.
+
+### Removed or renamed
+
+- `Options::verify_at_open`: use `Options::key_check`.
+- `BackgroundIo::Idle` is `BackgroundIo::Low`.
+- `MmapBytes::open` is `unsafe`: its caller promises that nothing cuts or writes
+  the file while it is mapped.
+- `Blob::block_extents`, `Blob::block_table_bytes`,
+  `blob::sparse_open_ranges_via`, `blob::sparse_fence_ranges_via` and
+  `Reader::form_choices` are gone.
 
 ## 0.1.0 (2026-12-03)
 

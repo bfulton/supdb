@@ -280,8 +280,10 @@ commit named with it, which `git fetch origin
   millisecond long. Done when the cause is named, or the cell is long enough
   to carry its statistic and reads level.
 - **The instructions the fixes for calls inside a callback added, taken back.**
-  Four functions still count above the base (`scripts/cost-hot.txt`, "Calls
-  from inside a callback"). Done when those lines are gone.
+  `Reader::scan`, `Reader::refresh_snapshot_to`, `Blob::open_with` and
+  `Db::seal_table` count more than before them. Done when
+  `COST_BASE=bbe924ff sh scripts/check.sh cost` reads none of the four above
+  bbe924ff's count.
 - **A plan's look for ranges to promote reads every due range's pieces.**
   `Maint::promote_ranges` takes most of half a second a plan with some
   thousands of pieces standing, and promotes nothing. Done when a plan takes
@@ -605,7 +607,7 @@ commit named with it, which `git fetch origin
   scan cell of both loads.
 - **A scan with the registers it had before the error type.** `Reader::scan`
   spills three values since every call answers `supdb::Result`, one instruction
-  an operation. Done when the bound in `scripts/cost-hot.txt` is gone.
+  an operation. Done when `lag0_probe`'s `scan` reads 414,979 or less.
 - **A keyed read's cost a source.** Under a seeded hash each piece beyond the
   first costs a point read some 47 instructions more. Four levers are unpriced:
   the finished word carried from ask to test, the order of the asks, a frozen
@@ -730,12 +732,14 @@ commit named with it, which `git fetch origin
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.
 - **The store's threads joined at close.** ThreadSanitizer sees two threads
-  still running after a store is dropped. Done when `close` and `Drop` join
-  both, or each is called detached where it is spawned.
+  still running after a store is dropped, and `scripts/tsan.sh` turns that
+  report off (`report_thread_leaks=0`), so nothing fails. Done when `close` and
+  `Drop` join both, or each is called detached where it is spawned, and
+  `report_thread_leaks=0` is gone.
 - **What a publish ships.** `publish = false` stands until the owner says
-  otherwise. Done when `cargo package` leaves out the suite and the documents,
-  the `cdylib` that every dependent now links is a crate of its own, and
-  `cargo audit` runs in a workflow.
+  otherwise. `cargo audit` runs in no workflow. Done when `cargo package` leaves
+  out the documents, the `cdylib` that every dependent now links is a crate of
+  its own, and `cargo audit` runs in a workflow.
 - **An S3 key outside the plain characters.** `web/s3.mjs` signs the path encoded
   and fetches it raw, so a key with `?`, `#` or `%` does not reach its object.
   Done when the path fetched is the path signed, held by a test.
@@ -793,8 +797,10 @@ Work on what holds the engine, not on the engine itself.
   toolchain is, with `scripts/layout.py` still linking nothing of the crate.
 - **What a duet cannot time.** `perf` runs both builds on one CPU ([The
   duet](bench/DESIGN.md#the-duet)), so nothing fails a merge that slows
-  threads that contend, a cold read, readers beside a writer, or a wait on the
-  device. Done when each has a check that has caught a planted slowdown and
+  threads that contend, readers beside a writer, a cold read, a cold open or a
+  first read, a read's tail, a write made one call at a time, or a wait on the
+  device. An open's time and a load's commit tail are judged; a commit tail that
+  doubles is not resolved. Done when each has a check that has caught a planted slowdown and
   passes on code that did not move.
 - **The scales are named for their size.** `bench run --scale quick` takes most
   of an hour, and `full` is also a length of `perf`. Done when they are `small`
@@ -873,7 +879,8 @@ Work on what holds the engine, not on the engine itself.
   whole runs on one tree do not agree, and `tests/data/unreached.txt` is behind
   the tree. Done when the list is made again from a run of `main`, with every
   new row a test or a kind with its reason; what the `cipher` build reaches is
-  read beside it or left out by a count; three runs agree on every row; and the
+  read beside it or left out by a count; three runs agree on every row, the rows
+  that differ resolved from the artifact `cover.yml` keeps; and the
   group is back in CI.
 - **The count's verdict by function.** `scripts/cost.sh` reads red where the
   other build inlined a function, on loop-head padding, and on a renamed type.
