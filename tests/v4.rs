@@ -383,6 +383,145 @@ fn with_timestamp(mut seg: Vec<u8>, ts: u64) -> Vec<u8> {
     seg
 }
 
+/// The bytes the document gives for a creation's slot (section 3.3) are the
+/// ones a creation writes.
+#[test]
+fn a_creations_slot_is_the_one_the_document_prints() {
+    let doc = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/layout.md");
+    let doc = std::fs::read_to_string(doc).unwrap();
+    let from = doc.find("A creation's slot in a store of files").unwrap();
+    let block = doc[from..].split("```").nth(1).unwrap();
+    let mut want = Vec::new();
+    for w in block.split_whitespace().filter(|&w| w != "|") {
+        let (b, n) = w.split_once('×').unwrap_or((w, "1"));
+        let b = u8::from_str_radix(b, 16).unwrap();
+        want.extend(std::iter::repeat_n(b, n.parse().unwrap()));
+    }
+    assert_eq!(want.len(), 53, "the premise, the slot whole");
+    let d = common::scratch_name("v4-creation");
+    let db = Db::create(&d, options(false)).unwrap();
+    let got = std::fs::read(d.join("manifest")).unwrap();
+    assert_eq!(got, want);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store this tree writes, as it stands after a commit with the store
+/// still open, read by `scripts/layout.py`, which is written from the
+/// document alone. The slot says a log stands, a block too long for
+/// checksums a chunk has an entry under its own, and the run of ordered
+/// ingest has the word that a sync of it returned.
+#[cfg(all(target_os = "linux", feature = "testing", not(supdb_emulated)))]
+fn reads_by_the_document(one_file: bool) {
+    use std::fmt::Write;
+    let top = common::scratch(if one_file { "doc-onefile" } else { "doc-files" });
+    let d = top.join("live");
+    let mut db = Db::create(
+        &d,
+        Options {
+            one_file,
+            direct_ingest: true,
+            direct_puts: true,
+            zpages: supdb::ZPages::Always,
+            zpages_min_bytes: 0,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut want = Values::new();
+    let mut r = 7u64;
+    for i in 0..600u32 {
+        // One value past what a row of checksums a chunk covers.
+        let len = if i == 300 { 200_000 } else { 700 };
+        let v: Vec<u8> = (0..len)
+            .map(|_| {
+                r = r.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                (r >> 33) as u8
+            })
+            .collect();
+        // Out of order, so that no run takes them.
+        let k = format!("key-{:05}", i * 7919 % 600).into_bytes();
+        db.append(&k, &v);
+        want.entry(k).or_default().push(v);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.append(b"key-00001", b"log");
+    db.delete(b"key-00002");
+    db.commit().unwrap();
+    // In a seal that has not landed: the log's records are the log's still,
+    // and the live table is empty for a run to begin.
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    want.get_mut(&b"key-00001"[..])
+        .unwrap()
+        .push(b"log".to_vec());
+    want.remove(&b"key-00002"[..]);
+    let mut text = String::from("cipher 0\n");
+    let hex = |b: &[u8]| b.iter().fold(String::new(), |s, b| format!("{s}{b:02x}"));
+    for (k, vs) in &want {
+        let vs: Vec<String> = vs.iter().map(|v| hex(v)).collect();
+        writeln!(text, "key {} {}", hex(k), vs.join(" ")).unwrap();
+    }
+    for b in 0..4 {
+        write!(text, "batch {b} acked").unwrap();
+        for j in 0..6 {
+            let (k, v) = (format!("run-{b}-{j}"), format!("v{b}.{j}"));
+            db.append(k.as_bytes(), v.as_bytes());
+            write!(text, " {}={}", hex(k.as_bytes()), hex(v.as_bytes())).unwrap();
+        }
+        text.push('\n');
+        db.commit().unwrap();
+    }
+    let at = top.join("store");
+    std::fs::create_dir(&at).unwrap();
+    let mut said = 0;
+    for f in std::fs::read_dir(&d).unwrap() {
+        let f = f.unwrap();
+        std::fs::copy(f.path(), at.join(f.file_name())).unwrap();
+        if f.file_name().to_string_lossy().starts_with("direct-") {
+            let run = std::fs::read(f.path()).unwrap();
+            said += usize::from(run.len() > 2584 && run[2560..2584] != [0; 24]);
+        }
+    }
+    db.hold_seal_landing(false);
+    drop(db);
+    assert_eq!(said, 1, "the premise, a run that says a sync returned");
+    std::fs::write(top.join("expected.txt"), text).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/layout.py");
+    let out = std::process::Command::new("python3")
+        .args([&script, &top])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sums = said
+        .lines()
+        .find_map(|l| l.strip_suffix(" block entries under their own checksums"))
+        .unwrap();
+    assert_ne!(sums, "layout: 0", "the premise, an entry with a checksum");
+    assert!(said.contains(", 4 batches, commit at"), "{said}");
+    assert!(said.contains("log: 1 batches at or past covered"), "{said}");
+    let _ = std::fs::remove_dir_all(&top);
+}
+
+#[test]
+#[cfg(all(target_os = "linux", feature = "testing", not(supdb_emulated)))]
+fn a_store_of_files_written_today_reads_by_the_document() {
+    reads_by_the_document(false);
+}
+
+#[test]
+#[cfg(all(target_os = "linux", feature = "testing", not(supdb_emulated)))]
+fn a_store_in_one_file_written_today_reads_by_the_document() {
+    reads_by_the_document(true);
+}
+
 /// Today's seal held to the segment it wrote when `tests/data/v4/seal.sup`
 /// was checked in, byte for byte but for the superblock's clock, which is
 /// read against the seal's own time and then carried over. The store's

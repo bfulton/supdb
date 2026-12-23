@@ -250,8 +250,8 @@ A worked example with `seq` 7, `covered` 9, `needs_log` 3 and the clean bit set 
 A creation's slot in a store of files is 53 bytes: `seq` 0, `covered` 0, no names, format 4, `needs_log` 0, and both bits of `checks`.
 
 ```
-53 55 50 44 42 4d 41 4e 04 | 00×8 | 1c 00 00 00 | 81 20 67 e1 |
-00×8 | 00 00 00 00 | 04 00 00 00 | 00×8 | 01 00 00 00
+53 55 50 44 42 4d 41 4e 04 | 00×8 | 1c 00 00 00 | 00 03 00 5e |
+00×8 | 00 00 00 00 | 04 00 00 00 | 00×8 | 03 00 00 00
 ```
 
 ### 3.4 The table of places (format 5)
@@ -771,7 +771,7 @@ Entry `i`, at `16 + 32i`:
 
 Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of at most 16 × 4096 bytes, with block CRCs on, word `j` is the CRC-32C of stored bytes `[4096j, min(4096(j + 1), stored))`, flag bit 2 is set, and unused words are 0. Otherwise bit 2 is clear, bit 3 is set, word 0 is the CRC-32C of the entry's 32 bytes and the other words are 0; a segment written by an earlier build may have bits 2 and 3 both clear and a row of zeros. A reader may verify a part of a plain block by the chunks it spans, or the whole block by `crc`.
 
-The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. An entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
+The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. Where superblock flag bit 0 is clear, an entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
 
 ### 6.13 Shapes a store does not write
 
@@ -827,7 +827,9 @@ A run is a file `direct-{id:08}.tmp`: a records-first segment written while it g
 |---|---|---|
 | 0 | 2048 | Zero |
 | 2048 | 32 | The run's note (section 6.3) |
-| 2080 | 992 | Zero |
+| 2080 | 480 | Zero |
+| 2560 | 24 | The word that a sync of the run returned (section 6.3), or zero |
+| 2584 | 488 | Zero |
 | 3072 | 32 | The same note again |
 | 3104 | 992 | Zero |
 | 4096 | 192 | Zero: the place of the section header |
@@ -857,7 +859,7 @@ Example: with seed `0x0123456789ABCDEF`, `crc32c(seed)` is `0x65B0D823`. The rec
 
 ### 7.3 Where the run ends
 
-1. Find the note: 2048, then 3072 (section 6.3). With no valid note, the open places the run only by a segment name linked to the same file, or passes it over.
+1. Find the note: 2048, then 3072 (section 6.3). With no valid note, the open places the run by a segment name linked to the same file. Where there is none, it refuses if the word at 2560 holds or a marker that verifies names a sync, and passes the run over otherwise.
 2. From `p` = 4288, while `p + 4 ≤ length`:
    - If `klen` and `n` are both 0, it is a marker. Require `p + 24 ≤ length`, the tag `SUPE`, `len == p − batch start`, `count` equal to the records parsed so far, and the CRC. If all hold, the commit point is `p + 24`. Otherwise stop.
    - Otherwise parse a record: one extent, inline, not a tombstone, wholly inside the file. Otherwise stop.
@@ -1107,7 +1109,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | File | Field | Writer writes | Rule |
 |---|---|---|---|
 | manifest | Body bytes past `checks`, inside `body_len` | Nothing | ignored, under a checksum |
-| manifest | `checks` bits 1-31 | 0 | ignored, under a checksum |
+| manifest | `checks` bits 2-31 | 0 | ignored, under a checksum |
 | manifest | Name kind values 3..0x7F | Never | checked: kinds 0 to 2 only; any other tears the slot |
 | manifest | `hi` tag values 2..255 | Never | checked: 0 or 1 only; any other tears the slot |
 | manifest | Bytes past the image (or past the table) | A stale tail | ignored, under the rule below |
@@ -1149,11 +1151,11 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Fence pad up to the next region | 0 | ignored, under a checksum |
 | segment | `Ext.last` | Set | used only to read the last value; not checked against the run |
 | segment | Zero pad before the block table | 0 | ignored, under the rule below |
-| segment | Block entry `cap` | = `stored` | ignored, under the rule below |
-| segment | Block entry flags bit 0 | 0 | ignored, under the rule below |
-| segment | Block entry flags bits 3-7 | 0 | ignored, under the rule below |
-| segment | Block entry pad (25..32) | 0 | ignored, under the rule below |
-| segment | Chunk row words past the block's chunks; whole row when flag bit 2 is clear | 0 | ignored, under the rule below |
+| segment | Block entry `cap` | = `stored` | ignored; under the entry's checksum where flag bit 3 is set, else under the rule below |
+| segment | Block entry flags bit 0 | 0 | as `cap` |
+| segment | Block entry flags bits 4-7 | 0 | as `cap` |
+| segment | Block entry pad (25..32) | 0 | as `cap` |
+| segment | Chunk row words past the block's chunks where flag bit 2 is set; past word 0 where bit 3 is; the whole row where neither is | 0 | ignored, under the rule below |
 | segment | Block entry `crc` of a chunked block | CRC of the stored bytes | ignored, under the rule below |
 | run | Marker bytes 0..4 | 0 | checked zero: they identify the marker |
 | run | Marker `named` | Set | used only by the search past the end (section 7.4) |
