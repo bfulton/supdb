@@ -2285,8 +2285,10 @@ impl ZSelect {
         }
         if tripped {
             if self.attach_bought {
-                // The files are on disk and nothing of theirs is wasted:
-                // what the budget holds off is the building of the rest.
+                // The files are on disk and nothing of theirs is wasted,
+                // and the rest are still built (`decide`): they are what
+                // turns the purchase into an install. What the budget holds
+                // off is the building after it, and the next purchase.
                 self.suspend(now);
                 return Some(Event::BuildsSuspended);
             }
@@ -7751,6 +7753,7 @@ mod tests {
             if attach {
                 assert_eq!(d.event, Some(Event::BuildsSuspended), "attach {attach}");
                 assert_eq!(sel.phase(), Phase::Building);
+                assert!(d.build, "the rest is built, or no install comes");
             } else {
                 assert_eq!(d.event, Some(Event::BuildAbandoned), "attach {attach}");
                 assert_ne!(sel.phase(), Phase::Building);
