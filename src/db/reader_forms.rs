@@ -3440,11 +3440,12 @@ impl Reader {
         let Ok(place) = usize::try_from(place) else {
             return false;
         };
-        let others = self.others_bytes();
-        let place = place.saturating_add(others);
+        // The store's budget, of which this handle has what the others
+        // leave (`share_of`).
+        let place = place.saturating_add(self.others_bytes());
         let fs = self.fs();
         if !fs.auto_credit.replace(true) {
-            fs.auto_base.set(now.saturating_add(others));
+            fs.auto_base.set(now);
         }
         fs.auto_grown.set(place);
         self.shared

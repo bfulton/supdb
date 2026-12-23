@@ -8882,6 +8882,70 @@ fn the_caches_own_budget_grows_into_the_room_the_partitions_leave() {
     );
 }
 
+/// A caller's handle grows the store's own budget by what it finds beside
+/// what the other handles hold, and has the whole of what it found: a grant
+/// of the raw records' place (`Options::scan_cache_copies_fit`) taken by a
+/// second handle is that place to it, not the place less the first's forms.
+#[test]
+fn a_handles_grant_of_the_records_place_is_beside_the_others_forms() {
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_budget(1 << 30);
+    let mut db = Db::create(
+        &scratch("grant-handles"),
+        Options {
+            seal_bytes: 4 << 20,
+            partition_bytes: Some(64 << 10),
+            l0_trigger: 64,
+            scan_cache_ahead: false,
+            scan_cache_auto_bytes: 256 << 10,
+            scan_cache_auto_room: true,
+            scan_cache_copies_fit: true,
+            zpages: supdb::ZPages::Off,
+            zpages_inject: Some(inject.clone()),
+            upkeep: supdb::Upkeep::Inline,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    for k in 0..3000u32 {
+        db.append(&key(k), &[b'v'; 97]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for k in (0..3000u32).step_by(2) {
+        db.append(&key(k), &[b'w'; 97]);
+    }
+    db.commit().unwrap();
+    let handles = [db.reader().unwrap(), db.reader().unwrap()];
+    handles[0].scan(b"", 100, kv(&mut |_, _| {})).unwrap();
+    assert!(db.points_far(), "scanned alone");
+    // No room beside the raw form.
+    let raw = (1u64 << 30) - db.cache_place(1 << 30).2 as u64;
+    inject.set_budget(raw);
+    let grants = || db.stats().reader.cache_copies_grants;
+    for (i, h) in handles.iter().enumerate() {
+        let was = grants();
+        let others = handles[0].block_cache_bytes() * i;
+        h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        assert!(grants() > was, "handle {i} took the place");
+        let (place, _, _, budget) = h.cache_place(raw);
+        let own = h.block_cache_bytes();
+        assert!(own > 256 << 10, "handle {i} built: {own}");
+        assert!(
+            i == 0 || others > 256 << 10,
+            "the first's forms beside the second's: {others}"
+        );
+        // It came to the grant with half the budget at the least, which
+        // the place counts beside what it finds.
+        assert!(
+            budget as u64 >= place - own as u64 + (96 << 10),
+            "handle {i}: a budget of {budget} in a place of {place}, holding {own} beside {others}"
+        );
+    }
+}
+
 /// Where the store's own budget would bind for want of room beside the raw
 /// form, a store no point read is near holds its cache in the raw records'
 /// place (`Options::scan_cache_copies_fit`): the budget becomes what the

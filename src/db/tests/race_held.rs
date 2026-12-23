@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 
 thread_local! {
     static COUNT_OF_PARTITION: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    static EMIT_OF_OLDER: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static ID_CACHE_SWAP: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     /// Each copy `BuildCtx::copy_from_deltas` made on this thread:
     /// whether it was asked to fit, and the room its buffers hold past
@@ -65,6 +66,70 @@ fn a_dirty_count_a_put_lands_inside_counts_one_version() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// `BuildCtx::emit_over`'s: past the look at a key's chain in the live
+/// table for the oldest source it leaves standing, and before any source's
+/// values.
+pub(super) fn emit_of_older() {
+    if let Some(f) = EMIT_OF_OLDER.with(|c| c.take()) {
+        f();
+    }
+}
+
+/// A scan under `Isolation::Dirty` that a put of a key it is at lands
+/// inside, past the look at the key's chain and before its values, hands
+/// over one version of the key: what it held, never that and the put's
+/// value after it.
+#[test]
+fn a_dirty_scan_a_put_lands_inside_hands_over_one_version() {
+    let d = std::env::temp_dir().join(format!("supdb-next-scan-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..200u32 {
+        db.append(format!("k{k:03}").as_bytes(), b"p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    r.set_isolation(Isolation::Dirty);
+    let scan = |r: &Reader| {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let n = r.scan(b"k100", 1, |k: &[u8], v: &[u8]| {
+            assert_eq!(k, b"k100");
+            out.push(v.to_vec());
+        });
+        assert_eq!(n.unwrap(), 1);
+        out
+    };
+    db.append(b"k100", b"a");
+    db.commit().unwrap();
+    assert_eq!(scan(&r), [b"p".to_vec(), b"a".to_vec()], "the fixture");
+    // Past the snapshot's copy of the key's run.
+    db.append(b"k100", b"b");
+    let db = std::rc::Rc::new(RefCell::new(db));
+    let inside = db.clone();
+    EMIT_OF_OLDER.with(|c| {
+        c.set(Some(Box::new(move || {
+            inside.borrow_mut().put(b"k100", b"new");
+        })))
+    });
+    let got = scan(&r);
+    assert!(
+        EMIT_OF_OLDER.with(|c| c.take()).is_none(),
+        "the put landed inside the scan"
+    );
+    assert_eq!(got, [b"p".to_vec(), b"a".to_vec(), b"b".to_vec()]);
+    assert_eq!(scan(&r), [b"new".to_vec()], "the scan after it");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// `BuildCtx::copy_from_deltas`'s: the copy it is about to return.
