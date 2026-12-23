@@ -663,6 +663,7 @@ fn a_prefetching_scan_asks_for_what_it_walks() {
     );
     assert_eq!(said(&db), (was.0 + 1, was.1 + 1), "said once");
     assert_eq!(db.r.fs().reuse.get().0, 1, "one start");
+    assert_eq!(db.block_cache_size().0, 0, "no walk of it built a form");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
