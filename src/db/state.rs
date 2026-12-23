@@ -518,8 +518,8 @@ impl ZGate {
     }
 
     /// The segment work's, as it goes to sleep with no deadline: the raw
-    /// gate marked so, and false under any other gate, under which the
-    /// thread does not sleep so.
+    /// gate marked so, and false under any other gate, whose reads wake the
+    /// thread by its flag alone (`Maint::fall_asleep`).
     pub(super) fn sleep(&self) -> bool {
         self.0
             .compare_exchange(

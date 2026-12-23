@@ -653,14 +653,15 @@ pub struct Stats {
     /// Asks to give the forms up a settle heard between the writes it
     /// applies.
     pub settle_apply_abandons: u64,
-    /// The times the upkeep thread gave its forms up because the writes
-    /// outran it.
+    /// The times the forms were given up until a scan: the writes outran
+    /// the upkeep thread, or no scan came for what keeping them cost.
     pub upkeep_abandons: u64,
     /// Of those, the ones the thread's own pin decided.
     pub upkeep_abandons_pinned: u64,
     /// The times the writer asked for the forms because point reads came
-    /// and no scan did, and it had waited for their filing longer than
-    /// building them again takes.
+    /// and no scan did, and its waits for their filing and the reads' on
+    /// the faults their bytes made came to more than building them again
+    /// takes.
     pub upkeep_abandons_unscanned: u64,
     /// Writes lent to the upkeep thread and not yet filed, by its last
     /// report.
