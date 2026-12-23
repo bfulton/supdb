@@ -2405,27 +2405,6 @@ impl Db {
         Ok(r)
     }
 
-    /// `Reader::reader`, the writer's: under `Options::put_in_place`
-    /// refused while the live table holds a write no commit has covered,
-    /// since a put may have overwritten a committed value there, and a
-    /// handle under `Latest` or `Snapshot` would read the overwrite as
-    /// committed. A put overwrites nothing while a handle is live
-    /// (`Db::put_pinned`), so what a handle claimed after a commit reads
-    /// was committed, and stays as it read it.
-    pub fn reader(&self) -> crate::Result<Reader> {
-        if self.opts.put_in_place {
-            let _e = self.entered();
-            let mem = self.mem();
-            if !mem.ordered && mem.log_len() > mem.committed_at().0 {
-                return Err(crate::Error::from(misuse(
-                    "put_in_place: a handle is claimed with nothing staged, since a \
-                     staged put may have overwritten a committed value; commit first",
-                )));
-            }
-        }
-        self.r.reader()
-    }
-
     /// Scan snapshots built over this store's life. Sharing
     /// one is meant to hold this at one per state however many handles
     /// read it, which is what a test asks.

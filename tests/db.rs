@@ -26481,6 +26481,11 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
     staged.resize(len7, b'.');
     db.put(&k7, &staged);
     assert!(db.reader().is_err(), "a handle refused with a put staged");
+    let lent: &supdb::Reader = &db;
+    assert!(
+        lent.reader().is_err(),
+        "and refused through the writer lent as the handle it reads by"
+    );
     db.commit().unwrap();
     model.insert(k7.clone(), staged);
     let h = db.reader().unwrap();
