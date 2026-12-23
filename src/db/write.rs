@@ -3,6 +3,31 @@
 
 use super::*;
 
+/// A run the writer is taking from the live place (`MemTable::leaving`),
+/// until the table in its place is published. Between are the cut, which
+/// stores the lengths, and the state's copy and swap, where memory refused
+/// ends the process: nothing answers an error or waits for a reader. But a
+/// panic there, an assertion's, would leave the word on a table that stays
+/// live, and every read under `Isolation::Dirty` waiting for a publish that
+/// never comes: unwinding takes the word back, and those reads read the run
+/// as it was cut.
+struct Leaving(Option<std::sync::Arc<MemTable>>);
+
+impl Leaving {
+    fn of(run: std::sync::Arc<MemTable>) -> Leaving {
+        run.leaving.store(true, AtomicOrdering::Release);
+        Leaving(Some(run))
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(run) = &self.0 {
+            run.leaving.store(false, AtomicOrdering::Release);
+        }
+    }
+}
+
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
     /// which is the read-your-writes contract `Store::read_all` set.
@@ -849,6 +874,7 @@ impl Db {
                 i == 0,
                 None,
                 &mut None,
+                &Default::default(),
                 |_, _, _, _| {},
                 &mut fill,
             )?;
@@ -1011,6 +1037,7 @@ impl Db {
                 i == 0,
                 None,
                 &mut link,
+                &Default::default(),
                 |_, _, _, _| {},
                 &mut fill,
             )?;
@@ -1248,39 +1275,43 @@ impl Db {
                 )
             })
             .collect();
-        self.r
-            .mem()
-            .truncate_entries(self.wkey.writing(), committed);
+        // The batch goes into the fresh table before that table is the live
+        // one, so that a handle under `Isolation::Dirty` meets it there
+        // from the publish on. Its frames follow the close, whose segment
+        // is named by the log's position. A block refused refuses the
+        // batch, which the commit drops whole, the run open as above.
+        let mut moved = 0;
+        for (k, v) in &tail {
+            if let Err(e) = fresh.room(
+                self.wkey.writing(),
+                k.len(),
+                MemTable::append_bytes(v),
+                &self.r.shared.readers,
+            ) {
+                self.refuse_write(e);
+                return false;
+            }
+            fresh.append(
+                self.wkey.writing(),
+                fresh.hash(k),
+                k,
+                v,
+                &self.r.shared.readers,
+            );
+            moved += k.len() + v.len();
+        }
         // The run is handed whatever the close answers, so a failure of it
         // is the store's lost durability, which every commit, sync and
         // flush answers from here (`Db::lost`).
         if let Err(e) = self.close_direct_under(fresh) {
             let _ = self.keep_lost(e);
         }
-        for (k, v) in tail {
-            // Room before the log's append, as every write's: a block
-            // refused refuses the batch, which the commit drops whole.
-            let mem = self.r.mem();
-            if let Err(e) = mem.room(
-                self.wkey.writing(),
-                k.len(),
-                MemTable::append_bytes(&v),
-                &self.r.shared.readers,
-            ) {
-                self.refuse_write(e);
-                return false;
-            }
-            self.wal.append(&k, &v);
-            let mem = self.r.mem();
-            mem.append(
-                self.wkey.writing(),
-                mem.hash(&k),
-                &k,
-                &v,
-                &self.r.shared.readers,
-            );
-            self.mem_bytes += k.len() + v.len();
+        #[cfg(test)]
+        super::dirty::look(super::dirty::At::LeftRun);
+        for (k, v) in &tail {
+            self.wal.append(k, v);
         }
+        self.mem_bytes += moved;
         true
     }
 
@@ -2448,6 +2479,7 @@ impl Db {
                     true,
                     None,
                     &mut None,
+                    &Default::default(),
                     &mut apply,
                     |n, _| Ok(n),
                 )?
@@ -2463,6 +2495,7 @@ impl Db {
                     next,
                     from,
                     true,
+                    &Default::default(),
                     &mut apply,
                     |n, _| Ok(n),
                 )?
@@ -3102,7 +3135,8 @@ impl Db {
     /// `close_direct_with_room` under `fresh`, the live table the writer
     /// made for it. A run forming with nothing committed has no file and
     /// nothing to close: its table is replaced by the fresh one; a closed
-    /// run's table is frozen under it.
+    /// run's table is frozen under it, what the run has not committed cut
+    /// from it at the freeze: the caller has it in `fresh`, or has none.
     pub(super) fn close_direct_under(&mut self, fresh: std::sync::Arc<MemTable>) -> Result<()> {
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
@@ -3112,7 +3146,14 @@ impl Db {
             self.set_mem(fresh);
             return Ok(());
         };
+        let mut left = Leaving::of(self.r.mem().clone());
+        self.r
+            .mem()
+            .truncate_entries(self.wkey.writing(), d.committed);
+        #[cfg(test)]
+        super::dirty::look(super::dirty::At::RunCut);
         let table = self.freeze_under(fresh);
+        left.0 = None;
         self.close_run(d, table)
     }
 
