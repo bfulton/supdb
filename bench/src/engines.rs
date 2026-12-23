@@ -13842,7 +13842,7 @@ mod tests {
         for line in [
             format!("| RocksDB | {} |", rocks.unwrap().1),
             format!("| LMDB | {}, ", lmdb_version().unwrap()),
-            format!("`{faster}`"),
+            format!("[{faster}](https://github.com/microsoft/FASTER/commit/{faster}),"),
         ] {
             assert!(said.contains(&line), "{line}");
         }
