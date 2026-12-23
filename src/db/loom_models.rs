@@ -656,11 +656,11 @@ fn a_read_a_failed_piece_refuses_finds_the_damage() {
         let (b, d) = (bad.clone(), damage.clone());
         let read = loom::thread::spawn(move || {
             assert!(
-                !crate::flatindex::piece_refused(&b, 3) || d.load(Relaxed),
+                !crate::flatindex::piece_refused(&*b, 3) || d.load(Relaxed),
                 "a read of a refused piece found no damage"
             );
         });
-        crate::flatindex::refuse_piece(&bad, &failed, 3, || damage.store(true, Relaxed));
+        crate::flatindex::refuse_piece(&*bad, &*failed, 3, || damage.store(true, Relaxed));
         read.join().unwrap();
         assert_eq!(failed.load(Relaxed), 4);
     });
