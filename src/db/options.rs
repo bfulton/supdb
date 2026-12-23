@@ -96,8 +96,9 @@ pub enum KeyCheck {
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
     /// reader (`blob::Blob::check_as_read`), and the pieces the open
-    /// itself reads at the open: a segment's header and its first key. A
-    /// read that meets a piece that fails its word is answered with the
+    /// itself reads at the open: a segment's header, its first key and its
+    /// last. A segment whose first or last key lies in a piece that fails
+    /// its word refuses the open. A read that meets a piece that fails its word is answered with the
     /// damage, and so is every read of the store after it until the store
     /// is opened again, since a piece that failed stays failed; the read
     /// does not answer from the damaged bytes, nor take them for an absent
@@ -111,7 +112,8 @@ pub enum KeyCheck {
     /// value held inline in a record -- so damage there is answered as the
     /// store's, a key or a value that was not written, a scan that ends
     /// short of a piece's keys, or refused only where a read's bounds check
-    /// meets it.
+    /// meets it. The open still reads each segment's first and last key,
+    /// and refuses the store where the record of one does not parse.
     Never,
 }
 
@@ -264,7 +266,8 @@ pub struct Options {
     /// which with inline values is the whole segment. `AtOpen`, the
     /// default, verifies every piece at the open; `AtFirstRead` verifies a
     /// piece at the first read that touches it, so that an open reads the
-    /// sections' headers and nothing else of them; `Never` reads them
+    /// sections' headers and each one's first and last key, and nothing
+    /// else of them; `Never` reads them
     /// unchecked. See `KeyCheck` for what each leaves checked.
     pub key_check: KeyCheck,
     /// The seed the store's hashes are keyed by, pinned: every table and
