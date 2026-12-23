@@ -4864,16 +4864,16 @@ impl MemTable {
         huge: bool,
         lazy_len: bool,
     ) -> std::io::Result<MemTable> {
+        assert!(
+            !records || cap_bytes < u32::MAX as usize,
+            "a shared table's records name their keys by thirty-two-bit offsets"
+        );
         let mut m = MemTable::new_with(shape, Some((cap_bytes, slots, huge)))?;
         if let Some(st) = m.shared.as_deref_mut() {
             st.recycles = recycles;
             st.head_ahead = head_ahead;
             st.lazy_len = lazy_len;
         }
-        assert!(
-            !records || cap_bytes < u32::MAX as usize,
-            "a shared table's records name their keys by thirty-two-bit offsets"
-        );
         m.records = records;
         m.tombs = AtomicUsize::new(usize::from(records));
         m.rewrites = records && in_place;

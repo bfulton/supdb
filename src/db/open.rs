@@ -205,7 +205,9 @@ impl Db {
     /// Creates a store in `dir`, which is absent, empty, or holds a
     /// creation a crash ended before it finished. Any other directory -- a
     /// store, whole or damaged, or files of another -- is refused with
-    /// `ErrorKind::Exists` and left as found.
+    /// `ErrorKind::Exists` and left as found. Options out of their bounds, or
+    /// that do not stand beside each other, are refused with
+    /// `ErrorKind::Unsupported` before anything is made.
     ///
     /// Every file of the store is reached by `dir` for the store's life, so
     /// a relative one is resolved here, against the process's working
@@ -218,7 +220,7 @@ impl Db {
     /// that caller's loop, two moves an operation of the merge probe's.
     #[inline(never)]
     pub fn create(dir: &Path, mut opts: Options) -> crate::Result<Db> {
-        check_options(&opts)?;
+        check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
@@ -1161,8 +1163,11 @@ impl Db {
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
     /// before the open removes anything.
+    ///
+    /// Options are refused as `Db::create` refuses them, before the
+    /// directory is read.
     pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
-        check_options(&opts)?;
+        check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         // No directory: no store, said as an open says it of an empty one,
         // the system's answer under it, before anything asks the directory
@@ -1563,13 +1568,14 @@ impl Db {
         // write -- so a refusal leaves the directory as found. Nothing in
         // the walk reads what the sweeps take: the log's files, the runs'
         // and the ranges' are none of theirs.
+        let named = Among::of(&live);
         let acts = had_pending
             || upgrade
             || MANIFEST_SLOTS
                 .iter()
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
-            || on_disk.iter().any(|n| !live.contains(n))
+            || on_disk.iter().any(|n| !named.has(n))
             || listed.iter().any(|n| {
                 (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
             })
@@ -1654,7 +1660,7 @@ impl Db {
         // manifest never landed. The manifest says what is live, so
         // anything else is unreachable and is removed rather than kept.
         for name in &on_disk {
-            if !live.contains(name) {
+            if !named.has(name) {
                 let _ = vault::remove_file(dir.join(name));
             }
         }

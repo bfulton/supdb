@@ -364,7 +364,11 @@ fn a_misuse_is_not_damage() {
     drop(db);
 
     // Each refusal of `check_options`, by the options its words name.
-    let bad: [(&str, Options); 6] = [
+    // A number out of its bounds is one of them, whichever it is.
+    let mut piece = plain();
+    piece.segment.write_piece = 1 << 60;
+    let bad: [(&str, Options); 7] = [
+        ("segment.write_piece is 1152921504606846976", piece),
         (
             "EveryN(0)",
             Options {

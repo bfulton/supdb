@@ -1869,68 +1869,65 @@ impl Reader {
     /// the one name: its instructions are counted against the base's
     /// (`scripts/cost.sh`, the merge and the landing).
     pub(super) fn merge_due(&self, threshold: usize, every: bool) -> Option<Vec<Fence>> {
-        let parts: Vec<Fence> = self
-            .segs()
-            .iter()
-            .filter(|s| s.level > 0)
-            .map(|s| (s.lo.clone(), s.hi.clone()))
-            .collect();
+        let segs = self.segs();
+        let np = segs.partition_point(|s| s.level > 0);
+        let parts = &segs[..np];
         if parts.is_empty() {
             return None;
         }
         Some(self.merge_due_in(parts, threshold, every))
     }
 
-    /// `merge_due` over the partitions' ranges `parts` alone, which are
-    /// every range a piece over one of them is over.
+    /// `merge_due` over the partitions `parts` alone, in the keys' order,
+    /// which are every partition a piece over one of them is over.
     #[inline]
     pub(super) fn merge_due_in(
         &self,
-        parts: Vec<Fence>,
+        parts: &[std::sync::Arc<Seg>],
         threshold: usize,
         every: bool,
     ) -> Vec<Fence> {
-        // The overlap is every such piece's where `parts` are all the
-        // partitions, which tile the keys; of fewer, a piece aligned to
-        // one left out is over none of them.
-        let wide: Vec<&std::sync::Arc<Seg>> = self
-            .segs()
-            .iter()
-            .filter(|s| {
-                s.level == 0
-                    && !parts.iter().any(|f| s.lo == f.0 && s.hi == f.1)
-                    && parts
-                        .iter()
-                        .any(|f| fences_overlap(&s.lo, &s.hi, &f.0, &f.1))
-            })
-            .take(if every { usize::MAX } else { 1 })
-            .collect();
-        if !wide.is_empty() {
-            return parts
-                .into_iter()
-                .filter(|(lo, hi)| wide.iter().any(|w| fences_overlap(&w.lo, &w.hi, lo, hi)))
-                .collect();
+        let segs = self.segs();
+        let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
+        // The pieces aligned to each partition, and the partitions under
+        // the pieces aligned to none. Where `parts` are all of them, which
+        // tile the keys, such a piece is over one at least; of fewer, a
+        // piece aligned to one left out is over none.
+        let mut held = vec![0usize; parts.len()];
+        let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
+        for s in l0 {
+            match part_at(parts, &s.lo, &s.hi) {
+                Some(i) => held[i] += 1,
+                None => {
+                    let under = fences_met(parts, &s.lo, &s.hi);
+                    if under.is_empty() {
+                        continue;
+                    }
+                    wide.push(under);
+                    if !every {
+                        break;
+                    }
+                }
+            }
         }
         // A partition an older release left holding a record with no value
         // (`Seg::bare`) is due whatever stands over it: the merge leaves
         // such a key out, and the scans walk the store by merging until no
         // partition holds one.
-        let bare = |f: &Fence| {
-            self.segs()
-                .iter()
-                .any(|s| s.level > 0 && s.bare && s.lo == f.0 && s.hi == f.1)
+        let mut due: Vec<bool> = if wide.is_empty() {
+            let trigger = |(p, n): (&std::sync::Arc<Seg>, &usize)| p.bare || *n >= threshold;
+            parts.iter().zip(&held).map(trigger).collect()
+        } else {
+            vec![false; parts.len()]
         };
+        for under in wide {
+            due[under].fill(true);
+        }
         parts
-            .into_iter()
-            .filter(|f| {
-                bare(f)
-                    || self
-                        .segs()
-                        .iter()
-                        .filter(|s| s.level == 0 && s.lo == f.0 && s.hi == f.1)
-                        .count()
-                        >= threshold
-            })
+            .iter()
+            .zip(due)
+            .filter(|(_, due)| *due)
+            .map(|(p, _)| (p.lo.clone(), p.hi.clone()))
             .collect()
     }
 

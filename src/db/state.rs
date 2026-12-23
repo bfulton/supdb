@@ -358,9 +358,23 @@ impl State {
         let mut bytes = 0usize;
         let mut rebases = 0u64;
         for p in 0..np {
-            let Some(q) = (0..np_cur).find(|&q| self.layout[q] == next.layout[p]) else {
-                continue;
+            // A layout is one partition's, and its successors' at the same
+            // lower fence (`Db::layout_of`), so the partition here that may
+            // hold it is found by that fence.
+            let lo = next.segs[p].lo.as_slice();
+            let q = match lo.is_empty() {
+                true => 0,
+                false => {
+                    self.segs[..np_cur].partition_point(|s| s.lo.is_empty() || s.lo.as_slice() < lo)
+                }
             };
+            if self.layout.get(q) != Some(&next.layout[p]) {
+                debug_assert!(
+                    np_cur > 64 || !self.layout.contains(&next.layout[p]),
+                    "a layout moved to another lower fence"
+                );
+                continue;
+            }
             if self.forms[q].len() != next.forms[p].len() {
                 continue;
             }

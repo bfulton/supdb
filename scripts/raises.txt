@@ -577,3 +577,4 @@ tests/data/sleeps.txt	tests/cipher.rs a_copy_beside_a_store_that_goes_on_is_of_o
 tests/data/unreached.txt	src/db.rs impl Readers::fn pins_walk	0	5	Readers::oldest_walk under its new name, with the lines it had
 tests/data/door.txt	allow src/db.rs resident_anon	0	1	the trim's read of the kernel's count under its new name: resident_beyond_use, whose line is gone, reads through it
 tests/data/door.txt	literal src/db.rs resident_anon	0	1	the trim's read of the kernel's count under its new name: resident_beyond_use, whose line is gone, reads through it
+tests/data/couplings.txt	src/db.rs cipher code	30	32	the row of merge_read_ahead_cipher among the bounds of the numbers (src/db/bounds.rs): its name and its field

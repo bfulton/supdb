@@ -450,6 +450,10 @@ pub(super) fn replayed_into_several(
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 4 << 20,
+        // The tables below freeze under a hold on every landing, so none
+        // may wait for the room the machine's memory leaves.
+        seal_room: false,
+        frozen_bytes: usize::MAX,
         ..of
     };
     let wals = || {
@@ -627,7 +631,7 @@ fn a_grown_threshold_is_held_under_what_a_table_addresses() {
     let e = Db::create(&dir, shared(4 << 30)).err().expect("refused");
     assert!(e.to_string().contains("shared_table_bytes"), "{e}");
     assert!(!dir.exists(), "a refused create leaves nothing");
-    check_options(&shared(u32::MAX as usize - 1)).unwrap();
+    check_options(&mut shared(u32::MAX as usize - 1)).unwrap();
 }
 
 /// A store of the one writer's hashed table with `held` keys of `bytes`

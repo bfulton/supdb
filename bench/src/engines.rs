@@ -8895,14 +8895,15 @@ fn shared_index_slots() -> usize {
 /// values: at twice the records it is twice the bytes of FASTER's index for
 /// the same store (32 MiB against 16 at three hundred thousand keys), and
 /// at four times it would be four. A store whose size the pass did not say
-/// takes the default of a million keys, as FASTER's arm does.
+/// takes the default of a million keys, as FASTER's arm does, and one whose
+/// records come to more takes the most the option may be.
 fn shared_table_bytes() -> usize {
     let keys = match sizing().keys {
         0 => 1 << 20,
         n => n,
     };
     let record = (8 + 16 + 8 + FASTER_VALUE as u64).div_ceil(8) * 8;
-    (keys * record * 2) as usize
+    (keys * record * 2).min(u32::MAX as u64 - 1) as usize
 }
 
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
