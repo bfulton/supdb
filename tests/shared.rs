@@ -2701,7 +2701,7 @@ fn a_callback_asks_anything_of_the_store_and_waits_for_nothing() {
         shared_writers: false,
         ..options(64 << 10)
     };
-    #[cfg_attr(not(feature = "cipher"), allow(unused_mut))]
+    #[cfg_attr(not(all(feature = "cipher", target_os = "linux")), allow(unused_mut))]
     let mut stores = vec![
         ("written by handles", options(64 << 10)),
         ("shared on demand", on_demand),
