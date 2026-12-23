@@ -2852,16 +2852,16 @@ fn a_batch_taken_back_from_a_run_whose_helper_lost_a_sync_is_kept_as_lost() {
         db.fail_next_run_write();
         db.append(&hkey(3000), &hval(3000));
         db.commit().expect_err("the run's write");
-        let taken_back = db.seal_waits().batches_dropped - dropped;
+        assert_eq!(db.seal_waits().batches_dropped, dropped + 1);
         assert!(read_vec(&db, &hkey(3000)).is_empty());
+        let open = db.run_synced_bytes().is_some();
+        assert_eq!(open, lost, "left as it stood where a sync was lost");
         if lost {
             db.flush().expect_err("commits the device lost");
             kept(db.commit(), "a commit after");
             kept(db.sync(), "a sync after");
             kept(db.flush(), "a flush after");
-            assert_eq!(taken_back, 0, "the run left as it stood");
         } else {
-            assert_eq!(taken_back, 1);
             db.flush().unwrap();
             drop(db);
             db = Db::open(&d, opts).unwrap();
