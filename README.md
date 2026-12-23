@@ -70,7 +70,7 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands). It ens
 - **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every acknowledged commit must be there after.
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
 - **Damage:** files [altered with their checksums recomputed](tests/forged.rs) must be refused or read right, by every reader.
-- **Concurrency:** the thread sanitizer runs over the engine, and the tests also run on ARM's weaker memory order.
+- **Concurrency:** the thread and address sanitizers run over the engine, and the tests also run on ARM's weaker memory order.
 
 ## Prior work
 
