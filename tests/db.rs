@@ -31182,10 +31182,59 @@ mod empty_slots {
     /// younger one overlays was counted against bounds the landing had emptied.
     #[test]
     fn a_block_only_the_table_still_frozen_overlays() {
-        let mut db = loaded("hole-landed", 0);
+        let (db, h, k) = one_landed_of_two("hole-landed", true);
+        let (.., complete) = h.canonical_forms();
+        let (by_get, by_writer, by_handle) = (get(&h, &k), from(&db, &k, 1), from(&h, &k, 1));
+        db.hold_seal_durable(false);
+        assert!(
+            complete,
+            "the test's premise: the tables are called complete"
+        );
+        assert_eq!(by_get, vec![b"new".to_vec()]);
+        assert_eq!(by_writer, vec![(k.clone(), b"new".to_vec())]);
+        assert_eq!(by_handle, vec![(k, b"new".to_vec())], "the handle's scan");
+        db.close().unwrap();
+    }
+
+    /// The same for a handle whose first scan comes after the landing: no
+    /// form was published for it, so its scan builds the blocks it walks and
+    /// answers whole; and the commit after that scan publishes for it.
+    #[test]
+    fn a_handle_that_first_scans_after_a_landing_builds_its_forms() {
+        let (mut db, h, k) = one_landed_of_two("hole-first-scan", false);
+        let (.., complete) = h.canonical_forms();
+        let (built, _) = db.blocks_built();
+        let one = from(&h, &k, 1);
+        let (after, _) = db.blocks_built();
+        let (by_writer, by_handle) = (from(&db, b"", usize::MAX), from(&h, b"", usize::MAX));
+        db.put(&at(20, 1), b"y");
+        db.commit().unwrap();
+        let (.., then) = h.canonical_forms();
+        let (last_writer, last_handle) = (from(&db, b"", usize::MAX), from(&h, b"", usize::MAX));
+        db.hold_seal_durable(false);
+        assert!(!complete, "the test's premise: published for nobody");
+        assert_eq!(one, vec![(k, b"new".to_vec())]);
+        assert!(after > built, "the handle's scan built its block");
+        assert_eq!(by_writer.len(), (BLOCKS * BLOCK) as usize);
+        assert!(by_handle == by_writer, "the handle's scan of the store");
+        assert!(then, "the commit after the scan publishes for the handle");
+        assert!(last_handle == last_writer, "the scan after that commit");
+        assert!(last_handle.contains(&(at(20, 1), b"y".to_vec())));
+        db.close().unwrap();
+    }
+
+    /// A store whose older frozen table of two has landed, with a commit
+    /// after the landing: a handle claimed before all of it, which has
+    /// scanned by then where `scanned`, and the one key that the younger
+    /// table holds in its block. That table's seal is held from the device
+    /// (`Db::hold_seal_durable`).
+    fn one_landed_of_two(name: &str, scanned: bool) -> (Db, Reader, Vec<u8>) {
+        let mut db = loaded(name, 0);
         let h = db.reader().unwrap();
         // The forms are published for a handle that scans.
-        assert_eq!(from(&h, b"", 1).len(), 1);
+        if scanned {
+            assert_eq!(from(&h, b"", 1).len(), 1);
+        }
         db.hold_seal_landing(true);
         db.hold_seal_durable(true);
         // More than two stores' worth of writes with no scan among them, so
@@ -31219,18 +31268,7 @@ mod empty_slots {
         // The commit whose pass calls the tables complete.
         db.put(&at(20, 1), b"x");
         db.commit().unwrap();
-        let (.., complete) = h.canonical_forms();
-
-        let (by_get, by_writer, by_handle) = (get(&h, &k), from(&db, &k, 1), from(&h, &k, 1));
-        db.hold_seal_durable(false);
-        assert!(
-            complete,
-            "the test's premise: the tables are called complete"
-        );
-        assert_eq!(by_get, vec![b"new".to_vec()]);
-        assert_eq!(by_writer, vec![(k.clone(), b"new".to_vec())]);
-        assert_eq!(by_handle, vec![(k, b"new".to_vec())], "the handle's scan");
-        db.close().unwrap();
+        (db, h, k)
     }
 
     /// A block of more new keys than a form patches, dropped by the writer
