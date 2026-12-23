@@ -1401,6 +1401,17 @@ fn cmd_run(a: Args) -> i32 {
         }
         arms.retain(|arm| engines::takes_record(arm, keys.key_len(), value_size));
     }
+    // A bounded row leaves out an arm the bound has no room for, and refuses
+    // one named, before a pass of the roster's hours is spent.
+    let rungs = supdb_bench::ladder_from(bottom.unwrap_or(0), top);
+    let no_room = |arm: &String| engines::no_room(arm, &rungs, bound_bytes);
+    if a.get("--arms").is_some() {
+        if let Some((arm, why)) = arms.iter().find_map(|a| Some((a, no_room(a)?))) {
+            eprintln!("--arms names {arm}, and {why}\n\n{USAGE}");
+            return 2;
+        }
+    }
+    arms.retain(|arm| no_room(arm).is_none());
     // A release's row: every pass of the series and the held-out workload,
     // which no pairing and no other row reads (`Passes::heldout`).
     let mut passes = None;

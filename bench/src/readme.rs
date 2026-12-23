@@ -207,6 +207,7 @@ fn kind_of(workload: &str, quantity: &str) -> Result<Kind, String> {
         "load-shuffled" => "in the shuffled load".into(),
         "load-put" => "in the ordered load by `put`".into(),
         "read" | "read-latency" => "in point reads".into(),
+        "read-absent" => "in point reads of absent keys".into(),
         "read-cold" => "in reads with cold caches".into(),
         "scan" => "in scans".into(),
         "scan-mixed" => "in scans after the mixes".into(),
@@ -612,24 +613,78 @@ fn reopen(rows: &[Row]) -> Result<String, String> {
     ))
 }
 
+/// Whether an arm is one of an engine's as a table of the most of
+/// something names engines.
+fn in_table(engine: &str, arm: &str) -> bool {
+    let lz4 = arm.ends_with("-lz4");
+    match engine {
+        "Supdb" => OWN.contains(&arm),
+        LZ4 => cells::COMPARATORS.contains(&arm) && lz4,
+        e => cells::COMPARATORS.contains(&arm) && !lz4 && engine_of(arm) == Some(e),
+    }
+}
+
 /// The most an engine's files take per byte stored, over the rows and
 /// every rung from `from` keys up: the median of an arm's rounds, the
 /// greatest arm's. Supdb's arms are the guarantees' own (`OWN`), and
 /// RocksDB's compressed arms are an engine of their own here.
 pub fn bytes_per_byte(rows: &[Row], engine: &str, of: (&str, &str), from: u64) -> Option<f64> {
-    let ours = |arm: &str| -> bool {
-        let lz4 = arm.ends_with("-lz4");
-        match engine {
-            "Supdb" => OWN.contains(&arm),
-            LZ4 => cells::COMPARATORS.contains(&arm) && lz4,
-            e => cells::COMPARATORS.contains(&arm) && !lz4 && engine_of(arm) == Some(e),
-        }
-    };
     rows.iter()
         .flat_map(|r| medians(r, of.0, of.1))
-        .filter(|(a, _, z, _)| ours(a) && *z >= from)
+        .filter(|(a, _, z, _)| in_table(engine, a) && *z >= from)
         .map(|(_, _, _, v)| v)
         .reduce(f64::max)
+}
+
+/// The table of the most memory each engine holds a byte stored, at the
+/// largest store of each kind of row: its anonymous bytes and the page cache
+/// of its files, after the load and across mix A. None where no row holds
+/// the counts.
+fn memory(rows: &[Row]) -> Option<String> {
+    let engines = ["Supdb", "LMDB", "RocksDB", LZ4, "FASTER"];
+    let mut lines = String::new();
+    for (limited, kind) in [(false, "In memory"), (true, "Under a memory limit")] {
+        let of: Vec<&Row> = (rows.iter())
+            .filter(|r| r.machine.mem_limit_bytes.is_some() == limited)
+            .collect();
+        let quantities = [
+            ("after the load, anonymous", "anon_peak_bytes_load"),
+            ("after the load, page cache", "cache_bytes_load"),
+            ("across mix A, anonymous", "anon_peak_bytes_mix"),
+            ("across mix A, page cache", "cache_bytes_mix"),
+        ];
+        for (words, quantity) in quantities {
+            let held = || {
+                let all = of.iter().map(|r| (r.keys.key_len() + r.value_size, r));
+                all.flat_map(|(record, r)| {
+                    medians(r, crate::memory::WORKLOAD, quantity).map(move |(arm, _, size, v)| {
+                        (arm, size, v / (size as f64 * record as f64))
+                    })
+                })
+            };
+            let Some(top) = held().map(|h| h.1).max() else {
+                continue;
+            };
+            let _ = write!(lines, "\n| {kind}, {} keys, {words} |", keys(top));
+            for e in engines {
+                let most = held()
+                    .filter(|(arm, size, _)| *size == top && in_table(e, arm))
+                    .map(|h| h.2)
+                    .reduce(f64::max);
+                let _ = match most {
+                    Some(v) => write!(lines, " {}x |", figure(v)),
+                    None => write!(lines, " not run |"),
+                };
+            }
+        }
+    }
+    (!lines.is_empty()).then(|| {
+        format!(
+            "| Most memory held per byte stored | {} |\n|---|{}{lines}",
+            engines.join(" | "),
+            "---|".repeat(engines.len())
+        )
+    })
 }
 
 /// RocksDB's compressed arms, as the table of bytes names them.
@@ -1171,6 +1226,9 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
     if let Some(text) = absent(rows)? {
         said.insert(5, one("the comparators no row holds", text));
     }
+    if let Some(text) = memory(rows) {
+        said.push(method("the table of memory", text));
+    }
     Ok(said)
 }
 
@@ -1530,6 +1588,38 @@ mod tests {
         let new = held("kept_disk_bytes_per_byte");
         assert!(new.contains("| Kept for a held snapshot, any size | 7.0x |"));
         assert!(!new.contains("Growth"));
+    }
+
+    /// Memory is said at the largest store of each kind of row, as the most
+    /// of an engine's arms a byte stored, and not at all by rows without it.
+    #[test]
+    fn the_most_memory_is_of_the_largest_store() {
+        const RECORD: f64 = 116.0;
+        let (anon, cache) = ("anon_peak_bytes_mix", "cache_bytes_mix");
+        let of = |arm, q, size: u64, x: f64| {
+            let g = Durable;
+            (arm, g, "memory", q, size, x * size as f64 * RECORD)
+        };
+        let of = row(&[
+            of("supdb", anon, 100_000, 9.0),
+            of("supdb", anon, LARGE, 2.0),
+            of("supdb-ingest", anon, LARGE, 3.0),
+            of("supdb-nozpages", anon, LARGE, 8.0),
+            of("lmdb", cache, LARGE, 1.0),
+        ]);
+        let said = memory(std::slice::from_ref(&of)).unwrap();
+        let lines: Vec<&str> = said.lines().skip(2).collect();
+        assert_eq!(
+            lines,
+            [
+                "| In memory, 1M keys, across mix A, anonymous | 3.0x | not run | not run | \
+                 not run | not run |",
+                "| In memory, 1M keys, across mix A, page cache | not run | 1.0x | not run | \
+                 not run | not run |",
+            ]
+        );
+        let none = row(&[("supdb", Durable, "load", "ops_per_s", LARGE, 2.0)]);
+        assert_eq!(memory(&[none]), None);
     }
 
     /// The losses are said to every comparator there is, a kind lost in

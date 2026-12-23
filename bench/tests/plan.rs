@@ -74,6 +74,39 @@ fn the_plan_follows_the_arms_the_rungs_and_the_keys_asked_for() {
     assert_eq!(arms, want);
 }
 
+/// A bounded row is without an arm its bound has no room for, and refuses
+/// one named: under a quarter of a gigabyte FASTER has no log beside its
+/// index at either rung, and under five it has.
+#[test]
+fn a_bound_leaves_out_an_arm_it_has_no_room_for() {
+    let ooc = |bound: &str, more: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_bench"))
+            .args(["run", "--scale", "ooc", "--print-plan", "--bound", bound])
+            .args(more)
+            .output()
+            .unwrap();
+        let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), said(&out.stdout), said(&out.stderr))
+    };
+    let (small, large) = ("268435456", "1342177280");
+    let (code, all, err) = ooc(large, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, less, err) = ooc(small, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let line = |text: &str| text.lines().next().unwrap().to_string();
+    assert_eq!(line(&less), line(&all).replace(",faster", ""));
+    if !engines::ARMS.contains(&"faster") {
+        return;
+    }
+    assert_ne!(line(&less), line(&all));
+    let (code, _, err) = ooc(small, &["--arms", "supdb,faster"]);
+    assert_eq!(code, Some(2));
+    assert!(
+        err.contains("at 3000000 keys a bound of 268435456"),
+        "{err}"
+    );
+}
+
 /// What `run` refuses, `--print-plan` refuses alike, with nothing printed:
 /// a plan is the run's under every option.
 #[test]

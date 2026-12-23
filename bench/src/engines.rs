@@ -10231,6 +10231,20 @@ pub fn left_out(key: usize, value: usize) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Why `arm` has no store of one of `rungs` keys under a bound of so many
+/// bytes, or none where it has each. FASTER's is the one that is given its
+/// memory before it opens (`faster_sizes`), its index sized to the keys.
+pub fn no_room(arm: &str, rungs: &[u64], bound: Option<u64>) -> Option<String> {
+    if arm != "faster" {
+        return None;
+    }
+    let why = |keys: &u64| {
+        let e = faster_sizes(*keys, bound).err()?;
+        Some(format!("at {keys} keys {e}"))
+    };
+    rungs.iter().find_map(why)
+}
+
 /// Why FASTER's arm, the one `takes_record` leaves out, cannot take a
 /// record of `key` and `value` bytes.
 pub fn why_not(key: usize, value: usize) -> String {

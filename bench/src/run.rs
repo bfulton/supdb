@@ -2983,13 +2983,24 @@ fn row_of(
 
 /// The arms a plan's row runs without, in whole or in a workload, each
 /// with why: an arm of the roster that cannot take the row's records
-/// (`engines::left_out`), and an arm of the plan that cannot take the
+/// (`engines::left_out`) or has no room under its bound
+/// (`engines::no_room`), and an arm of the plan that cannot take the
 /// composite keys of `multi` and the held-out workload, the key and its
 /// round (`multi::run`), where the plan runs them. What the row and the
 /// run's header carry, by one function.
 pub fn left_out(plan: &Plan) -> Vec<(String, String)> {
     let key = plan.keys.key_len();
     let mut out = engines::left_out(key, plan.value_size);
+    // And an arm the bound has no room for, where the plan is without it.
+    let rungs = ladder_from(plan.bottom, plan.top);
+    for arm in engines::ARMS {
+        let named = |a: &(String, String)| a.0 == arm;
+        if plan.arms.iter().any(|a| a == arm) || out.iter().any(named) {
+            continue;
+        }
+        let why = engines::no_room(arm, &rungs, plan.bound_bytes());
+        out.extend(why.map(|why| (arm.to_string(), why)));
+    }
     for (on, workload, shape) in [
         (
             plan.passes.multi,
@@ -14140,7 +14151,13 @@ mod tests {
         assert!(Passes::all().without("no-such").is_err());
         assert!(Passes::all().without("mixes-threaded").is_err());
         assert!(Passes::all().without("").is_err());
-        assert_eq!(Passes::of(Scale::Ooc), Passes::paired());
+        // Memory is any row's, and no pairing's that does not name it.
+        assert!(!Passes::paired().memory && Passes::parse("memory").unwrap().memory);
+        let bounded = Passes {
+            memory: true,
+            ..Passes::paired()
+        };
+        assert_eq!(Passes::of(Scale::Ooc), bounded);
         assert_eq!(Passes::of(Scale::Quick), Passes::all());
         // A row runs them for the arms of FASTER's guarantee alone, a
         // pairing and a list of passes for none unless they are named, and

@@ -570,6 +570,13 @@ choose (a pass asks nothing of the form under the controller: what it
 builds and reads through is its decision, carried by the `zpage_*` rows,
 and only a form file out of service refuses the pass),
 `supdb-nocacheordread` reads a point through the ordered index,
+`supdb-nozpages`, `supdb-zpages`, `supdb-zpagesrecordraw` and
+`supdb-zstrideforced` hold a layout from the start and are the default in
+everything else, its block cache, its budget and its filters: the raw form,
+the compact form under each of its codings, and the stride form where a
+partition qualifies, which it does at any width it is given. `bench long
+--workloads moves` reads the default's choice of layout against them.
+
 `supdb-nocachezpages` forces the compact second form for point reads and
 counts (a pass refuses it unless every partition has its form file and the
 reads went through the form files), and `supdb-nocachezpagesnodrop`,
