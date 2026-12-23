@@ -779,19 +779,15 @@ base built under the head's `bench/` would carry the head's flags. An arm
 only the head names is new and an arm only the base names is removed: each
 is printed and judged by nothing, having no build to be paired with.
 
-The suite over the base's engine is the head's (`pair-gate.sh
---build-base`): where `bench/` differs between the two commits, the
-head's committed `bench/` takes the base's place in the worktree, so the
-two builds run one suite and differ in the engine alone. A base built with
-its own suite reads the suite's change as the engine's: every arm's
-passes, its comparators and the phases before each cell move with it.
-Where the head's suite does not build over the base's engine, a suite that
-calls an API only the head's engine has, the base's own suite is built
-instead, the build and the read say so in words, and the read holds the
-pairing to two suites (below); a head whose `bench/` has changes not
-committed is refused, its suite no commit's. The build records which
-(`target-pair-base/suite.txt`), and a
-read with no word of it does not run.
+Both builds run one suite, so that they differ in the engine alone
+(`pair-gate.sh`, `one_suite`): two suites over one engine read the shuffled
+load up to thirteen in a hundred slower, for what one of them did around it
+outside the clock. It is the head's, its committed `bench/` over the base's engine, or,
+where that does not compile because it calls what only the head's engine
+has, the base's over the head's engine. A head whose suite has changes not
+committed is refused, its suite no commit's. Where each compiles over its
+own engine alone the read holds the pairing to two suites (below), and a
+duet, which has no comparator to hold it by, does not run.
 
 With one suite in both builds the comparators are one code in both, and
 whatever their cells read is the sitting's. An engine cell is held to the
