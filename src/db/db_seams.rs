@@ -2787,6 +2787,11 @@ impl Db {
     /// Every thread the store made is joined before close returns, and
     /// before a drop does.
     ///
+    /// A store gives the memory it freed back to the system through the C
+    /// library's allocator (`malloc_trim`, on Linux with glibc), as it runs
+    /// and once more here. The whole process shares that allocator: while
+    /// it gives pages back, another thread's `malloc` or `free` may wait.
+    ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
     /// dropped, and from inside the close.

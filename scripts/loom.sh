@@ -67,6 +67,9 @@
 #                     alone passes: the holder's splice reads the later
 #                     sweep's take of the head, a release while the take
 #                     is sequentially consistent, and the count before it;
+#   a take back       the sweep after it gone (`RetireList::take_back`): the
+#                     leave's sweep found the list in the take's hands and
+#                     left its part, and the item it held stands;
 #   a close           the flag relaxed and the bump relaxed at a scan's close
 #                     (`close_to_writes`): a write that read the table open
 #                     beside a close that read its pin out. The flag
@@ -163,6 +166,7 @@ db::loom_models::a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_l
 db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
+db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
@@ -422,6 +426,19 @@ red later-sweep src/db.rs db::loom_models::a_sweep_that_keeps_an_item_beside_a_l
         let mut said = self.asks.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
+EOF
+
+red take-back src/db.rs db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind \
+  "an item left behind past every pin" <<'EOF'
+            p = next;
+        }
+        self.sweep(pins);
+        found
+=>
+            p = next;
+        }
+        let _ = pins;
+        found
 EOF
 
 red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for \

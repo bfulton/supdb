@@ -675,6 +675,32 @@ fn a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind() {
     });
 }
 
+/// An item taken back (`RetireList::take_back`) beside a leave whose pin
+/// held another: the take has the whole list in hand, so the leave's sweep
+/// finds it taken and leaves its part, and the sweep after the take frees
+/// it. The wanted item comes back, or the leave has freed it first, and
+/// nothing waits behind either.
+#[test]
+fn an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind() {
+    model(3, || {
+        let rd = Arc::new(Readers::with_slots(false, 1));
+        let list = Arc::new(RetireList::<u64>::new());
+        let slot = rd.claim_in(0..1).expect("a slot");
+        rd.pin(slot);
+        list.push(0, rd.bump(), 1);
+        list.push(0, rd.bump(), 2);
+        let (r, l) = (rd.clone(), list.clone());
+        let leaver = loom::thread::spawn(move || {
+            r.unpin(slot);
+            l.sweep(&*r);
+        });
+        let back = list.take_back(&*rd, |&v| v == 1);
+        leaver.join().unwrap();
+        assert!(matches!(back, None | Some(1)), "{back:?}");
+        assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
 /// A write beside a scan's close of its shared table (`close_to_writes`,
 /// `write_reads_closed`, as `Reader::leave_idle` and a handle's write make
 /// them): the write pins and reads the flag, while the close writes the

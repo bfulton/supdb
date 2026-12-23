@@ -3393,10 +3393,10 @@ impl pager::Grace for PagerGrace {
 /// life and pins by storing the epoch it observed there; the writer
 /// bumps the epoch when it publishes a structure that replaces another,
 /// tags the replaced one with the new epoch, and frees it once no slot
-/// holds an older epoch with an end that reaches it, so a reader that pinned before the publish keeps
-/// what it may still be walking. Readers store and the writer scans;
-/// neither locks, and neither ever waits for the other -- a reader that
-/// holds a pin only holds memory.
+/// holds an older epoch with an end that reaches it, so a reader that
+/// pinned before the publish keeps what it may still be walking. Readers
+/// store and the writer scans; neither locks, and neither ever waits for
+/// the other -- a reader that holds a pin only holds memory.
 ///
 /// The pin's store and the sweep's reads of the slots order against each
 /// other as a Dekker pair: a pinner stores its epoch and reads the epoch

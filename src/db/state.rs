@@ -227,7 +227,10 @@ pub(super) struct State {
     pub(super) layout: Vec<u64>,
     /// The canonical block forms of this state, a slot per
     /// block of every partition, null where none is installed; see
-    /// `CanonicalForm`.
+    /// `CanonicalForm`. A slot that has held one never goes back to null
+    /// while its state stands: a scan reads `forms_complete` once, at its
+    /// start, and takes a null slot after it for a block with no unsealed
+    /// key. What is taken back leaves a mark (`Reader::publish_marker`).
     pub(super) forms: Vec<Box<[AtomicPtr<CanonicalForm>]>>,
     /// Whether the forms were carried into the state that
     /// replaced this one, which owns them from then on: a retired state
@@ -631,7 +634,8 @@ pub(super) struct Shared {
     /// epoch it was replaced at, freed once no pin older than that epoch
     /// follows a word replaced in place (`Reader::reach`).
     pub(super) retired_forms: RetireList<RetiredForm>,
-    /// Snapshots a publish replaced, freed as the forms beside them are. Any handle may push here.
+    /// Snapshots a publish replaced, freed as the forms beside them are.
+    /// Any handle may push here.
     pub(super) retired_snaps: RetireList<RetiredSnap>,
     /// Scan snapshots built over this store's life, which is
     /// what publishing one is meant to bring down; for a test.
@@ -749,8 +753,9 @@ pub(super) struct Shared {
     pub(super) retired_z: RetireList<RetiredZ>,
     /// Copies of partitions' heads given up where a form file came to
     /// serve the partition (`Options::heads_owned`), each under the epoch
-    /// its giving up bumped, freed past every pin that reaches the segment by the look
-    /// that gives them up (`Maint::z_heads_look`), on a later turn.
+    /// its giving up bumped, freed past every pin that reaches the segment
+    /// by the look that gives them up (`Maint::z_heads_look`), on a later
+    /// turn.
     pub(super) retired_heads: RetireList<HeadsBuf>,
     /// Copies of heads made, copies given up, and of the copies made
     /// those made for a grant of the records' place alone, the model
@@ -1615,18 +1620,18 @@ pub(super) mod heap {
     /// The anonymous bytes this process holds resident, and those of them
     /// beyond what the allocator has in use: less `mallinfo2`'s in-use
     /// bytes in the arenas and its mmapped chunks.
-    /// Free chunks' resident pages, mostly; the stacks and the binary's data are a
-    /// constant a difference of two readings absorbs, and an allocation not yet touched
-    /// counts as in use and not as resident, so the reading runs under the
-    /// truth and never over it. None where either reading cannot be had.
+    /// Free chunks' resident pages, mostly; the stacks and the binary's data
+    /// are a constant a difference of two readings absorbs, and an
+    /// allocation not yet touched counts as in use and not as resident, so
+    /// the reading runs under the truth and never over it. None where either reading cannot be had.
     /// The allocator's count walks every free chunk under its arena's lock.
     pub fn resident() -> Option<super::Resident> {
         let f = mallinfo2()?;
         let anon = resident_anon()?;
         // SAFETY: reads the allocator's own totals under its own locks.
         let mi = unsafe { f() };
-        // The engine's own mapped blocks are
-        // anonymous bytes the allocator knows nothing of, so what of them
+        // The engine's own mapped blocks are anonymous bytes the
+        // allocator knows nothing of, so what of them
         // is resident comes out too, read from the kernel and never the
         // blocks whole: a store's tables in flight map tens of megabytes
         // they have barely written, and taken out whole they read a dead

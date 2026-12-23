@@ -1372,10 +1372,10 @@ pub struct Db {
     /// builds the scans after it are left (`Options::forms_settle_builds_filed`).
     pub(super) upkeep_file_first: bool,
     /// The store's lock, past every other field of the store's so that it is
-    /// the last thing the close gives up: `Drop` joins every thread that writes the directory
-    /// and the fields before this one drop after it, and a second open
-    /// that took the lock while any of them still wrote would write beside
-    /// them.
+    /// the last thing the close gives up: `Drop` joins every thread that
+    /// writes the directory and the fields before this one drop after it,
+    /// and a second open that took the lock while any of them still wrote
+    /// would write beside them.
     pub(super) lock: StoreLock,
     /// Last, so that it goes when everything the store owned has gone, the
     /// lock included: a trim takes as long as the free memory is large, and

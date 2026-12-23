@@ -1752,6 +1752,7 @@ impl Reader {
             return true;
         }
         let past = self.retired_forms_past();
+        let mut owed = false;
         let tables = self.fs().tables.borrow();
         for (p, cell) in tables.iter().enumerate() {
             let mut held = cell.borrow_mut();
@@ -1760,17 +1761,21 @@ impl Reader {
                 if !t.dirty[b] {
                     continue;
                 }
-                // Past the bound still owed, for the first publish within it.
-                t.dirty[b] = past;
-                match t.slots[b].as_ref() {
-                    Some(form) if !past && !matches!(**form, Cached::Wide(_)) => {
-                        self.publish_form(p, b, form, at)
-                    }
+                let form = t.slots[b]
+                    .as_ref()
+                    .filter(|f| !matches!(***f, Cached::Wide(_)));
+                // A form past the bound is still owed, for the first
+                // publish within it. A block with none is owed no more
+                // than its marker.
+                t.dirty[b] = past && form.is_some();
+                owed |= t.dirty[b];
+                match form {
+                    Some(form) if !past => self.publish_form(p, b, form, at),
                     _ => self.publish_marker(p, b),
                 }
             }
         }
-        self.fs().dirty_any.set(past);
+        self.fs().dirty_any.set(owed);
         true
     }
 
