@@ -905,8 +905,8 @@ hundred thousand keys and `--reps 8` at three hundred thousand, at `02bab06`.
 The compact form keeps the keys that point reads touch in the page cache, where
 FASTER reads each miss of its in-memory tail from the device. Under 1 GiB at ten
 million keys FASTER holds a 256 MiB index and a 448 MiB tail of 1.36 GB of
-records. It takes the shuffled load and the update bursts, which cost it an append
-and no merge, and trails on the ordered load.
+records. It takes the shuffled load and the full rewrite's burst, which cost it an
+append and no merge, and trails on the ordered load.
 `bench ab --arms supdb-heldpart,faster --size 10000000 --bound 1073741824
 --ops-div 10 --reps 2 --passes load,read,read-threaded,mixes,mixes-scrambled,lag`,
 at `49db8b5`.

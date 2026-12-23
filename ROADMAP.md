@@ -23,15 +23,16 @@ commit named with it, which `git fetch origin
 
 - **The writer beside a reader.** While another thread reads, RocksDB's writer
   is faster in memory from 30,000 keys up, by about two and a half times at a
-  million, and its slowest commits are shorter at most sizes; FASTER leads on
-  both sides. Without the block cache (`supdb-nocache`) Supdb's writer passes
+  million, and its slowest commits are shorter at most sizes; FASTER's reader is
+  faster than `supdb-heldnoframes`'s at every size, and its writer at 30,000
+  and below. Without the block cache (`supdb-nocache`) Supdb's writer passes
   RocksDB's at the same read rate, so the cost is the blocks kept current for
   scans that never come. Done when updates a second and the p99 of a commit
   read level or ahead of `rocksdb-tuned` in both orders, with the reader no
   slower.
 - **The reader beside a writer under a bound.** At three million keys under 1
   GiB the default's point reads beside a rewrite run at a fiftieth of LMDB's
-  and a hundredth of `supdb-nocache`'s, and under 1.25 GiB they do in some
+  and a seventieth of `supdb-nocache`'s, and under 1.25 GiB they do in some
   reps. Done when they read level with `supdb-nocache` in every rep.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
@@ -46,7 +47,7 @@ commit named with it, which `git fetch origin
   holds and not with the store.
 - **The forms stood down through point operations.** On one thread FASTER
   leads F, the plain A and the scrambled D at every size in memory, and the
-  smaller sizes of the rest but E, because the scans' forms are kept current
+  smaller sizes of most others, because the scans' forms are kept current
   beside every commit. Done when the mixes read level with `supdb-heldinplace`
   in both orders at 100,000 and 300,000 keys, with E and the scans no slower.
   Design:

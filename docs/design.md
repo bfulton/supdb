@@ -358,8 +358,8 @@ sealed at its share of the room (`Options::room_top`). Past either point `T`
 stands still and the factor grows with the store. The growing table costs
 memory, and a log whose replay after a crash grows with the store.
 
-**Space.** A partition takes about 1.4 times its key and value bytes in the
-suite's shape (`DATA_PER_FILE`), most of the rest being the index. To that
+**Space.** A partition takes 1.3 to 1.4 times its key and value bytes in the
+suite's shape (the engine reckons by 1.4, `DATA_PER_FILE`), most of the rest being the index. To that
 add the values that newer pieces supersede, until their range is merged; the
 outputs of a merge beside its inputs, until it lands; the log and one
 retired file of it; and a compact form where one is built, which is a second
