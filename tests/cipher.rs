@@ -4694,6 +4694,35 @@ fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The commit `SyncPolicy::EveryN` is due at, of a run whose commits are
+/// frames of the log, fails to write its frames: nothing was synced, and
+/// the next commit is due.
+#[test]
+fn a_logged_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
+    let dir = common::scratch_name("logged-run-count");
+    let opts = Options {
+        sync: supdb::SyncPolicy::EveryN(4),
+        ..under(1)
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..3u8 {
+        db.append(&[b'k', i], b"v");
+        db.commit().unwrap();
+    }
+    assert!(db.run_attends().is_some(), "premise: a run is open");
+    assert_eq!(db.commits_unsynced(), 3, "premise");
+    db.append(b"l", b"v");
+    db.fail_next_wal_write(0);
+    db.commit().expect_err("the fourth, whose write is refused");
+    assert!(db.wal_unsynced(), "premise: the three are unsynced");
+    db.append(b"m", b"v");
+    db.commit().unwrap();
+    assert!(!db.wal_unsynced(), "the next commit is due");
+    assert_eq!(db.commits_unsynced(), 0);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A sealed write that fails is put back whole: its bytes cut back off the
 /// file, and the tag the next file's link is (`LogCipher::next_link`) back
 /// at the last record the file holds. The tag moves as a record is sealed,

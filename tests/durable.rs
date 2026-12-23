@@ -4179,6 +4179,41 @@ fn a_flush_that_failed_leaves_the_count_of_unsynced_commits() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The commit `SyncPolicy::EveryN` is due at, of a run of ordered ingest,
+/// syncs the frames older than the run and then fails to write its own
+/// batch: the commits of the run before it are still unsynced, so the next
+/// commit is due.
+#[test]
+fn a_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
+    let d = scratch("dur-run-count");
+    let opts = Options {
+        sync: SyncPolicy::EveryN(4),
+        ..base()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    // Greatest first, so that neither opens a run, and then their seal, so
+    // that the next key above them finds the table empty.
+    for i in [2, 1] {
+        put_commit(&mut db, &key(i), "v").unwrap();
+    }
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    db.append(key(3).as_bytes(), b"v");
+    db.commit().unwrap();
+    assert!(db.run_attends().is_some(), "premise: a run is open");
+    assert!(db.wal_unsynced(), "premise: frames older than it");
+    db.append(key(4).as_bytes(), b"v");
+    db.fail_next_run_write();
+    db.commit().expect_err("the fourth, whose write is refused");
+    assert_eq!(db.commits_unsynced(), 4, "the refused one counted too");
+    db.append(key(5).as_bytes(), b"v");
+    db.commit().unwrap();
+    assert_eq!(db.commits_unsynced(), 0, "the next commit is due");
+    db.hold_seal_landing(false);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The same through the store: under `EveryN(2)` the second commit is the
 /// policy's sync of the run, and the helper's fdatasync of the first
 /// batch's pieces failed before it. The commit answers the failure, and

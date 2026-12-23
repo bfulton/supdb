@@ -2659,8 +2659,9 @@ impl Db {
         // with nothing staged (`direct_can_open`), every write that stages
         // a frame leaves the run first (`leave_direct`), and under a
         // cipher a run's frames are staged and written inside the commit
-        // of their batch (`log_run`), whose failure is kept
-        // (`run_commit_failed`). What a log that holds its commits keeps
+        // of their batch (`log_run`), whose failure takes the batch back
+        // out of the run or is kept (`run_commit_failed`). What a log that
+        // holds its commits keeps
         // (`SyncPolicy::Explicit`) is committed batches, which a run may
         // open over: no frame of the run's, and nothing to close.
         // Nothing of the run is owed either: a write of its file that
@@ -2863,7 +2864,8 @@ impl Db {
             if after & RUN_LOGGED != 0 {
                 // Under a cipher the run's file is a memory file, and the
                 // batch's durability is its frames' in the log, written and
-                // synced behind them below (`log_run`).
+                // synced behind them below (`log_run`), where the count of
+                // unsynced commits starts again too (`sync_wal`).
                 if let Err(e) = d.w.sync() {
                     return Err(self.run_failed(e));
                 }
@@ -2879,8 +2881,8 @@ impl Db {
                     self.sync_wal()?;
                 }
                 self.sync_run()?;
+                self.unsynced = 0;
             }
-            self.unsynced = 0;
         }
         // Borrowed again: the syncs above take the store whole.
         let d = self.direct.as_mut().expect("opened above");
@@ -2914,8 +2916,9 @@ impl Db {
     /// A commit of an ordered run under a cipher, made durable: the
     /// batch's records as frames in the log, sealed and written as any
     /// commit's are, and synced where the policy says (`due`). A failure
-    /// is the commit's, and is kept (`run_commit_failed`): the frames a
-    /// failed write put back are never written.
+    /// is the commit's (`run_commit_failed`): of a write that was put back,
+    /// answered once with the batch taken back out of the run, and of a
+    /// sync, kept.
     ///
     /// A plain store's run is its own log: its file is in the directory
     /// from its first record, a commit is a marker and a sync of that
