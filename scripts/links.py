@@ -23,12 +23,15 @@ import subprocess
 import sys
 
 GENERATED = ("bench/runs/", "docs/figures/")
-LINK = re.compile(r"\]\(\s*(?:<([^>\n]*)>|([^)\s]+))")
+# A target holds a pair of parentheses, one deep.
+LINK = re.compile(r"\]\(\s*(?:<([^>\n]*)>|((?:[^()\s]|\([^()\s]*\))+))")
 DEFINED = re.compile(r"^ {0,3}\[([^\]^][^\]]*)\]:\s*<?([^\s>]+)", re.M)
-NAMED = re.compile(r"\]\[([^\]]+)\]")
+# `a[0][1]` in prose is no link: a link's text follows no word.
+NAMED = re.compile(r"(?<![\w\]])\[(?:[^\[\]]|\[[^\[\]]*\](?:\([^()]*\))?)*\]\[([^\]]+)\]")
 HTML = re.compile(r"<[a-zA-Z][^<>]*>")
 ATTR = re.compile(r"\b(href|src|srcset)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))", re.I)
-FENCE = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$", re.M | re.S)
+# Closed by a run of the same mark as long or longer.
+FENCE = re.compile(r"^[ \t]*((`|~)\2{2,})(?!\2)[^\n]*\n(?:.*?\n)??[ \t]*\1\2*[ \t]*$", re.M | re.S)
 # A span runs over a line's end and not over a blank line.
 SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)", re.S)
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
@@ -89,6 +92,7 @@ def red():
         "a/x.md": "# One two\n\n## A `b` c, d!\n\n## Twice\n\n## Twice\n",
         "a/dir/": "",
         "a/two words.md": "",
+        "a/a_(b).md": "",
     }
     read = files.__getitem__
     exists = lambda p: p in files or p + "/" in files  # noqa: E731
@@ -113,6 +117,12 @@ def red():
         ("a link in a span over a line's end", "`a\n[t](gone.md)` ``b ` [t](gone.md)``", 0),
         ("a link past a fence in a list", "- a\n  ```\n  [t](gone.md)\n\n  [t](gone.md)\n  ```\n  [t](gone.md)", 1),
         ("a link between two ticks of two paragraphs", "a ` b\n\n[t](gone.md) ` c", 1),
+        ("a fence of four ticks round one of three", "````\n```\n[t](gone.md)\n```\n[t](gone.md)\n````\n[t](gone.md)", 1),
+        ("two fences side by side", "```\na\n```\n[t](gone.md)\n```\n[t](gone.md)\n```", 1),
+        ("an empty fence", "```\n```\n[t](gone.md)\n```\n```", 1),
+        ("a target with parentheses", "[t](a_(b).md) [t](gone_(b).md)", 1),
+        ("two indexes in prose", "a[0][1] and [g][y]", 1),
+        ("an image that is a named link's text", "[![t](x.md)][y]", 1),
         ("a defined name", "[g][x] [h][ X ]\n\n[x]: x.md", 0),
         ("a defined name whose file is not there", "[g][x]\n\n[x]: gone.md", 1),
         ("a name no line defines", "[g][y]\n\n[x]: x.md", 1),
