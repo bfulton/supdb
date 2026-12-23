@@ -1063,29 +1063,8 @@ impl<'s> BuildCtx<'s> {
             .collect();
         self.overlay_runs(src, mem, &pieces, unsealed, usize::MAX)
     }
-    /// The rent a walk that merged `merged` keys pays toward the copy of
-    /// the wide block it walked (`Reader::wide_copy_pays`): the keys, and
-    /// nothing where they would pay for a copy that is not one the cache
-    /// can make. What its build takes is known by its entries before the
-    /// first of its lists is made (`COPY_ENTRY_PEAK`), and past the room for
-    /// it (`Reader::build_part`) the block is walked a window at a time for
-    /// as long as it stands so. Asked where the walk's window is made: a scan
-    /// of any other block carries nothing of it (`cost`, the `scan` probe).
-    fn rent_of(&self, src: Sources, table: &BlockTable, b: usize, merged: u64) -> u64 {
-        let lo = b * CACHE_BLOCK;
-        let records = src.seg.blob.keys().min(lo + CACHE_BLOCK) - lo;
-        let entries = Self::overlay_sum(table, b) + records;
-        let paid = match table.slots[b].as_deref() {
-            Some(Cached::Wide(w)) => w.rent_keys.saturating_add(merged) >= entries as u64,
-            _ => false,
-        };
-        if paid && entries.saturating_mul(COPY_ENTRY_PEAK) > self.rd.build_part() {
-            return 0;
-        }
-        merged
-    }
     /// Every source's run over block `b`, summed: the entries a copy's
-    /// merge reads (`rent_of`).
+    /// merge reads (`Reader::copy_room`).
     pub(super) fn overlay_sum(table: &BlockTable, b: usize) -> usize {
         let bounds = table.snap_at.get();
         let snap = bounds.map_or(0, |sb| sb.live.over(b));
@@ -1124,10 +1103,11 @@ impl<'s> BuildCtx<'s> {
     }
     /// PROTOTYPE: a wide block's keys above the partition from `cursor`
     /// on, at most `limit` from each source and no more than
-    /// `WIDE_WINDOW`, and the rent the walk pays (`rent_of`): each source
-    /// seeked to the cursor inside the block's run of it, and the runs
-    /// merged as a build merges whole ones. What a scan of a wide block walks, and
-    /// all it ever assembles of the block. Out of line, as `resnap` is: a
+    /// `WIDE_WINDOW`: each source seeked to the cursor inside the block's
+    /// run of it, and the runs merged as a build merges whole ones. What a
+    /// scan of a wide block walks, and all it ever assembles of the block,
+    /// whose length is the rent the walk pays (`Reader::wide_copy_pays`).
+    /// Out of line, as `resnap` is: a
     /// build without the `cipher` feature inlined both into
     /// `scan_blocks`, whose loop over the partitions then loaded and
     /// spilled their snapshot's fields ahead of every scan, used on paths
@@ -1141,7 +1121,7 @@ impl<'s> BuildCtx<'s> {
         unsealed: &'a Snapshot,
         wide: &WideBlock,
         window: (&[u8], usize),
-    ) -> Result<(Overlay<'a>, u64)> {
+    ) -> Result<Overlay<'a>> {
         let (cursor, limit) = (window.0, window.1.min(WIDE_WINDOW));
         let window_of =
             |s: &Snapshot, s0: usize, s1: usize| BuildCtx::window_of(s, s0, s1, cursor, limit);
@@ -1216,8 +1196,7 @@ impl<'s> BuildCtx<'s> {
             Self::cut_last(&mut frontier, true, ov.over.last().map(|o| o.key));
         }
         Self::window_cut(&mut ov, frontier);
-        let rent = self.rent_of(src, table, b, ov.over.len() as u64);
-        Ok((ov, rent))
+        Ok(ov)
     }
     /// PROTOTYPE: the oldest source whose values for an overlay key are
     /// live: 0 with no tombstone in the way, else one past the newest

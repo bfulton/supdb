@@ -5476,8 +5476,8 @@ impl Reader {
     /// fixed ratio of a walk to a hundred copied keys, the suite's walk of
     /// fifty, bought at a third of the copy's price; paired against it the
     /// scrambled E read 0.95-1.07x over four sittings with the unscrambled E,
-    /// which walks nothing wide, leaning as far. A walk that would pay for a
-    /// copy the cache has no room to make pays nothing (`BuildCtx::rent_of`).
+    /// which walks nothing wide, leaning as far. A copy refused its room
+    /// (`copy_room`) keeps the rent, and is asked for at the next walk.
     pub(super) fn wide_copy_pays(&self, w: &WideBlock, entries: usize) -> bool {
         w.walks >= 2 && w.rent_keys >= entries as u64
     }
@@ -5500,7 +5500,7 @@ impl Reader {
     /// leave less, as in a cache that has filled.
     #[cold]
     #[inline(never)]
-    pub(super) fn build_part(&self) -> usize {
+    fn build_part(&self) -> usize {
         match self.cache_budget() {
             0 => usize::MAX,
             budget => budget
@@ -5508,6 +5508,64 @@ impl Reader {
                 .min(budget / 2)
                 .max(budget / COPY_PART),
         }
+    }
+
+    /// The room for the build of a copy that merges `entries` entries, taken
+    /// until what is answered is dropped: none where what it takes at its
+    /// peak (`COPY_ENTRY_PEAK`) is past the handle's own room for a build
+    /// (`build_part`), or, with the builds every handle of the store has in
+    /// progress, past half of the whole budget. A handle's share is of what
+    /// the others hold built, which a build in progress is no part of.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn copy_room(&self, entries: usize) -> Option<CopyRoom> {
+        let bytes = entries.saturating_mul(COPY_ENTRY_PEAK);
+        let most = match self.whole_budget() {
+            0 => usize::MAX,
+            budget => budget / 2,
+        };
+        if bytes > self.build_part() {
+            return None;
+        }
+        CopyRoom::take(&self.shared.copies_building, bytes, most)
+    }
+
+    /// Block `b`'s copy built in place of the form its walks have paid for:
+    /// a covered block's, or that of a wide one of `wide` entries, which is
+    /// made where there is room for its build (`copy_room`) and walked on
+    /// where there is none.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn recopy_slot(
+        &self,
+        src: Sources,
+        table: &mut BlockTable,
+        (pi, b): (usize, usize),
+        unsealed: &Snapshot,
+        wide: Option<usize>,
+    ) -> Result<()> {
+        // Held until the copy is the cache's own.
+        let _room = match wide.map(|entries| self.copy_room(entries)) {
+            Some(None) => return Ok(()),
+            room => room,
+        };
+        self.unlist(pi, b, table);
+        let built = std::sync::Arc::new(
+            BuildCtx {
+                dense_from: 1,
+                copy_dense: true,
+                wide_copy: wide.is_some(),
+                ..self.build_ctx()
+            }
+            .materialize(src, None, table, b, unsealed)?,
+        );
+        self.fs().recopies.set(self.fs().recopies.get() + 1);
+        self.count_built_kind(&built);
+        let bytes = self.fbytes(&built);
+        table.slots[b] = Some(built);
+        self.list_built_bytes(pi, b, table, bytes);
+        self.shed(pi, b, table);
+        Ok(())
     }
 
     /// The most bytes of keys and values patches grow a form of `entries`

@@ -1243,8 +1243,9 @@ pub struct Options {
     /// be read, which the cache keeps to once it first passes it. A block
     /// that collected far more keys than its records is copied where the copy
     /// stays within an eighth of the budget and its build, whose memory is
-    /// given back, takes no more than is free of the budget nor than half of
-    /// it, or stays within the eighth itself; otherwise each scan merges it.
+    /// given back, takes no more than is free of the budget or than the
+    /// eighth, the builds of every handle at one time no more than half of
+    /// it; otherwise each scan merges it.
     /// Past its budget a build sheds the least recently touched of a few
     /// sampled blocks until it is under, and a shed block is built again from
     /// the partition, the pieces and the memtables when a scan next wants it.

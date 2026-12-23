@@ -1450,6 +1450,38 @@ impl Drop for TableCharge {
     }
 }
 
+/// The bytes the build of a wide block's copy may take, counted in
+/// `Shared::copies_building` until it is dropped (`Reader::copy_room`).
+pub(super) struct CopyRoom {
+    to: std::sync::Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl CopyRoom {
+    /// `bytes` more in the count, unless that takes it past `most`.
+    pub(super) fn take(
+        to: &std::sync::Arc<AtomicUsize>,
+        bytes: usize,
+        most: usize,
+    ) -> Option<CopyRoom> {
+        let (set, get) = (AtomicOrdering::Relaxed, AtomicOrdering::Relaxed);
+        to.try_update(set, get, |held| {
+            held.checked_add(bytes).filter(|&all| all <= most)
+        })
+        .ok()?;
+        Some(CopyRoom {
+            to: to.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for CopyRoom {
+    fn drop(&mut self) {
+        self.to.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+    }
+}
+
 impl BlockTable {
     /// Whether a fill found block `b` damaged. One test of an empty list
     /// in every store with no damage.

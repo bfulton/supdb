@@ -349,32 +349,14 @@ impl Reader {
                     // No price asked: a covered block is under the wide bound in
                     // every source, and past it none is built without `wide_copy`.
                     recopy = w.covered && w.walks >= 2;
-                    if hot_wide && self.wide_copy_pays(w, entries) {
-                        recopy = true;
-                        wide_copy = true;
-                    }
+                    wide_copy = hot_wide && self.wide_copy_pays(w, entries);
                 }
                 if room {
                     self.unlist(pi, b, table);
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
-                if recopy {
-                    self.unlist(pi, b, table);
-                    let built = std::sync::Arc::new(
-                        BuildCtx {
-                            dense_from: 1,
-                            copy_dense: true,
-                            wide_copy,
-                            ..self.build_ctx()
-                        }
-                        .materialize(src, None, table, b, unsealed)?,
-                    );
-                    self.fs().recopies.set(self.fs().recopies.get() + 1);
-                    self.count_built_kind(&built);
-                    let bytes = self.fbytes(&built);
-                    table.slots[b] = Some(built);
-                    self.list_built_bytes(pi, b, table, bytes);
-                    self.shed(pi, b, table);
+                if recopy || wide_copy {
+                    self.recopy_slot(src, table, (pi, b), unsealed, wide_copy.then_some(entries))?;
                 }
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     // Filed since the order was made: sorted and merged in.
@@ -624,8 +606,7 @@ impl Reader {
                         // toward the copy (`Reader::wide_copy_pays`).
                         let priced = self.opts.forms_copy_hot_wide() && !w.covered;
                         let window = (from_key, limit - seen);
-                        let (ov, merged) =
-                            ctx.overlay_window(src, table, b, unsealed, w, window)?;
+                        let ov = ctx.overlay_window(src, table, b, unsealed, w, window)?;
                         seen += ctx
                             .walk_block(src, pr, start..hi, &ov, limit - seen, |_k| {}, &mut *f)?
                             .0;
@@ -633,7 +614,7 @@ impl Reader {
                         let fs = self.fs();
                         fs.wide_walks.set(fs.wide_walks.get() + 1);
                         if priced {
-                            wide_rent = Some(merged);
+                            wide_rent = Some(ov.over.len() as u64);
                         }
                     }
                 }

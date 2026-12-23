@@ -382,6 +382,128 @@ fn a_walks_room_is_its_builds_and_comes_one_turn_in_so_many() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A visit to a block refused room is one turn of the handle's, the build
+/// that was refused and the walk after it together.
+#[test]
+fn a_refused_build_and_its_walk_are_one_turn() {
+    const BUDGET: usize = 1 << 20;
+    let d = std::env::temp_dir().join(format!("supdb-next-one-turn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        commit_forms: false,
+        scan_cache_bytes: BUDGET,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..1000 {
+        db.put(format!("k{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (other, h) = (db.reader().unwrap(), db.reader().unwrap());
+    // Its tables made first, which a first scan counts from nothing.
+    assert_eq!(h.scan(b"k00900", 3, |_, _| {}).unwrap(), 3);
+    db.put(b"k00001", b"above the partition");
+    db.commit().unwrap();
+    // Its part held, and the other's.
+    other.set_cache_bytes(BUDGET / 2);
+    h.set_cache_bytes(BUDGET / 2);
+    for visit in 1..SHARE_TURNS {
+        assert_eq!(h.scan(b"k00000", 3, |_, _| {}).unwrap(), 3);
+        assert_eq!(h.block_cache_wide(), 1, "visit {visit}: walked");
+        assert_eq!(h.fs().short_turns.get(), visit, "visit {visit}");
+    }
+    assert_eq!(h.scan(b"k00000", 3, |_, _| {}).unwrap(), 3);
+    assert_eq!(h.block_cache_wide(), 0, "built at the turn it is given");
+    drop((h, other, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The builds of wide blocks' copies in progress are held to half of the
+/// budget between every handle of the store: one that would pass it is
+/// refused, takes nothing, and its walks' rent buys the copy at the first
+/// walk after there is room. The room is given back where the build ends,
+/// where it makes no copy and where it panics.
+#[test]
+fn builds_in_progress_share_half_of_the_budget() {
+    const BUDGET: usize = 4 << 20;
+    let d = std::env::temp_dir().join(format!("supdb-next-building-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        commit_forms: false,
+        scan_cache_bytes: BUDGET,
+        partition_bytes: Some(1 << 30),
+        seal_bytes: 1 << 28,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..200 {
+        db.put(format!("a{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let tail = |db: &mut Db, name: &str, n: usize, len: usize| {
+        // An update first: a batch of inserts alone would open a run.
+        db.put(b"a00003", b"value");
+        for k in 0..n {
+            db.put(format!("{name}{k:05}").as_bytes(), &vec![b'x'; len]);
+        }
+        db.commit().unwrap();
+    };
+    tail(&mut db, "b", 2000, 8);
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    let building = |db: &Db| db.shared.copies_building.load(AtomicOrdering::Relaxed);
+    let walks = |h: &Reader| {
+        for _ in 0..5 {
+            assert_eq!(h.scan(b"b", 1000, |_, _| {}).unwrap(), 1000);
+        }
+        (h.fs().recopies.get(), h.block_cache_wide())
+    };
+    let one = 2000 * COPY_ENTRY_PEAK;
+    assert!(
+        one < BUDGET / 2 && 3 * one > BUDGET / 2,
+        "the premise: two fit"
+    );
+    // One handle in its build, which the seam holds: what is left of the
+    // half is under what the other's asks.
+    let held = {
+        let _in = a.entered();
+        (a.copy_room(2000).unwrap(), a.copy_room(2000).unwrap())
+    };
+    assert_eq!(building(&db), 2 * one);
+    assert_eq!(walks(&b), (0, 1), "no room beside the builds in progress");
+    assert_eq!(building(&db), 2 * one, "a refusal takes nothing");
+    drop(held.0);
+    assert_eq!(building(&db), one);
+    assert_eq!(b.scan(b"b", 1, |_, _| {}).unwrap(), 1);
+    assert_eq!(b.fs().recopies.get(), 1, "the rent its walks paid is kept");
+    assert_eq!(b.block_cache_wide(), 0);
+    assert_eq!(building(&db), one, "a build that ended");
+    drop(held.1);
+    assert_eq!(building(&db), 0);
+    // Values past a copy's part of the budget: the build makes none.
+    tail(&mut db, "c", 1000, 4000);
+    let c = db.reader().unwrap();
+    assert_eq!(walks(&c), (1, 1), "the premise: a build that gave up");
+    assert_eq!(building(&db), 0, "a build that made no copy");
+    let said = caught(|| {
+        let _in = a.entered();
+        let _room = a.copy_room(2000).unwrap();
+        assert_eq!(building(&db), one);
+        panic!("a build cut short")
+    });
+    assert_eq!(said, "a build cut short");
+    assert_eq!(building(&db), 0, "a build that panicked");
+    drop((a, b, c, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Under `ReadAdvice::Prefetch` a scan asks each segment for the values up
 /// to where it ends and none past, over partitions and pieces alike, a long
 /// scan a window at a time; and it hands out what a scan without does.

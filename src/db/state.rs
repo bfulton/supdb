@@ -1343,6 +1343,9 @@ pub(super) struct Shared {
     /// back (`Reader::give_copies_back`), for the segment work's look at
     /// the heads, which cannot read a handle's own record of it.
     pub(super) copies_stand: std::sync::atomic::AtomicUsize,
+    /// The bytes asked for the builds of wide blocks' copies in progress, of
+    /// every handle (`Reader::copy_room`).
+    pub(super) copies_building: std::sync::Arc<AtomicUsize>,
     /// The writer's block cache, bytes, as its last commit's maintenance
     /// counted it (`Reader::maintain_forms`): what the controller's tick
     /// gives back to the model's budget to ask whose the misfit is
