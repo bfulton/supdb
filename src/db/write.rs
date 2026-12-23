@@ -1650,12 +1650,9 @@ impl Db {
                 self.shared_local = l;
                 return;
             }
-            // Refused under this thread's own hold: answered by the next
-            // commit, as a write past its limit is, and not asked again of
-            // a fresh table, which the hold would refuse for good. Full for
-            // a block refused: the batch's refusal, not a seal and a write
-            // again into a table that would meet it too.
-            if let Some(e) = stripe_refusal().or_else(|| self.mem().shared_refusal()) {
+            // Full for a block refused: the batch's refusal, not a seal and
+            // a write again into a table that would meet it too.
+            if let Some(e) = self.mem().shared_refusal() {
                 self.shared_local = l;
                 return self.refuse_write(e);
             }
@@ -1706,6 +1703,11 @@ impl Db {
     /// Start a transaction: appends, puts and deletes staged until `Txn::commit`
     /// applies them as one batch. It borrows the store mutably, so no other
     /// write can interleave with it and no read can observe it half-applied.
+    ///
+    /// Neither holds in a store whose handles write its live table
+    /// (`Options::shared_writers`, or a table shared on demand), which
+    /// stages nothing (`Db::commit`): the transaction's writes land one by
+    /// one, among the handles', and a crash may keep some of them.
     pub fn begin(&mut self) -> Txn<'_> {
         Txn {
             db: self,
@@ -2060,11 +2062,12 @@ impl Db {
     /// failure, that one or the one the commit met (the run's failed
     /// fdatasync, the log's under a cipher), the run's file and its writer
     /// are left as they stand, and the batch is cut out of the table
-    /// (`cut_run_at_mark`): read by no read of the writer's and by no
-    /// point read of a handle's, and written by no later call. A handle
-    /// under `Isolation::Dirty` that scanned the batch while it was staged
-    /// scans it still, its snapshot its own (`ROADMAP.md`). What a
-    /// reopened store holds of it is the device's to say.
+    /// (`cut_run_at_mark`): read by no read begun after, the writer's or a
+    /// handle's, and written by no later call. A handle under
+    /// `Isolation::Dirty` that scanned the batch while it was staged finds
+    /// the table's log shorter than it read it, and drops its snapshot
+    /// (`Reader::log_behind`). What a reopened store holds of it is the
+    /// device's to say.
     #[cold]
     #[inline(never)]
     pub(super) fn run_commit_failed(&mut self, e: std::io::Error) -> std::io::Error {

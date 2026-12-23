@@ -121,8 +121,8 @@ pub(super) const RECORD_OVERHEAD: usize = 32;
 /// each new block of its log: past it by at most a block's writes, with
 /// their bytes under the threshold, a seal writes no key section past the
 /// limit and the seal queue never meets the writer's refusal of one. A
-/// batch larger than the limit in one commit is one table, and the
-/// refusal stands behind it.
+/// batch larger than the limit in one commit is one table, whose seal is
+/// cut into pieces under it (`Db::seal_table`).
 pub(super) fn hold_seal_under_recs(opts: &mut Options) {
     opts.seal_bytes = opts.seal_bytes.min(opts.segment.max_recs() / 4);
 }
@@ -135,10 +135,13 @@ pub(super) fn hold_seal_under_recs(opts: &mut Options) {
 /// Zero where not even that fits, a writer of a record past its limit,
 /// which the open refuses for a store (`check_options`).
 pub(super) fn recs_cut_of(cap: usize, inline_max: usize) -> usize {
-    flatindex::record_len_tail(0, 1, inline_max)
-        .checked_add(3)
-        .and_then(|most| cap.checked_sub(most))
-        .unwrap_or(0)
+    cap.saturating_sub(record_past_key(inline_max))
+}
+
+/// The most a record takes past its key's bytes, with `inline_max` bytes
+/// inline (`recs_cut_of`).
+pub(super) fn record_past_key(inline_max: usize) -> usize {
+    flatindex::record_len_tail(0, 1, inline_max).saturating_add(3)
 }
 
 /// The most bytes one record a store writes can take: its longest key
@@ -243,12 +246,7 @@ pub(super) fn in_order<J: Default + Send, T: Send>(
             turn.take(jobs, &f)
         };
         let helpers: Vec<_> = (1..threads)
-            .map_while(|_| {
-                std::thread::Builder::new()
-                    .name("supdb-open".into())
-                    .spawn_scoped(s, help)
-                    .ok()
-            })
+            .map_while(|_| thread_named("supdb-open").spawn_scoped(s, help).ok())
             .collect();
         let mut done = turn.take(jobs, &f);
         for h in helpers {
@@ -730,8 +728,11 @@ pub(super) fn put_back(
         }
         if !found.dir && vault::names(dir)?.is_empty() {
             vault::remove_dir(dir)?;
-            if let Some(parent) = dir.parent() {
-                vault::sync_dir(parent)?;
+            match dir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => vault::sync_dir(p)?,
+                // A name of one component, in the working directory.
+                Some(_) => vault::sync_dir(".")?,
+                None => {}
             }
         }
         Ok(())

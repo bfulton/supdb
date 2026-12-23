@@ -22,8 +22,27 @@ impl Reader {
     /// thread reads through it at a time, and a thread that wants its
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
+    ///
+    /// From the writer (`Db`), under `Options::put_in_place`, refused while
+    /// the live table holds a write no commit has covered, since a put may
+    /// have overwritten a committed value there, and a handle under `Latest`
+    /// or `Snapshot` would read the overwrite as committed. A put overwrites
+    /// nothing while a handle is live (`Db::put_pinned`), so what a handle
+    /// claimed after a commit reads was committed, and stays as it read it,
+    /// and a handle claimed from a handle is refused nothing.
     pub fn reader(&self) -> crate::Result<Reader> {
         let _e = self.entered();
+        let mem = self.mem();
+        if self.opts.put_in_place
+            && self.slot.is_none()
+            && !mem.ordered
+            && mem.log_len() > mem.committed_at().0
+        {
+            return Err(crate::Error::from(misuse(
+                "put_in_place: a handle is claimed with nothing staged, since a \
+                 staged put may have overwritten a committed value; commit first",
+            )));
+        }
         self.new_reader(true).map_err(crate::Error::from)
     }
 
@@ -207,6 +226,9 @@ impl Reader {
         // first array where the slot is.
         self.shared.write_counts.reach(slot);
         if counted {
+            self.shared
+                .slots_claimed
+                .fetch_max(slot + 1, AtomicOrdering::Relaxed);
             self.shared
                 .live_handles
                 .fetch_add(1, AtomicOrdering::Relaxed);
@@ -445,14 +467,16 @@ impl Db {
         segs.iter().filter(|s| s.level > 0).map(|s| s.data).sum()
     }
 
-    /// What a key costs on disk, averaged over the live segments.
+    /// What a key costs a scan on disk, averaged over the live segments.
     ///
     /// Every mutation of `segs` ends in `sort_segs`, so refreshing here is
-    /// what keeps this from going stale. It is the whole index section per
-    /// key -- records, directory and hash -- where a scan walks only the
-    /// records, so it reads high by about a quarter on the shape it was
-    /// measured against. That is inside the tolerance: what it feeds is a
-    /// comparison against a crossing that is flat for a factor of three
+    /// what keeps this from going stale. It is the greater of two bytes a
+    /// key, segment by segment: the whole index section -- records with the
+    /// values in them, directory and hash -- which reads high by about a
+    /// quarter where every value is in its record, and the keys and values
+    /// written (`Seg::data`), which counts the values a segment keeps in
+    /// blocks beside its index. That is inside the tolerance: what it feeds
+    /// is a comparison against a crossing that is flat for a factor of three
     /// either side.
     /// Free function over the segments, because `open` needs the number
     /// before there is a `Db` to ask. It sorts its segments itself rather
@@ -461,7 +485,8 @@ impl Db {
     /// path's test could not see.
     pub(super) fn mean_key_bytes_of(segs: &[std::sync::Arc<Seg>]) -> usize {
         let (bytes, keys) = segs.iter().fold((0usize, 0usize), |(b, k), s| {
-            (b + s.blob.index_bytes(), k + s.blob.keys())
+            let index = s.blob.index_bytes();
+            (b + index.max(s.data as usize), k + s.blob.keys())
         });
         bytes.checked_div(keys).unwrap_or(0)
     }
@@ -615,26 +640,24 @@ impl Reader {
         let (tx, rx) = std::sync::mpsc::channel();
         let flag = stop.clone();
         let post = posted.clone();
-        let live = self.shared.life.job();
         // Named, so that the door knows the thread for the store's
         // (`vault::counted`).
-        let spawned = self
-            .shared
-            .store_thread("supdb-ahead", REFUSE_AHEAD)
-            .spawn(move || {
-                let _live = live.on_thread();
-                #[cfg(test)]
-                r.shared.panics_here(PANIC_AHEAD);
-                let at = AtCommit {
-                    gen,
-                    wm,
-                    log: from,
-                    len: live_len,
-                };
-                let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
-                drop(tx);
-                post.store(true, std::sync::atomic::Ordering::Release);
-            });
+        let builder = self.shared.store_thread("supdb-ahead", REFUSE_AHEAD);
+        let spawned = self.shared.life.thread(builder, move || {
+            #[cfg(test)]
+            r.shared.panics_here(PANIC_AHEAD);
+            #[cfg(test)]
+            drop(r.shared.ahead_gate.lock());
+            let at = AtCommit {
+                gen,
+                wm,
+                log: from,
+                len: live_len,
+            };
+            let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
+            drop(tx);
+            post.store(true, std::sync::atomic::Ordering::Release);
+        });
         // A thread the system refuses is this state's builder spent: the
         // scans build what they meet, as over a store too small for one,
         // and do not ask for a thread again at each.
@@ -781,48 +804,43 @@ impl Db {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = self.shared.clone();
-        let live = self.shared.life.job();
-        let handle = std::thread::Builder::new()
-            .name("supdb-maint".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // A panic here leaves nothing to land a seal or write a
-                // manifest for the rest of the open, which is the seal
-                // queue stopped: the writer's waits for room and for a
-                // landing answer that (`Shared::kept_err`), where they
-                // would otherwise wait for a landing nobody makes.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(&rx)));
-                if let Err(p) = &ran {
-                    let why = p
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| p.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "a panic".to_string());
-                    shared.wedge(
-                        KEPT_GONE,
-                        &std::io::Error::other(format!(
-                            "the segment work's thread panicked: {why}"
-                        )),
-                    );
-                }
-                // And the threads it had in flight are joined here, with
-                // the work kept past its unwind for them: dropped with it,
-                // a seal's and a merge's went on writing the directory
-                // past the store's close and its lock.
-                let crashed = match &ran {
-                    Ok(crashed) => *crashed,
-                    Err(_) => m.end_unwound(&rx),
-                };
-                if crashed {
-                    // SAFETY: the work is forgotten and never dropped, and
-                    // nothing of it runs.
-                    unsafe { m.give_up_dead() };
-                    std::mem::forget(m);
-                }
-                if let Err(p) = ran {
-                    std::panic::resume_unwind(p);
-                }
-            })?;
+        let builder = shared.store_thread("supdb-maint", REFUSE_MAINT);
+        let handle = self.shared.life.thread(builder, move || {
+            // A panic here leaves nothing to land a seal or write a
+            // manifest for the rest of the open, which is the seal
+            // queue stopped: the writer's waits for room and for a
+            // landing answer that (`Shared::kept_err`), where they
+            // would otherwise wait for a landing nobody makes.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(&rx)));
+            if let Err(p) = &ran {
+                let why = p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic".to_string());
+                shared.wedge(
+                    KEPT_GONE,
+                    &std::io::Error::other(format!("the segment work's thread panicked: {why}")),
+                );
+            }
+            // And the threads it had in flight are joined here, with
+            // the work kept past its unwind for them: dropped with it,
+            // a seal's and a merge's went on writing the directory
+            // past the store's close and its lock.
+            let crashed = match &ran {
+                Ok(crashed) => *crashed,
+                Err(_) => m.end_unwound(&rx),
+            };
+            if crashed {
+                // SAFETY: the work is forgotten and never dropped, and
+                // nothing of it runs.
+                unsafe { m.give_up_dead() };
+                std::mem::forget(m);
+            }
+            if let Err(p) = ran {
+                std::panic::resume_unwind(p);
+            }
+        })?;
         self.maint = MaintHome::Away(MaintAway {
             tx: Some(tx),
             thread: Some(handle.thread().clone()),
@@ -1041,9 +1059,10 @@ impl Db {
     /// captures at every seal.
     #[inline(never)]
     pub(super) fn spawn_seal(shared: &Shared, job: SealThread) -> Result<SealHandle> {
+        let builder = shared.store_thread("supdb-seal", REFUSE_SEAL);
         shared
-            .store_thread("supdb-seal", REFUSE_SEAL)
-            .spawn(job)
+            .life
+            .thread(builder, job)
             .map_err(|e| vault::context(e, "a seal's thread"))
     }
 
@@ -1053,9 +1072,10 @@ impl Db {
     /// captures. The job comes boxed, where it is built.
     #[inline(never)]
     pub(super) fn spawn_merge(shared: &Shared, job: MergeThread) -> Result<MergeHandle> {
+        let builder = shared.store_thread("supdb-merge", REFUSE_MERGE);
         shared
-            .store_thread("supdb-merge", REFUSE_MERGE)
-            .spawn(job)
+            .life
+            .thread(builder, job)
             .map_err(|e| vault::context(e, "a merge's thread"))
     }
 
@@ -1101,13 +1121,11 @@ impl Db {
         });
         let signal = readable.clone();
         let theirs = readable.clone();
-        let live = self.shared.life.job();
         let end = SealEnd {
             readable: readable.clone(),
             shared: self.shared.clone(),
         };
         let thread: SealThread = Box::new(move || {
-            let _live = live.on_thread();
             // Dropped after the job's return or through its unwind.
             let _end = end;
             job(&signal)
@@ -2284,7 +2302,8 @@ impl Db {
         true
     }
 
-    /// A test's: every handle's shared write waits `micros` between taking
+    /// A test's: every handle's shared write waits `micros`, or until the
+    /// hold is lifted (0, or `Reader::release_shared_writes`), between taking
     /// the state and writing the live table it holds
     /// (`Options::shared_writers`), so that a freeze lands inside the write.
     #[cfg(feature = "testing")]
@@ -2703,12 +2722,17 @@ impl Db {
     /// lock, and the reopen is refused as a second open. The upkeep thread
     /// and the others that read the store's files end with it too, since
     /// a test may cut a file back once this returns, and so do the
-    /// threads of an encrypted store's registration (`vault::crash`);
+    /// threads of an encrypted store's registration (`vault::crash`), and
+    /// the handles' writes, each refused from here on (`end_writes`);
     /// the trim thread, which touches no file, runs on until the process
     /// ends.
     #[doc(hidden)]
     pub fn crash(self) {
         let me = std::mem::ManuallyDrop::new(self);
+        {
+            let _op = me.op();
+            me.end_writes();
+        }
         // A dead process's record of the guards it made goes with it: the
         // open after finds them on disk.
         vault::forget_guards(&me.dir);
@@ -2782,11 +2806,28 @@ impl Db {
     /// their headers: what the log held is in segments. A store dropped
     /// without its close is not closed: under `SyncPolicy::Explicit` what
     /// its log held goes to the file as it drops, unsynced.
+    ///
+    /// Every thread the store made is joined before close returns, and
+    /// before a drop does.
+    ///
+    /// A handle's read goes on past the close, over the store as it ended.
+    /// Its write (`Reader::put`) is refused once the store has closed or
+    /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
         self.close_inner().map_err(crate::Error::from)
     }
 
     pub(super) fn close_inner(&mut self) -> Result<()> {
+        {
+            // What is staged first: the tables made past it take no write,
+            // the writer's own included.
+            let _op = self.op();
+            self.commit_staged()?;
+            // The live table closed, the flush freezes it whatever it holds
+            // (`seal_live`), and the freeze waits out the handles' writes in
+            // flight: what one answered is in what the flush seals.
+            self.end_writes();
+        }
         self.flush()?;
         // A flush is answered before the slot's fdatasync and the WAL's
         // retirement, which follow on the segment work's thread and are
@@ -3115,7 +3156,9 @@ impl Db {
     /// gives theirs. A form file built for a partition a merge retired before
     /// this finished is counted and removed; at the end the directory holds
     /// the live segments' form files and no other, whatever a crash or a
-    /// store that ran without the option left. Nothing under `Off`.
+    /// store that ran without the option left. Under any other option
+    /// nothing is built or waited for. A failure the store keeps
+    /// (`Db::lost`) is the answer under every option, as it is `settle`'s.
     ///
     /// A test's request for a conversion (`zpages_convert_ask`) is taken
     /// inside this where the segment work is inline, once the rounds are
@@ -3143,6 +3186,12 @@ impl Db {
         between: &mut dyn FnMut(&mut Db, ZRound),
     ) -> crate::Result<()> {
         if self.opts.zpages != ZPages::Always {
+            // Nothing is forced, and a failure the store keeps, one the
+            // writer has not heard yet too, is this call's answer as it is
+            // `settle`'s.
+            if self.lost.is_some() || self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                return self.settle();
+            }
             return Ok(());
         }
         // Where the segment work has a thread of its own, the builds are

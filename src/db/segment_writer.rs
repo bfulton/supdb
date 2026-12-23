@@ -1127,20 +1127,18 @@ impl WriterHelper {
             shared.set_section(at);
         }
         let s = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("supdb-helper".into())
-            .spawn(move || {
-                if SEAMED {
-                    if let Some(m) = &seams {
-                        m.start(&s);
-                    }
+        let thread = thread_named("supdb-helper").spawn(move || {
+            if SEAMED {
+                if let Some(m) = &seams {
+                    m.start(&s);
                 }
-                // Covered, not counted: its writer's finish joins it, and
-                // its writer is on a seal's or a merge's thread, which a
-                // crash waits for.
-                let _covered = vault::counted("joined by its writer's finish, on a counted thread");
-                WriterHelper::run::<SEAMED>(&s, &dup, ahead, seams.as_ref())
-            })?;
+            }
+            // Covered, not counted: its writer's finish joins it, and
+            // its writer is on a seal's or a merge's thread, which a
+            // crash waits for.
+            let _covered = vault::counted("joined by its writer's finish, on a counted thread");
+            WriterHelper::run::<SEAMED>(&s, &dup, ahead, seams.as_ref())
+        })?;
         Ok(WriterHelper {
             shared,
             thread: Some(thread),

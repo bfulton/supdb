@@ -454,7 +454,8 @@ impl Seg {
         let slot_ask = blob.slot_table().map_or([0, 0], |(a, m)| [a, m]);
         let key_hash = blob.key_hash().unwrap_or(flatindex::KeyHash::Fnv);
         // `pcs-` is a range-ALIGNED L0 piece: a seal split at the live
-        // partition boundaries, so it carries a fence like a partition and
+        // partition boundaries, and at the key section's limit where a
+        // batch passes it, so it carries a fence like a partition and
         // overlaps only the pieces of its own range. That alignment is what
         // makes a merge O(range) instead of O(store).
         if let Some(rest) = name

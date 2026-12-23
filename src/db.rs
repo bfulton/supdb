@@ -475,6 +475,13 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[path = "db/tests/beside.rs"]
+mod beside;
+#[cfg(test)]
+#[path = "db/tests/panics.rs"]
+mod panics;
+
+#[cfg(test)]
 #[path = "db/tests/streaming_writes.rs"]
 mod streaming_writes;
 
@@ -514,6 +521,10 @@ mod shared_table;
 #[path = "db/tests/put_index.rs"]
 mod put_index;
 
+#[cfg(test)]
+#[path = "db/tests/table_ends.rs"]
+mod table_ends;
+
 /// Why a handle's unpin cannot be trusted to see a retire list
 /// (`Readers::unpin`), on the processors: a leave's unpin (a release) and
 /// then its read of the list's length, against a retirement's push and
@@ -549,6 +560,10 @@ mod quiet_litmus;
 #[cfg(test)]
 #[path = "db/tests/lockfree.rs"]
 mod lockfree;
+
+#[cfg(test)]
+#[path = "db/tests/owed_slot.rs"]
+mod owed_slot;
 
 #[cfg(test)]
 #[path = "db/tests/merge_runs.rs"]

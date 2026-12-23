@@ -610,8 +610,7 @@ impl ZFinish {
             shared: shared.clone(),
             name: label.clone(),
         };
-        let live = shared.life.job();
-        let builder = std::thread::Builder::new().name("supdb-zbuild".into());
+        let builder = thread_named("supdb-zbuild");
         // A test's: a stack no address space holds, so that the kernel
         // refuses the thread and the spawn fails as it would out of memory.
         #[cfg(test)]
@@ -620,20 +619,14 @@ impl ZFinish {
         } else {
             builder
         };
-        let spawned = builder.spawn(move || {
-            let _live = live.on_thread();
+        let spawned = shared.life.clone().thread(builder, move || {
+            // Dropped past everything else the build holds, so that whoever
+            // it wakes finds nothing of the store left here (`spent`).
             let _ended = ended;
-            // What the thread drops, it drops under its count and before
-            // it says it has ended: everything else the closure captured
-            // is moved into this body, which is gone before the two
-            // guards above are (`spent`). Captured by the thread's own closure, the
-            // store's shared state and the plan outlived both: a close
-            // that went on at the word left the builder the last holder
-            // of the store, to drop it on a thread no crash waited for.
             spent(move || {
                 #[cfg(test)]
                 if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
-                    panic!("a build at a merge's finish made to panic");
+                    panic!("a test's panic of a build at a merge's finish");
                 }
                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&shared.life)) {
                     Ok(zfile::Outcome::Cancelled)
@@ -975,6 +968,12 @@ impl SegBlob {
     /// The index section's size.
     pub(super) fn index_bytes(&self) -> usize {
         self.0.index_bytes()
+    }
+
+    /// Whether any run lies in a data block: where none does, each is in
+    /// its record and no longer than `Options::inline_bytes`.
+    pub(super) fn has_blocks(&self) -> bool {
+        self.0.blocks() > 0
     }
 
     pub(super) fn advise_random(&self) {

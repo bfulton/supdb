@@ -3,6 +3,46 @@
 
 use super::*;
 
+/// `ranges` with each cut ahead of a key whose record could take its
+/// piece's key section past `cap`, as a merge cuts its output
+/// (`Emitter::cut`): a batch committed whole is one table, whatever its
+/// size. `key_at` and `record` are the table's `n` keys in order and the
+/// most each one's record takes; `numbered` is how many pieces have a
+/// number.
+#[cold]
+#[inline(never)]
+fn cut_ranges<'a>(
+    ranges: Vec<Fence>,
+    n: usize,
+    cap: usize,
+    numbered: usize,
+    key_at: &dyn Fn(usize) -> &'a [u8],
+    record: &mut dyn FnMut(usize) -> usize,
+) -> Result<Vec<Fence>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (mut lo, hi) in ranges {
+        let mut section = 0;
+        while at < n {
+            let k = key_at(at);
+            if hi.as_ref().is_some_and(|h| k >= h.as_slice()) {
+                break;
+            }
+            let len = record(at);
+            if section > 0 && section + len > cap {
+                let join = cut_join(Some(key_at(at - 1)), k)?;
+                out.push((std::mem::replace(&mut lo, join.clone()), Some(join)));
+                section = 0;
+            }
+            section += len;
+            at += 1;
+        }
+        out.push((lo, hi));
+    }
+    debug_assert!(out.len() <= numbered, "{} pieces of {numbered}", out.len());
+    Ok(out)
+}
+
 impl Db {
     /// Freeze the memtable and hand the frozen table to a thread that writes it as one immutable segment in today's store
     /// format, in two phases. Readable: the segment's index and then the
@@ -370,6 +410,12 @@ impl Db {
         t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
         t.recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
+        // One made as the store closes takes no write: none of the store's
+        // seals would come for it.
+        if shared && self.shared.ended.load(AtomicOrdering::Relaxed) {
+            t.closed.store(true, AtomicOrdering::Relaxed);
+            t.settled.store(true, AtomicOrdering::Relaxed);
+        }
         // The table the writer installs for its handles, made whole here,
         // before anyone else has it.
         if shared && self.share_flip.take() {
@@ -656,13 +702,23 @@ impl Db {
             .filter(|s| s.level > 0)
             .map(|s| (s.lo.clone(), s.hi.clone()))
             .collect();
-        let first_id = self
-            .shared
-            .next_seg
-            .fetch_add(fences.len().max(1) as u64, AtomicOrdering::Relaxed);
         let dir = self.dir.clone();
         let mut opts = Db::segment_opts(&self.opts);
         self.shared.job_buffers(&mut opts);
+        // The pieces a batch past the key section's limit takes over its
+        // ranges' one each (`cut_ranges`), numbered here with the rest: any
+        // two that a cut parts hold over the limit between them.
+        let recs_cap = opts.max_recs().min(flatindex::MAX_RECS);
+        let recs = table.records_most(self.opts.inline_bytes);
+        let cut = recs > recs_cap;
+        let mut numbered = fences.len().max(1);
+        if cut {
+            numbered += recs.div_ceil(recs_cap) * 2;
+        }
+        let first_id = self
+            .shared
+            .next_seg
+            .fetch_add(numbered as u64, AtomicOrdering::Relaxed);
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
@@ -880,6 +936,36 @@ impl Db {
                 vec![(Vec::new(), None)]
             } else {
                 fences
+            };
+            let ranges = if !cut {
+                ranges
+            } else {
+                // A key's record at the most: its writes', or a run's that
+                // goes to a block.
+                let most = record_past_key(inline_max);
+                let mut offs = Vec::new();
+                let mut record = |at: usize| {
+                    let (writes, bytes) = match stream {
+                        Some(s) => {
+                            let (n, v) = s.arena.run(s.ents[at].frun);
+                            (n as usize, v.len())
+                        }
+                        None => {
+                            mem.live_offs_into(mem.entry(order[at] as usize), &mut offs, SEE_ALL);
+                            let bytes = offs.iter().map(|&o| mem.value_at(o).len()).sum();
+                            (offs.len(), bytes)
+                        }
+                    };
+                    key_at(at).len() + (RECORD_OVERHEAD * writes.max(1) + bytes).min(most)
+                };
+                cut_ranges(
+                    ranges,
+                    order.len(),
+                    recs_cap,
+                    numbered,
+                    &key_at,
+                    &mut record,
+                )?
             };
             let mut names = Vec::new();
             let mut facts = Vec::new();
@@ -1527,6 +1613,10 @@ impl Db {
     /// does not hold: it is opened with `Db::open` under its own lock
     /// while this store runs on, and neither sees what the other writes.
     ///
+    /// A write another thread makes through a handle (`Reader::put`) before
+    /// the call is in it, and one made while the call runs may be or may
+    /// not.
+    ///
     /// The store is flushed, so that everything committed is in segments
     /// the manifest names and the log holds nothing they do not. The
     /// segment work, the one side that retires a segment, then links every
@@ -1580,13 +1670,20 @@ impl Db {
             vault::dir_exists(parent)?;
         }
         self.flush()?;
-        let unsealed = self.unsealed_keys();
+        let _op = self.op();
+        // The live table's keys where it is the one writer's, which the
+        // flush froze: a shared one takes the handles' writes from the
+        // freeze on, none of them made before this call.
+        let live = match &self.mem().shared {
+            Some(_) => 0,
+            None => self.mem().len(),
+        };
+        let unsealed = live + self.frozen().iter().map(|f| f.len()).sum::<usize>();
         if unsealed != 0 {
-            return Err(crate::Error::from(err(&format!(
+            return Err(crate::Error::from(std::io::Error::other(format!(
                 "a checkpoint is of a drained store, and the flush left {unsealed} keys unsealed"
             ))));
         }
-        let _op = self.op();
         self.maint_request(MaintAsk::Checkpoint(dest.to_path_buf()))
             .map_err(crate::Error::from)
     }
@@ -1830,12 +1927,12 @@ impl Db {
     /// freeze publishes it frozen, and the writes in flight waited out, so
     /// that a frozen table is one nothing writes, as the one writer's is.
     ///
-    /// A handle's write reads the table's `closed` after it has pinned and
-    /// before it writes anything (`Reader::write_shared`, `Reader::rmw`),
-    /// sequentially consistent beside the store of it here and the bump of
-    /// the wait after it: a write that read it open pinned before the bump,
-    /// so the wait is for it and it lands in the table before the publish;
-    /// one that pins after reads it closed, is answered `false` as a full
+    /// A handle's write says that it is in flight, pins, and reads the
+    /// table's `closed` before it writes anything (`Reader::write_entered`),
+    /// sequentially consistent beside the store of it here and the wait
+    /// after it: a write that read it open is one the wait is for
+    /// (`write_begins`), and it lands in the table before the publish;
+    /// one that begins after reads it closed, is answered `false` as a full
     /// table's is, and is made again once the writer's commit has installed
     /// the next table. Then the table's length is carried over every entry
     /// claimed (`advance_shared`), which a checked build holds it to, and
@@ -1881,12 +1978,27 @@ impl Db {
         }
     }
 
+    /// The handles' writes ended with the store: each from here on is
+    /// refused (`Reader::no_table`), whether the live table is a shared
+    /// one, closed here, or the one writer's. The flag is stored before
+    /// the table is closed, for a write that reads it closed to read. A
+    /// write that read it open is not waited for: a close waits for it in
+    /// its flush's freeze (`close_shared`), and a drop or a crash, which
+    /// keeps nothing of it, does not.
+    pub(super) fn end_writes(&self) {
+        self.shared.ended.store(true, AtomicOrdering::SeqCst);
+        let mem = self.mem();
+        if mem.shared.is_some() {
+            mem.closed.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+
     /// Shared: the handles that have written a shared table waited out of
-    /// the table a freeze has closed (`close_shared`). An epoch is bumped
-    /// after the table is closed, and each writer's slot read until it
-    /// holds that epoch or none: a handle's write pins before it reads
-    /// whether the table is closed, so one pinned below the epoch may be
-    /// writing it, and one at or past it read it closed.
+    /// the table a freeze has closed (`close_shared`): each one's word read
+    /// until no write of its is in flight (`write_begins`), after the
+    /// table is closed. Its pin is not waited for, which a read of the
+    /// handle's holds as well: a cursor that stands, a scan whose callback
+    /// is what asked this freeze.
     pub(super) fn wait_shared_writers_out(&self) {
         let slots = self
             .shared
@@ -1903,30 +2015,24 @@ impl Db {
             while hold.load(AtomicOrdering::Acquire) & 1 != 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            hold.fetch_and(!2, AtomicOrdering::AcqRel);
+            hold.fetch_and(!(2 | 64), AtomicOrdering::AcqRel);
         }
         let rd = &self.shared.readers;
-        let tag = rd.bump();
+        rd.bump();
         rd.sync_pins();
         for slot in slots {
             let mut spins = 0u32;
-            // Zero is a slot given back (`Readers::release`), whose handle
-            // dropped after the list was read: the epochs start at one, so
-            // no pin is ever zero. A wait on it as a pin below the epoch
-            // waited for ever, the freeze holding the writer's lock that the
-            // other writers queued on.
-            loop {
-                let e = rd.slots[slot].epoch.load(AtomicOrdering::SeqCst);
-                // A snapshot's pin stays below the epoch for as long as it
-                // is held, and writes nothing (`WriteCount`).
-                let snap = &self.shared.write_counts[slot].1;
-                if e == 0 || e >= tag || snap.load(AtomicOrdering::SeqCst) {
-                    break;
-                }
+            // A slot given back, its handle dropped after the list was
+            // read, has no write in flight either.
+            let word = &self.shared.write_counts[slot].writing;
+            while !write_is_out(&rd.slots[slot], word) {
                 spins += 1;
                 if spins < 64 {
                     std::hint::spin_loop();
                 } else {
+                    if spins == 64 {
+                        hold.fetch_or(64, AtomicOrdering::AcqRel);
+                    }
                     std::thread::yield_now();
                 }
             }
@@ -2188,7 +2294,7 @@ impl Db {
                     self.unlist(p, b, t);
                 }
                 if let Some(old) = t.dense[b].take() {
-                    self.fs().cache_bytes.set(
+                    self.set_cache_bytes(
                         self.fs()
                             .cache_bytes
                             .get()
@@ -2308,9 +2414,8 @@ impl Db {
 
     /// A handle that writes: `reader`'s, counted among the handles that
     /// write from here and not from its first write (`Reader::put`,
-    /// `append`, `delete`, `rmw`). Refused where no handle may write: a
-    /// store with neither `Options::shared_writers` nor a live table it
-    /// shares on demand (`Options::share_on_write`).
+    /// `append`, `delete`, `rmw`). Refused where no handle may write, which
+    /// is every store the documented options open (`Reader::put`).
     ///
     /// The claim commits, as `commit` does, what the writer has staged.
     /// In a store that shares on demand that commit finds the handle and
@@ -2325,27 +2430,6 @@ impl Db {
         r.may_write_shared()?;
         self.commit()?;
         Ok(r)
-    }
-
-    /// `Reader::reader`, the writer's: under `Options::put_in_place`
-    /// refused while the live table holds a write no commit has covered,
-    /// since a put may have overwritten a committed value there, and a
-    /// handle under `Latest` or `Snapshot` would read the overwrite as
-    /// committed. A put overwrites nothing while a handle is live
-    /// (`Db::put_pinned`), so what a handle claimed after a commit reads
-    /// was committed, and stays as it read it.
-    pub fn reader(&self) -> crate::Result<Reader> {
-        if self.opts.put_in_place {
-            let _e = self.entered();
-            let mem = self.mem();
-            if !mem.ordered && mem.log_len() > mem.committed_at().0 {
-                return Err(crate::Error::from(misuse(
-                    "put_in_place: a handle is claimed with nothing staged, since a \
-                     staged put may have overwritten a committed value; commit first",
-                )));
-            }
-        }
-        self.r.reader()
     }
 
     /// Scan snapshots built over this store's life. Sharing
