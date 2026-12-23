@@ -265,7 +265,7 @@ impl Space {
 /// wraps to no room at all.
 fn within(base: u64, len: u64, end: u64) -> bool {
     base >= HEAD
-        && base % GRAIN == 0
+        && base.is_multiple_of(GRAIN)
         && len <= end
         && base.checked_add(up(len, GRAIN)).is_some_and(|e| e <= end)
 }
