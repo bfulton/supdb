@@ -153,8 +153,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   are committed at the engine the README quotes, its results say what they read,
   and the rows of ids carry the counts that show RocksDB is a tree of levels
   (`sst_levels`, `appended_per_record`).
-- **The README's rows are older than the suite.** None holds `lmdb-writemap` or
-  `rocksdb-plain`, each comparator's form for a store all in memory. Its rows
+- **The README's rows are older than the suite.** None holds
+  `rocksdb-plain`, RocksDB's own form for a store all in memory. Its rows
   of random ids are of older commits than its table's, and its row of the first
   version is taken under a limit of five seconds on a mix, which the series
   does not take. Done when rows of one commit hold the whole roster over
@@ -248,10 +248,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   tear the store down after whoever waited for it has returned; under a cipher
   that panics the thread. The form builders do not: they drop what they hold
   under the count. Done when every such closure does as they do.
-- **An open tells a synced run's damaged note from an unsynced run's.** A run
-  of one synced commit whose note is damaged is dropped as an unsynced run is:
-  damage read as absence. Done when the open has a witness that a sync covered
-  the run, and refuses it.
 - **A staged batch a dirty handle scanned, after a failed sync.** A handle
   under `Isolation::Dirty` that scanned a batch staged on an ordered run scans
   it still after its commit failed, where every other read has lost it. Done
@@ -262,25 +258,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### Encryption
 
-- **A hole in a sealed log that swallowed more than one record.** Where the
-  nonces come from the kernel's generator, the look past a damaged record
-  finds only the next one by count. A hole over two or more ends the walk, and
-  the open cuts the file there, with whatever synced commits stand behind it.
-  Done when a test builds such a hole and the open holds them or refuses.
-- **An open under a cipher refuses a whole history where a log file's last
-  record fails its tag.** The next file's header links to the torn record's
-  tag, so the open reads it as a file of another history though nothing is
-  missing (seed 1056769 of `cipher`). Done when it opens, and a file of
-  another history is still refused.
-- **A dead record behind a hole in a log file whose next file's header a power
-  cut tore, with a later file standing.** With no link to read, the look past
-  the hole takes a dead history's record. Done when a test builds it and the
-  open holds the later life's commits.
-- **An open under a cipher refuses a store whose slot names a log file past one
-  it still replays, behind a log file removed before.** The first file after
-  the gap is held to the tail of the file before it (seed 16003249 of
-  `cipher`). Done when that state opens, and a file of another history is
-  still refused.
 - **A form builder under a cipher out of the foreground's cores.** It runs in
   the normal scheduling class, since one of the idle class held the cache's
   evictor back, and scans after a burst, D and E lean slower for it. The
@@ -292,6 +269,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   reach the cache's room unannounced, and a run of the lag sweep was killed
   once at ten million keys under 1.25 GiB. Done when ten sittings of the sweep
   and the mixes kill nothing at three and ten million keys under both bounds.
+- **A scan under a cipher beside an unmerged piece that holds a deleted key.**
+  Where such a piece holds more records than a scan may pass between two rests,
+  every scan goes through the merge that counts what it passes
+  (`Reader::rest_keys`). Done when the forms' own walk stops at its bytes, or a
+  piece says how many of its records hold no value, and the scan is within a
+  tenth of the unbounded one.
 - **An open reads a piece's keys within the cache.** An open walks each level-0
   piece's keys for its filter under one hold of the plaintext cache, and rests
   between pieces. A piece of 398,000 deletes with 107-byte keys held 48 MB
@@ -474,13 +457,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   failure under the log's words, though no sync of a log failed. Done when it
   says that a write could not be put back, as [`docs/rust.md`](docs/rust.md)
   names the case, and a test reads the words.
-- **A refused creation's put back cut short.** `put_back` removes a creation's
-  names one at a time and gives the lock back before it decides whether to
-  remove the directory. A death part way can leave a log that an open takes as
-  an empty store, and a second creator can find its directory gone. Done when
-  every prefix of the removal reads as a creation that never finished, the
-  directory's removal is decided under the lock, and a test cuts it at each
-  step.
 - **One walk of the log at an open over a run.** An open with a run of ordered
   ingest beside a log that names past the slot walks the log three times. Done
   when it walks it once before the replay, counted, and reads no slower than
@@ -510,16 +486,22 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **An open past one damaged segment.** One segment whose key section fails its
   checksum refuses the whole store. Done when an open sets a segment aside on
   the caller's word and names what it leaves out, held by a test.
-- **Two log header shapes that still read as an empty log.** A log of one page
-  whose first sector is zeroed reads as empty over the commits it acknowledged,
-  as does, under a cipher, a sealed header whose key does not unwrap. Done when
-  each is refused where the manifest or the chain says the file holds records,
-  held by a test.
+- **A `Dirty` read under way while the writer leaves a run may miss staged keys.**
+  The run is cut to its last commit in place, so a read or a scan of another
+  thread, begun before the cut, does not see the staged keys it had not come to.
+  Done when the run is frozen at a length of its own beside its table's, with
+  that bound counted on every read of a frozen run.
+- **The log's last page without its first sector.** A log whose last page lost
+  its first sector, with nothing written after it, opens without the commits of
+  that page. Every earlier page is named by a later one, so the same damage there
+  is refused. Two cures have a price: a frame whose later sectors say what the
+  first held, which is a new format, or a second block written with each
+  acknowledged append. Done when one is built and priced, or the owner takes the
+  loss as stated in [the guide](docs/rust.md#damage).
 - **A partition that holds a record with no value, under a slot that says none
-  does.** A forged file can hold one. It is then counted and not handed over,
-  and `Reader::scan_page` at a limit of one names its first key without end.
-  Done when a walk that counts a key it hands nothing for is an error, with a
-  forged partition as the red input.
+  does.** A forged file can hold one, and `Reader::scan` then counts a key it
+  handed nothing for. Done when it answers no count above the keys it handed
+  over, with a forged partition as the red input.
 - **A failed barrier the rules call kept.** `CLAUDE.md` names a failed barrier
   among the failures that are kept, and the store makes one good with guards
   first. Done when the owner's rule and the source say the same.
@@ -532,10 +514,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   write and fails another. The layer also owes a failure by descriptor number,
   where a kernel owes it by description. Done when the case is there and the
   layer owes by description.
-- **A key that could not be held is not a key that does not unwrap.** Where the
-  platform refuses the locked memory a key is kept in, the caller is told of a
-  wrong key. Done when the platform's error reaches the caller at every unwrap,
-  held by a test.
 - **The paged log's walk at the plain walk's count.** An open spends some 32
   instructions a record on finding which frame lies whole in its page. Done
   when the walk is within five a record of an unpaged log's.
@@ -812,10 +790,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A store opened from C.** `experiments/ffi/capi` is an ABI written for a
   measurement and built by no check. Done when a header and a library open a
   store under the caller's options and write, commit, read, scan and close it,
-  tested by a group, with a guide.
+  tested by a group, with a guide, and a binding that lends a value holds a
+  reader's pin for as long as it lends.
 - **A store opened from Python.** `experiments/ffi/supdbpy.c` reads a key and
   writes nothing. Done when a package opens, writes, commits, reads and scans a
-  store, tested by a group, with a guide.
+  store, tested by a group, with a guide, and holds a reader's pin for as long as
+  it lends a value.
 - **A store opened from JavaScript.** `web/` reads a finished segment and opens
   no store. Done when a package for a runtime outside the browser does, tested
   by a group, with a guide.
@@ -845,16 +825,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `report_thread_leaks=0` is gone.
 - **What a publish ships.** `publish = false` stands until the owner says
   otherwise. `cargo audit` runs in no workflow. Done when `cargo package` leaves
-  out the documents, the `cdylib` that every dependent now links is a crate of
-  its own, and `cargo audit` runs in a workflow.
+  out the documents and `cargo audit` runs in a workflow.
 - **What a git dependency fetches.** `README.md` gives a git dependency as the
   way in, and cargo fetches the whole repository and checks the tree out: 137 MB
   of files, 102 MB of them `bench/runs` and 17 MB `tests/data`. Done when a
   library's user fetches neither, by a crate on crates.io or by the rows kept
   outside this tree.
-- **An S3 key outside the plain characters.** `web/s3.mjs` signs the path encoded
-  and fetches it raw, so a key with `?`, `#` or `%` does not reach its object.
-  Done when the path fetched is the path signed, held by a test.
 - **A library's manners in a host process.** The store trims the host's heap, and
   a file cut short under a running store ends the process
   ([what a store takes](docs/rust.md#what-a-store-takes-from-the-program)). Done
@@ -986,10 +962,9 @@ Work on what holds the engine, not on the engine itself.
 - **A cover job every change runs.** The `cover` group runs by hand, since three
   whole runs on one tree do not agree, and `tests/data/unreached.txt` is behind
   the tree. Done when the list is made again from a run of `main`, with every
-  new row a test or a kind with its reason; what the `cipher` build reaches is
-  read beside it or left out by a count; three runs agree on every row, the rows
-  that differ resolved from the artifact `cover.yml` keeps; and the
-  group is back in CI.
+  new row a test or a kind with its reason; three runs agree on every row, the
+  rows that differ resolved from the artifact `cover.yml` keeps; and the group is
+  back in CI.
 - **The count's verdict by function.** `scripts/cost.sh` reads red where the
   other build inlined a function, on loop-head padding, and on a renamed type.
   Done when declared groups are held to their net and padding is left out, each

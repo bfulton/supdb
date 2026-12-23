@@ -92,7 +92,10 @@ A read lends each value where it lies, for the length of the callback. The
 limit of a scan counts keys, and it returns the number of keys it handed over.
 Under `Isolation::Latest` and `Isolation::Snapshot` a scan or a cursor sees each
 commit whole or not at all, however long it runs. Under `Isolation::Dirty` it
-may see part of a transaction that is still running.
+sees the writer's staged batch as far as it had come when the read began, and
+nothing staged after. It may miss some of that batch where the writer, on another
+thread, leaves an ordered load or takes the batch back while the read is under
+way.
 
 ## What a store promises
 
@@ -136,14 +139,15 @@ may see part of a transaction that is still running.
 
 ### Damage
 
-- Damage to a commit that a later write to the log knew was durable is refused
-  at the `open`, with the directory as found. Damage among the commits of the
-  last sync reads as the log's end, as a torn write does.
+- Damage to a commit that a later write knew was durable is refused at the
+  `open`, with the directory as found, and so is a log cut short of a commit that
+  a page it kept names. Damage among the commits of the last sync reads as the
+  log's end, as a torn write does.
 - Damage that takes a commit together with everything written after it, such as a
   file cut short or its end zeroed, reads as the end as well: the open answers
   `Ok` without those commits, acknowledged ones among them, since nothing left on
-  the disk says they were there. This holds for the log and for the file an
-  ordered load writes.
+  the disk says they were there.
+- All of this holds for the log and for the file an ordered load writes.
 - A store's data blocks and key index are checksummed: a damaged key index fails
   the open, and a damaged block fails the read that reaches it.
 
@@ -224,15 +228,29 @@ their range is merged, and a merge's outputs stand beside its inputs until it
 lands. [Space](design.md#amplification) lists what is kept. A snapshot that is
 held keeps every file retired since it was taken.
 
-Of the filesystem it is on, a store asks:
+Of the filesystem it is on and of the kernel, a store asks:
 
-- a rename within a directory that is atomic, and replaces the file of that name;
+- a rename within a directory that is atomic, replaces the file of that name, and
+  is let through while the file is open;
 - `flock` on a file, and under a cipher on the directory, seen by every process
   that can open the store;
 - files that can be mapped, shared, for reading;
-- `fdatasync` of a file and `fsync` of a directory that return once the device
-  holds what they cover. Every promise under *Commits* rests on these two, and
-  a network filesystem's often do not mean it.
+- `fdatasync` and `fsync` of a file and `fsync` of a directory that return once
+  the device holds what they cover. Every promise under *Commits* rests on these,
+  and a network filesystem's often do not mean it;
+- under a cipher, memory files (`memfd_create`) and the kernel's random bytes
+  (`getrandom`).
+
+`Db::create` makes each of these calls but the rename of an open file before it
+returns. Where one is refused it answers an error that names the call and leaves
+no store. An open of a store carried to such a place answers in the same words.
+
+A store does without hard links, `fallocate`, `sync_file_range` and the
+encryption policy's `ioctl` where they are refused. Without links, a run of
+ordered writes is copied into its segment when it closes, which takes the run's
+bytes on the device twice until the segment has landed; and after a failed sync
+of its directory, which a store with links makes good by itself, every commit is
+refused until the store is reopened.
 
 ### What a store takes from the program
 

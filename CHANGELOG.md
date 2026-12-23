@@ -30,6 +30,8 @@ the open, and refuses a newer one by its version.
 - `Txn::put`: replaces a key's values, as `Db::put` does.
 - `Options::memory_budget`: the memory the store may take, stated by the
   caller.
+- Browser: the worker's `open` takes `integrity`, a Subresource Integrity string
+  its module must hash to.
 
 ### Changed
 
@@ -68,6 +70,41 @@ the open, and refuses a newer one by its version.
   filesystem without hard links a range is merged where it would have been
   promoted.
 - A block that cannot be read fails the scan that reads it, and no commit.
+- An open whose logs hold more than one memtable addresses replays them into
+  several, where it was refused.
+- A store past about 11 GiB of data with large values seals more often: the
+  memtable threshold that grows with a store is held to 1 GiB, what one table
+  addresses.
+- A store opens, seals and reopens on a filesystem without hard links. A creation
+  where a call the store needs is refused names the call and leaves no store.
+- A store in a child its process forked refuses `commit`, `sync`, `flush`, `seal`,
+  `settle` and `close`, and its drop writes nothing.
+- `Db::checkpoint` to a place another checkpoint is being made at answers
+  `ErrorKind::Locked`.
+- `count_fixed` and `scan_counts_fixed` answer only a count the key's records
+  state.
+- `read_all`, `count`, `count_hashed`, `intersect_fixed`, `scan_counts`,
+  `scan_counts_fixed`, `ranges_for` and `ranges_for_many` answer damage where a
+  key's record does not read. A plan that would name bytes past the object is
+  damage, and a compressed block's table entry is checked before the block is
+  decoded.
+- `ReadOptions::keep_bytes` bounds the memory a reader's kept plaintext takes, by
+  the page, and a range that does not fit is not kept.
+- A program that depends on the crate no longer builds a shared library beside
+  it.
+- Browser: 0.1.0's module does not read a segment this release writes. Deploy the
+  new `supdb.wasm` before publishing one. A segment of a version the module does
+  not know is `Unsupported`, where it was `Damaged`.
+- Browser: `fetchIntoOpfs` keeps an object as `<escaped name>.object`, where 0.1.0
+  kept it under `name`. The old file is left for the page to remove, and the
+  browser's cache starts afresh.
+- Browser: a cache throws `SupdbCacheStale` for an object replaced by one of
+  another length or another `ETag`; `versions: false` leaves the `ETag` out.
+- Browser: `generation` is the whole number, and an error past 2^53. The module's
+  `supdb_generation` returns a `u64`.
+- Browser: an answer or an object the module has no memory for is an `Io` error,
+  and its readers stay open. Errors keep their name, message and kind through the
+  worker, and arguments out of range are refused.
 - `lz4_flex` is asked for without its `frame` feature, so a dependent builds
   one crate fewer.
 
@@ -80,6 +117,8 @@ the open, and refuses a newer one by its version.
 - `Blob::block_extents`, `Blob::block_table_bytes`,
   `blob::sparse_open_ranges_via`, `blob::sparse_fence_ranges_via` and
   `Reader::form_choices` are gone.
+- `ordindex::OrdIndex::open` is no longer public: open a store, or map a file with
+  `MmapBytes::open`.
 
 ### Fixed
 
@@ -95,6 +134,17 @@ the open, and refuses a newer one by its version.
 - A `flush` whose keys fall in many partitions holds a bounded number of files
   open. It held two or more for each, so a store of some five hundred
   partitions could fail with too many open files.
+- An open after a failed sync reads what the device holds, and not what the page
+  cache kept of it.
+- A creation makes its directory's own name durable in the parent.
+- A store whose log file was gone, or had one bit flipped in a commit that later
+  ones followed, opened without those commits and with no error. The open now
+  refuses a store with no log file, and damage to a commit that a later write
+  knew was durable.
+- A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
+  far as it had come.
+- Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
+- Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer
   panics in a store larger than memory.
 

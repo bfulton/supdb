@@ -74,9 +74,10 @@ and what they get from it. A store or an input that shows it is best.
   disk.
 - Give the browser read-only credentials that expire within the session, for
   the one object.
-- Build the browser's module, serve it from an origin you control, and compare
-  its hash with the build's before handing its bytes to `openCached`.
-  `worker.mjs` fetches it and checks no hash.
+- Build the browser's module, serve it from an origin you control, and give its
+  hash as a Subresource Integrity string: `integrity` in the worker's `open`
+  message, or `fetch(url, { integrity })` where the page fetches the module.
+  Without it nothing checks the module.
 
 ## What is known and not fixed
 
