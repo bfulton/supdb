@@ -1166,7 +1166,12 @@ fn first_bound(dir: &Path) -> Result<u64> {
 /// written again, key by key, into a store made under the new one.
 ///
 /// A store open under `from`, here or elsewhere, goes on as it was -- it
-/// holds its own key already -- and opens under `to` the next time.
+/// holds its own key already -- and opens under `to` the next time. But a
+/// store v0.1.0 made, which no later release has opened, is handed on only
+/// while it is closed, and refused as open elsewhere where it is not: its
+/// marker is written in this release's layout, which names the log file
+/// this layout begins at, and a running v0.1.0 would begin that file in
+/// its own.
 pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
     // The caller's ciphers are asked with nothing held, and the marker is
     // written only over the bytes the wrap was made from, read again
@@ -1180,11 +1185,8 @@ pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result
         let read = std::fs::read(dir.join(MARKER))?;
         let m = marker_read(&read)?;
         let key = marker_unwrap(&m, from.master()?)?;
-        let bound = if m.version == MARKER_V2 {
-            first_bound(dir)?
-        } else {
-            m.bound
-        };
+        let old = m.version == MARKER_V2;
+        let bound = if old { first_bound(dir)? } else { m.bound };
         let bytes = marker_bytes(
             to,
             &m.store_id,
@@ -1192,8 +1194,15 @@ pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result
             &key,
             "could not wrap the store's key",
         )?;
+        // The store's `LOCK` before the marker's exclusion, as an open takes
+        // them, and the bound held to the log files under it.
+        let _closed = if old {
+            Some(super::StoreLock::take(dir)?)
+        } else {
+            None
+        };
         let _excl = marker_excl(dir)?;
-        if std::fs::read(dir.join(MARKER))? == read {
+        if std::fs::read(dir.join(MARKER))? == read && (!old || first_bound(dir)? == bound) {
             return write_marker(dir, &bytes).map_err(crate::Error::from);
         }
     }
@@ -1209,8 +1218,8 @@ const MARKER_TRIES: usize = 4;
 /// The exclusion the writers of a store's marker share, held to the
 /// returned file's drop: an exclusive `flock` of the store's directory,
 /// which names no file and outlives every marker. A rewrap runs beside an
-/// open store, in this process or another, so the store's `LOCK` is not
-/// it. Under it a writer reads the marker as it stands, decides, and
+/// open store of this layout, in this process or another, so the store's
+/// `LOCK` is not it. Under it a writer reads the marker as it stands, decides, and
 /// writes (`rewrap`, `Vault::finish_open`), and the one temporary name
 /// has one user, the sweep that removes it among them (`Vault::sweep`).
 fn marker_excl(dir: &Path) -> Result<OsFile> {
@@ -2851,6 +2860,29 @@ impl Vault {
             v.bound.store(m.bound, Ordering::Relaxed);
         }
         v.register()
+    }
+
+    /// The marker owed made again under the store's `LOCK`, where a log file
+    /// was begun since `open` made it: until the lock is held a v0.1.0 that
+    /// has the store open may rotate its log, and a marker naming that file
+    /// as the first of this layout would refuse the store's own log. No
+    /// other process begins one from here.
+    pub(crate) fn owe_under_lock(&self, cipher: &StoreCipher) -> Result<()> {
+        let mut owed = lock(&self.owed_marker);
+        let Some((_, anew)) = owed.as_mut() else {
+            return Ok(());
+        };
+        let bound = first_bound(&self.real)?;
+        if marker_read(anew)?.bound != bound {
+            *anew = marker_bytes(
+                cipher,
+                &self.store_id,
+                bound,
+                &self.store_key,
+                "could not wrap the store's key to write its marker anew",
+            )?;
+        }
+        Ok(())
     }
 
     /// The marker of this layout owed a store of v0.1.0's written, once the

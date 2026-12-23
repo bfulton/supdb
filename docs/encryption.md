@@ -118,7 +118,9 @@ privilege. `open` refuses a store that
 is not under the cipher it was given, and a store under a cipher is refused
 where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
 directory without the key, and `supdb::cipher_rewrap` hands a store from
-one of your keys to another by rewriting that one wrapped key. That is not
+one of your keys to another by rewriting that one wrapped key, beside an
+open store too; one v0.1.0 made and no later release has opened has to be
+closed first. That is not
 a revocation: the store's own key does not change, so whoever holds the old
 key and an earlier copy of the marker (a backup, a snapshot) can still read
 the store, what it writes later included.

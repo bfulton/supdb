@@ -1066,6 +1066,8 @@ impl Db {
             Encryption::Cipher(c) => c.expected().map(|mark| mark.seq()),
             _ => None,
         };
+        #[cfg(feature = "cipher")]
+        let mut under = None;
         let held = match std::mem::take(&mut opts.encryption) {
             Encryption::None => {
                 dirkey::refuse_locked(dir)?;
@@ -1084,7 +1086,9 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
-                Some(vault::Vault::open(dir, &cipher)?)
+                let held = vault::Vault::open(dir, &cipher)?;
+                under = Some(cipher);
+                Some(held)
             }
         };
         // The lock on the directory itself, once the encryption the store
@@ -1098,6 +1102,10 @@ impl Db {
             Some(l) => l,
             None => StoreLock::take(dir)?,
         };
+        #[cfg(feature = "cipher")]
+        if let (Some(h), Some(cipher)) = (&held, under.take()) {
+            h.vault().owe_under_lock(&cipher)?;
+        }
         let decoy = held.as_ref().map(vault::Held::dir);
         // The directory the caller named, which a refusal names.
         let named = dir;
