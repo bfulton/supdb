@@ -297,7 +297,7 @@ written.
 
 `count` answers without handing over a value. Where a caller knows every
 value has one width, `count_fixed` answers by arithmetic on the records, and
-claims a count only when two independent quantities agree.
+claims a count only when it is the count the records state.
 
 A scan seeks to its first key in each source and merges them. Two structures
 make that cheap:

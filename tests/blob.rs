@@ -1960,6 +1960,63 @@ fn a_count_from_the_extent_list_checks_two_quantities_not_one() {
     assert_eq!(blob.count_fixed(key, 4), Some(17));
 }
 
+/// A run whose length and last offset both suit a width its values do not
+/// share is still not claimed: the extent says how many values the run
+/// holds, and the count the width gives is held to it. Each key here passes
+/// the other two checks with a count that is wrong.
+#[test]
+fn a_fixed_count_is_the_count_the_extent_states_or_none() {
+    let keys: [(&[u8], &[usize]); 3] = [
+        // 2 + 3 + 5 stored bytes, the last value at 5: two strides of five.
+        (b"a", &[1, 2, 4]),
+        // 10 + 5, the last at 10: three.
+        (b"b", &[9, 4]),
+        // 4 + 6 + 5, the last at 10: three, and three it is.
+        (b"c", &[3, 5, 4]),
+    ];
+    for inline_max in [256, 0] {
+        let path = common::scratch(&format!("fixed-stated-{inline_max}")).join("segment.supdb");
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+        w.set_inline_max(inline_max);
+        for (key, widths) in keys {
+            w.begin(key).expect("begin");
+            for &n in widths {
+                w.value(&vec![7u8; n]);
+            }
+            w.end().expect("end");
+        }
+        w.finish(1).expect("finish");
+        let blob = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("open");
+        for ((key, widths), wide) in keys.into_iter().zip([2u64, 3, 3]) {
+            let e = blob.lookup(key).expect("the key")[0];
+            assert!(!e.is_fixed(), "a run of mixed widths");
+            assert_eq!(
+                (u64::from(e.len), u64::from(e.last)),
+                (wide * 5, (wide - 1) * 5),
+                "the run suits {wide} values of four bytes"
+            );
+            let n = widths.len() as u64;
+            assert_eq!(blob.count(key).unwrap(), n);
+            let want = (n == wide).then_some(n);
+            assert_eq!(blob.count_fixed(key, 4), want, "inline {inline_max}");
+        }
+        let mut got = Vec::new();
+        blob.scan_counts_fixed(b"", 10, 4, |k, n| {
+            got.push((k.to_vec(), n));
+            true
+        })
+        .expect("scan");
+        assert_eq!(
+            got,
+            [
+                (b"a".to_vec(), None),
+                (b"b".to_vec(), None),
+                (b"c".to_vec(), Some(3))
+            ]
+        );
+    }
+}
+
 /// The under-return the downstream requirements document reported: corrupt a
 /// byte *inside* a data block and the store still opens cleanly -- the header,
 /// key index and block table are untouched -- so the only place the damage can

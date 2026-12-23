@@ -53,23 +53,20 @@ fn varint_len(mut v: u64) -> u64 {
 /// The record count of a run of fixed-width values, from the extent list
 /// alone. `None` when the extents are not consistent with that width.
 ///
-/// Two independent checks, and the second is what makes this usable. The
-/// first is that the run is a whole number of strides -- necessary, and on
-/// its own badly insufficient: a fixture of variable-length `k:i` strings
-/// produced a run of 17 values whose bytes divided exactly by a stride of 4
-/// and this returned 23. `tests/blob.rs` carries that case.
+/// Three checks. The first is that the run is a whole number of strides --
+/// necessary, and on its own badly insufficient: a fixture of
+/// variable-length `k:i` strings produced a run of 17 values whose bytes
+/// divided exactly by a stride of 4 and this returned 23. `tests/blob.rs`
+/// carries that case.
 ///
-/// The second is `Ext::last`, the offset of the final record in the run,
-/// which the format already stores so that reading the newest value is O(1).
-/// For `n` records of one stride it must be exactly `(n - 1) * stride`. That
-/// pins the arithmetic against a second quantity the writer recorded
-/// independently, and it rejects the 17-value case: the 17th record starts at
-/// 87 where 23 records would put the last at 88.
+/// The second is `Ext::last`, the offset of the final record in the run:
+/// for `n` records of one stride it must be exactly `(n - 1) * stride`. The
+/// third is the count the extent states (`Ext::records`), which must be the
+/// count the stride gives, so a count answered is always the run's own.
 ///
-/// Still not a proof -- a run could be crafted to satisfy both -- so the
-/// contract remains that the caller knows its own schema. It is the
-/// difference between a check that catches an honest mistake and one that
-/// does not.
+/// What is not proved is the width: a run of mixed widths can satisfy all
+/// three (3, 5 and 4 bytes asked about as 4), and is then answered with its
+/// right count. The caller knows its own schema.
 fn fixed_count(exts: &[Ext], stride: u64, width: u64) -> Option<u64> {
     if stride == 0 {
         return None;
@@ -90,7 +87,7 @@ fn fixed_count(exts: &[Ext], stride: u64, width: u64) -> Option<u64> {
             return None;
         }
         let n = len / stride;
-        if e.last as u64 != (n - 1) * stride {
+        if e.last as u64 != (n - 1) * stride || n != u64::from(e.records()) {
             return None;
         }
         total += n;
@@ -2906,21 +2903,11 @@ impl<B: Bytes> Blob<B> {
 
     /// The count in O(extents), for a key whose values are all `width` bytes.
     ///
-    /// This is the escape hatch out of `count`'s O(values) walk, and it needs
-    /// no format change: a fixed-width value carries a fixed-width length
-    /// prefix, so a run of them is exactly `n * (width + varint_len(width))`
-    /// bytes and the count falls straight out of the extent list.
-    ///
-    /// A posting list of four-byte ordinals is the case this exists for, and
-    /// the difference against `count` is what is measured.
-    ///
-    /// `None` when the stored bytes are not an exact multiple of the stride,
-    /// which is what a key whose values are *not* all `width` bytes looks
-    /// like. That check is necessary rather than sufficient -- a run of
-    /// mixed widths can still sum to a multiple -- so a caller that is not
-    /// sure of its own schema should verify it once against `count` rather
-    /// than trust this. It is stated here because a silently wrong count is
-    /// worse than a slow one.
+    /// `None` when the extents are not those of values of that width
+    /// (`fixed_count`). A count answered is the count `count` answers; that
+    /// every value is `width` bytes is checked and not proved, since a run
+    /// of mixed widths can have the length and the last offset of a fixed
+    /// one with as many values.
     pub fn count_fixed(&self, key: &[u8], width: u32) -> Option<u64> {
         let stride = width as u64 + varint_len(width as u64);
         match self.lookup(key) {

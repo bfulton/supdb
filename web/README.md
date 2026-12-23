@@ -285,9 +285,9 @@ value width.
 values are not all the width named. A run whose values share one width is
 stored without length prefixes and its extent says so (`Ext::FIXED`); the
 width is `len / records`, so its count is exact and reading it is a copy of
-its bytes, not a decode. For a run of mixed widths the answer rests on two
-quantities agreeing (`count_fixed`): a check, not a proof, so the caller
-knows its own schema.
+its bytes, not a decode. For any other run a count is answered only where it
+is the run's own (`count_fixed`). That every value has the width named is a
+check there and not a proof, so the caller knows its own schema.
 
 A segment's blocks can be compressed (`SegmentWriter::set_compress`), chunked
 so a point read decompresses one chunk. [LZ4](https://github.com/lz4/lz4) needs repeated bytes, so it pays
