@@ -601,6 +601,7 @@ fn a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for() {
     write_beside_a_freeze(true);
 }
 
+#[cfg(test)]
 fn write_beside_a_freeze(inside: bool) {
     model(3, move || {
         let rd = Arc::new(Readers::with_slots(false, 1));
