@@ -3452,11 +3452,10 @@ impl Reader {
         None
     }
 
-    /// Whether a segment holds values out of line, by the file's length
-    /// beside its key section's.
+    /// Whether a segment holds values out of line, by its count of blocks.
     #[cfg(feature = "cipher")]
     fn apart(raw: &Blob<MmapBytes>) -> bool {
-        crate::bytes::Bytes::len(raw.source()) > raw.index_bytes() as u64 + IN_LINE
+        raw.blocks() > 0
     }
 
     /// The bytes of `n` records of a segment from `rank` on, no fewer, with

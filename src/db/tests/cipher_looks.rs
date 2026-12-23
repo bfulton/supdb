@@ -1365,3 +1365,48 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A settled store of `n` keys under a cipher.
+fn store_of_keys(name: &str, n: u32) -> Db {
+    let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(7)),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for i in 0..n {
+        db.put(&rest_key(i), &i.to_le_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db
+}
+
+fn rest_key(i: u32) -> Vec<u8> {
+    format!("rest{i:08}").into_bytes()
+}
+
+/// A scan of a store whose every value lies in line reads no record to
+/// size its walk: a segment says by its count of blocks that it holds none
+/// out of line. Asked of its file's length, a segment with an index of its
+/// keys read as one that may, and a scan read each record it was to hand
+/// over once more, looking for such a value.
+#[test]
+fn a_scan_of_values_in_line_reads_no_record_to_be_sized() {
+    let db = store_of_keys("in-line", 60_000);
+    let r = db.reader().unwrap();
+    assert!(r.segs().iter().all(|s| s.raw().blocks() == 0), "premise");
+    let looks = || crate::blob::APART_LOOKS.with(|n| n.get());
+    let before = looks();
+    for n in [10, 100, 5000] {
+        let mut seen = 0;
+        r.scan(&rest_key(7), n, |_, _| seen += 1).unwrap();
+        assert_eq!(seen, n);
+    }
+    assert_eq!(looks(), before, "records read to size the scans");
+}
