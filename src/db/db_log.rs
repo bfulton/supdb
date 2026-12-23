@@ -309,7 +309,9 @@ impl Db {
         // standing and not one per rotation of its life.
         self.loose_wals.retain(|p| vault::exists(p));
         self.loose_wal_files.retain(|(p, _)| vault::exists(p));
-        let loose = unsynced || after_run;
+        // An older file still loose is before the new one too, whatever
+        // the one closed here holds.
+        let loose = unsynced || after_run || !self.loose_wals.is_empty();
         // The description the frames were written through, kept to the
         // file's sync: a dup of it, the same description, outliving the
         // `Wal` it belongs to. Asked for before anything moves, so that one
@@ -329,7 +331,7 @@ impl Db {
         };
         let kind = if after_run {
             WAL_LOOSE_RUN
-        } else if unsynced {
+        } else if loose {
             WAL_LOOSE
         } else {
             WAL_CHAINED
