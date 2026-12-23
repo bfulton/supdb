@@ -2,7 +2,7 @@
 """duet.py: two builds of the suite run as a duet, on one CPU at one moment.
 
     duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [--spent FILE]
-                          [--suite FILE] [TEST...]
+                          [--suite DIR] [TEST...]
     duet.py collect BASE HEAD OUT --runs N [--cpu C] TEST...
     duet.py --self-test
 
@@ -26,8 +26,8 @@ A loss that is meant is a line of `slower.txt`, and the test is judged as if
 the base were that much slower. `--spent` is the base's copy of that file:
 the lines it lacks are the change's own and are counted, and without it none is.
 
-Where both builds carry the base's suite (`duet.sh`), `--suite` is the base's
-copy of this file. The tests are then the passes and the arms both suites have,
+Where both builds carry the base's suite (`duet.sh`), `--suite` holds the
+base's copies of this file and of `src/engines.rs`. The tests are then the passes and the arms both suites have,
 each other named in a line and not run, and a quantity is judged, left out or
 less-is-better by what either suite says of its name.
 
@@ -148,10 +148,12 @@ def speaking(theirs):
 
 
 def suite_at(path):
-    """The base's copy of this file, as a module."""
-    spec = importlib.util.spec_from_file_location("duet_of_the_base", path)
+    """The base's copy of this file in `path`, as a module, with its ARMS."""
+    spec = importlib.util.spec_from_file_location("duet_of_the_base", os.path.join(path, "duet.py"))
     theirs = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(theirs)
+    with open(os.path.join(path, "engines.rs")) as f:
+        theirs.ARMS = roster(f.read())
     return theirs
 
 
@@ -392,15 +394,15 @@ def roster(text):
     return list(dict.fromkeys(arms))
 
 
-def shared(plan, asked, passes, arms):
+def shared(plan, asked, ours, theirs):
     """The tests both suites have, and the head's alone, each side's own said.
 
-    `plan` is every test of the base's suite, `passes` and `arms` the head's.
+    `plan` is every test of the base's suite as it is built here, which may
+    lack an arm of its roster; `ours` and `theirs` are passes and arms.
     """
-    plan_arms, plan_passes, rungs = (list(dict.fromkeys(c)) for c in zip(*(t.split(":") for t in plan)))
-    sides = ((passes, plan_passes), (arms, plan_arms))
-    alone = [x for ours, theirs in sides for x in ours if x not in theirs]
-    more = [x for ours, theirs in sides for x in theirs if x not in ours]
+    sides = list(zip(ours, theirs))
+    alone = [x for us, them in sides for x in us if x not in them]
+    more = [x for us, them in sides for x in them if x not in us]
     if more:
         print(f"perf: in the base's suite alone, and not run: {' '.join(more)}")
     if alone:
@@ -410,9 +412,10 @@ def shared(plan, asked, passes, arms):
         return not set(test.split(":")[:2]).isdisjoint(names)
 
     # An arm asked for by name may be on neither roster.
-    ours = asked or [f"{a}:{p}:{s}" for s in rungs for p in passes for a in arms]
-    new = [t for t in ours if of(t, alone)]
-    tests = [t for t in ours if t not in new] if asked else [t for t in plan if not of(t, more)]
+    rungs = dict.fromkeys(t.split(":")[2] for t in plan)
+    mine = asked or [f"{a}:{p}:{s}" for s in rungs for p in ours[0] for a in ours[1]]
+    new = [t for t in mine if of(t, alone)]
+    tests = [t for t in mine if t not in new] if asked else [t for t in plan if not of(t, more)]
     if not tests:
         raise DidNotRun("no test is in both suites")
     return tests, new
@@ -445,7 +448,8 @@ def perf(a, sample=run, pause=time.sleep):
     if a.suite:
         with open(beside("../src/engines.rs")) as f:
             arms = roster(f.read())
-        tests, new = shared(every_test(build(a.head, 0), a.suite.PASSES), a.tests, PASSES, arms)
+        theirs = a.suite.PASSES, a.suite.ARMS
+        tests, new = shared(every_test(build(a.head, 0), theirs[0]), a.tests, (PASSES, arms), theirs)
     else:
         tests = a.tests or every_test(build(a.head, 0))
     for d in a.declared:
@@ -765,15 +769,18 @@ def self_test():
         # The base's suite over both engines: the passes and the arms both
         # have, each side's own named and not run; a pass the head added is no
         # failure, asked for by name or not, nor is a loss declared of it.
+        with open(beside("../src/engines.rs")) as f:
+            arms = roster(f.read())
+
         def suite_of(passes):
-            return types.SimpleNamespace(PASSES=passes)
+            return types.SimpleNamespace(PASSES=passes, ARMS=arms)
 
         level = lambda *_: {"scan entries_per_s": [0.0]}
         less = suite_of([p for p in PASSES if p != "load-put"])
         put = losses("supdb:load-put:*\tload-put ops_per_s\t-5.0%\twhy")
         code, said = go(a, b, suite=less, sample=level, declared=put)
         assert code == 0 and "supdb:scan:10000" in said and "supdb:load-put:" not in said.split("declared")[0], said
-        assert re.search(r"^perf: no base to compare with: load-put supdb-nozpages ", said, re.M), said
+        assert re.search(r"^perf: no base to compare with: load-put$", said, re.M), said
         assert f"{2 * len(less.PASSES)} of {2 * len(less.PASSES)} tests" in said, said
         code, said = go(a, b, "supdb:load-put:10000", "supdb:scan:10000", suite=less, sample=level)
         assert code == 0 and "1 of 1 tests" in said, said
@@ -783,7 +790,11 @@ def self_test():
         assert code == 0 and "in the base's suite alone, and not run: gone" in said and ":gone:" not in said, said
         assert go(a, b, suite=suite_of(["gone"]), sample=level)[0] == 2
         plan = [f"{x}:scan:10000" for x in ("supdb", "supdb-old")]
-        assert shared(plan, [], ["scan"], ["supdb", "supdb-new"]) == (["supdb:scan:10000"], ["supdb-new:scan:10000"])
+        sides = (["scan"], ["supdb", "supdb-new", "supdb-unbuilt"]), (["scan"], ["supdb", "supdb-old", "supdb-unbuilt"])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert shared(plan, [], *sides) == (["supdb:scan:10000"], ["supdb-new:scan:10000"])
+        assert "alone, and not run: supdb-old\n" in out.getvalue(), out.getvalue()
+        assert "compare with: supdb-new\n" in out.getvalue(), out.getvalue()
         # A build of many orders: each run takes the next, and one slow
         # order among them is not a slower build.
         orders = os.path.join(d, "orders")
