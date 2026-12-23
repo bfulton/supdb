@@ -879,6 +879,68 @@ fn a_cursor_under_a_cipher_holds_its_state_and_none_of_the_cache() {
     );
 }
 
+/// No cursor and no scan of a handle's holds more of a store under a
+/// cipher than the cache's budget and a slack, whatever else of the handle
+/// stands: a cursor through a handle that holds a snapshot, a scan beside a
+/// cursor left standing, a cursor left at its last page while another
+/// handle scans, and one of two cursors at rest with the other dropped.
+#[test]
+fn a_handles_cursors_and_scans_keep_the_cache_to_its_budget_together() {
+    let _quiet = one_at_a_time();
+    let n = 200_000;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let mut over = Vec::new();
+    for shape in ["snapshot", "beside", "last page", "one of two"] {
+        let dir = common::scratch_name("cursor-shapes");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+                ..small()
+            },
+        )
+        .unwrap();
+        fill(&mut db, n);
+        let size = stored_bytes(&dir);
+        assert!(size > 2 * (cache + slack), "the store is {size} bytes");
+        let h = db.reader().unwrap();
+        let mut seen = 0u32;
+        match shape {
+            "snapshot" => {
+                h.snapshot();
+                let mut c = h.cursor(b"", usize::MAX);
+                while c.next_value().unwrap().is_some() {
+                    seen += 1;
+                }
+            }
+            "beside" => {
+                let mut c = h.cursor(b"", 10);
+                c.next_value().unwrap().unwrap();
+                h.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+            "last page" => {
+                let mut c = h.cursor(b"", 10);
+                c.next_value().unwrap().unwrap();
+                db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+            _ => {
+                let (mut a, mut b) = (h.cursor(b"", usize::MAX), h.cursor(b"", usize::MAX));
+                a.next_value().unwrap().unwrap();
+                b.next_value().unwrap().unwrap();
+                drop(a);
+                db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+        }
+        assert_eq!(seen, n, "{shape}");
+        let c = db.cipher_counts().unwrap().cache;
+        if c.peak >= cache + slack {
+            over.push(format!("{shape}: {} bytes", c.peak));
+        }
+    }
+    assert!(over.is_empty(), "past a budget of {cache}: {over:?}");
+}
+
 /// A snapshot taken inside a read of its handle's, in the read's callback,
 /// says at the read's end what a snapshot taken outside one says at once:
 /// that it holds nothing of the cache until its next read. Until then its
@@ -1691,6 +1753,99 @@ fn a_scan_into_wider_records_keeps_the_cache_to_its_budget() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The first short scan of a partition makes the block cache's table over it,
+/// whose bounds are a key of the partition for each of its blocks and the
+/// keys of whatever stands above it that tie: the scan holds its budget's
+/// bytes through that too, whether pieces or the unsealed keys stand above.
+#[test]
+fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
+    let _quiet = one_at_a_time();
+    let cache: u64 = 4 << 20;
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        seal_bytes: 256 << 20,
+        partition_bytes: Some(256 << 20),
+        l0_trigger: 100,
+        // Unsealed keys the block cache serves, which it does no shared
+        // table's.
+        share_on_write: false,
+        ..small()
+    };
+    const KEYS: u32 = 400_000;
+    // The keys above are their heads and tie the partition's, so that the
+    // walk reads a key of the partition a block and none of theirs.
+    let key = |i: u32| {
+        let pad = (i as usize + 1) % 2 * 100;
+        format!("{:08}{:.>pad$}", i.div_ceil(2) * 200, "").into_bytes()
+    };
+    let mut past = Vec::new();
+    for over in ["pieces", "unsealed"] {
+        for by in ["scan", "cursor", "handle"] {
+            let dir = common::scratch_name("table-in-budget");
+            let mut db = Db::create(&dir, o.clone()).unwrap();
+            for i in 0..KEYS {
+                db.put(&key(2 * i), &noise(i, 200));
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+            // Opened again, so that no table stands before the scan.
+            drop(db);
+            let mut db = Db::open(&dir, o.clone()).unwrap();
+            for i in 0..KEYS {
+                db.put(&key(2 * i + 1), &[1; 8]);
+                if i % 100_000 == 99_999 && over == "pieces" {
+                    db.commit().unwrap();
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                }
+            }
+            db.commit().unwrap();
+            assert_eq!(
+                (db.levels().1 > 0, db.unsealed_keys() > 0),
+                (over == "pieces", over == "unsealed"),
+                "the premise: where the second values are"
+            );
+            let built = db.blocks_built();
+            db.restart_cipher_peak();
+            let from = key(KEYS);
+            let mut got = Vec::new();
+            let mut see = |k: &[u8], v: &[u8]| {
+                if v.len() == 8 {
+                    got.push(k.to_vec());
+                }
+            };
+            match by {
+                "scan" => {
+                    db.scan(&from, 15, kv(&mut see)).unwrap();
+                }
+                "cursor" => {
+                    let mut c = db.cursor(&from, 15);
+                    while let Some((k, v)) = c.next_value().unwrap() {
+                        see(k, v);
+                    }
+                }
+                _ => {
+                    let r = db.reader().unwrap();
+                    r.scan(&from, 15, kv(&mut see)).unwrap();
+                }
+            }
+            assert!(
+                db.blocks_built() != built,
+                "the premise: {over} {by}: a block was built"
+            );
+            let want: Vec<_> = (0..7).map(|i| key(KEYS + 2 * i + 1)).collect();
+            assert!(got == want, "{over} {by}");
+            let peak = db.cipher_counts().unwrap().cache.peak;
+            if peak >= 16 << 20 {
+                past.push(format!("{over} {by}: {peak} bytes"));
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    assert!(past.is_empty(), "past a budget of {cache}: {past:?}");
 }
 
 /// A read in a child the process forked is refused, and leaves what the

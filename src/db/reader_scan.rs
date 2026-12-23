@@ -314,6 +314,7 @@ impl Reader {
                         None => None,
                     };
                 if canon.is_none() && table.slots[b].is_none() {
+                    self.snap_ahead(pr, table, seg, unsealed)?;
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
                 if bookkeep && canon.is_none() {
@@ -540,6 +541,7 @@ impl Reader {
                                 && (!canonical
                                     || st.forms[pi][next].load(AtomicOrdering::Acquire).is_null())
                             {
+                                self.snap_ahead(pr, table, seg, unsealed)?;
                                 self.build_slot(&ctx, src, None, table, pi, next, unsealed)?;
                             }
                             if !clean_at(table, next) {

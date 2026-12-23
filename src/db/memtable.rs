@@ -7637,6 +7637,7 @@ impl MemTable {
 
     /// Shared: the bytes of a write laid at `off` over `prev`, which the
     /// caller reserved: `shared_chunk_len` of them. The head they make.
+    #[inline(always)]
     pub(super) fn fill_chunks(&self, off: usize, prev: u64, w: SharedWrite<'_>) -> u64 {
         let len = shared_chunk_len(w);
         self.vals.fill(off, len, |b| {
@@ -7658,21 +7659,27 @@ impl MemTable {
                 }
             }
         });
-        if !matches!(w, SharedWrite::Append(_)) {
-            // The count says only that there is a tombstone (`tombs`), and
-            // a word every put stores to is a line every writer's core
-            // takes.
-            let by = match w {
-                SharedWrite::Delete => DELETED,
-                _ => 1,
-            };
-            if self.tombs.load(AtomicOrdering::Relaxed) < by {
-                self.tombs.fetch_add(by, AtomicOrdering::Relaxed);
+        // The count says only that there is a tombstone (`tombs`), and a word
+        // every put stores to is a line every writer's core takes.
+        match w {
+            SharedWrite::Append(_) => {}
+            SharedWrite::Put(_) => {
+                if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
+                    self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
+                }
             }
+            SharedWrite::Delete => self.note_shared_delete(),
         }
         match w {
             SharedWrite::Put(_) => (off + CHUNK_HDR) as u64,
             SharedWrite::Append(_) | SharedWrite::Delete => off as u64,
+        }
+    }
+
+    /// Shared: a delete, by the one the count goes to (`deleted`).
+    fn note_shared_delete(&self) {
+        if self.tombs.load(AtomicOrdering::Relaxed) < DELETED {
+            self.tombs.fetch_add(DELETED, AtomicOrdering::Relaxed);
         }
     }
 

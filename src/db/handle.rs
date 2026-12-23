@@ -112,7 +112,7 @@ pub struct Reader {
     /// `set_isolation` in a read's callback or while a cursor stands):
     /// the isolation and the state, bounds and watermark taken at the
     /// call. The operation in progress goes on under what it took; an
-    /// operation begun inside it reads under this (`enter_moved`), and the
+    /// operation begun inside it reads under this (`enter_marked`), and the
     /// outermost operation's end makes it the handle's (`leave_marked`).
     /// `depth` carries `MOVED` while one is here.
     pub(super) moved: std::cell::Cell<Option<View>>,
@@ -120,22 +120,17 @@ pub struct Reader {
     /// under it: the depth it began at and what the handle read under
     /// there, taken back at its end.
     pub(super) moved_under: std::cell::RefCell<Vec<(u32, View)>>,
-    /// In a store under a cipher, the operations in progress that began
-    /// while this handle's slot said it held nothing of the store's files
-    /// -- a cursor of the handle's at rest between two pages
-    /// (`Cursor::rest`) -- by the depth each stands at: each said the
-    /// slot holds from its start (`break_rest`) and says it holds nothing
-    /// again at its end (`leave_marked`). `depth` carries `RESTED` while
-    /// one is here.
-    pub(super) rests_broken: std::cell::RefCell<Vec<u32>>,
     /// The cursors of this handle that stand (`Reader::cursor`), each one
     /// of the operations `depth` counts. A cursor holds its copies and
     /// nothing else between two calls, and ends when its caller lets it,
     /// in any order with the operations begun while it stood; the others
     /// are calls, which end in the order they began. So what an operation
-    /// puts aside at its start for its end (`moved_under`,
-    /// `rests_broken`) is kept by the calls in progress, `depth` less
-    /// this (`calls`), which no cursor's making or ending moves.
+    /// puts aside at its start for its end (`moved_under`) is kept by the
+    /// calls in progress, `depth` less this, which no cursor's making or
+    /// ending moves; and in a store under a cipher what the handle's slot
+    /// says while cursors stand follows from them alone: it holds while a
+    /// call is in progress or a cursor walks its next page, and nothing
+    /// otherwise (`RESTED`).
     pub(super) cursors: std::cell::Cell<u32>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
@@ -1669,15 +1664,11 @@ pub(super) enum Hand {
 /// call of `next_value` or the cursor's drop, whichever comes first. A caller
 /// who keeps one copies it.
 ///
-/// Between pages the cursor holds nothing of the store's files, only its
-/// copies, and says so to a store under a cipher (`Slot::page`), so a
-/// cursor left standing keeps its state but none of the cache.
+/// Between pages, and at its last, the cursor holds nothing of the store's
+/// files, only its copies. In a store under a cipher a handle with nothing
+/// but cursors in progress says so (`Slot::page`), so a cursor left
+/// standing keeps its state but none of the cache.
 pub struct Cursor<'a> {
-    /// The rest between two pages (`Reader::unlend`): the handle's slot
-    /// says it holds nothing of a file until the next page, since the
-    /// cursor holds only its copies. First, so that a drop ends it before
-    /// the read.
-    pub(super) rest: Option<Unlent>,
     pub(super) r: &'a Reader,
     /// What the handle read under at the cursor's making: the isolation,
     /// state, bounds and watermark every page is walked under, where the
@@ -1695,9 +1686,6 @@ pub struct Cursor<'a> {
     pub(super) walked: usize,
     /// The most keys the next page takes (`fill`).
     pub(super) page: usize,
-    /// Where the cursor began to read, under `Isolation::Dirty`
-    /// (`Reader::since`).
-    pub(super) since: Option<Begun>,
     /// The page's copies.
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
@@ -1778,8 +1766,10 @@ impl Cursor<'_> {
     pub fn next_value(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.at == self.bufs.items.len() {
             self.fill()?;
-            // A page under a cipher may have passed deleted keys alone.
-            while self.bufs.items.is_empty() && self.next.is_some() {
+            // A page with nothing in it: under a cipher one that passed
+            // deleted keys alone, and otherwise the walk's end, found after
+            // a whole page. The read is ended before `None` is answered.
+            while self.bufs.items.is_empty() && self.entered.is_some() {
                 self.fill()?;
             }
             if self.at == self.bufs.items.len() {
@@ -1822,15 +1812,10 @@ impl Cursor<'_> {
             return self.end(Ok(()));
         };
         let r = self.r;
-        // What the page is read from is held from here: by the end of this
-        // cursor's own rest, or, where the handle's slot says it holds
-        // nothing for another cursor's, said so for this walk and given
-        // back after it.
-        let rested = self.rest.take().is_some();
-        let borrowed = !rested && r.lent_nothing();
-        if borrowed {
-            r.shared.readers.page_back_at(r.own());
-        }
+        // What the page is read from is held for the length of the walk, a
+        // call in progress as a read is.
+        let paged = cfg!(feature = "cipher") && attn_paged(r.attn.get());
+        let held = paged.then(|| PageHold::of(r));
         // Under what the cursor took at its making, where the handle has
         // been moved since.
         let moved = (r.depth.get() & MOVED != 0).then(|| {
@@ -1850,7 +1835,7 @@ impl Cursor<'_> {
         // The first key past a full page, where the next one starts.
         let mut over: Option<Vec<u8>> = None;
         let span = self.walked.saturating_add(want);
-        let mut see = |k: &[u8], v: &[u8]| {
+        let see = |k: &[u8], v: &[u8]| {
             let (at, n) = (buf.len(), k.len() + v.len());
             if at >= CURSOR_BUFS_KEPT {
                 if over.is_some() {
@@ -1880,26 +1865,21 @@ impl Cursor<'_> {
                 value: v.len() as u32,
             });
         };
-        let paged = cfg!(feature = "cipher") && attn_paged(r.attn.get());
-        let walked = match self.since.filter(|&s| !paged && r.written_since(s)) {
-            Some(s) => r
-                .scan_since(&from, want, s, false, &mut see)
-                .map(|n| (n, None)),
+        let walked = match paged {
             #[cfg(feature = "cipher")]
-            None if paged => r.scan_walk(&from, (want, self.left), span, self.since, see),
-            None => r
+            true => r.scan_walk(&from, (want, self.left), span, see),
+            _ => r
                 .scan_body::<_, false>(&from, want, span, see)
                 .map(|n| (n, None)),
         };
         if let Some(was) = moved {
             r.set_view(was);
         }
+        // What the walk was lent is copied: the slot holds nothing again.
+        drop(held);
         let (n, on) = match walked {
             Ok(walked) => walked,
             Err(e) => {
-                if borrowed {
-                    r.shared.readers.page_idle_at(r.own());
-                }
                 self.bufs.items.clear();
                 return self.end(Err(e));
             }
@@ -1919,9 +1899,6 @@ impl Cursor<'_> {
         }
         let ended = if paged { on.is_none() } else { n < want };
         if ended && over.is_none() || self.left == 0 {
-            if borrowed {
-                r.shared.readers.page_idle_at(r.own());
-            }
             return Ok(());
         }
         // The key the page had no room for; or where a walk under a cipher
@@ -1935,20 +1912,8 @@ impl Cursor<'_> {
                 next.push(0);
                 next
             }
-            (None, None) => {
-                if borrowed {
-                    r.shared.readers.page_idle_at(r.own());
-                }
-                return self.end(Err(page_of_no_values()));
-            }
+            (None, None) => return self.end(Err(page_of_no_values())),
         };
-        // A rest, where nothing but cursors is in progress on the handle
-        // (`Reader::only_cursors`).
-        if r.only_cursors() {
-            self.rest = Some(r.unlend());
-        } else if borrowed {
-            r.shared.readers.page_idle_at(r.own());
-        }
         self.next = Some(next);
         Ok(())
     }
@@ -1985,12 +1950,46 @@ impl Cursor<'_> {
     }
 }
 
+/// A cursor's walk of a page in a store under a cipher: a call in progress
+/// for its length, and no cursor that stands (`Reader::cursors`), so that a
+/// look inside it rests where nothing else is in progress
+/// (`Reader::outermost`) and not inside a read's callback. The slot holds
+/// meanwhile, where it said it holds nothing (`Slot::page`), however the
+/// walk ends.
+pub(super) struct PageHold<'a> {
+    r: &'a Reader,
+    alone: bool,
+}
+
+impl<'a> PageHold<'a> {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn of(r: &'a Reader) -> PageHold<'a> {
+        let alone = r.depth.get() & RESTED != 0 && r.only_cursors();
+        if alone {
+            r.shared.readers.page_back_at(r.own());
+        }
+        r.cursors.set(r.cursors.get() - 1);
+        PageHold { r, alone }
+    }
+}
+
+impl Drop for PageHold<'_> {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        self.r.cursors.set(self.r.cursors.get() + 1);
+        if self.alone {
+            self.r.shared.readers.page_idle_at(self.r.own());
+        }
+    }
+}
+
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
         // A cursor dropped before its end: counted out before the guard's
-        // drop ends its read (`Cursor::end`), with its rest ended first.
+        // drop ends its read (`Cursor::end`).
         if self.entered.is_some() {
-            self.rest = None;
             self.r.cursors.set(self.r.cursors.get() - 1);
         }
         CursorBufs::give(std::mem::take(&mut self.bufs));
@@ -2057,8 +2056,15 @@ impl<'a> Entered<'a> {
 
 /// How much deeper than a read one of the writer's own operations stands
 /// in `Reader::depth` (`Reader::enter_writer`): above any depth reads
-/// nested in callbacks reach.
-pub(super) const WRITER_OP: u32 = 1 << 16;
+/// nested in callbacks and cursors left standing reach (`CURSORS_MOST`).
+pub(super) const WRITER_OP: u32 = 1 << 28;
+
+/// The depth past which a handle is given no further cursor: cursors take
+/// no stack, and one forgotten takes nothing at all, so their number has no
+/// other bound under `WRITER_OP`. Under every mark, so that a cursor's
+/// making asks for a mark and for this in one compare
+/// (`Reader::cursor_made`).
+pub(super) const CURSORS_MOST: u32 = 1 << 27;
 
 /// The bit `Reader::depth` carries while the handle's caller has moved
 /// what its reads see from inside one of its operations
@@ -2069,18 +2075,14 @@ pub(super) const WRITER_OP: u32 = 1 << 16;
 /// nothing.
 pub(super) const MOVED: u32 = 1 << 30;
 
-/// The bit `Reader::depth` carries while an operation is in progress that
-/// began inside a cursor's rest, in a store under a cipher
-/// (`Reader::rests_broken`): as `MOVED`, so that the operation's end,
-/// however it is reached, finds the rest to give back.
+/// The bit `Reader::depth` carries while a cursor of the handle's stands,
+/// in a store under a cipher: as `MOVED`, so that every operation's start
+/// and end, however it is reached, finds what the slot is to say
+/// (`Reader::enter_marked`, `Reader::leave_marked`).
 pub(super) const RESTED: u32 = 1 << 29;
 
 /// The bits `Reader::depth` carries beside the depth.
 pub(super) const MARKS: u32 = MOVED | RESTED;
-
-/// The live table's log length, entries and watermark where a scan under
-/// `Isolation::Dirty` began (`Reader::since`).
-pub(super) type Begun = (usize, usize, u64);
 
 /// What a handle's reads see: the isolation, and under it the state, the
 /// bounds on the live table's log and entries, and the watermark, as
