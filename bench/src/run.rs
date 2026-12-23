@@ -3721,7 +3721,7 @@ impl<'a> Counting<'a> {
         if let (Some(at), true) = (self.cpu_at.take(), ops > 0 && cpu_is_of_ops(workload)) {
             let us = self
                 .cpu_in
-                .take()
+                .get()
                 .unwrap_or_else(|| Self::cpu_now().saturating_sub(at));
             self.cpu.push((
                 workload.to_string(),
@@ -10373,9 +10373,9 @@ mod tests {
         // cannot move it.
         let b = c.begin();
         c.spent(|| spin(1));
-        c.cpu_in.set(Some(300));
+        c.cpu_in.set(Some(1 << 40));
         c.spent(|| spin(1));
-        assert!(c.cpu_in.get() >= Some(1_300), "{:?}", c.cpu_in.get());
+        assert!(c.cpu_in.get() >= Some((1 << 40) + 1_000));
         c.cpu_in.set(Some(300));
         spin(40);
         c.end(b, "load", "", None, 100, 1.0);
