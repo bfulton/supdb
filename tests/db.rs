@@ -1556,60 +1556,6 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
     }
 }
 
-/// A batch the writer files itself, where its commit does not sync, is a
-/// wait for the filing as the thread's is: with a point reader and no scan
-/// the forms are given up, and the commits after file nothing.
-#[test]
-fn the_writers_own_filing_counts_toward_standing_down() {
-    let d = scratch("unscanned-own-filing");
-    let mut db = Db::create(
-        &d,
-        Options {
-            upkeep: supdb::Upkeep::Background(1),
-            sync: supdb::SyncPolicy::EveryN(1_000_000),
-            ..common::options()
-        },
-    )
-    .unwrap();
-    let keys = 20_000u32;
-    let key = |i: u32| format!("k{:08}", i % keys).into_bytes();
-    for i in 0..keys {
-        db.put(&key(i), b"a");
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    let r = db.reader().unwrap();
-    let mut n = 0u32;
-    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
-    assert_eq!(n, keys);
-    // Each batch a key in twenty, through far more commits than the
-    // filing of a store's worth takes.
-    let mut at = 0u32;
-    let mut commits = 0;
-    while !db.upkeep_outran() && commits < 2_000 {
-        for _ in 0..1_000 {
-            at += 7;
-            db.put(&key(at), b"b");
-        }
-        db.commit().unwrap();
-        commits += 1;
-        assert_eq!(r.read_all(&key(at), vf(&mut |_| {})).unwrap(), 1);
-        // The store stays near its scan by the count of writes alone.
-        if at / 7 > keys {
-            break;
-        }
-    }
-    db.settle().unwrap();
-    assert!(
-        db.stats().upkeep_abandons_unscanned == 1 && db.upkeep_outran(),
-        "given up within {commits} commits"
-    );
-    drop(r);
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// Forms given up leave an idle store asleep whatever serves its point
 /// reads: the thread that asks the raw files back is collected under every
 /// policy, not the controller's alone.

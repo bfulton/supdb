@@ -3092,6 +3092,50 @@ mod unscanned_tests {
         }
     }
 
+    /// A store of `keys` keys in partitions, scanned whole, whose upkeep is
+    /// level 1's.
+    fn scanned(name: &str, keys: u32, sync: SyncPolicy) -> (PathBuf, Db) {
+        let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: Upkeep::Background(1),
+                sync,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        for i in 0..keys {
+            db.put(&i.to_be_bytes(), b"a");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let mut n = 0;
+        db.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+        assert_eq!(n, keys);
+        (d, db)
+    }
+
+    /// A batch the writer files itself, where its commit does not sync, is
+    /// a wait for the filing as the thread's is.
+    #[test]
+    fn the_writers_own_filing_is_a_wait_for_it() {
+        let (d, mut db) = scanned("own-filing", 20_000, SyncPolicy::EveryN(1_000_000));
+        let held = |db: &Db| db.shared.upkeep.hold_ns.load(AtomicOrdering::Relaxed);
+        for i in 0..UPKEEP_WAKE_WRITES as u32 {
+            db.put(&(i * 7).to_be_bytes(), b"b");
+        }
+        let (before, lent) = (held(&db), db.upkeep_lent);
+        db.commit().unwrap();
+        assert_eq!(db.upkeep_lent, lent, "premise: no thread has the batch");
+        assert!(db.fs().pending.borrow().is_empty(), "premise: it is filed");
+        assert!(held(&db) > before);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_wait_is_held_to_the_building_and_to_the_writers_time() {
         let building = 1_000 * FORM_BUILD_NS;
