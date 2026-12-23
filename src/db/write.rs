@@ -509,7 +509,8 @@ impl Db {
         on_disk: &[String],
         listed: &[String],
     ) -> Result<()> {
-        let unnamed: Vec<&String> = on_disk.iter().filter(|n| !live.contains(n)).collect();
+        let named = Among::of(live);
+        let unnamed: Vec<&String> = on_disk.iter().filter(|n| !named.has(n)).collect();
         if unnamed.is_empty() {
             return Ok(());
         }
@@ -837,7 +838,7 @@ impl Db {
                 let Some(key) = key.filter(|k| !there && Db::name_takes(n, k)) else {
                     continue;
                 };
-                there = Blob::open(vault::map(dir.join(n))?)?.lookup(key).is_some();
+                there = Db::segment_holds(dir, n, key)?;
             }
             if there {
                 held.push((a, b, key.unwrap_or_default().to_vec()));
@@ -863,6 +864,30 @@ impl Db {
             }
         }
         Ok(held)
+    }
+
+    /// Whether segment `name` holds `key`, by the pieces of its key section
+    /// that the lookup reads, each checked: the store's own open of the
+    /// segment checks the rest, or does not, as `Options::key_check` has it.
+    fn segment_holds(dir: &Path, name: &str, key: &[u8]) -> Result<bool> {
+        let refused = |e: crate::Error| Seg::refused(dir, name, e.into());
+        let unchecked = crate::BlobOptions {
+            verify_index: false,
+            ..Default::default()
+        };
+        let mut blob = Blob::open_with(vault::map(dir.join(name))?, unchecked).map_err(refused)?;
+        let checks = blob
+            .check_as_read(crate::BlobOptions::default(), None)
+            .map_err(refused)?;
+        let found = blob.lookup(key).is_some();
+        match checks.and_then(|c| c.failed()) {
+            Some(p) => Err(Seg::refused(
+                dir,
+                name,
+                err(&format!("key index checksum mismatch in piece {p}")),
+            )),
+            None => Ok(found),
+        }
     }
 
     /// The run `id` an open recovered, made a piece where it lies and

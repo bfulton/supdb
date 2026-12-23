@@ -7202,8 +7202,8 @@ fn the_seal_leaves_ordinary_code_alone() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[cfg(test)]\nmod seal_green {\n    #[test]\n    fn a_local() {\n        let lent = [1u8];\n        assert_eq!(lent, [1u8], \"the bytes lent\");\n    }\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[cfg(test)]\nmod seal_green {\n    #[test]\n    fn a_local() {\n        let lent = [1u8];\n        assert_eq!(lent, [1u8], \"the bytes lent\");\n    }\n}\n",
         ),
     );
     green(
@@ -7211,8 +7211,8 @@ fn the_seal_leaves_ordinary_code_alone() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn others(n: usize) -> usize {\n    let lent = |k: usize| k + 1;\n    if !(lent(n) > 1) {\n        return 0;\n    }\n    let b = Others::base();\n    (0..lent(n)).count() + b\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn others(n: usize) -> usize {\n    let lent = |k: usize| k + 1;\n    if !(lent(n) > 1) {\n        return 0;\n    }\n    let b = Others::base();\n    (0..lent(n)).count() + b\n}\n",
         ),
     );
     // A listed signature grown by a parameter.
@@ -7477,8 +7477,8 @@ fn a_seals_token_made_another_way_fails() {
     r.red(
         &edit(
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging, b: crate::bytes::BaseAddressToken) -> *const u8 {\n    p.base_address(b)\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging, b: crate::bytes::BaseAddressToken) -> *const u8 {\n    p.base_address(b)\n}\n",
         ),
         &["src/db/pager.rs (addr)", "names `base_address`, a word of the seal, outside the sites that may"],
     );
@@ -7750,8 +7750,8 @@ fn a_seals_token_spelled_another_way_fails() {
         &seal_edit(
             &src,
             "src/db/pager.rs",
-            "use crate::bytes::Paging;\n",
-            "use crate::bytes::Paging;\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging) -> fn(&dyn crate::bytes::Paging, crate::bytes::BaseAddressToken) -> *const u8 {\n    let _ = p;\n    <dyn crate::bytes::Paging>::base_address\n}\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n",
+            "use crate::bytes::{pages_inside, pages_of, Paging};\n#[allow(dead_code)]\nfn addr(p: &dyn crate::bytes::Paging) -> fn(&dyn crate::bytes::Paging, crate::bytes::BaseAddressToken) -> *const u8 {\n    let _ = p;\n    <dyn crate::bytes::Paging>::base_address\n}\n",
         ),
         &["src/db/pager.rs (addr)", "names `base_address`"],
     );
