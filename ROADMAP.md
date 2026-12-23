@@ -803,9 +803,6 @@ Work on what holds the engine, not on the engine itself.
   the gate now refuses to judge, so it reads nothing below ten rows. Done when
   it replays the depth it is asked for, its self-test sees the gate's present
   answers, and [its counts](bench/EVIDENCE.md) are of the tree that prints them.
-- **The bounded hosted row's gate step answers with its pipe.** Its exit is
-  `tee`'s, so a worse row leaves `ooc-hosted.yml` green. Done when the step's
-  exit is the gate's.
 - **The ARM Linux runners' class names no CPU.** Their rows read `unknown`, so
   two kinds of machine share one class. Done when a row names the implementer
   and part `/proc/cpuinfo` prints, and the rows already committed keep their
@@ -889,9 +886,6 @@ Work on what holds the engine, not on the engine itself.
   a bisect of the branch against `283d193e` names the hunk, and placement
   cannot move a verdict, with one binary under two environments green and an
   added compare red.
-- **A cost bound written once a function.** `scripts/cost-hot.txt` names some
-  functions on several lines and the largest bound holds. Done when each is on
-  one line and a second is refused.
 - **An install ends where a refresh fails on a source it does not use.**
   `scripts/apt.sh` stops when any source refuses `apt-get update`, one its
   packages do not come from included. Done when it goes on where its own
