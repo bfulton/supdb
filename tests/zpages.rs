@@ -4961,7 +4961,7 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
             for p in &files {
                 common::written_back(p);
                 unmap_pages(p);
-                drop_pages(p);
+                evict(p);
             }
             let left = cached_of(&files);
             assert!(left < 256, "premise, {what}: {left} pages left");

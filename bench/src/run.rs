@@ -5378,6 +5378,14 @@ fn one_pass(
             plan.min_pass_secs,
         )?;
         counting.end(c1, workload, "", None, reads, read_s);
+        // This store's own: the counters above are the first store's.
+        for (name, n) in e.counters() {
+            match (workload, name) {
+                (MULTI_WORKLOAD, "fills") => counters.push(("multi_fills", n)),
+                (MULTI_WORKLOAD, "fill_ends") => counters.push(("multi_fill_ends", n)),
+                _ => {}
+            }
+        }
         *slot = Some(Multi {
             appends_s: values as f64 / append_s,
             reads_s: reads as f64 / read_s,

@@ -1401,10 +1401,13 @@ pub(super) struct Maint {
     /// Whether the controller leaves the store raw at the census by its
     /// last steps (`heads_left_raw`): what `z_heads_look` copies heads on.
     pub(super) z_leaves_raw: bool,
-    /// When the next look at the page cache's unused room is due, and the
-    /// process's major faults as the last one read them
-    /// (`Maint::fill_look`).
-    pub(super) fill_due: Option<std::time::Instant>,
+    /// The look at the page cache's unused room (`Maint::fill_look`):
+    /// whether the platform counts the cache against a limit, the looks to
+    /// put off, the looks in a row that found nothing read from the device,
+    /// and the process's major faults as the last one read them.
+    pub(super) fill_bounded: bool,
+    pub(super) fill_wait: u32,
+    pub(super) fill_still: u32,
     pub(super) fill_faults: u64,
     /// Whether the misfit the model last read is the block cache's own
     /// bytes (`z_misfit_is_the_caches`): with no point read near, the

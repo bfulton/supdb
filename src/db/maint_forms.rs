@@ -39,6 +39,10 @@ impl AskRoom {
     }
 }
 
+/// The steps a fill's look is put off by, a second of the controller's
+/// (`Maint::fill_look`).
+const FILL_WAIT: u32 = 10;
+
 /// The form file `s`'s point reads are answered from, where one serves it.
 fn fill_form(s: &Seg, raw_gate: bool) -> Option<&zfile::ZFile> {
     s.z.get().filter(|_| s.level > 0 && !raw_gate)
@@ -362,18 +366,27 @@ impl Maint {
     /// phase of point reads too (`ADVICE_FILL`); once the room is gone they
     /// are advised for reads far apart, and the form files, whose reads are
     /// points whatever the phase, with them. Under `ReadAdvice::Adaptive` alone.
+    ///
+    /// Taken at the controller's step, or at the once-a-second look where
+    /// there is no controller, and only where the platform counts the page
+    /// cache against a limit (`fill_bounded`): elsewhere no room is known
+    /// to stand unused, and the advice is as it was.
+    #[inline]
     pub(super) fn fill_look(&mut self) {
-        let now = std::time::Instant::now();
-        if self.opts.read_advice != ReadAdvice::Adaptive || self.fill_due.is_some_and(|t| now < t) {
-            return;
+        if self.fill_bounded {
+            self.fill_look_due();
         }
-        self.fill_look_due(now);
     }
 
     #[cold]
     #[inline(never)]
-    fn fill_look_due(&mut self, now: std::time::Instant) {
-        self.fill_due = Some(now + zselect::CENSUS_INTERVAL);
+    fn fill_look_due(&mut self) {
+        // Looks put off: after one that found nothing to begin, and while
+        // nothing is read from the device.
+        if self.fill_wait > 0 {
+            self.fill_wait -= 1;
+            return;
+        }
         let inject = self.opts.inject().filter(|i| i.budget().is_some()).cloned();
         let faults = match &inject {
             Some(i) => i.faults(),
@@ -381,8 +394,13 @@ impl Maint {
         };
         let Some(faults) = faults else { return };
         if std::mem::replace(&mut self.fill_faults, faults) == faults {
+            self.fill_still = self.fill_still.saturating_add(1);
+            if self.fill_still > FILL_WAIT {
+                self.fill_wait = if self.z_auto { FILL_WAIT } else { 0 };
+            }
             return;
         }
+        self.fill_still = 0;
         let filling = self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL != 0;
         // The room, and the most of the store the cache can be holding.
         let (room, most) = match &inject {
@@ -435,11 +453,10 @@ impl Maint {
                 return;
             }
         }
-        self.fill_due = Some(now + zselect::S1_PERIOD);
+        self.fill_wait = if self.z_auto { FILL_WAIT } else { 0 };
     }
 
     pub(super) fn z_step(&mut self) {
-        self.fill_look();
         self.z_heads_look();
         if self.z_auto {
             self.z_tick();
@@ -2420,6 +2437,7 @@ impl Maint {
             return;
         }
         self.z_last_step = Some(now);
+        self.fill_look();
         self.z_rewarm_look(now);
         self.z_land_look(now);
         self.z_redrop_look();
@@ -4660,7 +4678,18 @@ impl Maint {
                     acc.saturating_add(h).saturating_add(r)
                 })
         };
-        let short = self.z_budget().is_some_and(|budget| raw > budget);
+        let (budget, slack) = match self.opts.inject().filter(|i| i.budget().is_some()) {
+            Some(i) => (i.budget(), i.slack()),
+            None => {
+                let b = self.opts.platform_budget(zfile::Usage::Left);
+                (b.map(|b| b.budget), b.and_then(|b| b.slack()))
+            }
+        };
+        self.fill_bounded = slack.is_some() && self.opts.read_advice == ReadAdvice::Adaptive;
+        if !self.z_auto {
+            self.fill_look();
+        }
+        let short = budget.is_some_and(|budget| raw > budget);
         // The thread before the word, so that a handle that reads the
         // store short and asks for a trim finds a thread to ask.
         if short && self.opts.forms_fit_when_short {
