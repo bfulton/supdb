@@ -37,7 +37,7 @@ and what they get from it. A store or an input that shows it is best.
 | | someone who reads the files | someone who changes them |
 |---|---|---|
 | a store in the clear | reads everything | is caught where the change is an accident, not where the checksums were made again |
-| under the kernel's key | sees sizes, times and how many files there are; between two looks at the device, which blocks changed. Reads everything while the kernel holds the key | is not caught: the kernel's encryption authenticates nothing |
+| under the kernel's key | sees sizes, times and how many files there are; between two looks at the device, which blocks changed. Reads everything while the kernel holds the key | as in the clear: the kernel's encryption authenticates nothing |
 | under a cipher | sees sizes, times and how many files there are, the size of each commit, the store's id and the key's | is refused where the byte is decrypted; at the log's end, and with no mark, a cut is read as a torn write |
 | an encrypted segment | sees its length and its key's id | is refused; an older envelope of the same name is not |
 
@@ -46,8 +46,8 @@ and what they get from it. A store or an input that shows it is best.
 - **In the clear:** a CRC-32C over the key index of each segment, at the open;
   over each data block, at the first read that reaches it after an open and not
   each time the kernel reads its page in again; over each page of a form file;
-  and over the log and the manifest. `KeyCheck::Never`
-  leaves out the first and `SegmentOptions::checksums` off the second.
+  and over the log and the manifest. `KeyCheck::Never` leaves out the first and
+  `SegmentOptions::checksums` off the second.
 - **Under a cipher:** a tag over every chunk of every file, checked where the
   chunk is decrypted, before anything reads it.
 - **In the browser:** the same checksums, and the tags of an encrypted object at
