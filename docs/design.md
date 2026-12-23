@@ -286,8 +286,11 @@ partitions by rename. This is **promotion**. A piece holding a key whose
 last write is a delete is not promoted, since every record of a partition
 holds a value.
 
-Neighbouring empty partitions become one by rename, small ones by a merge
-(`Maint::join_ranges`).
+A partition whose every key was deleted gives its range to a neighbour by
+rename, and neighbours under an eighth of the smaller of `seal_bytes` and
+`partition_bytes` are merged into one (`Maint::join_ranges`). So a flushed
+store has no empty partition beside another, and at most sixteen that small
+between two that are larger.
 
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
 A read starts at the newest source with a tombstone for its key. A merge

@@ -1374,6 +1374,16 @@ impl Db {
         )
     }
 
+    /// Partitions that held no key and gave their range to a neighbour, or
+    /// to one another (`Maint::fold_ranges`), since the open; for a test
+    /// that asserts the arm was reached or was not.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn ranges_given(&self) -> u64 {
+        let c = &self.shared.seal_counts;
+        c.ranges_given.load(AtomicOrdering::Relaxed)
+    }
+
     /// A test's: how many of the words kept for the stride files a build
     /// of this process left on disk (`Shared::z_left_seals`) name a live
     /// partition's form file -- each such partition's until the attach that

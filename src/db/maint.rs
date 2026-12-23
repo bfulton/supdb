@@ -3283,6 +3283,7 @@ impl Maint {
         let counts = &self.shared.seal_counts;
         SealCounts::add(&counts.promoted, counted.0);
         SealCounts::add(&counts.promoted_open, counted.1);
+        SealCounts::add(&counts.ranges_given, gone.len() as u64);
         let empty: Vec<String> = gone.iter().map(|&i| self.segs()[i].name.clone()).collect();
         self.publish_segs(segs);
         self.publish()?;
@@ -3308,7 +3309,7 @@ impl Maint {
     }
 
     /// `old` linked under `new` in the store's directory.
-    fn link_name(&self, old: &str, new: &str) -> Result<()> {
+    pub(super) fn link_name(&self, old: &str, new: &str) -> Result<()> {
         #[cfg(test)]
         {
             let (refused, asked) = &self.shared.refuse_links;
@@ -3318,6 +3319,28 @@ impl Maint {
                 return Err(std::io::Error::from_raw_os_error(code));
             }
         }
+        match vault::hard_link(self.dir.join(old), self.dir.join(new)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.link_over_former(old, new, e)
+            }
+            r => r,
+        }
+    }
+
+    /// `link_name` where a file stands at `new`: a name no live segment
+    /// has is one `old`'s segment had before and whose unlink failed, since
+    /// a name says its segment's id (`Maint::fold_ranges` gives a partition
+    /// back a range it had). That name is removed and the link made. Left
+    /// standing it refused the same step at every flush.
+    #[cold]
+    #[inline(never)]
+    fn link_over_former(&self, old: &str, new: &str, e: std::io::Error) -> Result<()> {
+        let live =
+            |s: &std::sync::Arc<Seg>| s.name == new || vault::one_name(&self.dir, &s.name, new);
+        if self.segs().iter().any(live) {
+            return Err(e);
+        }
+        vault::remove_file(self.dir.join(new))?;
         vault::hard_link(self.dir.join(old), self.dir.join(new))
     }
 

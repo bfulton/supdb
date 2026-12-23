@@ -161,6 +161,7 @@ Db::release_seal_landing_after	-	a test seam or a counter: reads or sets the sto
 Db::release_seal_landing_once_taken	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::release_seal_durable_after	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::promotions	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::ranges_given	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::zpage_left_seals	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::zpage_left_seals_held	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::zpage_leave_seals	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

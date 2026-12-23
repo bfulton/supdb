@@ -2124,6 +2124,9 @@ pub(super) struct SealCounts {
     /// closed, promoted on their keys; for a test that asserts the arm.
     pub(super) promoted: AtomicU64,
     pub(super) promoted_open: AtomicU64,
+    /// Partitions that held no key and gave their range to a neighbour
+    /// (`Maint::fold_ranges`).
+    pub(super) ranges_given: AtomicU64,
     /// Seals a commit under the threshold started because no seal was
     /// writing (`Options::seal_idle`).
     pub(super) idle_seals: AtomicU64,

@@ -1121,14 +1121,209 @@ fn an_ordered_load_of_whole_tables_is_joined_by_no_merge() {
         db.flush().unwrap();
     }
     assert_eq!((db.seal_waits().merges, db.levels()), (0, (16, 0)));
+    assert_eq!(db.ranges_given(), 0);
     hold_to(&db, &keys);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The partitions of a flushed store whose every key and value are 116
+/// bytes held to its live bytes, where `small` is the share under which
+/// neighbours are joined (`Maint::join_ranges`): none empty but the only
+/// one, and at most sixteen under the share between two that are not.
+fn hold_partitions(what: &str, db: &Db, small: u64) {
+    let parts = db.partition_ranges();
+    let bytes: Vec<u64> = parts.iter().map(|p| p.keys as u64 * 116).collect();
+    let empty = bytes.iter().filter(|b| **b == 0).count();
+    assert!(
+        empty == 0 || parts.len() == 1,
+        "{what}: {empty} of {} partitions hold no key",
+        parts.len()
+    );
+    let run = bytes
+        .split(|b| *b >= small)
+        .map(<[u64]>::len)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        run <= 16,
+        "{what}: {run} small partitions beside one another"
+    );
+    let whole = bytes.iter().filter(|b| **b >= small).count() as u64;
+    assert!(whole * small <= bytes.iter().sum(), "{what}: {bytes:?}");
+}
+
+/// Whatever pattern the deletes take, a flushed store's partitions are held
+/// to its live bytes: a window over ascending keys, with every key behind
+/// it deleted, all but one in a thousand and all but one in six; every
+/// other stretch of the keys; and nine keys in ten drawn at random.
+#[test]
+fn a_flushed_stores_partitions_are_held_to_its_live_bytes() {
+    const SHARE: u64 = (64 << 10) / 8;
+    let key = |i: u32| format!("{i:016}").into_bytes();
+    let value = [b'v'; 100];
+    let mut held = 0;
+    for (what, turns, step, gone) in [
+        (
+            "a window",
+            12u32,
+            1500u32,
+            (|_, _| true) as fn(u32, u32) -> bool,
+        ),
+        ("a window, one in a thousand left", 12, 1500, |i, _| {
+            i % 1000 != 0
+        }),
+        ("a window, one in six left", 12, 1500, |i, _| i % 6 != 0),
+        ("every other stretch", 1, 18_000, |i, _| (i / 1500) % 2 == 1),
+        ("nine in ten", 1, 18_000, |_, r| r % 10 != 0),
+    ] {
+        let d = scratch("held-to-live");
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(64 << 10),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let live = 4500;
+        let mut keys = std::collections::BTreeSet::new();
+        let mut draw = 7u32;
+        let mut most = 0;
+        for i in 0..live.max(step) {
+            db.append(&key(i), &value);
+            keys.insert(i);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        for t in 0..turns {
+            for i in t * step..(t + 1) * step {
+                if turns > 1 {
+                    db.append(&key(live + i), &value);
+                    keys.insert(live + i);
+                }
+                draw = draw.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if gone(i, draw >> 16) {
+                    db.delete(&key(i));
+                    keys.remove(&i);
+                }
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            hold_partitions(what, &db, SHARE);
+            most = most.max(db.partition_ranges().len());
+        }
+        held += most;
+        let keys: Vec<Vec<u8>> = keys.into_iter().map(key).collect();
+        hold_to(&db, &keys);
+        drop(db);
+        let db = Db::open(&d, common::options()).unwrap();
+        hold_to(&db, &keys);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(held > 20, "premise: the stores held partitions: {held}");
+}
+
+/// What stands over the partitions as an empty one's range is given away
+/// reads what it read: a snapshot of before the deletes, a cursor in the
+/// middle of the range, a handle, and a checkpoint made after it, opened
+/// by itself; and a key written into the range is read from it.
+#[test]
+fn a_range_given_to_a_neighbour_moves_nothing_a_reader_holds() {
+    for middle in [true, false] {
+        let d = scratch("fold-readers");
+        let copy = d.with_extension("copy");
+        let _ = std::fs::remove_dir_all(&copy);
+        let opts = || Options {
+            seal_bytes: 32 << 10,
+            partition_bytes: Some(32 << 10),
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts()).unwrap();
+        let keys: Vec<Vec<u8>> = (0..6000u32)
+            .map(|k| format!("key-{k:05}").into_bytes())
+            .collect();
+        for k in &keys {
+            db.append(k, b"0");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let fences = partition_fences(&d);
+        let n = fences.len();
+        assert!(n >= 6, "premise: {n} partitions");
+        // Two ranges in the middle, which go up, or the last two, which
+        // have none above and go down.
+        let (a, b) = if middle { (2, 4) } else { (n - 2, n) };
+        let lo = fences[a].0.clone();
+        let hi = fences.get(b).map(|f| f.0.clone());
+        let gone = |k: &Vec<u8>| *k >= lo && hi.as_ref().is_none_or(|h| k < h);
+        let r = db.reader().unwrap();
+        let before = db.reader().unwrap();
+        before.snapshot();
+        let mut from = lo.clone();
+        from.extend(b"!");
+        let walks = db.reader().unwrap();
+        let mut cursor = walks.cursor(&from, usize::MAX);
+        let first = cursor.next_value().unwrap().map(|(k, _)| k.to_vec());
+        assert_eq!(first.as_ref(), keys.iter().find(|k| **k >= from), "premise");
+        for k in keys.iter().filter(|k| gone(k)) {
+            db.delete(k);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let now = partition_fences(&d);
+        assert_eq!(now.len(), n - 2, "middle {middle}: {now:?}");
+        let wide = if middle {
+            (fences[2].0.clone(), fences[4].1.clone())
+        } else {
+            (fences[n - 3].0.clone(), None)
+        };
+        assert!(now.contains(&wide), "middle {middle}: {now:?}");
+        let mut seen = Vec::new();
+        before
+            .scan(b"", usize::MAX, kv(&mut |k, _| seen.push(k.to_vec())))
+            .unwrap();
+        assert!(seen == keys, "the snapshot: {} keys", seen.len());
+        let mut rest = 1;
+        while cursor.next_value().unwrap().is_some() {
+            rest += 1;
+        }
+        let over = keys.iter().filter(|k| **k >= from).count();
+        assert_eq!(rest, over, "the cursor");
+        drop(cursor);
+        drop(walks);
+        drop(before);
+        let left: Vec<Vec<u8>> = keys.iter().filter(|k| !gone(k)).cloned().collect();
+        hold_to(&db, &left);
+        let mut seen = Vec::new();
+        r.scan(b"", usize::MAX, kv(&mut |k, _| seen.push(k.to_vec())))
+            .unwrap();
+        assert!(seen == left, "the handle: {} keys", seen.len());
+        db.checkpoint(&copy).unwrap();
+        db.append(&from, b"0");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let mut with = left.clone();
+        with.push(from);
+        with.sort();
+        hold_to(&db, &with);
+        drop(r);
+        drop(db);
+        for (at, want) in [(&copy, &left), (&d, &with)] {
+            let db = Db::open(at, opts()).unwrap();
+            hold_to(&db, want);
+            drop(db);
+            let _ = std::fs::remove_dir_all(at);
+        }
+    }
+}
+
 /// Empty partitions are made one only where no piece lies over them, which
 /// a fence taken away would leave aligned to none: with a piece over the
-/// middle of five, the two on either side of it are joined and it is not.
+/// middle of five, the two below it are joined, the two above it go to the
+/// partition above them, and it stays.
 #[test]
 fn an_empty_partition_under_a_piece_is_not_joined() {
     let d = scratch("join-under-piece");
@@ -1168,8 +1363,9 @@ fn an_empty_partition_under_a_piece_is_not_joined() {
     db.seal().unwrap();
     wait_past("the seal's plan", plans, || db.seal_waits().plans);
     let now = partition_fences(&d);
-    assert_eq!(now.len(), fences.len() - 2);
+    assert_eq!(now.len(), fences.len() - 3);
     assert_eq!(now[1], fences[2], "the range under the piece");
+    assert_eq!(now[2], (fences[3].0.clone(), fences[5].1.clone()));
     assert_eq!(pieces_of(&d, &now, 1), 1, "the piece is aligned");
     let mut keys: Vec<_> = keys.into_iter().filter(|k| k >= end).collect();
     keys.push(k);

@@ -381,9 +381,10 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub promote: bool,
-    /// Whether neighbouring partitions that are small or empty are made one
-    /// (`Maint::join_ranges`). False leaves each as the promotion or the
-    /// merge that made it did, for a test that needs one to stand.
+    /// Whether small neighbouring partitions are made one, and an empty one
+    /// gives its range to a neighbour (`Maint::join_ranges`). False leaves
+    /// each as the promotion or the merge that made it did, for a test that
+    /// needs one to stand.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub join_partitions: bool,

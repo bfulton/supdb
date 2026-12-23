@@ -3348,7 +3348,6 @@ fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// `d` made to hold exactly `files`, each synced and the names with them:
 /// what the layer takes as on the device.
-#[cfg(feature = "cipher")]
 fn lay(d: &Path, files: &[(String, Vec<u8>)]) {
     use std::io::Write;
     for e in std::fs::read_dir(d).unwrap().flatten() {
@@ -3471,6 +3470,122 @@ fn closed_store(name: &str, opts: &Options, n: usize) -> (PathBuf, Vec<(String, 
     drop(db);
     let files = files_of(&d);
     (d, files)
+}
+
+/// A range the deletes emptied given to the partition above it, or, where
+/// it is the last, to the one below, cut before every step from the open
+/// before the delete: whatever the cut, the store opens with the keys it
+/// had or, once the delete's commit returned, without the deleted ones,
+/// takes a commit and a flush, and then has no empty partition. In a store
+/// of files, cuts are taken before the new name's link, the slot's write
+/// that names it and the old name's removal.
+#[test]
+fn every_step_of_a_range_given_to_a_neighbour_holds_the_store() {
+    let plain = [("files", base()), ("one", one(base()))];
+    let coded = ciphered([("enc-files", base()), ("enc-one", one(base()))]);
+    for (arm, opts) in plain.into_iter().chain(coded) {
+        for last in [false, true] {
+            // Each part of the store one table and one partition.
+            let opts = Options {
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(64 << 10),
+                ..opts.clone()
+            };
+            given_ranges_cuts(&format!("give-{arm}-{last}"), &opts, last);
+        }
+    }
+}
+
+fn given_ranges_cuts(name: &str, opts: &Options, last: bool) {
+    const N: usize = 600;
+    let key = |i: usize| format!("key-{i:05}").into_bytes();
+    let gone = if last { 400..N } else { 200..400 };
+    let d = scratch(name);
+    let found = {
+        let off = Options {
+            join_partitions: false,
+            ..opts.clone()
+        };
+        let mut db = Db::create(&d, off).unwrap();
+        for part in 0..3 {
+            for i in part * 200..(part + 1) * 200 {
+                db.append(&key(i), b"value");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (3, 0), "{name}: premise");
+        drop(db);
+        files_of(&d)
+    };
+    let s = cutfs::watch(&[&d]);
+    // Whether the delete's commit returned before the cut.
+    let run = |s: &cutfs::Session| -> bool {
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        for i in gone.clone() {
+            db.delete(&key(i));
+        }
+        db.commit().unwrap();
+        let acked = !s.taken();
+        db.flush().unwrap();
+        let parts = db.partition_ranges();
+        assert_eq!(parts.len(), 2, "{name}: premise: the range was given");
+        s.cut_now();
+        drop(db);
+        acked
+    };
+    lay(&d, &found);
+    s.restore(Mode::Drop);
+    let before = s.steps();
+    run(&s);
+    let total = s.steps() - before;
+    assert!(total > 10, "{name}: {total} steps");
+    let mut cuts = Vec::new();
+    for at in 1..=total + 1 {
+        for mode in [Mode::Drop, Mode::Tear(at * 131)] {
+            s.restore(Mode::Drop);
+            lay(&d, &found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            let acked = run(&s);
+            let cut = s.cut_step();
+            s.restore(mode);
+            let what = format!("{name}: cut before step {at} ({cut:?}), {mode:?}");
+            cuts.extend(cut.map(|c| c.1));
+            let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let held = |db: &Db| -> Vec<usize> {
+                (0..N)
+                    .filter(|&i| !read_vec(db, &key(i)).is_empty())
+                    .collect()
+            };
+            let all: Vec<usize> = (0..N).collect();
+            let without: Vec<usize> = all.iter().copied().filter(|i| !gone.contains(i)).collect();
+            let got = held(&db);
+            assert!(
+                got == without || (!acked && got == all),
+                "{what}: {} keys, the delete acknowledged {acked}",
+                got.len()
+            );
+            db.append(b"key-99999", b"after");
+            db.commit().unwrap();
+            db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(held(&db), got, "{what}: after a flush");
+            let empty = db.partition_ranges().iter().filter(|p| p.keys == 0).count();
+            assert_eq!(empty, 0, "{what}");
+            drop(db);
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    eprintln!("{name}: {total} steps");
+    if !opts.one_file && name.starts_with("give-files") {
+        for call in ["link", "write", "unlink"] {
+            assert!(
+                cuts.iter().any(|c| c.contains(call)),
+                "{name}: no cut before a {call}: {cuts:?}"
+            );
+        }
+    }
 }
 
 /// A store whose marker is of v0.1.0's layout has it written anew at its

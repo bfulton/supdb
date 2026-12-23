@@ -21,6 +21,11 @@ const JOIN_SMALL: u64 = 8;
 /// for each such step from its first partition to a small one's bound.
 const JOIN_FAN: u64 = 4;
 
+/// The most small partitions left side by side whatever their sizes: a run
+/// of more is joined though no stretch of it holds `JOIN_FAN` times its
+/// largest, so that the count has a bound no sizes escape.
+const JOIN_RUN_MOST: usize = 16;
+
 /// Ranges that lie side by side, in key order, as the one they make.
 fn joined(fences: Vec<Fence>) -> Vec<Fence> {
     debug_assert!(fences.windows(2).all(|w| w[0].1.as_ref() == Some(&w[1].0)));
@@ -32,10 +37,19 @@ fn joined(fences: Vec<Fence>) -> Vec<Fence> {
 
 /// The run of neighbours a join takes of `sizes`, the partitions' bytes in
 /// key order, `None` for one that may not be joined: the longest whose sum
-/// is `JOIN_FAN` times its largest and no more than `cap`.
+/// is `JOIN_FAN` times its largest and no more than `cap`. Where there is
+/// none, the longest under `cap` of a run of more than `JOIN_RUN_MOST`.
 fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
     let mut best: Option<std::ops::Range<usize>> = None;
+    let mut long: Option<std::ops::Range<usize>> = None;
+    // Where the run of neighbours that `i` is in ends, and whether it is
+    // a long one.
+    let (mut end, mut many) = (0, false);
     for i in 0..sizes.len() {
+        if i >= end {
+            let n = sizes[i..].iter().take_while(|s| s.is_some()).count();
+            (end, many) = (i + n, n > JOIN_RUN_MOST);
+        }
         let (mut sum, mut most) = (0u64, 0u64);
         for (j, s) in sizes.iter().enumerate().skip(i) {
             let Some(s) = s else {
@@ -46,6 +60,9 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
             if sum > cap {
                 break;
             }
+            if many && j > i && j + 1 - i > long.as_ref().map_or(0, ExactSizeIterator::len) {
+                long = Some(i..j + 1);
+            }
             if j > i
                 && sum >= JOIN_FAN * most
                 && j + 1 - i > best.as_ref().map_or(0, ExactSizeIterator::len)
@@ -54,21 +71,71 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
             }
         }
     }
-    best
+    best.or(long)
+}
+
+/// A partition as the folding of empty ranges reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fold {
+    /// It holds no key, and may be retired.
+    Empty,
+    /// It holds keys, and may take a neighbour's range.
+    Takes,
+    /// It stays as it is.
+    Stays,
+}
+
+/// Which partitions take which ranges so that no empty one that may go
+/// stands beside one that may take its range: each taker with the first
+/// and the last partition of the ranges it then holds, in key order, and
+/// the partitions that go.
+///
+/// A run of empty ones goes to the partition above it, whose lower fence
+/// moves down: no promotion moves one up, so the name it takes is none it
+/// had. Where that one stays it goes to the one below, and where both do
+/// the run is made one.
+fn fold_empty(parts: &[Fold]) -> (Vec<(usize, usize, usize)>, Vec<usize>) {
+    let mut takes: Vec<(usize, usize, usize)> = Vec::new();
+    let mut gone = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let end = i + parts[i..].iter().take_while(|p| **p == Fold::Empty).count();
+        if end == i {
+            i += 1;
+            continue;
+        }
+        if parts.get(end) == Some(&Fold::Takes) {
+            takes.push((end, i, end));
+            gone.extend(i..end);
+        } else if i > 0 && parts[i - 1] == Fold::Takes {
+            match takes.last_mut() {
+                // It took the run below it too.
+                Some(t) if t.0 == i - 1 => t.2 = end - 1,
+                _ => takes.push((i - 1, i - 1, end - 1)),
+            }
+            gone.extend(i..end);
+        } else if end - i > 1 {
+            takes.push((i, i, end - 1));
+            gone.extend(i + 1..end);
+        }
+        i = end;
+    }
+    (takes, gone)
 }
 
 impl Maint {
-    /// One step towards no more partitions than the store's bytes call for,
+    /// Steps towards no more partitions than the store's bytes call for,
     /// and whether one was taken. A promotion makes a partition of every
     /// piece above the last, however small, and a merge writes one for a
     /// range it left no key, so a store appended to and flushed in small
     /// batches, or a queue, gained a partition, two files and two mappings
     /// a flush for its whole life.
     ///
-    /// Neighbours that hold no key are made one by a rename, and small
-    /// ones merged into one (`join_run`). Taken only where no seal or merge
-    /// is in flight and no piece lies over them, since a piece cut at a
-    /// fence a join takes away is aligned to no partition.
+    /// A partition that holds no key gives its range to a neighbour by a
+    /// rename (`fold_empty`), and small ones are merged into one
+    /// (`join_run`). Taken only where no seal or merge is in flight and no
+    /// piece lies over a partition taken, since a piece cut at a fence a
+    /// join takes away is aligned to no partition.
     #[inline(never)]
     pub(super) fn join_ranges(&mut self) -> Result<bool> {
         if !(self.opts.join_partitions() && self.opts.compact() && self.opts.promote())
@@ -78,6 +145,9 @@ impl Maint {
         {
             return Ok(false);
         }
+        // Empty ones that no link can fold are merged below, as the small
+        // ones are.
+        let folded = self.fold_ranges()?;
         let out = self.names_kept_out();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
@@ -88,45 +158,62 @@ impl Maint {
             .iter()
             .map(|p| {
                 let bytes = if p.blob.keys() == 0 { 0 } else { p.data.max(1) };
-                let free = || {
-                    !segs[np..]
-                        .iter()
-                        .any(|s| fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
-                };
-                (bytes < small && !p.bare && !out.contains(&p.name) && free()).then_some(bytes)
+                (bytes < small && self.may_join(p, &out)).then_some(bytes)
             })
             .collect();
-        if !sizes.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
-            return Ok(false);
-        }
-        let mut renames: Vec<(usize, Fence)> = Vec::new();
-        let mut gone: Vec<usize> = Vec::new();
-        let mut i = 0;
-        while i < np {
-            let n = sizes[i..].iter().take_while(|s| **s == Some(0)).count();
-            if n > 1 {
-                renames.push((i, (segs[i].lo.clone(), segs[i + n - 1].hi.clone())));
-                gone.extend(i + 1..i + n);
-            }
-            i += n.max(1);
-        }
-        if !gone.is_empty() {
-            match self.promote(renames, &gone, (0, 0))? {
-                Promotion::Made => return Ok(true),
-                Promotion::Left => return Ok(false),
-                // Merged below, as the small ones are.
-                Promotion::NoLinks => {}
-            }
-        }
         let Some(run) = join_run(&sizes, pb as u64 / 2) else {
-            return Ok(false);
+            return Ok(folded);
         };
         let fences = self.segs()[run]
             .iter()
             .map(|s| (s.lo.clone(), s.hi.clone()))
             .collect();
         self.start_compact(Some(fences), true)?;
-        Ok(!self.compacting.is_empty())
+        Ok(folded || !self.compacting.is_empty())
+    }
+
+    /// Whether the partition `p` may be given another range, or merged for
+    /// its size: no piece lies over it, and no failed step keeps it out.
+    fn may_join(&self, p: &Seg, out: &std::collections::HashSet<String>) -> bool {
+        !out.contains(&p.name)
+            && !self
+                .segs()
+                .iter()
+                .any(|s| s.level == 0 && fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
+    }
+
+    /// The ranges that hold no key given to neighbours (`fold_empty`), and
+    /// whether any was.
+    fn fold_ranges(&mut self) -> Result<bool> {
+        let out = self.names_kept_out();
+        let segs = self.segs();
+        let np = segs.partition_point(|s| s.level > 0);
+        let empty = |i: usize| segs[..np].get(i).is_some_and(|p| p.blob.keys() == 0);
+        if np < 2 || !(0..np).any(empty) {
+            return Ok(false);
+        }
+        let parts: Vec<Fold> = (0..np)
+            .map(|i| {
+                let beside = empty(i) || empty(i + 1) || (i > 0 && empty(i - 1));
+                match empty(i) {
+                    _ if !(beside && self.may_join(&segs[i], &out)) => Fold::Stays,
+                    true => Fold::Empty,
+                    false => Fold::Takes,
+                }
+            })
+            .collect();
+        let (takes, gone) = fold_empty(&parts);
+        if gone.is_empty() {
+            return Ok(false);
+        }
+        let renames = takes
+            .into_iter()
+            .map(|(i, a, b)| (i, (segs[a].lo.clone(), segs[b].hi.clone())))
+            .collect();
+        Ok(matches!(
+            self.promote(renames, &gone, (0, 0))?,
+            Promotion::Made
+        ))
     }
 
     /// The next run's file made, where the writer has reserved its id and
@@ -1179,5 +1266,82 @@ mod join_runs {
         }
         assert!(most <= 24, "{most} partitions");
         assert!(written <= 7 * 10_000, "{written} written");
+    }
+
+    /// Sizes no stretch of which holds four times its largest are left at
+    /// sixteen and joined at seventeen, as far as the cap lets one join go,
+    /// and a partition that may not be joined ends the count.
+    #[test]
+    fn a_run_past_sixteen_is_joined_whatever_its_sizes() {
+        // 1 3 1 9 1 3 1 27 ...: the power of three in `i`.
+        let sizes = |n: u64| -> Vec<Option<u64>> {
+            let three = |i: u64| 3u64.pow(i.trailing_zeros());
+            (1..=n).map(|i| Some(three(i))).collect()
+        };
+        assert_eq!(join_run(&sizes(16), u64::MAX), None);
+        assert_eq!(join_run(&sizes(17), u64::MAX), Some(0..17));
+        assert_eq!(join_run(&sizes(17), 80), Some(0..15));
+        let mut parted = sizes(31);
+        parted[15] = None;
+        assert_eq!(join_run(&parted, u64::MAX), None);
+        let mut beside = sizes(20);
+        beside.insert(0, None);
+        beside.insert(0, Some(1));
+        assert_eq!(join_run(&beside, u64::MAX), Some(2..22));
+    }
+
+    /// Every row of up to eight partitions: what is left covers the ranges
+    /// there were with no gap and no overlap, only empty partitions go, one
+    /// that stays keeps its range, and no empty one that may go is left
+    /// beside one that may take its range, or beside another such.
+    #[test]
+    fn empty_ranges_go_to_a_neighbour_and_the_rest_still_tile() {
+        let mut folded = 0;
+        for n in 1..=8usize {
+            for code in 0..3usize.pow(n as u32) {
+                let parts: Vec<Fold> = (0..n)
+                    .map(|i| {
+                        [Fold::Empty, Fold::Takes, Fold::Stays][code / 3usize.pow(i as u32) % 3]
+                    })
+                    .collect();
+                let (takes, gone) = fold_empty(&parts);
+                folded += usize::from(!gone.is_empty());
+                assert_eq!(takes.is_empty(), gone.is_empty(), "{parts:?}");
+                assert!(gone.windows(2).all(|w| w[0] < w[1]), "{parts:?}");
+                assert!(gone.iter().all(|&g| parts[g] == Fold::Empty), "{parts:?}");
+                let mut next = 0;
+                let mut left = Vec::new();
+                for i in (0..n).filter(|i| !gone.contains(i)) {
+                    let mut of = takes.iter().filter(|t| t.0 == i);
+                    let &(_, a, b) = of.next().unwrap_or(&(i, i, i));
+                    assert!(of.next().is_none(), "{parts:?}: {i} takes twice");
+                    assert!((a, b) == (i, i) || parts[i] != Fold::Stays, "{parts:?}");
+                    assert_eq!(a, next, "{parts:?}: a gap or an overlap below {i}");
+                    assert!(b >= i, "{parts:?}");
+                    next = b + 1;
+                    left.push(parts[i]);
+                }
+                assert_eq!(next, n, "{parts:?}");
+                assert!(
+                    !left
+                        .windows(2)
+                        .any(|w| w.contains(&Fold::Empty) && !w.contains(&Fold::Stays)),
+                    "{parts:?} left {left:?}"
+                );
+            }
+        }
+        assert!(folded > 5_000, "{folded}");
+    }
+
+    /// A run of empty ranges goes up, and down only where the partition
+    /// above it stays or there is none.
+    #[test]
+    fn empty_ranges_go_to_the_partition_above() {
+        use Fold::{Empty as E, Stays as S, Takes as T};
+        assert_eq!(fold_empty(&[T, E, E, T]), (vec![(3, 1, 3)], vec![1, 2]));
+        assert_eq!(fold_empty(&[T, E, S, E]), (vec![(0, 0, 1)], vec![1]));
+        assert_eq!(fold_empty(&[E, T, E]), (vec![(1, 0, 2)], vec![0, 2]));
+        assert_eq!(fold_empty(&[S, E, E, S]), (vec![(1, 1, 2)], vec![2]));
+        assert_eq!(fold_empty(&[E]), (vec![], vec![]));
     }
 }

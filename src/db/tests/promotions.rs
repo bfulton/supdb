@@ -577,8 +577,69 @@ fn a_store_whose_links_are_refused_merges_what_it_would_promote() {
     }
 }
 
-/// The partitions a store's deletes left empty are made one by links, or
-/// by a merge where the filesystem takes none; a link that fails is told
+/// A partition given back a range it had takes the name it had: with that
+/// name still standing, its unlink having failed, the range is given back
+/// all the same, and with a live segment's name at it nothing is removed.
+#[test]
+fn a_partition_takes_a_former_name_that_still_stands() {
+    let d = std::env::temp_dir().join(format!("supdb-next-promote-former-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    piece(&mut db, 0);
+    db.flush().unwrap();
+    let [first] = &live(&db)[..] else {
+        panic!("premise: one partition")
+    };
+    let first = first.clone();
+    std::fs::hard_link(d.join(&first), d.join("aside")).unwrap();
+    // Its fence closed below a second partition's keys: another name.
+    db.with_maint(|m| {
+        m.r.opts.join_partitions = false;
+        Ok(())
+    })
+    .unwrap();
+    piece(&mut db, 200);
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (2, 0), "premise");
+    assert!(!live(&db).contains(&first), "premise: renamed");
+    std::fs::rename(d.join("aside"), d.join(&first)).unwrap();
+    for k in 200..400 {
+        db.delete(&key(k));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (2, 0), "premise: one of them empty");
+    db.with_maint(|m| {
+        m.r.opts.join_partitions = true;
+        let _op = m.op();
+        // A live segment's name is refused, and stands.
+        let segs = live_of(m);
+        assert!(m.link_name(&segs[0], &segs[1]).is_err());
+        assert!(vault::exists(m.dir.join(&segs[1])));
+        assert!(m.join_ranges()?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(live(&db), [first], "the range and the name it had");
+    assert_eq!(named(&d, false), live(&db));
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(db.scan(b"", 1000, |_, _| ()).unwrap(), 200);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The live segments' names, in the live order.
+fn live_of(m: &Maint) -> Vec<String> {
+    m.segs().iter().map(|s| s.name.clone()).collect()
+}
+
+/// The partitions a store's deletes left empty go to a neighbour by links,
+/// or are made one by a merge where the filesystem takes none; a link that fails is told
 /// once, leaves every partition as it was and is not asked for again at
 /// once, and the next flush makes the one.
 #[test]
@@ -641,7 +702,8 @@ fn empty_partitions_are_made_one_whatever_their_links_answer() {
         {
             let _op = db.op();
             let empty = db.segs().iter().filter(|s| s.blob.keys() == 0).count();
-            assert_eq!(empty, 1, "{what}: {:?}", live(&db));
+            let left = usize::from(all || code == libc::EPERM);
+            assert_eq!(empty, left, "{what}: {:?}", live(&db));
             let ends = |s: &Seg| (s.lo.clone(), s.hi.clone());
             let segs: Vec<Fence> = db.segs().iter().map(|s| ends(s)).collect();
             assert!(segs[0].0.is_empty() && segs[segs.len() - 1].1.is_none());
