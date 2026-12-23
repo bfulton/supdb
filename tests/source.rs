@@ -5739,6 +5739,7 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "the group loom",
         ),
         ("ci.yml", "test-sync, ", "", "for the ci tier"),
+        ("ci.yml", "test-power, ", "", "for the ci tier"),
         (
             "ci.yml",
             "check.sh ci perf",
