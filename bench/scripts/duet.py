@@ -89,18 +89,19 @@ UNTIMED = {
     "read-cold": "it holds the machine to be steady",
     "read-threaded": "its threads contend across cores, and a duet has one",
     "mixes-threaded": "its threads contend across cores, and a duet has one",
+    "ycsb": "its workloads that write sync at each one, which is the device's rate",
 }
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
 # A burst of a few hundred updates, over before the two sides have shared it;
 # and readers beside writers on one CPU, whose rate is the kernel's division of
 # it between them.
-UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s")
+UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$")
 # Read off the store and the calls it made: the same at every run of one
 # build, so one that moved is the change's.
 COUNTS = re.compile(
     r"^load (handed_bytes_per_byte|bytes_on_disk_per_byte)$"
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
-    r"|^snapshot-hold held_disk_bytes_per_byte$"
+    r"|^snapshot-hold kept_disk_bytes_per_byte$"
 )
 # Times, less being better, each with the loss that is ruled out before it is
 # settled as none: an open lasts a few milliseconds and a load's tail is a few
@@ -521,13 +522,13 @@ def self_test():
     assert verdict("recover replayed_log_bytes", [-0.02, -0.5] * 9) == "slower"
     assert verdict("load handed_bytes_per_byte", [0.0] * 8) == "clear"
     assert verdict("load handed_bytes_per_byte", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
-    assert judged("scan-lag entries_per_s_lag1pct") and not judged("scan-lag updates_per_s_lag1pct")
-    assert judged("beside updates_per_s") and not judged("beside reads_per_s")
+    assert judged("scan-lag entries_per_s_upd1pct") and not judged("scan-lag updates_per_s_upd1pct")
+    assert judged("beside-rewrite updates_per_s") and not judged("beside-rewrite reads_per_s")
     # An open and a load's tail are times: more of one is a loss, and what is
     # ruled out before one is settled is its own.
     opened = "recover-shuffled open_ms"
     assert all(judged(q) and lower(q) for q in (opened, "load-put commit_p99_us", "load-shuffled commit_p99_us"))
-    assert not any(judged(q) for q in ("beside commit_p99_us", "recover first_read_us", "recover cold_open_ms"))
+    assert not any(judged(q) for q in ("beside-rewrite commit_p99_us", "recover first_read_us", "recover cold_open_ms"))
     assert judged("load ops_per_s") and not lower("load ops_per_s")
     assert verdict(opened, [-0.05, 0.05] * 6) == "clear" and verdict("scan entries_per_s", [-0.05, 0.05] * 6) is None
     assert verdict(opened, [-0.2, -0.1] * 9) == "slower"
