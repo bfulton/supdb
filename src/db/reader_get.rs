@@ -3419,31 +3419,32 @@ impl Reader {
         self.settle_pending()
     }
 
-    /// The scan whole where it is longer than one window of the asks, or
-    /// none and its one window asked for (`prefetch_walk`). Out of line, and
-    /// through a pointer: the walk of a window is `scan_body` over a closure
-    /// of its own, which would otherwise be a type of its own at every turn.
+    /// `scan_body` under `ReadAdvice::Prefetch`, which never changes mode:
+    /// the segments are asked for the value bytes the scan will walk, before
+    /// it walks them, and a scan longer than one window of the asks is walked
+    /// a window at a time, so that what is asked for is what is walked next.
+    /// Out of line, and `f` taken whole: a scan that lent it from its own
+    /// frame kept it in memory for every other advice as well (`cost`, the
+    /// `scan` probe). The walks are over a pointer to it, one type whatever
+    /// the caller's.
     #[cold]
     #[inline(never)]
-    fn scan_asked(
+    fn scan_asked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
         limit: usize,
-        stops: bool,
-        f: &mut dyn FnMut(&[u8], &[u8]),
-    ) -> Option<Result<usize>> {
+        span: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
         let window = page_of(self.state().mean_key_bytes, 1);
         // A walk that stops at its bytes says where itself, and is one walk:
         // its first window is asked for.
-        if stops {
-            self.prefetch_walk(from, limit.min(window));
-            return None;
+        if !STOPS && limit > window {
+            return self.scan_windows(from, limit, window, f);
         }
-        if limit > window {
-            return Some(self.scan_windows(from, limit, window, f));
-        }
-        self.prefetch_walk(from, limit);
-        None
+        self.prefetch_walk(from, limit.min(window));
+        self.scan_walked::<_, STOPS>(from, limit, span, f)
     }
 
     /// Ask the segments for the value bytes a scan of `limit` keys from
@@ -3490,8 +3491,8 @@ impl Reader {
 
     /// A scan of more than a window of the asks, over the one state and at
     /// the one commit this read pinned, `window` keys at a time: each walk
-    /// asks for its own values as it starts (`scan_asked`), at the first key
-    /// after the last the walk before it gave.
+    /// asks for its own values as it starts, at the first key after the last
+    /// the walk before it gave.
     fn scan_windows(
         &self,
         from: &[u8],
@@ -3506,7 +3507,8 @@ impl Reader {
             let want = (limit - seen).min(window);
             // Each walk advised by the scan's whole span, as the scan in
             // one walk is.
-            let n = self.scan_body::<_, false>(&next, want, limit, |k, v| {
+            self.prefetch_walk(&next, want);
+            let n = self.scan_walked::<_, false>(&next, want, limit, |k, v| {
                 if last.as_slice() != k {
                     last.clear();
                     last.extend_from_slice(k);
@@ -3821,18 +3823,24 @@ impl Reader {
         from: &[u8],
         limit: usize,
         span: usize,
+        f: F,
+    ) -> Result<usize> {
+        if self.opts.read_advice == ReadAdvice::Prefetch {
+            return self.scan_asked::<F, STOPS>(from, limit, span, f);
+        }
+        self.scan_walked::<F, STOPS>(from, limit, span, f)
+    }
+
+    /// `scan_body` past what `ReadAdvice::Prefetch` asks for.
+    #[inline(always)]
+    fn scan_walked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        span: usize,
         mut f: F,
     ) -> Result<usize> {
         self.advise(!self.scan_wants_readahead(span));
-        // `Prefetch` never changes mode, so `advise` above is a no-op for it.
-        // Instead the segments are asked for the value bytes this scan will
-        // walk, before it walks them, and a long scan is walked a window at
-        // a time so that what is asked for is what is walked next.
-        if self.opts.read_advice == ReadAdvice::Prefetch {
-            if let Some(whole) = self.scan_asked(from, limit, STOPS, &mut f) {
-                return whole;
-            }
-        }
         let gen = self.state().gen;
         // The snapshot outlives writes on both paths. With the block
         // cache, the keys created since it was built are filed by block
