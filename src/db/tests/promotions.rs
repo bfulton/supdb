@@ -635,8 +635,10 @@ mod a_last_key_that_does_not_read {
         (d, o)
     }
 
-    /// The greatest segment of `db`, out of the cache, and the byte of its
-    /// file inside the chunk that holds what `at` finds in it.
+    /// The greatest segment of `db`, its chunk that holds what `at` finds
+    /// in it given back by the cache, and the byte of its file inside that
+    /// chunk. The chunk is waited for by its own state: one the evictor has
+    /// only marked is read again as it was, and never from the file.
     fn out_of_cache(db: &Db, d: &Path, at: impl Fn(&Seg) -> usize) -> (PathBuf, u64) {
         let off = {
             let _op = db.op();
@@ -653,7 +655,7 @@ mod a_last_key_that_does_not_read {
         crate::bytes::wait_for("the chunk given back", || {
             let _op = db.op();
             let s = db.segs().iter().max_by_key(|s| s.blob.keys()).unwrap();
-            s.raw().source().mapped_share(off, 1) == Some(0.0)
+            s.raw().source().given_back(off)
         });
         let file = std::fs::read_dir(d)
             .unwrap()

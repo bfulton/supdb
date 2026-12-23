@@ -571,6 +571,15 @@ pub(crate) trait Paging: Send + Sync {
     fn checks_mapped(&self) -> Option<&MmapBytes> {
         None
     }
+    /// Whether what holds the byte at `off` has been given back whole, so
+    /// that the next read of it makes it present from the file again, for a
+    /// test that damages the file. `mapped` answers less: it stops counting
+    /// a chunk once it is marked to go, and a read may take it back from
+    /// the mark as it was.
+    #[cfg(test)]
+    fn given_back(&self, _off: u64) -> bool {
+        false
+    }
 }
 
 /// What a mapped file read as a paged one is held to before it lends a
@@ -839,6 +848,13 @@ impl MmapBytes {
         unsafe { std::ptr::write(self, map) };
         std::mem::forget(armed);
         made
+    }
+
+    /// Whether the chunk that holds the byte at `off` of a paged mapping has
+    /// been given back (`Paging::given_back`).
+    #[cfg(test)]
+    pub(crate) fn given_back(&self, off: u64) -> bool {
+        self.behind().is_some_and(|p| p.given_back(off))
     }
 
     /// A paged mapping: nothing of it is lent but through `pager`.
