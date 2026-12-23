@@ -8621,3 +8621,102 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
     let e = sleeps_check(&all_sources(&root), &more).expect_err("lowered");
     assert!(e.contains("lower tests/data/sleeps.txt"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// The store's threads: each made where its count is kept past what it holds.
+// ---------------------------------------------------------------------------
+
+/// Where the library makes a thread, by (file, scope): `Life::thread`, which
+/// runs a thread's whole body under the count a crash and a close wait for,
+/// and those that hold none of the store's shared state, each with what
+/// waits for it instead.
+const THREADS: &[(&str, &str)] = &[
+    ("src/db.rs", "Life::thread"),
+    // Counted by the job (`LifeJob::run`), and joined by its owner's drop.
+    ("src/db.rs", "SyncHelper::spawn"),
+    // Joined by its writer's finish, on a counted thread.
+    ("src/db.rs", "WriterHelper::spawn"),
+    // Touches no file, and joined by the close (`Db::stop_trimmer`).
+    ("src/db.rs", "start_trimmer"),
+    // Joined before the call that makes them returns.
+    ("src/db.rs", "in_order"),
+    ("src/flatindex.rs", "on_threads"),
+    // Holds the cache weakly, and joined where the cache is dropped.
+    ("src/db/pager.rs", "Pager::make"),
+    // The tests' seams, each joined by the test that asks for it.
+    ("src/db.rs", "Db::release_seal_landing_after"),
+    ("src/db.rs", "Db::release_seal_landing_once_taken"),
+    ("src/db.rs", "Db::release_seal_durable_after"),
+    ("src/db.rs", "Db::look_after_a_landing"),
+    ("src/db.rs", "Db::release_trim_after"),
+];
+
+/// The spawns of the library's own code, by (file, scope, line).
+fn threads_made(src: &BTreeMap<String, String>) -> Vec<(String, String, usize)> {
+    let mut out = Vec::new();
+    // The models' threads are the model checker's.
+    let lib = |f: &str| f.ends_with(".rs") && f != "src/db/loom_models.rs";
+    for (f, text) in src.iter().filter(|(f, _)| lib(f)) {
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            let l = &lines[line_of[*i]];
+            let made = (w == "spawn" || w == "spawn_scoped") && (k == 0 || ws[k - 1].1 != "fn");
+            // `SyncHelper::spawn(..)` and its like are calls of the scopes
+            // the list names.
+            let called = k > 0 && ws[k - 1].1.ends_with("Helper");
+            if made && !called && !l.test {
+                out.push((f.clone(), l.scope.clone(), line_of[*i] + 1));
+            }
+        }
+    }
+    out
+}
+
+/// The spawns no entry of `THREADS` names, and the entries that name none.
+fn threads_check(src: &BTreeMap<String, String>) -> Result<(), String> {
+    let made = threads_made(src);
+    let listed = |f: &str, s: &str| THREADS.contains(&(f, s));
+    let mut errs: Vec<String> = made
+        .iter()
+        .filter(|(f, s, _)| !listed(f, s))
+        .map(|(f, s, ln)| format!("{f}:{ln}: {s} makes a thread that is not Life::thread's"))
+        .collect();
+    for (f, s) in THREADS {
+        if !made.iter().any(|(mf, ms, _)| mf == f && ms == s) {
+            errs.push(format!("{f} {s} makes no thread: take it off THREADS"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// Every thread that holds the store's shared state is made by
+/// `Life::thread`, whose count outlives what the thread holds: a thread made
+/// apart from it, with a count kept as a local of its closure, gives the
+/// count up before the state its closure captured.
+#[test]
+fn every_thread_of_the_stores_is_made_under_its_count() {
+    threads_check(&sources(&root())).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A thread made anywhere else is found, however it is made.
+#[test]
+fn a_thread_made_past_its_count_is_found() {
+    for line in [
+        "std::thread::spawn(|| {});",
+        "let _ = std::thread::Builder::new().spawn(|| {});",
+        "let _ = b\n        .spawn(|| {});",
+        "std::thread::scope(|s| { s.spawn(|| {}); });",
+    ] {
+        let src = edited("src/db/zselect.rs", |t| {
+            format!("{t}\nfn planted() {{\n    {line}\n}}\n")
+        });
+        let e = threads_check(&src).expect_err(line);
+        assert!(e.contains("planted makes a thread"), "{line}: {e}");
+    }
+}

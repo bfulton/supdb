@@ -152,3 +152,44 @@ fn a_reader_takes_a_commit_whole() {
         assert!(reads > 1000, "the reader read beside the writer: {reads}");
     });
 }
+
+/// A counted thread's count is given up after everything the thread held,
+/// what its closure captured included, whether it returned or unwound: the
+/// last holder of a store's state tears the store down, and whoever waits
+/// for the count then finds that done. The held thing is parked in its
+/// drop, the moment between the two, and the count read there.
+#[test]
+fn a_thread_gives_its_count_up_after_all_it_held() {
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    struct Held(Sender<()>, Receiver<()>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.send(()).unwrap();
+            let _ = self.1.recv();
+        }
+    }
+    for panics in [false, true] {
+        let life = super::Life::new();
+        let (dropping, at_drop) = channel();
+        let (go, gone) = channel();
+        let held = Held(dropping, gone);
+        let builder = std::thread::Builder::new().name("supdb-held".into());
+        let h = life
+            .thread(builder, move || {
+                // Captured, and not a local: used by reference alone.
+                let _seen = &held;
+                if panics {
+                    std::panic::panic_any("the thread's");
+                }
+            })
+            .unwrap();
+        at_drop
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the thread drops what it held");
+        let counted = life.jobs.load(super::AtomicOrdering::SeqCst);
+        go.send(()).unwrap();
+        assert_eq!(h.join().is_err(), panics);
+        assert_eq!(counted, 1, "panics {panics}: the count while it is dropped");
+        assert_eq!(life.jobs.load(super::AtomicOrdering::SeqCst), 0);
+    }
+}

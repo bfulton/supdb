@@ -264,7 +264,8 @@ pub(crate) struct Life {
     pub(super) jobs: std::sync::atomic::AtomicUsize,
 }
 
-/// One counted thread of a store (`Life::job`), uncounted at its drop.
+/// One counted thread of a store (`Life::job`), uncounted at its drop, and
+/// what the thread does run under it (`LifeJob::run`).
 pub(crate) struct LifeJob(pub(super) std::sync::Arc<Life>);
 
 impl Drop for LifeJob {
@@ -279,8 +280,19 @@ impl LifeJob {
     /// touches a file for this (`vault::counted`), so a count dropped
     /// early, or never taken, is an assertion in whatever test runs the
     /// thread.
-    pub(super) fn on_thread(self) -> (LifeJob, vault::Counted) {
+    fn on_thread(self) -> (LifeJob, vault::Counted) {
         (self, vault::counted("a thread `Db::crash` waits for"))
+    }
+
+    /// `body` on this thread under the count, given up only once `body` is
+    /// gone with everything it captured, returned or unwound: what a
+    /// thread holds of a store may be the last of it, and is then the
+    /// store's teardown, which reads its files. A count kept as a local of
+    /// the thread's own closure goes first, since a closure's captures
+    /// outlive its locals.
+    pub(super) fn run<R>(self, body: impl FnOnce() -> R) -> R {
+        let _live = self.on_thread();
+        spent(body)
     }
 }
 
@@ -300,6 +312,19 @@ impl Life {
     pub(super) fn job(self: &std::sync::Arc<Life>) -> LifeJob {
         self.jobs.fetch_add(1, AtomicOrdering::SeqCst);
         LifeJob(self.clone())
+    }
+
+    /// A counted thread of the store's, made by `builder`: `body` run
+    /// under the count (`LifeJob::run`). Every thread that holds the
+    /// store's state or touches its files is made here
+    /// (`tests/source.rs`).
+    pub(super) fn thread<R: Send + 'static>(
+        self: &std::sync::Arc<Life>,
+        builder: std::thread::Builder,
+        body: impl FnOnce() -> R + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<R>> {
+        let live = self.job();
+        builder.spawn(move || live.run(body))
     }
 
     /// Whether the store was crashed. A counted thread that reads it so
@@ -1057,12 +1082,13 @@ impl SyncHelper {
                 // jobs it holds nothing of the store's, and is counted by
                 // nothing: a crash does not drop the sender it parks on.
                 while let Ok((slot, fail, live)) = rx.recv() {
-                    let _live = live.on_thread();
-                    let r = if fail {
-                        Err(err("a test failed this manifest slot's fdatasync"))
-                    } else {
-                        slot.sync_data().and_then(|()| dir.sync())
-                    };
+                    let r = live.run(|| {
+                        if fail {
+                            Err(err("a test failed this manifest slot's fdatasync"))
+                        } else {
+                            slot.sync_data().and_then(|()| dir.sync())
+                        }
+                    });
                     if tx.send(r).is_err() {
                         break;
                     }

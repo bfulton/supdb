@@ -1434,20 +1434,17 @@ pub(super) fn raw_rewarm_ask(
             // mapped the store's file after the store had gone.
             Some(d) => {
                 let p = p.clone();
-                let live = shared.life.job();
                 let life = shared.life.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("supdb-zask-late".into())
-                    .spawn(move || {
-                        let _live = live.on_thread();
-                        std::thread::sleep(d);
-                        if life.dead() {
-                            return;
-                        }
-                        if let Ok(m) = vault::map(&p) {
-                            let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
-                        }
-                    });
+                let builder = std::thread::Builder::new().name("supdb-zask-late".into());
+                let spawned = shared.life.thread(builder, move || {
+                    std::thread::sleep(d);
+                    if life.dead() {
+                        return;
+                    }
+                    if let Ok(m) = vault::map(&p) {
+                        let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
+                    }
+                });
                 if let Ok(h) = spawned {
                     shared
                         .z_finish_threads

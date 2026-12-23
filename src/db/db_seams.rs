@@ -615,26 +615,22 @@ impl Reader {
         let (tx, rx) = std::sync::mpsc::channel();
         let flag = stop.clone();
         let post = posted.clone();
-        let live = self.shared.life.job();
         // Named, so that the door knows the thread for the store's
         // (`vault::counted`).
-        let spawned = self
-            .shared
-            .store_thread("supdb-ahead", REFUSE_AHEAD)
-            .spawn(move || {
-                let _live = live.on_thread();
-                #[cfg(test)]
-                r.shared.panics_here(PANIC_AHEAD);
-                let at = AtCommit {
-                    gen,
-                    wm,
-                    log: from,
-                    len: live_len,
-                };
-                let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
-                drop(tx);
-                post.store(true, std::sync::atomic::Ordering::Release);
-            });
+        let builder = self.shared.store_thread("supdb-ahead", REFUSE_AHEAD);
+        let spawned = self.shared.life.thread(builder, move || {
+            #[cfg(test)]
+            r.shared.panics_here(PANIC_AHEAD);
+            let at = AtCommit {
+                gen,
+                wm,
+                log: from,
+                len: live_len,
+            };
+            let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
+            drop(tx);
+            post.store(true, std::sync::atomic::Ordering::Release);
+        });
         // A thread the system refuses is this state's builder spent: the
         // scans build what they meet, as over a store too small for one,
         // and do not ask for a thread again at each.
@@ -771,48 +767,43 @@ impl Db {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = self.shared.clone();
-        let live = self.shared.life.job();
-        let handle = std::thread::Builder::new()
-            .name("supdb-maint".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // A panic here leaves nothing to land a seal or write a
-                // manifest for the rest of the open, which is the seal
-                // queue stopped: the writer's waits for room and for a
-                // landing answer that (`Shared::kept_err`), where they
-                // would otherwise wait for a landing nobody makes.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(&rx)));
-                if let Err(p) = &ran {
-                    let why = p
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| p.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "a panic".to_string());
-                    shared.wedge(
-                        KEPT_GONE,
-                        &std::io::Error::other(format!(
-                            "the segment work's thread panicked: {why}"
-                        )),
-                    );
-                }
-                // And the threads it had in flight are joined here, with
-                // the work kept past its unwind for them: dropped with it,
-                // a seal's and a merge's went on writing the directory
-                // past the store's close and its lock.
-                let crashed = match &ran {
-                    Ok(crashed) => *crashed,
-                    Err(_) => m.end_unwound(&rx),
-                };
-                if crashed {
-                    // SAFETY: the work is forgotten and never dropped, and
-                    // nothing of it runs.
-                    unsafe { m.give_up_dead() };
-                    std::mem::forget(m);
-                }
-                if let Err(p) = ran {
-                    std::panic::resume_unwind(p);
-                }
-            })?;
+        let builder = std::thread::Builder::new().name("supdb-maint".into());
+        let handle = self.shared.life.thread(builder, move || {
+            // A panic here leaves nothing to land a seal or write a
+            // manifest for the rest of the open, which is the seal
+            // queue stopped: the writer's waits for room and for a
+            // landing answer that (`Shared::kept_err`), where they
+            // would otherwise wait for a landing nobody makes.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(&rx)));
+            if let Err(p) = &ran {
+                let why = p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic".to_string());
+                shared.wedge(
+                    KEPT_GONE,
+                    &std::io::Error::other(format!("the segment work's thread panicked: {why}")),
+                );
+            }
+            // And the threads it had in flight are joined here, with
+            // the work kept past its unwind for them: dropped with it,
+            // a seal's and a merge's went on writing the directory
+            // past the store's close and its lock.
+            let crashed = match &ran {
+                Ok(crashed) => *crashed,
+                Err(_) => m.end_unwound(&rx),
+            };
+            if crashed {
+                // SAFETY: the work is forgotten and never dropped, and
+                // nothing of it runs.
+                unsafe { m.give_up_dead() };
+                std::mem::forget(m);
+            }
+            if let Err(p) = ran {
+                std::panic::resume_unwind(p);
+            }
+        })?;
         self.maint = MaintHome::Away(MaintAway {
             tx: Some(tx),
             thread: Some(handle.thread().clone()),
@@ -1031,9 +1022,10 @@ impl Db {
     /// captures at every seal.
     #[inline(never)]
     pub(super) fn spawn_seal(shared: &Shared, job: SealThread) -> Result<SealHandle> {
+        let builder = shared.store_thread("supdb-seal", REFUSE_SEAL);
         shared
-            .store_thread("supdb-seal", REFUSE_SEAL)
-            .spawn(job)
+            .life
+            .thread(builder, job)
             .map_err(|e| vault::context(e, "a seal's thread"))
     }
 
@@ -1043,9 +1035,10 @@ impl Db {
     /// captures. The job comes boxed, where it is built.
     #[inline(never)]
     pub(super) fn spawn_merge(shared: &Shared, job: MergeThread) -> Result<MergeHandle> {
+        let builder = shared.store_thread("supdb-merge", REFUSE_MERGE);
         shared
-            .store_thread("supdb-merge", REFUSE_MERGE)
-            .spawn(job)
+            .life
+            .thread(builder, job)
             .map_err(|e| vault::context(e, "a merge's thread"))
     }
 
@@ -1091,13 +1084,11 @@ impl Db {
         });
         let signal = readable.clone();
         let theirs = readable.clone();
-        let live = self.shared.life.job();
         let end = SealEnd {
             readable: readable.clone(),
             shared: self.shared.clone(),
         };
         let thread: SealThread = Box::new(move || {
-            let _live = live.on_thread();
             // Dropped after the job's return or through its unwind.
             let _end = end;
             job(&signal)
