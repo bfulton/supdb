@@ -1443,6 +1443,23 @@ impl<'a> ZCursor<'a> {
         }
     }
 
+    /// The bytes of the runs of the record at the position, by its extents;
+    /// none past the end, and for a record that does not parse.
+    pub(super) fn run_bytes(&mut self) -> Option<u64> {
+        self.resume();
+        match self.group {
+            Group::None => None,
+            Group::Page(_) | Group::Buf(_) | Group::Memo(..) => {
+                parse_record(self.group(), self.off).map(|(_, exts, ..)| super::run_bytes(&exts))
+            }
+            // The raw record's own extents, as the values of a run that
+            // lies in a block are the raw form's to read.
+            Group::Raw | Group::Coded(..) | Group::Stride(_) => {
+                (self.raw().exts_at(self.rank)).map(|(_, exts)| super::run_bytes(&exts))
+            }
+        }
+    }
+
     /// One record on: the next of the group, or the next group's first,
     /// or the next entry's.
     pub(super) fn advance(&mut self) {

@@ -4768,6 +4768,47 @@ fn a_drain_answered_before_its_slots_sync_keeps_the_log_file_the_slot_covers() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `r` is a failure whose words hold `words`.
+fn kept_words(r: supdb::Result<()>, words: &str, what: &str) {
+    let e = r.expect_err(what).to_string();
+    assert!(e.contains(words), "{what}: {e}");
+}
+
+/// The wait for forced forms answers a failure the store keeps under every
+/// form option, whether the writer has heard it or not, and is `Ok` before.
+#[test]
+fn a_wait_for_forced_forms_answers_the_kept_failure_under_every_option() {
+    use supdb::ZPages;
+    for (n, zpages) in [ZPages::Off, ZPages::Auto, ZPages::Always]
+        .into_iter()
+        .enumerate()
+    {
+        for heard in [true, false] {
+            let what = format!("{zpages:?}, heard: {heard}");
+            let d = scratch(&format!("dur-forced-kept-{n}-{heard}"));
+            let opts = Options { zpages, ..base() };
+            let mut db = Db::create(&d, opts).unwrap();
+            put_batch(&mut db, 'a', 100);
+            db.zpages_settle().unwrap();
+            db.put(b"b", b"b");
+            if heard {
+                db.fail_next_wal_sync();
+                db.commit().expect_err(&what);
+            } else {
+                db.commit().unwrap();
+                db.fail_next_landing();
+                db.seal().unwrap();
+                wait_for("the failed landing", || db.seals_wedged());
+            }
+            for _ in 0..2 {
+                kept_words(db.zpages_settle(), "until it is reopened", &what);
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// A buffered store whose log rotated by size with frames no sync had
 /// covered, killed: two log files, the closed one loose, the live one's
 /// header saying so, both read back by the open out of the page cache.
@@ -6826,6 +6867,120 @@ fn a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it() {
     kept(db.commit(), "a commit of nothing after");
     kept(db.sync(), "a sync after");
     kept(db.settle(), "a settle after");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// One 4 KiB page of the file at `path` zeroed in place from `at`, through
+/// a descriptor of the test's own: what the run's mapping reads of a page
+/// whose writeback the device refused, once the cache has dropped it.
+/// Returns what stood there.
+fn lose_page(path: &std::path::Path, at: u64) -> Vec<u8> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut was = vec![0; 4096];
+    f.read_exact_at(&mut was, at).unwrap();
+    assert!(was.iter().any(|&b| b != 0), "premise: a page of records");
+    f.write_all_at(&[0; 4096], at).unwrap();
+    was
+}
+
+/// Under a policy that leaves an open run's commits unsynced, the table
+/// keeps their blocks: a page of the run's file the device refused, gone
+/// from the cache, changes no read of a committed key. Once a sync of the
+/// file has covered them the next commit gives them up.
+#[test]
+fn a_run_gives_up_no_block_a_sync_has_not_covered() {
+    const N: u32 = 5000;
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
+    for (tag, policy) in [
+        ("every", SyncPolicy::EveryN(1000)),
+        ("explicit", SyncPolicy::Explicit),
+    ] {
+        let d = scratch(&format!("dur-run-page-{tag}"));
+        let mut db = Db::create(&d, sr_opts(policy, base())).unwrap();
+        let commit = |db: &mut Db, b: u32| {
+            for i in b * N..(b + 1) * N {
+                db.append(&key(i), &val(i));
+            }
+            db.commit().unwrap();
+        };
+        (0..3).for_each(|b| commit(&mut db, b));
+        assert_eq!(db.run_synced_bytes(), Some(0), "{tag}: premise: a run");
+        let tmp = d.join("direct-00000000.tmp");
+        let was = lose_page(&tmp, 512 << 10);
+        let r = db.reader().unwrap();
+        for i in 0..3 * N {
+            assert_eq!(read_vec(&db, &key(i)), [val(i)], "{tag}: the writer, {i}");
+            assert_eq!(read_vec(&r, &key(i)), [val(i)], "{tag}: a handle, {i}");
+        }
+        assert_eq!(db.stream_recycled(), 0, "{tag}: a block given up");
+        std::os::unix::fs::FileExt::write_all_at(
+            &std::fs::OpenOptions::new().write(true).open(&tmp).unwrap(),
+            &was,
+            512 << 10,
+        )
+        .unwrap();
+        db.sync().unwrap();
+        commit(&mut db, 3);
+        assert!(db.stream_recycled() >= 2, "{tag}: a synced block kept");
+        for i in 0..4 * N {
+            assert_eq!(read_vec(&r, &key(i)), [val(i)], "{tag}: from the file, {i}");
+        }
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The same of the syncs the run's helper makes behind its writer: the
+/// blocks they covered are given up, and none past one that failed, whose
+/// extent covers nothing; those given up before it still read.
+#[test]
+fn a_run_gives_up_no_block_behind_its_helpers_failed_sync() {
+    let d = scratch("dur-run-page-helper");
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
+    let fault = std::sync::Arc::new(HelperFault::default());
+    let opts = Options {
+        segment: SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 16384,
+            helper_fault: Some(fault.clone()),
+            ..Default::default()
+        },
+        ..sr_opts(SyncPolicy::Explicit, base())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut n = 0;
+    let mut commit = |db: &mut Db, keys: u32| {
+        for i in n..n + keys {
+            db.append(&key(i), &val(i));
+        }
+        n += keys;
+        db.commit().unwrap();
+        n
+    };
+    commit(&mut db, 15_000);
+    wait_for("the helper's sync of the run", || {
+        db.run_device_synced().unwrap().0 > 2 << 20
+    });
+    commit(&mut db, 10);
+    let gone = db.stream_recycled();
+    assert!(gone >= 1, "a block the helper synced kept");
+    fault.arm(true);
+    commit(&mut db, 15_000);
+    wait_count_fault(&fault, "the helper's failed sync");
+    let last = commit(&mut db, 10);
+    assert_eq!(db.stream_recycled(), gone, "a block behind a failed sync");
+    lose_page(&d.join("direct-00000000.tmp"), 5 << 20);
+    for i in 0..last {
+        assert_eq!(read_vec(&db, &key(i)), [val(i)], "key {i}");
+    }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -21984,6 +22139,159 @@ fn merge_refused(opts: Options, name: &str) {
     assert_eq!(got.len(), done as usize + 1);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A batch acknowledged whole whose records pass the key section's limit
+/// is one table, and its seal writes it in pieces under the limit, each of
+/// a number no other segment has: over an empty store, just past the limit
+/// and far past it, and over a partition, by the records laid a batch at a time
+/// and one by one, with keys of many values and of none, with the segment
+/// work on a thread, in one file, and as the log an open replays. The store
+/// takes commits after it, and reads the same through a reopen.
+#[test]
+fn a_batch_past_the_key_sections_limit_seals_in_pieces_under_it() {
+    const CAP: usize = 72 << 10;
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Shape {
+        Empty,
+        /// Just past the limit: two pieces.
+        Barely,
+        OverAPartition,
+        Chains,
+        NoCopy,
+        Replayed,
+    }
+    let base = |bg: bool, lays: bool| {
+        let mut o = capped(CAP, bg);
+        o.direct_ingest = false;
+        o.merge_past_recs = false;
+        o.seal_lays_runs = lays;
+        o
+    };
+    let mut cases = vec![
+        ("laid", Shape::Empty, base(false, true)),
+        ("barely", Shape::Barely, base(false, true)),
+        ("one-by-one", Shape::Empty, base(false, false)),
+        ("bg", Shape::Empty, base(true, true)),
+        ("partition", Shape::OverAPartition, base(false, true)),
+        ("chains", Shape::Chains, base(false, true)),
+        ("replayed", Shape::Replayed, base(false, true)),
+    ];
+    // Its seal the commit's own, far from every scan, which copies nothing
+    // and walks the table (`Options::seal_snapshot_far`).
+    cases.push(("no-copy", Shape::NoCopy, base(false, true)));
+    let mut one = base(false, true);
+    one.one_file = true;
+    cases.push(("one", Shape::Empty, one));
+    let key = |i: u32| format!("k{i:05}").into_bytes();
+    let dump = |db: &Db| {
+        let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        db.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+        )
+        .unwrap();
+        got
+    };
+    for (name, shape, o) in cases {
+        let chains = matches!(shape, Shape::Chains | Shape::NoCopy);
+        let d = scratch(&format!("dur-batch-past-{name}"));
+        let mut lowered = o.clone();
+        if shape == Shape::Replayed {
+            // Written under the limit as it is, and opened under the test's.
+            lowered.segment.max_recs = Options::default().segment.max_recs;
+            lowered.seal_bytes = 1 << 30;
+        }
+        let mut db = Db::create(&d, lowered).unwrap();
+        let mut want = std::collections::BTreeMap::new();
+        if shape == Shape::OverAPartition {
+            for i in [500, 1500, 2500] {
+                db.append(&key(i), b"before");
+                want.insert(key(i), vec![b"before".to_vec()]);
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+            assert_eq!(db.partition_ranges().len(), 1, "{name}: the premise");
+        }
+        if shape != Shape::NoCopy {
+            assert!(dump(&db).len() == want.len(), "{name}: before");
+        }
+        let n = if shape == Shape::Barely {
+            1400
+        } else {
+            4000u32
+        };
+        for i in (0..n).rev() {
+            let k = key(i);
+            let vals: &mut Vec<Vec<u8>> = want.entry(k.clone()).or_default();
+            if chains && i % 7 == 0 {
+                db.delete(&k);
+                continue;
+            }
+            for j in 0..if chains { 1 + i % 4 } else { 1 } {
+                let v = format!("{i:020}{j:020}").into_bytes();
+                db.append(&k, &v);
+                vals.push(v);
+            }
+        }
+        db.commit()
+            .unwrap_or_else(|e| panic!("{name}: the batch: {e}"));
+        if shape == Shape::Replayed {
+            assert_eq!(common::seg_names(&d).len(), 0, "{name}: the premise");
+            drop(db);
+            db = Db::open(&d, o.clone()).unwrap();
+        }
+        // A segment's number is its own over the store's life: with it goes
+        // the one sequence it ends at, which a promotion keeps and a later
+        // seal's is past.
+        let mut numbers = std::collections::BTreeMap::new();
+        let mut numbered = |db: &Db| {
+            for n in common::seg_names(&d).into_iter().chain(db.piece_names()) {
+                let mut parts = n.trim_end_matches(".sup").split('-').skip(1);
+                let (id, end) = (parts.next().unwrap(), parts.next().unwrap());
+                let of = numbers.entry(id.to_string()).or_insert(end.to_string());
+                assert_eq!(of, end, "{name}: the number of {n}, a second time");
+            }
+        };
+        db.flush().unwrap_or_else(|e| panic!("{name}: flush: {e}"));
+        numbered(&db);
+        db.settle()
+            .unwrap_or_else(|e| panic!("{name}: settle: {e}"));
+        numbered(&db);
+        let copies = db.stats().seal_table_snapshots;
+        assert_eq!(copies == 0, shape == Shape::NoCopy, "{name}: the premise");
+        let mut flat: Vec<(Vec<u8>, Vec<u8>)> = want
+            .iter()
+            .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+            .collect();
+        assert!(dump(&db) == flat, "{name}: the batch reads");
+        assert!(db.segments() > 1, "{name}: the premise, a seal cut");
+        for round in 0..2 {
+            // Of the first range and the last.
+            let first = format!("a{round}").into_bytes();
+            db.append(&first, b"after");
+            flat.insert(round, (first, b"after".to_vec()));
+            let last = key(9000 + round as u32);
+            db.append(&last, b"after");
+            flat.push((last, b"after".to_vec()));
+            db.flush().unwrap_or_else(|e| panic!("{name}: after: {e}"));
+            numbered(&db);
+            db.settle().unwrap_or_else(|e| panic!("{name}: after: {e}"));
+            numbered(&db);
+            assert!(dump(&db) == flat, "{name}: and what came after");
+            drop(db);
+            db = Db::open(&d, o.clone()).unwrap();
+            assert!(dump(&db) == flat, "{name}: reopened");
+            for (k, v) in flat.iter().step_by(97) {
+                let mut got = Vec::new();
+                db.read_all(k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+                assert!(got.contains(v), "{name}: a point read");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The smallest records -- the empty key, empty values, keys of one and three bytes --

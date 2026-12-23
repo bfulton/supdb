@@ -349,6 +349,68 @@ fn a_checkpoint_beside_another_to_its_path_is_refused_and_leaves_it_alone() {
     let _ = std::fs::remove_dir_all(root_of(&d));
 }
 
+/// A checkpoint beside a handle that writes, its put landing in the table
+/// the flush leaves live: the checkpoint holds every write made before the
+/// call, the handle's and the writer's, and not the one made during it,
+/// which the store keeps. In a store every table of which is shared, and in
+/// one that shares a table for the handle that asks.
+#[test]
+fn a_checkpoint_beside_a_handle_that_writes_is_of_what_stood_at_the_call() {
+    let shapes = [
+        Options {
+            shared_writers: true,
+            scan_block_cache: false,
+            upkeep: supdb::Upkeep::Inline,
+            direct_ingest: false,
+            ..common::options()
+        },
+        common::options(),
+    ];
+    for (shape, o) in shapes.into_iter().enumerate() {
+        let o = Options {
+            sync: supdb::SyncPolicy::Explicit,
+            held_frames: false,
+            ..o
+        };
+        let (d, dest) = dirs(&format!("handles-{shape}"));
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for i in 0..2000 {
+            db.append(&key(i), b"writer");
+        }
+        db.commit().unwrap();
+        let r = db.reader().unwrap();
+        for i in 2000..2100 {
+            while !r.put(&key(i), b"handle").unwrap() {
+                db.commit().unwrap();
+            }
+        }
+        db.put(b"staged", b"writer");
+        let look = db.reader().unwrap();
+        look.hold_drain_ask(true);
+        let made = std::thread::scope(|s| {
+            let made = s.spawn(|| db.checkpoint(&dest));
+            common::wait_for("the flush to stand past its freeze", || {
+                look.drain_ask_held()
+            });
+            let put = r.put(b"during", b"handle");
+            look.hold_drain_ask(false);
+            look.release_drain_ask();
+            assert!(put.unwrap(), "{shape}: the premise, a put inside the call");
+            made.join().unwrap()
+        });
+        made.unwrap_or_else(|e| panic!("{shape}: {:?}: {e}", e.kind()));
+        assert!(db.unsealed_keys() > 0, "{shape}: the put stands unsealed");
+        let mut want = dump(&db);
+        assert_eq!(want.len(), 2102, "{shape}");
+        want.retain(|(k, _)| k != b"during");
+        let ck = Db::open(&dest, o).unwrap();
+        assert_eq!(ck.unsealed_keys(), 0, "{shape}: a checkpoint has no log");
+        assert_eq!(dump(&ck), want, "{shape}");
+        drop((ck, r, look, db));
+        let _ = std::fs::remove_dir_all(root_of(&d));
+    }
+}
+
 /// A checkpoint made inside the store's own directory is no file of the
 /// store's: the store reopens as it was, in files and in one file, and the
 /// checkpoint is a store beside it.
@@ -527,11 +589,12 @@ fn checkpoint_tmp(dest: &Path) -> PathBuf {
     dest.with_file_name(n)
 }
 
-/// A checkpoint that returned is durable, read off the calls themselves
-/// (`Db::trace_dir_io`): its slot made under the temp name, the temp
-/// directory's entries synced behind it, and then, after the rename, the
-/// parent's entry for the name, last of everything the checkpoint does --
-/// so a power cut after the return finds the store under its name, whole.
+/// The order of a checkpoint's calls that `Db::trace_dir_io` records: its
+/// slot opened under the temp name, the temp directory's entries synced
+/// behind it, and the parent's last of everything. The rename and the
+/// slot's own sync are not in that record; the cut at every step of a
+/// checkpoint is tests/power.rs's
+/// (`a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned`).
 #[test]
 fn a_checkpoint_is_durable_once_it_returns() {
     let (d, c) = dirs("durable");

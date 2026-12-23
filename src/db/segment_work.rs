@@ -264,7 +264,8 @@ pub(crate) struct Life {
     pub(super) jobs: std::sync::atomic::AtomicUsize,
 }
 
-/// One counted thread of a store (`Life::job`), uncounted at its drop.
+/// One counted thread of a store (`Life::job`), uncounted at its drop, and
+/// what the thread does run under it (`LifeJob::run`).
 pub(crate) struct LifeJob(pub(super) std::sync::Arc<Life>);
 
 impl Drop for LifeJob {
@@ -279,9 +280,28 @@ impl LifeJob {
     /// touches a file for this (`vault::counted`), so a count dropped
     /// early, or never taken, is an assertion in whatever test runs the
     /// thread.
-    pub(super) fn on_thread(self) -> (LifeJob, vault::Counted) {
+    fn on_thread(self) -> (LifeJob, vault::Counted) {
         (self, vault::counted("a thread `Db::crash` waits for"))
     }
+
+    /// `body` on this thread under the count, given up only once `body` is
+    /// gone with everything it captured, returned or unwound: what a
+    /// thread holds of a store may be the last of it, and is then the
+    /// store's teardown, which reads its files. A count kept as a local of
+    /// the thread's own closure goes first, since a closure's captures
+    /// outlive its locals.
+    pub(super) fn run<R>(self, body: impl FnOnce() -> R) -> R {
+        let _live = self.on_thread();
+        spent(body)
+    }
+}
+
+/// A thread of the store's to be made, under its name: `supdb-` and what it
+/// does, by which the door (`vault::counted`) and a test run that watches
+/// for panics (`src/db/tests/panics.rs`) know it for a store's.
+pub(super) fn thread_named(name: &str) -> std::thread::Builder {
+    debug_assert!(name.starts_with("supdb-"), "a store's thread named {name}");
+    std::thread::Builder::new().name(name.into())
 }
 
 impl Life {
@@ -300,6 +320,19 @@ impl Life {
     pub(super) fn job(self: &std::sync::Arc<Life>) -> LifeJob {
         self.jobs.fetch_add(1, AtomicOrdering::SeqCst);
         LifeJob(self.clone())
+    }
+
+    /// A counted thread of the store's, made by `builder`: `body` run
+    /// under the count (`LifeJob::run`). Every thread that holds the
+    /// store's state or touches its files is made here
+    /// (`tests/source.rs`).
+    pub(super) fn thread<R: Send + 'static>(
+        self: &std::sync::Arc<Life>,
+        builder: std::thread::Builder,
+        body: impl FnOnce() -> R + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<R>> {
+        let live = self.job();
+        builder.spawn(move || live.run(body))
     }
 
     /// Whether the store was crashed. A counted thread that reads it so
@@ -1060,11 +1093,7 @@ impl SyncHelper {
     /// A refused thread is no failure of the store's, which has every
     /// write it had before it: the syncs are then the caller's own.
     pub(super) fn spawn(dir: vault::HeldDir) -> SyncHelper {
-        SyncHelper::spawn_by(dir, |body| {
-            std::thread::Builder::new()
-                .name("supdb-manifest".into())
-                .spawn(body)
-        })
+        SyncHelper::spawn_by(dir, |body| thread_named("supdb-manifest").spawn(body))
     }
 
     /// `spawn`, the thread asked for by `ask`, which a test refuses.
@@ -1087,8 +1116,8 @@ impl SyncHelper {
             // jobs it holds nothing of the store's, and is counted by
             // nothing: a crash does not drop the sender it parks on.
             while let Ok((slot, fail, live)) = rx.recv() {
-                let _live = live.on_thread();
-                if tx.send(SyncHelper::sync(slot, fail, &mut dir)).is_err() {
+                let r = live.run(|| SyncHelper::sync(slot, fail, &mut dir));
+                if tx.send(r).is_err() {
                     break;
                 }
             }
@@ -1793,7 +1822,11 @@ impl Shared {
         let end = sweep_quiet_lists(
             &self.readers,
             &self.quiet_lists(),
-            |slot| self.write_counts[slot].1.load(AtomicOrdering::SeqCst),
+            |slot| {
+                self.write_counts[slot]
+                    .snapshot
+                    .load(AtomicOrdering::SeqCst)
+            },
             || {
                 if seam {
                     Db::kept_held(self, KEPT_HOLD_QUIET)
@@ -1979,7 +2012,8 @@ pub(super) fn take_waiting<T>(slot: &crate::sync::AtomicPtr<T>) -> *mut T {
 /// of either side (`loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for`,
 /// `scripts/loom.sh`'s red input `close`). A freeze's close
 /// (`Db::close_shared`) is the same flag and the same bump, with the
-/// writers' list read between under its lock.
+/// writers' list read between under its lock, and waits for the writes in
+/// flight and not for the pins (`write_begins`).
 pub(super) fn close_to_writes(closed: &crate::sync::AtomicBool, rd: &Readers) -> u64 {
     closed.store(true, AtomicOrdering::SeqCst);
     let tag = rd.bump();
@@ -1992,6 +2026,58 @@ pub(super) fn close_to_writes(closed: &crate::sync::AtomicBool, rd: &Readers) ->
 #[inline(always)]
 pub(super) fn write_reads_closed(closed: &crate::sync::AtomicBool) -> bool {
     closed.load(AtomicOrdering::SeqCst)
+}
+
+/// A handle's write of a shared table in flight, from before its pin to
+/// its end, an unwind's included, in its slot's word (`WriteCount`). No
+/// write of a handle's begins inside another: a read-modify-write's closure
+/// runs once its write has ended.
+pub(super) struct WriteInFlight<'a> {
+    word: &'a crate::sync::AtomicBool,
+}
+
+/// A handle's write begins: its word set, and then the caller pins and
+/// reads whether the table is closed (`write_reads_closed`). The freeze's
+/// side is the flag and `write_is_out`. The word is ordered by the pin
+/// after it: a write that read the table open pinned before the freeze's
+/// bump, and the freeze reads the pin, and with it the word, before it
+/// reads the word. A write inside an operation pins nothing, and fences
+/// for itself (`write_nests`): the model is
+/// `loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for`.
+#[inline(always)]
+pub(super) fn write_begins(word: &crate::sync::AtomicBool) -> WriteInFlight<'_> {
+    // The handle's own word: no other thread writes it.
+    debug_assert!(
+        !word.load(AtomicOrdering::Relaxed),
+        "a write begun inside another of its handle's"
+    );
+    word.store(true, AtomicOrdering::Release);
+    WriteInFlight { word }
+}
+
+/// The order a write made inside an operation of its handle's puts between
+/// its word and its read of whether the table is closed, where the pin that
+/// orders the two of any other write is older than either.
+pub(super) fn write_nests() {
+    crate::sync::fence(AtomicOrdering::SeqCst);
+}
+
+impl Drop for WriteInFlight<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // A release: what the write stored is seen by a freeze that finds
+        // it out.
+        self.word.store(false, AtomicOrdering::Release);
+    }
+}
+
+/// Whether no write that may have read the table open is in flight in the
+/// slot `s` with the word `word`, asked after the close's flag, bump and
+/// barrier.
+pub(super) fn write_is_out(s: &Slot, word: &crate::sync::AtomicBool) -> bool {
+    // For its order alone (`write_begins`).
+    s.epoch.load(AtomicOrdering::SeqCst);
+    !word.load(AtomicOrdering::SeqCst)
 }
 
 /// A snapshot's end (`Reader::release`), past its flag: the unpin and the

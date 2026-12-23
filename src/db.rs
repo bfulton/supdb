@@ -523,6 +523,13 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[path = "db/tests/beside.rs"]
+mod beside;
+#[cfg(test)]
+#[path = "db/tests/panics.rs"]
+mod panics;
+
+#[cfg(test)]
 #[path = "db/tests/streaming_writes.rs"]
 mod streaming_writes;
 
@@ -562,6 +569,10 @@ mod shared_table;
 #[path = "db/tests/put_index.rs"]
 mod put_index;
 
+#[cfg(test)]
+#[path = "db/tests/table_ends.rs"]
+mod table_ends;
+
 /// Why a handle's unpin cannot be trusted to see a retire list
 /// (`Readers::unpin`), on the processors: a leave's unpin (a release) and
 /// then its read of the list's length, against a retirement's push and
@@ -572,8 +583,7 @@ mod put_index;
 /// The lib's spinning litmus tests, one at a time: each starts threads
 /// that spin on each other's stores round after round, and two at once
 /// on a box of four cores leave a round's threads descheduled a quantum at
-/// a time (`room_order`'s litmus ran 752 rounds in its three seconds beside
-/// `quiet_litmus`'s, a million alone).
+/// a time.
 #[cfg(test)]
 pub(crate) fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
     static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -598,6 +608,10 @@ mod quiet_litmus;
 #[cfg(test)]
 #[path = "db/tests/lockfree.rs"]
 mod lockfree;
+
+#[cfg(test)]
+#[path = "db/tests/owed_slot.rs"]
+mod owed_slot;
 
 #[cfg(test)]
 #[path = "db/tests/merge_runs.rs"]

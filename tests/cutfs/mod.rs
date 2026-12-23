@@ -30,7 +30,10 @@
 //! bytes; under `Mode::Tear` each directory's names as one of the states
 //! its changes since the sync passed through, and each file's length its
 //! synced one or its present one, each 512-byte sector of it from the
-//! synced bytes, the present ones, or zeros past the synced length.
+//! synced bytes, the present ones, the ones a write since the sync left
+//! there and another wrote over, or zeros past the synced length. A file
+//! whose last name went since its directory's sync is laid the same way,
+//! from its bytes as its name went.
 //!
 //! `taken` turns true as the cut starts, before anything is read: a call
 //! that returned while it is still false returned before the cut, and
@@ -57,7 +60,10 @@
 //!   maps does. A lost page written again, whatever with, is covered by the
 //!   next sync.
 //!
-//! What it does not model: a journal's failed commit, which takes ext4 or
+//! What it does not model: a write through an open descriptor of a file
+//! whose last name has gone, whose bytes are kept as they were then; a
+//! sector's bytes between two of its rewrites past the last `KEPT_OVER`;
+//! a journal's failed commit, which takes ext4 or
 //! xfs read only, and the block layer's own retries. `tests/kernel.rs`
 //! holds the layer's answer beside a kernel's, on a device that fails
 //! writes for one call's length (`scripts/kernel.sh`, by hand).
@@ -106,6 +112,11 @@ pub struct Cut {
     /// Each file's synced bytes and, where a name reaches it, its present
     /// ones.
     data: HashMap<Id, (Vec<u8>, Option<Vec<u8>>)>,
+    /// The sectors written over since each file's last sync (`Over`).
+    over: HashMap<Id, Vec<Over>>,
+    /// Where each directory stands, by identity: one renamed since its
+    /// parent's sync is laid under its old name with what its syncs covered.
+    at: HashMap<Id, PathBuf>,
     /// The step the cut was taken before, and its call.
     pub step: u64,
     pub what: String,
@@ -178,10 +189,22 @@ pub type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 /// does with it.
 pub type AfterHook = Arc<dyn Fn(&str, &Path, Option<i32>, c_int) + Send + Sync>;
 
+/// A sector as it stood before a write went over it: the session's ticket
+/// then, the sector's number and its bytes.
+type Over = (u64, usize, Vec<u8>);
+
+/// The states of one sector kept between two syncs of its file.
+const KEPT_OVER: usize = 4;
+
 struct Sess {
     roots: Vec<PathBuf>,
     dirs: HashMap<PathBuf, DirLog>,
     images: HashMap<Id, Vec<u8>>,
+    /// The bytes of each file whose last name went, as they stood then,
+    /// kept while a cut may still lay a name of it.
+    gone: HashMap<Id, Vec<u8>>,
+    /// The sectors written over since each file's last sync.
+    over: HashMap<Id, Vec<Over>>,
     steps: u64,
     cut_at: Option<u64>,
     cut: Option<Cut>,
@@ -568,6 +591,8 @@ fn take(sid: usize, n: u64, what: String) {
     let mut cut = Cut {
         dirs: BTreeMap::new(),
         data: HashMap::new(),
+        over: s.over.clone(),
+        at: HashMap::new(),
         step: n,
         what,
         trail: s.trail.clone(),
@@ -579,6 +604,8 @@ fn take(sid: usize, n: u64, what: String) {
         walk(&r, &mut now, &mut paths);
     }
     for (d, l) in &now {
+        let below = l.iter().filter(|(_, e)| e.dir);
+        cut.at.extend(below.map(|(n, e)| (e.id, d.join(n))));
         hold_names(s, d, l);
     }
     let mut keys: Vec<PathBuf> = s.dirs.keys().cloned().collect();
@@ -604,7 +631,10 @@ fn take(sid: usize, n: u64, what: String) {
                     // cover is what stands now, laid or not as the mode
                     // lays any byte no sync covers.
                     let synced = s.images.get(&e.id).cloned().unwrap_or_default();
-                    let present = paths.get(&e.id).and_then(|p| own_read("the cut", p, true));
+                    let present = paths
+                        .get(&e.id)
+                        .and_then(|p| own_read("the cut", p, true))
+                        .or_else(|| s.gone.get(&e.id).cloned());
                     (synced, present)
                 });
             }
@@ -630,6 +660,17 @@ fn walk(d: &Path, now: &mut BTreeMap<PathBuf, Listing>, paths: &mut HashMap<Id, 
 /// A call on a descriptor that changes a file's bytes: a step where the
 /// file is in a watched tree, and its call made under the gate.
 fn on_fd(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
+    on_fd_over(fd, what, None, real)
+}
+
+/// `on_fd` of a write of `n` bytes at `at`, or where the descriptor
+/// stands: the sectors it goes over are kept first (`Over`).
+fn on_fd_over(
+    fd: c_int,
+    what: &str,
+    span: Option<(Option<i64>, usize)>,
+    real: impl FnOnce() -> c_long,
+) -> c_long {
     if ACTIVE.load(Ordering::Acquire) == 0 {
         return real();
     }
@@ -643,6 +684,9 @@ fn on_fd(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
         Some(Some(e)) => failed(e),
         Some(None) => {
             let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, n)) = span {
+                enter(|| keep_over(fd, at, n));
+            }
             let r = real();
             if r >= 0 && writes(what) {
                 // What the call left in `errno`, which the record below
@@ -656,6 +700,64 @@ fn on_fd(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
             r
         }
         None => real(),
+    }
+}
+
+/// The sectors a write of `n` bytes is about to go over, kept as they
+/// stand where the file's last sync did not leave them so.
+fn keep_over(fd: c_int, at: Option<i64>, n: usize) {
+    use std::os::unix::fs::FileExt;
+    let Some(id) = id_of_fd(fd) else { return };
+    let Ok(f) = std::fs::File::open(format!("/proc/self/fd/{fd}")) else {
+        return;
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let at = match at {
+        Some(at) => at as u64,
+        // SAFETY: two calls that move nothing and take no pointer.
+        None if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_APPEND != 0 => len,
+        // SAFETY: as above.
+        None => unsafe { libc::syscall(libc::SYS_lseek, fd, 0, libc::SEEK_CUR) }.max(0) as u64,
+    };
+    let from = at / SECTOR as u64 * SECTOR as u64;
+    let to = (at + n as u64).div_ceil(SECTOR as u64) * SECTOR as u64;
+    let to = to.min(len);
+    if from >= to {
+        return;
+    }
+    let mut was = vec![0u8; (to - from) as usize];
+    if f.read_exact_at(&mut was, from).is_err() {
+        return;
+    }
+    let Some(p) = fd_path(fd) else { return };
+    let mut st = state();
+    let Some(sid) = session_of(&st, &p) else {
+        return;
+    };
+    let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
+        return;
+    };
+    s.tick += 1;
+    let t = s.tick;
+    let synced = s.images.get(&id).map_or(&[][..], |b| b);
+    let kept = s.over.entry(id).or_default();
+    for (i, bytes) in was.chunks(SECTOR).enumerate() {
+        let sector = from as usize / SECTOR + i;
+        let mut b = vec![0u8; SECTOR];
+        b[..bytes.len()].copy_from_slice(bytes);
+        let mut old = vec![0u8; SECTOR];
+        if let Some(o) = synced.get(sector * SECTOR..) {
+            let n = o.len().min(SECTOR);
+            old[..n].copy_from_slice(&o[..n]);
+        }
+        if b == old || kept.iter().any(|o| o.1 == sector && o.2 == b) {
+            continue;
+        }
+        if kept.iter().filter(|o| o.1 == sector).count() >= KEPT_OVER {
+            let first = kept.iter().position(|o| o.1 == sector).unwrap();
+            kept.remove(first);
+        }
+        kept.push((t, sector, b));
     }
 }
 
@@ -1164,6 +1266,17 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
                     // those after it are not.
                     l.since.retain(|(t, _)| *t > ticket);
                     l.durable = names;
+                    let named = |id: &Id| {
+                        s.dirs.values().any(|l| {
+                            std::iter::once(&l.durable)
+                                .chain(l.since.iter().map(|(_, x)| x))
+                                .any(|x| x.values().any(|e| e.id == *id))
+                        })
+                    };
+                    let stale: Vec<Id> = s.gone.keys().filter(|id| !named(id)).copied().collect();
+                    for id in stale {
+                        s.gone.remove(&id);
+                    }
                 }
             } else if let Some((id, bytes)) = file {
                 if s.ticks.get(&Key::File(id)).is_none_or(|&t| t < ticket) {
@@ -1178,6 +1291,9 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
                         _ => bytes,
                     };
                     s.images.insert(id, bytes);
+                    if let Some(v) = s.over.get_mut(&id) {
+                        v.retain(|o| o.0 > ticket);
+                    }
                 }
             }
         }
@@ -1189,27 +1305,31 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
 
 /// A call that changes names: a step for each watched path, its call made
 /// under the gate, and the names of each directory it touched kept after.
+/// A rule's failure of a step (`Fault`) is the call's answer, and the call
+/// is not made.
 fn on_names(what: &str, paths: &[Option<PathBuf>], real: impl FnOnce() -> c_long) -> c_long {
     if ACTIVE.load(Ordering::Acquire) == 0 {
         return real();
     }
     let hit = enter(|| {
         let mut hit: Vec<(usize, PathBuf)> = Vec::new();
-        let mut fault = None;
         // A path in a watched tree, not a watched directory itself, whose
         // parent is outside every tree.
         for p in paths.iter().flatten() {
             if let Some(sid) = p.parent().and_then(find) {
-                fault = fault.or(step(sid, what, p));
+                if let Some(e) = step(sid, what, p) {
+                    return Err(e);
+                }
                 hit.push((sid, p.clone()));
             }
         }
-        (hit, fault)
-    });
-    let (hit, fault) = hit.unwrap_or_default();
-    if let Some(e) = fault {
-        return failed(e);
-    }
+        Ok(hit)
+    })
+    .unwrap_or(Ok(Vec::new()));
+    let hit = match hit {
+        Ok(hit) => hit,
+        Err(e) => return failed(e),
+    };
     if hit.is_empty() {
         return real();
     }
@@ -1225,12 +1345,45 @@ fn on_names(what: &str, paths: &[Option<PathBuf>], real: impl FnOnce() -> c_long
         }
     });
     let _g = GATE.read().unwrap_or_else(|e| e.into_inner());
+    // The file that loses a name by the call, with its bytes: the one
+    // unlinked, or the one renamed over. A name it keeps outside the
+    // watched trees is one a cut does not look under.
+    let losing = match what {
+        "unlink" | "unlinkat" => hit.first(),
+        "rename" if paths.iter().flatten().count() == 2 => hit.last(),
+        _ => None,
+    };
+    let losing = losing.and_then(|(sid, p)| {
+        enter(|| {
+            let m = std::fs::symlink_metadata(p).ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((*sid, id_of(p)?, own_read(what, p, true)?))
+        })
+        .flatten()
+    });
     let r = real();
     // What the call left in `errno`, which the reads below would move.
     // SAFETY: this thread's own errno.
     let errno = unsafe { *libc::__errno_location() };
     enter(|| {
         let mut st = state();
+        if let (0, Some((sid, id, bytes))) = (r, losing) {
+            // A rename of a file over its other name takes neither.
+            if !hit.iter().any(|(_, p)| id_of(p) == Some(id)) {
+                if let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) {
+                    s.gone.insert(id, bytes);
+                }
+            }
+        }
+        if let (0, "rename", [Some(from), Some(to)]) = (r, what, paths) {
+            for sid in &sids {
+                if let Some(s) = st.sessions.get_mut(*sid).and_then(|s| s.as_mut()) {
+                    move_dir(s, from, to);
+                }
+            }
+        }
         // Each name the call gave, as it stands now, applied to its
         // directory's kept names -- every name of the call before any
         // directory's names are recorded, so that a rename within one
@@ -1292,6 +1445,34 @@ fn on_names(what: &str, paths: &[Option<PathBuf>], real: impl FnOnce() -> c_long
     r
 }
 
+/// A directory renamed: what its syncs covered, of it and of every
+/// directory below it, is known by its new path.
+fn move_dir(s: &mut Sess, from: &Path, to: &Path) {
+    // `join` of an empty rest leaves a slash, which `components` drops.
+    let moved = |p: &Path| p.strip_prefix(from).ok().map(|rest| to.join(rest));
+    let under: Vec<PathBuf> = s
+        .dirs
+        .keys()
+        .filter(|p| p.starts_with(from))
+        .cloned()
+        .collect();
+    if under.is_empty() {
+        return;
+    }
+    s.dirs.retain(|p, _| !p.starts_with(to));
+    s.ticks
+        .retain(|k, _| !matches!(k, Key::Dir(p) if p.starts_with(to)));
+    for p in under {
+        let new: PathBuf = moved(&p).unwrap_or_default().components().collect();
+        if let Some(l) = s.dirs.remove(&p) {
+            s.dirs.insert(new.clone(), l);
+        }
+        if let Some(t) = s.ticks.remove(&Key::Dir(p)) {
+            s.ticks.insert(Key::Dir(new), t);
+        }
+    }
+}
+
 /// # Safety
 /// libc's `close`. Where a writeback error is recorded on the file and this
 /// is its last description, the record goes with it (`WbFault`, line 4). What
@@ -1338,7 +1519,26 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
         });
     }
     // SAFETY: the call's own argument.
-    ret_int(unsafe { libc::syscall(libc::SYS_close, fd) })
+    ret_int(unsafe { close_for_real(fd) })
+}
+
+#[cfg(not(supdb_tsan))]
+unsafe fn close_for_real(fd: c_int) -> libc::c_long {
+    // SAFETY: the call's own argument.
+    unsafe { libc::syscall(libc::SYS_close, fd) }
+}
+
+/// Through the thread sanitizer's own `close`, which this layer's stands in
+/// front of: it holds what was done to a descriptor by its number until the
+/// number is closed, and one closed behind its back and given out again is a
+/// race to it.
+#[cfg(supdb_tsan)]
+unsafe fn close_for_real(fd: c_int) -> libc::c_long {
+    extern "C" {
+        fn __interceptor_close(fd: c_int) -> c_int;
+    }
+    // SAFETY: as `close`, which it is.
+    libc::c_long::from(unsafe { __interceptor_close(fd) })
 }
 
 fn ret_int(r: c_long) -> c_int {
@@ -1412,17 +1612,30 @@ pub unsafe extern "C" fn splice(
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize {
     // SAFETY: as `fsync`.
-    on_fd(fd, "write", || unsafe {
+    on_fd_over(fd, "write", Some((None, n)), || unsafe {
         libc::syscall(libc::SYS_write, fd, buf, n)
     }) as isize
+}
+
+/// The bytes a vectored write names.
+///
+/// # Safety
+/// `iov` is an array of `n` spans.
+unsafe fn iov_len(iov: *const libc::iovec, n: c_int) -> usize {
+    (0..n.max(0) as usize)
+        // SAFETY: within the caller's array.
+        .map(|i| unsafe { (*iov.add(i)).iov_len })
+        .sum()
 }
 
 /// # Safety
 /// libc's `writev`.
 #[no_mangle]
 pub unsafe extern "C" fn writev(fd: c_int, iov: *const libc::iovec, n: c_int) -> isize {
+    // SAFETY: the caller's array of `n` spans, by the call's contract.
+    let len = unsafe { iov_len(iov, n) };
     // SAFETY: as `fsync`.
-    on_fd(fd, "writev", || unsafe {
+    on_fd_over(fd, "writev", Some((None, len)), || unsafe {
         libc::syscall(libc::SYS_writev, fd, iov, n)
     }) as isize
 }
@@ -1432,7 +1645,7 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const libc::iovec, n: c_int) ->
 #[no_mangle]
 pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, n: usize, at: i64) -> isize {
     // SAFETY: as `fsync`.
-    let r = on_fd(fd, "pwrite", || unsafe {
+    let r = on_fd_over(fd, "pwrite", Some((Some(at), n)), || unsafe {
         libc::syscall(libc::SYS_pwrite64, fd, buf, n, at)
     }) as isize;
     if r > 0 && ACTIVE.load(Ordering::Acquire) != 0 {
@@ -1555,8 +1768,10 @@ pub unsafe extern "C" fn sendfile64(out_fd: c_int, in_fd: c_int, off: *mut i64, 
 /// word.
 #[no_mangle]
 pub unsafe extern "C" fn pwritev(fd: c_int, iov: *const libc::iovec, n: c_int, at: i64) -> isize {
+    // SAFETY: the caller's array of `n` spans, by the call's contract.
+    let len = unsafe { iov_len(iov, n) };
     // SAFETY: as `fsync`.
-    on_fd(fd, "pwritev", || unsafe {
+    on_fd_over(fd, "pwritev", Some((Some(at), len)), || unsafe {
         libc::syscall(libc::SYS_pwritev, fd, iov, n, at, 0)
     }) as isize
 }
@@ -1757,6 +1972,8 @@ pub fn watch(roots: &[&Path]) -> Session {
             roots: roots.clone(),
             dirs: HashMap::new(),
             images: HashMap::new(),
+            gone: HashMap::new(),
+            over: HashMap::new(),
             steps: 0,
             cut_at: None,
             cut: None,
@@ -1817,6 +2034,8 @@ pub fn watch(roots: &[&Path]) -> Session {
 fn baseline(s: &mut Sess) {
     s.dirs.clear();
     s.images.clear();
+    s.gone.clear();
+    s.over.clear();
     s.ticks.clear();
     let mut now = BTreeMap::new();
     let mut paths = HashMap::new();
@@ -1991,6 +2210,34 @@ impl Session {
         self.with(|s| s.skipped)
     }
 
+    /// The cut's state under `mode` written into `to`, an empty directory
+    /// in no watched tree, as the session's one root would hold it: the
+    /// watched tree is left as it stands, and whoever holds it open goes
+    /// on. Without a cut taken, one is taken first; it is spent here.
+    pub fn restore_into(&self, mode: Mode, to: &Path) {
+        self.cut_now();
+        self.check_names();
+        let (cut, root) = self.with(|s| {
+            assert_eq!(s.roots.len(), 1, "one root to lay");
+            (s.cut.take().expect("a cut was taken"), s.roots[0].clone())
+        });
+        let mut rng = match mode {
+            Mode::Drop => None,
+            Mode::Tear(seed) => Some(Rng(seed | 1)),
+        };
+        enter(|| {
+            lay_at(
+                &cut,
+                &root,
+                to,
+                &mut rng,
+                &mut HashMap::new(),
+                &mut Vec::new(),
+            )
+        })
+        .expect("not inside the layer");
+    }
+
     /// Write the cut's state under `mode` into the watched trees, which
     /// nothing else may touch meanwhile (the store that wrote them is
     /// gone), and take it as synced: the session goes on from there with
@@ -2012,7 +2259,7 @@ impl Session {
             for r in s.roots.clone() {
                 clear(&r);
                 let mut done: HashMap<Id, PathBuf> = HashMap::new();
-                lay(&cut, &r, &mut rng, &mut done, &mut torn);
+                lay_at(&cut, &r, &r, &mut rng, &mut done, &mut torn);
                 // The names the cut found that the laid state lacks.
                 if let Some(present) = cut.dirs.get(&r).and_then(|v| v.last()) {
                     let laid = list(&r);
@@ -2100,9 +2347,11 @@ fn clear(d: &Path) {
     }
 }
 
-fn lay(
+/// The state of the watched directory `d` laid at `to`.
+fn lay_at(
     cut: &Cut,
     d: &Path,
+    to: &Path,
     rng: &mut Option<Rng>,
     done: &mut HashMap<Id, PathBuf>,
     torn: &mut Vec<String>,
@@ -2115,10 +2364,18 @@ fn lay(
         Some(r) => &states[r.below(states.len())],
     };
     for (name, e) in l {
-        let p = d.join(name);
+        let p = to.join(name);
         if e.dir {
             std::fs::create_dir(&p).expect("a directory made");
-            lay(cut, &p, rng, done, torn);
+            let stood = cut.at.get(&e.id).cloned();
+            lay_at(
+                cut,
+                &stood.unwrap_or_else(|| d.join(name)),
+                &p,
+                rng,
+                done,
+                torn,
+            );
             continue;
         }
         if let Some(first) = done.get(&e.id) {
@@ -2128,7 +2385,8 @@ fn lay(
         let (synced, present) = cut.data.get(&e.id).cloned().unwrap_or_default();
         let bytes = match (rng.as_mut(), present) {
             (Some(r), Some(present)) if present != synced => {
-                let b = tear(&synced, &present, r);
+                let over = cut.over.get(&e.id).map_or(&[][..], |v| v);
+                let b = tear(&synced, &present, over, r);
                 if b != synced && b != present {
                     torn.push(name.to_string_lossy().into_owned());
                 }
@@ -2144,7 +2402,7 @@ fn lay(
 const SECTOR: usize = 512;
 
 /// One state of a file between its synced bytes and its present ones.
-fn tear(synced: &[u8], present: &[u8], r: &mut Rng) -> Vec<u8> {
+fn tear(synced: &[u8], present: &[u8], over: &[Over], r: &mut Rng) -> Vec<u8> {
     let len = if r.below(2) == 0 {
         synced.len()
     } else {
@@ -2163,7 +2421,10 @@ fn tear(synced: &[u8], present: &[u8], r: &mut Rng) -> Vec<u8> {
     while i < len {
         let a = at(synced, i);
         let b = at(present, i);
-        let pick = if a == b {
+        let between: Vec<&Over> = over.iter().filter(|o| o.1 == i / SECTOR).collect();
+        let pick = if !between.is_empty() && r.below(3) == 0 {
+            between[r.below(between.len())].2.clone()
+        } else if a == b {
             a
         } else if i >= synced.len() {
             // Past the synced length: the present bytes or none.

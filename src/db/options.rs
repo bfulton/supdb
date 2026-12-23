@@ -286,8 +286,12 @@ pub struct Options {
     /// refaults where it counts them, at the open and again as the store
     /// runs. Stated, the store reads none of it: every quantity it sizes by
     /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget) is sized by this, with no
-    /// anonymous memory charged against it and no refaults counted. For a
+    /// tables' bound, the compact form's budget, the plaintext a store
+    /// under a cipher holds where `StoreCipher::cache_bytes` is unset) is
+    /// sized by this, with no
+    /// refaults counted and no anonymous memory charged against it but, as
+    /// the scan cache grows, the store's own memtables and block cache, what
+    /// idle handles hold of it (`scan_cache_bytes`) among it. For a
     /// caller that knows its memory better than the platform says, and for
     /// a measurement that has to read the same in two runs.
     pub memory_budget: Option<u64>,
@@ -363,7 +367,7 @@ pub struct Options {
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
     /// The I/O class of the seal and merge threads: `Normal`, the default, or
-    /// `Idle`, the kernel's idle class (Linux only).
+    /// `Low`, the kernel's best-effort class at its lowest level (Linux only).
     pub background_io: BackgroundIo,
     /// The bytes a segment's writer streams between fdatasyncs, so its dirty
     /// pages leave in slices rather than in one flush at the end. Zero, the
@@ -1169,10 +1173,11 @@ pub struct Options {
     /// Under `ReadAdvice::Adaptive`, the bytes a scan must expect to walk
     /// before the kernel's readahead is asked for it, 256 KiB by default. The
     /// span is the scan's limit times the mean bytes a key takes in the live
-    /// segments; a scan below it reads under `MADV_RANDOM`, where a short
-    /// scan's seeks pay for no readahead they never read, and one at or above
-    /// it under the kernel's default, where the readahead is what the scan goes
-    /// on to use. It is not the device's readahead window.
+    /// segments, and for a scan with an end (`Reader::scan_range`,
+    /// `Reader::scan_prefix`) the keys it has walked times that; a scan below
+    /// it reads under `MADV_RANDOM`, where a short scan's seeks pay for no
+    /// readahead they never read, and one at or above it under the kernel's
+    /// default, where the readahead is what the scan goes on to use. It is not the device's readahead window.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it
@@ -1209,10 +1214,22 @@ pub struct Options {
     /// scans read over unsealed keys, so a scan over them walks one sorted copy
     /// instead of merging the partition with the writes above it; on by
     /// default. A block is built at a scan's first read of it and kept current
-    /// with the writes to the keys it owns. What the cache costs is memory,
-    /// bounded by `scan_cache_bytes`. Off, every scan merges.
+    /// with the writes to the keys it owns. A block with a key whose values
+    /// pass 256 KiB, or whose values together pass a few megabytes, is merged
+    /// at each scan and not copied. What the cache costs is memory, bounded by
+    /// `scan_cache_bytes`. Off, every scan merges.
     pub scan_block_cache: bool,
-    /// The most bytes the block cache holds in built blocks. Zero, the
+    /// The most bytes the block cache holds in built blocks: the writer's,
+    /// which every handle's scans read while they are whole, and beside
+    /// them the same again for the blocks the caller's handles build for
+    /// themselves, together. A handle has of that what the others leave, or
+    /// an even part of it where they leave less: a handle that filled the
+    /// cache before the others came keeps what it built until it next
+    /// builds or drops, and while such handles sit idle the handles hold up
+    /// to twice the budget between them. A handle that holds its part builds
+    /// one block in eight of those its scans come to past it, in place of
+    /// one it held, and merges the rest as with the cache off; one left
+    /// room for fewer than four blocks merges them all. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
     /// the cgroup's bound or of the machine's memory, none where neither can
     /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least
@@ -1854,11 +1871,12 @@ pub struct Options {
     pub settle_apply_looks: bool,
     /// Whether a pass on the upkeep thread gives the writer its upkeep
     /// back at the pass's next step once the writer wants it: the log is
-    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time and the
-    /// frozen tables' carried tails `UPKEEP_YIELD_WRITES` writes at a
-    /// time, the fill stops at its next sixty-four blocks, the pass is
-    /// marked short -- nothing of it published, the commit re-posted --
-    /// and the rest is the writer's own to file at its look. The writer takes
+    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time, after
+    /// what tables frozen since left unsettled, `UPKEEP_YIELD_WRITES`
+    /// writes at a time, the fill stops at its next sixty-four blocks, the
+    /// pass is marked short -- nothing of it published, the commit
+    /// re-posted -- and the rest is the writer's own to file at its look,
+    /// the frozen tables' first. The writer takes
     /// its upkeep back at every scan and at most of its publishes, waiting
     /// for the pass in flight, and with the thread filing a burst's
     /// batches that pass covers whatever was lent
@@ -4101,6 +4119,15 @@ impl Options {
     #[inline(always)]
     pub(super) fn inject(&self) -> Option<&std::sync::Arc<zfile::ZInject>> {
         None
+    }
+
+    /// The room a stated memory (`memory_budget`) leaves what a store holds
+    /// of it: the memory less the margin, and sixty-four mebibytes at least
+    /// where that much was stated.
+    #[cfg(feature = "cipher")]
+    pub(super) fn stated_room(&self) -> Option<u64> {
+        self.memory_budget
+            .map(|b| zselect::Budget::of(b, 0, None).budget.max(b.min(64 << 20)))
     }
 
     /// The platform's memory as the store reads it: the caller's statement
