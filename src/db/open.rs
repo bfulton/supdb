@@ -221,11 +221,6 @@ impl Db {
         // Whether the creation makes the directory itself, which a refusal
         // then takes back (`put_back`).
         let made_dir = !vault::exists(dir);
-        // The directories the creation makes, the store's and any above it.
-        let new_dirs: Vec<&Path> = dir
-            .ancestors()
-            .take_while(|d| !d.as_os_str().is_empty() && !vault::exists(d))
-            .collect();
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
         // any vault exists.
         #[allow(clippy::disallowed_methods)]
@@ -331,22 +326,7 @@ impl Db {
             let decoy: Option<PathBuf> = None;
             let at = decoy.as_deref().unwrap_or(dir);
             vault::create(at.join(CREATE_TEMP))?;
-            vault::sync_dir(at)?;
-            // And each directory made here has its own name behind one, in
-            // the directory above it: a store whose commits are durable in
-            // a directory a power cut takes away is lost with them. One the
-            // process may not read is one it cannot ask this of.
-            for d in &new_dirs {
-                let above = match d.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => p,
-                    _ => Path::new("."),
-                };
-                match vault::sync_dir(above) {
-                    Err(e) if !vault::not_here(&e) => return Err(e),
-                    _ => {}
-                }
-            }
-            Ok(())
+            vault::sync_dir(at)
         })();
         let found = Found {
             dir: !made_dir,

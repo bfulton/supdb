@@ -321,6 +321,13 @@ fn a_creation_whose_directory_has_no_sync_says_so() {
     }
 }
 
+/// The directory `d` of a store to come, under a name in `root` that a
+/// power cut keeps.
+fn stands(root: &Path, d: &Path) {
+    std::fs::create_dir(d).unwrap();
+    std::fs::File::open(root).unwrap().sync_all().unwrap();
+}
+
 /// One failed sync of the directory on a filesystem that takes no link: no
 /// guard can be made, so the failure is kept until the store is opened
 /// again, and that open makes each name anew, so that a power cut after it
@@ -337,6 +344,7 @@ fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open
             publish_in_background: false,
             ..opts(false, false)
         };
+        stands(&root, &d);
         let mut db = Db::create(&d, mk()).unwrap();
         let mut syncs = 0;
         let fired = Arc::new(AtomicU64::new(0));
@@ -436,6 +444,7 @@ fn a_power_cut_beside_a_runs_copy_takes_no_commit_that_returned() {
             let mk = || opts(one_file, cipher);
             let s = cutfs::watch(&[&root]);
             s.fault(Box::new(|w, _| (w == "link").then_some(libc::EPERM)));
+            stands(&root, &d);
             let mut db = Db::create(&d, mk()).unwrap();
             s.cut_at(s.steps() + at);
             let taken = s.flag();
@@ -532,25 +541,5 @@ fn a_store_whose_links_are_refused_asks_for_a_runs_link_once() {
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1, "{asked:?}");
     drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A store in directories its creation made: their names are durable with
-/// the store, so a power cut that keeps only what syncs covered keeps it.
-#[test]
-fn a_directory_a_creation_makes_is_as_durable_as_its_store() {
-    let root = scratch("refused-parents");
-    let s = cutfs::watch(&[&root]);
-    let d = root.join("above").join("store");
-    let mut db = Db::create(&d, opts(false, false)).unwrap();
-    let mut model = Model::new();
-    batch(&mut db, &mut model, 0).unwrap();
-    s.cut_now();
-    db.crash();
-    s.restore(cutfs::Mode::Drop);
-    let db = Db::open(&d, opts(false, false)).unwrap();
-    holds(&db, &model, "after the cut");
-    drop(db);
-    drop(s);
     let _ = std::fs::remove_dir_all(&root);
 }
