@@ -470,9 +470,11 @@ pub(super) const MANIFEST_HEAD: &[u8; 8] = b"SUPDBMAN";
 pub(super) const MANIFEST_CLEAN: u32 = 1;
 
 /// The bit of the same word that says the store keeps a log: its live
-/// file's name was behind a directory barrier before the slot was written,
-/// and from then on the directory always holds a log file. A creation's
-/// slot says so and so does every slot the segment work writes
+/// file's name was made before the slot's, and from then on the directory
+/// always holds a log file. A creation makes its log file and then renames its
+/// slot into place, and one sync of the directory covers both: the bit rests
+/// there on a filesystem that keeps a directory's changes in the order they
+/// were made, as a journal does. A creation's slot says so and so does every slot the segment work writes
 /// (`Maint::write_slot`); a checkpoint's, which holds no log, does not. A
 /// store whose slot says it and whose directory holds no log file has lost
 /// what the log held (`Db::log_refusal`). A release from before the bit

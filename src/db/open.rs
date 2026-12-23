@@ -1087,8 +1087,8 @@ impl Db {
     /// segment under its final name that the manifest does not name may be
     /// one a seal renamed into place and never synced, swept here. The WAL
     /// replays whatever outlived the last seal, torn tail tolerated. A
-    /// directory with no segments and only a WAL is a store killed before
-    /// its first seal, and it opens -- the brief's P-E. An open is also how
+    /// directory with no segments, a manifest slot and a WAL is a store
+    /// killed before its first seal, and it opens. An open is also how
     /// a store that kept a failed sync of its log or of an ordered run's
     /// file answers commits again (`SyncPolicy`): it reads what the device
     /// holds, the run's file to its last commit marker. So is a store whose
@@ -1096,43 +1096,52 @@ impl Db {
     /// and the open replays the log that holds their writes and recovers a
     /// run's from its temp name.
     ///
-    /// What the open replays from the log is visible from the open on, and
-    /// is not taken as durable: after a process kill it is read out of the
-    /// page cache, where a power cut can still take it, so the first
-    /// `sync` or `flush` after an open that replayed frames makes them
+    /// The manifest's slots, the log and the runs are read from the device,
+    /// since the page cache keeps what a failed write to the device lost:
+    /// the open gives their pages back before it reads them, which waits for
+    /// those a killed process left to be written. A file whose pages the
+    /// kernel keeps all the same, another process having it mapped or the
+    /// system giving no such advice, is read as it is and copied to a new
+    /// file under its name once the open has decided, which takes its size in
+    /// room; one on a filesystem that is memory is taken as it stands. In
+    /// the clear the segments' ordered indexes are taken so too.
+    ///
+    /// What the open replays from the log is visible from the open on.
+    /// Under `SyncPolicy::Always` it is synced before the open returns, as
+    /// every commit is before it is acknowledged. Under the other policies it
+    /// is not taken as durable: the device's own cache may hold it, so the
+    /// first `sync` or `flush` after an open that replayed frames makes them
     /// durable as it would frames committed since. A log file that begins
     /// with a sector of zeroes, the first page of a file no sync ever
     /// covered and a power cut lost, is a log with nothing in it; a header
     /// that is neither a log's nor zeroes over its first sector is refused.
     ///
-    /// The manifest slots are read out of the page cache too, and both
-    /// are fdatasynced as the open found them before it removes any file
-    /// the slot it takes does not name -- under a cipher, an envelope
-    /// neither slot names included -- or writes over either slot: the slot
-    /// it takes, and the other, which a process kill part way through a
-    /// publish into it may have left torn in the cache over a record the
-    /// device holds whole. An fdatasync of each small file, through the
-    /// descriptor it was read through, of nothing where it was already on
-    /// the device; a slot file that is not there is not made.
+    /// Both manifest slots are fdatasynced as the open found them before it
+    /// removes any file the slot it takes does not name -- under a cipher,
+    /// an envelope neither slot names included -- or writes over either slot:
+    /// the slot it takes, and the other, which a process kill part way
+    /// through a publish into it may have left torn. An fdatasync of each
+    /// small file, through the descriptor it was read through; a slot file
+    /// that is not there is not made.
     ///
     /// The open removes and writes nothing until the slot it takes is held
-    /// to the directory, and refuses, with every file left as it found it,
-    /// where that slot cannot be the store: a segment it names is not in
-    /// the directory; no slot can be read beside `par-` or `pcs-` files,
-    /// or under a cipher beside segments' envelopes, which only a store
-    /// with a manifest writes; or, in the clear, a segment the slot does
+    /// to the directory -- but for a file's own name, given back from the
+    /// second one a failed sync of the directory left it -- and refuses, with
+    /// every file left as it found it, where that slot cannot be the store: a
+    /// segment it names is not in the directory; no slot can be read beside
+    /// any segment, log file or data file of a store's, or under a cipher
+    /// beside segments' envelopes, since every store has a slot from its
+    /// creation on; or, in the clear, a segment the slot does
     /// not name, newer than every segment it names and within what it
     /// covers, has a last key that no segment the slot names and no run's
     /// temp name holds -- which a crash never leaves, and damage that
     /// passes over a newer slot can. Only that one key of such a segment
     /// is read, and only in the segments whose fences take it in. In the
     /// clear the directory's one listing says which names are there; under
-    /// a cipher each envelope a slot names is looked for. Under a cipher such a segment's envelope has its key in no
-    /// slot the open can read: it is swept, and an open that passes over a
-    /// damaged slot and is not refused answers without the writes only
-    /// that slot named. A
-    /// store with no slot and only `seg-` files is one from before
-    /// manifests and opens from their names. Under
+    /// a cipher each envelope a slot names is looked for. Under a cipher such
+    /// a segment's envelope has its key in no slot the open can read: it is
+    /// swept, and an open that passes over a damaged slot and is not refused
+    /// answers without the writes only that slot named. Under
     /// `Options::manifest_pending` a pending segment the open reads back
     /// whole is fsynced, with its ordered index under `Options::ord_durable`
     /// and the directory, before the open writes the slot naming it durable.

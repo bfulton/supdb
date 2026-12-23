@@ -3720,9 +3720,9 @@ impl Maint {
     /// (`Db::checkpoint`): built under a temp name beside `dest` and
     /// renamed, so `dest` is either absent or a whole store, and a
     /// directory a crash left under the temp name is removed by the next
-    /// checkpoint to the same place. An open of a directory with segments
-    /// and no manifest takes every segment it finds for the store, which a
-    /// half-made checkpoint under its final name would be.
+    /// checkpoint to the same place. A half-made checkpoint under its final
+    /// name would be a directory with segments and no manifest, which an open
+    /// refuses as damage and a creation as a store.
     // The door (tests/data/door.txt): the caller's destination; refused under a cipher in
     // Db::checkpoint.
     #[allow(clippy::disallowed_methods)]

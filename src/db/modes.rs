@@ -20,10 +20,11 @@ use super::*;
 /// second however they are issued -- sharding cannot scale past 1.6x --
 /// so on a barrier-bound device the lever is fewer barriers per record.
 ///
-/// Frames an open replays count as unsynced under every policy, since a
-/// process kill leaves them in the page cache alone: the next sync the
-/// policy makes of the log, a `sync`, a `flush`, the durable landing of
-/// the seal they go to, or the first sync the policy makes of an ordered
+/// Frames an open replays are synced before the open returns under
+/// `Always`, and count as unsynced under every other policy, since the
+/// process that wrote them may have been killed before any sync: the next
+/// sync the policy makes of the log, a `sync`, a `flush`, the durable landing
+/// of the seal they go to, or the first sync the policy makes of an ordered
 /// run's file, which syncs the log first, makes them durable.
 ///
 /// A commit that answers `Err` has committed none of its batch and left
