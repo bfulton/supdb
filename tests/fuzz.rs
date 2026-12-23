@@ -303,7 +303,6 @@ const SWITCHES: &[(&str, Takes)] = &[
     ("ZFUZZ_OPTVARY", Takes::Flag),
     ("ZFUZZ_PIN_CFG", Takes::Number),
     ("ZFUZZ_POWER", Takes::Word(&["0", "1"])),
-    ("ZFUZZ_RECYCLE", Takes::Flag),
     ("ZFUZZ_ROLLBACK", Takes::Flag),
     ("ZFUZZ_SCANEVERY", Takes::Flag),
     ("ZFUZZ_SEEDKEY", Takes::Flag),
