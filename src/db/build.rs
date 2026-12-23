@@ -87,21 +87,64 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
 }
 
 /// The first rank of the piece `p` at or past `from` whose key is not below
-/// `bound`: a bounds walk's step over it (`OrdIndex::advance_below`). In a
-/// store under a cipher the heads between are passed by the top level, which
-/// is in memory from the first seek on, so that a step reads a stride of
-/// them and the keys that tie however far it goes, with a rest before each
-/// key (`Reader::bounds_rest`).
-#[inline(always)]
+/// `bound`, in a store under a cipher: a bounds walk's step over it
+/// (`OrdIndex::advance_below`). The heads between are passed by the top
+/// level, which is in memory from the first seek on, so that a step reads a
+/// stride of them and the keys that tie however far it goes, with a rest
+/// before each key (`Reader::bounds_rest`).
 pub(super) fn advance_piece(p: &Seg, from: usize, bound: &[u8], rd: &Reader) -> usize {
-    let from = match &rd.shared.pager {
-        Some(_) => p.ord.stride_window(bound).map_or(from, |w| from.max(w.0)),
-        None => from,
-    };
+    let from = p.ord.stride_window(bound).map_or(from, |w| from.max(w.0));
     p.ord.advance_below(from, bound, |r| {
         rd.bounds_rest();
         p.raw().key_at(r)
     })
+}
+
+/// The bounds of the piece `p` against the partition `seg` in a store under
+/// a cipher: the walk a store in the clear makes, with a rest before each
+/// key it reads, `key_at` reading the partition's. Out of line, and asked
+/// for once a walk, so that a store in the clear walks as it would with no
+/// cipher in the build.
+#[cold]
+#[inline(never)]
+pub(super) fn piece_bounds_rested(
+    seg: &Seg,
+    p: &Seg,
+    by_heads: (bool, &AskCounts),
+    rd: &Reader,
+    key_at: &dyn Fn(usize, &mut Vec<u8>) -> bool,
+) -> Result<Vec<u32>> {
+    block_bounds_of(
+        seg,
+        seg.blocks(),
+        p.blob.keys(),
+        by_heads,
+        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+        |i, bound| advance_piece(p, i, bound, rd),
+        |r, out| {
+            rd.bounds_rest();
+            key_at(r, out)
+        },
+    )
+}
+
+/// `piece_bounds_rested` for the snapshot's keys (`BuildCtx::snap_bounds`),
+/// which are in memory.
+#[cold]
+#[inline(never)]
+fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec<u32>> {
+    block_bounds_of(
+        seg,
+        seg.blocks(),
+        unsealed.len(),
+        rd.bounds_by_heads(),
+        |k| unsealed.seek(k),
+        |i, bound| unsealed.advance_below(i, bound),
+        |r, out| {
+            rd.bounds_rest();
+            rd.cache_key_at(seg, r, out)
+        },
+    )
 }
 
 /// The bounds of every level-0 piece in `segs` against every partition
@@ -144,18 +187,19 @@ pub(super) fn bound_pieces_of(
                 ask_bounds_heads(shared, seg, p);
             }
             walks.fetch_add(1, AtomicOrdering::Relaxed);
-            let at = block_bounds_of(
-                seg,
-                nblocks,
-                p.blob.keys(),
-                by_heads,
-                |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                |i, bound| advance_piece(p, i, bound, rd),
-                |r, out| {
-                    rd.bounds_rest();
-                    raw_key_into(seg, r, out)
-                },
-            )?;
+            let at = if rd.shared.pager.is_some() {
+                piece_bounds_rested(seg, p, by_heads, rd, &|r, out| raw_key_into(seg, r, out))?
+            } else {
+                block_bounds_of(
+                    seg,
+                    nblocks,
+                    p.blob.keys(),
+                    by_heads,
+                    |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                    |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                    |r, out| raw_key_into(seg, r, out),
+                )?
+            };
             p.bounds.put(against, std::sync::Arc::new(at));
         }
     }
@@ -310,18 +354,21 @@ impl<'s> BuildCtx<'s> {
                     if out_of_core(&self.rd.opts, self.rd.shared.zgate.load()) {
                         ask_bounds_heads(&self.rd.shared, seg, p);
                     }
-                    let at = std::sync::Arc::new(block_bounds_of(
-                        seg,
-                        nblocks,
-                        p.blob.keys(),
-                        self.rd.bounds_by_heads(),
-                        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                        |i, bound| advance_piece(p, i, bound, self.rd),
-                        |r, out| {
-                            self.rd.bounds_rest();
-                            self.rd.cache_key_at(seg, r, out)
-                        },
-                    )?);
+                    let by_heads = self.rd.bounds_by_heads();
+                    let at = std::sync::Arc::new(if self.rd.shared.pager.is_some() {
+                        let key_at = |r, out: &mut _| self.rd.cache_key_at(seg, r, out);
+                        piece_bounds_rested(seg, p, by_heads, self.rd, &key_at)?
+                    } else {
+                        block_bounds_of(
+                            seg,
+                            nblocks,
+                            p.blob.keys(),
+                            by_heads,
+                            |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                            |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                            |r, out| self.rd.cache_key_at(seg, r, out),
+                        )?
+                    });
                     p.bounds.put(against, at.clone());
                     at
                 }
@@ -375,18 +422,19 @@ impl<'s> BuildCtx<'s> {
         if let Some(at) = unsealed.bounds.get(against) {
             return Ok(at);
         }
-        let at = block_bounds_of(
-            seg,
-            nblocks,
-            unsealed.len(),
-            rd.bounds_by_heads(),
-            |k| unsealed.seek(k),
-            |i, bound| unsealed.advance_below(i, bound),
-            |r, out| {
-                rd.bounds_rest();
-                rd.cache_key_at(seg, r, out)
-            },
-        )?;
+        let at = if rd.shared.pager.is_some() {
+            snap_bounds_rested(rd, seg, unsealed)?
+        } else {
+            block_bounds_of(
+                seg,
+                nblocks,
+                unsealed.len(),
+                rd.bounds_by_heads(),
+                |k| unsealed.seek(k),
+                |i, bound| unsealed.advance_below(i, bound),
+                |r, out| rd.cache_key_at(seg, r, out),
+            )?
+        };
         let cuts = (0..unsealed.len())
             .map(|_| AtomicU32::new(u32::MAX))
             .collect();

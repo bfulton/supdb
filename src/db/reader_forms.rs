@@ -652,25 +652,15 @@ impl Reader {
         }
     }
 
-    /// A rest before a key a bounds walk reads (`block_bounds_of`), in a
-    /// store under a cipher. The walk reads a key a block of the partition,
-    /// and any number of a source's, and is done with each before the next:
-    /// under one hold it held a table's making whole, the store's keys over
-    /// a partition. Its callers hold nothing lent across it.
-    #[inline]
+    /// A rest before a key a bounds walk reads in a store under a cipher
+    /// (`piece_bounds_rested`, `snap_bounds_rested`). The walk reads a key a
+    /// block of the partition, and any number of a source's, and is done
+    /// with each before the next: under one hold it held a table's making
+    /// whole, the store's keys over a partition. Its callers hold nothing
+    /// lent across it. A builder's rest for the upkeep thread's pass and the
+    /// writer's operation, a caller's read's for a handle's outermost, and
+    /// none inside a read's callback, which is lent what that read is.
     pub(super) fn bounds_rest(&self) {
-        if self.shared.pager.is_some() {
-            self.bounds_rest_paged();
-        }
-    }
-
-    /// `bounds_rest` in a store under a cipher: a builder's rest for the
-    /// upkeep thread's pass and the writer's operation, a caller's read's
-    /// for a handle's outermost, and none inside a read's callback, which
-    /// is lent what that read is.
-    #[cold]
-    #[inline(never)]
-    fn bounds_rest_paged(&self) {
         if self.understudy || self.depth_plain() >= WRITER_OP {
             let _ = self.build_rest();
         } else if self.depth_plain() == 1 && self.slot.or(self.pin_slot).is_some() {
