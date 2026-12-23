@@ -289,6 +289,11 @@ impl Reader {
             let Some(t) = held.as_mut() else { continue };
             let seg = &st.segs[p];
             let rebased = t.blob != seg.blob.id();
+            if froze {
+                // A freeze carries no slot, so what was marked is not, and
+                // the fill after it forms every block with a key over it.
+                t.marked.fill(false);
+            }
             for b in 0..t.slots.len() {
                 let mut sparse = matches!(t.slots[b].as_deref(), Some(Cached::Sparse(_)));
                 let wide = matches!(t.slots[b].as_deref(), Some(Cached::Wide(_)));
@@ -321,7 +326,7 @@ impl Reader {
                         self.note_freed(self.fbytes(&f));
                     }
                     t.dirty[b] = false;
-                    self.publish_marker(p, b);
+                    t.marked[b] = true;
                 }
                 if let Some(d) = t.dense[b].take() {
                     dense_bytes += self.fbytes(&d) as u64;
@@ -341,21 +346,23 @@ impl Reader {
                         }
                     }
                     // A form this table dropped after the publish copied
-                    // it -- a pass shedding or widening the block over
-                    // the old state, or the writer dropping it in an
-                    // operation that holds the old state while a landing
-                    // carries the forms out of it -- stands in the new
-                    // one as the block, where the table vouches for none:
-                    // replaced
-                    // by a marker here, as the branches above replace
-                    // what they drop. Left for the next publish, it stood
-                    // through the settle that follows this look, which
-                    // holds that a block with no form has none published,
-                    // and through every publish of an arm that builds no
-                    // forms at a commit (`commit_forms_build` off), whose
-                    // publish moves `forms_at` past the dirty blocks
-                    // without publishing them.
-                    (None, Some(f)) if !matches!(**f, Cached::Wide(_)) => {
+                    // it -- a pass shedding or widening the block over the
+                    // old state, or the writer dropping it in an operation
+                    // that holds the old state while a landing carries the
+                    // forms out of it -- stands in the new one as the block,
+                    // where the table vouches for none: replaced by a marker
+                    // here. And where the publish copied an empty slot, the
+                    // marker of the drop went to the old state alone, and
+                    // the new one is given its own: the tables may be called
+                    // complete, and an empty slot under them is a clean
+                    // block. Left for the next publish, the form stood
+                    // through the settle that follows this look, which holds
+                    // that a block with no form has none published, and
+                    // through every publish of an arm that builds no forms
+                    // at a commit (`commit_forms_build` off), whose publish
+                    // moves `forms_at` past the dirty blocks without
+                    // publishing them.
+                    (None, published) if t.marked[b] || published.is_some() => {
                         t.dirty[b] = false;
                         self.publish_marker(p, b);
                     }
@@ -402,7 +409,7 @@ impl Reader {
                 match &kept {
                     Some(snap) => t.unbase(seg, snap),
                     None => {
-                        t.fsnap_at = Default::default();
+                        t.snap_at = std::cell::OnceCell::new();
                         t.fsnap_span = Default::default();
                     }
                 }
@@ -412,7 +419,6 @@ impl Reader {
             }
             t.snap_at = std::cell::OnceCell::new();
             t.snap_span = (0, 0);
-            t.fsnap_at = Default::default();
             t.fsnap_span = Default::default();
             t.snap_gen = u64::MAX;
             t.reads.fill(0);
@@ -663,7 +669,7 @@ impl Reader {
         if !self.understudy {
             if self.depth_plain() >= WRITER_OP {
                 let _ = self.build_rest();
-            } else if self.depth_plain() == 1 {
+            } else if self.outermost() {
                 self.rest_ahead();
             }
             return false;
@@ -680,13 +686,14 @@ impl Reader {
     }
 
     /// A look's rest inside a read, in a store under a cipher: where the
-    /// read is its handle's outermost. Every look a read reaches falls
-    /// ahead of the read's walk -- the settle of what was written since
-    /// the handle last looked (`settle_each`), the install of the builder
-    /// ahead's forms (`install_ahead`) -- where the read has lent its
-    /// caller nothing and holds nothing it was lent itself, each key
-    /// resolved being asked for and done with. A read inside another
-    /// read's callback is lent what that read is, and rests nothing.
+    /// read is its handle's outermost (`outermost`), a snapshot's as any.
+    /// Every look a read reaches falls ahead of the read's walk -- the
+    /// settle of what was written since the handle last looked
+    /// (`settle_each`), the install of the builder ahead's forms
+    /// (`install_ahead`) -- where the read has lent its caller nothing and
+    /// holds nothing it was lent itself, each key resolved being asked for
+    /// and done with. A read inside another read's callback is lent what
+    /// that read is, and rests nothing; and so is a cursor's walk there.
     ///
     /// Without it a read's settle was one pin as long as the backlog: the
     /// first scan after write mixes that had left fifty thousand
@@ -698,8 +705,23 @@ impl Reader {
     /// (`pager::Pager::swamped`), as a long scan does between two walks.
     #[cold]
     pub(super) fn rest_ahead(&self) {
-        let slot = self.slot.or(self.pin_slot);
-        if slot.filter(|_| !self.page_snap.get()).is_some() {
+        if self.slot.or(self.pin_slot).is_some() {
+            self.read_rest();
+        }
+    }
+
+    /// A rest before a key a bounds walk reads in a store under a cipher
+    /// (`piece_bounds_rested`, `snap_bounds_rested`). The walk reads a key a
+    /// block of the partition, and any number of a source's, and is done
+    /// with each before the next: under one hold it held a table's making
+    /// whole, the store's keys over a partition. Its callers hold nothing
+    /// lent across it. A builder's rest for the upkeep thread's pass and the
+    /// writer's operation, a caller's read's for a handle's outermost, and
+    /// none inside a read's callback, which is lent what that read is.
+    pub(super) fn bounds_rest(&self) {
+        if self.understudy || self.depth_plain() >= WRITER_OP {
+            let _ = self.build_rest();
+        } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
             self.read_rest();
         }
     }
@@ -1874,10 +1896,13 @@ impl Reader {
     }
 
     /// A publish of the forms' position, held in a checked build to what
-    /// it vouches for: every form the state holds as a block is the form
+    /// it vouches for. Every form the state holds as a block is the form
     /// the writer holds for that block, since a reader at the position
-    /// takes it as the block. A form the writer dropped and left standing
-    /// is current to nothing it filed after the drop.
+    /// takes it as the block: a form the writer dropped and left standing
+    /// is current to nothing it filed after the drop. And an empty slot
+    /// under tables called complete means a count of zero taken over every
+    /// base this state has, since a reader takes it as the partition's
+    /// records and no more (`check_empty_slots`).
     #[cfg(debug_assertions)]
     pub(super) fn check_published(&self, st: &State, at: usize) {
         let tables = self.fs().tables.borrow();
@@ -1903,6 +1928,51 @@ impl Reader {
                     "a publish at {at} vouches for the form of block ({p}, {b}) published at {}, \
                      which the writer does not hold",
                     cf.at
+                );
+            }
+        }
+        drop(tables);
+        if self.fs().tables_complete.get() {
+            self.check_empty_slots(st, at);
+        }
+    }
+
+    /// `check_published`'s second half: the overlay of every block `st`
+    /// publishes nothing for, counted from the snapshot as it stands and not
+    /// from what the tables keep of it.
+    #[cfg(debug_assertions)]
+    pub(super) fn check_empty_slots(&self, st: &State, at: usize) {
+        let cache = self.fs().scan_keys.borrow();
+        let (_, snap) = cache.as_ref().expect("complete tables have a snapshot");
+        assert_eq!(
+            snap.bases.len(),
+            st.frozen.len(),
+            "a snapshot under complete tables has a base a frozen table"
+        );
+        let tables = self.fs().tables.borrow();
+        for (p, slots) in st.forms.iter().enumerate() {
+            let held = tables[p].borrow();
+            let t = held
+                .as_ref()
+                .expect("complete tables are every partition's");
+            // The bounds are the runs' own, kept by each, so the walk is
+            // made once a run and partition.
+            let Ok(sb) = TableBounds::of(self, &st.segs[p], slots.len(), snap) else {
+                continue;
+            };
+            for (b, slot) in slots.iter().enumerate() {
+                if !slot.load(AtomicOrdering::Acquire).is_null() {
+                    continue;
+                }
+                let live = sb.live.over(b);
+                let bases: usize = sb.bases.iter().flatten().map(|f| f.over(b)).sum();
+                let pieces: u32 = t.pieces.iter().map(|(_, a)| a[b + 1] - a[b]).sum();
+                assert_eq!(
+                    (live, bases, t.added[b].len(), pieces),
+                    (0, 0, 0, 0),
+                    "a publish at {at} calls complete tables whose block ({p}, {b}) has keys \
+                     above the partition -- live, frozen, filed, in pieces -- and nothing \
+                     published"
                 );
             }
         }
@@ -2852,16 +2922,15 @@ impl Reader {
             if table.snap_gen != self.fs().snap_gen.get() {
                 table.resnap(seg, unsealed, self.fs().snap_gen.get());
             }
-            if b >= table.slots.len()
-                || table.slots[b].is_some()
-                || BuildCtx::overlay_count(table, b) == 0
-                || table.is_unbuildable(b)
-            {
+            if b >= table.slots.len() || table.slots[b].is_some() || table.is_unbuildable(b) {
                 continue;
             }
             if let Err(e) = table.snap_at(self, seg, unsealed) {
                 self.form_not_made(&e);
                 return;
+            }
+            if !table.overlaid(b) {
+                continue;
             }
             let src = Sources { seg, l0 };
             let built = match ctx.materialize(src, None, table, b, unsealed) {
@@ -3260,7 +3329,7 @@ impl Reader {
                         .convert_total_ns
                         .fetch_add(t_total.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
                     continue;
-                } else if table.slots[b].is_some() || BuildCtx::overlay_count(table, b) == 0 {
+                } else if table.slots[b].is_some() || !table.overlaid(b) {
                     continue;
                 } else if table.is_unbuildable(b) {
                     whole = false;
@@ -3735,6 +3804,17 @@ impl Reader {
         self.unlist_as(p, b, table, true)
     }
 
+    /// The writer has dropped its form of a block: whatever was published
+    /// for it is not this handle's to keep current any more, and a reader
+    /// builds it for itself, in this state and in one a landing may have
+    /// made of it already (`BlockTable::marked`).
+    pub(super) fn retract_block(&self, p: usize, b: usize, table: &mut BlockTable) {
+        if self.opts.commit_forms() && self.slot.is_none() {
+            table.marked[b] = true;
+            self.publish_marker(p, b);
+        }
+    }
+
     /// `unlist`, with the marker published for the block or, for a test
     /// that builds the state a drop into a replaced state leaves
     /// (`forget_form_unretracted`), not.
@@ -3748,10 +3828,8 @@ impl Reader {
         let Some(c) = table.slots[b].take() else {
             return 0;
         };
-        // Whatever was published for the block is not this handle's to
-        // keep current any more: a reader builds it for itself.
-        if retract && self.opts.commit_forms() && self.slot.is_none() {
-            self.publish_marker(p, b);
+        if retract {
+            self.retract_block(p, b, table);
         }
         let bytes = self.fbytes(&c);
         self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
@@ -3850,9 +3928,7 @@ impl Reader {
                 // form for has none published. This branch once took the
                 // slot and the bytes and nothing else, so a budget alone
                 // left the form standing.
-                if self.opts.commit_forms() && self.slot.is_none() {
-                    self.publish_marker(p, b);
-                }
+                self.retract_block(p, b, t);
                 let bytes = self.fbytes(&c);
                 self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
                 self.note_freed(bytes);
@@ -5305,18 +5381,37 @@ impl Reader {
             piece_ranks,
             snap_at: std::cell::OnceCell::new(),
             snap_span: BuildCtx::snap_span(seg, unsealed),
-            fsnap_at: Default::default(),
             fsnap_span: BlockTable::base_spans(seg, unsealed),
             snap_gen: self.fs().snap_gen.get(),
             added,
             filed,
             dirty: vec![false; nblocks],
+            marked: vec![false; nblocks],
             unbuildable: Vec::new(),
             layout: self.layout_of_seg(seg),
             blob: seg.blob.id(),
             keyseq: seg.keyseq,
             _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
         })
+    }
+
+    /// The snapshot's bounds walked for `table` where it has none and the
+    /// store is under a cipher, ahead of the build that would walk them: the
+    /// walk rests (`bounds_rest`), so the scan's cursor over the partition,
+    /// `pr`, is put down across it and placed afresh by its next run.
+    #[inline]
+    pub(super) fn snap_ahead(
+        &self,
+        pr: &mut PartReader<'_>,
+        table: &BlockTable,
+        seg: &Seg,
+        unsealed: &Snapshot,
+    ) -> Result<()> {
+        if self.shared.pager.is_some() && table.snap_at.get().is_none() {
+            pr.close();
+            table.snap_at(self, seg, unsealed)?;
+        }
+        Ok(())
     }
 
     /// A block with no form in this handle's table built and filed into it,

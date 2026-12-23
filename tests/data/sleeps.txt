@@ -21,7 +21,6 @@ tests/db.rs	a_scanned_stores_cache_takes_the_raw_records_place	1	the cache reads
 tests/db.rs	a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed	1	an absence (the arms that must not trim): a shed's ask is a flag (trim_wanted) the thread clears and no count of asks made is exposed, so the time a request would take to be taken up is waited out; the trimming arm waits on forms_trims
 tests/db.rs	the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget	2	absences over the segment work's short_look, made once a second of the clock (SHORT_LOOK_PERIOD) and counted nowhere
 tests/db.rs	a_flush_that_does_not_partition_merges_the_rest_in_the_background	1	an absence in the option-off arm: no merge was started (counted), and a second of commits is given for one to start anyway; no count stands for a merge that never begins
-tests/db.rs	merge_holds_off_after	1	a timed release on purpose: callers measure how long the writer waited (room_piece_wait_max_ms_n, waited >= hold*3/4), which no count can stand for
 tests/db.rs	stands_still	1	an absence after a crash: a thread that outlived the crash would write with no count of the crashed store left to read
 tests/db.rs	an_upkeep_pass_in_flight_at_a_crash_is_through_before_the_crash_returns	1	an absence after a crash: nothing of the crashed store runs to count a turn that made no pass
 tests/db.rs	a_durable_flush_is_answered_at_its_seals_readable_landing	1	an absence: the seal stays in flight under the durable hold, and no count says the seal waits at that hold

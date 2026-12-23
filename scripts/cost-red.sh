@@ -41,8 +41,8 @@
 #      types, green under the bound and red past it, and no function of
 #      another name, whether it names them by the function's name or as
 #      `<path> (over the engine)`, the comparator's key.
-#      A function renamed is held to what it gained over its old name, and a
-#      new one that is no other's rename to all of its count.
+#      One function new where one of its type is gone is held to the
+#      difference, its closures too, and any other new one to all of its count.
 #      A `+` line's gain is allowed once: green up to it, red past it, red
 #      where the base's list has the line too, in the probes it names alone;
 #      two on one function add up, and one that names no probe or no gain is
@@ -485,10 +485,10 @@ was=$hot
 hot="$R/fx/hot.txt"
 was="$R/fx/was.txt"
 printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
-# A function renamed: one of a type gone and one new are one function, held to
-# the difference of their counts. A gain past the slack is red still, and so
-# is a new one where two went, where two came, where none went, and where the
-# one that went is another type's.
+# One function of a type gone and one new: held to the difference of their
+# counts. A gain past the slack is red still, and so is a new one where two
+# went, where two came, where none went, and where the one that went is another
+# type's.
 printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
 all() { row 4,000,000 'supdb::db::Reader::read_all'; }
 fell='<supdb::bytes::MmapBytes>::open'
@@ -500,12 +500,53 @@ fell='<supdb::bytes::MmapBytes>::open'
 { all; row 200,000 "${fell}_store"; row 195,200 "${fell}_file"; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a64"
 { all; row 395,200 '<supdb::blob::Blob>::open_store'; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a65"
 for m in toggle whole; do
-    [ "$(diffs a60 $m "$OWN")" = 0 ] && grep -q 'renamed: supdb::bytes::MmapBytes::open is supdb::bytes::MmapBytes::open_store, +0.000' "$R/fx/a60.out" ||
-        fail "A: $m: a function renamed was red, or not said to be: $(cat "$R/fx/a60.out")"
+    [ "$(diffs a60 $m "$OWN")" = 0 ] && grep -q 'one gone, one new: supdb::bytes::MmapBytes::open, supdb::bytes::MmapBytes::open_store, held to the difference, +0.000' "$R/fx/a60.out" ||
+        fail "A: $m: one function in the place of another was red, or not said to be: $(cat "$R/fx/a60.out")"
     for f in a61 a62 a63 a64 a65; do
         [ "$(diffs $f $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*open_store ' "$R/fx/$f.out" ||
-            fail "A: $m: $f, a new function that is no other renamed, was not red: $(cat "$R/fx/$f.out")"
+            fail "A: $m: $f, a new function that takes no other's place, was not red: $(cat "$R/fx/$f.out")"
     done
+done
+# A closure goes with its function, and a new function within the slack
+# beside the two is not a second one.
+{ all; row 395,200 "$fell"; row 9,000 "$fell::{closure#0}"; } >"$R/fx/base"
+{ all; row 395,200 "${fell}_store"; row 9,000 "${fell}_store::{closure#0}"; } >"$R/fx/a66"
+{ all; row 395,200 "${fell}_store"; row 12,000 "${fell}_store::{closure#0}"; } >"$R/fx/a67"
+{ all; row 395,200 "${fell}_store"; row 9,000 "${fell}_store::{closure#0}"; row 60 '<supdb::bytes::MmapBytes>::tiny'; } >"$R/fx/a68"
+for m in toggle whole; do
+    for f in a66 a68; do
+        [ "$(diffs $f $m "$OWN")" = 0 ] || fail "A: $m: $f, a function in the place of another, was red: $(cat "$R/fx/$f.out")"
+    done
+    [ "$(diffs a67 $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*open_store::{closure#0}' "$R/fx/a67.out" ||
+        fail "A: $m: a closure that gained was not red: $(cat "$R/fx/a67.out")"
+done
+# A function a line takes out, under a new name its line has too, and a hot
+# one that came beside it: the hot one takes no place, whichever line it is.
+{ all; row 900,000 '<supdb::db::Maint>::z_look'; } >"$R/fx/base"
+{ all; row 900,000 '<supdb::db::Maint>::z_peek'; row 800,000 '<supdb::db::Maint>::price'; } >"$R/fx/a69"
+for l in '@' '@a69: ' '!'; do
+    printf '%s\n' 'supdb::db::Reader::read_all' "${l}supdb::db::Maint::z_peek" >"$hot"
+    for m in toggle whole; do
+        [ "$l$m" != @toggle ] || continue
+        [ "$(diffs a69 $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::Maint::price +8.000' "$R/fx/a69.out" ||
+            fail "A: $m: a new function beside a renamed one the line \`$l\` takes out was not red: $(cat "$R/fx/a69.out")"
+    done
+done
+# Nor does a hot one take the place of one a line takes out.
+{ all; row 800,000 '<supdb::db::Maint>::price'; } >"$R/fx/a70"
+printf '%s\n' 'supdb::db::Reader::read_all' '!supdb::db::Maint::z_look' >"$hot"
+# Nor a closure the base has the place of another.
+{ all; row 395,200 "$fell"; row 9,000 "$fell::{closure#0}"; row 1,000 "${fell}_store::{closure#0}"; } >"$R/fx/base71"
+{ all; row 395,200 "${fell}_store"; row 10,000 "${fell}_store::{closure#0}"; } >"$R/fx/a71"
+for m in toggle whole; do
+    [ "$(diffs a70 $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::Maint::price +8.000' "$R/fx/a70.out" ||
+        fail "A: $m: a hot function new where one a line takes out went was not red: $(cat "$R/fx/a70.out")"
+done
+printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
+mv "$R/fx/base71" "$R/fx/base"
+for m in toggle whole; do
+    [ "$(diffs a71 $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*open_store::{closure#0}' "$R/fx/a71.out" ||
+        fail "A: $m: a closure the base has took another's place: $(cat "$R/fx/a71.out")"
 done
 # A listing cut short of its program total: callgrind_annotate's default
 # threshold leaves out the functions under it, and a cost added to one of

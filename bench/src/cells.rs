@@ -741,7 +741,7 @@ pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Vec<Cell>> {
     Ok(cells)
 }
 
-fn guarantee_word(g: Guarantee) -> &'static str {
+pub(crate) fn guarantee_word(g: Guarantee) -> &'static str {
     match g {
         Guarantee::Durable => "durable",
         Guarantee::Buffered => "buffered",

@@ -102,6 +102,7 @@ mod build;
 mod db_log;
 mod db_seams;
 mod flush;
+mod forked;
 mod handle;
 mod maint;
 mod maint_forms;
@@ -133,7 +134,7 @@ mod write;
 use ahead::*;
 pub(crate) use block_cache::*;
 use build::*;
-pub use db_seams::*;
+use db_seams::*;
 pub use handle::*;
 pub use manifest::*;
 pub use memtable::*;
@@ -229,6 +230,17 @@ fn write_ord_tmp(
 
 fn err(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
+/// What a walk taken a page at a time answers where a whole page of keys
+/// was counted and none handed over: the next page starts above the last
+/// key handed, so with none there is nowhere to go on from. A partition
+/// that holds keys with no value under a slot that says it holds none
+/// (`MANIFEST_CLEAN`) is the one that counts so.
+#[cold]
+#[inline(never)]
+fn page_of_no_values() -> std::io::Error {
+    err("a page of keys with no value, in a partition said to hold none")
 }
 
 /// A call refused as asked (`ErrorKind::Refused`): the caller's to change,
@@ -412,23 +424,71 @@ fn checkpoint_tmp(dest: &Path) -> Result<PathBuf> {
     Ok(dest.with_file_name(tmp))
 }
 
+/// The directory a checkpoint to `dest` is built in, made empty at `tmp`
+/// and held by its `LOCK` until the checkpoint is durable or taken back: a
+/// second checkpoint to `dest` meanwhile, whose files would mix with this
+/// one's, is refused with nothing removed. What a process that died left
+/// at `tmp` is held first and then removed.
+// The door (tests/data/door.txt): the caller's destination, as `Maint::checkpoint_into`'s.
+#[allow(clippy::disallowed_methods)]
+fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
+    let elsewhere = |e: std::io::Error| match e.kind() {
+        // A directory gone from under the take is another checkpoint's
+        // removal of what it read as left over.
+        std::io::ErrorKind::WouldBlock
+        | std::io::ErrorKind::AlreadyExists
+        | std::io::ErrorKind::NotFound => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("a checkpoint to {} is being made elsewhere", dest.display()),
+        ),
+        _ => e,
+    };
+    match std::fs::symlink_metadata(tmp) {
+        Ok(m) if m.is_dir() => {
+            let left = StoreLock::take(tmp).map_err(elsewhere)?;
+            std::fs::remove_dir_all(tmp)?;
+            drop(left);
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "a checkpoint is built at {}, where something else stands",
+                    tmp.display()
+                ),
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::create_dir(tmp).map_err(elsewhere)?;
+    StoreLock::take(tmp).map_err(elsewhere)
+}
+
 /// One file of a checkpoint: `name` in `from` made `name` in `to`, by a
 /// hard link where the two are on one filesystem that has them -- the
 /// file is immutable once it has its name, every one a store keeps being
 /// written under a temp name and renamed or linked into place, so a link
 /// is a copy that shares its blocks -- and by a copy, synced, where a
 /// link is refused. A companion (`required` false) that is not there is
-/// left out.
+/// left out, and one already in `to` is left as it stands: two partitions
+/// of one id and end sequence share one companion's name, and an open
+/// checks whose it is. A segment already in `to` is an error.
 fn checkpoint_file(from: &Path, to: &Path, name: &str, required: bool) -> Result<()> {
     let (src, dst) = (from.join(name), to.join(name));
     let missing = |e: &std::io::Error| !required && e.kind() == std::io::ErrorKind::NotFound;
+    let standing = |e: &std::io::Error| !required && e.kind() == std::io::ErrorKind::AlreadyExists;
     match vault::hard_link(&src, &dst) {
-        Ok(()) => return Ok(()),
+        Ok(vault::Linked::Made) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return if required { Err(e) } else { Ok(()) };
         }
-        // Another filesystem, or one with no links: copied below.
-        Err(_) => {}
+        Err(e) if standing(&e) => return Ok(()),
+        // Never copied over: the name may be a link to a live store's file.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        // Another filesystem, one with no links, or a link that failed:
+        // copied below.
+        Ok(vault::Linked::NoLinks(_)) | Err(_) => {}
     }
     // Copied and synced through the handle that wrote the copy
     // (`vault::copy_synced`): a description opened after the writes is not
@@ -440,7 +500,7 @@ fn checkpoint_file(from: &Path, to: &Path, name: &str, required: bool) -> Result
     // destination, made durable by the parent's fsync, are done.
     match vault::copy_synced(&src, &dst) {
         Ok(_) => Ok(()),
-        Err(e) if missing(&e) => Ok(()),
+        Err(e) if missing(&e) || standing(&e) => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -522,6 +582,9 @@ mod shared_table;
 mod put_index;
 
 #[cfg(test)]
+#[path = "db/tests/dirty.rs"]
+mod dirty;
+#[cfg(test)]
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;
 
@@ -532,27 +595,6 @@ mod table_ends;
 /// together, for many rounds. The outcome the pair allows -- the leave
 /// reads the list empty and the retirement reads the pin still there --
 /// is counted, and has to show.
-/// The lib's spinning litmus tests, one at a time: each starts threads
-/// that spin on each other's stores round after round, and two at once
-/// on a box of four cores leave a round's threads descheduled a quantum at
-/// a time.
-#[cfg(test)]
-pub(crate) fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
-    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    ALONE.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// A litmus test's rounds and misses, one line on the process's standard
-/// error, written there itself rather than through `eprintln!`, which the
-/// test harness captures: so every litmus's counts, fenced and bare, stand
-/// in the hosted logs whether it passed or not, and the arm64 jobs' are
-/// read from them.
-#[cfg(test)]
-pub(crate) fn litmus_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "litmus {line}");
-}
-
 #[cfg(test)]
 #[path = "db/tests/quiet_litmus.rs"]
 mod quiet_litmus;
@@ -621,6 +663,10 @@ mod wakes;
 #[cfg(test)]
 #[path = "db/tests/a_cuts_fresh_key.rs"]
 mod a_cuts_fresh_key;
+
+#[cfg(test)]
+#[path = "db/tests/checkpoint_files.rs"]
+mod checkpoint_files;
 
 #[cfg(test)]
 #[path = "db/tests/an_older_releases_twin_ids.rs"]

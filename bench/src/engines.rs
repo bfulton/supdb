@@ -9528,11 +9528,11 @@ use crate::row::Guarantee;
 /// shipping supdb configuration or the comparator a user would otherwise
 /// pick. Comparisons are made within a guarantee, never across one.
 ///
-/// LMDB and RocksDB each stand in it twice in the durable group: as a
-/// deployment configures them, and in the form their own documentation
-/// names for a store that fits in memory -- LMDB writing through its map
-/// (`MDB_WRITEMAP`), RocksDB on PlainTable files -- which is the harder
-/// one to read ahead of and is in no bounded roster, where neither fits.
+/// RocksDB stands in the durable group twice: as a deployment configures it,
+/// and on PlainTable files, the form its own documentation names for a store
+/// that fits in memory, which is in no bounded roster, where the store does
+/// not fit. LMDB's flag for one, `lmdb-writemap`, is opened by name
+/// (`ARMS.md`).
 ///
 /// `faster` is last, and in the roster where it is built (`cfg(faster)`,
 /// Linux x86-64): the store a user would otherwise pick for point gets and
@@ -9553,7 +9553,6 @@ macro_rules! roster {
             "supdb-nocache",
             "supdb-cache256",
             "lmdb",
-            "lmdb-writemap",
             "rocksdb-tuned",
             "rocksdb-plain",
             "supdb-ingest",
@@ -9564,13 +9563,13 @@ macro_rules! roster {
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 16] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 15] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 14] = roster!();
+pub const ARMS: [&str; 13] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 16] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 15] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -12521,7 +12520,8 @@ mod tests {
         let value = |i: u32| vec![i as u8; 1 + i as usize % 200];
         for arm in ["rocksdb-plain", "lmdb-writemap"] {
             assert_eq!(guarantee(arm), Some(Guarantee::Durable), "{arm}");
-            assert!(ARMS.contains(&arm) && !OOC_ARMS.contains(&arm), "{arm}");
+            assert_eq!(ARMS.contains(&arm), arm == "rocksdb-plain", "{arm}");
+            assert!(!OOC_ARMS.contains(&arm), "{arm}");
             let dir = root.join(arm);
             let mut e = open(arm, &dir, 1).unwrap();
             assert_eq!(e.name(), arm);
