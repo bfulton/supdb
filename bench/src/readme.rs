@@ -1030,8 +1030,9 @@ fn medians<'a>(
 
 /// What a crash's recovery costs on the largest store the rows reopen: the
 /// open with the page cache dropped, the durable default against each
-/// durable comparator of its own row, and where several rows reopen it, of
-/// the one the default is slowest in.
+/// engine by its fastest durable configuration in the same row, and where
+/// several rows reopen it, of the one the default is slowest in: a loss is
+/// told against what is to be beaten.
 fn reopen(rows: &[Row]) -> Result<String, String> {
     let all =
         |r| medians(r, "recover", "cold_open_ms").filter(|(_, g, _, _)| *g == Guarantee::Durable);
@@ -1041,21 +1042,21 @@ fn reopen(rows: &[Row]) -> Result<String, String> {
         .map(|(_, _, z, _)| z)
         .max()
         .ok_or("no row reopens a store after a crash")?;
-    let slowest = |r, ours: &dyn Fn(&str) -> bool| {
+    let fastest = |r, of: &dyn Fn(&str) -> bool| {
         all(r)
-            .filter(|(a, _, z, _)| *z == top && ours(a))
+            .filter(|(a, _, z, _)| *z == top && of(a))
             .map(|(_, _, _, v)| v)
-            .reduce(f64::max)
+            .reduce(f64::min)
     };
     let (row, mine) = rows
         .iter()
-        .filter_map(|r| Some((r, slowest(r, &|a| a == OWN[0])?)))
+        .filter_map(|r| Some((r, fastest(r, &|a| a == OWN[0])?)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .ok_or("the default reopens no store at the top")?;
     let theirs: Vec<String> = ENGINES
         .iter()
         .filter_map(|(e, _)| {
-            let v = slowest(row, &|a| {
+            let v = fastest(row, &|a| {
                 cells::COMPARATORS.contains(&a) && engine_of(a) == Some(e)
             })?;
             Some(format!("{} ms for {e}", figure(v)))
@@ -4102,14 +4103,14 @@ mod tests {
             ("supdb-nocache", Durable, w, q, 3_000_000, 999.0),
             ("lmdb", Durable, w, q, 3_000_000, 1.57),
             ("rocksdb-tuned", Durable, w, q, 3_000_000, 9.26),
-            // An engine's slowest configuration is the engine's.
+            // An engine's fastest configuration is the one to beat.
             ("rocksdb-tuned-lz4", Durable, w, q, 3_000_000, 5.0),
             ("lmdb-nordahead", Durable, w, q, 3_000_000, 1.2),
         ]);
         assert_eq!(
             reopen(std::slice::from_ref(&r)).unwrap(),
             "The largest store reopened after a crash holds 3M keys. With a cold cache Supdb \
-             opened it in 248 ms on the machine it was measured on, against 9.3 ms for RocksDB and 1.6 ms for LMDB."
+             opened it in 248 ms on the machine it was measured on, against 5.0 ms for RocksDB and 1.2 ms for LMDB."
         );
         // Another machine's row of that store, faster in the default and
         // slower in the others, gives none of its own to the sentence.
