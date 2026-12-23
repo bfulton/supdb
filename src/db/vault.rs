@@ -4189,7 +4189,7 @@ impl Vault {
             .is_some_and(|d| match self.one() {
                 // Its place holding what the slot listed there
                 // (`One::on_device`).
-                Some(one) => one.on_device(&d.name()).unwrap_or(false),
+                Some(one) => matches!(one.on_device(&d.name()), Some(Ok(true))),
                 None => self.real.join(d.name()).exists(),
             })
     }
@@ -5897,8 +5897,12 @@ impl File {
     }
 
     /// `drop_held` for a range whose bytes no one is to read, clean pages of
-    /// it asked for first and the rest written back: the writeback's error
-    /// is of bytes no file has, and leaves their pages clean. The pages the
+    /// it asked for first and the rest written back. The writeback's error
+    /// is of those bytes, and leaves their pages clean; or, where the
+    /// filesystem writes back no range and the whole file is synced, it may
+    /// be of a file whose writer opened the data file before it wrote, as
+    /// each does (`ExtFile::over`), and is told it by its own sync, since
+    /// this one was made through another description. The pages the
     /// cache holds after, a byte a page as `pages_cached` has them, and none
     /// where the filesystem has no device behind its cache (`in_memory`);
     /// `None` where they could not be counted.
@@ -7374,7 +7378,9 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
         Behind::Vault(v, name) if passes(&name) => v.real().join(name).exists(),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.on_device(&name),
-        Behind::One(o, name) => o.on_device(&name).unwrap_or_else(|| path.exists()),
+        Behind::One(o, name) => o
+            .on_device(&name)
+            .map_or_else(|| path.exists(), |r| r.unwrap_or(false)),
     }
 }
 

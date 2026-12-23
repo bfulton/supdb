@@ -447,22 +447,43 @@ impl Db {
         // store of files finds a name gone. Files of two jobs differ in
         // their first pages by the seed each job draws (`Db::segment_opts`),
         // and two files of one job, which may have one first page, by their
-        // fences, so there the keys are asked too.
-        let gone = |n: &&String| {
+        // fences, so there the keys are asked too; and since a file written
+        // there since may have taken a part of the place alone, behind the
+        // first page, the whole of it is read.
+        for n in live {
+            let shown = vault::shown(dir, n);
+            let refused = |why: &str| {
+                Err(err(&format!(
+                    "refused: the manifest slot {slot} names {shown}, {why}; nothing was removed"
+                )))
+            };
+            let here = one.and_then(|o| o.on_device(n));
             if cipher {
-                !vault::on_device(dir.join(n))
-            } else if let Some(there) = one.and_then(|o| o.on_device(n)) {
-                !there || fell_back && !Db::holds_its_range(dir, n)
-            } else {
-                listed.binary_search(n).is_err()
+                if !vault::on_device(dir.join(n)) {
+                    return refused("which is missing from the directory");
+                }
+            } else if let Some(there) = here {
+                let there = there.map_err(|e| {
+                    let words = format!(
+                        "the first page of {shown} could not be read from {}: {e}",
+                        onefile::NAME
+                    );
+                    vault::reworded(&e, words)
+                })?;
+                if !there || fell_back && !Db::holds_its_range(dir, n) {
+                    return refused(&format!("which {} does not hold there", onefile::NAME));
+                }
+                if fell_back {
+                    if let Some(Err(e)) = Db::reads_whole(dir, n)? {
+                        return refused(&format!(
+                            "past a damaged slot, and {} does not hold it whole ({e})",
+                            onefile::NAME
+                        ));
+                    }
+                }
+            } else if listed.binary_search(n).is_err() {
+                return refused("which is missing from the directory");
             }
-        };
-        if let Some(n) = live.iter().find(gone) {
-            return Err(err(&format!(
-                "refused: the manifest slot {slot} names {}, which is missing from the \
-                 directory; nothing was removed",
-                vault::shown(dir, n)
-            )));
         }
         Ok(())
     }
@@ -715,54 +736,54 @@ impl Db {
             vault::from_device(dir.join(name), true)?;
         }
         for name in names {
-            let seg = match Seg::open(
-                dir,
-                name,
-                false,
-                false,
-                true,
-                KeyCheck::AtOpen,
-                &Default::default(),
-            ) {
-                Ok(seg) => seg,
+            let read = Db::reads_whole(dir, name).map_err(|e| {
                 // A segment a newer writer made, of flags this reader does
                 // not know: not a torn seal, and not this release's to
                 // sweep. The store is refused before anything is removed.
-                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                    return Err(vault::reworded(
-                        &e,
-                        format!(
-                            "refused: the newest manifest slot names {name} pending, a segment \
-                             a newer release wrote: {e}; nothing was removed"
-                        ),
-                    ));
-                }
-                Err(_) => {
-                    whole = false;
-                    continue;
-                }
-            };
+                vault::reworded(
+                    &e,
+                    format!(
+                        "refused: the newest manifest slot names {name} pending, a segment \
+                         a newer release wrote: {e}; nothing was removed"
+                    ),
+                )
+            })?;
             // Without block checksums a torn block reads as its bytes:
             // nothing here can tell it from a whole one, so nothing pending
             // is trusted and the WAL, kept for this, replays; nor a segment
             // that says its blocks carry none, which a store opened with
             // checksums on finds where it was written off.
-            if !opts.segment.checksums || !seg.raw().block_checksums() {
-                whole = false;
-                continue;
-            }
-            // The walk reads every value through its block's checksum; the
-            // limit is a bound the walk never reaches, well under the
-            // sum a rank is added to. By the piece under a cipher, whose
-            // segments the whole walk refuses: refused, every pending slot
-            // read as torn and the slot before it, whose log the pending
-            // slot's landing had retired, taken for the store.
-            whole &= seg
-                .raw()
-                .scan_either(0, u32::MAX as usize, &mut |_, _| {})
-                .is_ok();
+            whole &= opts.segment.checksums && matches!(read, Some(Ok(())));
         }
         Ok(whole)
+    }
+
+    /// Whether the segment `name` reads whole, everything its own checksums
+    /// cover: opened, and every value read through its block's checksum; if
+    /// not, what was wrong first. `None` for one that opens and whose blocks
+    /// carry none, of which that cannot be said. A segment of a newer release's is the error.
+    fn reads_whole(dir: &Path, name: &str) -> Result<Option<Result<()>>> {
+        let seg = match Seg::open(
+            dir,
+            name,
+            false,
+            false,
+            true,
+            KeyCheck::AtOpen,
+            &Default::default(),
+        ) {
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Err(e),
+            Err(e) => return Ok(Some(Err(e))),
+            Ok(seg) if !seg.raw().block_checksums() => return Ok(None),
+            Ok(seg) => seg,
+        };
+        // The limit is a bound the walk never reaches, well under the
+        // sum a rank is added to. By the piece under a cipher, whose
+        // segments the whole walk refuses: refused, every pending slot
+        // read as torn and the slot before it, whose log the pending
+        // slot's landing had retired, taken for the store.
+        let walk = seg.raw().scan_either(0, u32::MAX as usize, &mut |_, _| {});
+        Ok(Some(walk.map(|_| ())))
     }
 
     /// The name of the file that says a piece holds the sequence numbers

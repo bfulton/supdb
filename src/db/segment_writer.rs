@@ -3585,7 +3585,7 @@ impl SegmentWriter {
             payload.len() <= u32::MAX as usize,
             "a block's length fits its word"
         );
-        // The same three cases `Store::write_block` has: chunked when the
+        // Three cases: chunked when the
         // payload is worth chunking and the result is smaller, compressed
         // whole when it is not chunkable, verbatim when compression does not
         // pay. A chunked block carries its own per-chunk checksums in its
@@ -3621,7 +3621,6 @@ impl SegmentWriter {
             uncompressed,
             cap: len,
             chunked,
-            solo: false,
             chunk_crc: row.is_some(),
             crc,
         });
@@ -4333,7 +4332,7 @@ pub struct SegmentOptions {
     pub block_size: usize,
     /// Compute and verify block checksums.
     ///
-    /// On by default: without it a bit flip, a torn write or a reused slot
+    /// On by default: without it a bit flip or a torn write
     /// returns silently wrong data, because LZ4 decodes many corrupted inputs
     /// into plausible bytes. The knob exists so the cost can be measured
     /// honestly -- both arms in one process, interleaved -- rather than by
