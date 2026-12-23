@@ -236,7 +236,7 @@ impl Error {
             #[cfg(target_os = "linux")]
             Some(libc::ENOMEM) => f.write_str(
                 "; a process of many mappings meets this at `vm.max_map_count`, whatever memory \
-                 is free",
+                 is free, and `/proc/PID/maps` has a line for each it holds",
             )?,
             _ => {}
         }
