@@ -158,7 +158,8 @@ pub(super) struct Wal {
     /// The bytes of that page on the file, from its header to the file's
     /// end -- a page's, or page 0's after the file's own header -- for a
     /// write that names more there to write from the page's start
-    /// (`Wal::ride`); nothing where the end is a page's start.
+    /// (`Wal::ride`), which lays a header of its own in place of the one
+    /// kept; nothing where the end is a page's start.
     pub(super) tail: Vec<u8>,
     /// The headers of the pages a write of the plain log begins, written
     /// beside its frames (`Wal::put_out`).
@@ -2677,7 +2678,6 @@ impl Wal {
             self.named.1 = known;
             if self.written < WAL_PAGE {
                 self.named.0 = 0;
-                self.tail[..WAL_PAGE_HEAD].copy_from_slice(&head[1..1 + WAL_PAGE_HEAD]);
             }
         }
         self.loose = false;
