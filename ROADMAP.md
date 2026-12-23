@@ -221,6 +221,12 @@ commit named with it, which `git fetch origin
   reach the cache's room unannounced, and a run of the lag sweep was killed
   once at ten million keys under 1.25 GiB. Done when ten sittings of the sweep
   and the mixes kill nothing at three and ten million keys under both bounds.
+- **An open reads a piece's keys within the cache.** An open walks each level-0
+  piece's keys for its filter under one hold of the plaintext cache, and rests
+  between pieces. A piece of 398,000 deletes with 107-byte keys held 48 MB
+  while it opened under a cache of 4 MB. Done when the walk rests by the bytes
+  it has read, and an open under a cache of N holds no more than N and a rest's
+  4 MiB, with the chunks and units they lie in, whatever a piece holds.
 - **A rotation of a cipher store's own key.** `cipher_rewrap` changes the
   caller's key and not the store's, so an old key and an old copy of the
   marker read the store from then on. Done when a rotated store opens under
