@@ -4745,18 +4745,20 @@ impl Reader {
             super::table_ends::lone_run_made(key);
             // A lone key's run held to what the sources' walk makes of it,
             // in a checked build: the claim is that no older source holds
-            // the key, and the walk is what would find one. Not a handle's
-            // under `Isolation::Dirty`, whose two walks of the chain have a
-            // write between them wherever the writer stages one, and not of
-            // a chain whose head moved meanwhile: the upkeep files a batch
-            // while its commit syncs, and a sync that fails puts the
-            // batch's heads back (`MemTable::unlink_staged`).
+            // the key, and the walk is what would find one. Not another
+            // thread's handle's under `Isolation::Dirty`, whose two walks of
+            // the chain have a write between them wherever the writer stages
+            // one -- the writer's own handle and the upkeep's are under it
+            // too, and are held -- and not of a chain whose head moved
+            // meanwhile: the upkeep files a batch while its commit syncs,
+            // and a sync that fails puts the batch's heads back
+            // (`MemTable::unlink_staged`).
             #[cfg(debug_assertions)]
             if lone
                 && !masked
                 && refused == 0
-                && (self.slot.is_none() || from_wm != SEE_ALL)
-                && self.isolation.get() != Isolation::Dirty
+                && (self.slot.is_none()
+                    || (from_wm != SEE_ALL && self.isolation.get() != Isolation::Dirty))
             {
                 let mut check: Vec<u8> = Vec::new();
                 let ctx = self.build_ctx();

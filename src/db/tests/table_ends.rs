@@ -721,7 +721,8 @@ pub(super) fn lone_run_made(key: &[u8]) {
         let stop = LONE.lock().unwrap().take();
         if let Some((there, go)) = stop {
             there.send(()).unwrap();
-            let _ = go.recv();
+            // An end of its own, should the test wait for this thread first.
+            let _ = go.recv_timeout(std::time::Duration::from_secs(30));
         }
     }
 }
@@ -776,14 +777,12 @@ fn a_batch_dropped_under_the_upkeeps_pass_fails_no_check_of_it() {
     }
     let made = db.seal_waits().tables_remade;
     db.fail_next_wal_sync();
+    // The sync fails once the thread has read the batch's chain.
+    super::dirty::set_look(super::dirty::At::BeforeSync, move || {
+        at.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("premise: the thread files the batch");
+    });
     assert!(db.commit().is_err(), "premise");
-    if at.recv_timeout(std::time::Duration::from_secs(60)).is_err() {
-        panic!(
-            "premise: the thread files the batch: {:?} {:?}",
-            db.upkeep_counts(),
-            db.stats()
-        );
-    }
     assert_eq!(
         db.seal_waits().tables_remade,
         made,

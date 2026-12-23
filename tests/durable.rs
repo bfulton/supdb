@@ -20779,14 +20779,19 @@ fn a_table_made_again_is_kept_for_no_look() {
     db.append(b"k", b"one");
     db.commit().unwrap();
     let want = whole(&db);
-    let made = db.seal_waits().tables_remade;
+    // The commit's upkeep joined: a pass under way pins the table a rollback
+    // replaces, and the next is then dropped where it lies.
+    db.settle().unwrap();
+    let made = db.seal_waits();
     for i in 0..10u32 {
         db.put(format!("z-{i}").as_bytes(), &[b'x'; 4000]);
         db.put(b"m-00100", b"dropped");
         db.rollback().unwrap();
         assert_eq!(db.stats().replaced_kept, 0, "after {i}");
     }
-    assert!(db.seal_waits().tables_remade > made + 5, "premise");
+    let now = db.seal_waits();
+    assert_eq!(now.remakes_put_off, made.remakes_put_off, "premise");
+    assert!(now.tables_remade > made.tables_remade + 5, "premise");
     db.append(b"l", b"two");
     db.commit().unwrap();
     db.settle().unwrap();

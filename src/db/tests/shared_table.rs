@@ -215,6 +215,13 @@ fn a_shared_table_is_asked_for_tombstones_until_it_is_settled() {
             }
             assert_eq!(db.state().has_tombstones(), tombs, "closed, a put: {put}");
         }
+        if by_scan {
+            let r = db.reader().unwrap();
+            let _e = r.entered();
+            r.settle_idle(r.mem(), r.mem().shared.as_deref().unwrap(), 0);
+            let settled = &db.shared.share_idle[1];
+            assert_eq!(settled.load(super::AtomicOrdering::Relaxed), 1, "once");
+        }
         drop((w, db));
     }
     let _ = std::fs::remove_dir_all(&d);

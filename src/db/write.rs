@@ -1871,6 +1871,8 @@ impl Db {
             if background && !(readable || sealed) {
                 self.hand_over_upkeep(due);
             }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::BeforeSync);
             if due {
                 if let Err(e) = self.sync_wal() {
                     return Err(crate::Error::from(self.sync_failed(e)));

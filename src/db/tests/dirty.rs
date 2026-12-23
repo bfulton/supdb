@@ -19,6 +19,9 @@ pub(super) enum At {
     /// The writer with a dropped batch's key put back in the live table and
     /// not yet logged again (`MemTable::unlink_staged`).
     HeadBack,
+    /// The writer with a commit's batch lent to the upkeep and not yet
+    /// synced (`Db::commit`).
+    BeforeSync,
 }
 
 type Look = (At, Box<dyn FnOnce()>);
@@ -38,7 +41,7 @@ pub(super) fn look(at: At) {
     }
 }
 
-fn set_look(at: At, look: impl FnOnce() + 'static) {
+pub(super) fn set_look(at: At, look: impl FnOnce() + 'static) {
     LOOK.with(|l| *l.borrow_mut() = Some((at, Box::new(look))));
 }
 
