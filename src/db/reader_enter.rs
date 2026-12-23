@@ -2018,7 +2018,10 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// megabytes of a full partition of eight hundred bytes a key; where some
 /// join and the others stay inline, half an output at the most. Nothing
 /// known before the merge tells such inputs from those of any shuffled
-/// load, whose merges hold nothing.
+/// load, whose merges hold nothing. What a writer holds is counted from
+/// then on all the same: a reading of the platform taken while it stands
+/// has it among the others' anonymous bytes (`Options::room_top`), and
+/// what it grew by between two readings in the step (`Room::stepped`).
 #[cold]
 #[inline(never)]
 pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize) -> u64 {
