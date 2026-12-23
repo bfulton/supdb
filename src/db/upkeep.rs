@@ -1641,6 +1641,9 @@ impl Db {
         let (r, u) = (&self.r, &mut self.unscanned);
         let sh = &r.shared;
         let scans = sh.scans_all();
+        if u.asked == Some(scans) {
+            return true;
+        }
         let outran_at = sh.outran_at.load(AtomicOrdering::Acquire);
         if u.outran_at != outran_at {
             // Given up, whoever asked, and taken back by the scan that has
@@ -1649,9 +1652,6 @@ impl Db {
                 outran_at,
                 ..Unscanned::default()
             };
-        }
-        if u.asked == Some(scans) {
-            return true;
         }
         u.asked = None;
         if r.walked.get() > 0 {
