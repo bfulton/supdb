@@ -7598,13 +7598,13 @@ pub(crate) fn mapped<T>(made: Result<T>) -> Result<T> {
 /// What a store reads its files through, in the words of `wanted`.
 const MAPS: &str = "shared mappings of its files (mmap)";
 
-/// The refusal `e` of a mapping of the file at `path` in the words of
-/// `mapped`: a directory standing where a file was is refused in the
-/// system's own, since it says nothing of what is served here.
+/// The refusal `e` of a mapping of `file` in the words of `mapped`: a
+/// directory standing where a file was is refused in the system's own,
+/// since it says nothing of what is served here.
 #[cold]
 #[inline(never)]
-fn unmapped(path: &Path, e: Error) -> Error {
-    if path.is_dir() {
+pub(crate) fn unmapped(file: &OsFile, e: Error) -> Error {
+    if file.metadata().is_ok_and(|m| m.is_dir()) {
         return e;
     }
     wanted(e, MAPS)
@@ -8016,17 +8016,17 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => MmapBytes::open_store_or(path, |e| unmapped(path, e)),
+        Behind::Plain => MmapBytes::open_store(path),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => {
             let path = v.real().join(name);
-            MmapBytes::open_store_or(&path, |e| unmapped(&path, e))
+            MmapBytes::open_store(&path)
         }
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => MmapBytes::open_store_or(path, |e| unmapped(path, e)),
+            None => MmapBytes::open_store(path),
         },
     }
 }
@@ -8073,12 +8073,6 @@ pub(crate) fn hold(dir: impl AsRef<Path>) -> Option<pager::Hold> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A name past what a directory takes stands there under its kind,
-    /// id and sequence and a hash of the whole; a name within it stands
-    /// as it is. Two long names of one segment are one name there exactly
-    /// where their hashes collide, which is made here by a hash that
-    /// answers every name alike, and never where the names' segments
-    /// differ.
     /// A file that may not be opened is refused in the system's own words:
     /// the words for a mapping (`unmapped`) are for the mapping's refusal.
     #[cfg(target_os = "linux")]
@@ -8105,6 +8099,12 @@ pub(crate) mod tests {
         assert!(!e.to_string().contains(MAPS), "{e}");
     }
 
+    /// A name past what a directory takes stands there under its kind,
+    /// id and sequence and a hash of the whole; a name within it stands
+    /// as it is. Two long names of one segment are one name there exactly
+    /// where their hashes collide, which is made here by a hash that
+    /// answers every name alike, and never where the names' segments
+    /// differ.
     #[test]
     fn a_long_name_stands_under_its_fields_and_a_hash_of_the_whole() {
         let short = "par-00000007-0000000000000042-6b30-6b31.sup";

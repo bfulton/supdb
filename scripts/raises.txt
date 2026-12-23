@@ -552,3 +552,4 @@ tests/data/couplings.txt	src/db.rs vault::copy_synced test	0	2	a checkpoint's co
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix code	3	4	the temp name a held file is copied under is a seal's, which an open sweeps
 tests/data/couplings.txt	src/db/vault.rs passes( code	27	28	an open takes a file from the device by its envelope, or by itself where the store keeps it as it is
 tests/data/couplings.txt	src/db/vault.rs path out of the encryption modules code	4	7	a forked child draws no nonce of its parent's: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
+tests/data/couplings.txt	src/bytes.rs vault::unmapped code	0	1	the refusal of a mapping is worded where every refusal is (vault::wanted), in the arm of the mapping's own error alone, which only the call that makes it can tell from the open's before it: worded by the caller, a file that may not be opened was told as a mapping refused
