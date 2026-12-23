@@ -892,7 +892,7 @@ const MIX100: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
 /// count that grows as they commit (`KeyDist::Latest`). The family runs
 /// after `scan-mixed`, on the store the first family leaves, so every
 /// quantity before it is of the store it was of before the family existed.
-const MIX100S: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
+pub(crate) const MIX100S: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
     ('A', 50, 50, 0, 0, 0, KeyDist::Scrambled),
     ('B', 95, 5, 0, 0, 0, KeyDist::Scrambled),
     ('C', 100, 0, 0, 0, 0, KeyDist::Scrambled),
@@ -906,7 +906,7 @@ const MIX100S: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
 const MIX_ORDER: [char; 6] = ['C', 'B', 'A', 'F', 'D', 'E'];
 /// The salt on the second family's key seeds; the first family's seeds are
 /// the ones every row so far drew with, unsalted.
-const MIX100S_SEED_SALT: u64 = 0x5300;
+pub(crate) const MIX100S_SEED_SALT: u64 = 0x5300;
 /// The updates a mix commits at once, the threaded mixes' a thread's, and
 /// a read-modify-write's that stages its puts (`SupdbWriter::rmw`).
 pub(crate) const MIX_BATCH: usize = 100;
@@ -981,7 +981,7 @@ const SCAN_MIXED_SEED: u64 = 0x5CA1;
 
 /// A workload's operation count at a rung: a sixth of the keys, so the six
 /// mixes together cost about one read pass.
-fn mix_ops_of(size: u64) -> u64 {
+pub(crate) fn mix_ops_of(size: u64) -> u64 {
     (size / 6).max(1_000)
 }
 
@@ -6631,7 +6631,7 @@ fn owned(v: Vec<(&'static str, u64)>) -> Vec<(String, u64)> {
 
 /// The sizing a pass of `plan` opens its store of `size` keys of `value`
 /// bytes under: every open of the pass's, the crashed writer's among them.
-fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Sizing {
+pub(crate) fn pass_sizing(plan: &Plan, size: u64, map_gb: usize, value: u64) -> engines::Sizing {
     engines::Sizing {
         map_gb,
         keys: size,
@@ -8861,7 +8861,7 @@ fn mix_cut_w<const N: usize>(
 
 /// `mix_w` at the keys' width, chosen once.
 #[allow(clippy::too_many_arguments)]
-fn one_mix(
+pub(crate) fn one_mix(
     e: &mut dyn Engine,
     arm: &str,
     mix: &str,
@@ -9187,7 +9187,7 @@ impl Tail {
 }
 
 /// `load_w` at the keys' width, chosen once.
-fn load(
+pub(crate) fn load(
     e: &mut dyn Engine,
     size: u64,
     plan: &Plan,
@@ -9575,7 +9575,7 @@ fn rewarm_w<const N: usize>(
 }
 
 /// `rewarm_w` at the keys' width, chosen once.
-fn rewarm(
+pub(crate) fn rewarm(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
@@ -10253,7 +10253,7 @@ fn nan() -> f64 {
 /// prime the size of the bound would reclaim the page cache the floors
 /// and the store before it had warmed, which is what a bounded row
 /// measures and not what the prime is for.
-fn prime_bytes_for(size: u64, bound: Option<u64>) -> u64 {
+pub(crate) fn prime_bytes_for(size: u64, bound: Option<u64>) -> u64 {
     let pool = (size * PRIME_BYTES_PER_KEY).clamp(PRIME_MIN_BYTES, PRIME_MAX_BYTES);
     match bound {
         Some(limit) => pool.min(limit / 8),
@@ -10276,7 +10276,7 @@ fn prime_bytes_for(size: u64, bound: Option<u64>) -> u64 {
 /// microseconds a page the touch cost, which the pass line prints: the
 /// host's price for a load-sized footprint, read beside the page floor's
 /// price inside the pool.
-fn prime_fresh_pool(bytes: u64) -> Result<f64, String> {
+pub(crate) fn prime_fresh_pool(bytes: u64) -> Result<f64, String> {
     // SAFETY: a plain query of the system's page size.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     let page = usize::try_from(page).map_err(|_| "prime: no page size".to_string())?;
@@ -10627,7 +10627,7 @@ pub(crate) fn anon_resident_bytes() -> Option<u64> {
 }
 
 /// This process's resident bytes, where the platform says (Linux).
-fn resident_bytes() -> Option<u64> {
+pub(crate) fn resident_bytes() -> Option<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
     // SAFETY: sysconf reads a constant of the system.
@@ -10657,7 +10657,7 @@ fn holds_a_snapshot(plan: &Plan) -> bool {
 }
 
 /// Free bytes on the filesystem holding `dir`, or None if it cannot be read.
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let mut c = Vec::with_capacity(dir.as_os_str().as_bytes().len() + 1);
     c.extend_from_slice(dir.as_os_str().as_bytes());

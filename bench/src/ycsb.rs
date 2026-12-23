@@ -163,14 +163,19 @@ impl<'a> Store<'a> {
         b.flush(e)?;
         e.sync()?;
         e.settle()?;
-        Ok(Store {
+        Ok(Store::over(e, arm, size, payload))
+    }
+
+    /// A store `load` made and nothing inserted into since.
+    pub fn over(e: &'a mut dyn Engine, arm: &'a str, size: u64, payload: &'a Payload) -> Store<'a> {
+        Store {
             e,
             arm,
             loaded: size,
             payload,
             inserted: 0,
             tail: tail_of(size),
-        })
+        }
     }
 
     /// Runs `m`: `count` operations and on until `min` seconds, or the

@@ -25,15 +25,15 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const INK: &str = "#1b1b1b";
-const BLUE: &str = "#1f5fa8";
+pub(crate) const INK: &str = "#1b1b1b";
+pub(crate) const BLUE: &str = "#1f5fa8";
 const ORANGE: &str = "#d9730d";
 const GREEN: &str = "#12a085";
 const MAGENTA: &str = "#b8327a";
-const GREY: &str = "#8c8c8c";
-const RULE: &str = "#c8c8c8";
-const MUTED: &str = "#6b6b6b";
-const FONT: &str = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+pub(crate) const GREY: &str = "#8c8c8c";
+pub(crate) const RULE: &str = "#c8c8c8";
+pub(crate) const MUTED: &str = "#6b6b6b";
+pub(crate) const FONT: &str = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
 
 const W: f64 = 760.0;
 const H: f64 = 420.0;
@@ -43,7 +43,7 @@ const TOP: f64 = 88.0;
 const BOTTOM: f64 = 48.0;
 
 /// How an arm is drawn: its engine's colour, and a dash.
-fn style(arm: &str) -> (&'static str, &'static str) {
+pub(crate) fn style(arm: &str) -> (&'static str, &'static str) {
     match arm {
         "supdb" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes" | "supdb-heldpart" => {
             (BLUE, "")
@@ -65,10 +65,13 @@ fn prices_a_mechanism(arm: &str) -> bool {
 }
 
 /// The comparator's name as a reader knows it.
-fn pretty(arm: &str) -> &'static str {
+pub(crate) fn pretty(arm: &str) -> &'static str {
     match arm {
         "supdb" => "supdb",
         "supdb-nozpages" => "supdb (no compact form)",
+        "supdb-zpages" => "supdb (compact form)",
+        "supdb-zpagesrecordraw" => "supdb (record-coded form)",
+        "supdb-zstrideforced" => "supdb (stride form)",
         "supdb-noadvice" => "supdb (no advice)",
         "supdb-nocache" => "supdb (no block cache)",
         "supdb-forms" => "supdb (forms at ingest)",
@@ -700,7 +703,7 @@ pub(crate) fn of_a_commit(n: u64, what: &str) -> String {
 }
 
 /// A stroke's dash as an attribute, or nothing for a whole line.
-fn dash_attr(dash: &str) -> String {
+pub(crate) fn dash_attr(dash: &str) -> String {
     if dash.is_empty() {
         String::new()
     } else {
@@ -1785,7 +1788,7 @@ fn nice_axis(max: f64) -> (f64, Vec<f64>) {
     (top, ticks)
 }
 
-fn si(v: f64) -> String {
+pub(crate) fn si(v: f64) -> String {
     if v == 0.0 {
         return "0".into();
     }
@@ -1807,7 +1810,7 @@ fn si(v: f64) -> String {
     format!("{s}{suf}")
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
