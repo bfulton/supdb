@@ -306,19 +306,24 @@ fn ask(h: &History, r: &Reader, d: &mut Draw) -> Result<Answer, String> {
 }
 
 /// Reads through `r` until the writer is done, each answer held to the
-/// versions it may be of. How many it asked, or the first that is wrong.
+/// versions it may be of. How many it asked, and of how many of those the
+/// writer was between a commit's beginning and its return, or came to a
+/// newer one, before the read ended: more than one version was allowed, and
+/// a read of two of them is told from one of each. Or the first that is
+/// wrong.
 fn read_until_done(
     h: &History,
     clock: &Clock,
     r: Reader,
     iso: Isolation,
     mut d: Draw,
-) -> Result<u64, String> {
+) -> Result<(u64, u64), String> {
     let snapshots = iso == Isolation::Snapshot;
     if !snapshots {
         r.set_isolation(iso);
     }
     let mut asked = 0;
+    let mut open = 0;
     // The newest version this handle is known to have read.
     let mut seen = 0;
     while !clock.stop.load(SeqCst) {
@@ -350,6 +355,7 @@ fn read_until_done(
                 r.read_all(&History::key(k, g), vf(&mut |v| raw.push(v.to_vec())))
                     .map_err(|e| format!("read_all: {e}"))?;
                 let to = newest(to);
+                open += u64::from(to > from);
                 let got: Vec<(u64, bool)> =
                     raw.iter().map(|v| h.read(v)).collect::<Result<_, _>>()?;
                 let may = of.map_or(from..=to, |v| v..=v);
@@ -369,6 +375,7 @@ fn read_until_done(
             }
             let mut a = ask(h, &r, &mut d)?;
             let to = newest(to);
+            open += u64::from(to > from);
             let what = format!("{iso:?}: {} of keys {:?} at {from}..={to}", a.what, a.span);
             // The version a read that reached the store's end says it is of.
             let version = a
@@ -428,7 +435,7 @@ fn read_until_done(
             r.release();
         }
     }
-    Ok(asked)
+    Ok((asked, open))
 }
 
 /// One history made by a writer of a store under `o`, and read by four
@@ -487,7 +494,7 @@ fn read_beside(name: &str, own: Range<u64>, o: impl Fn(&mut Draw) -> Options) {
             }
         }
         clock.stop.store(true, SeqCst);
-        let asked: Vec<u64> = readers
+        let asked: Vec<(u64, u64)> = readers
             .into_iter()
             .map(|r| {
                 r.join()
@@ -496,8 +503,8 @@ fn read_beside(name: &str, own: Range<u64>, o: impl Fn(&mut Draw) -> Options) {
             })
             .collect();
         assert!(
-            asked.iter().all(|&n| n > 0),
-            "seed {seed}: a handle never read: {asked:?}"
+            asked.iter().all(|&(n, open)| n > 0 && open > 0),
+            "seed {seed}: a handle never read, or never beside a commit: {asked:?}"
         );
         db.close().unwrap();
         let db = Db::open(&dir, o).unwrap();
