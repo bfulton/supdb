@@ -406,6 +406,19 @@ fn the_largest_run_inline_leaves_the_partitions_their_size() {
     assert!((2..20).contains(&parts), "{parts}");
 }
 
+/// The first partitioning of a store asked for partitions of the least size
+/// is cut into no more of them than a process has mappings for.
+#[test]
+fn the_smallest_partitions_are_no_more_than_a_process_can_map() {
+    let mut o = Options {
+        partition_on_flush: true,
+        ..common::options()
+    };
+    o.set_number("partition_bytes", end("partition_bytes", false));
+    let parts = partitions("options-least", 60_000, o);
+    assert!((1000..=4096).contains(&parts), "{parts}");
+}
+
 /// Lives under several options at once, and others at the open after:
 /// a set a seed.
 #[test]

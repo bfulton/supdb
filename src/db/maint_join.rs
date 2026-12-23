@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// The partitions a merge from every key is cut into, of the `asked` its
+/// bytes come to at the size a partition is asked to be: no more than one
+/// for each thousand of its `keys`, the fewest a later merge leaves a
+/// partition, or 4,096 where that is more. A partition is two mappings,
+/// and a process has a limit of them.
+fn first_parts(asked: usize, keys: usize) -> usize {
+    asked.min((keys / 1000).max(4096))
+}
+
 impl Maint {
     /// The next run's file made, where the writer has reserved its id and
     /// it is not made yet (`Options::run_spare`): the empty file under
@@ -372,7 +381,8 @@ impl Maint {
         // pieces since: cut by its bytes alone, that one wrote every key
         // of them as one partition past the limit.
         let parts = match (&fences, recs_keys) {
-            (None, cut) if cut != usize::MAX => parts.max(live_keys.div_ceil(cut.max(1))),
+            (None, usize::MAX) => first_parts(parts, live_keys),
+            (None, cut) => first_parts(parts, live_keys).max(live_keys.div_ceil(cut.max(1))),
             _ => parts,
         };
         let end_seq = self.covered_seq;
@@ -993,5 +1003,19 @@ impl Drop for Db {
                 std::panic::resume_unwind(p);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_parts;
+
+    #[test]
+    fn the_first_partitions_are_as_many_as_asked_up_to_one_a_thousand_keys() {
+        assert_eq!(first_parts(1, 0), 1);
+        assert_eq!(first_parts(4096, 10), 4096);
+        assert_eq!(first_parts(4097, 4_096_999), 4096);
+        assert_eq!(first_parts(9000, 5_000_000), 5000);
+        assert_eq!(first_parts(4999, 5_000_000), 4999);
     }
 }

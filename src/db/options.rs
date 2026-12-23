@@ -1175,7 +1175,9 @@ pub struct Options {
     /// default; `None` takes `seal_bytes`, or 1 KiB where that is less, and an
     /// open refuses less than 1 KiB. A partition is a file, an index and a
     /// mapping, and a seal whose keys touch every partition writes a piece for
-    /// each, so partitions much smaller than the default are for small stores.
+    /// each, so partitions much smaller than the default are for small stores:
+    /// the first partitioning cuts no more than one for each thousand keys, or
+    /// 4,096 where that is more.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
