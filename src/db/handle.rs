@@ -18,7 +18,11 @@ pub enum Isolation {
     /// the writer commits, seals or merges after, until `Reader::release`.
     Snapshot,
     /// Each read sees the writer's staged batch too: what the store's own
-    /// reads see, the read-your-writes contract `Db::read_all` set.
+    /// reads see, the read-your-writes contract `Db::read_all` set. Each
+    /// read and each scan sees the batch as far as it had come when the
+    /// read began, however long it is and whatever is staged meanwhile. A
+    /// read made inside another's callback is of what that one is of, as
+    /// under any isolation.
     Dirty,
 }
 

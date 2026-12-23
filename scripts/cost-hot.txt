@@ -288,6 +288,12 @@ scan_at_probe::scans
 # Out of line, once a landed piece: what hands the helper thread the writer's
 # row stands in it, and so not in the write of a piece.
 +seal: supdb::db::AlignedWriter::landed 0.0038
+# An append past what the arena or the slab addresses is refused at its commit
+# in place of a panic: one test an append.
++merge,load_buffered,load_durable,commit_buffered: supdb::db::Db::append_pinned 1.01
+# The seal's threshold holds the part that grows with the store to what a
+# table's records are held to: four instructions a threshold.
++commit_buffered: supdb::db::Reader::threshold_for 0.0041
 # A handle's write says it is in flight in a word of its slot, which a
 # freeze waits on in place of its pin (`WriteInFlight`): the load and the
 # store at its start and the store at its end, in `Reader::write_shared`
@@ -339,3 +345,7 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
+# A store's file is opened without following a link in its place, and so by an
+# open that takes flags: 26 instructions a file, in a function of its own.
++merge: supdb::bytes::MmapBytes::open_store 0.02
++land: supdb::bytes::MmapBytes::open_store 0.0105
