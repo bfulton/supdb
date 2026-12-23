@@ -463,13 +463,6 @@ commit named with it, which `git fetch origin
   file is checked page by page instead of trusted. Done when every read a build
   makes is bounded to its extent, and the one-file arm's builds are priced with
   it.
-- **A threat model, written down.** [`SECURITY.md`](SECURITY.md) says what is
-  in scope and how to report. It does not say what an embedder must do, or what
-  is known and not fixed: a file is replaced only by a rename; the browser's
-  credentials are read-only and short-lived, and nothing hashes the module it
-  runs; under a kernel key, a device read at several moments shows which blocks
-  changed. Done when each is said, and whether opening a copied store is in
-  scope is decided.
 - **The checked LZ4 decoder on the path an untrusted blob reaches.** Blocks of
   a file the reader did not write are decoded by `lz4_flex`'s unchecked
   decoder. Done when the checked one is priced and taken on that path, or
@@ -579,11 +572,12 @@ commit named with it, which `git fetch origin
   runs every plain store's test under an identity cipher with eviction at every
   rest, the fuzz does so at a small cache, and the asks of a read, a scan entry
   and a merge step are a list that only goes down.
-- **Main's #30 to #33 held under a cipher.** Shared live tables, drains answered
-  at a readable landing, copies claimed by key sequence, packed copies, frozen
-  tables held to bytes and a run's file made ahead were written for a plain
-  store. Done when each is read for the bytes it reads and held under a cipher
-  by a test where it reads a file, and the fuzz runs `ZFUZZ_SHARE` there.
+- **Six mechanisms of the plain store, held under a cipher.** Shared live tables,
+  drains answered at a readable landing, copies claimed by key sequence, packed
+  copies, frozen tables held to bytes and a run's file made ahead were written
+  for a store in the clear. Done when each is read for the bytes it reads and
+  held under a cipher by a test where it reads a file, and the fuzz runs
+  `ZFUZZ_SHARE` there.
 - **Timing rows against the store before the encryption merge.** A count held
   that a store in the clear pays nothing, and a count sees no stall. Done when
   rows at `09cadec` and `99d44af` on one host leave no plain cell on the worse
@@ -959,9 +953,6 @@ Work on what holds the engine, not on the engine itself.
   out of range and no flipped byte is an answer; and a model of the commit,
   the seal and the manifest runs over the kernel's crash states. Each fails on
   a planted defect. They stand in the order of their cost.
-- **What no second reader has read.** The last repairs of the encryption work
-  were read by whoever launched them. Done when `git diff 99d44af 09cadec --
-  src tests/source.rs scripts` has been reviewed by someone else.
 - **A cover job every change runs.** The `cover` group runs by hand, since three
   whole runs on one tree do not agree, and `tests/data/unreached.txt` is behind
   the tree. Done when the list is made again from a run of `main`, with every

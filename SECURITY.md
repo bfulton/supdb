@@ -30,6 +30,60 @@ and what they get from it. A store or an input that shows it is best.
 - Access control between users of one store. A process that can open the
   directory can read and change what is in it.
 
+## What is protected
+
+[docs/encryption.md](docs/encryption.md) has the detail of each.
+
+| | someone who reads the files | someone who changes them |
+|---|---|---|
+| a store in the clear | reads everything | is caught where the change is an accident, not where the checksums were made again |
+| under the kernel's key | sees sizes, times and how many files there are; between two looks at the device, which blocks changed. Reads everything while the kernel holds the key | is not caught: the kernel's encryption authenticates nothing |
+| under a cipher | sees sizes, times and how many files there are, the size of each commit, the store's id and the key's | is refused where the byte is decrypted; at the log's end, and with no mark, a cut is read as a torn write |
+| an encrypted segment | sees its length and its key's id | is refused; an older envelope of the same name is not |
+
+## What is checked
+
+- **In the clear:** a CRC-32C over the key index of each segment, at the open;
+  over each data block, at the first read that reaches it after an open and not
+  each time the kernel reads its page in again; over each page of a form file;
+  and over the log and the manifest. `KeyCheck::Never`
+  leaves out the first and `SegmentOptions::checksums` off the second.
+- **Under a cipher:** a tag over every chunk of every file, checked where the
+  chunk is decrypted, before anything reads it.
+- **In the browser:** the same checksums, and the tags of an encrypted object at
+  the fetch. What the browser then stores is plaintext and is not checked again.
+
+## What a program that embeds it must do
+
+- Leave a store's files to the store while it is open. Replace a segment that
+  another process maps by renaming a new file over it, never by writing into
+  it: a mapped file cut short ends the process that reads it.
+- Keep the keys, and under a cipher keep a mark outside the store
+  (`Db::cipher_mark`). Without one, an older copy of the store put back in its
+  place is not noticed.
+- Turn swap off or encrypt it, where plaintext in memory must not reach the
+  disk.
+- Give the browser read-only credentials that expire within the session, for
+  the one object.
+- Build the browser's module, serve it from an origin you control, and compare
+  its hash with the build's before handing its bytes to `openCached`.
+  `worker.mjs` fetches it and checks no hash.
+
+## What is known and not fixed
+
+- **A store or a segment that somebody else wrote.** In the clear its checksums
+  prove nothing about who wrote it. Tests alter files under recomputed
+  checksums (`tests/forged.rs`) and do not reach every structure yet, so open
+  only files whose writer you trust, or an envelope that opens under your key.
+- **A process copied while it runs under a cipher**, as by a snapshot of its
+  virtual machine resumed twice, can seal two commits under one nonce on a
+  kernel before Linux 6.11, or where the hypervisor gives no word of the copy
+  ([What is not detected](docs/encryption.md#what-is-not-detected)).
+- **Changing your key revokes nothing.** Whoever holds the old key and an
+  earlier copy of the marker still reads the store.
+
+[ROADMAP.md](ROADMAP.md), *Encryption*, has the work that is open.
+
 ## Supported versions
 
 Fixes land on `main` and in the next release.
