@@ -406,38 +406,38 @@ m='<alloc::raw_vec::RawVec<supdb::db::Seg>>::grow_one'
 # A `+` line: a gain of five an operation, in the probe that names it.
 of='supdb::db::KeyWord::of'
 { row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/base"
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,500,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a40"
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,500,100 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a41"
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,500,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a42"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,500,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a50"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,500,100 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a51"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,500,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a52"
 for m in toggle whole; do
     printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
-    [ "$(diffs a40 $m "$OWN")" = 1 ] || fail "A: $m: five an operation more, declared nowhere, was not red"
-    printf '%s\n' 'supdb::db::Reader::read_all' "+a40,a41: $of 5" >"$hot"
-    [ "$(diffs a40 $m "$OWN")" = 0 ] || fail "A: $m: a declared gain was red: $(cat "$R/fx/a40.out")"
+    [ "$(diffs a50 $m "$OWN")" = 1 ] || fail "A: $m: five an operation more, declared nowhere, was not red"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: a declared gain was red: $(cat "$R/fx/a50.out")"
     grep '^+' "$hot" >"$was"
-    [ "$(diffs a40 $m "$OWN")" = 1 ] && grep -q "HOT GAINED: $of " "$R/fx/a40.out" &&
-        grep -q 'declared gain spent' "$R/fx/a40.out" ||
+    [ "$(diffs a50 $m "$OWN")" = 1 ] && grep -q "HOT GAINED: $of " "$R/fx/a50.out" &&
+        grep -q 'declared gain spent' "$R/fx/a50.out" ||
         fail "A: $m: a gain the base's list declares already was allowed again"
     # Twice in the head's list and once in the base's: one is fresh.
-    printf '%s\n' 'supdb::db::Reader::read_all' "+a40,a41: $of 5" "+a40,a41: $of 5" >"$hot"
-    [ "$(diffs a40 $m "$OWN")" = 0 ] || fail "A: $m: a line written a second time was spent by the first"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" "+a50,a51: $of 5" >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: a line written a second time was spent by the first"
     : >"$was"
-    printf '%s\n' 'supdb::db::Reader::read_all' "+a41: $of 5" >"$hot"
-    [ "$(diffs a40 $m "$OWN")" = 1 ] || fail "A: $m: a gain declared in another probe was allowed"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a51: $of 5" >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 1 ] || fail "A: $m: a gain declared in another probe was allowed"
     # Two raises of one function add up.
-    printf '%s\n' 'supdb::db::Reader::read_all' "+a40: $of 3" "+a40,a41: $of 2" >"$hot"
-    [ "$(diffs a40 $m "$OWN")" = 0 ] || fail "A: $m: two declared gains of one function did not add up"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 3" "+a50,a51: $of 2" >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: two declared gains of one function did not add up"
 done
-printf '%s\n' 'supdb::db::Reader::read_all' "+a40,a41: $of 5" >"$hot"
-[ "$(diffs a41 toggle "$OWN")" = 1 ] && grep -q "HOT GAINED: $of .*declared 5 an op" "$R/fx/a41.out" ||
+printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" >"$hot"
+[ "$(diffs a51 toggle "$OWN")" = 1 ] && grep -q "HOT GAINED: $of .*declared 5 an op" "$R/fx/a51.out" ||
     fail "A: a hundred instructions past a declared gain were not red"
-printf '%s\n' 'supdb::db::Reader::read_all' '+a42: __memcmp_avx2_movbe 4' >"$hot"
-[ "$(diffs a42 toggle "$OWN")" = 0 ] || fail "A: a library function's declared gain was red"
-printf '%s\n' 'supdb::db::Reader::read_all' '+a42: __memcmp_avx2_movbe 2' >"$hot"
-[ "$(diffs a42 toggle "$OWN")" = 1 ] || fail "A: a library function past its declared gain was not red"
-for l in "+$of 5" "+a40: $of"; do
+printf '%s\n' 'supdb::db::Reader::read_all' '+a52: __memcmp_avx2_movbe 4' >"$hot"
+[ "$(diffs a52 toggle "$OWN")" = 0 ] || fail "A: a library function's declared gain was red"
+printf '%s\n' 'supdb::db::Reader::read_all' '+a52: __memcmp_avx2_movbe 2' >"$hot"
+[ "$(diffs a52 toggle "$OWN")" = 1 ] || fail "A: a library function past its declared gain was not red"
+for l in "+$of 5" "+a50: $of"; do
     printf '%s\n' 'supdb::db::Reader::read_all' "$l" >"$hot"
-    [ "$(diffs a40 toggle "$OWN")" = 2 ] || fail "A: the line \`$l\` was not refused"
+    [ "$(diffs a50 toggle "$OWN")" = 2 ] || fail "A: the line \`$l\` was not refused"
 done
 # The tree's own list, itself the base's: no function of the point read's is
 # let gain.
