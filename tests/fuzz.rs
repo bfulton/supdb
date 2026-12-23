@@ -4189,6 +4189,30 @@ fn seed_draws(seed: u64, want_cache: bool) -> (Cfg, Rng) {
     (cfg, rng)
 }
 
+/// The panics of threads the stores made (`supdb-*`, the names the engine
+/// gives its own) since the last call, and none before the first: such a
+/// panic ends that thread and is raised on whoever joins it, or on nobody.
+fn thread_panics() -> Result<(), String> {
+    static PANICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    let panics = || PANICS.lock().unwrap_or_else(|e| e.into_inner());
+    HOOK.call_once(|| {
+        let said = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |p| {
+            let t = std::thread::current();
+            if let Some(name) = t.name().filter(|n| n.starts_with("supdb-")) {
+                let mut held = PANICS.lock().unwrap_or_else(|e| e.into_inner());
+                held.push(format!("{name}: {p}").replace('\n', " "));
+            }
+            said(p);
+        }));
+    });
+    match std::mem::take(&mut *panics()).as_slice() {
+        [] => Ok(()),
+        some => Err(format!("a store's thread panicked: {}", some.join("; "))),
+    }
+}
+
 /// One seed, whose failure line carries the step it was at and the
 /// configuration it drew, whether the seed failed a check, returned an
 /// error or panicked. The record is the seed's from here, whatever ended
@@ -4197,6 +4221,7 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
     let (cfg0, _) = seed_draws(seed, want_cache);
     STEP.set(-1);
     LOG.with_borrow_mut(|l| *l = Log::default());
+    let _ = thread_panics();
     let run = std::panic::catch_unwind(|| run_seed_inner(seed, want_cache, verbose));
     power_end();
     let at = format!(
@@ -4217,7 +4242,10 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
         }
     }
     match run {
-        Ok(Ok(st)) => Ok(st),
+        Ok(Ok(st)) => match thread_panics() {
+            Ok(()) => Ok(st),
+            Err(e) => Err(format!("{e} {at}")),
+        },
         Ok(Err(e)) => Err(format!("{e} {at}")),
         Err(p) => Err(format!("PANIC {} {at}", panic_text(p.as_ref()))),
     }
@@ -6182,10 +6210,14 @@ fn concurrent_range() {
     let mut bad = Vec::new();
     let (mut stride_reads, mut moved_out) = (0u64, 0u64);
     for seed in from..to {
+        let _ = thread_panics();
         match std::panic::catch_unwind(|| run_concurrent(seed, ops)) {
             Ok(Ok((reads, out))) => {
                 stride_reads += reads;
                 moved_out += out;
+                if let Err(e) = thread_panics() {
+                    bad.push(format!("seed {seed}: {e}"));
+                }
             }
             Ok(Err(e)) => bad.push(e),
             Err(p) => bad.push(format!("seed {seed}: PANIC {}", panic_text(p.as_ref()))),
