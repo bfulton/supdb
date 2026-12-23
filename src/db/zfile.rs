@@ -3018,7 +3018,7 @@ impl Memo {
     /// memo over groups of mixed lengths held the longest's room in every
     /// slot against the sum of the lengths.
     fn charge(group: &GroupBuf, len: usize) -> usize {
-        len.max(group.capacity_bytes().saturating_sub(ZPAGE))
+        len.max(group.room_past_page())
     }
 
     /// A displaced entry's buffer kept for a later decode, where no read
