@@ -299,10 +299,12 @@ pub struct Options {
     ///
     /// Three things may pass it. What no owner counts, which a twentieth is
     /// left for: the segments' own structures, the kernel's part, and the
-    /// arrays of a merge and of a build while they run, some tens of bytes
-    /// for each key of the partitions they write, whatever is stated; the
-    /// merge that first partitions a store takes them for every key
-    /// written so far. The least a store runs with, for as long as a
+    /// arrays of a merge and of a build while they run, whatever is
+    /// stated. A merge's are under twenty-four bytes for each key it
+    /// writes, and one of pieces that span the key space, the first that
+    /// partitions a store among them, may write every key: at ten million
+    /// that is up to 240 MB, several times a memory of 64 MiB, until the
+    /// merge ends. The least a store runs with, for as long as a
     /// smaller memory is stated: three fresh memtables, and one more for
     /// each that lands while a pass of the upkeep thread or a read is
     /// still in the state before it, for as long as it is; an eighth for
