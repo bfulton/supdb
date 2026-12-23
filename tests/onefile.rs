@@ -105,6 +105,41 @@ fn listing(d: &Path) -> Vec<String> {
     v
 }
 
+/// A table sealed into many small pieces, over partitions of a few pages
+/// each and never merged, is laid in the room there is: the data file is
+/// not made longer for a piece while a hole that holds it is free, and its
+/// free room stays under half of it. Each piece asked for its bytes and
+/// sixteen pages more, at an aligned place, and gave back what it did not
+/// use, and the next found no aligned place in it.
+#[test]
+fn many_small_pieces_are_laid_in_the_room_there_is() {
+    let d = scratch("small-pieces");
+    let opts = Options {
+        partition_bytes: Some(2 << 10),
+        l0_trigger: 1000,
+        ..small(true)
+    };
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, opts).unwrap();
+    for round in 0..6 {
+        load(&mut db, &mut model, 1500, &format!("{round:0100}"));
+        if round == 0 {
+            // The partitions the seals after it are cut by.
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+    }
+    db.sync().unwrap();
+    wait_for("the seals' landings", || !db.in_flight().0);
+    let c = db.stats().one.unwrap();
+    let (parts, pieces) = db.levels();
+    let many = parts > 10 && pieces > 200;
+    assert!(many, "the premise: {parts} {pieces}");
+    assert!(c.free < c.end / 2, "{c:?}");
+    assert_eq!(dump(&db), model);
+}
+
 #[test]
 fn a_store_in_one_file_reads_as_itself_and_keeps_no_segment_under_a_name() {
     for background in [true, false] {
@@ -1894,12 +1929,21 @@ fn a_data_file_with_no_room_to_grow_is_answered_in(
     let e = match who {
         Refused::Seal => {
             // Writes until a seal finds no room: the room free in the data
-            // file is taken first.
+            // file is taken first, and by seals alone, no merge started to
+            // ask for any ahead of them.
+            db.hold_merge_start(true);
             let mut failed = None;
             for r in 0..40 {
                 let tag = format!("b{r}");
-                if let Err(e) = try_load(&mut db, &mut model, 2000, &tag).and_then(|()| db.flush())
-                {
+                let mut sealed = || {
+                    try_load(&mut db, &mut model, 2000, &tag)?;
+                    db.seal()?;
+                    wait_for("the seals' landings, or one's refusal", || {
+                        !db.in_flight().0 || db.seals_wedged()
+                    });
+                    db.sync()
+                };
+                if let Err(e) = sealed() {
                     failed = Some(e);
                     break;
                 }

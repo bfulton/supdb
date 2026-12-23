@@ -16,7 +16,12 @@
 //! the partition. The last round settles. `scripts/cost.sh`'s `land` probe
 //! counts it by function against a base, an operation a key rewritten.
 //!
-//!     land_probe [KEYS] [ROUNDS] [PIECES]
+//! Given `PARTITION` bytes the store is cut into partitions of that many,
+//! and what a landing, a plan and a merge do for each segment that stands
+//! is most of the count: `cost.sh`'s `land_many` probe, which a walk of
+//! every partition for each of them makes red.
+//!
+//!     land_probe [KEYS] [ROUNDS] [PIECES] [PARTITION]
 use std::path::PathBuf;
 use supdb::{Db, Options, Upkeep, ZPages};
 
@@ -26,11 +31,11 @@ fn key(i: u64) -> [u8; 16] {
     k
 }
 
-fn opts(pieces: usize) -> Options {
+fn opts(pieces: usize, partition: usize) -> Options {
     Options {
-        // One partition of the whole store, and seals only where a round
-        // asks for one.
-        partition_bytes: Some(1 << 30),
+        // One partition of the whole store unless the run cuts it, and
+        // seals only where a round asks for one.
+        partition_bytes: Some(partition),
         seal_bytes: 1 << 30,
         l0_trigger: pieces,
         publish_in_background: false,
@@ -112,13 +117,14 @@ fn main() {
     let keys: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(50_000);
     let rounds_n: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(8);
     let pieces: usize = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(4);
+    let partition: usize = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(1 << 30);
     let tmp = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
     // Named without the process id, so its path is as long in every run:
     // the cost count (scripts/cost.sh) compares two runs' file calls by
     // their instructions. Two runs at once want a TMPDIR each.
     let dir = tmp.join("supdb-landprobe");
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(&dir, opts(pieces)).expect("the store is made");
+    let mut db = Db::create(&dir, opts(pieces, partition)).expect("the store is made");
     let val = vec![b'v'; 100];
     for i in 0..keys {
         db.append(&key(i), &val);

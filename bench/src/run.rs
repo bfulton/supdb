@@ -1161,8 +1161,9 @@ pub fn mem_free_mb() -> u64 {
 /// of the load is cut to, by thread.
 pub fn phase_mark(arm: &str, phase: &str, edge: &str) {
     // Not a phase a run makes again until its time is up: the two sides of
-    // a duet make it a different number of times.
-    if edge == "start" && !["load", "rewarm", COLD_WORKLOAD].contains(&phase) {
+    // a duet make it a different number of times. A load they make as many
+    // times (`repeat_until_min`).
+    if edge == "start" && !["rewarm", COLD_WORKLOAD].contains(&phase) {
         crate::duet::meet();
     }
     if std::env::var_os("SUPDB_LAG_MARK").is_none() {
@@ -4482,8 +4483,8 @@ impl Built for (multi::Form, u64, f64) {
 /// same build again, so the phase's rate is every build's keys over every
 /// build's seconds. Each store is dropped and its memory given back before
 /// the next is primed, as every pass's stores are. The two sides of a duet
-/// start on it together, and neither stops before the other has made its
-/// minimum, or the slower would end its builds with the CPU to itself.
+/// build as many (`duet::both`), and meet where each build's clock starts,
+/// its store made and open: a side that made its own later would end later.
 fn repeat_until_min<B: Built>(
     dir: &Path,
     plan: &Plan,
@@ -4493,9 +4494,6 @@ fn repeat_until_min<B: Built>(
 ) -> Result<(Box<dyn Engine>, B, f64), String> {
     let mut sum: Option<B> = None;
     let mut prime = f64::NAN;
-    if min > 0.0 {
-        crate::duet::meet();
-    }
     loop {
         let p = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
         prime = if prime.is_nan() { p } else { prime.max(p) };
@@ -4506,7 +4504,7 @@ fn repeat_until_min<B: Built>(
             Some(before) => before.then(got),
             None => got,
         };
-        if got.secs() >= min && (min == 0.0 || crate::duet::made()) {
+        if min == 0.0 || crate::duet::both(got.secs() >= min) {
             return Ok((e, got, prime));
         }
         sum = Some(got);
@@ -9115,6 +9113,8 @@ fn load_w<const N: usize>(
             .map_or(0.0, |c| c.1)
     };
     let owed0 = if phases { owed(&*e) } else { 0.0 };
+    // Before the clock, since a duet's sides meet here.
+    phase_mark(e.name(), "load", "start");
     let io0 = IoCounters::read_now();
     let t = Instant::now();
     let (mut tc, mut tfirst, mut tmax, mut nc) = (0f64, 0f64, 0f64, 0usize);
@@ -9128,7 +9128,6 @@ fn load_w<const N: usize>(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    phase_mark(e.name(), "load", "start");
     for i in 0..size {
         km.key_into(order(i), &mut kb);
         buf.push_key(&kb, payload.get(&mut vrng));
@@ -12805,6 +12804,109 @@ mod tests {
         let p99 = Tail::of(&h).p99_us;
         assert_eq!(e.batches, 1);
         assert!(p99 >= 2_000.0, "a load of one short batch times it: {p99}");
+    }
+
+    /// An engine that says when its first batch is written, and keeps none.
+    struct Begins<F: Fn() + Send>(Option<F>);
+
+    impl<F: Fn() + Send> Engine for Begins<F> {
+        fn name(&self) -> &'static str {
+            "begins"
+        }
+        fn features(&self) -> engines::Features {
+            rewriting(0, false).features()
+        }
+        fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
+            if let Some(say) = self.0.take() {
+                say();
+            }
+            Ok(())
+        }
+        fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
+            Ok(0)
+        }
+        fn sync(&mut self) -> engines::Res<()> {
+            Ok(())
+        }
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+            Err("no reader".into())
+        }
+    }
+
+    /// The two sides of a duet over a pass made of whole stores
+    /// (`repeat_until_min`), a load's and the appends of keys of several
+    /// values: each starts once both have their store open, however late one
+    /// opens it, and both build the stores the one that needs more of them
+    /// needs.
+    #[test]
+    fn a_duets_sides_load_together_and_as_often() {
+        use std::sync::Mutex;
+        for appends in [false, true] {
+            let tag = format!("supdb-duet-{}-{appends}", std::process::id());
+            let path = std::env::temp_dir().join(&tag);
+            std::fs::write(&path, [0u8; 4096]).unwrap();
+            let options = std::fs::File::options().read(true).write(true).open(&path);
+            let page = options.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let said: Mutex<Vec<(usize, &str)>> = Mutex::new(Vec::new());
+            let count = |what| said.lock().unwrap().iter().filter(|x| **x == what).count();
+            let side = |side: usize, needs: f64| {
+                crate::duet::thread_is(&page, side);
+                let plan = Plan::new(Scale::Quick, vec![], 1_000, 4);
+                let payload = Payload::new(100, 0.5, 0xE1);
+                let dir = std::env::temp_dir().join(format!("{tag}-{side}"));
+                let mut stores = 0;
+                let built = repeat_until_min(&dir, &plan, 1_000, needs, |_| {
+                    stores += 1;
+                    // The second opens once the first has begun to write,
+                    // which it does not until this one is open, or after a
+                    // wait.
+                    let from = Instant::now();
+                    while side == 1
+                        && count((0, "writes")) < stores
+                        && from.elapsed().as_millis() < 100
+                    {
+                        std::thread::yield_now();
+                    }
+                    said.lock().unwrap().push((side, "open"));
+                    let mut e = Begins(Some(|| said.lock().unwrap().push((side, "writes"))));
+                    if appends {
+                        multi::append(&mut e, "begins", 1_000, &plan, &multi::HELDOUT, false)?;
+                    } else {
+                        load(&mut e, 1_000, &plan, &payload, Batch::flush, |i| i)?;
+                    }
+                    let got = Loaded {
+                        loads: 1,
+                        secs: 1.0,
+                        device: None,
+                        commits: Hist::new(),
+                        stall_us: None,
+                    };
+                    Ok((Box::new(rewriting(0, false)) as Box<dyn Engine>, got))
+                });
+                let _ = std::fs::remove_dir_all(&dir);
+                built.unwrap().1.loads
+            };
+            let loads = std::thread::scope(|s| {
+                let a = s.spawn(|| side(0, 1.0));
+                let b = s.spawn(|| side(1, 3.0));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(loads, (3, 3), "the stores of the side that needs more");
+            for four in said.lock().unwrap().chunks(4) {
+                assert!(
+                    four[..2].iter().all(|x| x.1 == "open")
+                        && four[2..].iter().all(|x| x.1 == "writes"),
+                    "appends {appends}: written before both stores were open: {four:?}"
+                );
+            }
+        }
     }
 
     /// A read beside the rewrite that hands back anything but the plan's
