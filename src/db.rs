@@ -475,6 +475,9 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[path = "db/tests/beside.rs"]
+mod beside;
+#[cfg(test)]
 #[path = "db/tests/panics.rs"]
 mod panics;
 

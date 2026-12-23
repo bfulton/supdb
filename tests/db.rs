@@ -11,6 +11,7 @@ use supdb::{Db, Isolation, Options, ReadAdvice, Reader};
 
 mod common;
 #[cfg(target_os = "linux")]
+use common::beside::Beside;
 use common::cached_pages;
 use common::{
     kv, manifest_v3_of, scratch, vf, wait_for, wait_for_with, wait_past, without_the_clock,
@@ -4395,11 +4396,13 @@ fn readers_on_threads_keep_answering_through_the_ordered_index() {
     db.seal().unwrap();
     db.settle().unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let beside = std::sync::Arc::new(Beside::new(3));
     let mut threads = Vec::new();
     for t in 0..3u64 {
         let r = db.reader().unwrap();
-        let stop = stop.clone();
+        let (stop, beside) = (stop.clone(), beside.clone());
         threads.push(std::thread::spawn(move || {
+            let _reading = beside.reader(t as usize, &stop);
             let mut seen: HashMap<u32, u64> = HashMap::new();
             let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ t;
             let mut reads = 0usize;
@@ -4419,6 +4422,7 @@ fn readers_on_threads_keep_answering_through_the_ordered_index() {
                 );
                 *prev = ver;
                 reads += 1;
+                beside.read(t as usize, reads as u64);
             }
             (reads, r.ord_point_reads())
         }));
@@ -4433,6 +4437,7 @@ fn readers_on_threads_keep_answering_through_the_ordered_index() {
             db.put(&key(k), round.to_string().as_bytes());
         }
         db.commit().unwrap();
+        beside.through();
     }
     db.flush().unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4444,7 +4449,7 @@ fn readers_on_threads_keep_answering_through_the_ordered_index() {
         served += s;
         declined += d;
     }
-    assert!(reads > 1000, "the readers read: {reads}");
+    assert!(reads > 0, "the readers read nothing");
     assert_eq!(declined, 0, "no rank the record disowned");
     assert!(
         served > 0 && served <= reads as u64,
@@ -13064,11 +13069,13 @@ fn readers_through_seals_and_merges(name: &str, zpages: bool, cache: bool) {
     db.seal().unwrap();
     db.settle().unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let beside = std::sync::Arc::new(Beside::new(3));
     let mut threads = Vec::new();
     for t in 0..3u64 {
         let r = db.reader().unwrap();
-        let stop = stop.clone();
+        let (stop, beside) = (stop.clone(), beside.clone());
         threads.push(std::thread::spawn(move || {
+            let _reading = beside.reader(t as usize, &stop);
             let mut seen: HashMap<u32, u64> = HashMap::new();
             let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ t;
             let mut reads = 0usize;
@@ -13097,6 +13104,7 @@ fn readers_through_seals_and_merges(name: &str, zpages: bool, cache: bool) {
                     )
                     .unwrap();
                     scans += 1;
+                    beside.read(t as usize, scans as u64);
                 } else {
                     let got = read_vec(&r, &key(k));
                     assert!(got.len() <= 1, "a put key with two values");
@@ -13125,6 +13133,7 @@ fn readers_through_seals_and_merges(name: &str, zpages: bool, cache: bool) {
             db.put(&key(k), round.to_string().as_bytes());
         }
         db.commit().unwrap();
+        beside.through();
     }
     db.flush().unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -13134,10 +13143,7 @@ fn readers_through_seals_and_merges(name: &str, zpages: bool, cache: bool) {
         total.0 += r;
         total.1 += s;
     }
-    assert!(
-        total.0 > 1000 && total.1 > 100,
-        "the readers read: {total:?}"
-    );
+    assert!(total.0 > 0 && total.1 > 0, "the readers read: {total:?}");
     assert!(
         db.levels().0 > 1,
         "the writer partitioned under them: {:?}",
@@ -14490,6 +14496,7 @@ fn reader_threads_over_blocks_tuned(
     db.commit().unwrap();
     db.flush().unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let beside = std::sync::Arc::new(Beside::new(3));
     // While set, the threads read and do not scan, each saying so once:
     // the writer's two commits under it meet with no scan between them.
     let no_scans = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -14497,13 +14504,14 @@ fn reader_threads_over_blocks_tuned(
     let mut threads = Vec::new();
     for t in 0..3u64 {
         let r = db.reader().unwrap();
-        let stop = stop.clone();
+        let (stop, beside) = (stop.clone(), beside.clone());
         let no_scans = no_scans.clone();
         let scanless = scanless.clone();
         threads.push(std::thread::spawn(move || {
+            let _reading = beside.reader(t as usize, &stop);
             let mut seen: HashMap<u32, u64> = HashMap::new();
             let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ t;
-            let mut ops = 0usize;
+            let (mut ops, mut scans) = (0usize, 0u64);
             let mut said = false;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 x ^= x << 13;
@@ -14579,6 +14587,8 @@ fn reader_threads_over_blocks_tuned(
                             scanned.len()
                         );
                     }
+                    scans += 1;
+                    beside.read(t as usize, scans);
                 } else {
                     let got = read_vec(&r, &key(k));
                     assert!(got.len() <= 1, "a put key with two values");
@@ -14638,6 +14648,7 @@ fn reader_threads_over_blocks_tuned(
             );
             no_scans.store(false, std::sync::atomic::Ordering::SeqCst);
         }
+        beside.through();
     }
     db.flush().unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -14645,7 +14656,7 @@ fn reader_threads_over_blocks_tuned(
     for t in threads {
         total += t.join().unwrap();
     }
-    assert!(total > 100, "the threads did some work: {total}");
+    assert!(total > 0, "the threads read nothing");
     if !commit_forms || budgeted {
         return;
     }
@@ -18216,17 +18227,19 @@ fn reader_handles_across_seals_see_every_value_once_and_in_order() {
     let keys = 2000u32;
     let key = |k: u32| format!("key-{k:05}").into_bytes();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let beside = std::sync::Arc::new(Beside::new(3));
     let mut threads = Vec::new();
     for t in 0..3u64 {
         let r = db.reader().unwrap();
-        let stop = stop.clone();
+        let (stop, beside) = (stop.clone(), beside.clone());
         threads.push(std::thread::spawn(move || {
+            let _reading = beside.reader(t as usize, &stop);
             // A value is the round it was appended in, so a key's values
             // are ascending and distinct, and a handle's view of a key
             // only grows.
             let mut seen: HashMap<u32, usize> = HashMap::new();
             let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (t + 1);
-            let mut ops = 0usize;
+            let (mut ops, mut scans) = (0usize, 0u64);
             let check = |seen: &mut HashMap<u32, usize>, k: u32, vals: &[Vec<u8>], how: &str| {
                 let mut last = 0u64;
                 for v in vals {
@@ -18264,6 +18277,8 @@ fn reader_handles_across_seals_see_every_value_once_and_in_order() {
                     for (kn, vals) in &by_key {
                         check(&mut seen, *kn, vals, "scan");
                     }
+                    scans += 1;
+                    beside.read(t as usize, scans);
                 } else {
                     let got = read_vec(&r, &key(k));
                     check(&mut seen, k, &got, "read");
@@ -18309,12 +18324,12 @@ fn reader_handles_across_seals_see_every_value_once_and_in_order() {
             pieces += 1;
             wait_for("the seal's publish", || db.levels().1 >= pieces);
             assert!(db.in_flight().0, "held: in flight until durable");
-            // The window held open for the reader threads a while: a load
-            // paced to overlap theirs for real time, whose reads are
-            // counted only at the join.
-            std::thread::sleep(std::time::Duration::from_millis(3));
+            // The window held open until every reader has read and
+            // scanned in it.
+            beside.through();
             db.hold_seal_durable(false);
         }
+        beside.through();
     }
     db.settle().unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -18322,7 +18337,7 @@ fn reader_handles_across_seals_see_every_value_once_and_in_order() {
     for t in threads {
         total += t.join().unwrap();
     }
-    assert!(total > 100, "the threads did some work: {total}");
+    assert!(total > 0, "the threads read nothing");
     assert_eq!(db.levels(), (0, pieces));
     let check = |db: &Reader, state: &str| {
         for (k, want) in &model {
@@ -18999,25 +19014,24 @@ fn sup_files(d: &std::path::Path) -> Vec<String> {
 
 /// Reader threads over keys `0..n`, each holding one value whose version
 /// never goes backwards: point reads, and scans that check the keys come
-/// in order and every one is present. Returns the operations made.
+/// in order and every one is present. The caller waits for them where it
+/// needs them (`Beside`). Returns the operations made.
 fn tail_readers(
     db: &Db,
     n: u32,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    beside: &std::sync::Arc<Beside>,
 ) -> Vec<std::thread::JoinHandle<usize>> {
     (0..3u64)
         .map(|t| {
             let r = db.reader().unwrap();
-            let stop = stop.clone();
+            let (stop, beside) = (stop.clone(), beside.clone());
             std::thread::spawn(move || {
+                let _reading = beside.reader(t as usize, &stop);
                 let mut seen: HashMap<u32, u32> = HashMap::new();
                 let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (t + 1);
-                let mut ops = 0usize;
-                // A floor under each thread's reads, whatever the window:
-                // the callers' count of them bet the window would hold a
-                // hundred, and a commit that stopped holding for the
-                // upkeep made it short enough on a loaded box to lose.
-                while ops < 50 || !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let (mut ops, mut scans) = (0usize, 0u64);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     x ^= x << 13;
                     x ^= x >> 7;
                     x ^= x << 17;
@@ -19042,6 +19056,8 @@ fn tail_readers(
                         )
                         .unwrap();
                         assert_eq!(expect, (k + 50).min(n), "scan from {k} came up short");
+                        scans += 1;
+                        beside.read(t as usize, scans);
                     } else {
                         let got = read_vec(&r, &tail_key(k));
                         assert_eq!(got.len(), 1, "key {k}: {} values", got.len());
@@ -19115,7 +19131,9 @@ fn an_ordered_tail_handed_at_sync_is_promoted_beside_the_partition() {
     let mut db = db;
     db.sync().unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let readers = tail_readers(&db, n, &stop);
+    let beside = std::sync::Arc::new(Beside::new(3));
+    let readers = tail_readers(&db, n, &stop, &beside);
+    beside.through();
     wait_for_with(
         || db.levels() == (2, 0) && db.unsealed_keys() == 0,
         || {
@@ -19126,13 +19144,11 @@ fn an_ordered_tail_handed_at_sync_is_promoted_beside_the_partition() {
             )
         },
     );
-    // The readers go on over the landed state a while: a load paced to
-    // overlap them for real time, whose reads are counted only at the
-    // join.
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    // Reads and scans of every reader over the landed state.
+    beside.through();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let ops: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
-    assert!(ops > 100, "the readers read: {ops}");
+    assert!(ops > 0, "the readers read nothing");
     assert_eq!(
         db.phase_ns().2,
         merges_before,
@@ -19192,7 +19208,9 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
         assert_eq!(db.tail_swaps(), (0, 0), "no table replaced before the sync");
         db.sync().unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let readers = tail_readers(&db, n, &stop);
+        let beside = std::sync::Arc::new(Beside::new(3));
+        let readers = tail_readers(&db, n, &stop, &beside);
+        beside.through();
         // Waited for by the count the replacing leaves: the landing
         // publishes the state its fresh table is in and counts the swap
         // after, so the store reads no unsealed key a moment before the
@@ -19209,9 +19227,10 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
         }
         db.commit().unwrap();
         assert_eq!(db.tail_swaps(), (0, 1), "nothing for the writer to replace");
+        beside.through();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let ops: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
-        assert!(ops > 100, "the readers read: {ops}");
+        assert!(ops > 0, "the readers read nothing");
         for k in n..n + 2000 {
             db.append(&tail_key(k), &tail_val(1));
         }
@@ -19248,7 +19267,9 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
             }
         }
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let readers = tail_readers(&db, n, &stop);
+        let beside = std::sync::Arc::new(Beside::new(3));
+        let readers = tail_readers(&db, n, &stop, &beside);
+        beside.through();
         // The handed table's landing held until the writer has written
         // over it: the seal of sixty thousand keys is tens of
         // milliseconds, which a writer slow to come back after its sync
@@ -19270,6 +19291,7 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
         }
         db.commit().unwrap();
         assert!(db.in_flight().0, "the held seal is in flight");
+        beside.through();
         db.hold_seal_landing(false);
         // Until the landing, the handed table is the frozen one and the
         // reads merge both; after it, the piece and the live table.
@@ -19282,13 +19304,11 @@ fn a_write_after_a_handed_seal_takes_a_fresh_table_from_whichever_side_swapped()
             "the handed table went with its landing: unsealed {}",
             db.unsealed_keys()
         );
-        // The readers go on over the landed state a while: a load paced
-        // to overlap them for real time, whose reads are counted only at
-        // the join.
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        // Reads and scans of every reader over the landed state.
+        beside.through();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let ops: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
-        assert!(ops > 100, "the readers read: {ops}");
+        assert!(ops > 0, "the readers read nothing");
         assert_eq!(db.tail_swaps(), (1, 0));
         db.flush().unwrap();
         let r = db.reader().unwrap();
@@ -21365,11 +21385,13 @@ fn readers_on_threads_keep_answering_beside_three_frozen_tables() {
     db.commit().unwrap();
     db.flush().unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let beside = std::sync::Arc::new(Beside::new(3));
     let mut threads = Vec::new();
     for t in 0..3u64 {
         let r = db.reader().unwrap();
-        let stop = stop.clone();
+        let (stop, beside) = (stop.clone(), beside.clone());
         threads.push(std::thread::spawn(move || {
+            let _reading = beside.reader(t as usize, &stop);
             let mut seen: HashMap<u32, u64> = HashMap::new();
             let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ t;
             let (mut reads, mut scans) = (0usize, 0usize);
@@ -21397,6 +21419,7 @@ fn readers_on_threads_keep_answering_beside_three_frozen_tables() {
                     )
                     .unwrap();
                     scans += 1;
+                    beside.read(t as usize, scans as u64);
                 } else {
                     let got = read_vec(&r, &key(k));
                     assert!(got.len() <= 1, "a put key with two values");
@@ -21435,6 +21458,7 @@ fn readers_on_threads_keep_answering_beside_three_frozen_tables() {
             }
             db.seal().unwrap();
             deepest = deepest.max(db.frozen_tables());
+            beside.through();
         }
         drop(watch);
         // Writes over the three while they are held, then the landings
@@ -21450,6 +21474,7 @@ fn readers_on_threads_keep_answering_beside_three_frozen_tables() {
             }
             db.commit().unwrap();
         }
+        beside.through();
         db.hold_seal_landing(false);
         // The landings under the readers and under writes, all of them
         // before the next round holds again: a seal released for less
@@ -21466,6 +21491,7 @@ fn readers_on_threads_keep_answering_beside_three_frozen_tables() {
                 db.put(&key(k), ver.to_string().as_bytes());
             }
             db.commit().unwrap();
+            beside.through();
         }
         drop(watch);
     }
@@ -21478,10 +21504,7 @@ fn readers_on_threads_keep_answering_beside_three_frozen_tables() {
         total.1 += s;
     }
     assert_eq!(deepest, 3, "the list reached three");
-    assert!(
-        total.0 > 1000 && total.1 > 100,
-        "the readers read: {total:?}"
-    );
+    assert!(total.0 > 0 && total.1 > 0, "the readers read: {total:?}");
     let r = db.reader().unwrap();
     for k in (0..keys).step_by(97) {
         assert_eq!(read_vec(&db, &key(k)), read_vec(&r, &key(k)), "key {k}");
@@ -21609,7 +21632,9 @@ fn a_hashed_tail_handed_beside_a_seal_in_flight_lands_as_a_piece() {
     );
     assert_eq!(db.segments(), 2, "two tables whose seals are in flight");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let readers = tail_readers(&db, n, &stop);
+    let beside = std::sync::Arc::new(Beside::new(3));
+    let readers = tail_readers(&db, n, &stop, &beside);
+    beside.through();
     db.hold_seal_landing(false);
     wait_for_with(
         || db.unsealed_keys() == 0 && !db.in_flight().0,
@@ -21621,9 +21646,11 @@ fn a_hashed_tail_handed_beside_a_seal_in_flight_lands_as_a_piece() {
             )
         },
     );
+    // Reads and scans of every reader over the landed state.
+    beside.through();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let ops: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
-    assert!(ops > 100, "the readers read: {ops}");
+    assert!(ops > 0, "the readers read nothing");
     assert_eq!(
         db.levels(),
         (1, 1),
@@ -22293,14 +22320,18 @@ fn an_open_cut_tail_handed_beside_a_seal_in_flight_is_promoted_on_its_keys() {
     assert!(db.in_flight().0, "the held seal and the handed tail");
     assert_eq!(db.tail_swaps(), (0, 0));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let readers = tail_readers(&db, n, &stop);
+    let beside = std::sync::Arc::new(Beside::new(3));
+    let readers = tail_readers(&db, n, &stop, &beside);
+    beside.through();
     db.hold_seal_landing(false);
     wait_for("the piece and the tail landed and promoted", || {
         db.levels() == (parts + 2, 0) && db.unsealed_keys() == 0 && !db.in_flight().0
     });
+    // Reads and scans of every reader over the landed state.
+    beside.through();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let ops: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
-    assert!(ops > 100, "the readers read: {ops}");
+    assert!(ops > 0, "the readers read nothing");
     assert_eq!(db.tail_swaps(), (0, 1), "the landing replaced the table");
     // The promotion unlinks the old names after its manifest, on the
     // segment work's thread: joined before the directory is read.
@@ -27644,37 +27675,6 @@ fn a_store_the_writer_stopped_sleeps_and_frees_a_held_state_at_the_holders_leave
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// As `a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave`, the
-/// holder dropped with its snapshot held in place of a release: the drop
-/// releases as the release does, so what the snapshot held is swept as the
-/// handle goes, with the loop still asleep.
-#[test]
-fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_drop() {
-    let (d, mut db, h) = store_at_rest("idle-dropped", common::options());
-    let held = retire_under_a_snapshot(&mut db, &h);
-    let a = idle(&h);
-    wait_for("a quiet sweep, and a sleep after it", || {
-        let c = idle(&h);
-        c.quiet_sweeps > a.quiet_sweeps && c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
-    });
-    assert!(
-        db.retired_states() > 0,
-        "premise: the snapshot holds the state"
-    );
-    let slept = idle(&h);
-    let taken = db.retired_found_taken();
-    drop(held);
-    let left = db.retired_states();
-    if left != 0 {
-        // The release's sweep found the list in another sweep's hands --
-        // the loop's quiet sweep, at its look once a second -- and left its
-        // part to that sweep's look again past the unpin
-        // (`RetireList::sweep`, held by
-        // `a_sweep_looks_again_where_another_came_while_it_held_the_list`):
-        // freed by that sweep, the count waited for, its deadline the
-        // bound on a leak. A release that swept nothing is neither.
-        assert!(
-            db.retired_found_taken() > taken,
 /// The pieces `a_stopped_store` seals, of the same keys, so that none is
 /// taken into a partition by a link.
 const STOPPED_PIECES: usize = 3;
@@ -27775,6 +27775,37 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
     }
 }
 
+/// As `a_store_asleep_with_a_state_held_frees_it_at_the_holders_leave`, the
+/// holder dropped with its snapshot held in place of a release: the drop
+/// releases as the release does, so what the snapshot held is swept as the
+/// handle goes, with the loop still asleep.
+#[test]
+fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_drop() {
+    let (d, mut db, h) = store_at_rest("idle-dropped", common::options());
+    let held = retire_under_a_snapshot(&mut db, &h);
+    let a = idle(&h);
+    wait_for("a quiet sweep, and a sleep after it", || {
+        let c = idle(&h);
+        c.quiet_sweeps > a.quiet_sweeps && c.sleeps + c.clock_sleeps > a.sleeps + a.clock_sleeps
+    });
+    assert!(
+        db.retired_states() > 0,
+        "premise: the snapshot holds the state"
+    );
+    let slept = idle(&h);
+    let taken = db.retired_found_taken();
+    drop(held);
+    let left = db.retired_states();
+    if left != 0 {
+        // The release's sweep found the list in another sweep's hands --
+        // the loop's quiet sweep, at its look once a second -- and left its
+        // part to that sweep's look again past the unpin
+        // (`RetireList::sweep`, held by
+        // `a_sweep_looks_again_where_another_came_while_it_held_the_list`):
+        // freed by that sweep, the count waited for, its deadline the
+        // bound on a leak. A release that swept nothing is neither.
+        assert!(
+            db.retired_found_taken() > taken,
             "the drop swept what it held: {left} left with no sweep holding the list"
         );
         wait_for("the sweep that held the list", || db.retired_states() == 0);

@@ -5,7 +5,9 @@
 //! that and nothing else.
 #![allow(dead_code)]
 
-// The library's own unit tests have this as well.
+// The library's own unit tests have these two as well.
+#[path = "../../src/db/tests/beside.rs"]
+pub mod beside;
 #[path = "../../src/db/tests/panics.rs"]
 pub mod panics;
 

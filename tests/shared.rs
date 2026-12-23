@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use supdb::{Db, Options, SyncPolicy, Upkeep};
 
 mod common;
+use common::beside::Beside;
 use common::{kv, scratch, vf, wait_for, Watchdog};
 
 /// A store whose live table every handle writes, with a table small enough
@@ -122,16 +123,14 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
     let seals0 = db.seal_waits().joins;
     let db = Arc::new(Mutex::new(db));
     let stop = std::sync::atomic::AtomicBool::new(false);
-    // The reader has read a value: the writers' end waits for it before it
-    // stops the reader, whose first pass a loaded host may start after the
-    // writes are done -- one run in several hundred, with nothing wrong.
-    let read_one = std::sync::atomic::AtomicBool::new(false);
+    let beside = Beside::new(1);
     std::thread::scope(|s| {
         let mut handles = handles.into_iter();
         let reader = handles.next().unwrap();
         let watcher = {
-            let (stop, read_one) = (&stop, &read_one);
+            let (stop, beside) = (&stop, &beside);
             s.spawn(move || {
+                let _reading = beside.reader(0, stop);
                 let mut seen = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     for i in 0..COMMON {
@@ -146,6 +145,7 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
                                 }),
                             )
                             .unwrap();
+                    beside.read(0, seen);
                     }
                 }
                 seen
@@ -154,7 +154,7 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
         let writers: Vec<_> = handles
             .enumerate()
             .map(|(t, r)| {
-                let db = &db;
+                let (db, beside) = (&db, &beside);
                 s.spawn(move || {
                     for i in 0..OWN {
                         let k = own_key(t, i);
@@ -186,6 +186,9 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
                             assert!(handle_values(&r, &k).is_empty(), "{t}-{i}: its delete");
                         }
                         let c = common_key((i * 7 + t) % COMMON);
+                        if (i + 1).is_multiple_of(OWN / 10) {
+                            beside.through();
+                        }
                         write(db, || r.put(&c, format!("common-{t}-{i}").as_bytes()));
                     }
                 })
@@ -310,10 +313,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     let handles: Vec<supdb::Reader> = (0..THREADS + 1).map(|_| db.reader().unwrap()).collect();
     let db = Arc::new(Mutex::new(db));
     let stop = std::sync::atomic::AtomicBool::new(false);
-    // The reader has read a value: the writers' end waits for it before it
-    // stops the reader, whose first pass a loaded host may start after the
-    // writes are done -- one run in several hundred, with nothing wrong.
-    let read_one = std::sync::atomic::AtomicBool::new(false);
+    let beside = Beside::new(1);
     // The key the first writer is putting, which the reader reads beside
     // each key of its pass: a read of a key a writer is overwriting is
     // otherwise one read in the key count, and a torn copy one run in
@@ -329,9 +329,10 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     let index = |k: &[u8]| -> usize { std::str::from_utf8(&k[8..13]).unwrap().parse().unwrap() };
     let rewrites: u64 = std::thread::scope(|s| {
         let mut handles = handles.into_iter();
+                let _reading = beside.reader(0, stop);
         let reader = handles.next().unwrap();
         let watcher = {
-            let (stop, read_one, on) = (&stop, &read_one, &on);
+            let (stop, beside, on) = (&stop, &beside, &on);
             s.spawn(move || {
                 let mut seen = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -361,6 +362,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                                     whole(index(k), v),
                                     "a scan met {}'s value torn",
                                     String::from_utf8_lossy(k)
+                    beside.read(0, seen);
                                 );
                                 seen += 1;
                             }),
@@ -373,7 +375,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
         let writers: Vec<_> = handles
             .enumerate()
             .map(|(t, r)| {
-                let (db, on) = (&db, &on);
+                let (db, beside, on) = (&db, &beside, &on);
                 s.spawn(move || {
                     for round in 0..ROUNDS {
                         for i in 0..KEYS {
@@ -384,6 +386,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                             write(db, || r.put(&key(i), &v));
                         }
                         // A freeze a round, beside the others' writes: the
+                        beside.through();
                         // key set fits a table, which overwrites in place do
                         // not grow.
                         if t == 0 {

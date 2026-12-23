@@ -1,3 +1,4 @@
+use super::beside::Beside;
 use super::{
     slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite,
     TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, RECYCLE_KEEP, RECYCLE_LENGTHS,
@@ -139,85 +140,6 @@ pub(super) fn length_waits() {
             w.store(true, Relaxed);
         }
     });
-}
-
-thread_local! {
-    /// The readers this thread's test starts read nothing until a writer
-    /// waits for them (`Beside::reader`, `readers_held_off`): the phase
-    /// in which a test whose writers waited for no reader has its
-    /// readers read nothing.
-    static HELD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `test` with its readers held off until a writer first waits for them.
-fn readers_held_off(test: fn()) {
-    HELD_OFF.with(|h| h.set(true));
-    test();
-}
-
-/// What holds a test's writes beside its readers' reads. Each reader
-/// says what it has read so far after every pass over the keys, and each
-/// writer waits, at every stretch of its writes, until every reader has
-/// read more than at the writer's last wait (`another`): so every
-/// stretch of every writer's has a read of every reader's after it. The
-/// readers were threads no writer waited for, read until the writers
-/// were done, and a reader whose thread got no core before then looked
-/// at the stop before its first read and read nothing: three readers
-/// and four writers on a hosted runner's three cores, beside the other
-/// tests' threads.
-struct Beside {
-    read: Vec<std::sync::atomic::AtomicU64>,
-    ended: Vec<std::sync::atomic::AtomicBool>,
-    held_off: std::sync::atomic::AtomicBool,
-}
-
-/// A reader's thread, running: dropped at its end, by its return or a
-/// failure of its own, so that no writer waits on a reader that is gone.
-struct Reading<'a>(&'a std::sync::atomic::AtomicBool);
-
-impl Drop for Reading<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Relaxed);
-    }
-}
-
-impl Beside {
-    fn new(readers: usize) -> Beside {
-        Beside {
-            read: (0..readers).map(|_| Default::default()).collect(),
-            ended: (0..readers).map(|_| Default::default()).collect(),
-            held_off: HELD_OFF.with(|h| h.get()).into(),
-        }
-    }
-
-    /// Reader `r`'s start, before its first read: where the test holds
-    /// its readers off, it waits here for a writer's first wait, or for
-    /// the stop where no writer waits at all.
-    fn reader(&self, r: usize, stop: &std::sync::atomic::AtomicBool) -> Reading<'_> {
-        while self.held_off.load(Relaxed) && !stop.load(Relaxed) {
-            std::thread::yield_now();
-        }
-        Reading(&self.ended[r])
-    }
-
-    /// What reader `r` has read so far, said after each of its passes.
-    fn read(&self, r: usize, so_far: u64) {
-        self.read[r].store(so_far, Relaxed);
-    }
-
-    /// A writer's wait: until every reader has read more than at this
-    /// writer's last wait, whose counts `seen` carries, zeros before the
-    /// first. A reader that has ended is not waited for; its join says
-    /// how it ended.
-    fn another(&self, seen: &mut [u64]) {
-        self.held_off.store(false, Relaxed);
-        for (r, seen) in seen.iter_mut().enumerate() {
-            while self.read[r].load(Relaxed) == *seen && !self.ended[r].load(Relaxed) {
-                std::thread::yield_now();
-            }
-            *seen = self.read[r].load(Relaxed);
-        }
-    }
 }
 
 fn table(cap: usize) -> MemTable {
@@ -741,7 +663,6 @@ fn writers_on_threads_make_one_entry_a_key_and_lose_no_write() {
                 let (m, go, beside) = (&m, &go, &beside);
                 s.spawn(move || {
                     let mut l = TableLocal::default();
-                    let mut read = [0u64; 3];
                     // One writer's inserts held open between the claim
                     // and the write, so that the walk meets numbers
                     // claimed and not written while the others write
@@ -768,7 +689,7 @@ fn writers_on_threads_make_one_entry_a_key_and_lose_no_write() {
                             // a round's first: a reader reads nothing of
                             // a table no writer has put to.
                             if (i + 1).is_multiple_of(STRETCH) {
-                                beside.another(&mut read);
+                                beside.through();
                             }
                         }
                     }
@@ -1622,7 +1543,6 @@ fn writers_over_few_keys(readers: usize) -> usize {
                 let (m, rd, beside) = (&m, &rd, &beside);
                 s.spawn(move || {
                     let mut l = TableLocal::default();
-                    let mut read = vec![0u64; beside.read.len()];
                     for n in 0..PUTS {
                         let k = key((n * 7 + w) % KEYS);
                         let v = [(1 + (n + w) % 250) as u8; 100];
@@ -1637,7 +1557,7 @@ fn writers_over_few_keys(readers: usize) -> usize {
                             "the table filled"
                         );
                         if (n + 1).is_multiple_of(STRETCH) {
-                            beside.another(&mut read);
+                            beside.through();
                         }
                     }
                 })
@@ -1754,7 +1674,6 @@ fn readers_copy_values_writers_overwrite_and_no_copy_is_torn() {
                 let (m, beside) = (&m, &beside);
                 s.spawn(move || {
                     let mut l = TableLocal::default();
-                    let mut read = [0u64; 2];
                     for n in 0..PUTS {
                         let k = key((n + w) % KEYS);
                         let v = [(2 + (n * 2 + w) % 250) as u8; 256];
@@ -1762,7 +1681,7 @@ fn readers_copy_values_writers_overwrite_and_no_copy_is_torn() {
                             .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&v))
                             .unwrap());
                         if (n + 1).is_multiple_of(STRETCH) {
-                            beside.another(&mut read);
+                            beside.through();
                         }
                     }
                 })
@@ -2390,22 +2309,6 @@ fn writers_reuse_beside_pinned_readers_and_no_read_is_torn_lazy() {
 #[test]
 fn writers_on_threads_reuse_one_anothers_ranges_lazy() {
     as_lazy(writers_on_threads_reuse_one_anothers_ranges);
-}
-
-// Each test of writers beside readers again with its readers held off
-// until a writer first waits for them (`Beside`): with the writers'
-// waits taken out, the readers of these read nothing and each fails.
-#[test]
-fn writers_on_threads_make_one_entry_a_key_and_lose_no_write_readers_held_off() {
-    readers_held_off(writers_on_threads_make_one_entry_a_key_and_lose_no_write);
-}
-#[test]
-fn writers_reuse_beside_pinned_readers_and_no_read_is_torn_readers_held_off() {
-    readers_held_off(writers_reuse_beside_pinned_readers_and_no_read_is_torn);
-}
-#[test]
-fn readers_copy_values_writers_overwrite_and_no_copy_is_torn_readers_held_off() {
-    readers_held_off(readers_copy_values_writers_overwrite_and_no_copy_is_torn);
 }
 
 /// A table of records made whole or not, of `cap` bytes, on huge

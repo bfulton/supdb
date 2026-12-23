@@ -5179,6 +5179,7 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let errs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reads_done = Arc::new(AtomicU64::new(0));
+    let beside = Arc::new(common::beside::Beside::new(3));
     let mut threads = Vec::new();
     for t in 0..3u64 {
         let h = db.reader().map_err(|e| format!("reader: {e}"))?;
@@ -5190,7 +5191,9 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
             errs.clone(),
             reads_done.clone(),
         );
+        let beside = beside.clone();
         threads.push(std::thread::spawn(move || {
+            let _reading = beside.reader(t as usize, &stop);
             let mut rng = Rng::new(seed * 31 + t);
             let mut last = vec![0u64; keys.len()];
             let mut snap_state: Option<Vec<u64>> = None;
@@ -5329,6 +5332,7 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
                     }
                 }
                 reads_done.fetch_add(1, Ordering::Relaxed);
+                beside.read(t as usize, turn);
                 if snapshots && rng.chance(1) {
                     if snap_state.is_none() {
                         h.snapshot();
@@ -5414,8 +5418,13 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
             }
             _ => {}
         }
-        if step % 64 == 0 && !errs.lock().unwrap().is_empty() {
-            break;
+        if step % 64 == 0 {
+            // Every stretch of the writes with reads of every reader's
+            // after it, whatever the machine gives their threads.
+            beside.through();
+            if !errs.lock().unwrap().is_empty() {
+                break;
+            }
         }
     }
     db.commit().map_err(|e| format!("commit: {e}"))?;
@@ -5487,6 +5496,9 @@ fn run_concurrent(seed: u64, secs_ops: usize, snapshots: bool) -> Result<(u64, u
             db.stats().one
         ));
     }
+    if reads_done.load(Ordering::Relaxed) == 0 {
+        return Err(format!("seed {seed} ({cfg:?}): the readers read nothing"));
+    }
     let (owned, given, _) = db.heads_owned_counts();
     let c = db.zpage_counts();
     if stride && (c.fallbacks, c.damaged, c.build_failed) != (0, 0, 0) {
@@ -5526,7 +5538,11 @@ fn concurrent_range() {
     let mut bad = Vec::new();
     let (mut stride_reads, mut moved_out) = (0u64, 0u64);
     for seed in from..to {
+        let heard = common::panics::seen();
         match std::panic::catch_unwind(|| run_concurrent(seed, ops, snaps)) {
+            Ok(Ok(_)) if common::panics::seen() != heard => {
+                bad.push(format!("seed {seed}: a thread of the store's panicked"))
+            }
             Ok(Ok((reads, out))) => {
                 stride_reads += reads;
                 moved_out += out;
@@ -5538,11 +5554,7 @@ fn concurrent_range() {
     // As the sequential range's: a run whose stride files answered nothing
     // passed over the block form alone and tested nothing it was asked to.
     if stride_on() && stride_reads == 0 && to > from {
-        let heard = common::panics::seen();
         bad.push(format!(
-            Ok(Ok(_)) if common::panics::seen() != heard => {
-                bad.push(format!("seed {seed}: a thread of the store's panicked"))
-            }
             "the stride form served no read in seeds {from}..{to}"
         ));
     }

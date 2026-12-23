@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use supdb::{Db, Options, SyncPolicy};
 
 mod common;
+use common::beside::Beside;
 use common::{kv, vf, Watchdog};
 
 /// The held log with no frames, which is where a store shares, and
@@ -841,7 +842,7 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
         let shares0 = db.lock().unwrap().share_counts();
         assert!(!db.lock().unwrap().sharing(), "round {round} began shared");
         let stop = AtomicBool::new(false);
-        let read_one = AtomicBool::new(false);
+        let beside = Beside::new(1);
         std::thread::scope(|s| {
             // The reader stopped however this thread leaves the scope: a
             // failure here would otherwise wait on it for ever.
@@ -849,8 +850,10 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
             let mut handles = handles.into_iter();
             let reader = handles.next().unwrap();
             let watcher = {
-                let (stop, read_one) = (&stop, &read_one);
+                let (stop, beside) = (&stop, &beside);
                 s.spawn(move || {
+                    let _reading = beside.reader(0, stop);
+                    let mut seen = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         for i in 0..COMMON {
                             reader
@@ -858,7 +861,7 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                                     &common_key(i),
                                     vf(&mut |v| {
                                         assert!(v.starts_with(b"common-"), "a value torn: {v:?}");
-                                        read_one.store(true, Ordering::Release);
+                                        seen += 1;
                                     }),
                                 )
                                 .unwrap();
@@ -880,13 +883,15 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                                 }),
                             )
                             .unwrap();
+                        beside.read(0, seen);
                     }
+                    seen
                 })
             };
             let writers: Vec<_> = handles
                 .enumerate()
                 .map(|(t, r)| {
-                    let db = &db;
+                    let (db, beside) = (&db, &beside);
                     s.spawn(move || {
                         for i in 0..OWN {
                             let k = own_key(t, i);
@@ -900,6 +905,9 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                             write_locked(db, || {
                                 r.put(&c, format!("common-{round}-{t}-{i}").as_bytes())
                             });
+                            if (i + 1).is_multiple_of(OWN / 4) {
+                                beside.through();
+                            }
                         }
                     })
                 })
@@ -920,9 +928,6 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                 }
             }
             let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
-            while !read_one.load(Ordering::Acquire) && !watcher.is_finished() {
-                std::thread::yield_now();
-            }
             stop.store(true, Ordering::Relaxed);
             let seen = watcher.join();
             for d in done {
