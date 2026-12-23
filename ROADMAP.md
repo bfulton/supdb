@@ -755,9 +755,6 @@ Work on what holds the engine, not on the engine itself.
 - **The fuzz's held-drop reach fails a range that draws few held logs with
   frames.** (`rollback` 16023100..16023200.) Done when the reach is asked for
   only where the draws can give it.
-- **A race test that finds the builder ahead already installed.**
-  `an_install_that_finds_the_builder_ended_joins_it` never asserts that the
-  builder still runs when its scan returns. Done when a seam holds it.
 - **A fuzz run that answers ok over a store's thread that panicked.** Done when
   a panic on any thread of a store fails the run that saw it, with a red
   input.
@@ -837,10 +834,11 @@ Work on what holds the engine, not on the engine itself.
 - **A creation's steps that are not syncs failed by a test.** The power-cut layer
   fails syncs alone. Done when it can fail a name change, and the test fails
   every step of a creation.
-- **The crash seam's threads with no hold.** A piece merge and the builder
-  ahead cannot be held in flight at a crash, as the sampler and a form file's
-  warm can (`Reader::hold_zpage_thread`, `hold_zpage_warm`). Done when each
-  can, and its mutant fails.
+- **The crash seam's threads with no hold.** A piece merge cannot be held in
+  flight at a crash. The builder ahead, the sampler and a form file's warm have
+  holds (`Db::hold_ahead`, `Reader::hold_zpage_thread`, `hold_zpage_warm`), and
+  no crash test takes the builder's. Done when each is held at a crash, and its
+  mutant fails.
 - **Two states of the settle no test builds.** A frozen batch cut by a budget,
   and the cache's bind at the fill's check; and no test fails a
   `State::keeps_short` that reads the position before the kept list. Done when
