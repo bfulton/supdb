@@ -601,7 +601,7 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
         esc(&format!(
             "One thread, {}-byte values. Commits are durable: {} each in the loads, {}. Across: keys in the store. Median of {reps} rounds, and its interval.",
             row.value_size,
-            of_a_commit(row.commits.load, "put"),
+            of_a_commit(row.commits.load, "new key"),
             if family.0 == crate::ycsb::FAMILY {
                 format!("{} in YCSB", of_a_commit(row.commits.ycsb, "write"))
             } else {
@@ -2615,12 +2615,12 @@ mod tests {
         // hundred writes at a time.
         assert!(!svg.contains("YCSB"));
         // And what a commit holds is said, as the row was run.
-        assert!(svg.contains(": 1,000 puts each in the loads, 100 updates in the mixes."));
+        assert!(svg.contains(": 1,000 new keys each in the loads, 100 updates in the mixes."));
         let mut one = whole(None);
         one.commits.mix = 1;
         assert!(overview(&one)
             .unwrap()
-            .contains(": 1,000 puts each in the loads, 1 update in the mixes."));
+            .contains(": 1,000 new keys each in the loads, 1 update in the mixes."));
         // A band and a curve an engine a panel.
         assert_eq!(svg.matches("<path").count(), 2 * 3 * 8);
         for (workload, _, _) in overview_panels(mixes) {
@@ -2633,7 +2633,7 @@ mod tests {
         // in part the mixes.
         let both = overview(&whole_of(&[ycsb, mixes], None)).unwrap();
         assert!(both.contains("YCSB A, half updates, ops/s") && !both.contains("Mix A"));
-        assert!(both.contains(": 1,000 puts each in the loads, 1 write in YCSB."));
+        assert!(both.contains(": 1,000 new keys each in the loads, 1 write in YCSB."));
         let part = whole_of(&[ycsb, mixes], Some(("ycsb1-B", "lmdb", 30_000)));
         assert_eq!(overview(&part).unwrap(), svg);
         // One curve of the engine's a guarantee.
