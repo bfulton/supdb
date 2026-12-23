@@ -105,6 +105,10 @@ long it is, and it returns the number of keys it handed over.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
+- Under `EveryN` and `Explicit` a run of ordered appends keeps its records
+  in memory, a megabyte block at a time, until the device has taken them:
+  three blocks made in a load of 100,000 keys of a hundred bytes, where a run
+  that gave them up at each commit made two.
 
 ### Damage
 
