@@ -1368,6 +1368,9 @@ struct Power {
     /// The log held in the process (`SyncPolicy::Explicit`), whose drop
     /// writes out what it holds: half its segments drawn to drop.
     held: bool,
+    /// And whose log has frames, which a drop keeps: the first reopen is a
+    /// drop over commits held.
+    owes_drop: bool,
     rng: Rng,
 }
 
@@ -1379,7 +1382,8 @@ thread_local! {
 /// The watch begun over a seed's two directories, before either store is
 /// made.
 #[cfg(target_os = "linux")]
-fn power_begin(roots: &[&std::path::Path], sync: SyncPolicy, seed: u64) {
+fn power_begin(roots: &[&std::path::Path], cfg: &Cfg, seed: u64) {
+    let sync = cfg.sync;
     let p = Power {
         s: cutfs::watch(roots),
         hist: vec![Model::new()],
@@ -1392,6 +1396,7 @@ fn power_begin(roots: &[&std::path::Path], sync: SyncPolicy, seed: u64) {
         recent: Vec::new(),
         drop_drawn: false,
         held: sync == SyncPolicy::Explicit,
+        owes_drop: held_with_frames(cfg),
         rng: Rng::new(seed ^ 0x5AA2_E0D3_0000_0005),
     };
     POWER.with_borrow_mut(|x| *x = Some(p));
@@ -1410,11 +1415,35 @@ fn power_arm() {
         if let Some(p) = x.as_mut() {
             // A share of the segments end in a plain drop instead, at the
             // next reopen that is no close: no cut is armed in them.
-            p.drop_drawn = p.rng.chance(if p.held { 50 } else { 25 });
+            p.drop_drawn = p.rng.chance(if p.held { 50 } else { 25 }) || p.owes_drop;
             if !p.drop_drawn {
                 let at = p.s.steps() + 1 + p.rng.below(POWER_SPAN) as u64;
                 p.s.cut_at(at);
             }
+        }
+    });
+}
+
+/// Whether a seed holds its log in the process with frames, whose drop
+/// keeps every commit held.
+fn held_with_frames(c: &Cfg) -> bool {
+    matches!(c.sync, SyncPolicy::Explicit) && c.held_frames
+}
+
+/// Whether the seed owes a drop over commits held (`Power::owes_drop`).
+fn power_owes_drop() -> bool {
+    #[cfg(target_os = "linux")]
+    return POWER.with_borrow(|x| x.as_ref().is_some_and(|p| p.owes_drop));
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// The stores dropped with commits held: owed no more (`Power::owes_drop`).
+fn power_dropped_held() {
+    #[cfg(target_os = "linux")]
+    POWER.with_borrow_mut(|x| {
+        if let Some(p) = x.as_mut() {
+            p.owes_drop = false;
         }
     });
 }
@@ -3449,6 +3478,9 @@ struct Stats {
     /// log builds no frames, by how many of the two stores the slot that
     /// failed was not the step's batch's (`SealStep::back`).
     seal_slots_back: [u64; 3],
+    /// Whether it came to the reopen that is a drop over commits held, in a
+    /// seed that owes one (`Power::owes_drop`).
+    held_due: u64,
     /// With power cuts (`power_on`): the cuts, the ones laid torn, the
     /// ones whose stores reopened short of the last commit made, and the
     /// reopens that dropped the stores with no cut and compared them whole,
@@ -3739,7 +3771,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     let power = power_on();
     #[cfg(target_os = "linux")]
     if power {
-        power_begin(&[&dz, &dr], cfg.sync, seed);
+        power_begin(&[&dz, &dr], &cfg, seed);
     }
     let mut z = Db::create(&dz, opts_z(&cfg)).map_err(|e| format!("create z: {e}"))?;
     let mut r = Db::create(&dr, opts(&cfg)).map_err(|e| format!("create r: {e}"))?;
@@ -3827,6 +3859,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_steps_unreached: [0; 4],
         seal_steps_frameless: 0,
         seal_slots_back: [0; 3],
+        held_due: 0,
         power: [0; 5],
     };
     let mut fails: Vec<String> = Vec::new();
@@ -4323,6 +4356,22 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     // in one (below), and otherwise half of the reopens are a
                     // crash, under every policy: what a cut loses is what no
                     // returned call promised.
+                    // A seed that owes a drop over commits held has one now,
+                    // a commit made for it where none is held, and another
+                    // where that one filled a table, whose seal leaves none.
+                    if power && power_owes_drop() {
+                        st.held_due = 1;
+                        let mut made = 0;
+                        while z.wal_held().held == 0 || r.wal_held().held == 0 {
+                            if made == 8 {
+                                return Err("premise: no commit of eight was held".into());
+                            }
+                            let op = Op::Append(pool[0].clone(), b"held".to_vec());
+                            write(op, &mut staged, &mut z, &mut r);
+                            commit_both(&mut z, &mut r, &mut model, &mut staged)?;
+                            made += 1;
+                        }
+                    }
                     // In a seed that holds its log, a drawn drop waits for a
                     // reopen that finds commits held, closing cleanly till
                     // then (a close arms nothing): a drop over nothing held
@@ -4349,6 +4398,10 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     assert!(
                         !dropped || !power_taken(),
                         "premise: a segment drawn to drop took no cut"
+                    );
+                    assert!(
+                        !(power && power_owes_drop()) || (dropped && held_now),
+                        "premise: a seed that owes a drop over commits held makes it here"
                     );
                     if power && !clean && !dropped {
                         note(Rec::Lost { step: STEP.get() });
@@ -4431,8 +4484,10 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         note_event("crash", &z, &r);
                         staged.clear();
                         st.power[3] += u64::from(dropped);
-                        st.power[4] +=
-                            u64::from(dropped && (z.wal_held().held > 0 || r.wal_held().held > 0));
+                        if dropped && held_now {
+                            st.power[4] += 1;
+                            power_dropped_held();
+                        }
                         drop(z);
                         drop(r);
                         z = Db::open(&dz, opts_z(&cfg)).map_err(|e| format!("open z: {e}"))?;
@@ -4750,6 +4805,7 @@ fn run_range() {
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
+    let mut held_due = 0u64;
     let (mut unpartitioned, mut owed) = (0u64, 0u64);
     let mut in_place = [0u64; 2];
     let mut share = [0u64; 7];
@@ -4844,6 +4900,7 @@ fn run_range() {
                 for (a, b) in slots_back.iter_mut().zip(s.seal_slots_back) {
                     *a += b;
                 }
+                held_due += s.held_due;
                 for (a, b) in power.iter_mut().zip(s.power) {
                     *a += b;
                 }
@@ -4907,16 +4964,17 @@ fn run_range() {
     }
     if power_on() {
         eprintln!(
-            "seeds {from}..{to}: power cuts {}, laid torn {}, reopened short of the last commit {}, dropped with no cut {}, {} of them over commits held unwritten",
+            "seeds {from}..{to}: power cuts {}, laid torn {}, reopened short of the last commit {}, dropped with no cut {}, {} of them over commits held unwritten, {held_due} seeds owing one",
             power[0], power[1], power[2], power[3], power[4]
         );
         // A range of the gate's length that cut no power, laid no cut
         // torn, or lost no commit at one tested nothing of what a sync
         // does not cover; one that dropped no store with no cut held no
-        // drop to writing out what it holds, and, where seeds hold their
-        // log (`ZFUZZ_OPTVARY`), one that dropped none over commits held
-        // unwritten held no drop to writing them out.
-        let held_drops = !env_flag("ZFUZZ_OPTVARY") || power[4] > 0;
+        // drop to writing out what it holds, and one with seeds whose held
+        // log has frames that dropped none over commits held unwritten held
+        // no drop to writing them out: such a seed's first reopen is one
+        // (`Power::owes_drop`).
+        let held_drops = power[4] >= held_due;
         // A drop is drawn only where a store's log has frames
         // (`Cfg::held_frames`), which `ZFUZZ_SHARE=all` turns off in every
         // seed: no drop can come there, and none is asked for.
