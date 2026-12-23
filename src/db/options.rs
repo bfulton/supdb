@@ -1851,10 +1851,9 @@ pub struct Options {
     pub settle_apply_looks: bool,
     /// Whether a pass on the upkeep thread gives the writer its upkeep
     /// back at the pass's next step once the writer wants it: the log is
-    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time and the
-    /// frozen tables' carried tails `UPKEEP_YIELD_WRITES` writes at a
-    /// time, the fill stops at its next sixty-four blocks, the pass is
-    /// marked short -- nothing of it published, the commit re-posted --
+    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time, whatever
+    /// tables frozen since left unsettled whole before them, the fill stops
+    /// at its next sixty-four blocks, the pass is marked short -- nothing of it published, the commit re-posted --
     /// and the rest is the writer's own to file at its look. The writer takes
     /// its upkeep back at every scan and at most of its publishes, waiting
     /// for the pass in flight, and with the thread filing a burst's

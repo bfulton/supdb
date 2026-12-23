@@ -740,7 +740,6 @@ mod pace_runs_tests {
 /// writer waits for, read at about a tenth of a microsecond an entry and
 /// settled at half to one and a half a write: a few milliseconds here.
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
-pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
 
 impl Lend {
     /// `fs` handed over, to be brought to `to`.

@@ -2541,9 +2541,7 @@ impl Reader {
             && !self.fs().log_short.get()
             && !self.abandon_pending()
         {
-            let more = self.fs().log_seen.get() < self.log_end()
-                || !self.fs().pending_frozen.borrow().is_empty();
-            if !more {
+            if self.fs().log_seen.get() >= self.log_end() {
                 break;
             }
             if self.upkeep_wanted() {
@@ -3557,33 +3555,12 @@ impl Reader {
         // the table it was read from, which a freeze or a landing has
         // taken out of the live slot but not out of the sources a patch
         // resolves its run from.
-        // At most `read_cap` of them on a pass of the upkeep thread, the
-        // rest kept ahead of whatever the next look carries, and the pass
-        // marked short: a pass that settled a frozen table's whole tail
-        // ran as long as the tail, and a reader waited it out. Where the
-        // pass yields, a step of them at a time, the rest kept the same
-        // way for the pass's next step or the writer's look.
-        let mut budget = if self.understudy && self.opts.upkeep_yields {
-            UPKEEP_YIELD_WRITES
-        } else {
-            usize::MAX
-        };
-        let mut carried = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
-        let mut rest: PendingFrozen = Vec::new();
-        for (table, mut writes) in carried.drain(..) {
-            if budget == 0 {
-                rest.push((table, writes));
-                continue;
-            }
-            // Sorted by key offset where the budget may cut the batch, so
-            // that the cut falls between keys as it did; a batch taken
-            // whole is grouped by the settle itself.
-            if writes.len() > budget {
-                writes.sort_unstable_by_key(|&(off, ..)| off);
-            }
-            let take = writes.len().min(budget);
-            budget -= take;
-            let later = writes.split_off(take);
+        // Every one of them before any of the live table's, on every pass:
+        // a patch writes a masked key's run from the one chain its write is
+        // in, so a key written in both tables reads as the table settled
+        // last wrote it.
+        let carried = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
+        for (table, writes) in carried {
             if let Err(e) = self.settle_each(&writes, &table) {
                 self.drop_blocks_for(2);
                 return Err(e);
@@ -3591,14 +3568,6 @@ impl Reader {
             if self.abandon_pending() {
                 return Ok(());
             }
-            if !later.is_empty() {
-                rest.push((table, later));
-            }
-        }
-        if !rest.is_empty() {
-            let mut pf = self.fs().pending_frozen.borrow_mut();
-            rest.append(&mut pf);
-            *pf = rest;
         }
         let mut pending = std::mem::take(&mut *self.fs().pending.borrow_mut());
         if pending.is_empty() {
