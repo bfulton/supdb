@@ -722,6 +722,76 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The bytes a writer's held blocks read back from their file are the ones
+/// it wrote, or the finish says so: a writeback the device refused leaves
+/// older bytes there, and the file's own error is asked for by nobody.
+#[test]
+fn a_finish_over_held_blocks_the_file_lost_is_refused() {
+    let dir = fresh("held-lost");
+    const VALUE: usize = 1 << 20;
+    for (checksums, lost) in [(true, 0), (false, 0), (false, 16)] {
+        let sopts = SegmentOptions {
+            checksums,
+            ..Default::default()
+        };
+        let mut w = SegmentWriter::create(&dir.join("s.sup"), &sopts).unwrap();
+        w.set_inline_max(256);
+        for i in 0..18u32 {
+            w.put_one(format!("key-{i:08}").as_bytes(), &[i as u8 + 1; VALUE])
+                .unwrap();
+        }
+        assert_eq!(w.pending_blocks.spilled as usize, 17 * VALUE, "premise");
+        let f = w.pending_blocks.file.as_ref().unwrap();
+        f.write_all_at(&[0; 4096], (lost * VALUE) as u64).unwrap();
+        let e = w.finish(1).expect_err("a segment of bytes nobody wrote");
+        let e = e.to_string();
+        assert!(e.contains("no longer holds the blocks"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that stands under the name the held blocks' would take is left as
+/// it is: the blocks go to one of another name, and to none where every name
+/// tried is taken.
+#[test]
+fn a_file_of_the_held_blocks_name_is_left_alone() {
+    let dir = fresh("held-name");
+    const VALUE: usize = 1 << 20;
+    // Past what the other tests of this process may number meanwhile.
+    for standing in [2, 256] {
+        let sub = dir.join(standing.to_string());
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("s.sup");
+        let from = SPILLS.load(AtomicOrdering::Relaxed);
+        let names: Vec<_> = (from..from + standing)
+            .map(|n| held_name(&path, n))
+            .collect();
+        for n in &names {
+            std::fs::write(n, b"another's").unwrap();
+        }
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(256);
+        for i in 0..17u32 {
+            w.put_one(format!("key-{i:08}").as_bytes(), &[i as u8; VALUE])
+                .unwrap();
+        }
+        assert_eq!(w.pending_blocks.file.is_some(), standing == 2);
+        w.finish(1).unwrap();
+        for n in &names {
+            assert_eq!(std::fs::read(n).unwrap(), b"another's", "{n:?}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&sub).unwrap().count() as u64,
+            standing + 1
+        );
+        let blob =
+            crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
+        blob.read_all(b"key-00000003", |v| assert!(v == [3u8; VALUE]))
+            .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A memtable entry is three words: a load first-touches one per key,
 /// and the row's faults priced the fourth.
 #[test]

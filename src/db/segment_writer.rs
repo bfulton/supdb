@@ -1934,6 +1934,11 @@ pub struct SegmentWriter {
     pub(super) buffers_mapped: blocks::Maps,
 }
 
+/// What a writer says of held blocks its file reads back otherwise than
+/// they were written.
+const LOST_BLOCKS: &str =
+    "segment writer: the file no longer holds the blocks written to it to be held";
+
 /// What a writer says of a piece that its file reads back otherwise than
 /// it was hashed.
 const LOST_PIECE: &str = "segment writer: the file no longer holds the records written to it";
@@ -1996,6 +2001,17 @@ pub(super) enum Holds {
     Smaller,
 }
 
+/// The names tried for a file of held blocks, where others' stand.
+const HOLD_NAMES: usize = 64;
+
+/// The files made for held blocks in this process, each one's number.
+pub(super) static SPILLS: AtomicU64 = AtomicU64::new(0);
+
+/// The name the `n`th file of held blocks is made under, beside `seg`.
+pub(super) fn held_name(seg: &Path, n: u64) -> std::path::PathBuf {
+    seg.with_file_name(format!(".blocks-{}-{n}", std::process::id()))
+}
+
 /// The blocks a records-first segment holds until its key section is
 /// complete, or until its records are held in their place, in order. A file
 /// of theirs (`Holds::Beside`) is unlinked as it is made, and copied from at
@@ -2009,6 +2025,10 @@ pub(super) struct HeldBlocks {
     pub(super) file: Option<vault::File>,
     /// The bytes on `file`, all ahead of `mem`'s.
     pub(super) spilled: u64,
+    /// The checksum of those bytes as they were written, which what the
+    /// finish reads back is held to: the file is synced by nobody, so a
+    /// write the device refused is told of by nothing else.
+    pub(super) crc: u32,
 }
 
 impl HeldBlocks {
@@ -2036,18 +2056,27 @@ impl HeldBlocks {
 
     /// Whether the blocks have a file: the one there is, or one made here in
     /// the segment's directory, under a short name of its own, since the
-    /// segment's may be as long as a name can be. Where none can be made the
-    /// blocks stay in memory, and none is asked for again.
+    /// segment's may be as long as a name can be. A file that stands under
+    /// it is another's and is left alone, the next name taken. Where none
+    /// can be made the blocks stay in memory, and none is asked for again.
     #[cold]
     #[inline(never)]
     fn file_made(&mut self) -> bool {
-        static SPILLS: AtomicU64 = AtomicU64::new(0);
         if let Holds::Beside(seg) = &self.holds {
-            let n = SPILLS.fetch_add(1, AtomicOrdering::Relaxed);
-            let name = seg.with_file_name(format!(".blocks-{}-{n}", std::process::id()));
-            self.file = vault::create_rw(&name)
-                .and_then(|f| vault::remove_file(&name).map(|()| f))
-                .ok();
+            for _ in 0..HOLD_NAMES {
+                let name = held_name(seg, SPILLS.fetch_add(1, AtomicOrdering::Relaxed));
+                let made = vault::create_rw_new(&name);
+                if made
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+                {
+                    continue;
+                }
+                self.file = made
+                    .and_then(|f| vault::remove_file(&name).map(|()| f))
+                    .ok();
+                break;
+            }
             self.holds = Holds::All;
         }
         self.file.is_some()
@@ -2059,27 +2088,33 @@ impl HeldBlocks {
     #[inline(never)]
     fn spill(&mut self) -> Result<()> {
         let f = self.file.as_ref().expect("asked by the caller");
-        let mut at = self.spilled;
+        let (mut at, mut crc) = (self.spilled, self.crc);
         for b in &self.mem {
             f.write_all_at(b, at)?;
+            crc = block::crc32_resume(crc, b);
             at += b.len() as u64;
         }
-        self.spilled = at;
+        (self.spilled, self.crc) = (at, crc);
         self.mem.clear();
         self.bytes = 0;
         Ok(())
     }
 
-    /// Every block written to `out`, in the order they were held.
+    /// Every block written to `out`, in the order they were held; refused
+    /// where the file gives back other bytes than were written to it.
     fn write_to(self, out: &mut AlignedWriter) -> Result<()> {
         if let Some(f) = &self.file {
             let mut buf = vec![0u8; 1 << 20];
-            let mut at = 0;
+            let (mut at, mut crc) = (0, 0);
             while at < self.spilled {
                 let n = (self.spilled - at).min(buf.len() as u64) as usize;
                 f.read_exact_at(&mut buf[..n], at)?;
+                crc = block::crc32_resume(crc, &buf[..n]);
                 out.write_all(&buf[..n])?;
                 at += n as u64;
+            }
+            if crc != self.crc {
+                return Err(err(LOST_BLOCKS));
             }
         }
         for b in self.mem {
