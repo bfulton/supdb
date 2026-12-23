@@ -24865,6 +24865,96 @@ fn a_form_built_already_is_a_reuse_for_the_forms_off_rule() {
     }
 }
 
+/// A scan made inside a scan's callback neither gives the forms up nor
+/// takes them back, whatever its window of starts would say: the scan it is
+/// inside walks by them, and goes on by them. Out of core, a window and
+/// more of scans from uniform starts inside one scan leaves the forms, and
+/// the same starts after it give them up; given up, a window and more of
+/// one start inside a scan leaves them so, and that start after it takes
+/// them back. Every scan answers the model, the outer ones whole. And the
+/// same turns come inside a point read's callback, which walks by no form.
+#[test]
+fn a_scan_inside_a_scans_callback_moves_no_forms() {
+    let d = scratch("forms-off-nested");
+    let mut db = Db::create(
+        &d,
+        Options {
+            scan_forms_off_unreused: true,
+            scan_forms_off_counts_built: false,
+            scan_forms_off_window: 32,
+            scan_forms_off_ghost_bits: 6,
+            zpages: supdb::ZPages::Off,
+            partition_bytes: Some(256 << 10),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let keys = 100_000u32;
+    let key = |k: u32| format!("key-{k:06}").into_bytes();
+    for k in 0..keys {
+        db.append(&key(k), b"0");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.levels().0 > 1, "partitions for the forms to hang on");
+    for k in (0..keys).step_by(16) {
+        db.put(&key(k), b"1");
+    }
+    db.commit().unwrap();
+    let value = |k: u32| if k % 16 == 0 { b"1" } else { b"0" };
+    let scan = |start: u32, n: u32, inside: &mut dyn FnMut()| {
+        let mut at = start;
+        let mut walk = |k: &[u8], v: &[u8]| {
+            assert_eq!((k, v), (&key(at)[..], &value(at)[..]), "from {start}");
+            at += 1;
+            inside();
+        };
+        db.scan(&key(start), n as usize, kv(&mut walk)).unwrap();
+        assert_eq!(at, start + n, "from {start}: every key of the scan");
+    };
+    // In core first, so that forms stand; then out of it.
+    scan(0, 4_000, &mut || {});
+    assert!(db.block_cache_size().0 > 0, "the premise: forms are built");
+    db.zgate_set(2);
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut uniform = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % u64::from(keys - 20)) as u32
+    };
+    let turns = || db.forms_off_counts()[..2].to_vec();
+
+    scan(0, 200, &mut || scan(uniform(), 20, &mut || {}));
+    assert_eq!(turns(), [0, 0], "inside a scan the forms stay");
+    for _ in 0..200 {
+        scan(uniform(), 20, &mut || {});
+    }
+    assert_eq!(turns(), [1, 0], "outside one the same starts give them up");
+    scan(0, 200, &mut || scan(500, 20, &mut || {}));
+    assert_eq!(turns(), [1, 0], "inside a scan they are not taken back");
+    for _ in 0..200 {
+        scan(500, 20, &mut || {});
+    }
+    assert_eq!(
+        turns(),
+        [1, 1],
+        "outside one the same start takes them back"
+    );
+
+    let mut read = 0;
+    let mut one = |v: &[u8]| {
+        for _ in 0..200 {
+            scan(uniform(), 20, &mut || {});
+        }
+        read += 1;
+        assert_eq!(v, value(16));
+    };
+    db.read_all(&key(16), vf(&mut one)).unwrap();
+    assert_eq!((read, turns()), (1, vec![2, 1]), "a point read holds none");
+    db.close().unwrap();
+}
+
 /// Out of core -- the gate set to the compact form's by hand, the
 /// controller off -- a writer whose scans start in blocks no recent scan
 /// started in gives its forms up and takes the merge path
