@@ -269,6 +269,8 @@ impl Db {
     /// and that slot needs a later one, so where the file is gone a newer
     /// slot retired it and the open is falling back past that slot's
     /// writes, which no log holds now. Refused with every file as found.
+    /// And where the slot needs no file by its id but says a log stands
+    /// (`has_log`, `MANIFEST_HAS_LOG`), a directory with no log file at all.
     /// Under a cipher, where the slot says a `place`, the same of the file
     /// that is in and every file after it: with none of them there the log
     /// from the place on is gone. And where that file is the last, with
@@ -278,6 +280,7 @@ impl Db {
     pub(super) fn log_refusal(
         dir: &Path,
         slot: &str,
+        has_log: bool,
         needs_log: u64,
         place: Option<vault::Place>,
         listed: &[String],
@@ -293,6 +296,14 @@ impl Db {
             }
         }
         if needs_log == 0 && place.is_none() {
+            if has_log && last.is_none() {
+                return Err(err(&format!(
+                    "refused: the manifest slot {slot} says the store keeps a log, and the \
+                     directory holds no log file: the commits it held past what the slot \
+                     covers are lost with it, and the file is to be restored from a copy; \
+                     nothing was removed"
+                )));
+            }
             return Ok(());
         }
         let name = format!("wal-{needs_log:08}");
@@ -726,7 +737,7 @@ impl Db {
             dir,
             *mseq,
             sealed,
-            (slots.needs_log, slots.clean),
+            (slots.needs_log, slots.says),
             live,
             std::mem::take(&mut slots.tear),
         )?;

@@ -17651,6 +17651,52 @@ fn log_dir_of(d: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// The log is the one copy of a young store's commits. With its only file
+/// gone the open began another and answered an empty store; the creation's
+/// slot says a log stands, and the open refuses. A checkpoint's slot says
+/// none does, so it opens, and once a life of its own has written a slot
+/// its log is missed as any store's is.
+#[test]
+fn a_store_whose_only_log_file_is_gone_is_refused() {
+    let d = scratch("log-gone");
+    let opts = young(&d);
+    std::fs::remove_file(d.join("wal-00000000")).unwrap();
+    let before = log_dir_of(&d);
+    let e = Db::open(&d, opts.clone()).err().expect("refused");
+    assert!(e.to_string().contains("holds no log file"), "{e}");
+    assert_eq!(log_dir_of(&d), before, "the refusal changed the directory");
+
+    let (d, c) = (scratch("log-gone-of"), scratch("log-gone-cp"));
+    let opts = young(&d);
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let _ = std::fs::remove_dir(&c);
+    db.checkpoint(&c).unwrap();
+    drop(db);
+    assert!(!log_dir_of(&c).keys().any(|n| n.starts_with("wal-")));
+    // Opened and gone before it wrote a slot: still a store with no log to
+    // miss, though a file was begun.
+    Db::open(&c, opts.clone()).unwrap().crash();
+    for n in log_dir_of(&c).keys().filter(|n| n.starts_with("wal-")) {
+        std::fs::remove_file(c.join(n)).unwrap();
+    }
+    let mut db = Db::open(&c, opts.clone()).unwrap();
+    assert_eq!(db.count(key(2).as_bytes()).unwrap(), 1);
+    db.put(key(9).as_bytes(), b"v0");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.crash();
+    for n in log_dir_of(&c).keys().filter(|n| n.starts_with("wal-")) {
+        std::fs::remove_file(c.join(n)).unwrap();
+    }
+    let e = Db::open(&c, opts).err().expect("refused");
+    let e = e.to_string();
+    assert!(e.contains("holds no log file") || e.contains(OO_LOG), "{e}");
+    for d in [d, c] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A file whose name is not one the store writes is a stranger's, whatever
 /// it begins with: `wal-0` beside `wal-00000000` was read as the same log a
 /// second time, and the retirement of the one removed the other; and a

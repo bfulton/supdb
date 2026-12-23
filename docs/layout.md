@@ -207,7 +207,7 @@ A slot is torn when it is shorter than 25 bytes, its magic is wrong, its body ru
 | 12 | | | names | `n` entries (section 3.3). |
 | p | 4 | u32 | `format` | 4 for a store of files, 5 for a store in one file (`STORE_FORMAT`, `STORE_FORMAT_ONE`). |
 | p+4 | 8 | u64 | `needs_log` | The id of the oldest `wal-` file this slot needs; 0 means none is known. |
-| p+12 | 4 | u32 | `checks` | Bit 0 (`MANIFEST_CLEAN`): no named `par-` segment holds a record with no value (a delete with nothing written after it). It says nothing of `seg-` and `pcs-` segments. Other bits are 0. |
+| p+12 | 4 | u32 | `checks` | Bit 0 (`MANIFEST_CLEAN`): no named `par-` segment holds a record with no value (a delete with nothing written after it). It says nothing of `seg-` and `pcs-` segments. Bit 1 (`MANIFEST_HAS_LOG`): the directory holds a log file. Every slot has it but a checkpoint's, and those an open writes after a slot without it. Other bits are 0. |
 | p+16 | | | end | A writer ends the body here. A reader ignores bytes past this point inside `body_len` (section 10). |
 
 ### 3.3 Names
@@ -247,7 +247,7 @@ A worked example with `seq` 7, `covered` 9, `needs_log` 3 and the clean bit set 
 04 00 00 00 | 03 00 00 00 00 00 00 00 | 01 00 00 00
 ```
 
-A creation's slot in a store of files is 53 bytes: `seq` 0, `covered` 0, no names, format 4, `needs_log` 0, and the clean bit.
+A creation's slot in a store of files is 53 bytes: `seq` 0, `covered` 0, no names, format 4, `needs_log` 0, and both bits of `checks`.
 
 ```
 53 55 50 44 42 4d 41 4e 04 | 00×8 | 1c 00 00 00 | 81 20 67 e1 |
@@ -293,7 +293,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 3. `format` must be 2, 3, 4 or 5 in every valid slot. Formats 3 and 5 are a store in one file and need a table.
 4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment that carries superblock flags this release does not know refuses the store.
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
-6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses.
+6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. It refuses too where bit 1 of `checks` is set and the directory holds no `wal-` file.
 7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Otherwise the open refuses.
 
 Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.

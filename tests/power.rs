@@ -1182,6 +1182,95 @@ fn a_creation_names_its_temp_behind_a_barrier_and_its_first_slot_whole_at_every_
     }
 }
 
+/// A checkpoint holds no log and its slot says so. The first slot its own
+/// life writes says a log stands, which the open began under a name no
+/// barrier had covered: at every cut of that life the store opens and
+/// holds what the checkpoint did, never refused for a log the cut took.
+#[test]
+fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
+    let opts = Options {
+        sync: SyncPolicy::EveryN(1 << 30),
+        ..base()
+    };
+    let commits = |db: &mut Db, from: usize, to: usize| {
+        for i in from * 3..to * 3 {
+            db.append(&key(i), &val(i));
+            if i % 3 == 2 {
+                db.commit().unwrap();
+            }
+        }
+    };
+    let (d, c) = (scratch("cp-life"), scratch("cp-life-of"));
+    let _ = std::fs::remove_dir_all(&c);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    commits(&mut db, 0, 2);
+    db.checkpoint(&c).unwrap();
+    drop(db);
+    let found = files_of(&c);
+    assert!(!found.iter().any(|(n, _)| n.starts_with("wal-")));
+    let life = |s: &cutfs::Session, opts: &Options| {
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        commits(&mut db, 2, 4);
+        db.seal().unwrap();
+        db.settle().unwrap();
+        s.cut_now();
+        drop(db);
+    };
+    // A slot written before its segments are synced (`manifest_pending`)
+    // comes before the directory's sync for their names: one for the
+    // log's comes first.
+    {
+        lay(&d, &found);
+        let s = cutfs::watch(&[&d]);
+        let pending = Options {
+            manifest_pending: true,
+            direct_puts: false,
+            run_spare: false,
+            ..opts.clone()
+        };
+        life(&s, &pending);
+        let root = std::fs::canonicalize(&d).unwrap();
+        let trail = s.trail();
+        let at = |what: &str, p: &Path| {
+            let end = format!(" {what} {}", p.display());
+            trail
+                .iter()
+                .position(|l| l.starts_with('s') && l.ends_with(&end))
+                .unwrap_or_else(|| panic!("no {end}: {trail:#?}"))
+        };
+        let made = at("create", &root.join("wal-00000000"));
+        let slot = at("pwrite", &root.join("manifest.alt"));
+        let barrier = format!(" fsync {}", root.display());
+        assert!(
+            made < slot && trail[made..slot].iter().any(|l| l.ends_with(&barrier)),
+            "the slot says a log stands whose name is behind no barrier: {trail:#?}"
+        );
+    }
+    lay(&d, &found);
+    let s = cutfs::watch(&[&d]);
+    life(&s, &opts);
+    let total = s.steps();
+    let mut slots = 0;
+    for at in 1..=total {
+        for mode in std::iter::once(Mode::Drop).chain((0..12).map(|t| Mode::Tear(at * 131 + t))) {
+            s.restore(Mode::Drop);
+            lay(&d, &found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            life(&s, &opts);
+            s.restore(mode);
+            slots += usize::from(files_of(&d) != found);
+            holds_a_prefix(&d, &opts, 2, 4)
+                .unwrap_or_else(|e| panic!("cut before step {at}, {mode:?}: {e}"));
+        }
+    }
+    assert!(slots > 0, "no cut left the life anything");
+    drop(s);
+    for p in [&d, &c] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
 /// A form file in a store of files is named only once its bytes are
 /// synced: on the layer's trail every rename of a form file's temp name
 /// comes after a sync of that temp name since it was made, on its build's
@@ -3167,7 +3256,6 @@ fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// `d` made to hold exactly `files`, each synced and the names with them:
 /// what the layer takes as on the device.
-#[cfg(feature = "cipher")]
 fn lay(d: &Path, files: &[(String, Vec<u8>)]) {
     use std::io::Write;
     for e in std::fs::read_dir(d).unwrap().flatten() {

@@ -421,7 +421,10 @@ impl Db {
             // whole; the directory's fsync after it, which the second slot's
             // making issues, covers the rename and every name made before it.
             {
-                let out = manifest_image(dir, 0, 0, 0, true, &[], &[])?;
+                // The slot says a log stands (`MANIFEST_HAS_LOG`), whose name
+                // was made before the rename that makes this a slot.
+                let says = MANIFEST_CLEAN | MANIFEST_HAS_LOG;
+                let out = manifest_image(dir, 0, 0, 0, says, &[], &[])?;
                 let tmp = dir.join(CREATE_TEMP);
                 let f = vault::open_slot(&tmp)?;
                 f.plain().write_all_at(&out, 0)?;
@@ -831,7 +834,7 @@ impl Db {
                 Vec::new(),
                 0,
                 SlotChoice { durable: 0 },
-                0,
+                (0, true),
             )?));
             // SAFETY: the one key of the store this create makes, moved into
             // the `Db` it returns.
@@ -1399,11 +1402,12 @@ impl Db {
             v.note_place(manifest.covered, p);
         }
         let needs_log = manifest.needs_log;
-        // Whether the slot taken says no partition it names holds a record
-        // with no value (`MANIFEST_CLEAN`): every slot this open writes
-        // says what that one did, since it names those partitions before
-        // they are walked below.
-        let clean = manifest.clean;
+        // What the slot taken says of the store: that no partition it names
+        // holds a record with no value (`MANIFEST_CLEAN`), and that a log
+        // stands (`MANIFEST_HAS_LOG`). Every slot this open writes says what
+        // that one did, since it is written before those partitions are
+        // walked and the log is opened below.
+        let says = manifest.says();
         let (sealed, mut live) = (manifest.covered, manifest.names);
         // What the slot taken names held to the directory before anything
         // is removed or written: an open that refuses leaves every file as
@@ -1416,7 +1420,7 @@ impl Db {
             held.is_some(),
             one.as_ref().map(|o| &**o.one()),
         )?;
-        Db::log_refusal(dir, taken, needs_log, place, &listed)?;
+        Db::log_refusal(dir, taken, manifest.has_log, needs_log, place, &listed)?;
         // And what it does not name, before the log is replayed, which an
         // open that refuses here would have done for nothing.
         if held.is_none() {
@@ -1562,14 +1566,8 @@ impl Db {
                 open_synced.push(".".into());
             }
             mseq += 1;
-            let to = slot.write_shape(
-                dir,
-                mseq,
-                sealed,
-                (needs_log, clean),
-                &live,
-                take(&mut tear),
-            )?;
+            let to =
+                slot.write_shape(dir, mseq, sealed, (needs_log, says), &live, take(&mut tear))?;
             open_synced.push(MANIFEST_SLOTS[to].into());
             synced[to] = mseq;
             if upgrade {
@@ -1580,7 +1578,7 @@ impl Db {
                     mseq - 1,
                     sealed,
                     needs_log,
-                    clean,
+                    says,
                     &live,
                     &[],
                     take(&mut tear),
@@ -1653,7 +1651,7 @@ impl Db {
             synced,
             tear,
             needs_log,
-            clean,
+            says,
         };
         // Empty temp names: the file a store makes ahead of its next run
         // (`Options::run_spare`), which no run began in. Removed once the
@@ -2236,7 +2234,7 @@ impl Db {
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
             // after it (`MANIFEST_CLEAN`): its records walked once, here.
-            let bare = if !clean && seg.level > 0 {
+            let bare = if says & MANIFEST_CLEAN == 0 && seg.level > 0 {
                 Some(seg.walk_bare(starts_random)?)
             } else {
                 None
@@ -2271,7 +2269,14 @@ impl Db {
         // the next open walks none (`MANIFEST_CLEAN`).
         if bare_walked > 0 && bare_found == 0 {
             mseq += 1;
-            let to = slot.write_shape(dir, mseq, sealed, (needs_log, true), &live, false)?;
+            let to = slot.write_shape(
+                dir,
+                mseq,
+                sealed,
+                (needs_log, says | MANIFEST_CLEAN),
+                &live,
+                false,
+            )?;
             synced[to] = mseq;
         }
         // A piece laid below the fence its name gives, by a writer before
@@ -2826,7 +2831,7 @@ impl Db {
             retiring,
             mseq,
             slot,
-            needs_log,
+            (needs_log, manifest.has_log),
         )?));
         let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {
