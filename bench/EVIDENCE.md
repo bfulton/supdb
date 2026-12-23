@@ -330,11 +330,11 @@ back.
 
 Every timed pass lasts at least a tenth of a second (`run::MIN_PASS_SECS`).
 A pass's count of operations is its rung's -- a read a key, a sixth of the
-keys a mix (`ycsb_ops`), `size` scans a thread -- and at the engines' rates
+keys a mix (`run::mix_ops_of`), `size` scans a thread -- and at the engines' rates
 that is milliseconds at the small rungs and tens of them at the top: in the
 hosted row `20261204T190351Z-f22b2fc`, by the count over the rate, 1,554 of
 its 1,792 rate cells were passes under a tenth of a second, and supdb's
-`ycsbs-B` at 300,000 keys lasted 20 ms. One stall of the host is then most
+`mix100s-B` at 300,000 keys lasted 20 ms. One stall of the host is then most
 of a pass, and a rep at a fraction of the rate: that cell's five reps read
 2.5M, 0.25M, 2.4M, 2.6M and 2.7M ops/s.
 
@@ -381,7 +381,7 @@ the row records the limit (`Row::pass_limit_secs`), goes under
 not the series' mix. A store's builds, the bursts and the rewrite beside
 the reads have no limit, since their length is their store or their
 definition. Where no limit is set the loops are compiled without the
-check (`run::ycsb_in`'s `CUT`), so a row of the series pays nothing for
+check (`run::mix_in`'s `CUT`), so a row of the series pays nothing for
 it. With it, the loops' own instructions over the first family and the
 threaded mixes at ten thousand keys were 64.0 and 60.0 an operation
 without the check and 69.2 and 63.6 with it, and the whole region of the

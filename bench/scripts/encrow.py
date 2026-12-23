@@ -26,7 +26,7 @@ for m in row['measurements']:
 pairs = [('supdb-cipher', ['lmdb3-enc', 'rocksdb-tuned-enc', 'supdb']),
          ('supdb-ingestcipher', ['lmdb3-nosync-enc', 'rocksdb-tuned-nosync-enc', 'supdb-ingest'])]
 sizes = sorted({k[0] for k in cells})
-skip = ('mem-floor', 'page-floor', 'scan-floor', 'wal-floor')
+skip = ('mem-floor', 'chase-floor', 'page-floor', 'scan-floor', 'wal-floor', 'wal-floor-rung')
 print(f"row {row['utc']} {row['sha'][:7]} scale {row['scale']} sizes {sizes}")
 for ours, theirs in pairs:
     for them in theirs:

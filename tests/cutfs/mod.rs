@@ -1173,17 +1173,21 @@ fn on_names(what: &str, paths: &[Option<PathBuf>], real: impl FnOnce() -> c_long
     }
     let hit = enter(|| {
         let mut hit: Vec<(usize, PathBuf)> = Vec::new();
+        let mut fault = None;
         // A path in a watched tree, not a watched directory itself, whose
         // parent is outside every tree.
         for p in paths.iter().flatten() {
             if let Some(sid) = p.parent().and_then(find) {
-                step(sid, what, p);
+                fault = fault.or(step(sid, what, p));
                 hit.push((sid, p.clone()));
             }
         }
-        hit
-    })
-    .unwrap_or_default();
+        (hit, fault)
+    });
+    let (hit, fault) = hit.unwrap_or_default();
+    if let Some(e) = fault {
+        return failed(e);
+    }
     if hit.is_empty() {
         return real();
     }

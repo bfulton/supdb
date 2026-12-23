@@ -1517,7 +1517,10 @@ mod taken_over_tests {
             if shared.retired.len() != 1 {
                 // Let go, the return would read what was freed: said here,
                 // and the process ended with it held.
-                eprintln!("the state the return had loaded was freed under it");
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"the state the return had loaded was freed under it\n",
+                );
                 std::process::exit(101);
             }
             Db::set_hold_bit(&shared.kept_hold, 1, false);

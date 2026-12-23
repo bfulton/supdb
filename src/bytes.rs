@@ -766,7 +766,16 @@ impl MmapBytes {
     pub(crate) fn plain(&self) -> Option<MmapBytes> {
         match &self.own {
             Own::Map(m) => Some(MmapBytes::over(m.clone())),
-            Own::Paged(p) => p.checks_mapped()?.plain(),
+            _ => self.behind()?.checks_mapped()?.plain(),
+        }
+    }
+
+    /// What makes this mapping's bytes present, where they are lent by the
+    /// range; `None` for a mapped file.
+    fn behind(&self) -> Option<&dyn Paging> {
+        match &self.own {
+            Own::Map(_) => None,
+            Own::Paged(p) => Some(&**p),
         }
     }
 
@@ -1092,7 +1101,7 @@ impl Bytes for MmapBytes {
         }
     }
     fn advise_default(&self) {
-        if let Own::Paged(p) = &self.own {
+        if let Some(p) = self.behind() {
             p.advise(false);
         }
     }
@@ -1102,7 +1111,7 @@ impl Bytes for MmapBytes {
         // advice's: its lendable length is zero, so the range below is
         // empty, and what a drop reaches is the kernel's cache of the file
         // behind it.
-        if let Own::Paged(p) = &self.own {
+        if let Some(p) = self.behind() {
             p.forget(off, len);
             return;
         }
@@ -1129,7 +1138,7 @@ impl Bytes for MmapBytes {
     }
     #[cfg(target_os = "linux")]
     fn resident_at(&self, off: u64) -> Option<bool> {
-        if let Own::Paged(p) = &self.own {
+        if let Some(p) = self.behind() {
             return (off < self.len).then(|| p.resident(off, 1) > 0.0);
         }
         let off = usize::try_from(off).ok()?;
