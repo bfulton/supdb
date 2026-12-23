@@ -276,3 +276,7 @@ scan_at_probe::scans
 # base's list has as well is spent and allows nothing more: the gain is in the
 # base's count by then. Any later change may remove it. A line is written once
 # the gain has been chosen, with what it buys, never for one nobody asked for.
+# A store's file is opened without following a link in its place, and so by an
+# open that takes flags: 26 instructions a file, in a function of its own.
++merge: supdb::bytes::MmapBytes::open_store 0.02
++land: supdb::bytes::MmapBytes::open_store 0.0105
