@@ -101,7 +101,9 @@ fn a_block_refused_both_ways_and_made_again_is_freed_as_it_was_made() {
 fn two_makers_of_a_block_each_free_their_own_as_it_was_made() {
     // The thread that loses was refused: the arena's block is mapped.
     let a = refusing(blocks::BY_MAP, 1);
-    BEFORE_TAKEN.set(Some(|a| drop(a.append(b"other").unwrap())));
+    BEFORE_TAKEN.set(Some(|a| {
+        a.append(b"other").unwrap();
+    }));
     a.append(b"mine").unwrap();
     assert!(first_is_mapped(&a), "the premise");
     assert_eq!(a.heaped.load(AtomicOrdering::Relaxed), 0);

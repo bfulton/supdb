@@ -3002,6 +3002,14 @@ mod tests {
         assert!(!One::open(&d).unwrap().alone(), "given up by the child");
         drop(parents);
         assert!(One::open(&d).unwrap().alone());
+        // Found alone or not, a table is found by the open after it, and by
+        // the one after that.
+        let first = One::open(&d).unwrap();
+        assert!(first.alone());
+        let second = One::open(&d).unwrap();
+        assert!(!second.alone());
+        drop(first);
+        assert!(!One::open(&d).unwrap().alone(), "the second holds nothing");
     }
 
     /// A device with no room for a growing file's next step, and room for
