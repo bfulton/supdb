@@ -61,19 +61,21 @@ const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
 /// The crate's error vocabulary, which both sides name as they name std's
 /// `io::Error`: the error every public function answers with, its kinds,
 /// its `Result`, and the module that holds them, whose constructors the
-/// encryption side calls to mark a kind (`error::marked`). A path to one of
-/// these items counts on neither side. A list of the items, not a pattern:
-/// any other path from either side is judged as it was.
+/// encryption side calls to mark a kind (`error::marked`); and what the
+/// litmus tests of both sides share (`litmus`). A path to one of these items
+/// counts on neither side. A list of the items, not a pattern: any other
+/// path from either side is judged as it was.
 const NEUTRAL: &[&str] = &[
     "crate::Error",
     "crate::ErrorKind",
     "crate::Result",
     "crate::error",
+    "crate::litmus",
 ];
 
-/// The files of that vocabulary, held the other way: they name nothing of
+/// The files of those items, held the other way: they name nothing of
 /// either side, so that neither reaches the other through them.
-const NEUTRAL_FILES: &[&str] = &["src/error.rs"];
+const NEUTRAL_FILES: &[&str] = &["src/error.rs", "src/litmus.rs"];
 
 /// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
 fn neutral_paths() -> Vec<Vec<String>> {
@@ -89,7 +91,7 @@ fn neutral_paths() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The paths out of a file of the error vocabulary: every path from
+/// The paths out of a file neither side owns: every path from
 /// `crate` or `super` that leaves it, each a hit at its first word.
 fn neutral_paths_out(file: &str, s: &[char]) -> Vec<usize> {
     let mut hits = Vec::new();
@@ -165,7 +167,9 @@ const FORM: &[&str] = &[
 /// `context`, `damaged`, `reworded` and `copied`, which keep it or the
 /// raw code under it, and `unmarked`, which takes it
 /// off a failure of files the store does not keep), which says of a sync's answer what a
-/// party that hears it keeps. Any other
+/// party that hears it keeps, and what a call refused for good is told by
+/// and answered with (`Linked`, `takes_no_link`, `not_here`, `wanted`,
+/// `mapped`, `SYNCS`). Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -182,6 +186,8 @@ const DOOR: &[&str] = &[
     "map",
     "rename",
     "hard_link",
+    "Linked",
+    "takes_no_link",
     "remove_file",
     "remove_dir",
     "names",
@@ -197,6 +203,9 @@ const DOOR: &[&str] = &[
     "is_at",
     "sync_file",
     "sync_slot",
+    "sync_made",
+    "from_device",
+    "try_exists",
     "hold_one",
     "one_under",
     "one_of",
@@ -207,6 +216,7 @@ const DOOR: &[&str] = &[
     "ride",
     "guard",
     "guarded",
+    "renew_entry",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
@@ -227,6 +237,10 @@ const DOOR: &[&str] = &[
     "reworded",
     "copied",
     "unmarked",
+    "not_here",
+    "wanted",
+    "mapped",
+    "SYNCS",
 ];
 
 /// The stages a line may name.
@@ -1464,7 +1478,7 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
         let (flat, line_flat) = joined(&lines, true);
         for at in neutral_paths_out(f, &flat) {
             errs.push(format!(
-                "{f}:{}: the error vocabulary names an item of the crate's outside it",
+                "{f}:{}: a file on neither side names an item of the crate's outside it",
                 line_flat[at] + 1
             ));
         }
@@ -2135,7 +2149,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     )
     .expect_err("impl super::Db in the vault");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 5 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 8 > 7"),
         "{e}"
     );
     assert!(
@@ -2148,7 +2162,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     });
     let e = check(&src, &listed).expect_err("use super::{Options, Shared}");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 6 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 7"),
         "{e}"
     );
     // A method given to a seam type by the pager, named by a form.
@@ -3453,11 +3467,13 @@ fn door_measure(src: &BTreeMap<String, String>) -> Result<DoorMeasured, String> 
         if f == "src/ordindex.rs" {
             let open: String = lines
                 .iter()
-                .filter(|l| !l.test && l.scope == "OrdIndex::open")
+                .filter(|l| !l.test && l.scope == "OrdIndex::open_bound")
                 .map(|l| l.code.as_str())
                 .collect();
             if !open.contains("vault::map(") {
-                errs.push("src/ordindex.rs: OrdIndex::open does not map through vault::map".into());
+                errs.push(
+                    "src/ordindex.rs: OrdIndex::open_bound does not map through vault::map".into(),
+                );
             }
         }
     }
@@ -3805,12 +3821,12 @@ fn the_ordered_index_opens_through_the_door() {
         t.replacen(
             "crate::db::vault::map(path)?",
             "crate::bytes::MmapBytes::open(path)?",
-            1,
+            2,
         )
     });
     let e = door_check(&src, &door_listed(&root())).expect_err("a map past the door");
     assert!(
-        e.contains("OrdIndex::open does not map through vault::map"),
+        e.contains("OrdIndex::open_bound does not map through vault::map"),
         "{e}"
     );
 }
@@ -9583,19 +9599,21 @@ fn a_kind_the_map_has_no_arm_for_is_found() {
     );
 }
 
-/// The error vocabulary names nothing of either side: a path to the
-/// cipher's module planted in `error.rs` is refused.
+/// A file on neither side names nothing of either: a path to the cipher's
+/// module planted in one is refused.
 #[test]
-fn the_error_vocabulary_naming_a_side_fails() {
+fn a_file_on_neither_side_naming_a_side_fails() {
     let listed = couplings(&root());
-    let src = edited("src/error.rs", |t| {
-        format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
-    });
-    let e = check(&src, &listed).expect_err("a path to the cipher from the error module");
-    assert!(
-        e.contains("src/error.rs:") && e.contains("names an item of the crate's outside it"),
-        "{e}"
-    );
+    for f in NEUTRAL_FILES {
+        let src = edited(f, |t| {
+            format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
+        });
+        let e = check(&src, &listed).expect_err("a path to the cipher from a file on no side");
+        assert!(
+            e.contains(&format!("{f}:")) && e.contains("names an item of the crate's outside it"),
+            "{e}"
+        );
+    }
 }
 
 /// The error vocabulary is named by the encryption side as std's is, and

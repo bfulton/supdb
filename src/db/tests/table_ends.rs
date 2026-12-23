@@ -3,7 +3,7 @@ use super::*;
 thread_local! {
     /// The blocks an arena this thread makes may hold, for a test that
     /// reaches the end of one: sixteen gigabytes of values otherwise.
-    static ARENA_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(ARENA_BLOCKS) };
+    pub(super) static ARENA_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(ARENA_BLOCKS) };
 }
 
 /// `ByteArena::top` of an arena this thread makes; see `ARENA_TOP`.
@@ -335,20 +335,37 @@ fn logs_of_more_than_a_table_replay_into_several() {
         (2, 6, 5, 2, 1),
         (1, 7, 3, 6, 1),
     ] {
-        replayed_into_several(first, n, top, filled, live);
+        replayed_into_several(
+            Options::default(),
+            "",
+            (first, n, top),
+            filled,
+            live,
+            |_| (),
+        );
     }
 }
 
-fn replayed_into_several(first: usize, n: usize, top: usize, filled: u64, live: usize) {
+/// `logs_of_more_than_a_table_replay_into_several` of one shape, in a store
+/// of `of`'s, its directory told apart by `name`, which `before` leaves with
+/// what the crash's tables come after.
+pub(super) fn replayed_into_several(
+    of: Options,
+    name: &str,
+    (first, n, top): (usize, usize, usize),
+    filled: u64,
+    live: usize,
+    before: impl Fn(&mut Db),
+) {
     let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-replay-{first}-{top}-{}",
+        "supdb-next-table-ends-replay{name}-{first}-{top}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 4 << 20,
-        ..Options::default()
+        ..of
     };
     let wals = || {
         let names = crate::db::vault::names(&dir).unwrap();
@@ -385,14 +402,15 @@ fn replayed_into_several(first: usize, n: usize, top: usize, filled: u64, live: 
         db.commit().unwrap();
     };
     let mut db = Db::create(&dir, opts.clone()).unwrap();
+    before(&mut db);
     db.hold_seal_landing(true);
     for i in 0..n {
         batch(&mut db, i);
     }
-    let before = wals();
+    let files = wals();
     assert!(
-        db.frozen_tables() >= 2 && before == 4,
-        "{} tables frozen beside the live one, over {before} files",
+        db.frozen_tables() >= 2 && files == 4,
+        "{} tables frozen beside the live one, over {files} files",
         db.frozen_tables()
     );
     db.crash();

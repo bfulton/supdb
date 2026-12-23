@@ -17,45 +17,52 @@ set -eu
 cd "$(dirname "$0")/.."
 
 echo "# building the reader for wasm32-unknown-unknown"
-# Ask cargo where its target directory is rather than assuming `target/`.
-# This repository was once built as a submodule of another workspace, where
-# the target directory was a level up, and a hard-coded path built fine and
-# then failed to find its own artifact.
-target=$(cargo metadata --format-version 1 --no-deps \
-  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-# An empty parse is not a missing directory, it is this script no longer
-# knowing where it is looking -- and it would surface later as a confusing
-# "no such file" for the module itself, blaming the build for a failure in
-# the question that preceded it.
-if [ -z "$target" ]; then
+# Cargo is asked where its target directory is: `CARGO_TARGET_DIR`, a
+# configuration file or a workspace above this one moves it. The floor is a
+# workspace of its own and is asked the same way: its directory is its own
+# unless `CARGO_TARGET_DIR` names one for both.
+target_of() {
+  cargo metadata --format-version 1 --no-deps "$@" \
+    | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'
+}
+target=$(target_of)
+floor_target=$(target_of --manifest-path web/floor/Cargo.toml)
+# An empty answer is this script not knowing where to look, and is told as
+# that, not later as a module the build did not make.
+if [ -z "$target" ] || [ -z "$floor_target" ]; then
   echo "could not read target_directory out of \`cargo metadata\`; its output" >&2
   echo "format may have changed. Not guessing where the module will be." >&2
   exit 2
 fi
 
-# The size settings are given here rather than as a named profile in
-# Cargo.toml. Cargo takes profiles from the workspace root, and when this
-# repository was built under another workspace a `[profile.wasm]` here was
-# ignored there; keeping a second copy in the other manifest meant two
-# definitions of one thing with nothing holding them equal. As overrides
-# they travel with the only script that wants them.
-# `-D warnings`, as every other group holds: for a year the module built
-# with six dead-code warnings nobody read, and this group reported green.
-# Cargo caps lints on registry dependencies, so the flag reaches this
-# crate and the floor alone.
+# The size settings are given here and not as a profile in Cargo.toml: cargo
+# takes profiles from the workspace's root alone, and this script is the only
+# one that wants them.
+#
+# `-D warnings`, as every other group holds. Cargo caps lints on registry
+# dependencies, so the flag reaches this crate and the floor alone.
 export RUSTFLAGS="${RUSTFLAGS:-} -D warnings"
-cargo build --release --lib --target wasm32-unknown-unknown \
+cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown \
   --config 'profile.release.opt-level="z"' \
   --config 'profile.release.lto="fat"' \
   --config 'profile.release.codegen-units=1' \
   --config 'profile.release.panic="abort"' \
   --config 'profile.release.strip=true' \
-  --config 'profile.release.debug=false' 
+  --config 'profile.release.debug=false'
 wasm="$target/wasm32-unknown-unknown/release/supdb.wasm"
 
 echo "# building the floor"
 cargo build --release --target wasm32-unknown-unknown --manifest-path web/floor/Cargo.toml
-floor=web/floor/target/wasm32-unknown-unknown/release/supdb_wasm_floor.wasm
+floor="$floor_target/wasm32-unknown-unknown/release/supdb_wasm_floor.wasm"
+
+# A build that answered well and left no artifact where cargo said fails
+# here: a size of nothing, printed from inside an `echo`, exits 0.
+for built in "$wasm" "$floor"; do
+  [ -s "$built" ] || {
+    echo "the build left no module at $built" >&2
+    exit 1
+  }
+done
 
 # gzip -9, because that is what a CDN serves and the budget is about what the
 # user waits for rather than what is on disk.

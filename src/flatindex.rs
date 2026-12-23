@@ -205,7 +205,7 @@ const _: () = assert!(std::mem::align_of::<u64>() >= SECTION_ALIGN);
 /// type and asserted here.
 #[cfg(test)]
 pub(crate) fn as_in_file(bytes: &[u8]) -> Aligned {
-    let mut a = Aligned::zeroed(bytes.len());
+    let mut a = Aligned::zeroed(bytes.len()).unwrap();
     a.copy_from_slice(bytes);
     assert!(
         placed_as_in_file(&a, 0),
@@ -215,12 +215,13 @@ pub(crate) fn as_in_file(bytes: &[u8]) -> Aligned {
 }
 
 impl Aligned {
-    /// `len` zeroed bytes.
-    pub(crate) fn zeroed(len: usize) -> Aligned {
-        Aligned {
-            words: vec![0u64; len.div_ceil(8)],
+    /// `len` zeroed bytes, or an error where the process has no room for
+    /// them: the length is one out of a file.
+    pub(crate) fn zeroed(len: usize) -> std::io::Result<Aligned> {
+        Ok(Aligned {
+            words: crate::bytes::zeroes(len.div_ceil(8))?,
             len,
-        }
+        })
     }
 }
 
@@ -909,7 +910,16 @@ pub fn parse_record_tail(header: [u8; 4], rest: &[u8]) -> Option<(Exts<'_>, &[u8
         let e = compact_ext(h, tail)?;
         return Some((Exts::One(e), tail, 4 + len));
     }
-    let n = n as usize;
+    let (exts, tail_len) = full_exts(n as usize, rest)?;
+    let t_at = n as usize * EXT_BYTES;
+    let tail = rest.get(t_at..t_at.checked_add(tail_len)?)?;
+    Some((Exts::Borrowed(exts), tail, t_at + tail_len))
+}
+
+/// The `n` extents of a full record whose aligned tail start is `rest`, and
+/// the length of the inline tail their runs lie in.
+#[inline(always)]
+fn full_exts(n: usize, rest: &[u8]) -> Option<(&[Ext], usize)> {
     let bytes = rest.get(..n.checked_mul(EXT_BYTES)?)?;
     if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<Ext>()) {
         return None;
@@ -921,9 +931,42 @@ pub fn parse_record_tail(header: [u8; 4], rest: &[u8]) -> Option<(Exts<'_>, &[u8
             tail_len = tail_len.max((e.off as usize).checked_add(e.len as usize)?);
         }
     }
-    let t_at = n * EXT_BYTES;
-    let tail = rest.get(t_at..t_at.checked_add(tail_len)?)?;
-    Some((Exts::Borrowed(exts), tail, t_at + tail_len))
+    Some((exts, tail_len))
+}
+
+/// How many bytes from its start the record that `buf` begins with is known
+/// to need, by as much of it as `buf` holds: its header, then its key and
+/// its extents, then all of it, its last padding left out. A reader that
+/// holds fewer asks for that many and looks again (`Pieces::window`); one
+/// that holds as many and cannot parse the record holds damage, and so does
+/// one told `usize::MAX`.
+fn record_need(buf: &[u8]) -> usize {
+    let Some(h) = buf.first_chunk::<4>() else {
+        return 4;
+    };
+    let klen = u16::from_le_bytes([h[0], h[1]]) as usize;
+    let n = u16::from_le_bytes([h[2], h[3]]);
+    let e_at = align_up(4 + klen, REC_ALIGN);
+    let rest = buf.get(e_at..).unwrap_or(&[]);
+    if n & COMPACT != 0 {
+        return match rd_u16(rest, 0) {
+            Some(run) => e_at + 4 + run as usize,
+            None => e_at + 4,
+        };
+    }
+    let t_at = e_at + n as usize * EXT_BYTES;
+    if buf.len() < t_at {
+        return t_at;
+    }
+    match full_exts(n as usize, rest) {
+        Some((_, tail_len)) => t_at.saturating_add(tail_len),
+        None => usize::MAX,
+    }
+}
+
+/// `record_need` of the record's key alone.
+fn key_need(buf: &[u8]) -> usize {
+    rd_u16(buf, 0).map_or(4, |klen| 4 + klen as usize)
 }
 
 /// A section as a reader holds it: the bytes whole, or a source asked for
@@ -1291,15 +1334,20 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
 
     /// `f` over a window of the section from `off` that holds what `f`
     /// parses there: the bytes to the end of the piece `off` lies in
-    /// first, which hold a record that does not cross a piece, then a
-    /// piece more, then twice as much each time. `f` answers `None` for a
-    /// window too short, since every byte of what it parses is a byte it
-    /// asked the window for; it answers `None` for damage too, which is
-    /// found when the window has grown to the section's end. The window
-    /// stops nowhere short of that: a record that holds its values inline
-    /// is as long as they are (`Options::inline_bytes`).
+    /// first, which hold a record that does not cross a piece, then what
+    /// `need` says of the window that was too short, and a piece more at
+    /// the least. `f` answers `None` for a window too short, since every
+    /// byte of what it parses is a byte it asked the window for; it answers
+    /// `None` for damage too, which is a window that holds what `need` asks
+    /// for, or a need past the section's end. A record is as long as its
+    /// inline values are, so no length of it is too long to be one.
     #[inline]
-    fn window<R>(self, off: usize, f: impl Fn(&'a [u8]) -> Option<R>) -> Option<R> {
+    fn window<R>(
+        self,
+        off: usize,
+        f: impl Fn(&'a [u8]) -> Option<R>,
+        need: impl Fn(&'a [u8]) -> usize,
+    ) -> Option<R> {
         if off >= self.len {
             return None;
         }
@@ -1308,29 +1356,18 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
         // The piece the offset lies in, in one ask: a record that does
         // not cross a piece, which is most of them, is parsed here.
         let first = self.src.piece_at(at)?;
-        let first = &first[..first.len().min(room)];
-        if let Some(r) = f(first) {
-            return Some(r);
-        }
-        let piece = first.len().max(1);
-        if piece >= room {
-            return None;
-        }
-        let end = at + piece as u64;
-        let mut want = (self.src.piece_end(end).saturating_sub(at) as usize)
-            .max(piece + 1)
-            .min(room);
+        let mut held = &first[..first.len().min(room)];
         loop {
-            if let Some(r) = f(self.src.slice_at(at, want)?) {
+            if let Some(r) = f(held) {
                 return Some(r);
             }
-            if want >= room {
+            let want = need(held);
+            if want <= held.len() || want > room {
                 return None;
             }
-            // A piece more was the first try past the offset's own, for a
-            // record that crosses into the next; after that the window
-            // doubles.
-            want = (want * 2).min(room);
+            let more = self.src.piece_end(at + held.len() as u64);
+            let want = (more.saturating_sub(at) as usize).max(want).min(room);
+            held = self.src.slice_at(at, want)?;
         }
     }
 }
@@ -1346,10 +1383,18 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
     /// holds them. What a reader that copies records out whole asks for,
     /// one ask a record that does not cross a piece.
     pub fn image(self, off: usize) -> Option<&'a [u8]> {
-        self.window(off, |w| {
-            let (_, next) = record_key_next(w, 0)?;
-            w.get(..next)
-        })
+        self.window(
+            off,
+            |w| {
+                let (_, next) = record_key_next(w, 0)?;
+                w.get(..next)
+            },
+            |w| {
+                record_need(w)
+                    .checked_next_multiple_of(REC_ALIGN)
+                    .unwrap_or(usize::MAX)
+            },
+        )
     }
 }
 
@@ -1379,11 +1424,11 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Sect<'a> for Pieces<'a, B> {
     }
     #[inline]
     fn record(self, off: usize) -> Option<ParsedRecord<'a>> {
-        self.window(off, |w| parse_record(w, 0))
+        self.window(off, |w| parse_record(w, 0), record_need)
     }
     #[inline]
     fn key(self, off: usize) -> Option<&'a [u8]> {
-        self.window(off, |w| record_key(w, 0))
+        self.window(off, |w| record_key(w, 0), key_need)
     }
     #[inline]
     fn size(self) -> usize {
@@ -1481,6 +1526,15 @@ fn rd_u64(b: &[u8], at: usize) -> Option<u64> {
 /// and the parse went on with a word that was never written.
 fn rd_usize(b: &[u8], at: usize) -> Option<usize> {
     usize::try_from(rd_u64(b, at)?).ok()
+}
+
+/// Where in the record region the record a hash slot names lies: the word
+/// under its tag's eight bits. `None` where it does not fit the target's
+/// `usize`, which is a place in no section: cut to 32 bits on wasm32, a
+/// damaged slot named its record still.
+#[inline(always)]
+fn slot_rec(packed: u64) -> Option<usize> {
+    usize::try_from(packed & 0x00ff_ffff_ffff_ffff).ok()
 }
 
 /// What the writer needs to know before it can lay the section out.
@@ -3120,6 +3174,21 @@ impl FlatIndex {
         h: u64,
         f: impl FnOnce(&[Ext], &'a [u8]) -> R,
     ) -> Option<R> {
+        self.with_lookup_or(sec, key, h, f, || None)
+    }
+
+    /// `with_lookup_hashed`, with `unread` asked at a slot of the key's tag
+    /// whose record does not read, which may be the key's: `Some` is the
+    /// answer, and `None` goes on to the next slot.
+    #[inline]
+    pub(crate) fn with_lookup_or<'a, R, S: Sect<'a>>(
+        &self,
+        sec: S,
+        key: &[u8],
+        h: u64,
+        f: impl FnOnce(&[Ext], &'a [u8]) -> R,
+        unread: impl Fn() -> Option<R>,
+    ) -> Option<R> {
         let hash = sec.part(self.hash.0, self.hash.1)?;
         let recs = sec.part(self.recs.0, self.recs.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
@@ -3130,14 +3199,16 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                if let Some((k, exts, tail, _)) = recs.record(off) {
+                if let Some((k, exts, tail, _)) = slot_rec(packed).and_then(|off| recs.record(off))
+                {
                     if k == key {
                         return Some(match exts {
                             Exts::One(e) => f(std::slice::from_ref(&e), tail),
                             Exts::Borrowed(exts) => f(exts, tail),
                         });
                     }
+                } else if let Some(r) = unread() {
+                    return Some(r);
                 }
             }
             s = (s + 1) & self.mask;
@@ -3181,7 +3252,7 @@ impl FlatIndex {
                 return Some(None);
             }
             if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
+                let off = slot_rec(packed)?;
                 self.ask_record(recs, off);
                 let c = compact_fixed_tomb_at(recs, off)?;
                 if key_eq(c.key, key) {
@@ -3240,8 +3311,8 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                if let Some((k, exts, tail)) = self.record_full(sec, off) {
+                let rec = slot_rec(packed).and_then(|off| self.record_full(sec, off));
+                if let Some((k, exts, tail)) = rec {
                     if k == key {
                         return Some((exts, tail));
                     }
@@ -3421,7 +3492,7 @@ impl FlatIndex {
         recs.record(off).map(|(k, e, t, _)| (k, e, t))
     }
 
-    /// Where in the section a key's hash slot lives, if the key is present.    /// Where in the section a key's hash slot lives, if the key is present.
+    /// Where in the section a key's hash slot lives, if the key is present.
     ///
     /// The one thing an incremental update needs: the address of the word to
     /// store into. Returns the slot's byte offset within the section.
@@ -3437,8 +3508,7 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                if let Some((k, _)) = self.record(sec, off) {
+                if let Some((k, _)) = slot_rec(packed).and_then(|off| self.record(sec, off)) {
                     if k == key {
                         return Some(self.hash.0 + at);
                     }
@@ -3842,6 +3912,134 @@ mod record_tests {
             }
         }
         assert!(cases > 1000, "{cases} cases");
+    }
+
+    /// A source of 24-byte pieces that lends what it is asked for and
+    /// nothing past it, and counts its asks.
+    struct Small {
+        bytes: Aligned,
+        asks: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::bytes::Bytes for Small {
+        fn len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+            unreachable!("a source that lends")
+        }
+        fn slice_at(&self, off: u64, len: usize) -> Option<&[u8]> {
+            let asks = 1 + self.asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(asks < 1 << 20, "a reader asks without end");
+            self.bytes
+                .get(off as usize..(off as usize).checked_add(len)?)
+        }
+        fn piece_end(&self, off: u64) -> u64 {
+            ((off / 24 + 1) * 24).min(self.len())
+        }
+    }
+
+    fn small(bytes: &[u8]) -> Small {
+        Small {
+            bytes: as_in_file(bytes),
+            asks: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// A record read by the piece is the record a slice reads, by its key,
+    /// whole and as its image: every shape, at every place a record can
+    /// start in a piece, with the section ending where the record does.
+    #[test]
+    fn a_record_by_the_piece_is_the_records_own_bytes_wherever_it_starts() {
+        let ext = |off: u32, len: u32, block: u32, count: u32| Ext {
+            block,
+            off,
+            len,
+            last: 0,
+            count,
+        };
+        for klen in [0usize, 1, 4, 19, 64] {
+            let key: Vec<u8> = (0..klen).map(|i| 0x41 + i as u8).collect();
+            for tlen in [0usize, 1, 23, 24, 101, 4096] {
+                let tail: Vec<u8> = (0..tlen).map(|i| (i * 7 + 3) as u8).collect();
+                let t = tlen as u32;
+                let one = [ext(0, t, Ext::INLINE, 1 | Ext::FIXED)];
+                // The longest reach is the first extent's, not the last's.
+                let three = [
+                    ext(t / 2, t - t / 2, Ext::INLINE, 1),
+                    ext(9, 4, 2, 1),
+                    ext(0, t / 2, Ext::INLINE, 1),
+                ];
+                let shapes: [&[Ext]; 3] = [&[], &one, &three];
+                for (e, compact) in shapes.into_iter().flat_map(|e| [(e, false), (e, true)]) {
+                    let tail = if e.is_empty() { &[][..] } else { &tail[..] };
+                    for lead in (0..48).step_by(4) {
+                        let mut b = vec![0xeeu8; lead];
+                        stream_record_as(&mut b, &key, e, tail, compact).unwrap();
+                        let src = small(&b);
+                        let whole = &src.bytes[..];
+                        let sec = Pieces::new(&src, 0, whole.len());
+                        let what = format!(
+                            "key {klen}, tail {tlen}, {} extents, compact {compact}, at {lead}",
+                            e.len()
+                        );
+                        let (k, x, t, n) = sec.record(lead).expect(&what);
+                        let (wk, wx, wt, wn) = parse_record(whole, lead).expect(&what);
+                        assert_eq!((k, t, n), (wk, wt, wn), "{what}");
+                        assert!(x.iter().eq(wx.iter()), "{what}");
+                        assert_eq!(sec.key(lead), Some(&key[..]), "{what}");
+                        assert_eq!(sec.image(lead), Some(&whole[lead..]), "{what}");
+                        // A section that ends inside the record's last word
+                        // holds no record, whatever its source goes on with.
+                        let short = Pieces::new(&src, 0, whole.len() - 4);
+                        assert_eq!(short.image(lead), None, "{what}, cut");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A record whose own words reach past its section, or are no record's,
+    /// is none by the piece as it is none in a slice, and it is found out
+    /// without the section asked for: the section goes on for a megabyte.
+    #[test]
+    fn a_damaged_record_by_the_piece_is_none_and_asks_for_little() {
+        let inline = |off: u32, len: u32| Ext {
+            block: Ext::INLINE,
+            off,
+            len,
+            last: 0,
+            count: 1,
+        };
+        let mut damaged = Vec::new();
+        for e in [
+            inline(0, 2 << 20),
+            inline(u32::MAX, u32::MAX),
+            inline(1 << 20, 0),
+        ] {
+            let mut b = Vec::new();
+            stream_record_as(&mut b, b"key", &[e], &[], false);
+            if b.is_empty() {
+                b.extend_from_slice(&[3, 0, 1, 0]);
+                b.extend_from_slice(b"key\0");
+                for w in [e.block, e.off, e.len, e.last, e.count] {
+                    b.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            damaged.push(b);
+        }
+        // The compact bit beside another count.
+        damaged.push([&[3, 0][..], &(COMPACT | 1).to_le_bytes(), b"key\0"].concat());
+        for (i, mut b) in damaged.into_iter().enumerate() {
+            b.resize(1 << 20, 0);
+            let src = small(&b);
+            let sec = Pieces::new(&src, 0, b.len());
+            assert!(parse_record(&src.bytes, 0).is_none(), "record {i}");
+            assert!(sec.record(0).is_none(), "record {i}");
+            assert!(sec.image(0).is_none(), "record {i}");
+            let asks = src.asks.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(asks <= 8, "record {i}: {asks} asks");
+        }
     }
 }
 
@@ -4408,12 +4606,21 @@ struct BlockRec {
     uncompressed: u32,
     cap: u32,
     crc: u32,
-    /// bit 0 solo, bit 1 chunked, bit 2 per-chunk checksums present.
+    /// bit 0 solo, bit 1 chunked, bit 2 per-chunk checksums present, bit 3
+    /// the entry's own checksum (`ENTRY_SUM`).
     flags: u8,
     _pad: [u8; 7],
 }
 
+/// The flag of an entry whose row's first word is the CRC-32C of the entry's
+/// own bytes, this flag among them. Every block without checksums a chunk
+/// has it, since its row holds nothing else. A reader from before the flag
+/// ignores both, and an entry without it says nothing of itself.
+const ENTRY_SUM: u8 = 8;
+
 const BLK_ENTRY: usize = std::mem::size_of::<BlockRec>();
+/// Where an entry's flags lie in it.
+const FLAGS_AT: usize = std::mem::offset_of!(BlockRec, flags);
 /// Bytes of per-chunk checksums stored per block.
 const CRC_ROW: usize = crate::block::MAX_CHUNK_CRCS * 4;
 
@@ -4465,8 +4672,11 @@ pub fn block_table_len(blocks: usize) -> usize {
 /// The checksums sit here rather than inside the blocks because a plain block
 /// is sliced straight out of the mapping and has to stay byte-for-byte what
 /// the extent offsets say it is. The row is fixed width so a block's
-/// checksums are at a computed offset with nothing to store per block; a block
-/// that has none carries a row of zeroes and its `chunk_crc` flag clear.
+/// checksums are at a computed offset with nothing to store per block. A block
+/// that has none has its `chunk_crc` flag clear, and in its row the checksum
+/// of its entry (`ENTRY_SUM`): such a block may be compressed, and how its
+/// bytes are read is decided by the entry's lengths, which the checksum of
+/// the bytes does not cover.
 pub fn encode_blocks(
     blocks: &[crate::block::BlockLoc],
     chunk_crcs: &[[u32; crate::block::MAX_CHUNK_CRCS]],
@@ -4479,14 +4689,21 @@ pub fn encode_blocks(
     out[4..8].copy_from_slice(&(BLK_ENTRY as u32).to_le_bytes());
     out[8..16].copy_from_slice(&(blocks.len() as u64).to_le_bytes());
     for (i, b) in blocks.iter().enumerate() {
-        let r = BlockRec::of(b);
+        let mut r = BlockRec::of(b);
+        if !b.chunk_crc {
+            r.flags |= ENTRY_SUM;
+        }
         // SAFETY: BlockRec is repr(C), Copy and all-integer, so its bytes are
         // its representation and its padding is explicit.
         let src =
             unsafe { std::slice::from_raw_parts(&r as *const BlockRec as *const u8, BLK_ENTRY) };
         let at = BLK_HEADER + i * BLK_ENTRY;
         out[at..at + BLK_ENTRY].copy_from_slice(src);
-        if let Some(row) = chunk_crcs.get(i) {
+        if !b.chunk_crc {
+            let sum = crate::block::crc32(src);
+            let at = crcs_off + i * CRC_ROW;
+            out[at..at + 4].copy_from_slice(&sum.to_le_bytes());
+        } else if let Some(row) = chunk_crcs.get(i) {
             for (j, c) in row.iter().enumerate() {
                 let at = crcs_off + i * CRC_ROW + j * 4;
                 out[at..at + 4].copy_from_slice(&c.to_le_bytes());
@@ -4515,7 +4732,7 @@ impl MappedBlocks {
         if rd_u32(sec, 0)? != BLK_MAGIC || rd_u32(sec, 4)? as usize != BLK_ENTRY {
             return None;
         }
-        let n = rd_u64(sec, 8)? as usize;
+        let n = rd_usize(sec, 8)?;
         let bytes = sec.get(BLK_HEADER..BLK_HEADER.checked_add(n.checked_mul(BLK_ENTRY)?)?)?;
         if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<BlockRec>()) {
             return None;
@@ -4532,7 +4749,7 @@ impl MappedBlocks {
         if sec.u32_at(0)? != BLK_MAGIC || sec.u32_at(4)? as usize != BLK_ENTRY {
             return None;
         }
-        let n = sec.u64_at(8)? as usize;
+        let n = usize::try_from(sec.u64_at(8)?).ok()?;
         let end = BLK_HEADER.checked_add(n.checked_mul(BLK_ENTRY)?)?;
         (end <= sec.size()).then_some(MappedBlocks { off: BLK_HEADER, n })
     }
@@ -4541,18 +4758,13 @@ impl MappedBlocks {
         self.n
     }
 
-    /// The entry at `i`, read out of `sec`.
-    ///
-    /// Bounds are re-checked against the slice rather than trusted from
-    /// `parse`: the section comes from a mapping a corruption experiment
-    /// damages, and a shorter slice must be rejected rather than indexed.
-    #[inline]
     /// The stored checksum of chunk `j` of block `i`.
     ///
     /// `None` when the block has no per-chunk checksums, when the section is
     /// too short to hold the row, or when the chunk is out of range -- each a
     /// reason to fall back to the whole-block checksum rather than to accept
     /// an unverified read.
+    #[inline]
     pub fn chunk_crc<'a, S: Sect<'a>>(&self, sec: S, i: usize, j: usize) -> Option<u32> {
         if i >= self.n || j >= crate::block::MAX_CHUNK_CRCS {
             return None;
@@ -4564,6 +4776,26 @@ impl MappedBlocks {
         sec.u32_at(at)
     }
 
+    /// Whether the entry at `i` is the one its checksum was taken over
+    /// (`ENTRY_SUM`): so for an entry with none, and not for one that is
+    /// not there.
+    pub fn entry_holds<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> bool {
+        if i >= self.n {
+            return false;
+        }
+        let at = self.off + i * BLK_ENTRY;
+        let Some(entry) = sec.range(at, at + BLK_ENTRY) else {
+            return false;
+        };
+        entry[FLAGS_AT] & ENTRY_SUM == 0
+            || self.chunk_crc(sec, i, 0) == Some(crate::block::crc32(entry))
+    }
+
+    /// The entry at `i`, read out of `sec`.
+    ///
+    /// Bounds are re-checked against the slice rather than trusted from
+    /// `parse`: the section comes from a mapping a corruption experiment
+    /// damages, and a shorter slice must be rejected rather than indexed.
     pub fn get<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> Option<crate::block::BlockLoc> {
         if i >= self.n {
             return None;

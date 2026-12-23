@@ -10676,11 +10676,60 @@ fn resident_bytes() -> Option<u64> {
 /// Both multiples are read off sampled runs of the default arms.
 fn disk_need(plan: &Plan, size: u64) -> u64 {
     let records = size * (plan.keys.key_len() + plan.value_size) as u64;
-    let times = if holds_a_snapshot(plan) { 7 } else { 3 };
-    records * times + DISK_FIXED
+    disk_for(records, holds_a_snapshot(plan))
+}
+
+/// `disk_need` of so many bytes of records, by whether the passes end in the
+/// rewrite under a held snapshot.
+pub fn disk_for(records: u64, snapshot: bool) -> u64 {
+    records * if snapshot { 7 } else { 3 } + DISK_FIXED
 }
 
 const DISK_FIXED: u64 = 128 << 20;
+
+/// The seconds of timed passes an arm's round takes at a rung, by the
+/// rung's keys: a floor the short passes' minimum sets and what a key adds.
+/// Read off the banked full rows of ten thousand to three million keys in
+/// memory (`tests::the_time_a_run_says_it_takes_is_the_banked_rows`).
+fn round_secs(size: u64) -> f64 {
+    2.0 + 4.5e-5 * size as f64
+}
+
+/// What a run asks of the machine, said before it starts: the keys and
+/// bytes of its largest store, the disk it needs beside what is free, and
+/// about how long its timed passes take. The time is for every pass of the
+/// scale with the store in memory; a rung past memory waits on the device
+/// and takes longer, by how much no banked row says.
+pub fn asks(plan: &Plan, root: &Path) -> String {
+    let rungs = ladder_from(plan.bottom, plan.top);
+    let top = rungs.last().copied().unwrap_or(0);
+    let record = (plan.keys.key_len() + plan.value_size) as u64;
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+    let rounds = (plan.arms.len() * (plan.reps + 1 - first_rep(plan))) as f64;
+    let secs: f64 = rungs.iter().map(|&z| round_secs(z) * rounds).sum();
+    let memory = plan
+        .bound_bytes()
+        .or_else(|| Some(crate::env::capture().mem_total_kb * 1024));
+    let past = memory.is_some_and(|m| top * record > m);
+    format!(
+        "up to {top} keys, {} of records; {} of disk{}; about {} of timed passes{}",
+        gb(top * record),
+        gb(disk_need(plan, top)),
+        free_bytes(root).map_or(String::new(), |f| format!(", of {} free", gb(f))),
+        if secs < 5400.0 {
+            format!("{:.0} minutes", (secs / 60.0).max(1.0))
+        } else if secs < 172_800.0 {
+            format!("{:.0} hours", secs / 3600.0)
+        } else {
+            format!("{:.0} days", secs / 86_400.0)
+        },
+        if past {
+            ", and more for the stores past memory; --top N stops it lower"
+        } else {
+            ""
+        }
+    )
+}
 
 /// Whether the plan's passes end in the rewrite under a held snapshot: in
 /// core alone, on the store the sweep leaves, and on Linux alone, where a
@@ -12218,6 +12267,62 @@ mod tests {
         fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
             Err("no reader".into())
         }
+    }
+
+    /// What a run says it takes is within a factor of two of what the banked
+    /// full rows of the default roster took, a rung at a time; and what it
+    /// asks follows its plan: the rungs, the reps and the memory.
+    #[test]
+    fn the_time_a_run_says_it_takes_is_the_banked_rows() {
+        let mut rungs = 0;
+        for name in ["20261219T134122Z-4c44eb6", "20261219T180759Z-4c44eb6"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("runs/full/{name}.json"));
+            let row = Row::read(&path).unwrap();
+            let arms: std::collections::BTreeSet<_> =
+                row.measurements.iter().map(|m| m.arm.clone()).collect();
+            let mut at: std::collections::BTreeMap<u64, (f64, usize)> = Default::default();
+            for m in &row.measurements {
+                let Some(z) = m.size else { continue };
+                let (secs, reps) = at.entry(z).or_default();
+                *reps = (*reps).max(m.samples.len());
+                if m.quantity == "secs" || m.quantity.starts_with("secs_") {
+                    *secs += m.samples.iter().sum::<f64>();
+                }
+            }
+            // The floors are an arm of the row's and none of a run's.
+            let arms = arms.iter().filter(|a| *a != "floor").count();
+            for (z, (secs, reps)) in at {
+                let took = secs / (arms * reps) as f64;
+                let said = super::round_secs(z);
+                assert!(
+                    said < 2.0 * took && took < 2.0 * said,
+                    "{z}: {took} and {said}"
+                );
+                rungs += 1;
+            }
+        }
+        assert_eq!(rungs, 6);
+
+        let root = std::env::temp_dir();
+        let plan = |top| super::Plan::new(crate::Scale::Full, vec!["supdb".into()], top, 4);
+        let small = super::asks(&plan(10_000), &root);
+        assert!(
+            small.starts_with("up to 10000 keys, 0.0 GB of records; "),
+            "{small}"
+        );
+        assert!(small.contains(" minutes of timed passes"), "{small}");
+        assert!(!small.contains("past memory"), "{small}");
+        let vast = super::asks(&plan(10_000_000_000), &root);
+        assert!(vast.contains(" days of timed passes, and more for the stores past memory"));
+        let mut twice = plan(3_000_000);
+        let hours = |p: &super::Plan| -> f64 {
+            let said = super::asks(p, &root);
+            let at = said.split("; about ").nth(1).unwrap();
+            at.split(' ').next().unwrap().parse().unwrap()
+        };
+        let once = hours(&twice);
+        twice.reps = 2 * twice.reps + 1;
+        assert!((hours(&twice) / once - 2.0).abs() < 0.1);
     }
 
     /// A cold open's drop leaves no page of the store's files in the page

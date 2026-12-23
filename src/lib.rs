@@ -128,6 +128,10 @@ mod format;
 #[cfg(not(target_family = "wasm"))]
 mod sync;
 
+/// What the litmus tests on both sides of the wall share.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod litmus;
+
 /// Blocks: the unit a segment's values are packed and checksummed in. On
 /// wasm its writer half (`BlockBuilder`, `compress`, the chunk writer and
 /// the checksum row) has no caller, because `db` is not compiled there.
@@ -176,7 +180,8 @@ pub mod reserve;
 #[cfg(target_family = "wasm")]
 pub mod wasmapi;
 
-/// What does not compile outside the crate, held by doctests.
+/// What does not compile outside the crate, and what a document outside it
+/// says does, held by doctests.
 #[cfg(doctest)]
 mod not_lent;
 
