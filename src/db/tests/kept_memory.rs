@@ -373,14 +373,15 @@ pub(super) fn ends_beside_a_list(db: &mut Db, sealed: &[u8], looks: bool) {
     let next = if looks { LISTS_LOOK } else { gen };
     assert_eq!(rd.lists_at.get(), next, "after the scan");
     db.shared.zgate.store(zselect::GATE_CENSUS);
-    assert_eq!(rd.count(sealed).unwrap(), 1);
+    // A read's end, which asks inline: a count's looks whatever it finds.
+    assert_eq!(values(&rd, sealed).len(), 1);
     assert_ne!(rd.attn_open.get() & ATTN_OPEN, 0, "premise: a window");
     assert_eq!(rd.zwin.get().hops, [1, 0], "premise: the read counted");
     let counting = rd.attn_open.get() & ATTN_COUNTING;
     assert_eq!(counting, 0, "the count ended with its operation");
     assert_eq!(rd.lists_at.get(), next, "after the count");
     // The writer's own, whose end is the other arm.
-    assert_eq!(db.count(sealed).unwrap(), 1);
+    assert_eq!(values(db, sealed).len(), 1);
     assert_eq!(db.r.zwin.get().hops, [1, 0], "premise: counted");
     assert_eq!(db.r.attn_open.get() & ATTN_COUNTING, 0, "the writer's");
     db.shared.zgate.store(zselect::GATE_RAW);
