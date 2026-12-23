@@ -1385,6 +1385,9 @@ pub(super) struct Unscanned {
     /// The store's scans (`Shared::scans_all`) when the forms were asked
     /// for, until they are given up or a scan makes the ask stale.
     asked: Option<u64>,
+    /// `Shared::outran_at` at the last look: the giving up the counts here
+    /// begin after.
+    outran_at: u64,
     /// Whether the counts above were read for these forms: what was waited
     /// before the first look at them is not owed.
     begun: bool,
@@ -1638,16 +1641,19 @@ impl Db {
         let (r, u) = (&self.r, &mut self.unscanned);
         let sh = &r.shared;
         let scans = sh.scans_all();
-        if let Some(at) = u.asked {
-            if sh.outran_at.load(AtomicOrdering::Acquire) == at {
-                // Given up, and taken back by the scan that has this asked
-                // again: nothing is owed of the forms before.
-                *u = Unscanned::default();
-            } else if scans == at {
-                return true;
-            }
-            u.asked = None;
+        let outran_at = sh.outran_at.load(AtomicOrdering::Acquire);
+        if u.outran_at != outran_at {
+            // Given up, whoever asked, and taken back by the scan that has
+            // this asked again: nothing is owed of the forms before.
+            *u = Unscanned {
+                outran_at,
+                ..Unscanned::default()
+            };
         }
+        if u.asked == Some(scans) {
+            return true;
+        }
+        u.asked = None;
         if r.walked.get() > 0 {
             r.say_walked();
         }
@@ -3148,6 +3154,43 @@ mod unscanned_tests {
         assert_eq!(db.upkeep_lent, lent, "premise: no thread has the batch");
         assert!(db.fs().pending.borrow().is_empty(), "premise: it is filed");
         assert!(held(&db) > before);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What was owed of forms given up is owed no more once a scan takes
+    /// them back, whoever asked for them: a small wait after is not added
+    /// to a balance of before.
+    #[test]
+    fn forms_the_writes_outran_leave_nothing_owed() {
+        let keys = 20_000u32;
+        let (d, mut db) = scanned("outran-owes", keys, SyncPolicy::Always);
+        let built = u64::from(keys).div_ceil(CACHE_BLOCK as u64) * FORM_BUILD_NS;
+        let write = |db: &mut Db, i: u32| {
+            db.put(&i.to_be_bytes(), b"b");
+            db.commit().unwrap();
+            db.read_all(&i.to_be_bytes(), |_| ()).unwrap();
+        };
+        db.add_upkeep_wait(0);
+        write(&mut db, 1);
+        db.add_upkeep_wait(built - 1);
+        write(&mut db, 2);
+        write(&mut db, 3);
+        assert_eq!(db.unscanned.owed_held, built - 1, "premise: just short");
+        // The ask of a publish that kept no table for the thread.
+        let now = db.shared.scans_all();
+        db.shared.abandon_at.store(now, AtomicOrdering::Release);
+        write(&mut db, 4);
+        db.settle().unwrap();
+        assert!(db.upkeep_outran(), "premise: given up");
+        db.scan(&9u32.to_be_bytes(), 1, |_, _| ()).unwrap();
+        for i in 5..9 {
+            db.add_upkeep_wait(FORM_BUILD_NS);
+            write(&mut db, i);
+        }
+        assert!(db.unscanned.owed_held < built / 2, "nothing of before");
+        assert_eq!(db.stats().upkeep_abandons_unscanned, 0);
+        db.settle().unwrap();
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
