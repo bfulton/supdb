@@ -2422,6 +2422,14 @@ impl<B: Bytes> Blob<B> {
             return Ok(());
         }
         let whole = |this: &Self| -> Result<()> {
+            // A run of no bytes -- a key with no values the writer put in a
+            // block, as it does with nothing inline -- asks for no chunk and
+            // hands out nothing, so nothing of the block is fetched for it
+            // to check, and its block may be one the table does not hold
+            // (`no_block`).
+            if lo == hi {
+                return Ok(());
+            }
             // Only a plain block is verified as chunked by its entry, and a
             // plain block is not chunked: its decoded length is damaged to
             // its stored one, and what the checksum below covers is the
@@ -2430,14 +2438,6 @@ impl<B: Bytes> Blob<B> {
                 return Err(corrupt("a block's table entry is not as it was written"));
             }
             if base != 0 || raw.len() != loc.stored as usize {
-                // A run of no bytes -- a key with no values the writer put
-                // in a block, as it does with nothing inline -- asks for no
-                // chunk and hands out nothing, so nothing of the block is
-                // fetched for it to check; a reader that fetches by the
-                // piece holds a part of the block here all the same.
-                if lo == hi {
-                    return Ok(());
-                }
                 return Err(corrupt("a partial block read needs per-chunk checksums"));
             }
             if this.is_verified(id, 0) {
