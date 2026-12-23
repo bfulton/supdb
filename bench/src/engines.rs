@@ -7649,17 +7649,18 @@ enum Moved {
     /// Table files left to the kernel's writeback until their sync, as
     /// RocksDB ships them.
     NoBytesPerSync,
-    /// RocksDB's lock-free block cache in the LRU cache's place.
-    HyperClock,
+    /// The LRU block cache RocksDB opens with, which takes a lock at every
+    /// hit, in the lock-free one's place.
+    LruCache,
     /// A block cache of 256 MB in core, which holds the whole store up to
     /// about 2.3 million of the suite's records.
     Cache256,
     /// A hash index in each data block beside its binary search ("Data
     /// Block Hash Index").
     DataHash,
-    /// Log files written over in place of new ones
-    /// (`recycle_log_file_num`), whose syncs then move no file's size.
-    RecycleLog,
+    /// Every log a new file, as RocksDB ships it, whose syncs then each
+    /// move the file's size with the blocks.
+    NoRecycleLog,
 }
 
 /// The arms that price one setting of the tuned RocksDB: the arm, whether
@@ -7681,14 +7682,18 @@ const ROCKS_PRICED: [(&str, bool, Moved); 16] = [
         false,
         Moved::NoBytesPerSync,
     ),
-    ("rocksdb-tuned-hyperclock", true, Moved::HyperClock),
-    ("rocksdb-tuned-nosync-hyperclock", false, Moved::HyperClock),
+    ("rocksdb-tuned-lrucache", true, Moved::LruCache),
+    ("rocksdb-tuned-nosync-lrucache", false, Moved::LruCache),
     ("rocksdb-tuned-cache256", true, Moved::Cache256),
     ("rocksdb-tuned-nosync-cache256", false, Moved::Cache256),
     ("rocksdb-tuned-datahash", true, Moved::DataHash),
     ("rocksdb-tuned-nosync-datahash", false, Moved::DataHash),
-    ("rocksdb-tuned-recyclelog", true, Moved::RecycleLog),
-    ("rocksdb-tuned-nosync-recyclelog", false, Moved::RecycleLog),
+    ("rocksdb-tuned-norecyclelog", true, Moved::NoRecycleLog),
+    (
+        "rocksdb-tuned-nosync-norecyclelog",
+        false,
+        Moved::NoRecycleLog,
+    ),
 ];
 
 /// `arm`'s row of `ROCKS_PRICED`.
@@ -7734,7 +7739,10 @@ fn rocks_settings(s: &Sizing, moved: Option<Moved>) -> Res<RocksSettings> {
             Some(Moved::Cache256) if bound == 0 => 256 << 20,
             _ => rocks_block_cache(bound)?,
         },
-        hyper: is(Moved::HyperClock),
+        // RocksDB's "production-ready alternative to LRUCache" (its
+        // HISTORY.md), sized by itself: faster in core by a pairing and
+        // no faster under a bound (`ARMS.md`), where the default stands.
+        hyper: bound == 0 && !is(Moved::LruCache),
         // "Setup Options and Basic Tuning": "a good value is `10`".
         bloom: 10.0,
         // The same page, Other General Options: `opts.max_background_jobs =
@@ -7753,14 +7761,20 @@ fn rocks_settings(s: &Sizing, moved: Option<Moved>) -> Res<RocksSettings> {
         block: (!is(Moved::Block4k)).then_some(16 << 10),
         bytes_per_sync: (!is(Moved::NoBytesPerSync)).then_some(1 << 20),
         data_hash: is(Moved::DataHash),
-        recycle: is(Moved::RecycleLog).then_some(4),
+        // Not on the page: RocksDB's own `options.h` has it "more efficient
+        // because the blocks are already allocated and fdatasync does not
+        // need to update the inode after each write".
+        recycle: (!is(Moved::NoRecycleLog)).then_some(4),
     })
 }
 
 /// The flags that run db_bench, RocksDB's own tool, as `arm`'s store of
 /// `keys` of the suite's records is opened in core (`bench db-bench-flags`,
 /// `scripts/comparators.sh`). db_bench's own defaults are RocksDB's but for
-/// the compression and the dynamic level sizes, which are said.
+/// the compression and the dynamic level sizes, which are said. It has no
+/// flag for the log files kept to be written over
+/// (`recycle_log_file_num`), with and without which the suite's ordered
+/// load, a thousand records a sync as its own is, reads level.
 pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
     let moved = match (arm, rocks_priced(arm)) {
         ("rocksdb-tuned", _) => None,
@@ -7805,9 +7819,6 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
     }
     if set.data_hash {
         flags.push("--use_data_block_hash_index=1".to_string());
-    }
-    if set.recycle.is_some() {
-        return Err("db_bench has no flag for recycle_log_file_num".to_string());
     }
     Ok(flags.join(" "))
 }
@@ -7858,11 +7869,11 @@ impl Rocks {
     }
 
     /// The deployed shape rather than the shipped one, stated in full so the
-    /// claim can name it: an LRU block cache of a third of the machine's
-    /// memory in core, so every block a read wants is in memory after the
-    /// first touch, as it is for the mapped engines, and of a third of the
-    /// bound under one (`rocks_block_cache`), a 10-bit Bloom filter per SST with index and
-    /// filter blocks cached and level 0's pinned, blocks of 16 KiB, tables
+    /// claim can name it: in core RocksDB's lock-free block cache, of a third
+    /// of the machine's memory, so every block a read wants is in memory
+    /// after the first touch, as it is for the mapped engines, and under a
+    /// bound its LRU cache of a third of the bound (`rocks_block_cache`), a
+    /// 10-bit Bloom filter per SST with index and filter blocks cached and level 0's pinned, blocks of 16 KiB, tables
     /// handed to the device a mebibyte at a time, and six background jobs,
     /// each as "Setup Options and Basic Tuning" sets it, the write side
     /// RocksDB's own, its memtables flushed and its compactions waited out
@@ -9745,7 +9756,8 @@ pub const ARMS_EVERYWHERE: [&str; 18] = roster!("supdb-heldnoframes", "faster");
 /// its own faults to decide, buys past memory -- against the durable
 /// comparators, LMDB with its readahead off,
 /// which is how LMDB's documentation configures a store larger than
-/// memory, and RocksDB tuned. The cache arm whose budget counts contents
+/// memory, and RocksDB tuned, with its guide's blocks, which its scans
+/// want, and with the 4 KiB ones it ships, which its point reads do. The cache arm whose budget counts contents
 /// (`supdb-cache256`) ran here until a bound killed it: its budget is kept
 /// only where a scan builds a block, so the lag sweep's full rewrite
 /// builds the whole store's forms and the first scan sheds them into the
@@ -9775,18 +9787,19 @@ macro_rules! ooc_roster {
             "supdb-nozpages",
             "lmdb-nordahead",
             "rocksdb-tuned",
+            "rocksdb-tuned-block4k",
             "rocksdb-tuned-lz4",
             $($also),*
         ]
     };
 }
 #[cfg(faster)]
-pub const OOC_ARMS: [&str; 10] = OOC_ARMS_EVERYWHERE;
+pub const OOC_ARMS: [&str; 11] = OOC_ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const OOC_ARMS: [&str; 8] = ooc_roster!();
+pub const OOC_ARMS: [&str; 9] = ooc_roster!();
 /// `OOC_ARMS` as a host that builds FASTER has it, as `ARMS_EVERYWHERE` is
 /// `ARMS`.
-pub const OOC_ARMS_EVERYWHERE: [&str; 10] = ooc_roster!("supdb-heldpart", "faster");
+pub const OOC_ARMS_EVERYWHERE: [&str; 11] = ooc_roster!("supdb-heldpart", "faster");
 
 /// The stores encrypted at rest, each beside the plain store it is the
 /// encryption of: the engine under a cipher of the caller's
@@ -12241,6 +12254,14 @@ mod tests {
         let third = crate::env::memory_bytes().unwrap() / 3;
         assert_eq!(rocks_block_cache(0), Ok(third));
         assert_eq!(rocks_block_cache(3 << 30), Ok(1 << 30));
+        // The lock-free cache in core and the LRU one under a bound.
+        for (bound, hyper) in [(None, true), (Some(3u64 << 30), false)] {
+            let s = Sizing {
+                bound,
+                ..Sizing::map(1)
+            };
+            assert_eq!(rocks_settings(&s, None).unwrap().hyper, hyper, "{bound:?}");
+        }
         // A store opened under a bound has the bound's third, as RocksDB
         // reads its own cache's capacity; in core, the machine's.
         let root = std::env::temp_dir().join(format!("supdb-bench-cache-{}", std::process::id()));
@@ -12885,11 +12906,8 @@ mod tests {
         let plain = root.join("plain");
         drop(Rocks::create(&plain, true).unwrap());
         let plain = rocks_options(&plain);
-        assert!(db_bench_flags("rocksdb-tuned-recyclelog", 10_000).is_err());
         assert!(db_bench_flags("lmdb", 10_000).is_err());
-        let priced = ROCKS_PRICED
-            .iter()
-            .filter(|(_, sync, m)| *sync && *m != Moved::RecycleLog);
+        let priced = ROCKS_PRICED.iter().filter(|(_, sync, _)| *sync);
         for arm in priced.map(|p| p.0).chain(["rocksdb-tuned"]) {
             for keys in [10_000, 300_000, 3_000_000] {
                 let dir = root.join(format!("{arm}-{keys}"));
@@ -12913,8 +12931,7 @@ mod tests {
                 assert_eq!(flags.remove("cache_size").unwrap(), cache.to_string());
                 assert_eq!(
                     flags.remove("cache_type"),
-                    arm.ends_with("hyperclock")
-                        .then_some("auto_hyper_clock_cache")
+                    (!arm.ends_with("lrucache")).then_some("auto_hyper_clock_cache")
                 );
                 assert_eq!(flags.remove("compression_type"), Some("none"));
                 assert_eq!(set["compression"], "kNoCompression");
@@ -12929,8 +12946,14 @@ mod tests {
                     };
                     assert_eq!(set[*name], v, "{arm} at {keys}: {name}");
                 }
-                // RocksDB sizes the arena's blocks from the buffer.
-                let said = ["filter_policy", "data_block_index_type", "arena_block_size"];
+                // RocksDB sizes the arena's blocks from the buffer, and
+                // db_bench has no flag for the logs it writes over.
+                let said = [
+                    "filter_policy",
+                    "data_block_index_type",
+                    "arena_block_size",
+                    "recycle_log_file_num",
+                ];
                 for (name, v) in &set {
                     if plain.get(name) != Some(v) && !said.contains(&&name[..]) {
                         assert!(
@@ -12990,13 +13013,13 @@ mod tests {
             (Moved::Block4k, &[("block_size", "4096")]),
             (Moved::NoBytesPerSync, &[("bytes_per_sync", "0")]),
             // RocksDB writes neither the cache nor its capacity in the file.
-            (Moved::HyperClock, &[]),
+            (Moved::LruCache, &[]),
             (Moved::Cache256, &[]),
             (
                 Moved::DataHash,
                 &[("data_block_index_type", "kDataBlockBinaryAndHash")],
             ),
-            (Moved::RecycleLog, &[("recycle_log_file_num", "4")]),
+            (Moved::NoRecycleLog, &[("recycle_log_file_num", "0")]),
         ];
         assert_eq!(moves.len() * 2, ROCKS_PRICED.len());
         let base = root.join("base");
@@ -13010,9 +13033,12 @@ mod tests {
             assert_eq!(e.features().durable_commit, sync, "{arm}");
             assert_eq!(arm.contains("-nosync-"), !sync, "{arm}");
             assert!(crate::gate::is_comparator(arm), "{arm}");
-            // The one that shows the write side's other answer is rostered.
+            // The two that show a setting's other answer are rostered: the
+            // write side's in core, the blocks' under a bound.
             let shown = moved == Moved::SmallBuffers;
             assert_eq!(ARMS.contains(&arm), shown, "{arm} in the roster");
+            let shown = moved == Moved::Block4k && sync;
+            assert_eq!(OOC_ARMS.contains(&arm), shown, "{arm} under a bound");
             let third = crate::env::memory_bytes().unwrap() / 3;
             let want = if moved == Moved::Cache256 {
                 256 << 20

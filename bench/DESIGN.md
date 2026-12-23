@@ -389,7 +389,7 @@ otherwise pick, and every comparison is of one guarantee.
 
 | guarantee | a commit survives | supdb | comparators |
 |---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `lmdb-writemap`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4` |
+| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `lmdb-writemap`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-block4k`, `rocksdb-tuned-lz4` |
 | buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync`, `rocksdb-tuned-nosync-smallbuffers` |
 | in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster` |
 

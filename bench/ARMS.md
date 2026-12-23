@@ -116,10 +116,16 @@ buffers and `-stockwrite` RocksDB's own). RocksDB's own load slower,
 0.59x-1.01x and 0.45x-0.80x where they are not, and update at 0.37x-0.83x
 beside a reader. They read faster: beside a rewrite 1.25x-3.6x to a million
 keys and level at three, scans 1.07x-1.47x in most sittings to a million,
-and the buffered arm's threaded reads up to 1.9x at a hundred thousand. Each
-is the worse somewhere, so the tuned arms keep RocksDB's default, and the
-arms of small buffers stand beside them in every in-core row, where a load
-is read against both.
+and the buffered arm's threaded reads up to 1.9x at a hundred thousand. With
+the write side the other way round, small buffers against the tuned arm, the
+buffered pair at three million keys agrees: loads 1.10x-1.16x in order and
+1.43x-1.50x shuffled, reads 0.86x-0.98x (at `92e93ad8`). Under a bound of 1
+GiB at ten million keys small buffers read no cell but the shuffled load,
+1.04x and 1.22x, better in both sittings, and scans worse in one (`--bound
+1073741824 --ops-div 10 --passes load,read,scan --reps 2`, at `11082119`),
+so they are no arm of the bounded roster. Each is the worse somewhere, so
+the tuned arms keep RocksDB's default, and the arms of small buffers stand
+beside them in every in-core row, where a load is read against both.
 
 **What else was paired**, each a setting moved alone in both arms, two
 sittings of opposite orders (`bench/scripts/pair.sh rocksdb-tuned
@@ -138,8 +144,44 @@ every round, the loads level. So all three are as the guide has them. Level
 keys: level or slower on the durable loads (0.93x-0.98x), level on the
 buffered; it is RocksDB's four. A hash index in each data block (`datahash`)
 read no quantity the same way in every sitting, and is off, as RocksDB ships
-it. The arms that move each setting are kept, in no roster
-(`engines::ROCKS_PRICED`).
+it.
+
+**Recycled logs.** `recycle_log_file_num`, which RocksDB ships at 0, keeps
+retired log files to be written over, "more efficient because the blocks are
+already allocated and fdatasync does not need to update the inode after each
+write" (its `options.h`). At four it reads YCSB's durable A and F
+1.51x-1.73x and B and D 1.27x-1.40x at a million keys in both sittings, and
+every other cell there and at a hundred thousand level or split
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-recyclelog SIZE --passes
+load,ycsb`, at `11082119`), so the tuned arms keep four.
+
+**The block cache.** RocksDB opens with an LRU cache, whose every hit takes
+a lock, and its `HISTORY.md` calls HyperClockCache its "production-ready
+alternative". Sized by itself (an estimated entry charge of 0, which the
+header still marks experimental) it reads points 1.14x-1.36x on two and
+three threads in every sitting, both guarantees, at a hundred thousand and a
+million keys, and one thread, scans and loads level (`bench/scripts/pair.sh
+rocksdb-tuned rocksdb-tuned-hyperclock SIZE --passes
+load,read,read-threaded,scan`, and the nosync pair, at `11082119`). So in
+core the tuned arms run it. Under a bound of 1 GiB at ten million keys one
+sitting gave it no cell, reads 0.93x-1.02x and scans 0.79x (`--bound
+1073741824 --ops-div 10 --passes read,read-threaded,scan --reps 2`), and the
+arms keep RocksDB's LRU cache there.
+
+**The blocks under a bound.** At ten million keys under 1 GiB no one size
+serves RocksDB's point reads and its scans: blocks of 4 KiB read points
+1.36x-1.61x on one to three threads and scans 0.61x and 0.62x, the loads
+level or 1.1x (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-block4k
+10000000 --bound 1073741824 --ops-div 10 --passes
+load,read,read-threaded,scan --reps 2`, at `11082119`). The tuned arm keeps
+the guide's 16 KiB, and `rocksdb-tuned-block4k` stands beside it in the
+bounded roster.
+
+The options the guide lists that RocksDB already opens with
+(`format_version` but for its newest, which changes custom compression
+alone, `optimize_filters_for_memory`, dynamic level sizes, the compaction
+priority) are left as they are. The arms that move each setting are
+`engines::ROCKS_PRICED`, in no roster but for the two above.
 
 Two buffers merged at a flush, where RocksDB merges one, paired beside level
 0's eight, read the durable shuffled load faster by most rounds of both
