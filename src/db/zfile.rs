@@ -10377,6 +10377,9 @@ pub struct ZInject {
     /// Opens of the segment work's after each of which the store's phase is
     /// switched, counted down by the opens (`ZInject::switch_at_open`).
     pub open_switches: AtomicU64,
+    /// Looks of a settle's wait for the raw files that read a count going
+    /// up and down, counted down by the looks (`ZInject::swing_raw`).
+    pub raw_swings: AtomicU64,
     /// Second drops of an ordered index whose count after is read as every
     /// page the cache held under writeback, counted down by the drops
     /// (`ZInject::redrop_busy`): the kernel's answer under another
@@ -10420,6 +10423,7 @@ impl Default for ZInject {
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
             open_switches: AtomicU64::new(0),
+            raw_swings: AtomicU64::new(0),
             redrop_busies: AtomicU64::new(0),
             room_limit: AtomicU64::new(0),
             room_others: AtomicU64::new(0),
@@ -10537,6 +10541,20 @@ impl ZInject {
     /// read nothing resident.
     pub fn hold_asked(&self, looks: u64) {
         self.asked_holds.store(looks, Ordering::Release);
+    }
+
+    /// The next `looks` looks of a settle's wait for the raw files read a
+    /// page and two pages held by turns, as beside a reclaim that takes a
+    /// page for each that comes back.
+    pub fn swing_raw(&self, looks: u64) {
+        self.raw_swings.store(looks, Ordering::Release);
+    }
+
+    /// The bytes a look at the raw files reads held, if any swing is left
+    /// (`swing_raw`).
+    pub(super) fn take_raw_swing(&self) -> Option<u64> {
+        let left = self.raw_swings.load(Ordering::Acquire);
+        take_one(&self.raw_swings).then_some((1 + left % 2) * 4096)
     }
 
     /// A settle's ask for the raw form's files names its first file
@@ -10761,6 +10779,9 @@ impl ZInject {
         match *self {}
     }
     pub(super) fn switches_at_open(&self) -> bool {
+        match *self {}
+    }
+    pub(super) fn take_raw_swing(&self) -> Option<u64> {
         match *self {}
     }
     pub(super) fn take_asked_hold(&self) -> bool {

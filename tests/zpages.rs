@@ -15730,7 +15730,9 @@ fn raw_resident(dir: &Path) -> (u64, u64) {
 /// partitions' record regions are mapped when it returns. With no room in the group
 /// nothing is asked, and nothing is mapped: the mapping reads no region
 /// the ask left out. And a region the scans have faulted in is mapped
-/// either way, which is what the count is of.
+/// either way, which is what the count is of. And a count of resident
+/// pages that goes up and down, never past the most it has read, ends the
+/// wait at the looks a stall is.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_settle_maps_the_raw_files_it_asked_back() {
@@ -15739,6 +15741,8 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
         All,
         /// All, the first file asked coming in after the rest.
         AllLate,
+        /// All, and the looks at what is back going up and down.
+        AllSwinging,
         Half,
         /// For half of the ordered indexes and no partition.
         Indexes,
@@ -15747,6 +15751,7 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
     for room in [
         Room::All,
         Room::AllLate,
+        Room::AllSwinging,
         Room::Half,
         Room::Indexes,
         Room::None,
@@ -15774,7 +15779,7 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
             "{what}: the raw files out of the cache: {cold} of {size}"
         );
         inject.set_slack(match room {
-            Room::All | Room::AllLate => 1 << 30,
+            Room::All | Room::AllLate | Room::AllSwinging => 1 << 30,
             Room::Half => size / 2,
             Room::Indexes => resident_under(&dir, "ord-").0 / 2,
             Room::None => 0,
@@ -15790,6 +15795,9 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
         if room == Room::AllLate {
             inject.ask_first_late(80);
         }
+        if room == Room::AllSwinging {
+            inject.swing_raw(100);
+        }
         let mut db = db;
         db.settle().unwrap();
         let c = db.zpage_counts();
@@ -15802,6 +15810,16 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
                     warm * 10 >= size * 9 && recs >= 0.9 && ord >= 0.9,
                     "{what}: the files back and mapped: {warm} of {size} resident, \
                      records {recs:.2} and indexes {ord:.2} mapped"
+                );
+            }
+            Room::AllSwinging => {
+                assert_eq!(c.raw_settles, 1, "{what}: {c:?}");
+                // The first look, the second, which may be the most, and
+                // the ten a stall is.
+                let looks = 100 - inject.raw_swings.load(std::sync::atomic::Ordering::Acquire);
+                assert!(
+                    (11..=12).contains(&looks),
+                    "{what}: {looks} looks at a count that never passes its most"
                 );
             }
             Room::Half => {

@@ -2268,8 +2268,10 @@ impl Maint {
     /// rewarm asks them, within the group's room, on this thread, and waited
     /// for as the form files are (`z_join_asks`): a look every
     /// `ASK_JOIN_POLL` until every file asked is `HOT_RAW_RESIDENT`
-    /// resident, `ASK_JOIN_STALLS` looks with no page more, or
-    /// `ASK_JOIN_CAP`. Counted (`ZCounts::raw_settles`, `raw_settle_ms`).
+    /// resident, `ASK_JOIN_STALLS` looks with no page more than the most
+    /// any look found, or `ASK_JOIN_CAP`: against the look before, a page
+    /// cache that gives pages up as others come reads as progress for as
+    /// long as it does. Counted (`ZCounts::raw_settles`, `raw_settle_ms`).
     pub(super) fn z_raw_settle(&mut self) {
         let Some(room) = self.raw_rewarm_room() else {
             return;
@@ -2291,7 +2293,11 @@ impl Maint {
         // coming in then -- one partition of seven, or the ordered indexes
         // a hosted runner read in last -- was left unmapped, resident a
         // moment later and a fault at each first touch.
+        let inject = self.opts.inject().cloned();
         let look = |maps: &[MmapBytes]| -> (u64, bool) {
+            if let Some(held) = inject.as_ref().and_then(|i| i.take_raw_swing()) {
+                return (held, false);
+            }
             let (mut held, mut back) = (0u64, true);
             for m in maps {
                 let share = map_resident_share(m);
@@ -2300,21 +2306,21 @@ impl Maint {
             }
             (held, back)
         };
-        let ((mut last, mut back), mut stalls) = (look(&maps), 0u32);
+        let ((mut best, mut back), mut stalls) = (look(&maps), 0u32);
         while !back && t.elapsed() < ASK_JOIN_CAP && stalls < ASK_JOIN_STALLS {
             std::thread::sleep(ASK_JOIN_POLL);
             let (now, all) = look(&maps);
-            stalls = if now > last { 0 } else { stalls + 1 };
-            (last, back) = (now, all);
+            stalls = if now > best { 0 } else { stalls + 1 };
+            (best, back) = (best.max(now), all);
         }
         let ms = t.elapsed().as_millis() as u64;
         zfile::ZEvents::add(&self.shared.z.raw_settles, 1);
         zfile::ZEvents::add(&self.shared.z.raw_settle_ms, ms);
         if self.z_trace {
             eprintln!(
-                "zrawsettle asked {} held_mb {:.1} of {:.1} ms {ms}",
+                "zrawsettle asked {} most_mb {:.1} of {:.1} ms {ms}",
                 maps.len(),
-                last as f64 / 1e6,
+                best as f64 / 1e6,
                 total as f64 / 1e6
             );
         }
