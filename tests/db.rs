@@ -20978,7 +20978,7 @@ fn a_set_that_moves_over_blocks_walked_short_is_built() {
         }
         let built = copied(&h).0 - was;
         assert!(
-            built >= SET / 2 && built <= 32 * (SET + 1) / 8,
+            (SET / 2..=32 * (SET + 1) / 8).contains(&built),
             "{from}: {built} built of a set of {SET}"
         );
     }
