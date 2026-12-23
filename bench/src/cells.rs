@@ -1327,6 +1327,8 @@ mod tests {
             ("supdb-nocache", &[100.0; 3], &[8.0; 3], &[2.0; 3]),
             ("supdb-nozpages", &[50.0; 3], &[1.0; 3], &[1.0; 3]),
             ("supdb-settle", &[900.0; 3], &[0.1; 3], &[2.0; 3]),
+            // Ahead of the default by less than a tenth: lost, and not listed.
+            ("supdb-noadvice", &[103.0; 3], &[4.0; 3], &[2.0; 3]),
             ("lmdb", &[900.0; 3], &[0.1; 3], &[1.0; 3]),
         ] {
             ms.push((arm, Durable, "read", "reads_per_s", 10_000, rate));

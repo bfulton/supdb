@@ -1014,6 +1014,40 @@ mod tests {
         assert!(opening(&by(5, 4, 5)).is_err());
     }
 
+    /// The default's own choices are counted against the arms that fix a
+    /// layout, a line each and the times alone, and one that fixes none has
+    /// no line and is in no best.
+    #[test]
+    fn a_choice_is_counted_against_the_layouts_held_fixed_alone() {
+        let mut ms = Vec::new();
+        for (arm, rate, bytes) in [
+            ("supdb", 50.0, 2.0),
+            ("supdb-nozpages", 100.0, 1.0),
+            ("supdb-settle", 900.0, 1.0),
+        ] {
+            ms.push((arm, Durable, "read", "reads_per_s", 10_000, rate));
+            ms.push((arm, Durable, "read", "reads_per_s", 30_000, 70.0));
+            ms.push((
+                arm,
+                Durable,
+                "load",
+                "bytes_on_disk_per_byte",
+                10_000,
+                bytes,
+            ));
+        }
+        let said = selection(&[row(&ms)]).unwrap();
+        assert!(
+            said.ends_with(
+                "|---|---|---|---|\n| No compressed copy of the records | 0 | 1 | 1 |\n\n\
+                 Against the best of these for each of 2 cells, chosen after the fact, the \
+                 default takes 1.50x the time at the median and 1.90x at the 90th percentile."
+            ),
+            "{said}"
+        );
+        assert!(selection(&[row(&ms[6..])]).is_err());
+    }
+
     /// One cell under two memory limits is two of the count and one of the
     /// different ones; an unpaired cell is in neither, and said.
     #[test]
