@@ -357,3 +357,17 @@ scan_at_probe::scans
 # The first lengths of a writer's ranges are walked in place of a tree looked
 # through twice, so a writer whose values change length reuses what it leaves.
 +shared_rmw_appended: supdb::db::MemTable::chunks_shared 0.64
+# A handle that scanned lets the lists of the state it scanned go at the end
+# of a read once the store has moved on: the move of a handle's note to a new
+# state is a function of its own, out of `Reader::sync_log`, which loses more.
++scan,scan_long: supdb::db::Reader::log_moved 0.165
++land: supdb::db::Reader::log_moved 0.0035
+# A partition's bounds hold the cuts of its own keys alone, found by their
+# place past the first: a subtraction a key, where each bounds had a word for
+# every unsealed key of the store.
++land: supdb::db::SnapBounds::cuts_of 0.39
++land: supdb::db::BuildCtx::snap_bounds 0.056
++land: supdb::db::BuildCtx::materialize 0.024
+# A block given back to a full pool takes the place of longer ones: the keeping
+# is one function for both ways in, which `BlockPool::give` had in it.
++land,merge: supdb::db::blocks::Held::give 0.0165
