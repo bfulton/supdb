@@ -1781,7 +1781,7 @@ mod merge_fences {
                     let lo = if a == 0 { Vec::new() } else { vec![b'k', a] };
                     asked.push((lo.clone(), None));
                     asked.extend(
-                        (a + 1..=2 * n as u8 + 1).map(|b| (lo.clone(), Some(vec![b'k', b]))),
+                        (a.max(1)..=2 * n as u8 + 1).map(|b| (lo.clone(), Some(vec![b'k', b]))),
                     );
                 }
                 for (lo, hi) in &asked {
