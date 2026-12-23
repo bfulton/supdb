@@ -2802,6 +2802,7 @@ impl Reader {
     /// read it: all of it for the writer, to the named commit on the
     /// upkeep thread, and of a shared table every write that returned
     /// before the call.
+    #[inline(always)]
     pub(super) fn log_end(&self) -> usize {
         self.mem().log_end(self.log_bound.get())
     }

@@ -1371,8 +1371,10 @@ impl Db {
         }
         // Above every key the store holds there is nothing to replace, and
         // a put is an append: with no tombstone to log, and into a run of
-        // ordered ingest where one is open or may open.
-        if key > self.max_key.as_slice() && self.opts.direct_puts && self.nothing_at(key) {
+        // ordered ingest where one is open or may open. A put that is not
+        // above is compared once: `max_key` only rises until this returns.
+        let above = key > self.max_key.as_slice();
+        if above && self.opts.direct_puts && self.nothing_at(key) {
             return self.append_pinned(key, value);
         }
         if self.mem().ordered && !self.leave_direct() {
@@ -1388,7 +1390,11 @@ impl Db {
         ) {
             return self.refuse_write(e);
         }
-        if key > self.max_key.as_slice() {
+        debug_assert!(
+            above || key <= self.max_key.as_slice(),
+            "the greatest key fell inside a put"
+        );
+        if above && key > self.max_key.as_slice() {
             self.max_key.clear();
             self.max_key.extend_from_slice(key);
         }
