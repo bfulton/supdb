@@ -670,6 +670,40 @@ pub(super) fn dir_verdict(names: &[String]) -> DirVerdict {
     }
 }
 
+/// The verdict on the directory `dir` of `names`: by the names
+/// (`dir_verdict`), and by the bytes where they are those the release
+/// v0.1.0 made ahead of its first slot, with no temp name to say so
+/// (`bare_create`).
+pub(super) fn dir_verdict_at(dir: &Path, names: &[String]) -> DirVerdict {
+    match dir_verdict(names) {
+        DirVerdict::Store if bare_create(dir, names).unwrap_or(false) => DirVerdict::Unfinished,
+        v => v,
+    }
+}
+
+/// Whether `dir` holds what a creation by the release v0.1.0 left that was
+/// killed before its first slot was written, and nothing a store ever wrote
+/// into: the first log file and its spare with no frame, the first run's
+/// file and the first slot empty, and a data file that ends at its head.
+/// Any byte past those is a store's, whose loss a creation over it would be.
+fn bare_create(dir: &Path, names: &[String]) -> Result<bool> {
+    for n in names {
+        let p = dir.join(n);
+        let bare = match n.as_str() {
+            StoreLock::NAME => true,
+            "wal-00000000" | "spare-00000000" => Wal::holds_nothing(&p)?,
+            onefile::NAME => vault::len(&p)? <= onefile::HEAD,
+            "direct-00000000.tmp" => vault::len(&p)? == 0,
+            n if n == MANIFEST_SLOTS[0] => vault::len(&p)? == 0,
+            _ => false,
+        };
+        if !bare {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// What a refusal says was found: the names, a few of them.
 pub(super) fn dir_found(names: &[String]) -> String {
     let shown: Vec<&str> = names.iter().take(8).map(String::as_str).collect();

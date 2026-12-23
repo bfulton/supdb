@@ -254,7 +254,7 @@ impl Db {
         // `LOCK` beside it would refuse (`ENOTEMPTY`), so the lock follows
         // the policy there and its go-ahead is read under the lock after.
         let names = vault::names(dir)?;
-        let first = dir_verdict(&names);
+        let first = dir_verdict_at(dir, &names);
         if matches!(first, DirVerdict::Store | DirVerdict::Other) {
             return Err(crate::Error::from(create_refused(dir, &names, &first)));
         }
@@ -267,7 +267,7 @@ impl Db {
         let go_ahead = |dir: &Path| -> Result<StoreLock> {
             let held = StoreLock::take(dir)?;
             let names = vault::names(dir)?;
-            match dir_verdict(&names) {
+            match dir_verdict_at(dir, &names) {
                 DirVerdict::Empty => {}
                 DirVerdict::Unfinished => {
                     for n in names.iter().filter(|n| *n != StoreLock::NAME) {
@@ -1024,12 +1024,12 @@ impl Db {
         let Ok(names) = vault::names(dir) else {
             return Ok(None);
         };
-        match dir_verdict(&names) {
+        match dir_verdict_at(dir, &names) {
             DirVerdict::Store => Ok(None),
             DirVerdict::Unfinished => {
                 let lock = StoreLock::take(dir)?;
                 let names = vault::names(dir)?;
-                match dir_verdict(&names) {
+                match dir_verdict_at(dir, &names) {
                     DirVerdict::Store => Ok(Some(lock)),
                     v => Err(no_store(dir, &names, &v)),
                 }

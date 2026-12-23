@@ -23146,3 +23146,71 @@ fn a_creation_that_may_not_ask_what_is_there_is_refused() {
     drop(Db::create(&d, base()).unwrap());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// What a creation by the release v0.1.0 left that was killed ahead of its
+/// first slot, which made no temp name to say so: no store to an open, and
+/// taken by a creation. With a byte of a store's in any of its files it is
+/// a store, refused by the creation and left as found.
+#[test]
+fn a_creation_v010_never_finished_is_no_store() {
+    for one_file in [false, true] {
+        let opts = Options { one_file, ..base() };
+        let d = scratch(&format!("dur-bare-create-{one_file}"));
+        Db::create(&d, opts.clone()).unwrap().crash();
+        for n in ["manifest", "manifest.alt"] {
+            std::fs::remove_file(d.join(n)).unwrap();
+        }
+        let made: Vec<String> = common::store_names(&d);
+        assert!(made.contains(&"wal-00000000".to_string()), "{made:?}");
+        assert_eq!(made.contains(&"store.one".to_string()), one_file);
+        let state = |what: &str| {
+            let c = scratch(&format!("dur-bare-{one_file}-{what}"));
+            std::fs::create_dir_all(&c).unwrap();
+            for n in &made {
+                std::fs::copy(d.join(n), c.join(n)).unwrap();
+            }
+            c
+        };
+        for what in ["log", "slot", "prewritten", "no-log"] {
+            let c = state(what);
+            let log = c.join("wal-00000000");
+            match what {
+                "slot" => std::fs::write(c.join("manifest"), []).unwrap(),
+                "prewritten" => {
+                    let mut b = std::fs::read(&log).unwrap();
+                    b.resize(1 << 18, 0);
+                    std::fs::write(&log, b).unwrap();
+                }
+                "no-log" => std::fs::write(&log, []).unwrap(),
+                _ => {}
+            }
+            let e = Db::open(&c, opts.clone()).err().expect(what);
+            assert_eq!(e.kind(), supdb::ErrorKind::NoStore, "{what}: {e}");
+            let mut db = Db::create(&c, opts.clone()).expect(what);
+            db.put(b"k", b"v");
+            db.commit().unwrap();
+            db.close().unwrap();
+            let db = Db::open(&c, opts.clone()).unwrap();
+            assert_eq!(read_vec(&db, b"k"), [b"v".to_vec()], "{what}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&c);
+        }
+        let files = [
+            "wal-00000000",
+            "direct-00000000.tmp",
+            "manifest",
+            "store.one",
+        ];
+        for n in files.into_iter().filter(|n| one_file || *n != "store.one") {
+            let c = state(&format!("held-{n}"));
+            let mut b = std::fs::read(c.join(n)).unwrap_or_default();
+            b.push(1);
+            std::fs::write(c.join(n), &b).unwrap();
+            let e = Db::create(&c, opts.clone()).err().expect(n);
+            assert!(e.to_string().contains("holds a store"), "{n}: {e}");
+            assert_eq!(std::fs::read(c.join(n)).unwrap(), b, "{n}: left");
+            let _ = std::fs::remove_dir_all(&c);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -1290,6 +1290,32 @@ impl Wal {
         Ok(())
     }
 
+    /// Whether the first log file, or its spare, at `path` holds no frame
+    /// and no word of one: nothing, or zeroes, or a header whose page names
+    /// no durable sequence with zeroes behind it. A header that does not
+    /// check out is a file something was lost from.
+    pub(super) fn holds_nothing(path: &Path) -> Result<bool> {
+        let mut f = vault::open(path)?;
+        let zero = |b: &[u8]| b.iter().all(|&b| b == 0);
+        let mut head = Vec::new();
+        (&mut f)
+            .take(8 + WAL_PAGE_HEAD as u64)
+            .read_to_end(&mut head)?;
+        let fresh = head.starts_with(WAL_HEAD)
+            && wal_page_durable(head.get(8..).unwrap_or_default(), 0, 0) == Some(0);
+        if !fresh && !zero(&head) {
+            return Ok(false);
+        }
+        let mut b = vec![0u8; 1 << 16];
+        loop {
+            match f.read(&mut b)? {
+                0 => return Ok(true),
+                n if zero(&b[..n]) => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+
     /// Take a retired file as the new WAL: write a fresh header over its
     /// old one and rename it into place, in that order, so that a process
     /// that dies between the two leaves no log file under a header of
