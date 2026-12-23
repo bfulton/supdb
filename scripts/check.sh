@@ -1,11 +1,12 @@
 #!/bin/sh
 # Everything this project checks, in one place.
 #
-#   sh scripts/check.sh          # all of it, as a contributor runs before pushing
+#   sh scripts/check.sh          # the default groups, which main runs after a merge
 #   sh scripts/check.sh lint     # one group
 #   sh scripts/check.sh test wasm
 #
-#   sh scripts/check.sh dev      # a tier: the edit loop
+#   sh scripts/check.sh dev      # a tier: the edit loop; perf in it on Linux on
+#                                # x86-64 alone, and elsewhere named as left out
 #   sh scripts/check.sh ci       # a tier: what gates a merge
 #   sh scripts/check.sh ci lint  # some of a tier's groups, under its time limit
 #   sh scripts/check.sh main     # a tier: what main runs after a merge
@@ -348,7 +349,19 @@ tier() { # name minutes its-groups [group...]
   exec python3 scripts/tier.py "$name" "$limit" "$@"
 }
 case "${1:-}" in
-  dev) shift && tier dev 0 "$DEV" "$@" ;;
+  dev)
+    shift
+    # perf times two builds on Linux on x86-64 alone (bench/scripts/duet.sh):
+    # elsewhere the tier is the rest, and its verdict says what it left out.
+    if [ $# -eq 0 ] && [ "$(uname -sm)" != "Linux x86_64" ]; then
+      SUPDB_TIER_LEFT="perf, which runs on Linux on x86-64 alone and is left to the request's ci"
+      export SUPDB_TIER_LEFT
+      for g in $DEV; do
+        case "$g" in perf=*) ;; *) set -- "$@" "$g" ;; esac
+      done
+    fi
+    tier dev 0 "$DEV" "$@"
+    ;;
   ci) shift && if [ $# -gt 0 ]; then tier ci 20 "$CI" "$@"; else tier ci 0 "$CI"; fi ;;
   main) shift && tier main 0 "$MAIN" "$@" ;;
 esac

@@ -6101,6 +6101,43 @@ fn a_duet_of_an_engine_that_did_not_move_is_green_on_any_machine() {
     std::fs::remove_dir_all(&at).expect("removed");
 }
 
+/// The edit loop on a machine perf cannot time on runs the rest of its tier
+/// and names what it left out; asked for by name, perf is run and says so.
+#[test]
+fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
+    let at = common::scratch("dev");
+    for d in ["bin", "scripts"] {
+        std::fs::create_dir_all(at.join(d)).expect("made");
+    }
+    let check = std::fs::read_to_string(root().join("scripts/check.sh")).expect("check.sh");
+    std::fs::write(at.join("scripts/check.sh"), check).expect("written");
+    let tier = "import os, sys\nprint(*sys.argv[1:], '|', os.environ.get('SUPDB_TIER_LEFT'))\n";
+    std::fs::write(at.join("scripts/tier.py"), tier).expect("written");
+    let run = |machine: &str, asked: &str| {
+        let sh = format!(
+            "printf '#!/bin/sh\\necho {machine}\\n' > bin/uname && chmod +x bin/uname && \
+             PATH=\"$PWD/bin:$PATH\" sh scripts/check.sh dev {asked}"
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &sh])
+            .current_dir(&at)
+            .env_remove("SUPDB_TIER_LEFT")
+            .output()
+            .expect("a shell");
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    for elsewhere in ["Darwin arm64", "Darwin x86_64", "Linux aarch64"] {
+        let said = run(elsewhere, "");
+        assert!(
+            said.starts_with("dev 0 unit | perf, which runs on"),
+            "{said}"
+        );
+    }
+    assert_eq!(run("Linux x86_64", ""), "dev 0 unit perf=5m | None\n");
+    assert_eq!(run("Darwin arm64", "perf"), "dev 15 perf=5m | None\n");
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
 /// Every cargo line of the coverage run takes the cipher, without which the
 /// cipher's tests are no tests, and its ranges of the fuzz are the test
 /// group's.
