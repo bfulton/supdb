@@ -153,6 +153,16 @@ has a second layout, so Linux's default of 65,530 a process
 a `close` answers an error, and nothing committed is lost. Raise the setting,
 or the partitions' size, before that.
 
+Of the filesystem it is on, a store asks:
+
+- a rename within a directory that is atomic, and replaces the file of that name;
+- `flock` on a file, and under a cipher on the directory, seen by every process
+  that can open the store;
+- files that can be mapped, shared, for reading;
+- `fdatasync` of a file and `fsync` of a directory that return once the device
+  holds what they cover. Every promise under *Commits* rests on these two, and
+  a network filesystem's often do not mean it.
+
 ## Errors
 
 Every call answers with `supdb::Error`, whose `kind()` is what a program
