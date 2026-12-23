@@ -463,10 +463,10 @@ fn a_link_refused_for_good_is_told_from_one_that_failed() {
     for (codes, want) in [(&never[..], true), (&failed[..], false)] {
         for &c in codes {
             let e = std::io::Error::from_raw_os_error(c);
-            assert_eq!(vault::takes_no_link(&e), want, "{e}");
+            assert_eq!(takes_no_link(&e), want, "{e}");
         }
     }
-    assert!(!vault::takes_no_link(&err("no system call's")));
+    assert!(!takes_no_link(&err("no system call's")));
 }
 
 /// A store on a filesystem that takes no link: every range that a
