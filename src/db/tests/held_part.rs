@@ -338,6 +338,65 @@ fn a_turn_whose_write_fails_leaves_no_file_to_finish() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A turn joins the helper: a sync of the helper's that failed before it is
+/// the turn's answer and the finish's, and past a turn a helper runs again
+/// and hashes the section that starts anew.
+#[test]
+fn a_turn_hears_the_helper_and_starts_another() {
+    let dir = fresh("held-part-helper");
+    let rows = rows(4000, |i| vec![if i < 1500 { 200 } else { 1024 }]);
+    for (ahead, fails) in [(0, false), (32 << 10, false), (32 << 10, true)] {
+        let what = format!("a sync ahead of {ahead}, failing: {fails}");
+        let failed = std::sync::Arc::new(AtomicU64::new(0));
+        let o = SegmentOptions {
+            sync_ahead: ahead,
+            fail_helper_syncs: fails.then(|| failed.clone()),
+            ..small()
+        };
+        let path = dir.join("seg.sup");
+        let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
+        let (inline, blocks) = (rows[..1500].to_vec(), rows[1500..].to_vec());
+        write(&mut w, &inline).unwrap();
+        assert_eq!(
+            w.0.out.helper.is_some(),
+            ahead > 0,
+            "{what}: premise: the helper"
+        );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while fails && failed.load(AtomicOrdering::Acquire) == 0 {
+            assert!(
+                std::time::Instant::now() < end,
+                "{what}: premise: a sync failed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut turned = Ok(());
+        for r in blocks.chunks(1) {
+            turned = write(&mut w, &r.to_vec());
+            if turned.is_err() || w.0.mode == Some(Layout::RecordsHeld) {
+                break;
+            }
+        }
+        if fails {
+            assert!(turned.is_err(), "{what}: the turn lost the failure");
+            // No later sync says so again: the failure was told once.
+            w.0.out.fail_helper = None;
+            assert!(w.finish().is_err(), "{what}: the file finished");
+            continue;
+        }
+        turned.unwrap();
+        assert!(
+            w.0.turns == 1 && w.0.out.section.is_none() && w.0.out.helper.is_some() == (ahead > 0),
+            "{what}: past the turn"
+        );
+        let n = w.0.rec_offs.len();
+        write(&mut w, &rows[n..].to_vec()).unwrap();
+        w.finish().unwrap();
+        read_by_all(&path, &rows, &what);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store's seals and merges hold the smaller part too, whatever its keys
 /// hold: eight values each of an append at a time, which no input of the
 /// first merges has a block for; one value of a kilobyte; and a key of

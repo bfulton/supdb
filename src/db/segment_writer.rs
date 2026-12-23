@@ -705,11 +705,14 @@ impl AlignedWriter {
     /// the bytes from `at` that were still in the buffer, and where the
     /// file ended. What the file holds from `at` to there stays readable
     /// until a write reaches it (`SegmentWriter::hold_records`). The section
-    /// started, and what was hashed of it, are forgotten, and the helper is
-    /// joined, its failure the answer; one is started again where the file
-    /// calls for it.
+    /// started is forgotten, and the helper is joined, its failure the
+    /// answer; one is started again where the file calls for it
+    /// (`landed`), as it does at once where there was one, more bytes
+    /// taking the place of those taken back.
     pub(super) fn take_back(&mut self, at: u64) -> std::io::Result<(Vec<u8>, u64)> {
         debug_assert!(self.stream_src.is_none(), "a table's stream stays put");
+        // The writer syncs the file itself as blocks stream, and at its end.
+        debug_assert!(self.synced <= at, "what is written over was synced");
         if let Some(h) = self.helper.take() {
             h.finish()?;
         }
@@ -718,10 +721,7 @@ impl AlignedWriter {
         let tail = self.buf[keep..].to_vec();
         self.buf.truncate(keep);
         self.written = ended.min(at);
-        self.synced = self.synced.min(at);
         self.section = None;
-        self.own_row.clear();
-        self.own_on = true;
         Ok((tail, ended))
     }
 
@@ -3234,7 +3234,8 @@ impl SegmentWriter {
     }
 
     /// The held records streamed: the section starts here, and the
-    /// records after them go into it as they come.
+    /// records after them go into it as they come. A write that fails
+    /// leaves `pos` apart from the file, which the finish refuses.
     #[cold]
     #[inline(never)]
     fn stream_records(&mut self) -> Result<()> {
@@ -3258,10 +3259,7 @@ impl SegmentWriter {
     fn hold_record(&mut self) -> Result<()> {
         if self.held_recs.len() > self.blocks_len.max(self.held_least()) {
             self.turns += 1;
-            if let Err(e) = self.stream_records() {
-                self.out.fault |= RUN_ATTN_SHORT;
-                return Err(e);
-            }
+            self.stream_records()?;
             return self.out.write_all(&self.rec_buf);
         }
         self.held_recs.extend_from_slice(&self.rec_buf);
