@@ -18,7 +18,11 @@ pub enum Isolation {
     /// the writer commits, seals or merges after, until `Reader::release`.
     Snapshot,
     /// Each read sees the writer's staged batch too: what the store's own
-    /// reads see, the read-your-writes contract `Db::read_all` set.
+    /// reads see, the read-your-writes contract `Db::read_all` set. Each
+    /// read and each scan sees the batch as far as it had come when the
+    /// read began, however long it is and whatever is staged meanwhile. A
+    /// read made inside another's callback is of what that one is of, as
+    /// under any isolation.
     Dirty,
 }
 
@@ -108,30 +112,26 @@ pub struct Reader {
     /// `set_isolation` in a read's callback or while a cursor stands):
     /// the isolation and the state, bounds and watermark taken at the
     /// call. The operation in progress goes on under what it took; an
-    /// operation begun inside it reads under this (`enter_moved`), and the
+    /// operation begun inside it reads under this (`enter_marked`), and the
     /// outermost operation's end makes it the handle's (`leave_marked`).
     /// `depth` carries `MOVED` while one is here.
     pub(super) moved: std::cell::Cell<Option<View>>,
     /// What each operation that began under `moved` put aside to read
-    /// under it: the depth it began at and what the handle read under
-    /// there, taken back at its end.
+    /// under it: the calls in progress where it began (`cursors`) and what
+    /// the handle read under there, taken back at its end, whether that is
+    /// a nested one's or the handle's last (`leave_marked`).
     pub(super) moved_under: std::cell::RefCell<Vec<(u32, View)>>,
-    /// In a store under a cipher, the operations in progress that began
-    /// while this handle's slot said it held nothing of the store's files
-    /// -- a cursor of the handle's at rest between two pages
-    /// (`Cursor::rest`) -- by the depth each stands at: each said the
-    /// slot holds from its start (`break_rest`) and says it holds nothing
-    /// again at its end (`leave_marked`). `depth` carries `RESTED` while
-    /// one is here.
-    pub(super) rests_broken: std::cell::RefCell<Vec<u32>>,
     /// The cursors of this handle that stand (`Reader::cursor`), each one
     /// of the operations `depth` counts. A cursor holds its copies and
     /// nothing else between two calls, and ends when its caller lets it,
     /// in any order with the operations begun while it stood; the others
     /// are calls, which end in the order they began. So what an operation
-    /// puts aside at its start for its end (`moved_under`,
-    /// `rests_broken`) is kept by the calls in progress, `depth` less
-    /// this (`calls`), which no cursor's making or ending moves.
+    /// puts aside at its start for its end (`moved_under`) is kept by the
+    /// calls in progress, `depth` less this, which no cursor's making or
+    /// ending moves; and in a store under a cipher what the handle's slot
+    /// says while cursors stand follows from them alone: it holds while a
+    /// call is in progress or a cursor walks its next page, and nothing
+    /// otherwise (`RESTED`).
     pub(super) cursors: std::cell::Cell<u32>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
@@ -654,6 +654,9 @@ pub(super) struct FormsState {
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
     pub(super) scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    /// Where a walk that stopped at its bytes goes on from
+    /// (`Reader::scan_merged` under `STOPS`), until its caller takes it.
+    pub(super) stopped: std::cell::Cell<Option<Vec<u8>>>,
     /// The unsealed keys for a scan made from inside a scan's callback
     /// (`Reader::scan_nested`), with the state's generation, its live
     /// table and the entries of it the snapshot covers: an order of the
@@ -976,6 +979,7 @@ impl FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            stopped: std::cell::Cell::new(None),
             nested_keys: std::cell::RefCell::new(None),
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
@@ -1434,7 +1438,7 @@ impl StoreLock {
     ///
     /// A lock is the lock of the file its name names once it is held: a
     /// refused creation unlinks the `LOCK` it made while it holds it
-    /// (`give_back`), and a taker that opened the file before the unlink
+    /// (`unlink`), and a taker that opened the file before the unlink
     /// and took its `flock` after holds a file no name reaches, beside a
     /// third taker's new `LOCK` -- two opens of one store at once. So the
     /// file held is held to the name's, and taken again where it is not.
@@ -1467,7 +1471,9 @@ impl StoreLock {
                     dir.display()
                 ),
             ),
-            std::fs::TryLockError::Error(e) => e,
+            std::fs::TryLockError::Error(e) => {
+                vault::wanted(e, "a lock on its `LOCK` file (flock)")
+            }
         }
     }
 
@@ -1482,10 +1488,10 @@ impl StoreLock {
         })
     }
 
-    /// The `LOCK` a refused creation made, unlinked while it is still held
-    /// and then given up: a taker waiting to lock the unlinked file finds
-    /// it is no longer the name's and takes the name's (`take`).
-    pub(super) fn give_back(self, dir: &Path) -> Result<()> {
+    /// The `LOCK` a refused creation made, unlinked while it is still held:
+    /// a taker waiting to lock the unlinked file finds it is no longer the
+    /// name's and takes the name's (`take`).
+    pub(super) fn unlink(&self, dir: &Path) -> Result<()> {
         vault::remove_file(dir.join(StoreLock::NAME))
     }
 
@@ -1531,7 +1537,7 @@ mod store_lock_tests {
     }
 
     /// A taker that opened `LOCK` before a refused creation unlinked it
-    /// (`give_back`) and took its `flock` after holds a file no name
+    /// (`unlink`) and took its `flock` after holds a file no name
     /// reaches: it takes the name's file instead, and a third taker is
     /// refused, as one open of a store refuses another.
     #[test]
@@ -1566,7 +1572,8 @@ mod store_lock_tests {
         at_seam.recv().unwrap();
         // A: the lock of a creation that is refused, given back.
         let a = StoreLock::take(&dir).unwrap();
-        a.give_back(&dir).unwrap();
+        a.unlink(&dir).unwrap();
+        drop(a);
         assert!(
             !dir.join(StoreLock::NAME).exists(),
             "the premise: the name unlinked"
@@ -1589,6 +1596,31 @@ mod store_lock_tests {
         assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
         drop(b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused creation's put back leaves the directory it made where a
+    /// name stands in it, which another creation has made since, and
+    /// answers the refusal alone; an empty one it removes.
+    #[test]
+    fn a_put_back_leaves_a_directory_another_creation_is_in() {
+        use crate::db::{put_back, Found};
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lock-another-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = Found {
+            dir: false,
+            lock: false,
+        };
+        let another = StoreLock::take(&dir).unwrap();
+        let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert!(super::vault::is_at(&another.file, dir.join(StoreLock::NAME)).unwrap());
+        another.unlink(&dir).unwrap();
+        drop(another);
+        let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert!(!dir.exists(), "an empty directory the creation made");
     }
 
     /// A forked child that drops its copy of the lock leaves it its
@@ -1669,15 +1701,11 @@ pub(super) enum Hand {
 /// call of `next_value` or the cursor's drop, whichever comes first. A caller
 /// who keeps one copies it.
 ///
-/// Between pages the cursor holds nothing of the store's files, only its
-/// copies, and says so to a store under a cipher (`Slot::page`), so a
-/// cursor left standing keeps its state but none of the cache.
+/// Between pages, and at its last, the cursor holds nothing of the store's
+/// files, only its copies. In a store under a cipher a handle with nothing
+/// but cursors in progress says so (`Slot::page`), so a cursor left
+/// standing keeps its state but none of the cache.
 pub struct Cursor<'a> {
-    /// The rest between two pages (`Reader::unlend`): the handle's slot
-    /// says it holds nothing of a file until the next page, since the
-    /// cursor holds only its copies. First, so that a drop ends it before
-    /// the read.
-    pub(super) rest: Option<Unlent>,
     pub(super) r: &'a Reader,
     /// What the handle read under at the cursor's making: the isolation,
     /// state, bounds and watermark every page is walked under, where the
@@ -1775,6 +1803,12 @@ impl Cursor<'_> {
     pub fn next_value(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.at == self.bufs.items.len() {
             self.fill()?;
+            // A page with nothing in it: under a cipher one that passed
+            // deleted keys alone, and otherwise the walk's end, found after
+            // a whole page. The read is ended before `None` is answered.
+            while self.bufs.items.is_empty() && self.entered.is_some() {
+                self.fill()?;
+            }
             if self.at == self.bufs.items.len() {
                 return Ok(None);
             }
@@ -1797,7 +1831,8 @@ impl Cursor<'_> {
     }
 
     /// The next page, walked in the cursor's state: at most `SCAN_REST`
-    /// keys, as a long scan under a cipher walks between its rests, and no
+    /// keys, and under a cipher no more than a long scan walks between its
+    /// rests (`Reader::scan_walk`), wherever the cursor was made; and no
     /// key more once those copied come to the buffer a thread keeps
     /// (`CURSOR_BUFS_KEPT`), so a page holds that and one key's values at
     /// the most, whatever they come to. The walk hands over what it was
@@ -1814,15 +1849,10 @@ impl Cursor<'_> {
             return self.end(Ok(()));
         };
         let r = self.r;
-        // What the page is read from is held from here: by the end of this
-        // cursor's own rest, or, where the handle's slot says it holds
-        // nothing for another cursor's, said so for this walk and given
-        // back after it.
-        let rested = self.rest.take().is_some();
-        let borrowed = !rested && r.lent_nothing();
-        if borrowed {
-            r.shared.readers.page_back_at(r.own());
-        }
+        // What the page is read from is held for the length of the walk, a
+        // call in progress as a read is.
+        let paged = cfg!(feature = "cipher") && attn_paged(r.attn.get());
+        let held = paged.then(|| PageHold::of(r));
         // Under what the cursor took at its making, where the handle has
         // been moved since.
         let moved = (r.depth.get() & MOVED != 0).then(|| {
@@ -1842,7 +1872,7 @@ impl Cursor<'_> {
         // The first key past a full page, where the next one starts.
         let mut over: Option<Vec<u8>> = None;
         let span = self.walked.saturating_add(want);
-        let walked = r.scan_body(&from, want, span, |k, v| {
+        let see = |k: &[u8], v: &[u8]| {
             let (at, n) = (buf.len(), k.len() + v.len());
             if at >= CURSOR_BUFS_KEPT {
                 if over.is_some() {
@@ -1871,16 +1901,22 @@ impl Cursor<'_> {
                 key: k.len() as u32,
                 value: v.len() as u32,
             });
-        });
+        };
+        let walked = match paged {
+            #[cfg(feature = "cipher")]
+            true => r.scan_walk(&from, (want, self.left), span, see),
+            _ => r
+                .scan_body::<_, false>(&from, want, span, see)
+                .map(|n| (n, None)),
+        };
         if let Some(was) = moved {
             r.set_view(was);
         }
-        let n = match walked {
-            Ok(n) => n,
+        // What the walk was lent is copied: the slot holds nothing again.
+        drop(held);
+        let (n, on) = match walked {
+            Ok(walked) => walked,
             Err(e) => {
-                if borrowed {
-                    r.shared.readers.page_idle_at(r.own());
-                }
                 self.bufs.items.clear();
                 return self.end(Err(e));
             }
@@ -1893,30 +1929,29 @@ impl Cursor<'_> {
             Some(_) => self.bufs.keys(),
         };
         self.left -= kept;
-        if over.is_some() || self.page < SCAN_REST {
+        // A walk under a cipher may have passed keys that hold nothing and
+        // no other, which say nothing of what a key takes.
+        if kept > 0 && (over.is_some() || self.page < SCAN_REST) {
             self.page = page_of(self.bufs.buf.len(), kept);
         }
-        if n < want && over.is_none() || self.left == 0 {
-            if borrowed {
-                r.shared.readers.page_idle_at(r.own());
-            }
+        let ended = if paged { on.is_none() } else { n < want };
+        if ended && over.is_none() || self.left == 0 {
             return Ok(());
         }
-        // The key the page had no room for, or the least above its last:
-        // the last with a zero after it.
-        self.next = Some(over.unwrap_or_else(|| {
-            let last = self.bufs.items.last().expect("a page of keys");
-            let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
-            next.push(0);
-            next
-        }));
-        // A rest, where nothing but cursors is in progress on the handle
-        // (`Reader::only_cursors`).
-        if r.only_cursors() {
-            self.rest = Some(r.unlend());
-        } else if borrowed {
-            r.shared.readers.page_idle_at(r.own());
-        }
+        // The key the page had no room for; or where a walk under a cipher
+        // says the next begins, since it may have passed keys that hold
+        // nothing; or the least above the page's last: the last with a zero
+        // after it.
+        let next = match (over.or(on), self.bufs.items.last()) {
+            (Some(next), _) => next,
+            (None, Some(last)) => {
+                let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
+                next.push(0);
+                next
+            }
+            (None, None) => return self.end(Err(page_of_no_values())),
+        };
+        self.next = Some(next);
         Ok(())
     }
 
@@ -1952,12 +1987,46 @@ impl Cursor<'_> {
     }
 }
 
+/// A cursor's walk of a page in a store under a cipher: a call in progress
+/// for its length, and no cursor that stands (`Reader::cursors`), so that a
+/// look inside it rests where nothing else is in progress
+/// (`Reader::outermost`) and not inside a read's callback. The slot holds
+/// meanwhile, where it said it holds nothing (`Slot::page`), however the
+/// walk ends.
+pub(super) struct PageHold<'a> {
+    r: &'a Reader,
+    alone: bool,
+}
+
+impl<'a> PageHold<'a> {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn of(r: &'a Reader) -> PageHold<'a> {
+        let alone = r.depth.get() & RESTED != 0 && r.only_cursors();
+        if alone {
+            r.shared.readers.page_back_at(r.own());
+        }
+        r.cursors.set(r.cursors.get() - 1);
+        PageHold { r, alone }
+    }
+}
+
+impl Drop for PageHold<'_> {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        self.r.cursors.set(self.r.cursors.get() + 1);
+        if self.alone {
+            self.r.shared.readers.page_idle_at(self.r.own());
+        }
+    }
+}
+
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
         // A cursor dropped before its end: counted out before the guard's
-        // drop ends its read (`Cursor::end`), with its rest ended first.
+        // drop ends its read (`Cursor::end`).
         if self.entered.is_some() {
-            self.rest = None;
             self.r.cursors.set(self.r.cursors.get() - 1);
         }
         CursorBufs::give(std::mem::take(&mut self.bufs));
@@ -2024,8 +2093,17 @@ impl<'a> Entered<'a> {
 
 /// How much deeper than a read one of the writer's own operations stands
 /// in `Reader::depth` (`Reader::enter_writer`): above any depth reads
-/// nested in callbacks reach.
-pub(super) const WRITER_OP: u32 = 1 << 16;
+/// nested in callbacks and cursors left standing reach (`CURSORS_MOST`),
+/// and as far under the marks (`MARKS`) as thirty-one of them nested, a
+/// carry into a mark being read as one: a commit that seals is two deep.
+pub(super) const WRITER_OP: u32 = 1 << 24;
+
+/// The depth past which a handle is given no further cursor: cursors take
+/// no stack, and one forgotten takes nothing at all, so their number has no
+/// other bound under `WRITER_OP`. Under every mark, so that a cursor's
+/// making asks for a mark and for this in one compare
+/// (`Reader::cursor_made`).
+pub(super) const CURSORS_MOST: u32 = 1 << 23;
 
 /// The bit `Reader::depth` carries while the handle's caller has moved
 /// what its reads see from inside one of its operations
@@ -2036,10 +2114,10 @@ pub(super) const WRITER_OP: u32 = 1 << 16;
 /// nothing.
 pub(super) const MOVED: u32 = 1 << 30;
 
-/// The bit `Reader::depth` carries while an operation is in progress that
-/// began inside a cursor's rest, in a store under a cipher
-/// (`Reader::rests_broken`): as `MOVED`, so that the operation's end,
-/// however it is reached, finds the rest to give back.
+/// The bit `Reader::depth` carries while a cursor of the handle's stands,
+/// in a store under a cipher: as `MOVED`, so that every operation's start
+/// and end, however it is reached, finds what the slot is to say
+/// (`Reader::enter_marked`, `Reader::leave_marked`).
 pub(super) const RESTED: u32 = 1 << 29;
 
 /// The bits `Reader::depth` carries beside the depth.
@@ -2154,6 +2232,10 @@ impl Drop for Reader {
             // clears (`zfootprint_track`).
             self.own().zcpages.store(0, AtomicOrdering::Relaxed);
             self.shared.readers.release(slot);
+        }
+        // Behind the slot, which the evictor may be waiting for.
+        if let (true, Some(p)) = (self.counted, self.shared.pager.as_ref()) {
+            p.leave();
         }
     }
 }

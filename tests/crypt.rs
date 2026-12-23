@@ -165,6 +165,63 @@ fn an_encrypted_segment_answers_as_the_plain_one_does() {
     }
 }
 
+/// The cipher, counting the chunks it decrypts.
+struct Counting(Gcm, std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl crypt::Aead for Counting {
+    fn encrypt(&self, nonce: &[u8; crypt::NONCE], aad: &[u8], buf: &mut [u8]) -> [u8; crypt::TAG] {
+        self.0.encrypt(nonce, aad, buf)
+    }
+    fn decrypt(
+        &self,
+        nonce: &[u8; crypt::NONCE],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; crypt::TAG],
+    ) -> bool {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.decrypt(nonce, aad, buf, tag)
+    }
+}
+
+/// A bound below the key section is the values': the open copies the
+/// section and keeps none of it, and a value read again is decrypted once.
+#[test]
+fn a_bound_below_the_key_section_is_left_to_the_values() {
+    let dir = common::scratch("below");
+    let path = dir.join("segment.supdb");
+    let want = build(&path, 20_000, false);
+    let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
+    let plain = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap();
+    let keep_bytes = 64 << 10;
+    assert!(plain.index_bytes() as u64 > 4 * keep_bytes, "the premise");
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let e = Encrypted::open_with(
+        unsafe { MmapBytes::open(&enc) }.unwrap(),
+        Counting(Gcm::new(&KEY), count.clone()),
+        &ReadOptions { keep_bytes },
+    )
+    .unwrap();
+    let blob = Blob::open(e).unwrap();
+    assert!(
+        blob.source().kept_bytes() <= 3 * 4080,
+        "the open's few chunks"
+    );
+    // A key of forty values, its run in a block.
+    let (key, vals) = &want[6];
+    let read = || {
+        let before = count.load(std::sync::atomic::Ordering::Relaxed);
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        blob.read_all(key, vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        assert_eq!(&got, vals);
+        count.load(std::sync::atomic::Ordering::Relaxed) - before
+    };
+    assert!(read() > 0, "the first read decrypts");
+    assert_eq!(read(), 0, "the second has it kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_sparse_reader_walks_an_encrypted_dictionary() {
     let dir = common::scratch("sparse");

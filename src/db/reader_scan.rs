@@ -314,6 +314,7 @@ impl Reader {
                         None => None,
                     };
                 if canon.is_none() && table.slots[b].is_none() {
+                    self.snap_ahead(pr, table, seg, unsealed)?;
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
                 if bookkeep && canon.is_none() {
@@ -542,6 +543,7 @@ impl Reader {
                                 && (!canonical
                                     || st.forms[pi][next].load(AtomicOrdering::Acquire).is_null())
                             {
+                                self.snap_ahead(pr, table, seg, unsealed)?;
                                 self.build_slot(&ctx, src, None, table, pi, next, unsealed)?;
                             }
                             if !clean_at(table, next) {
@@ -1940,7 +1942,12 @@ impl Reader {
     /// newest -- the partition, level 0 oldest first, the frozen memtables
     /// oldest first, the live one -- and a tombstone in the newest source
     /// that holds the key cuts everything older, as in `read_all`.
-    pub(super) fn scan_merged<F: FnMut(&[u8], &[u8])>(
+    ///
+    /// Under `STOPS`, which a walk of a store under a cipher asks for, it
+    /// ends at a key as well once it has passed `SCAN_REST_BYTES` of
+    /// records, a deleted key's among them, and leaves the least key above
+    /// the last it passed where the walk goes on (`FormsState::stopped`).
+    pub(super) fn scan_merged<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
         limit: usize,
@@ -2009,6 +2016,10 @@ impl Reader {
         let mut scratch: Vec<usize> = Vec::new();
         let mut seen = 0usize;
         let mut padv = false;
+        // Under `STOPS`: the bytes passed, and what a record that handed
+        // over nothing may have held in line beside its key.
+        let mut passed = 0u64;
+        let unseen = self.opts.inline_bytes as u64;
         while seen < limit {
             if padv {
                 padv = false;
@@ -2099,9 +2110,16 @@ impl Reader {
             let mut answered = false;
             let mut emit = |v: &[u8]| {
                 answered = true;
+                if STOPS {
+                    passed += v.len() as u64;
+                }
                 f(key, v)
             };
+            let mut over = 0u64;
             if pkey == Some(key) {
+                if STOPS {
+                    over += 1;
+                }
                 if start == 0 {
                     if let Some(w) = pw.as_ref() {
                         w.values(&mut emit)?;
@@ -2111,6 +2129,9 @@ impl Reader {
             }
             for (j, c) in l0.iter_mut().enumerate() {
                 if c.key == Some(key) {
+                    if STOPS {
+                        over += 1;
+                    }
                     if j + 1 >= start {
                         c.seg.raw().values_at(c.rank, &mut emit).map_err(|e| {
                             vault::context(std::io::Error::from(e), "segment scan read")
@@ -2139,6 +2160,16 @@ impl Reader {
             }
             if answered {
                 seen += 1;
+            }
+            if STOPS {
+                passed += over * (key.len() as u64 + unseen);
+                if passed >= SCAN_REST_BYTES || seen == limit {
+                    let mut on = Vec::with_capacity(key.len() + 1);
+                    on.extend_from_slice(key);
+                    on.push(0);
+                    self.fs().stopped.set(Some(on));
+                    break;
+                }
             }
         }
         self.pwalk_close(pw.take());
@@ -2289,6 +2320,16 @@ impl Reader {
         (self.segs().len() - self.l0_len(), self.l0_len())
     }
 
+    /// A test's: the joins of a seal's thread begun (`Maint::land_front`),
+    /// from any handle, so a thread other than the writer's knows a flush is
+    /// at the seal a hold keeps from its fsyncs: that wait is the thread's
+    /// join, and no park of a wait that wakes end.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_joins_begun(&self) -> u64 {
+        self.shared.seal_joins_begun.load(AtomicOrdering::Acquire)
+    }
+
     /// A test's: `Db::hold_seal_durable` from a handle, so a thread other
     /// than the writer's can lift the hold while the writer waits in a
     /// flush for the seal it holds.
@@ -2398,6 +2439,16 @@ impl Reader {
             .seal_hold
             .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, false);
+    }
+
+    /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
+    /// each having written nothing. A handle's, and so the writer's: a test
+    /// whose writer closes a run at the hold reads it from a thread beside
+    /// it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seals_at_landing_hold(&self) -> usize {
+        self.shared.seals_at_landing.load(AtomicOrdering::Acquire)
     }
 
     /// A test's hold of a sweep with the list taken: a sweep of the retired

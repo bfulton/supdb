@@ -275,7 +275,8 @@ scan_at_probe::scans
 # The function is held as if its base had counted that much more, so it still
 # fails where it gains past it. Two lines on one function add up. A line the
 # base's list has as well is spent and allows nothing more: the gain is in the
-# base's count by then. Any later change may remove it. A line is written once
+# base's count by then. One on a function that takes the place of another of its
+# type is its growth past that one, not its whole count. Any later change may remove it. A line is written once
 # the gain has been chosen, with what it buys, never for one nobody asked for.
 # The sync of a run whose file is its log counts the commits it covered itself,
 # one instruction, so that a batch the run refused leaves the commits before it
@@ -287,6 +288,12 @@ scan_at_probe::scans
 # Out of line, once a landed piece: what hands the helper thread the writer's
 # row stands in it, and so not in the write of a piece.
 +seal: supdb::db::AlignedWriter::landed 0.0038
+# An append past what the arena or the slab addresses is refused at its commit
+# in place of a panic: one test an append.
++merge,load_buffered,load_durable,commit_buffered: supdb::db::Db::append_pinned 1.01
+# The seal's threshold holds the part that grows with the store to what a
+# table's records are held to: four instructions a threshold.
++commit_buffered: supdb::db::Reader::threshold_for 0.0041
 # A handle's write says it is in flight in a word of its slot, which a
 # freeze waits on in place of its pin (`WriteInFlight`): the load and the
 # store at its start and the store at its end, in `Reader::write_shared`
@@ -339,6 +346,25 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0032
+# A landing's walk of a segment lent by the piece asks for each record by the
+# record's own length, so that one longer than any window reads whole, and
+# answers a rank whose record does not read as damage and not as a key with no
+# values. The walk and the landing cost less in all.
++land: supdb::blob::Blob::values_at_pieces::{closure#0} 0.2505
++land: supdb::db::BuildCtx::copy_block 0.3985
+# Once a segment opened, out of line: how the header says the keys hash, and
+# where their slots lie.
++land: supdb::blob::Blob::key_hash 0.0027
++land: supdb::blob::Blob::slot_table 0.0025
+# Four instructions a scan where a read's buffer goes back to the thread out of
+# line (`Fetched::give_back`), which takes them out of every compressed read:
+# the compiler places the scan's loop anew. Reads, counts and scans together
+# cost less.
++work: supdb::db::Reader::scan 0.8425
+# A store's file is opened without following a link in its place, and so by an
+# open that takes flags: 26 instructions a file, in a function of its own.
++merge: supdb::bytes::MmapBytes::open_store 0.02
++land: supdb::bytes::MmapBytes::open_store 0.0105
 # A segment whose values lie in blocks is counted by them in the mean bytes of a
 # key, which a scan's readahead is judged by: a compare a segment a publish.
 +land: supdb::db::Maint::publish_segs_with 0.0015

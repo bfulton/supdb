@@ -15,6 +15,8 @@
 // fetcher and are never persisted -- the cache stores bytes, not requests,
 // and nothing here writes a credential anywhere.
 
+import { rangeAnswer } from "./cache.mjs";
+
 const enc = new TextEncoder();
 
 function hex(buf) {
@@ -32,6 +34,16 @@ async function sha256hex(msg) {
   return hex(await crypto.subtle.digest("SHA-256", enc.encode(msg)));
 }
 
+// A path's segments as S3 signs them: every byte percent-encoded but the
+// letters, the digits and `-._~`. `encodeURIComponent` leaves five more.
+function encodePath(segments) {
+  return segments
+    .map((s) =>
+      encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`),
+    )
+    .join("/");
+}
+
 /// A `CachedBytes` fetcher for one S3 object.
 ///
 ///   s3RangeFetcher({
@@ -40,11 +52,15 @@ async function sha256hex(msg) {
 ///     sessionToken,          // optional, for STS credentials
 ///     endpoint,              // optional, e.g. a LocalStack or R2 URL;
 ///                            // defaults to virtual-hosted-style AWS
+///     versions,              // optional, false as `httpRangeFetcher`'s is
 ///   })
 ///
 /// The object must be publicly consistent for the life of the cache -- which
 /// an immutable day index is by construction. Name the cache after the
 /// object version so a re-rolled object never resumes over stale pages.
+///
+/// `key` is the object's name as it is, not encoded. A key with a segment
+/// `.` or `..` is refused: a URL cannot carry one.
 export function s3RangeFetcher({
   region,
   bucket,
@@ -53,16 +69,19 @@ export function s3RangeFetcher({
   secretAccessKey,
   sessionToken,
   endpoint,
+  versions = true,
 }) {
-  const base = endpoint
-    ? `${endpoint.replace(/\/$/, "")}/${bucket}`
-    : `https://${bucket}.s3.${region}.amazonaws.com`;
-  const host = new URL(base).host;
-  const path = `${new URL(base).pathname.replace(/\/$/, "")}/${key}`
-    // S3 signs the URI-encoded path, segment by segment, slashes preserved.
-    .split("/")
-    .map((s) => encodeURIComponent(s))
-    .join("/");
+  const base = new URL(endpoint ?? `https://${bucket}.s3.${region}.amazonaws.com`);
+  const host = base.host;
+  // The endpoint's own path is a URL's, encoded already; the bucket and the
+  // key are names.
+  const under = base.pathname.replace(/\/$/, "").split("/").map(decodeURIComponent);
+  const path = encodePath([...under, ...(endpoint ? [bucket] : []), ...key.split("/")]);
+  // The path fetched is the path signed.
+  const url = `${base.origin}${path}`;
+  if (new URL(url).pathname !== path) {
+    throw new Error(`supdb s3: a URL cannot name ${bucket}/${key}: a segment of it is "." or ".."`);
+  }
 
   return async (off, len) => {
     const now = new Date();
@@ -111,14 +130,7 @@ export function s3RangeFetcher({
     };
     if (sessionToken) req.headers["x-amz-security-token"] = sessionToken;
 
-    const res = await fetch(`${base}/${key}`, req);
-    if (res.status !== 206) {
-      throw new Error(`supdb s3: ${bucket}/${key} answered ${res.status} to a range request`);
-    }
-    const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
-    if (!m || Number(m[1]) !== off) {
-      throw new Error(`supdb s3: unusable content-range for ${off}+${len}`);
-    }
-    return { bytes: new Uint8Array(await res.arrayBuffer()), total: Number(m[3]) };
+    const res = await fetch(url, req);
+    return rangeAnswer(res, off, len, `supdb s3: ${bucket}/${key}`, versions);
   };
 }

@@ -33,10 +33,16 @@ impl Reader {
         // The store's size over `4 * l0_trigger`, through the divisor the
         // open made of the two (`Shared::seal_div`).
         let grown = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / self.shared.seal_div;
-        let base = self
-            .opts
-            .seal_bytes
-            .max(usize::try_from(grown).unwrap_or(usize::MAX));
+        // Held to what a table's records are held to, as the option is at
+        // the open (`hold_seal_under_recs`): a table past it is full at the
+        // next look at its records whatever this says, and the look comes
+        // once in a log block's writes, which of large values are more than
+        // the value arena addresses.
+        let base = self.opts.seal_bytes.max(
+            usize::try_from(grown)
+                .unwrap_or(usize::MAX)
+                .min(recs_bound(&self.opts)),
+        );
         // What a bound gives the tables is not a threshold of this: a
         // table is sealed once its blocks reach the room the platform read
         // as it was made (`Options::room_top`, `Db::room_floor`).
@@ -1988,7 +1994,7 @@ impl Reader {
     /// rest of the end is the guard's, as a plain read's is.
     #[inline(never)]
     pub(super) fn read_all_paged<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> Result<u64> {
-        self.begin_slow(false);
+        self.begin_slow::<false>(false);
         let r = self.read_all_in::<F, true>(key, f);
         self.end_slow(r)
     }
@@ -2024,7 +2030,7 @@ impl Reader {
                 {
                     return self.read_all_paged(key, f);
                 }
-                self.begin_slow(false);
+                self.begin_slow::<false>(false);
             }
         }
         // The state once, and the memtable's hash and slot line only when
@@ -3057,6 +3063,8 @@ impl Reader {
     /// count of keys, so this one is walked a page at a time, each page
     /// twice the last up to `SCAN_REST`: the keys walked past the end are
     /// fewer than twice the keys handed over and `RANGE_PAGE`.
+    /// In a store under a cipher the outermost is walked with rests
+    /// (`scan_below_rested`).
     #[inline(never)]
     pub(super) fn scan_below<F: FnMut(&[u8], &[u8])>(
         &self,
@@ -3066,9 +3074,9 @@ impl Reader {
         mut f: F,
     ) -> Result<usize> {
         self.note_read(true);
-        // Rests as `scan_rested` takes them: where this is the outermost
-        // read of a store under a cipher.
-        let rests = self.zcensus_begin(true) && self.slot.or(self.pin_slot).is_some();
+        if self.zcensus_begin(true) {
+            return self.scan_below_rested(from, &within, limit, &mut f);
+        }
         let mut page = RANGE_PAGE;
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
@@ -3079,7 +3087,8 @@ impl Reader {
             // The advice is judged by the walk so far and this page: the
             // page alone never reaches the span readahead is asked from,
             // and the limit says nothing of a range that ends sooner.
-            let n = self.scan_body(&next, want, seen.saturating_add(want), |k, v| {
+            let span = seen.saturating_add(want);
+            let see = |k: &[u8], v: &[u8]| {
                 if ended {
                     return;
                 }
@@ -3094,13 +3103,14 @@ impl Reader {
                     last.extend_from_slice(k);
                 }
                 f(k, v)
-            })?;
+            };
+            let n = self.scan_body::<_, false>(&next, want, span, see)?;
             seen += kept;
             if ended || n < want {
                 break;
             }
-            if rests {
-                self.read_rest();
+            if first {
+                return Err(page_of_no_values());
             }
             // The least key above the last: the last with a zero after it.
             next.clear();
@@ -3109,6 +3119,64 @@ impl Reader {
             page = (page * 2).min(SCAN_REST);
         }
         Ok(seen)
+    }
+
+    /// `scan_below` as the outermost read of a store under a cipher: a
+    /// rest between its pages, as `scan_rested` takes them, each a walk that
+    /// passes no more bytes than a rest allows (`scan_walk`). A copy of its
+    /// own, over calls through a pointer, so that the walk of a store in the
+    /// clear counts no bytes.
+    #[cold]
+    #[inline(never)]
+    fn scan_below_rested(
+        &self,
+        from: &[u8],
+        within: &dyn Fn(&[u8]) -> bool,
+        limit: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<usize> {
+        #[cfg(not(feature = "cipher"))]
+        {
+            let _ = (from, within, limit, f);
+            unreachable!("no scan rests in this build")
+        }
+        #[cfg(feature = "cipher")]
+        {
+            let slot = self.slot.or(self.pin_slot);
+            let mut page = RANGE_PAGE;
+            let mut seen = 0usize;
+            let mut next: Option<Vec<u8>> = (limit > 0).then(|| from.to_vec());
+            let mut last: Vec<u8> = Vec::new();
+            while let Some(at) = next {
+                let left = limit - seen;
+                let want = left.min(page);
+                let span = seen.saturating_add(want);
+                let (mut ended, mut first, mut kept) = (false, true, 0usize);
+                let (_, on) = self.scan_walk(&at, (want, left), span, |k, v| {
+                    if ended {
+                        return;
+                    }
+                    if first || last.as_slice() != k {
+                        if !within(k) {
+                            ended = true;
+                            return;
+                        }
+                        first = false;
+                        kept += 1;
+                        last.clear();
+                        last.extend_from_slice(k);
+                    }
+                    f(k, v)
+                })?;
+                seen += kept;
+                next = on.filter(|k| !ended && within(&k[..k.len() - 1]));
+                if next.is_some() && slot.is_some() {
+                    self.read_rest();
+                }
+                page = (page * 2).min(SCAN_REST);
+            }
+            Ok(seen)
+        }
     }
 
     /// `scan` as one page of a walk taken a page at a time: the keys it
@@ -3130,13 +3198,18 @@ impl Reader {
             });
         }
         let mut last: Vec<u8> = Vec::new();
+        let mut handed = false;
         let keys = self.scan(from, limit, |k, v| {
+            handed = true;
             if last.as_slice() != k {
                 last.clear();
                 last.extend_from_slice(k);
             }
             f(k, v)
         })?;
+        if keys == limit && !handed {
+            return Err(page_of_no_values().into());
+        }
         let next = (keys == limit).then(|| {
             last.push(0);
             last
@@ -3158,12 +3231,11 @@ impl Reader {
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);
-        self.zcensus_begin(true);
+        self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
         Cursor {
             r: self,
-            rest: None,
             view,
             entered: Some(entered),
             next: (limit > 0).then(|| from.to_vec()),
@@ -3350,11 +3422,18 @@ impl Reader {
         &self,
         from: &[u8],
         limit: usize,
+        stops: bool,
         f: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Option<Result<usize>> {
         let window = page_of(self.state().mean_key_bytes, 1);
+        // A walk that stops at its bytes says where itself, and is one walk:
+        // its first window is asked for.
+        if stops {
+            self.prefetch_walk(from, limit.min(window));
+            return None;
+        }
         if limit > window {
-            return Some(self.scan_rested(from, limit, (window, false), f));
+            return Some(self.scan_windows(from, limit, window, f));
         }
         self.prefetch_walk(from, limit);
         None
@@ -3402,41 +3481,25 @@ impl Reader {
         asked
     }
 
-    /// `scan` for a scan of more than `step` keys walked `step` at a time:
-    /// the same scan, over the one state and at the one commit this read
-    /// pinned, each walk starting at the first key after the last the walk
-    /// before it gave. Under `ReadAdvice::Prefetch` the walks are what is
-    /// asked for at once (`prefetch_walk`); in a store under a cipher they
-    /// are of `SCAN_REST` keys, with a `rest` between (`Slot::page`).
-    ///
-    /// What a read is lent of the store's files it holds until it ends,
-    /// and the cache gives nothing back that a read in progress could
-    /// hold, so a scan of the whole store in one read would hold the
-    /// store. Between two walks nothing lent is held: the scan's state is
-    /// the handle's snapshot and tables, which are copies, and the key to
-    /// go on from, which is copied here.
-    #[inline(never)]
-    pub(super) fn scan_rested<F: FnMut(&[u8], &[u8])>(
+    /// A scan of more than a window of the asks, over the one state and at
+    /// the one commit this read pinned, `window` keys at a time: each walk
+    /// asks for its own values as it starts (`scan_asked`), at the first key
+    /// after the last the walk before it gave.
+    fn scan_windows(
         &self,
         from: &[u8],
         limit: usize,
-        (step, rest): (usize, bool),
-        mut f: F,
+        window: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<usize> {
-        let slot = self.slot.or(self.pin_slot).filter(|_| rest);
-        // A rest left standing when the scan ends is at or before the pin
-        // of whatever this handle does next, and read as that pin
-        // (`Readers::oldest_lent`).
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
         let mut last: Vec<u8> = Vec::new();
         loop {
-            let want = (limit - seen).min(step);
+            let want = (limit - seen).min(window);
             // Each walk advised by the scan's whole span, as the scan in
-            // one walk is: by its own, a walk of `SCAN_REST` keys, a scan of
-            // the whole store read random under a cipher where the plain
-            // store's read ahead.
-            let n = self.scan_body(&next, want, limit, |k, v| {
+            // one walk is.
+            let n = self.scan_body::<_, false>(&next, want, limit, |k, v| {
                 if last.as_slice() != k {
                     last.clear();
                     last.extend_from_slice(k);
@@ -3447,14 +3510,281 @@ impl Reader {
             if n < want || seen >= limit {
                 return Ok(seen);
             }
-            if slot.is_some() {
-                self.read_rest();
-            }
             // The least key above the last: the last with a zero after it.
             next.clear();
             next.extend_from_slice(&last);
             next.push(0);
         }
+    }
+
+    /// The keys a scan or a cursor under a cipher may walk from `at`, at most
+    /// `most`, before it rests: as many as no more than `SCAN_REST_BYTES` of
+    /// records lie under, by the segments' own directories (`walked_bytes`),
+    /// one at the least. `None` where no count of keys says so, since the
+    /// store holds deleted keys a walk may pass any number of: the walk is
+    /// then the one that counts what it passes (`scan_merged`).
+    #[cfg(feature = "cipher")]
+    #[inline(never)]
+    pub(super) fn rest_keys(&self, at: &[u8], most: usize) -> Option<usize> {
+        let s = self.state();
+        if s.segs_bare {
+            return None;
+        }
+        let gone = std::iter::once(&s.mem)
+            .chain(&s.frozen)
+            .map(|t| t.deleted())
+            .sum();
+        let some = gone > 0 || s.segs[s.parts..].iter().any(|g| g.bare);
+        let mut n = most.min(SCAN_REST);
+        loop {
+            if self.walks_narrow(at, n, gone) || self.walked_bytes(at, n, gone).is_some() {
+                return Some(n);
+            }
+            // Fewer keys to hand over make no fewer deleted ones to pass.
+            if some && (n <= 64 || Reader::walk_over(s, s.part_of(at), n, gone).1 - n >= n) {
+                return None;
+            }
+            if n <= 1 {
+                return Some(1);
+            }
+            n /= 2;
+        }
+    }
+
+    /// The pieces a walk of partition `q` reads, and the records it may pass
+    /// in any one segment for `n` keys handed over: those and the deleted
+    /// ones, `gone` in the tables and any record of a piece that holds one
+    /// (`Seg::bare`).
+    #[cfg(feature = "cipher")]
+    fn walk_over(s: &State, q: usize, n: usize, gone: usize) -> (&[std::sync::Arc<Seg>], usize) {
+        let over = match s.parts {
+            0 => &s.segs[..],
+            _ => s.pieces_placed(q),
+        };
+        let bare = over.iter().filter(|g| g.bare).map(|g| g.raw().keys());
+        (over, n.saturating_add(gone).saturating_add(bare.sum()))
+    }
+
+    /// Whether `n` keys from `at` are few enough that records with every
+    /// value in line, as wide as records can be, are twice `SCAN_REST_BYTES`
+    /// at the most: answered from what the segments keep in memory, so that
+    /// a short scan served from forms reads no key section for it.
+    #[cfg(feature = "cipher")]
+    fn walks_narrow(&self, at: &[u8], n: usize, gone: usize) -> bool {
+        let s = self.state();
+        let widest = (MAX_KEY_LEN + self.opts.inline_bytes) as u64;
+        let mut q = s.part_of(at);
+        // The keys of the partitions past the first, whose rank for `at` is
+        // not asked.
+        let mut have = 0;
+        loop {
+            let (over, records) = Reader::walk_over(s, q, n, gone);
+            let part = s.segs[..s.parts].get(q);
+            let sources = (over.len() + usize::from(part.is_some())) as u64;
+            if (records as u64).saturating_mul(sources * widest) > 2 * SCAN_REST_BYTES
+                || part.into_iter().chain(over).any(|g| Reader::apart(g.raw()))
+            {
+                return false;
+            }
+            q += 1;
+            if q >= s.parts || have >= records {
+                return true;
+            }
+            have += s.segs[q].raw().keys();
+        }
+    }
+
+    /// The bytes of the records a walk of `n` keys from `at` may read, no
+    /// fewer than it does: in each segment it reaches, the records from the
+    /// first at or after `at` on, as many as it may pass there, and their
+    /// values out of line. `None` past `SCAN_REST_BYTES`.
+    #[cfg(feature = "cipher")]
+    fn walked_bytes(&self, at: &[u8], n: usize, gone: usize) -> Option<u64> {
+        let s = self.state();
+        let mut q = s.part_of(at);
+        let (mut from, mut left, mut bytes) = (at, n, 0u64);
+        // A walk over more partitions than this is not counted: it is asked
+        // of fewer keys, down to one, and where the store holds deleted keys
+        // it is walked by what it passes (`rest_keys`).
+        for _ in 0..64 {
+            let (over, records) = Reader::walk_over(s, q, left, gone);
+            let part = s.segs[..s.parts].get(q);
+            let mut have = 0;
+            for (i, g) in part.into_iter().chain(over).enumerate() {
+                if !g.may_reach(from) {
+                    continue;
+                }
+                let raw = g.raw();
+                let rank = g.ord.seek(g.cursor_from(from), |r| raw.key_at(r));
+                if i == 0 && part.is_some() {
+                    have = raw.keys().saturating_sub(rank);
+                }
+                bytes += self.records_bytes(raw, rank, records, left)?;
+                if bytes > SCAN_REST_BYTES {
+                    return None;
+                }
+            }
+            // Of the partition's own records only a deleted one is passed
+            // with nothing handed over.
+            left = left.saturating_sub(have.saturating_sub(records - left));
+            q += 1;
+            if q >= s.parts || left == 0 {
+                return Some(bytes);
+            }
+            from = s.segs[q].lo.as_slice();
+        }
+        None
+    }
+
+    /// Whether a segment holds values out of line, by its count of blocks.
+    #[cfg(feature = "cipher")]
+    fn apart(raw: &Blob<MmapBytes>) -> bool {
+        raw.blocks() > 0
+    }
+
+    /// The bytes of `n` records of a segment from `rank` on, no fewer, with
+    /// their values out of line: by the directory, and where the segment
+    /// holds any by the first and the last of them (`Blob::apart_bytes`), so
+    /// that what is read for it is no more than twice the `keys` the walk
+    /// is to hand over, however many it may pass. `None` past
+    /// `SCAN_REST_BYTES`, or where so few do not say.
+    #[cfg(feature = "cipher")]
+    fn records_bytes(
+        &self,
+        raw: &Blob<MmapBytes>,
+        rank: usize,
+        n: usize,
+        keys: usize,
+    ) -> Option<u64> {
+        let end = rank.saturating_add(n).min(raw.keys());
+        if rank >= end {
+            return Some(0);
+        }
+        let (at, len) = raw.record_region_place()?;
+        let to = match end < raw.keys() {
+            true => raw.record_offset(end)?,
+            false => at + len as u64,
+        };
+        let mut bytes = to.saturating_sub(raw.record_offset(rank)?);
+        if Reader::apart(raw) {
+            bytes += raw.apart_bytes(rank, end, keys, SCAN_REST_BYTES)?;
+            debug_assert!(
+                bytes > SCAN_REST_BYTES || bytes >= Reader::records_bytes_each(raw, rank, end),
+                "a segment's values lie out of key order"
+            );
+        }
+        (bytes <= SCAN_REST_BYTES).then_some(bytes)
+    }
+
+    /// The bytes of the values out of line of the records `rank` to `end`,
+    /// by every record's extents: what `records_bytes` is held to under
+    /// debug assertions.
+    #[cfg(feature = "cipher")]
+    fn records_bytes_each(raw: &Blob<MmapBytes>, rank: usize, end: usize) -> u64 {
+        (rank..end)
+            .filter_map(|r| raw.exts_at(r))
+            .flat_map(|(_, exts)| exts.iter().copied().collect::<Vec<_>>())
+            .filter(|e| !e.is_inline())
+            .map(|e| u64::from(e.len))
+            .sum()
+    }
+
+    /// One walk of a scan under a cipher, from `at` over at most `most` keys
+    /// of the `left` it has to go, and no more bytes than a rest allows
+    /// (`rest_keys`): the keys it handed over, and where the next walk
+    /// starts, the least key above the last this one passed, or `None` where
+    /// it reached the store's end or the scan's limit; an error where it
+    /// counted keys and handed none over. Every walk of a scan
+    /// of `span` keys is advised by that and not by its own few.
+    #[cfg(feature = "cipher")]
+    pub(super) fn scan_walk<F: FnMut(&[u8], &[u8])>(
+        &self,
+        at: &[u8],
+        (most, left): (usize, usize),
+        span: usize,
+        mut f: F,
+    ) -> Result<(usize, Option<Vec<u8>>)> {
+        let fits = self.rest_keys(at, most);
+        let want = fits.unwrap_or(most.min(SCAN_REST));
+        let mut last: Vec<u8> = Vec::new();
+        // Whether another walk may follow, which starts from the last key of
+        // this one: a scan of one walk copies no key.
+        let more = want < left;
+        let mut handed = false;
+        let see = |k: &[u8], v: &[u8]| {
+            handed = true;
+            if more && last.as_slice() != k {
+                last.clear();
+                last.extend_from_slice(k);
+            }
+            f(k, v)
+        };
+        self.fs().stopped.set(None);
+        let n = match fits {
+            None => self.scan_body::<_, true>(at, want, span, see),
+            Some(_) => self.scan_body::<_, false>(at, want, span, see),
+        }?;
+        let mut next = self.fs().stopped.take();
+        if next.is_none() && more && fits.is_some() && n == want {
+            if !handed {
+                return Err(page_of_no_values());
+            }
+            // The least key above the last: the last with a zero after it.
+            last.push(0);
+            next = Some(last);
+        }
+        Ok((n, next.filter(|_| n < left)))
+    }
+
+    /// `scan` as the outermost read of a store under a cipher: the same scan,
+    /// over the one state and at the one commit this read pinned, a walk at
+    /// a time (`scan_walk`) with a rest between (`Slot::page`).
+    ///
+    /// What a read is lent of the store's files it holds until it ends,
+    /// and the cache gives nothing back that a read in progress could
+    /// hold, so a scan of the whole store in one read would hold the
+    /// store. Between two walks nothing lent is held: the scan's state is
+    /// the handle's snapshot and tables, which are copies, and the key to
+    /// go on from, which is copied.
+    #[cfg(feature = "cipher")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn scan_rested<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        let slot = self.slot.or(self.pin_slot);
+        // A rest left standing when the scan ends is at or before the pin
+        // of whatever this handle does next, and read as that pin
+        // (`Readers::oldest_lent`).
+        let mut seen = 0usize;
+        let mut next: Option<Vec<u8>> = None;
+        loop {
+            let at = next.as_deref().unwrap_or(from);
+            let left = limit - seen;
+            let (n, on) = self.scan_walk(at, (left, left), limit, &mut f)?;
+            seen += n;
+            if on.is_none() {
+                return Ok(seen);
+            }
+            next = on;
+            if slot.is_some() {
+                self.read_rest();
+            }
+        }
+    }
+    /// A build with no cipher makes no such scan (`zcensus_begin`).
+    #[cfg(not(feature = "cipher"))]
+    #[cold]
+    pub(super) fn scan_rested<F: FnMut(&[u8], &[u8])>(
+        &self,
+        _: &[u8],
+        _: usize,
+        _: F,
+    ) -> Result<usize> {
+        unreachable!("no scan rests in this build")
     }
 
     #[inline(always)]
@@ -3467,17 +3797,19 @@ impl Reader {
         self.note_read(true);
         // The outermost scan of a store under a cipher is walked with
         // rests where it is long; a scan inside another read is lent what
-        // that read is, and a rest of its own would be the other's.
-        if self.zcensus_begin(true) && limit > SCAN_REST {
-            return self.scan_rested(from, limit, (SCAN_REST, true), f);
+        // that read is, and a rest of its own would be the other's. How
+        // long is long is asked in there.
+        if self.zcensus_begin(true) {
+            return self.scan_rested(from, limit, f);
         }
-        self.scan_body(from, limit, limit, f)
+        self.scan_body::<F, false>(from, limit, limit, f)
     }
 
     /// A scan's walk, inside the operation `scan` entered: `limit` keys of
-    /// a scan of `span`, by which the mappings are advised.
+    /// a scan of `span`, by which the mappings are advised. Under `STOPS` it
+    /// is the merge that stops at its bytes (`scan_merged`).
     #[inline(always)]
-    pub(super) fn scan_body<F: FnMut(&[u8], &[u8])>(
+    pub(super) fn scan_body<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
         limit: usize,
@@ -3490,7 +3822,7 @@ impl Reader {
         // walk, before it walks them, and a long scan is walked a window at
         // a time so that what is asked for is what is walked next.
         if self.opts.read_advice == ReadAdvice::Prefetch {
-            if let Some(whole) = self.scan_asked(from, limit, &mut f) {
+            if let Some(whole) = self.scan_asked(from, limit, STOPS, &mut f) {
                 return whole;
             }
         }
@@ -3521,8 +3853,8 @@ impl Reader {
             self.share_scanned
                 .set(self.share_scanned.get().saturating_add(limit as u64));
         }
-        let forms_off = cache_on && partitioned && self.forms_off_scan(from);
-        let use_cache = cache_on && partitioned && !forms_off;
+        let forms_off = !STOPS && cache_on && partitioned && self.forms_off_scan(from);
+        let use_cache = !STOPS && cache_on && partitioned && !forms_off;
         if forms_off {
             self.signal_scan();
             self.shared
@@ -3559,7 +3891,7 @@ impl Reader {
         // The log's read can only drop the snapshot, and then answers that
         // it has moved as well, so whether there is one is asked here.
         let Ok(keys) = self.fs().scan_keys.try_borrow_mut() else {
-            return self.scan_nested_of(from, limit, f);
+            return self.scan_nested_of::<F, STOPS>(from, limit, f);
         };
         let none = keys.is_none();
         drop(keys);
@@ -3617,6 +3949,10 @@ impl Reader {
         }
         let mc = unsealed.cursor(from);
 
+        if STOPS {
+            return self.scan_merged::<F, true>(from, limit, mc, unsealed, f);
+        }
+
         // With no level-0 piece the partitions tile the key space in order
         // and the unsealed keys are one sorted array, so the partitions can
         // be walked in bulk by `Blob::scan_at`, which resolves each key
@@ -3630,7 +3966,7 @@ impl Reader {
         if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
             return self.scan_partitions(from, limit, mc, unsealed, f);
         }
-        self.scan_merged(from, limit, mc, unsealed, f)
+        self.scan_merged::<F, false>(from, limit, mc, unsealed, f)
     }
 
     /// The handle has read the log past where it reads to now: it read
@@ -3685,27 +4021,31 @@ impl Reader {
         &self,
         from: &[u8],
         limit: usize,
+        stops: bool,
         f: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<usize> {
         let unsealed = self.nested_snapshot()?;
         let mc = unsealed.cursor(from);
+        if cfg!(feature = "cipher") && stops {
+            return self.scan_merged::<_, true>(from, limit, mc, &unsealed, f);
+        }
         if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
             return self.scan_partitions(from, limit, mc, &unsealed, f);
         }
-        self.scan_merged(from, limit, mc, &unsealed, f)
+        self.scan_merged::<_, false>(from, limit, mc, &unsealed, f)
     }
 
     /// `scan_nested` for a callback of the caller's type, which it takes
     /// by value, out of line and off the scan's path.
     #[cold]
     #[inline(never)]
-    pub(super) fn scan_nested_of<F: FnMut(&[u8], &[u8])>(
+    pub(super) fn scan_nested_of<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
         limit: usize,
         mut f: F,
     ) -> Result<usize> {
-        self.scan_nested(from, limit, &mut f)
+        self.scan_nested(from, limit, STOPS, &mut f)
     }
 
     /// The unsealed keys in order for `scan_nested`: the frozen tables'

@@ -86,7 +86,7 @@ src/blob.rs	impl<B:Bytes>Blob<B>::fn with_run	1	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn z_facts_in	1	untested
 src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn dictionary_walk	1	untested
 src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn sp	1	untested
-src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn verify_span	1	untested
+src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn checked	1	untested
 src/block.rs	fn build_crc_tables	22	untested
 src/block.rs	fn crc32_from	2	untested
 src/block.rs	fn crc32_x4	2	untested
@@ -156,7 +156,7 @@ src/db.rs	impl Reader::fn scan_blocks	18	untested
 src/db.rs	impl Db::fn create	17	untested
 src/db.rs	impl Db::fn open	18	untested
 src/db.rs	impl AlignedWriter::fn read_section	16	untested
-src/db.rs	impl Db::fn zpages_settle_with	16	untested
+src/db.rs	impl Db::fn zpages_settle	16	untested
 src/db.rs	impl MemTable::fn stream_rec_off_of	16	untested
 src/db.rs	impl Maint::fn z_prebuild_next	15	untested
 src/db.rs	impl Reader::fn rebase_tables	15	untested
@@ -717,7 +717,7 @@ src/db/vault.rs	impl Read for&File::fn read_to_string	9	untested
 src/db/vault.rs	fn ext_to_end	8	untested
 src/db/vault.rs	impl Read for File::fn read_exact	8	untested
 src/db/vault.rs	impl Vault::fn persist_form	8	untested
-src/db/vault.rs	fn hard_link	7	untested
+src/db/vault.rs	fn link	7	untested
 src/db/vault.rs	impl Vault::fn map_written	7	untested
 src/db/vault.rs	impl Vault::fn write_envelope_at	7	untested
 src/db/vault.rs	fn copy	6	untested

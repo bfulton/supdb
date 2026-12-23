@@ -617,7 +617,7 @@ impl Reader {
         if !self.understudy {
             if self.depth_plain() >= WRITER_OP {
                 let _ = self.build_rest();
-            } else if self.depth_plain() == 1 {
+            } else if self.outermost() {
                 self.rest_ahead();
             }
             return false;
@@ -634,13 +634,14 @@ impl Reader {
     }
 
     /// A look's rest inside a read, in a store under a cipher: where the
-    /// read is its handle's outermost. Every look a read reaches falls
-    /// ahead of the read's walk -- the settle of what was written since
-    /// the handle last looked (`settle_each`), the install of the builder
-    /// ahead's forms (`install_ahead`) -- where the read has lent its
-    /// caller nothing and holds nothing it was lent itself, each key
-    /// resolved being asked for and done with. A read inside another
-    /// read's callback is lent what that read is, and rests nothing.
+    /// read is its handle's outermost (`outermost`), a snapshot's as any.
+    /// Every look a read reaches falls ahead of the read's walk -- the
+    /// settle of what was written since the handle last looked
+    /// (`settle_each`), the install of the builder ahead's forms
+    /// (`install_ahead`) -- where the read has lent its caller nothing and
+    /// holds nothing it was lent itself, each key resolved being asked for
+    /// and done with. A read inside another read's callback is lent what
+    /// that read is, and rests nothing; and so is a cursor's walk there.
     ///
     /// Without it a read's settle was one pin as long as the backlog: the
     /// first scan after write mixes that had left fifty thousand
@@ -652,8 +653,25 @@ impl Reader {
     /// (`pager::Pager::swamped`), as a long scan does between two walks.
     #[cold]
     pub(super) fn rest_ahead(&self) {
-        let slot = self.slot.or(self.pin_slot);
-        if slot.filter(|_| !self.page_snap.get()).is_some() {
+        if self.slot.or(self.pin_slot).is_some() {
+            self.read_rest();
+        }
+    }
+
+    /// A rest before a key a bounds walk reads in a store under a cipher
+    /// (`piece_bounds_rested`, `snap_bounds_rested`). The walk reads a key a
+    /// block of the partition, and any number of a source's, and is done
+    /// with each before the next: under one hold it held a table's making
+    /// whole, the store's keys over a partition. Its callers hold nothing
+    /// lent across it. A builder's rest for the upkeep thread's pass and the
+    /// writer's operation, a caller's read's for a handle's outermost, and
+    /// none inside a read's callback, which is lent what that read is.
+    pub(super) fn bounds_rest(&self) {
+        #[cfg(all(test, target_os = "linux", feature = "cipher"))]
+        super::cipher_looks::bounds_read();
+        if self.understudy || self.depth_plain() >= WRITER_OP {
+            let _ = self.build_rest();
+        } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
             self.read_rest();
         }
     }
@@ -5388,6 +5406,25 @@ impl Reader {
             keyseq: seg.keyseq,
             _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
         })
+    }
+
+    /// The snapshot's bounds walked for `table` where it has none and the
+    /// store is under a cipher, ahead of the build that would walk them: the
+    /// walk rests (`bounds_rest`), so the scan's cursor over the partition,
+    /// `pr`, is put down across it and placed afresh by its next run.
+    #[inline]
+    pub(super) fn snap_ahead(
+        &self,
+        pr: &mut PartReader<'_>,
+        table: &BlockTable,
+        seg: &Seg,
+        unsealed: &Snapshot,
+    ) -> Result<()> {
+        if self.shared.pager.is_some() && table.snap_at.get().is_none() {
+            pr.close();
+            table.snap_at(self, seg, unsealed)?;
+        }
+        Ok(())
     }
 
     /// A block with no form in this handle's table built and filed into it,

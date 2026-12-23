@@ -1938,6 +1938,7 @@ fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
             m.append(&mut db, &key(k), "old");
         }
         db.commit().unwrap();
+        wait_for("the pass at its hold", || db.upkeep_holding());
         db.seal().unwrap();
         for &k in keys.iter().rev().take(1000) {
             m.delete(&mut db, &key(k));
@@ -2007,9 +2008,9 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
         m.append(&mut db, &key(k), "old");
     }
     db.commit().unwrap();
-    // It has this commit's post and not the next one's, whose pass is over
-    // the live table.
-    wait_for("a pass at its hold", || db.upkeep_holding());
+    // The thread has this commit's hand-over, and not the next one's, before
+    // the table it is about is frozen.
+    wait_for("the pass at its hold", || db.upkeep_holding());
     db.seal().unwrap();
     for &k in keys.iter().rev().take(1000) {
         m.delete(&mut db, &key(k));
@@ -7501,6 +7502,150 @@ fn a_slot_an_older_release_writes_has_the_partitions_walked() {
         (0, 0),
         "and at no open after this release's slot"
     );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store whose key sections are checked as they are read reads them by
+/// the piece, and reads a record of 33 MiB there as any other: after a
+/// reopen the long value and the keys on either side of it read by key and
+/// by a scan. The background check, which would give the reader the section
+/// whole, is kept from running (`publish_in_background`).
+#[test]
+fn a_long_record_of_a_section_checked_as_it_is_read_reads_whole() {
+    let dir = scratch("long-by-the-piece");
+    let opts = Options {
+        inline_bytes: 64 << 20,
+        key_check: supdb::KeyCheck::AtFirstRead,
+        publish_in_background: false,
+        ..common::options()
+    };
+    let long: Vec<u8> = (0..(33u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.put(b"a", b"short");
+    db.put(b"b", &long);
+    db.put(b"c", b"after");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&dir, opts).unwrap();
+    assert!(
+        db.segments_checked_as_read() > 0,
+        "the open left the segment on its checks"
+    );
+    let got = read_vec(&db, b"b");
+    assert_eq!(got.len(), 1, "the long key's values");
+    assert!(got[0] == long, "the long value whole");
+    assert_eq!(read_vec(&db, b"c"), [b"after".to_vec()]);
+    let mut keys = Vec::new();
+    db.scan(
+        b"",
+        10,
+        common::kv(&mut |k, v| keys.push((k.to_vec(), v.len()))),
+    )
+    .unwrap();
+    assert_eq!(
+        keys,
+        [
+            (b"a".to_vec(), 5),
+            (b"b".to_vec(), long.len()),
+            (b"c".to_vec(), 5)
+        ]
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The store at `d`, flushed to one partition whose slot says it holds no
+/// record without a value, with that partition written again so that every
+/// one of `keys` has none: a file no release of this engine writes, whose
+/// own checksums hold.
+fn forge_bare_partition(d: &std::path::Path, keys: &[Vec<u8>]) {
+    let seg = common::store_names(d)
+        .into_iter()
+        .find(|n| n.starts_with("par-") && n.ends_with(".sup"))
+        .expect("the partition's file");
+    let mut w = supdb::SegmentWriter::create(&d.join(&seg), &supdb::SegmentOptions::default())
+        .expect("create");
+    for k in keys {
+        w.begin(k).unwrap();
+        w.end().unwrap();
+    }
+    w.finish(1).unwrap();
+    // Its index is of the file it was written with: the open makes another.
+    for n in common::ord_names(d) {
+        std::fs::remove_file(d.join(n)).unwrap();
+    }
+}
+
+/// A page of keys a partition counts and hands no value for is an error to
+/// the walks that go on from the last key they were handed: with none
+/// handed, a cursor had no key to go on from and panicked, a scan with an
+/// end began the same page again for ever, and a page named itself as the
+/// next.
+#[test]
+fn a_page_of_counted_keys_with_no_value_is_an_error_and_not_a_loop() {
+    let d = scratch("bare-page");
+    let o = common::files(Options {
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    });
+    let keys: Vec<Vec<u8>> = (0..3000u32)
+        .map(|k| format!("key-{k:05}").into_bytes())
+        .collect();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in &keys {
+        db.append(k, b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "one partition");
+    db.close().unwrap();
+    forge_bare_partition(&d, &keys);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(db.bare_walks(), (0, 0), "the slot says it holds none");
+    let mut handed = 0;
+    assert_eq!(
+        db.scan(b"", 3, common::kv(&mut |_, _| handed += 1))
+            .unwrap(),
+        3,
+        "the premise: the walk counts the keys"
+    );
+    assert_eq!(handed, 0, "and hands over nothing for them");
+
+    let said = |what: &str, e: supdb::Error| {
+        assert!(
+            e.to_string().contains("keys with no value"),
+            "{what} says what was met: {e}"
+        );
+    };
+    // Past a walk's longest page, so that the first is full.
+    let mut c = db.cursor(b"", 100_000);
+    said(
+        "a cursor",
+        c.next_value().map(|_| ()).expect_err("a cursor"),
+    );
+    assert!(c.next_value().unwrap().is_none(), "the error ended it");
+    drop(c);
+    // On a thread of its own, for the walk that had no end.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = db.reader().unwrap();
+    let walk = std::thread::spawn(move || {
+        let range = r.scan_range(b"key-", b"key.", 100_000, |_, _| {});
+        let prefix = r.scan_prefix(b"key-", 100_000, |_, _| {});
+        let _ = tx.send((range, prefix, r.scan_page(b"", 1, |_, _| {})));
+    });
+    let (range, prefix, page) = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the walks end");
+    said("a scan of a range", range.expect_err("a range"));
+    said("a scan of a prefix", prefix.expect_err("a prefix"));
+    said("a page", page.map(|_| ()).expect_err("a page"));
+    walk.join().unwrap();
+    // The handle reads on.
+    let mut n = 0;
+    db.read_all(&keys[0], common::vf(&mut |_| n += 1)).unwrap();
+    assert_eq!(n, 0);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -20483,7 +20628,7 @@ fn a_fourth_freeze_waits_for_the_front_to_land() {
     m.append(&mut db, "key-cross-b", "c");
     db.commit().unwrap();
     let w0 = db.seal_waits();
-    let release = db.release_seal_landing_after(std::time::Duration::from_millis(500));
+    let release = lift_once_waiting_for_room(&db);
     db.seal().unwrap();
     release.join().unwrap();
     drop(watch);
@@ -20567,8 +20712,7 @@ fn a_freeze_past_the_frozen_tables_bytes_waits_for_the_front_to_land() {
             "{name}: {census:?}"
         );
         let w0 = db.seal_waits();
-        let release =
-            waits.then(|| db.release_seal_landing_after(std::time::Duration::from_millis(500)));
+        let release = waits.then(|| lift_once_waiting_for_room(&db));
         db.seal().unwrap();
         let frozen = db.frozen_tables();
         let w = db.seal_waits();
@@ -21518,27 +21662,6 @@ fn a_failed_seals_copy_is_given_back_when_the_store_closes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The holds on a merge's landing and on the plan let go from a thread of
-/// the test's own, `after` from now, through a handle: for a test whose
-/// writer waits on what a hold keeps from happening. The join answers the
-/// instant just before the holds were let go, so a test can hold a wait's
-/// end to the release that ended it.
-fn merge_holds_off_after(
-    db: &Db,
-    after: std::time::Duration,
-) -> std::thread::JoinHandle<std::time::Instant> {
-    let h = db.reader().unwrap();
-    std::thread::spawn(move || {
-        // Time on purpose: the writer's wait is held this long, and the
-        // callers read its length (`room_piece_wait_max_ms_n`, the seal's
-        // own time), which no count can stand for.
-        std::thread::sleep(after);
-        let at = std::time::Instant::now();
-        h.hold_merges_from_handle(false, false);
-        at
-    })
-}
-
 /// A merge held at its landing, let go once the writer is parked on it,
 /// by a thread with a handle that stands from before the first load: the
 /// writer parked is the test's own thread, and starts nobody. The thread
@@ -21769,7 +21892,6 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
         db.seal()
     };
     let until = |what: &str, f: &dyn Fn() -> bool| wait_for(what, f);
-    let hold = std::time::Duration::from_millis(200);
     // What the writer's next seal does behind the held plan.
     let behind = |db: &mut Db, what: &str| {
         assert_eq!(db.stats().merges_in_flight, 0, "{what}: no merge in flight");
@@ -21786,14 +21908,25 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
             );
         }
         let waits = census(db, "room_piece_waits_n");
-        let release = merge_holds_off_after(db, hold);
-        let t = std::time::Instant::now();
+        // The plan let go once the writer is parked for it: the pieces
+        // stand past the allowance before the load, and nothing lands
+        // until then, so its first park is the pieces'.
+        let (h, parks) = (db.reader().unwrap(), db.wake_counts().room.0);
+        let release = std::thread::spawn(move || {
+            wait_then_go_on(|| {
+                wait_past("the writer's park behind the plan", parks, || {
+                    h.wake_counts().room.0
+                });
+            });
+            let at = std::time::Instant::now();
+            h.hold_merges_from_handle(false, false);
+            at
+        });
         piece(db).unwrap();
-        let waited = t.elapsed();
-        release.join().unwrap();
+        let handed = std::time::Instant::now();
         assert!(
-            waited >= hold * 3 / 4,
-            "{what}: the seal was handed {waited:?} on, the plan unmade"
+            handed >= release.join().unwrap(),
+            "{what}: the seal was handed with the plan unmade"
         );
         assert!(
             census(db, "room_piece_waits_n") > waits,
@@ -22063,9 +22196,8 @@ fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach
         }
         assert_eq!(db.frozen_tables(), 1, "{name}: the first seal, held");
         let w0 = db.seal_waits();
-        // The landing let go half a second on: a writer that waits for it
-        // is woken by it.
-        let release = db.release_seal_landing_after(std::time::Duration::from_millis(500));
+        // The landing let go once the writer waits for it.
+        let release = room.then(|| lift_once_waiting_for_room(&db));
         let mut most = 1;
         let seals = |db: &Db| db.seal_waits().joins + db.frozen_tables() as u64;
         let before = seals(&db);
@@ -22075,7 +22207,9 @@ fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach
             most = most.max(db.frozen_tables());
         }
         let w = db.seal_waits();
-        release.join().unwrap();
+        if let Some(r) = release {
+            r.join().unwrap();
+        }
         drop(watch);
         assert_eq!(
             (most, w.frozen_byte_waits - w0.frozen_byte_waits),
@@ -22456,8 +22590,7 @@ fn a_handed_tail_past_the_frozen_tables_bytes_waits_for_the_front() {
         db.sync().unwrap();
         assert_eq!(db.tail_swaps(), (0, 0), "{name}: handed, not yet replaced");
         let w0 = db.seal_waits();
-        let release =
-            waits.then(|| db.release_seal_landing_after(std::time::Duration::from_millis(500)));
+        let release = waits.then(|| lift_once_waiting_for_room(&db));
         m.append(&mut db, "key-00001", "w");
         db.commit().unwrap();
         let frozen = db.frozen_tables();
@@ -27658,6 +27791,65 @@ fn a_landing_leaves_its_pieces_bounds_where_no_table_stands_to_read_them() {
     }
 }
 
+/// A read of several walks under `Isolation::Dirty` keeps every key
+/// committed before it began, where the last write before it was a put made
+/// in place (`Options::put_in_place`) over the oldest value of the live
+/// table and its callback writes to the store.
+#[test]
+fn a_dirty_read_after_a_put_in_place_keeps_the_keys_put_before_it() {
+    const N: u32 = 3000;
+    let key = |i: u32| format!("k{i:05}").into_bytes();
+    let d = scratch("put-in-place-dirty");
+    let mut db = Db::create(
+        &d,
+        Options {
+            sync: supdb::SyncPolicy::Explicit,
+            put_in_place: true,
+            upkeep: supdb::Upkeep::Inline,
+            scan_block_cache: false,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    for i in 0..N {
+        db.put(&key(i), b"first");
+    }
+    db.commit().unwrap();
+    let before = db.puts_in_place();
+    db.put(&key(0), b"again");
+    db.commit().unwrap();
+    assert_eq!(db.puts_in_place(), before + 1, "the premise: in place");
+    let r = db.reader().unwrap();
+    r.set_isolation(supdb::Isolation::Dirty);
+    for what in ["range", "prefix", "cursor"] {
+        let mut n = 0;
+        let mut see = |k: &[u8], v: &[u8]| {
+            assert_eq!(k, key(n), "{what}");
+            assert_eq!(v, if n == 0 { b"again" } else { b"first" }, "{what}");
+            if n == 0 {
+                db.put(format!("z{what}").as_bytes(), b"later");
+            }
+            n += 1;
+        };
+        match what {
+            "range" => r.scan_range(b"k", b"l", usize::MAX, kv(&mut see)).map(drop),
+            "prefix" => r.scan_prefix(b"k", usize::MAX, kv(&mut see)).map(drop),
+            _ => {
+                let mut c = r.cursor(b"k", N as usize);
+                while let Some((k, v)) = c.next_value().unwrap() {
+                    see(k, v);
+                }
+                Ok(())
+            }
+        }
+        .unwrap();
+        assert_eq!(n, N, "{what}: every key committed before it");
+    }
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store whose puts overwrite in place (`Options::put_in_place`) answers
 /// the last put of every key, by point read and by scan, while its puts
 /// overwrite and append in turn, across the seals its writes make and a
@@ -28039,15 +28231,29 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
 
         // Landed by the loop, with nothing held between the phases: the
         // slot that names the seal written behind the directory's fsync
-        // the readable landing owed. The seal is held before it writes for
-        // a second, so that the flush's ask is at the segment work before
-        // the seal is readable and the loop cannot land it readable first,
-        // which syncs the directory there.
+        // the readable landing owed. The seal is held before it writes until
+        // the flush waits on it, so that the flush's ask is at the segment
+        // work before the seal is readable and the loop cannot land it
+        // readable first, which syncs the directory there: the shuffled
+        // load's ask waits in the join of the seal, and the ordered one's
+        // run is closed by the flush, which waits at the hold itself.
         let d2 = scratch(&format!("drain-readable-loop-{ordered}"));
         let mut db = Db::create(&d2, opts.clone()).unwrap();
         drain_load(&mut db, &keys);
         db.hold_seal_landing(true);
-        let _release = db.release_seal_landing_after(std::time::Duration::from_secs(1));
+        let (h, joins) = (db.reader().unwrap(), db.wake_counts().seal.0);
+        let release = std::thread::spawn(move || {
+            wait_then_go_on(|| {
+                wait_for("the flush's wait on the held seal", || {
+                    if ordered {
+                        h.seals_at_landing_hold() > 0
+                    } else {
+                        h.wake_counts().seal.0 > joins
+                    }
+                });
+            });
+            h.lift_landing_holds_from_handle();
+        });
         // And between its phases across the flush: where the close runs
         // on the writer (`Options::close_readable_inline`) the landing's
         // hold is the writer's, the ask comes after the readable signal,
@@ -28056,6 +28262,7 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
         db.hold_seal_durable(true);
         let durable = db.release_seal_durable_after(std::time::Duration::from_secs(30));
         db.flush().unwrap();
+        release.join().unwrap();
         db.hold_seal_durable(false);
         drop(durable);
         // Landed as no flush's: its slot synced where it was written and
@@ -28204,8 +28411,17 @@ fn a_flush_owed_anything_waits_for_its_seals_fsync() {
         assert!(db.in_flight().0, "the held seal is between its phases");
         assert_eq!(db.levels(), (1, 0), "the held seal is the first partition");
         drain_load(&mut db, second);
-        let _release = db.release_seal_durable_after(std::time::Duration::from_secs(1));
+        let (h, joins) = (db.reader().unwrap(), db.seal_joins_begun());
+        let release = std::thread::spawn(move || {
+            wait_then_go_on(|| {
+                wait_past("the flush's join of the held seal", joins, || {
+                    h.seal_joins_begun()
+                });
+            });
+            h.hold_seal_durable_from_handle(false);
+        });
         db.flush().unwrap();
+        release.join().unwrap();
         assert_eq!(
             db.seal_waits().drains_early,
             0,
@@ -28481,6 +28697,12 @@ fn lift_once_parked(
         });
         h.lift_landing_holds_from_handle();
     })
+}
+
+/// `lift_once_parked` on the writer's wait for room in the frozen list,
+/// called before the write that waits.
+fn lift_once_waiting_for_room(db: &Db) -> std::thread::JoinHandle<()> {
+    lift_once_parked(db.reader().unwrap(), db.wake_counts().room.0, |c| c.room.0)
 }
 
 /// A wait (`wait_for`, `wait_past`) in a thread that must act whether or
@@ -28812,7 +29034,15 @@ fn idle(h: &Reader) -> supdb::db::IdleWakes {
 /// A store at rest, written, flushed and read, with its threads asleep:
 /// the segment work's loop asleep and the upkeep thread too, waited for by
 /// their counts. Returns the handle the test reads through.
-fn store_at_rest(name: &str, opts: Options) -> (PathBuf, Db, Reader) {
+///
+/// The controller's reading of the machine is held: room for every byte, and
+/// a memory group that refaults nothing. Read off the machine, a neighbour's
+/// refaults took the controller out of the phase the loop sleeps in
+/// (`Maint::idle_now`) for as long as they lasted.
+fn store_at_rest(name: &str, mut opts: Options) -> (PathBuf, Db, Reader) {
+    let inject = opts.zpages_inject.get_or_insert_with(Default::default);
+    inject.set_budget(1 << 50);
+    inject.set_refault_rate(0.0);
     let d = scratch(name);
     let mut db = Db::create(&d, opts).unwrap();
     for i in 0..20_000u32 {
@@ -29112,7 +29342,9 @@ fn a_stopped_store_sleeps_over_a_merge_it_may_not_land() {
 /// What a read asks of a stopped store's segment work -- the first
 /// partitioning (`Options::adaptive_shape`), the plan a scan is owed
 /// (`Options::merge_plan_idle`) -- the stop leaves undone, and the loop
-/// sleeps past it.
+/// sleeps past it. The loop is asleep before each scan and asleep again
+/// after it, once it has come out of as many sleeps as the scan took it
+/// from: its sleeps are one more than its wakes.
 #[test]
 fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
     for (what, shape, plan) in [("shape", true, false), ("plan", false, true)] {
@@ -29129,7 +29361,11 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             ..common::options()
         };
         let (d, db, h) = a_stopped_store(&format!("stopped-{what}"), opts, false);
+        let asleep = |c: &supdb::db::IdleWakes| c.sleeps + c.clock_sleeps > c.wakes;
+        let first = idle(&h);
         for _ in 0..3 {
+            wait_for("the loop asleep before a scan", || asleep(&idle(&h)));
+            let was = idle(&h);
             let mut n = 0;
             h.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
             assert_eq!(n, 100, "{what}");
@@ -29138,9 +29374,15 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
                 (0, STOPPED_PIECES),
                 "{what}: premise, pieces and no partition for the scan to ask about"
             );
-            let was = idle(&h);
-            sleeps_past(&h, was, "a sleep past a scan after the stop");
+            wait_for("a sleep past a scan after the stop", || {
+                let c = idle(&h);
+                asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
+            });
         }
+        assert!(
+            idle(&h).read_wakes > first.read_wakes,
+            "{what}: premise, a scan woke the loop"
+        );
         drop((h, db));
         let _ = std::fs::remove_dir_all(&d);
     }
