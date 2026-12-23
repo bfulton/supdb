@@ -109,38 +109,39 @@ fn a_tables_ends_refuse_and_take_nothing() {
     assert_eq!(hashed.vals.top, ARENA_BLOCKS);
     let run = MemTable::new_ordered(shape(), false);
     assert_eq!(run.keys.top << run.keys.shift, KEYS_BIAS as usize);
-    // SAFETY: the one writer of the structures below.
-    let mut key = unsafe { WriterKey::new() };
+    // SAFETY: the structures below are this test's own, written on its
+    // thread, a proof at a time.
+    let writing = || unsafe { Writing::for_test() };
     let a = ByteArena::with_shift(12, heap()).ending_at(3 << 12);
     for _ in 0..3 {
-        a.room(key.writing(), 4096).unwrap();
-        a.reserve(key.writing(), 4096);
+        a.room(writing(), 4096).unwrap();
+        a.reserve(writing(), 4096);
     }
-    let at = a.tail(key.writing());
+    let at = a.tail(writing());
     for n in [0, 1, 5000] {
-        let e = a.room(key.writing(), n).unwrap_err();
+        let e = a.room(writing(), n).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{n}: {e}");
     }
-    assert_eq!(a.tail(key.writing()), at);
+    assert_eq!(a.tail(writing()), at);
     // One value over the blocks that are left.
     let a = ByteArena::with_shift(12, heap()).ending_at(3 << 12);
-    a.room(key.writing(), 4096).unwrap();
-    a.reserve(key.writing(), 4096);
-    assert!(a.room(key.writing(), 3 * 4096).is_err());
-    a.room(key.writing(), 2 * 4096).unwrap();
+    a.room(writing(), 4096).unwrap();
+    a.reserve(writing(), 4096);
+    assert!(a.room(writing(), 3 * 4096).is_err());
+    a.room(writing(), 2 * 4096).unwrap();
     // And a stream, refused part way into its range.
     let a = ByteArena::with_shift(12, heap()).ending_at(3 << 12);
-    a.reserve_contig(key.writing(), 5000).unwrap();
-    assert!(a.reserve_contig(key.writing(), 3 * 4096).is_err());
-    assert_eq!(a.tail(key.writing()), 5000);
-    a.reserve_contig(key.writing(), 3 * 4096 - 5000).unwrap();
-    assert!(a.reserve_contig(key.writing(), 1).is_err());
+    a.reserve_contig(writing(), 5000).unwrap();
+    assert!(a.reserve_contig(writing(), 3 * 4096).is_err());
+    assert_eq!(a.tail(writing()), 5000);
+    a.reserve_contig(writing(), 3 * 4096 - 5000).unwrap();
+    assert!(a.reserve_contig(writing(), 1).is_err());
     // The slab, at its last number.
     let s = Slab::<u32>::new(heap());
     s.len
         .store(SLAB_BLOCKS << SLAB_SHIFT, AtomicOrdering::Relaxed);
     assert!(s.begins_block(), "the caller goes on to ask for the room");
-    let e = s.room(key.writing()).unwrap_err();
+    let e = s.room(writing()).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
 }
 

@@ -533,3 +533,4 @@ tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind 
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	62	72	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/cost-entries.txt	Db::forms_not_made	0	1	a test seam (testing) that counts the forms the upkeep could not make, read by tests/durable.rs, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Reader::release_shared_writes	0	1	a test seam (testing) that lifts the hold of the handles' writes from a handle's thread (tests/shared.rs, a freeze that waits for a held write), at no key, entry, block or step of an operation
+tests/data/sleeps.txt	tests/shared.rs flush_waits_for	0	1	a flush that waits for nobody is given the time to return in, while the write it must wait for is held; a flush that waits is never failed by it
