@@ -131,7 +131,10 @@ use super::*;
 /// the segment work on a thread of its own), which freezes the handed
 /// table. A failed write that is put back -- the log's, a run's, a merge's
 /// whose output is dropped with its inputs standing -- is answered once,
-/// by the call that met it or by the next commit.
+/// by the call that met it or by the next commit. So is a rotation of the
+/// log that is refused, and the step that says in the log that a run of
+/// ordered ingest closed with commits no sync covered: the call that
+/// answers it makes the step again, before anything is logged past the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPolicy {
     /// One fdatasync per commit. Durable per batch, LMDB's boundary. An
