@@ -622,6 +622,10 @@ with chance 1/(k+1), a quarter against three rows and an eleventh against
 ten. The window does not see a tenth, and is not asked to: the pairing does
 that, and the window is a report of drift.
 
+A cell of the engine's that every one of those ten rows holds and the new
+row does not fails it, by name: a cell that is not there is judged by nothing
+else. A change that takes a cell away names it in `gate::TAKEN_AWAY`.
+
 A row with a pass killed under its bound fails whatever its cells read,
 and the gate names each kill: its roster did not fit the bound, which is
 the number to move. That holds a kill in a rep the run cut and took

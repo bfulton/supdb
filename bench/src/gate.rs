@@ -332,6 +332,10 @@ pub struct Report {
     /// each fails the row, since a pass shorter than the minimum is one a
     /// stall of the host can be most of.
     pub short: Vec<String>,
+    /// The engine's cells every row of a full window holds and this one
+    /// does not (`gone`): each fails the row, since a cell that is not
+    /// there is worse than no window and would be named by nothing else.
+    pub gone: Vec<String>,
     /// The limit the row's mixes ran under, where it had one
     /// (`Row::pass_limit_secs`), with the passes it cut: a row whose
     /// mixes stopped at a limit is no row of the series, and fails.
@@ -380,6 +384,7 @@ impl Report {
             || !self.cold_refused_every_rep.is_empty()
             || !self.empty.is_empty()
             || !self.short.is_empty()
+            || !self.gone.is_empty()
             || self.limited.is_some()
     }
 
@@ -638,6 +643,15 @@ impl Report {
                 self.short.join("; ")
             ));
         }
+        if !self.gone.is_empty() {
+            out.push_str(&format!(
+                "GONE: {} engine cell{} every row of the window holds and this one does not ({}); \
+                 a cell taken away is named in gate::TAKEN_AWAY\n",
+                self.gone.len(),
+                if self.gone.len() == 1 { "" } else { "s" },
+                self.gone.join("; ")
+            ));
+        }
         if let Some((limit, cut)) = self.limited {
             out.push_str(&format!(
                 "LIMITED: the mixes ran under a limit of {limit} s, which cut {cut} of them; \
@@ -706,6 +720,44 @@ fn fmt(v: f64) -> String {
     } else {
         format!("{v:.2}")
     }
+}
+
+/// The workloads, arms and quantities the suite no longer measures, by
+/// name: a cell of one is not looked for in a row (`gone`), though the
+/// window's rows hold it. A change that takes one away names it here, and
+/// one no window holds any more is taken out.
+pub const TAKEN_AWAY: [&str; 0] = [];
+
+/// The engine's cells that every one of a full window's rows holds and
+/// `row` does not, of the keys and prior counts in `held`: less a phase's
+/// records, which are no cell, and what `taken` names.
+fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String> {
+    let have: std::collections::HashSet<(&str, &str, Option<u64>, &str)> = row
+        .measurements
+        .iter()
+        .filter(|m| !m.samples.is_empty())
+        .map(|m| (&*m.workload, &*m.arm, m.size, &*m.quantity))
+        .collect();
+    let mut out: Vec<String> = held
+        .iter()
+        .filter(|((w, a, z, q), n)| {
+            **n >= MIN_HISTORY
+                && !is_floor(w)
+                && !is_comparator(a)
+                && !crate::run::is_ops(q)
+                && !crate::run::is_secs(q)
+                && !crate::run::is_cpu(q)
+                && !crate::run::is_tail_count(q)
+                && ![w, a, q].iter().any(|s| taken.contains(&s.as_str()))
+                && !have.contains(&(w, a, *z, q))
+        })
+        .map(|((w, a, z, q), _)| {
+            let at = z.map_or("no rung".to_string(), |s| s.to_string());
+            format!("{w} {q} of {a} at {at}")
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// Every row under `runs/<scale>/` in the same class as `row`, except `row`
@@ -898,6 +950,11 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         cold_refused_every_rep: every_rep_refused(row),
         empty: empty_phases(row),
         short: short_passes(row),
+        gone: gone(
+            row,
+            &prior.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
+            &TAKEN_AWAY,
+        ),
         limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
         share,
     })
@@ -1060,6 +1117,62 @@ mod tests {
             commits: Default::default(),
             fresh_process: None,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
+        }
+    }
+
+    /// A cell of the engine's that every row of a full window holds and the
+    /// new row does not fails it, by name. One short of a window, one the
+    /// window lacks in a row, a comparator's, a record and one that was
+    /// taken away do not.
+    #[test]
+    fn a_cell_every_row_of_the_window_holds_and_the_new_one_lacks_fails_it() {
+        let (dir, rows) = fixture(MIN_HISTORY);
+        let mut new = rows[0].clone();
+        new.utc = "20270101T000000Z".into();
+        assert!(gate(&new, &dir).unwrap().gone.is_empty());
+        new.measurements.retain(|m| m.quantity != "p99_us");
+        let r = gate(&new, &dir).unwrap();
+        assert_eq!(r.gone, ["read p99_us of supdb at 10000"]);
+        assert!(r.failed() && !r.regressed());
+        assert_eq!(r.exit_code(), 1);
+        assert!(
+            r.render()
+                .contains("GONE: 1 engine cell every row of the window holds and this one does not (read p99_us of supdb at 10000)"),
+            "{}",
+            r.render()
+        );
+        // A cell with no sample in it is not there either.
+        new.measurements[0].samples.clear();
+        let held = |w: &str, a: &str, q: &str, n: usize| {
+            HashMap::from([(
+                (w.to_string(), a.to_string(), Some(10_000), q.to_string()),
+                n,
+            )])
+        };
+        let gone = |h: &HashMap<CellKey, usize>, t: &[&str]| super::gone(&new, h, t).len();
+        let full = MIN_HISTORY;
+        assert_eq!(gone(&held("read", "supdb", "reads_per_s", full), &[]), 1);
+        assert_eq!(gone(&held("read", "supdb", "p99_us", full), &[]), 1);
+        assert_eq!(gone(&held("read", "supdb", "p99_us", full - 1), &[]), 0);
+        assert_eq!(gone(&held("read", "lmdb", "p99_us", full), &[]), 0);
+        assert_eq!(gone(&held("wal-floor", "floor", "ops_per_s", full), &[]), 0);
+        for record in ["ops", "secs", "cpu_us_per_op", "commits"] {
+            assert_eq!(
+                gone(&held("read", "supdb", record, full), &[]),
+                0,
+                "{record}"
+            );
+        }
+        for taken in ["read", "supdb", "p99_us"] {
+            assert_eq!(gone(&held("read", "supdb", "p99_us", full), &[taken]), 0);
+        }
+        let (short, rows) = fixture(MIN_HISTORY - 1);
+        let mut new = rows[0].clone();
+        new.utc = "20270101T000000Z".into();
+        new.measurements.pop();
+        assert!(gate(&new, &short).unwrap().gone.is_empty());
+        for d in [dir, short] {
+            let _ = std::fs::remove_dir_all(d);
         }
     }
 
