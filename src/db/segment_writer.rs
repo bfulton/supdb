@@ -1909,6 +1909,10 @@ pub struct SegmentWriter {
     pub(super) buffers_mapped: blocks::Maps,
 }
 
+/// What a writer says of a piece that its file reads back otherwise than
+/// it was hashed.
+const LOST_PIECE: &str = "segment writer: the file no longer holds the records written to it";
+
 /// What a writer that bounds what it holds (`SegmentWriter::bounded`) lets
 /// stand before it asks which of the two to hold, in blocks of its block
 /// size: a megabyte at the default.
@@ -3260,9 +3264,7 @@ impl SegmentWriter {
                 };
                 let was = self.held_recs.get(a as usize..(a + piece) as usize);
                 if was.is_none_or(|b| crc32(b) != *crc) {
-                    return Err(err(
-                        "segment writer: the file no longer holds the records written to it",
-                    ));
+                    return Err(err(LOST_PIECE));
                 }
             }
         }
@@ -3934,7 +3936,14 @@ impl SegmentWriter {
             });
             let crc = match hashed {
                 Some(c) => {
-                    debug_assert_eq!(c, read_back(at, end)?, "the helper's piece is the file's");
+                    // A file that lost a page since its piece was hashed
+                    // reads otherwise with nothing of the writer's wrong:
+                    // refused, and asserted of nothing. A build without the
+                    // checks reads nothing back, and its row, the sums of
+                    // what was written, says so to the first open.
+                    if cfg!(debug_assertions) && c != read_back(at, end)? {
+                        return Err(err(LOST_PIECE));
+                    }
                     c
                 }
                 None => read_back(at, end)?,
