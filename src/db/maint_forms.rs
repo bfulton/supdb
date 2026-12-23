@@ -1864,8 +1864,15 @@ impl Maint {
     /// Whether the interval `census` read is one the page cache was filling
     /// in the room of forms given up (`Reader::give_up_blocks`): as many
     /// refaults as those forms held pages are the records' coming back, by
-    /// the group's count, or the store's own faults where it has none.
-    pub(super) fn z_refilling(&mut self, census: &zselect::Census) -> bool {
+    /// the group's count, or the store's own faults where it has none. Over
+    /// too once none has come for a model's period, the look for the raw
+    /// files begun (`z_refill_look`) counting as one: records that never
+    /// left have nothing to bring back.
+    pub(super) fn z_refilling(
+        &mut self,
+        census: &zselect::Census,
+        now: std::time::Duration,
+    ) -> bool {
         let given = self.shared.room_given.swap(0, AtomicOrdering::Relaxed);
         self.z_refill = self.z_refill.max(given / zselect::PAGE);
         let filling = self.z_refill > 0;
@@ -1881,7 +1888,15 @@ impl Maint {
             r => r,
         };
         let came = refaults.unwrap_or(census.reads.faults + census.scans.faults);
-        self.z_refill = self.z_refill.saturating_sub(came);
+        if given > 0 || came > 0 {
+            self.z_refill_came = None;
+        }
+        let last = *self.z_refill_came.get_or_insert(now);
+        self.z_refill = if now.saturating_sub(last) > zselect::S1_PERIOD {
+            0
+        } else {
+            self.z_refill.saturating_sub(came)
+        };
         self.shared
             .z
             .refill_left
@@ -1931,6 +1946,7 @@ impl Maint {
         }
         self.z_rewarm_join();
         self.shared.refill_due.store(false, AtomicOrdering::Relaxed);
+        self.z_refill_came = None;
         zfile::ZEvents::add(&self.shared.z.refills, 1);
         // The most the process held was with the forms: what is built from
         // here on is planned against what it holds without them.
@@ -2430,7 +2446,7 @@ impl Maint {
             footprint,
             rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
             displaced: self.z_faults_are_the_caches(now),
-            refilling: self.z_refilling(&census),
+            refilling: self.z_refilling(&census, now),
         };
         let d = self.zsel.step(&input);
         // The buy before the crossing: the crossing made now, ahead of the

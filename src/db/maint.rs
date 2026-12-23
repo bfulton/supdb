@@ -1174,6 +1174,7 @@ impl Maint {
             z_census_last: ZCensusSums::default(),
             z_census_refaults: None,
             z_refill: 0,
+            z_refill_came: None,
             z_kept: (0, std::time::Duration::ZERO),
             z_kept_scans: 0,
             z_waited: 0,

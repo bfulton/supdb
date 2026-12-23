@@ -15137,6 +15137,58 @@ fn the_raw_files_come_back_into_the_room_of_forms_given_up() {
     }
 }
 
+/// Forms given up over records that never left the page cache: nothing
+/// refaults, so the refill is over a second after the raw files were looked
+/// at, and a misfit that comes later is priced from its first interval.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refill_nothing_refaults_in_ends_and_a_later_misfit_is_priced_at_once() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let (dir, mut db, model, inject) = auto_store_with(
+        "auto-refill-quiet",
+        1 << 30,
+        0.0,
+        FAULT_1MS,
+        |o| {
+            o.upkeep = supdb::Upkeep::Background(1);
+            o.forms_trim_bytes = 1;
+        },
+        |_| {},
+    );
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    forms_over(&mut db, &keys);
+    advance_tick(&db, std::time::Duration::from_millis(100));
+    db.add_upkeep_wait(3_600_000_000_000);
+    assert!(db.count(&keys[0]).unwrap() > 0);
+    db.put(&keys[1], b"b");
+    db.commit().unwrap();
+    common::wait_for("the refill's look", || db.zpage_counts().refills == 1);
+    advance_tick(&db, std::time::Duration::from_millis(100));
+    assert!(db.zpage_counts().refill_left > 0, "a refill is on");
+    advance_tick(&db, std::time::Duration::from_millis(900));
+    assert!(db.zpage_counts().refill_left > 0, "a second is not up");
+    advance_tick(&db, std::time::Duration::from_millis(200));
+    assert_eq!(db.zpage_counts().refill_left, 0, "nothing came: over");
+
+    let c = db.zpage_counts();
+    inject.set_budget((c.model_hash_bytes + c.model_record_bytes) / 2);
+    inject.set_refault_rate(1_000_000.0);
+    advance_tick(&db, std::time::Duration::from_secs(1));
+    let c = db.zpage_counts();
+    assert_eq!((c.phase, c.sel_excess_ns), (1, 0), "SUSPECT: {c:?}");
+    let mut at = 0usize;
+    reads(&r, &keys, &inject, 640, &mut at, 3);
+    close_window(&db, &r, &keys[0]);
+    let c = db.zpage_counts();
+    assert!(c.sel_excess_ns > 0 || c.sel_builds > 0, "priced: {c:?}");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Point reads that fault beside a writer, in a store whose records would
 /// fit were the block cache's copies not there, and no scan: what the reads
 /// wait is counted toward giving the cache up, which ends the faults, and
