@@ -344,6 +344,71 @@ fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> supdb::R
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A batch lighter than its table, dropped with every block refused: the drop
+/// where it lies asks for none, so it is made and nothing is kept as lost.
+/// The store reads as before the batch, and the next batch commits, under the
+/// same refusal, and is there reopened. `how` is the way into the drop, with
+/// what it answers its own to assert.
+fn a_light_drop_asks_for_no_block(tag: &str, how: &dyn Fn(&mut Db)) {
+    let d = common::scratch(tag);
+    let o = opts();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    puts(&mut db, 512);
+    db.commit().unwrap();
+    let mut want = all(&db);
+    let h = db.reader().unwrap();
+    db.put(b"staged", b"s");
+    db.put(b"key-000007", b"over");
+    db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
+    let dropped = db.seal_waits().batches_dropped;
+    how(&mut db);
+    let w = db.seal_waits();
+    assert_eq!(w.batches_dropped, dropped + 1, "{tag}: the batch dropped");
+    assert_eq!(w.tables_remade, 0, "{tag}: where it lies");
+    assert_eq!(all(&db), want, "{tag}: the writer reads as before");
+    assert_eq!(all(&h), want, "{tag}: a handle reads as before");
+    db.put(b"key-000007", b"next");
+    db.commit()
+        .unwrap_or_else(|e| panic!("{tag}: the next commit: {e}"));
+    db.sync()
+        .unwrap_or_else(|e| panic!("{tag}: nothing is kept: {e}"));
+    want.insert(b"key-000007".to_vec(), vec![b"next".to_vec()]);
+    assert_eq!(all(&db), want, "{tag}: the next batch read");
+    db.refuse_blocks(BlockSite::Any, 0, 0);
+    drop(h);
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(all(&db), want, "{tag}: reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_refused_writes_light_batch_is_dropped_with_no_block() {
+    a_light_drop_asks_for_no_block("light-write", &|db| {
+        db.put(b"new", &vec![1u8; 5 << 20]);
+        db.commit().expect_err("the refused write is the answer");
+        assert!(db.blocks_refused() >= 1, "the premise, the write refused");
+    });
+}
+
+#[test]
+fn a_light_batch_is_rolled_back_with_no_block() {
+    a_light_drop_asks_for_no_block("light-rollback", &|db| {
+        db.rollback().unwrap();
+        assert_eq!(db.blocks_refused(), 0, "none asked for");
+    });
+}
+
+#[test]
+fn a_failed_commits_light_batch_is_dropped_with_no_block() {
+    a_light_drop_asks_for_no_block("light-commit", &|db| {
+        db.fail_next_wal_write(0);
+        db.commit().expect_err("the failed write is the answer");
+        assert_eq!(db.blocks_refused(), 0, "none asked for");
+    });
+}
+
 /// The drop of a batch with a write refused its block.
 #[test]
 fn a_refused_write_whose_drop_is_refused_keeps_the_failure() {
