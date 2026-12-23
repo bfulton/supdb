@@ -149,7 +149,7 @@ names, or is made from one and can be made again.
 | `LOCK` | held under `flock` while the store is open |
 | `manifest`, `manifest.alt` | the two slots the manifest is written to in turn |
 | `wal-<id>` | the log's files; `spare-<id>`, a retired one kept for reuse |
-| `seg-*.sup`, `pcs-*.sup` | level-0 pieces: segments a seal wrote, a `pcs-` one cut at the partitions' boundaries |
+| `seg-*.sup`, `pcs-*.sup` | level-0 pieces, a `pcs-` one cut at a partition's boundary or a segment's limit |
 | `par-*.sup` | partitions, with their key range in the name |
 | `ord-*.oidx` | a segment's ordered index |
 | `zpg-*.zpg` | a partition's form file |

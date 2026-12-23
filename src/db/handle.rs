@@ -2472,6 +2472,37 @@ impl Reader {
         self.shared_local.borrow().rewrites
     }
 
+    /// A test's: the wait of `Db::hold_shared_writes`, `most` long or until
+    /// the hold is lifted.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hold_write(&self, most: std::time::Duration) {
+        self.shared
+            .shared_writes_held
+            .fetch_add(1, AtomicOrdering::AcqRel);
+        let t = std::time::Instant::now();
+        while t.elapsed() < most
+            && self
+                .shared
+                .shared_write_hold_us
+                .load(AtomicOrdering::Acquire)
+                != 0
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1).min(most));
+        }
+    }
+
+    /// A test's: lifts `Db::hold_shared_writes` from the thread of a
+    /// handle, since a freeze that waits for the held write holds the
+    /// writer.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn release_shared_writes(&self) {
+        self.shared
+            .shared_write_hold_us
+            .store(0, AtomicOrdering::Release);
+    }
+
     /// A test's: whether a freeze's grace waits at `Db::hold_shared_grace`.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -2521,10 +2552,7 @@ impl Reader {
             .shared_write_hold_us
             .load(AtomicOrdering::Relaxed);
         if hold > 0 {
-            self.shared
-                .shared_writes_held
-                .fetch_add(1, AtomicOrdering::AcqRel);
-            std::thread::sleep(std::time::Duration::from_micros(hold));
+            self.hold_write(std::time::Duration::from_micros(hold));
         }
         let mut l = self.shared_local.borrow_mut();
         let hash = mem.hash(key);

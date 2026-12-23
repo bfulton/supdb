@@ -1162,6 +1162,17 @@ fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it() {
 #[test]
 fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe() {
     const CAP: usize = 1 << 20;
+    // A write that goes on asking a slot refused for good ends the process.
+    let (_done, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let waited = ended.recv_timeout(std::time::Duration::from_secs(20));
+        if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            // Not by `eprintln`, which the harness keeps.
+            let said = b"watchdog: a write past a refused slot never ended\n";
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), said);
+            std::process::exit(101);
+        }
+    });
     let m = std::sync::Arc::new(table(CAP));
     let mask = m.index().unwrap().mask;
     let home = |i: u64| slot_of(m.hash(&key(i)), mask);

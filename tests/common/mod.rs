@@ -862,12 +862,17 @@ pub struct Watchdog {
 
 impl Watchdog {
     pub fn arm(what: &'static str) -> Watchdog {
+        Watchdog::arm_for(60, what)
+    }
+
+    /// `arm` with a bound of `secs`, for a test of a few small writes.
+    pub fn arm_for(secs: u64, what: &'static str) -> Watchdog {
         let (done, rx) = std::sync::mpsc::channel::<()>();
         let watch = std::thread::spawn(move || {
-            // The drop's hang-up ends the wait; a minute with neither ends
+            // The drop's hang-up ends the wait; the bound with neither ends
             // the process.
             if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                rx.recv_timeout(std::time::Duration::from_secs(60))
+                rx.recv_timeout(std::time::Duration::from_secs(secs))
             {
                 watchdog_exit(what);
             }

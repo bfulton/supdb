@@ -558,6 +558,42 @@ fn a_freeze_settles_its_table_only_once_an_overwrite_in_flight_is_through() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A hold's microseconds past every test's end: one that is lifted.
+const HELD: u64 = 600_000_000;
+
+/// The writer's flush beside a write that is held: it has not returned
+/// while the write is, and does once `release` has let the write go. The
+/// freeze is seen to come to its wait for the writers first, by the grace's
+/// hold there; the sleep after it is for a flush that waits for nobody to
+/// return in, and one that waits is never failed by it.
+fn flush_waits_for(
+    db: &mut Db,
+    gate: supdb::Reader,
+    what: &str,
+    mut release: impl FnMut(&supdb::Reader) + Send,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    db.hold_shared_grace(true);
+    let back = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let back = &back;
+        s.spawn(move || {
+            let _go = OnDrop(|| {
+                gate.release_shared_grace();
+                release(&gate);
+            });
+            wait_for("the freeze to come to the writers", || {
+                gate.shared_grace_holding()
+            });
+            gate.release_shared_grace();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!back.load(SeqCst), "the flush did not wait for {what}");
+        });
+        db.flush().unwrap();
+        back.store(true, SeqCst);
+    });
+}
+
 /// A freeze waits out the handle still writing the table it replaces: a
 /// handle's write held between taking the state and writing its table, a
 /// flush that freezes and seals the table meanwhile, and the write is in
@@ -566,13 +602,14 @@ fn a_freeze_settles_its_table_only_once_an_overwrite_in_flight_is_through() {
 /// have left it in a table nothing reads.
 #[test]
 fn a_freeze_waits_out_a_write_holding_the_table_it_replaces() {
-    let _w = Watchdog::arm("the grace test waited a minute: a freeze never let go");
+    let _w = Watchdog::arm_for(20, "the grace test's freeze never let go");
     let d = scratch("grace");
     let mut db = Db::create(&d, options(256 << 10)).unwrap();
     db.put(b"before", b"0");
     db.commit().unwrap();
     let r = db.reader().unwrap();
-    db.hold_shared_writes(200_000);
+    let gate = db.reader().unwrap();
+    db.hold_shared_writes(HELD);
     std::thread::scope(|s| {
         let held = s.spawn(move || {
             assert!(r.put(b"held", b"landed").unwrap());
@@ -584,13 +621,9 @@ fn a_freeze_waits_out_a_write_holding_the_table_it_replaces() {
         while db.shared_writes_held() == 0 {
             std::thread::yield_now();
         }
-        let t = std::time::Instant::now();
-        db.flush().unwrap();
-        assert!(
-            t.elapsed() >= std::time::Duration::from_millis(100),
-            "the flush did not wait for the held write ({:?})",
-            t.elapsed()
-        );
+        flush_waits_for(&mut db, gate, "the held write", |gate| {
+            gate.release_shared_writes()
+        });
         held.join().unwrap();
     });
     db.hold_shared_writes(0);
@@ -1937,6 +1970,8 @@ enum End {
     CloseInRmw,
     /// The writes made while the close stands past its last freeze.
     Closing,
+    /// By a crash's stand-in, which keeps nothing.
+    Crash,
 }
 
 /// Every write through `r`, whose store has ended, is refused by words that
@@ -1961,7 +1996,7 @@ fn writes_refused(r: &supdb::Reader, what: &str) {
 /// the store ended, and the handle's reads go on.
 #[test]
 fn a_write_through_a_handle_whose_store_has_ended_is_refused() {
-    let _w = Watchdog::arm("a store's end beside a handle waited a minute");
+    let _w = Watchdog::arm_for(20, "a store's end beside a handle never ended");
     for end in [
         End::Close,
         End::CloseEmpty,
@@ -1970,6 +2005,7 @@ fn a_write_through_a_handle_whose_store_has_ended_is_refused() {
         End::DropInRmw,
         End::CloseInRmw,
         End::Closing,
+        End::Crash,
     ] {
         let what = format!("{end:?}");
         let d = scratch(&format!("ended-{what}"));
@@ -1981,6 +2017,7 @@ fn a_write_through_a_handle_whose_store_has_ended_is_refused() {
         match end {
             End::Close | End::CloseEmpty => db.close().unwrap(),
             End::Drop => drop(db),
+            End::Crash => db.crash(),
             End::DropUnderCursor => {
                 let c = r.cursor(b"", 10);
                 drop(db);
@@ -2037,8 +2074,8 @@ fn a_write_through_a_handle_whose_store_has_ended_is_refused() {
 /// handle's write by asking for a commit (`Options::share_on_write`).
 #[test]
 fn a_write_past_the_end_of_a_store_that_shares_on_demand_is_refused() {
-    for close in [true, false] {
-        let d = scratch(&format!("ended-asks-{close}"));
+    for end in [End::Close, End::Drop, End::Crash] {
+        let d = scratch(&format!("ended-asks-{end:?}"));
         let mut db = Db::create(
             &d,
             Options {
@@ -2051,12 +2088,12 @@ fn a_write_past_the_end_of_a_store_that_shares_on_demand_is_refused() {
         db.put(b"a", b"1");
         db.commit().unwrap();
         let r = db.reader().unwrap();
-        if close {
-            db.close().unwrap();
-        } else {
-            drop(db);
+        match end {
+            End::Close => db.close().unwrap(),
+            End::Crash => db.crash(),
+            _ => drop(db),
         }
-        writes_refused(&r, if close { "closed" } else { "dropped" });
+        writes_refused(&r, &format!("{end:?}"));
         assert_eq!(handle_values(&r, b"a"), [b"1".to_vec()]);
         drop(r);
         let _ = std::fs::remove_dir_all(&d);
@@ -2110,7 +2147,7 @@ enum LetGo {
 /// table meanwhile, and the write is in what the flush made durable.
 #[test]
 fn a_freeze_waits_out_a_write_made_past_a_snapshot_let_go_inside_an_operation() {
-    let _w = Watchdog::arm("a freeze beside a let-go snapshot's write waited a minute");
+    let _w = Watchdog::arm_for(20, "a freeze beside a let-go snapshot's write never ended");
     for how in [
         LetGo::CursorPut,
         LetGo::CursorRmw,
@@ -2125,12 +2162,11 @@ fn a_freeze_waits_out_a_write_made_past_a_snapshot_let_go_inside_an_operation() 
         assert!(r.put(b"a", b"0").unwrap());
         assert!(r.put(b"held", b"before").unwrap());
         r.snapshot();
-        // The put is held for a while, and the rmw at its overwrite until
-        // the freeze has closed the table to writes.
+        // The put is held by the store's seam and the rmw at its overwrite.
         let rmw = matches!(how, LetGo::CursorRmw);
-        let look = db.reader().unwrap();
-        look.hold_rewrites(rmw);
-        db.hold_shared_writes(if rmw { 0 } else { 500_000 });
+        let gate = db.reader().unwrap();
+        gate.hold_rewrites(rmw);
+        db.hold_shared_writes(if rmw { 0 } else { HELD });
         std::thread::scope(|s| {
             let held = s.spawn(move || match how {
                 LetGo::ScanPut => {
@@ -2157,25 +2193,14 @@ fn a_freeze_waits_out_a_write_made_past_a_snapshot_let_go_inside_an_operation() 
                     drop(c);
                 }
             });
-            while db.shared_writes_held() == 0 && !look.rewrite_holding() {
+            while db.shared_writes_held() == 0 && !gate.rewrite_holding() {
                 assert!(!held.is_finished(), "{how:?}: the write was not held");
                 std::thread::yield_now();
             }
-            if rmw {
-                s.spawn(move || {
-                    wait_for("the freeze to close the table", || {
-                        !look.put(b"beside", b"").unwrap()
-                    });
-                    look.hold_rewrites(false);
-                });
-            }
-            let t = std::time::Instant::now();
-            db.flush().unwrap();
-            assert!(
-                rmw || t.elapsed() >= std::time::Duration::from_millis(100),
-                "{how:?}: the flush did not wait for the held write ({:?})",
-                t.elapsed()
-            );
+            flush_waits_for(&mut db, gate, &format!("the held write, {how:?}"), |gate| {
+                gate.release_shared_writes();
+                gate.hold_rewrites(false);
+            });
             held.join().unwrap();
         });
         db.hold_shared_writes(0);
@@ -2202,7 +2227,7 @@ fn a_freeze_waits_out_a_write_made_past_a_snapshot_let_go_inside_an_operation() 
 /// begun after see it.
 #[test]
 fn a_standing_read_of_a_handle_that_wrote_keeps_no_freeze_waiting() {
-    let _w = Watchdog::arm("a freeze waited a minute on a read of its own thread");
+    let _w = Watchdog::arm_for(20, "a freeze never ended on a read of its own thread");
     let d = scratch("standing-read");
     let mut db = Db::create(&d, options(256 << 10)).unwrap();
     let r = db.reader().unwrap();
@@ -2268,7 +2293,7 @@ fn a_standing_read_of_a_handle_that_wrote_keeps_no_freeze_waiting() {
 /// table, and the put made again finds it.
 #[test]
 fn a_put_refused_under_a_cursor_lands_once_the_writer_has_committed() {
-    let _w = Watchdog::arm("a put under a cursor never landed");
+    let _w = Watchdog::arm_for(20, "a put under a cursor never landed");
     let d = scratch("share-under-cursor");
     let mut db = Db::create(
         &d,
@@ -2304,7 +2329,10 @@ fn a_put_refused_under_a_cursor_lands_once_the_writer_has_committed() {
 /// table.
 #[test]
 fn a_flush_inside_an_rmws_closure_seals_its_put() {
-    let _w = Watchdog::arm("a flush inside an rmw's closure waited on its own write");
+    let _w = Watchdog::arm_for(
+        20,
+        "a flush inside an rmw's closure waited on its own write",
+    );
     for (what, second) in [("lean", &b"bbbb"[..]), ("resized", b"longer")] {
         let d = scratch(&format!("rmw-flush-{what}"));
         let mut db = Db::create(&d, options(256 << 10)).unwrap();
