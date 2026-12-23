@@ -2451,6 +2451,7 @@ impl Maint {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(&self.dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
+        let part_totals = PartTotals::of(&segs);
         self.shared
             .raw_ahead
             .store(raw_ahead_on(data_bytes), AtomicOrdering::Relaxed);
@@ -2526,6 +2527,7 @@ impl Maint {
                 mean_key_bytes,
                 store_bytes,
                 data_bytes,
+                part_totals,
                 l0_aligned,
                 parts,
                 piece_runs: piece_runs.clone(),

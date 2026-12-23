@@ -88,6 +88,24 @@ mod raw_ahead_tests {
 /// kilobytes, and a walk past this much has the hardware's own stream.
 pub(super) const SCAN_RAW_AHEAD_CAP: usize = 16 << 10;
 
+/// The partitions of a segment set added up. A level-0 piece counts in
+/// neither: a piece sealed from updates holds keys a partition holds.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PartTotals {
+    pub(super) keys: usize,
+    pub(super) blocks: usize,
+}
+
+impl PartTotals {
+    pub(super) fn of(segs: &[std::sync::Arc<Seg>]) -> PartTotals {
+        let parts = segs.iter().take_while(|s| s.level > 0);
+        parts.fold(PartTotals::default(), |t, s| PartTotals {
+            keys: t.keys + s.blob.keys(),
+            blocks: t.blocks + s.blocks(),
+        })
+    }
+}
+
 /// What a reader reads: the store as of a publish. The writer builds a
 /// new one at every seal, join, merge or freeze and swaps it in whole,
 /// so a reader that loaded the old one keeps it, unchanged, until its
@@ -148,6 +166,10 @@ pub(super) struct State {
     /// the segment set: what the seal is sized against, so the cadence
     /// does not move when the record format changes the file's density.
     pub(super) data_bytes: u64,
+    /// The partitions' keys and blocks (`PartTotals`), refreshed with the
+    /// segment set: a commit, a pass and a scan ask for them, and a walk of
+    /// the partitions there is a price that grows with the store.
+    pub(super) part_totals: PartTotals,
     /// Whether every level-0 piece is aligned to a partition -- its fence
     /// one partition's -- so a read finds the pieces over its key by
     /// binary search instead of a walk over all of them; see

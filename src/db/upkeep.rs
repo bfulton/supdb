@@ -1431,12 +1431,7 @@ impl Db {
         let (gen, log, len, wm, keys, lives) = {
             let st = self.r.state();
             let mem = &st.mem;
-            let keys: usize = st
-                .segs
-                .iter()
-                .filter(|s| s.level > 0)
-                .map(|s| s.blob.keys())
-                .sum();
+            let keys: usize = st.part_totals.keys;
             let (log, len, wm) = mem.staged_at(self.wkey.writing());
             (st.gen, log, len, wm, keys, st.lives)
         };

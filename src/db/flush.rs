@@ -425,6 +425,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
+            part_totals: cur.part_totals,
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -825,12 +826,7 @@ impl Db {
             self.seal_life = life;
             self.seal_since_scan = 0;
         }
-        let keys: usize = self
-            .segs()
-            .iter()
-            .filter(|s| s.level > 0)
-            .map(|s| s.blob.keys())
-            .sum();
+        let keys: usize = self.state().part_totals.keys;
         let scans = reads_around(life, self.seal_since_scan, keys);
         if !scans {
             self.shared
@@ -2164,6 +2160,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
+            part_totals: cur.part_totals,
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -2456,6 +2453,7 @@ impl Db {
                 mean_key_bytes: cur.mean_key_bytes,
                 store_bytes: cur.store_bytes,
                 data_bytes: cur.data_bytes,
+                part_totals: cur.part_totals,
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),

@@ -511,6 +511,7 @@ impl Db {
             let mean_key_bytes = 0;
             let store_bytes = 0;
             let data_bytes = 0;
+            let part_totals = PartTotals::default();
             let l0_aligned = false;
             let segs_tombs = false;
             let segs_bare = false;
@@ -554,6 +555,7 @@ impl Db {
                 mean_key_bytes,
                 store_bytes,
                 data_bytes,
+                part_totals,
                 l0_aligned,
                 parts,
                 piece_runs,
@@ -2623,6 +2625,7 @@ impl Db {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
+        let part_totals = PartTotals::of(&segs);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
@@ -2666,6 +2669,7 @@ impl Db {
             mean_key_bytes,
             store_bytes,
             data_bytes,
+            part_totals,
             l0_aligned,
             parts,
             piece_runs,

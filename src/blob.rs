@@ -1124,6 +1124,14 @@ thread_local! {
 /// Reader ids, one per open.
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: how many blobs this thread has asked for their keys
+    /// (`Blob::keys`), which a walk that adds up a store's segments asks
+    /// each of.
+    pub(crate) static KEYS_ASKED: Cell<u64> = const { Cell::new(0) };
+}
+
 /// What a derived file that copies a segment's records (a form file of the z
 /// form, `db::zpages`) binds itself to, as the segment says it of itself:
 /// every quantity a writer fixes once and nothing changes after. The form file
@@ -1575,6 +1583,8 @@ impl<B: Bytes> Blob<B> {
     }
 
     pub fn keys(&self) -> usize {
+        #[cfg(test)]
+        KEYS_ASKED.with(|n| n.set(n.get() + 1));
         match &self.index {
             Index::Flat { idx, .. } => idx.len(),
             Index::Sparse(s) => s.hdr.nkeys,

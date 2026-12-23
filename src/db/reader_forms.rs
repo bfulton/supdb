@@ -2493,12 +2493,7 @@ impl Reader {
         // thousand keys, three pieces into the lag sweep's burst, two
         // percent of the store was 1,040 writes against the 600 it meant,
         // and a commit of a thousand stopped crossing it.
-        let keys: usize = self
-            .segs()
-            .iter()
-            .filter(|s| s.level > 0)
-            .map(|s| s.blob.keys())
-            .sum();
+        let keys: usize = self.state().part_totals.keys;
         // The bound is a share of the store's keys and not a count, for
         // the reason the seal cap's floor is: a count that is free at one
         // rung is five settles at the next.
@@ -2874,7 +2869,7 @@ impl Reader {
     /// a prune leaves at most half of what calls the next.
     pub(super) fn prune_settle_built(&self) {
         let np = self.segs().partition_point(|s| s.level > 0);
-        let blocks: usize = self.segs()[..np].iter().map(|s| s.blocks()).sum();
+        let blocks = self.state().part_totals.blocks;
         let mut list = self.fs().settle_built_at.borrow_mut();
         if list.len() <= SETTLE_BUILT_LIST.max(2 * blocks) {
             return;
