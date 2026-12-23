@@ -398,8 +398,6 @@ pub fn from_totals(
     for _ in 0..keys {
         p.push(max_key_len, 0);
     }
-    // As the planner has it, a run past what one extent holds is not inline.
-    let inline_max = inline_max.min(MAX_RUN);
     // The most the inline runs put in the records: every byte there is, or
     // every key's run as long as an inline one may be, and each record's
     // padding.
