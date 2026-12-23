@@ -178,6 +178,11 @@ pub mod wasmapi;
 #[cfg(doctest)]
 mod not_lent;
 
+/// The Rust of the browser reader's README compiles.
+#[cfg(doctest)]
+#[doc = include_str!("../web/README.md")]
+mod web_readme {}
+
 pub use blob::{Blob, BlobOptions, SparseBlob};
 #[cfg(not(target_family = "wasm"))]
 pub use bytes::MmapBytes;
