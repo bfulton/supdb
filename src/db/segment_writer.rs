@@ -528,7 +528,8 @@ impl AlignedWriter {
     }
 
     /// A piece landed on the file: the helper, started the first time the
-    /// file is an `ahead` long, is told how far the file goes.
+    /// file is an `ahead` long, or two `back` for a run that gives its
+    /// blocks up (`set_gives_up`), is told how far the file goes.
     pub(super) fn landed(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
             let from = match self.back {
@@ -646,7 +647,7 @@ impl AlignedWriter {
     /// it. One open where the helper is spawned; its syncs and reads go
     /// through it, and it is closed with the thread.
     ///
-    /// Opened once `ahead` bytes are on the file, so after writes its syncs
+    /// Opened once bytes are on the file (`landed`), so after writes its syncs
     /// cover: the one open inside a process taken late, and sound for it.
     /// The writer's own description, open from the file's making, syncs the
     /// same bytes and is told any writeback error on them, and keeps it
@@ -665,7 +666,11 @@ impl AlignedWriter {
     /// The thread syncs on a description of its own, so the writer's
     /// fdatasync is told of the same writeback error whether or not the
     /// thread has stored its word yet; the word answers it where the
-    /// writer's description was not told.
+    /// writer's description was not told. A sync of the thread's still in
+    /// flight is not waited for: a failed writeback is told to both
+    /// descriptions, and a flush of the device's cache that fails there
+    /// covers no byte this sync's own flush, made after its pages were
+    /// written, did not.
     pub(super) fn synced_all(&mut self) -> std::io::Result<()> {
         if let Some(h) = &self.helper {
             let code = h.shared.error.load(AtomicOrdering::Acquire);
@@ -4573,10 +4578,10 @@ pub struct SegmentOptions {
     /// shape in two sittings. What the thread's sync saves the close, its
     /// presence beside the writer's last pieces and the finish costs
     /// more at those sizes, by a mechanism the stamps did not name.
-    /// A run whose commits are not synced starts the thread at two eighths of
-    /// this all the same, and syncs no sooner: the thread waits for
-    /// writebacks there, and what they give back is the memory of the run's
-    /// table (`RUN_BACK`).
+    /// On Linux a run whose commits are not synced starts the thread at two
+    /// megabytes, or a quarter of this where that is less, and syncs no
+    /// sooner: the thread waits for writebacks there, and what they give
+    /// back is the memory of the run's table (`RUN_BACK`).
     pub sync_ahead: u64,
     /// A test's: every fdatasync the helper thread of a writer made with
     /// these options would issue is skipped and reported as `EIO`, as a
