@@ -4573,12 +4573,12 @@ impl Reader {
                     // asks the budget what the fill asks it.
                     && !self.cache_binds()
                     && !self.cache_over_binds()
+                    // A damaged block's records are in no copy.
+                    && !table.is_unbuildable(b)
                 {
                     self.convert_settled(at, b, table);
                     // The walk a patch left the fill where it left a form
                     // at the dense count (`patch_block`), which the form
-                    // A damaged block's records are in no copy.
-                    && !table.is_unbuildable(b)
                     // converted here no longer does: the fill meets the
                     // light forms on it (`Options::settle_convert_fills`).
                     if self.opts.settle_convert_fills
