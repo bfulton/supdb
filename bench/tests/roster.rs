@@ -11,11 +11,13 @@ use supdb_bench::{engines, gate, run};
 
 /// The cells of the engine's a run of today's suite records at one rung, as
 /// (workload, quantity) with a thread count out of the name: the default
-/// arm's and the held arm's, which between them make every pass a row makes.
+/// arm's, the buffered arm's, which a crash can take batches from, and the
+/// held arm's where FASTER builds. Between them they make every pass a row
+/// makes, on every host.
 fn todays() -> BTreeSet<(String, String, bool)> {
     let out = std::env::temp_dir().join(format!("supdb-next-roster-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
-    let mut arms = vec!["supdb"];
+    let mut arms = vec!["supdb", "supdb-ingest"];
     arms.extend(engines::ARMS.iter().filter(|a| **a == "supdb-heldnoframes"));
     let status = Command::new(env!("CARGO_BIN_EXE_bench"))
         .args(["run", "--scale", "quick", "--reps", "1", "--top", "10000"])

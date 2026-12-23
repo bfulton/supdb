@@ -70,8 +70,8 @@
 #            the first again with the block cache on and the options
 #            varied, and the first two with the store's partitions asked to change
 #            form as they run (ZFUZZ_CONVERT), each failing a range in
-#            which none left the stride form.
-#            The test group's binaries, so it builds nothing of its own. Its
+#            which none left the stride form. Its binaries are onefile's,
+#            built by whichever of the two runs first. Its
 #            own group because a switch that only a hand ran checked nothing
 #            between two hand runs: the adaptations it made of other tests,
 #            and the stride form under threads and under a checkpoint, ran
@@ -89,7 +89,7 @@
 #            form forced, and with the key sections checked as they are
 #            read (ZFUZZ_KEYCHECK), each failing a range in which no store
 #            kept a file in its data file, the last also one that left no
-#            segment on its checks. The test group's binaries. Its
+#            segment on its checks. The stride group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
 #   lint     clippy at -D warnings, for this host and for the macOS target,
@@ -179,7 +179,13 @@
 #            under a toggle alone, or not in the probes the line names)
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
-#            them under callgrind, most of an hour, and needs valgrind
+#            them under callgrind, more than an hour, and needs valgrind
+#   cost-red, cost-count
+#            the cost group in its halves, which CI runs side by side
+#            (.github/workflows/cost.yml): the red input, or the steps of it
+#            COST_RED_STEPS names, and the count, which says where its red
+#            input runs. The count's green stands only where every step of
+#            the red input passed too
 #   pair     the suite at HEAD against the suite at the base scripts/base.sh
 #            decides, PAIR_BASE the explicit override: two builds of the
 #            bench alternated a process at a time, two sittings with the
@@ -501,6 +507,13 @@ supdev_tests() {
   # stand-in children, and its reading of this script's groups.
   cargo test --profile checked --no-fail-fast --manifest-path supdev/Cargo.toml \
     --target-dir target/supdev
+}
+cost_count() {
+  # What a store in the clear pays, counted against the base.
+  base=$(SUPDB_BASE="${COST_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+  echo "cost: the base is $base"
+  # shellcheck disable=SC2086
+  sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
 }
 
 for g in $groups; do
@@ -844,10 +857,17 @@ for g in $groups; do
       # The red input first: a count that has not failed where it must
       # has earned no verdict on the head.
       sh scripts/cost-red.sh || exit 1
-      base=$(SUPDB_BASE="${COST_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
-      echo "cost: the base is $base"
-      # shellcheck disable=SC2086
-      sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
+      cost_count
+      ;;
+    cost-red)
+      say "cost-red"
+      sh scripts/cost-red.sh || exit 1
+      ;;
+    cost-count)
+      say "cost-count"
+      echo "cost: the red input is not run here: it is the group cost-red," \
+        "whose steps CI runs in the jobs beside this one (.github/workflows/cost.yml)"
+      cost_count
       ;;
     pair)
       say "pair"
@@ -1054,7 +1074,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac
