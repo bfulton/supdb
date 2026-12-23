@@ -137,7 +137,7 @@ impl ColdRefused {
 
 /// A pass the run's limit on a pass's length cut (`cut`, `bench run
 /// --pass-limit`): the arm, the rung and the rep, the phase as the row names
-/// its quantities (`ycsb-B`, `threads-A_3t`), and the operations it made of
+/// its quantities (`mix100-B`, `threads-A_3t`), and the operations it made of
 /// its count over the seconds it ran, which its cell is the rate of.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cut {
@@ -148,6 +148,19 @@ pub struct Cut {
     pub ops: u64,
     pub count: u64,
     pub secs: f64,
+}
+
+/// The name today of a mix that commits a hundred writes at a time, from the
+/// name a row banked before `ycsb1` calls it by: the cell is the same, and its
+/// history with it, where a name that said YCSB said what it was not.
+fn mix_today(workload: &str) -> Option<String> {
+    let (family, letter) = workload.split_once('-')?;
+    let family = match family {
+        "ycsb" => "mix100",
+        "ycsbs" => "mix100s",
+        _ => return None,
+    };
+    matches!(letter, "A" | "B" | "C" | "D" | "E" | "F").then(|| format!("{family}-{letter}"))
 }
 
 /// A pass the kernel killed under the run's bound (`run::PassOutcome`):
@@ -342,7 +355,14 @@ impl Row {
 
     pub fn read(path: &Path) -> io::Result<Row> {
         let text = std::fs::read_to_string(path)?;
-        serde_json::from_str(&text).map_err(io::Error::other)
+        let mut row: Row = serde_json::from_str(&text).map_err(io::Error::other)?;
+        let names = row.measurements.iter_mut().map(|m| &mut m.workload);
+        for name in names.chain(row.cut.iter_mut().map(|c| &mut c.phase)) {
+            if let Some(today) = mix_today(name) {
+                *name = today;
+            }
+        }
+        Ok(row)
     }
 
     /// Which rows are comparable. Derived here, at read time, from the
@@ -553,6 +573,42 @@ mod tests {
         );
         assert_eq!(back.machine.read_ahead_kb, Some(128));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A banked row's mixes are read under the names they have today, every
+    /// other cell under its own, and a row of today's as it was written.
+    #[test]
+    fn a_banked_rows_mixes_are_read_under_todays_names() {
+        for (banked, today) in [
+            ("ycsb-A", "mix100-A"),
+            ("ycsb-F", "mix100-F"),
+            ("ycsbs-C", "mix100s-C"),
+            ("ycsb1-A", "ycsb1-A"),
+            ("mix100-A", "mix100-A"),
+            ("threads-A", "threads-A"),
+            ("ycsb-A-uniform", "ycsb-A-uniform"),
+            ("read", "read"),
+        ] {
+            let got = mix_today(banked).unwrap_or_else(|| banked.to_string());
+            assert_eq!(got, today);
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("runs/quick");
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        let path = paths.last().unwrap();
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains("\"ycsbs-A\""));
+        let row = Row::read(path).unwrap();
+        let has = |w: &str| row.measurements.iter().any(|m| m.workload == w);
+        assert!(has("mix100-A") && has("mix100s-A") && has("read"));
+        assert!(!row
+            .measurements
+            .iter()
+            .any(|m| m.workload.starts_with("ycsb")));
     }
 
     /// The keys' shape is a class of its own, after the bound: a row of

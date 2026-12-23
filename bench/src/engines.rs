@@ -5652,7 +5652,7 @@ impl ThreadWriter for SupdbWriter<'_> {
                     .push(key, read.then_some(self.newest.as_slice()), value, seen);
                 n
             };
-            if self.pending.len() >= crate::run::YCSB_BATCH {
+            if self.pending.len() >= crate::run::MIX_BATCH {
                 self.make_pending()?;
             }
             Ok(n)

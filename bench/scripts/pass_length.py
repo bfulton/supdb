@@ -50,7 +50,7 @@ def count(workload, quantity, size):
         return size * threads * (100 if m else 1)
     if workload == "scan-mixed" and quantity.startswith("entries_per_s"):
         return size * threads * 100
-    if workload.startswith("ycsb") and quantity == "ops_per_s":
+    if workload.startswith(("ycsb-", "ycsbs-", "mix100")) and quantity == "ops_per_s":
         return max(size // 6, 1000)
     if workload == "scan-lag" and quantity.startswith("entries_per_s"):
         return size

@@ -7,7 +7,7 @@
 //! suite is a sequence of ranks. So what a form costs a workload in faults
 //! under a cache of `C` bytes is a property of the two, computable with no
 //! store: this probe drives the row's own passes (`run::replay_row`, the
-//! suite's generators and `ycsb` itself) through an LRU over each form's
+//! suite's generators and `one_mix` itself) through an LRU over each form's
 //! pages, at each capacity asked for, and prints the misses an operation.
 //!
 //! Beside each exact cache it prints two estimates a store could afford:

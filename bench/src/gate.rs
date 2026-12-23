@@ -2309,8 +2309,8 @@ mod tests {
             Some("beside secs")
         );
         assert_eq!(
-            cell("ycsbs-E", "ops_per_s").as_deref(),
-            Some("ycsbs-E secs")
+            cell("mix100s-E", "ops_per_s").as_deref(),
+            Some("mix100s-E secs")
         );
         assert_eq!(cell("read-latency", "p99_us"), None);
         assert_eq!(cell("audit", "ops_div"), None);

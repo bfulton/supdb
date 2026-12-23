@@ -257,7 +257,7 @@ pub struct Passes {
     pub scan_threaded: bool,
     pub mixes: bool,
     pub scan_mixed: bool,
-    /// The second mix family, `ycsbs-A..F`, after `scan-mixed`.
+    /// The second mix family, `mix100s-A..F`, after `scan-mixed`.
     pub mixes_scrambled: bool,
     pub lag: bool,
     /// The recovery workloads, `recover` and `recover-shuffled`, each on
@@ -832,14 +832,15 @@ fn reported(arm: &str, flat: Vec<(String, f64)>) -> Vec<(String, f64)> {
 /// updates (`Plan::divided`) binds only above it.
 pub const BESIDE_COMMITS: u64 = 1_000;
 
-/// The mixes in YCSB's core proportions, not its key distributions:
+/// The mixes in YCSB's core proportions, not its key distributions nor its
+/// commits, a hundred writes each (`MIX_BATCH`; `ycsb` has YCSB's own):
 /// (letter, read %, update %, insert %, scan %, read-modify-write %, key
 /// distribution). Theta 0.99 for the Zipfian, as in YCSB. This family's
 /// Zipfian is over the key space itself, so its hot keys are the lowest
 /// keys, contiguous, and D's reads are uniform over the loaded keys; it is
-/// the family every row so far carries, and it does not change. `YCSBS`
+/// the family every row so far carries, and it does not change. `MIX100S`
 /// is the family with YCSB's own distributions.
-const YCSB: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
+const MIX100: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
     ('A', 50, 50, 0, 0, 0, KeyDist::Zipfian),
     ('B', 95, 5, 0, 0, 0, KeyDist::Zipfian),
     ('C', 100, 0, 0, 0, 0, KeyDist::Zipfian),
@@ -848,13 +849,13 @@ const YCSB: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
     ('F', 50, 0, 0, 0, 50, KeyDist::Zipfian),
 ];
 /// The same six mixes with YCSB's key distributions, the workloads
-/// `ycsbs-A..F`: the scrambled Zipfian for A, B, C, E and F, whose hot
+/// `mix100s-A..F`: the scrambled Zipfian for A, B, C, E and F, whose hot
 /// keys are spread over the space (`KeyDist::Scrambled`), and the latest
 /// distribution for D, whose reads are skewed to the newest inserts over a
 /// count that grows as they commit (`KeyDist::Latest`). The family runs
 /// after `scan-mixed`, on the store the first family leaves, so every
 /// quantity before it is of the store it was of before the family existed.
-const YCSBS: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
+const MIX100S: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
     ('A', 50, 50, 0, 0, 0, KeyDist::Scrambled),
     ('B', 95, 5, 0, 0, 0, KeyDist::Scrambled),
     ('C', 100, 0, 0, 0, 0, KeyDist::Scrambled),
@@ -865,14 +866,14 @@ const YCSBS: [(char, u32, u32, u32, u32, u32, KeyDist); 6] = [
 /// The order the six run in on one store: the read-only mix first, on the
 /// store as loaded, and the two that insert last, so no earlier workload
 /// reads a store another has grown.
-const YCSB_ORDER: [char; 6] = ['C', 'B', 'A', 'F', 'D', 'E'];
+const MIX_ORDER: [char; 6] = ['C', 'B', 'A', 'F', 'D', 'E'];
 /// The salt on the second family's key seeds; the first family's seeds are
 /// the ones every row so far drew with, unsalted.
-const YCSBS_SEED_SALT: u64 = 0x5300;
+const MIX100S_SEED_SALT: u64 = 0x5300;
 /// The updates a mix commits at once, the threaded mixes' a thread's, and
 /// a read-modify-write's that stages its puts (`SupdbWriter::rmw`).
-pub(crate) const YCSB_BATCH: usize = 100;
-const YCSB_SCAN: usize = 50;
+pub(crate) const MIX_BATCH: usize = 100;
+const MIX_SCAN: usize = 50;
 
 /// What each operation of a threaded mix is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -944,7 +945,7 @@ const SCAN_MIXED_SEED: u64 = 0x5CA1;
 /// A workload's operation count at a rung: a sixth of the keys, so the six
 /// mixes together cost about one read pass. At a third, `quick` took twice
 /// the two minutes it is meant to take.
-fn ycsb_ops(size: u64) -> u64 {
+fn mix_ops_of(size: u64) -> u64 {
     (size / 6).max(1_000)
 }
 
@@ -2168,9 +2169,9 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         let q = threaded_quantity("entries_per_s", *threads);
         s.push("scan", sz, arm, g, (q.as_str(), "entries/s"), *v);
     }
-    for (letter, ops_s) in &one.ycsb_ops_s {
+    for (letter, ops_s) in &one.mix100_ops_s {
         s.push(
-            &format!("ycsb-{letter}"),
+            &format!("mix100-{letter}"),
             sz,
             arm,
             g,
@@ -2178,9 +2179,9 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             *ops_s,
         );
     }
-    for (letter, ops_s) in &one.ycsbs_ops_s {
+    for (letter, ops_s) in &one.mix100s_ops_s {
         s.push(
-            &format!("ycsbs-{letter}"),
+            &format!("mix100s-{letter}"),
             sz,
             arm,
             g,
@@ -2671,7 +2672,7 @@ pub fn run(
                         // the line says so before anyone reads the cells.
                         let counts = one.counts_verdicts();
                         log(&format!(
-                            "{:>7}s  size {size:>9}  rep {rep}{}  {arm:<15} load {:>10.0} ops/s  read {:>10.0}/s  {top}t {:>10.0}/s  scan {:>11.0}/s  {top}t {:>11.0}/s  ycsb-A {:>9.0}/s  prime {:>5.2} us/pg  rss {rss}{counts}",
+                            "{:>7}s  size {size:>9}  rep {rep}{}  {arm:<15} load {:>10.0} ops/s  read {:>10.0}/s  {top}t {:>10.0}/s  scan {:>11.0}/s  {top}t {:>11.0}/s  mix100-A {:>9.0}/s  prime {:>5.2} us/pg  rss {rss}{counts}",
                             started.elapsed().as_secs(),
                             if rep == 0 { " (warmup)" } else { "" },
                             one.load_ops_s,
@@ -2679,7 +2680,7 @@ pub fn run(
                             at_top(&one.reads_s_threaded),
                             one.scan_entries_s,
                             at_top(&one.scan_entries_s_threaded),
-                            one.ycsb_ops_s.iter().find(|(l, _)| *l == 'A').map(|(_, v)| *v).unwrap_or(0.0),
+                            one.mix100_ops_s.iter().find(|(l, _)| *l == 'A').map(|(_, v)| *v).unwrap_or(0.0),
                             one.prime_us_per_page,
                         ));
                     }
@@ -2966,10 +2967,10 @@ pub struct OnePass {
     /// (threads, aggregate throughput).
     reads_s_threaded: Vec<(usize, f64)>,
     scan_entries_s_threaded: Vec<(usize, f64)>,
-    ycsb_ops_s: Vec<(char, f64)>,
-    /// The second mix family (`YCSBS`), on the store the first and the
+    mix100_ops_s: Vec<(char, f64)>,
+    /// The second mix family (`MIX100S`), on the store the first and the
     /// threaded scans after it leave.
-    ycsbs_ops_s: Vec<(char, f64)>,
+    mix100s_ops_s: Vec<(char, f64)>,
     /// YCSB's workloads, one operation a commit (`ycsb`).
     ycsb1_ops_s: Vec<(char, f64)>,
     /// The threaded scans again on the store the mixes leave, where the
@@ -3401,11 +3402,11 @@ impl OnePass {
                 *x,
             ));
         }
-        for (c, x) in &self.ycsb_ops_s {
-            v.push((format!("ycsb-{c} ops_per_s"), *x));
+        for (c, x) in &self.mix100_ops_s {
+            v.push((format!("mix100-{c} ops_per_s"), *x));
         }
-        for (c, x) in &self.ycsbs_ops_s {
-            v.push((format!("ycsbs-{c} ops_per_s"), *x));
+        for (c, x) in &self.mix100s_ops_s {
+            v.push((format!("mix100s-{c} ops_per_s"), *x));
         }
         for (c, x) in &self.ycsb1_ops_s {
             v.push((format!("{}-{c} ops_per_s", ycsb::FAMILY), *x));
@@ -4817,7 +4818,7 @@ fn one_pass(
     // yet that this pass would take for its own.
     crate::cut::set(plan.pass_limit_secs);
     let _ = crate::cut::take();
-    // Ordered load, then reads, scans and the YCSB mixes over it. The
+    // Ordered load, then reads, scans and the mixes over it. The
     // store opens into a primed pool (`prime_fresh_pool`), as every store
     // a pass opens does. Under a bound every timed phase has its counts
     // read around it (`Counting`), and the plan's passes say which phases
@@ -4854,7 +4855,7 @@ fn one_pass(
     let load_stall_us = loaded.stall_us;
     // An engine with no ordered scan (FASTER's hash store) runs every
     // workload made of point operations and none of the scans: the scan
-    // passes, the scan-bearing mix (YCSB E) and the scans after each burst
+    // passes, the scan-bearing mix (E) and the scans after each burst
     // of the lag sweep are left out for it, and its row has no cell there.
     let can_scan = e.features().ordered_scan;
     // And an engine whose arm does not reopen a store for writing (FASTER's,
@@ -5085,16 +5086,16 @@ fn one_pass(
     let rewarm_at = RewarmAt::from_env();
     let mut rewarms = 0u32;
     let mut inserted = 0u64;
-    let mix_ops = plan.divided(ycsb_ops(size));
-    let ycsb_ops_s = if passes.mixes {
+    let mix_ops = plan.divided(mix_ops_of(size));
+    let mix100_ops_s = if passes.mixes {
         if rewarm_at.mixes {
             rewarms += rewarm(e.as_mut(), arm, size, &km, plan)?;
         }
         mix_family(
             e.as_mut(),
             arm,
-            "ycsb",
-            &YCSB,
+            "mix100",
+            &MIX100,
             0,
             size,
             &km,
@@ -5177,17 +5178,17 @@ fn one_pass(
     }
 
     // The second family, with YCSB's own key distributions, on the store
-    // the first family and the threaded scans after it leave (`YCSBS`).
-    let ycsbs_ops_s = if passes.mixes_scrambled {
+    // the first family and the threaded scans after it leave (`MIX100S`).
+    let mix100s_ops_s = if passes.mixes_scrambled {
         if rewarm_at.scrambled {
             rewarms += rewarm(e.as_mut(), arm, size, &km, plan)?;
         }
         mix_family(
             e.as_mut(),
             arm,
-            "ycsbs",
-            &YCSBS,
-            YCSBS_SEED_SALT,
+            "mix100s",
+            &MIX100S,
+            MIX100S_SEED_SALT,
             size,
             &km,
             mix_ops,
@@ -5701,8 +5702,8 @@ fn one_pass(
         cold_refused,
         reads_s_threaded,
         scan_entries_s_threaded,
-        ycsb_ops_s,
-        ycsbs_ops_s,
+        mix100_ops_s,
+        mix100s_ops_s,
         ycsb1_ops_s,
         scan_mixed_threaded,
         mix_threaded,
@@ -7652,7 +7653,7 @@ struct ThreadedMixed {
 /// each through a handle of its own (`Engine::thread_writers`) -- made on
 /// this thread, opened on its own -- with a key generator, a coin and a
 /// value stream seeded apart from the others'. A thread's updates are
-/// batched by `YCSB_BATCH` and committed as the mixes commit theirs, its
+/// batched by `MIX_BATCH` and committed as the mixes commit theirs, its
 /// tail inside its window; an engine with a read-modify-write of its own
 /// runs it, one operation at a time (`ThreadWriter::rmw`), and what it
 /// holds back is committed inside the window too (`ThreadWriter::finish`).
@@ -7672,7 +7673,7 @@ struct ThreadedMixed {
 /// below it, which say which regime a cell is in.
 ///
 /// Under the run's limit on a pass's length where `CUT` (`cut`), as
-/// `ycsb_in` is: each thread reads the clock every `cut::CHECK_EVERY` of
+/// `mix_in` is: each thread reads the clock every `cut::CHECK_EVERY` of
 /// its operations from its own release, and stops past the limit.
 #[allow(clippy::too_many_arguments)]
 fn threaded_mix_in<const N: usize, const CUT: bool>(
@@ -7714,7 +7715,7 @@ fn threaded_mix_in<const N: usize, const CUT: bool>(
                     let mut pick = Rng::new(seed ^ 0x5EED);
                     let mut vrng = Rng::new(seed ^ 0xE2);
                     let mut kb = [0u8; N];
-                    let mut wbuf = Batch::with_capacity(YCSB_BATCH, payload.value_size());
+                    let mut wbuf = Batch::with_capacity(MIX_BATCH, payload.value_size());
                     barrier.wait();
                     let start = Instant::now();
                     let before = counting.then(thread_usage);
@@ -7753,7 +7754,7 @@ fn threaded_mix_in<const N: usize, const CUT: bool>(
                                     }
                                 }
                             }
-                            if wbuf.len() >= YCSB_BATCH {
+                            if wbuf.len() >= MIX_BATCH {
                                 wbuf.flush_updates_to(w.as_mut())?;
                             }
                             if CUT {
@@ -7936,8 +7937,8 @@ fn thread_usage() -> [u64; 4] {
     [0; 4]
 }
 
-/// One YCSB workload over a loaded store: `ops` operations (`ycsb_ops`,
-/// divided out of core), writes batched by `YCSB_BATCH` and the tail
+/// One mix in YCSB's proportions over a loaded store: `ops` operations (`mix_ops_of`,
+/// divided out of core), writes batched by `MIX_BATCH` and the tail
 /// flushed inside the timed region, inserts taking fresh keys past the
 /// loaded range. Returns seconds.
 /// With `SUPDB_MIX_KINDS` set, a mix's time by the kind of operation --
@@ -8080,10 +8081,10 @@ impl MixKinds {
     }
 }
 
-/// One family of the six mixes, each in `YCSB_ORDER` on the store the one
+/// One family of the six mixes, each in `MIX_ORDER` on the store the one
 /// before leaves: the rate of each, with the counters, census, heat and
 /// fold lines the environment asks for. `prefix` names the family's
-/// workloads (`ycsb`, `ycsbs`) and `seed_salt` its key seeds, and
+/// workloads (`mix100`, `mix100s`) and `seed_salt` its key seeds, and
 /// `inserted` carries the insert count across the families, since both
 /// insert above the loaded keys.
 #[allow(clippy::too_many_arguments)]
@@ -8117,7 +8118,7 @@ fn mix_family(
     let mix_census = std::env::var_os("SUPDB_MIX_CENSUS").is_some();
     let mix_census_detail = std::env::var("SUPDB_MIX_CENSUS").is_ok_and(|v| v == "2");
     let can_scan = e.features().ordered_scan;
-    for letter in YCSB_ORDER {
+    for letter in MIX_ORDER {
         let w = table.iter().find(|w| w.0 == letter).unwrap();
         if w.4 > 0 && !can_scan {
             continue;
@@ -8147,7 +8148,7 @@ fn mix_family(
         }
         let cb = counting.begin();
         phase_mark(arm, &mix, "start");
-        let (made, secs) = ycsb(
+        let (made, secs) = one_mix(
             e, arm, &mix, w, seed_salt, size, km, mix_ops, min, inserted, payload,
         )?;
         phase_mark(arm, &mix, "end");
@@ -8187,7 +8188,7 @@ fn mix_family(
 /// Without `CUT` the loop has no check at all, which is a row of the
 /// series' loop.
 #[allow(clippy::too_many_arguments)]
-fn ycsb_in<const N: usize, const CUT: bool>(
+fn mix_in<const N: usize, const CUT: bool>(
     e: &mut dyn Engine,
     arm: &str,
     mix: &str,
@@ -8223,7 +8224,7 @@ fn ycsb_in<const N: usize, const CUT: bool>(
     let mut pick = Rng::new(0x5EED ^ letter as u64);
     let mut vrng = Rng::new(0xE2);
     let mut kb = [0u8; N];
-    let mut wbuf = Batch::with_capacity(YCSB_BATCH, payload.value_size());
+    let mut wbuf = Batch::with_capacity(MIX_BATCH, payload.value_size());
     let mut wbuf_is_insert = false;
     let mut kinds = MixKinds::new(&*e);
     // A key that exists: a draw at or above the committed keys is drawn
@@ -8257,7 +8258,7 @@ fn ycsb_in<const N: usize, const CUT: bool>(
             if past && i == ops && wbuf_is_insert && !wbuf.is_empty() {
                 let n = wbuf.len() as u64;
                 let t0 = kinds.start();
-                flush_ycsb(&mut wbuf, e, true)?;
+                flush_mix(&mut wbuf, e, true)?;
                 kinds.add_commit(t0);
                 committed += n;
                 if dist == KeyDist::Latest {
@@ -8293,7 +8294,7 @@ fn ycsb_in<const N: usize, const CUT: bool>(
             } else if roll < pread + pupd + pins + pscan {
                 km.key_into(existing(&mut keys, committed), &mut kb);
                 let t0 = kinds.start();
-                e.range(&kb, YCSB_SCAN)?;
+                e.range(&kb, MIX_SCAN)?;
                 kinds.add_scan(t0);
             } else if prmw > 0 {
                 km.key_into(existing(&mut keys, committed), &mut kb);
@@ -8303,10 +8304,10 @@ fn ycsb_in<const N: usize, const CUT: bool>(
                 wbuf.push_key(&kb, payload.get(&mut vrng));
                 wbuf_is_insert = false;
             }
-            if wbuf.len() >= YCSB_BATCH {
+            if wbuf.len() >= MIX_BATCH {
                 let n = wbuf.len() as u64;
                 let t0 = kinds.start();
-                flush_ycsb(&mut wbuf, e, wbuf_is_insert)?;
+                flush_mix(&mut wbuf, e, wbuf_is_insert)?;
                 kinds.add_commit(t0);
                 if wbuf_is_insert {
                     committed += n;
@@ -8329,7 +8330,7 @@ fn ycsb_in<const N: usize, const CUT: bool>(
         Ok(())
     })?;
     let t0 = kinds.start();
-    flush_ycsb(&mut wbuf, e, wbuf_is_insert)?;
+    flush_mix(&mut wbuf, e, wbuf_is_insert)?;
     kinds.add_commit(t0);
     let total = t.elapsed().as_secs_f64();
     let made = cut_at.unwrap_or(made);
@@ -8340,9 +8341,9 @@ fn ycsb_in<const N: usize, const CUT: bool>(
     Ok((made, total))
 }
 
-/// `ycsb_in` with no limit: the series' loop.
+/// `mix_in` with no limit: the series' loop.
 #[allow(clippy::too_many_arguments)]
-fn ycsb_w<const N: usize>(
+fn mix_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
     mix: &str,
@@ -8355,14 +8356,14 @@ fn ycsb_w<const N: usize>(
     inserted: &mut u64,
     payload: &Payload,
 ) -> Result<(u64, f64), String> {
-    ycsb_in::<N, false>(
+    mix_in::<N, false>(
         e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload,
     )
 }
 
-/// `ycsb_in` under the run's limit (`cut`).
+/// `mix_in` under the run's limit (`cut`).
 #[allow(clippy::too_many_arguments)]
-fn ycsb_cut_w<const N: usize>(
+fn mix_cut_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
     mix: &str,
@@ -8375,14 +8376,14 @@ fn ycsb_cut_w<const N: usize>(
     inserted: &mut u64,
     payload: &Payload,
 ) -> Result<(u64, f64), String> {
-    ycsb_in::<N, true>(
+    mix_in::<N, true>(
         e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload,
     )
 }
 
-/// `ycsb_w` at the keys' width, chosen once.
+/// `mix_w` at the keys' width, chosen once.
 #[allow(clippy::too_many_arguments)]
-fn ycsb(
+fn one_mix(
     e: &mut dyn Engine,
     arm: &str,
     mix: &str,
@@ -8398,16 +8399,16 @@ fn ycsb(
     if crate::cut::on() {
         return by_width!(
             km.width(),
-            ycsb_cut_w::<N>(e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload)
+            mix_cut_w::<N>(e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload)
         );
     }
     by_width!(
         km.width(),
-        ycsb_w::<N>(e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload)
+        mix_w::<N>(e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload)
     )
 }
 
-fn flush_ycsb(b: &mut Batch, e: &mut dyn Engine, insert: bool) -> Result<(), String> {
+fn flush_mix(b: &mut Batch, e: &mut dyn Engine, insert: bool) -> Result<(), String> {
     if insert {
         b.flush(e)
     } else {
@@ -8420,7 +8421,7 @@ fn flush_ycsb(b: &mut Batch, e: &mut dyn Engine, insert: bool) -> Result<(), Str
 /// pass, the threaded reads, the scan pass, the threaded scans, the first
 /// family, the threaded scans again and the second family, each from the
 /// generator and the seed the pass itself draws with and the mixes through
-/// `ycsb` itself, so a model is driven by the suite's own definition of a
+/// `one_mix` itself, so a model is driven by the suite's own definition of a
 /// workload and not by a copy of it. `phase` is called after each with the
 /// name the row gives it and its operation count.
 ///
@@ -8527,18 +8528,18 @@ fn replay_row_w<const N: usize, E: Engine>(
     threaded_scan(e, "scan", SCAN_THREADED_SEED, &mut phase)?;
 
     let mut inserted = 0u64;
-    let mix_ops = plan.divided(ycsb_ops(size));
+    let mix_ops = plan.divided(mix_ops_of(size));
     let mut family = |e: &mut E,
                       prefix: &str,
                       table: &[(char, u32, u32, u32, u32, u32, KeyDist); 6],
                       salt: u64,
                       phase: &mut dyn FnMut(&mut E, &str, u64)|
      -> Result<(), String> {
-        for letter in YCSB_ORDER {
+        for letter in MIX_ORDER {
             let w = table.iter().find(|w| w.0 == letter).unwrap();
             let mix = format!("{prefix}-{letter}");
             // The count alone: nothing is timed, so no minimum stretches it.
-            ycsb(
+            one_mix(
                 e,
                 "replay",
                 &mix,
@@ -8555,9 +8556,9 @@ fn replay_row_w<const N: usize, E: Engine>(
         }
         Ok(())
     };
-    family(e, "ycsb", &YCSB, 0, &mut phase)?;
+    family(e, "mix100", &MIX100, 0, &mut phase)?;
     threaded_scan(e, "scan-mixed", SCAN_MIXED_SEED, &mut phase)?;
-    family(e, "ycsbs", &YCSBS, YCSBS_SEED_SALT, &mut phase)?;
+    family(e, "mix100s", &MIX100S, MIX100S_SEED_SALT, &mut phase)?;
     Ok(())
 }
 
@@ -11648,9 +11649,9 @@ mod tests {
         let w = family.iter().find(|w| w.0 == letter).unwrap();
         let payload = Payload::new(100, 0.5, 0xE1);
         let mut e = Recording::default();
-        let mix = format!("{}-{letter}", if salt == 0 { "ycsb" } else { "ycsbs" });
+        let mix = format!("{}-{letter}", if salt == 0 { "mix100" } else { "mix100s" });
         let before = *inserted;
-        ycsb(
+        one_mix(
             &mut e,
             "recording",
             &mix,
@@ -11687,7 +11688,7 @@ mod tests {
         let (size, ops) = (10_000u64, 20_000u64);
         let mut inserted = 0u64;
         let (asked, committed) =
-            recorded_mix(&YCSBS, 'D', YCSBS_SEED_SALT, size, ops, &mut inserted);
+            recorded_mix(&MIX100S, 'D', MIX100S_SEED_SALT, size, ops, &mut inserted);
         assert!(
             committed >= ops * 5 / 100 - 100 && committed <= ops * 5 / 100 + 100,
             "{committed}"
@@ -11715,11 +11716,12 @@ mod tests {
         );
         // The first family's D never reads what it inserted.
         let mut inserted_u = 0u64;
-        let (asked_u, _) = recorded_mix(&YCSB, 'D', 0, size, ops, &mut inserted_u);
+        let (asked_u, _) = recorded_mix(&MIX100, 'D', 0, size, ops, &mut inserted_u);
         assert!(asked_u.iter().all(|(k, _)| *k < size));
         // A second mix after an inserting one draws over every key that
         // exists: the loaded keys and the inserts before it.
-        let (asked_after, _) = recorded_mix(&YCSBS, 'D', YCSBS_SEED_SALT, size, ops, &mut inserted);
+        let (asked_after, _) =
+            recorded_mix(&MIX100S, 'D', MIX100S_SEED_SALT, size, ops, &mut inserted);
         assert!(asked_after.iter().all(|&(k, c)| k >= 1 && k < c));
         assert!(asked_after
             .iter()
@@ -11782,7 +11784,7 @@ mod tests {
         let (size, ops) = (10_000u64, 20_000u64);
         let mut inserted = 0u64;
         let (asked, committed) =
-            recorded_mix(&YCSBS, 'C', YCSBS_SEED_SALT, size, ops, &mut inserted);
+            recorded_mix(&MIX100S, 'C', MIX100S_SEED_SALT, size, ops, &mut inserted);
         assert_eq!(committed, 0);
         assert_eq!(asked.len(), ops as usize);
         let mut counts = vec![0u32; size as usize];
@@ -11797,14 +11799,14 @@ mod tests {
             "the lowest 1% took {low} of {ops}"
         );
         // The first family's C piles its reads on the lowest keys.
-        let (asked_z, _) = recorded_mix(&YCSB, 'C', 0, size, ops, &mut 0);
+        let (asked_z, _) = recorded_mix(&MIX100, 'C', 0, size, ops, &mut 0);
         let low_z = asked_z.iter().filter(|(k, _)| *k < size / 100).count();
         assert!(
             low_z > ops as usize / 3,
             "the plain Zipfian's lowest 1% took {low_z}"
         );
         let (scans, committed) =
-            recorded_mix(&YCSBS, 'E', YCSBS_SEED_SALT, size, ops, &mut inserted);
+            recorded_mix(&MIX100S, 'E', MIX100S_SEED_SALT, size, ops, &mut inserted);
         assert!(committed > 0);
         assert!(scans.len() > ops as usize * 90 / 100);
         for &(k, committed_then) in &scans {
@@ -11929,16 +11931,16 @@ mod tests {
     /// committed as the count ends them, never in a batch beside a rewrite.
     #[test]
     fn past_its_count_a_mix_inserts_no_new_key() {
-        let w = YCSB.iter().find(|w| w.0 == 'D').unwrap();
+        let w = MIX100.iter().find(|w| w.0 == 'D').unwrap();
         let payload = Payload::new(100, 0.5, 0xE1);
         let (size, ops) = (10_000u64, 1_000u64);
         let mix = |min: f64| {
             let mut e = Recording::default();
             let mut inserted = 0u64;
-            let (made, _) = ycsb(
+            let (made, _) = one_mix(
                 &mut e,
                 "recording",
-                "ycsb-D",
+                "mix100-D",
                 w,
                 0,
                 size,
@@ -12016,7 +12018,7 @@ mod tests {
             "load-shuffled",
             "read",
             "scan",
-            "ycsb-D",
+            "mix100-D",
             "scan-lag",
             "beside",
             "multi",
@@ -12384,15 +12386,15 @@ mod tests {
     /// under its own pass name: a pass without it reports none.
     #[test]
     fn the_second_mix_family_reports_six_rates_under_its_pass() {
-        let root = std::env::temp_dir().join(format!("supdb-bench-ycsbs-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("supdb-bench-mixes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         plan.passes = Passes::parse("load,mixes,scan-mixed,mixes-scrambled").unwrap();
         let both = one_pass("supdb", &root.join("both"), 2_000, 1, &plan, &payload, None).unwrap();
         let flat = both.flat();
-        for family in ["ycsb", "ycsbs"] {
-            for letter in YCSB_ORDER {
+        for family in ["mix100", "mix100s"] {
+            for letter in MIX_ORDER {
                 let name = format!("{family}-{letter} ops_per_s");
                 let rate = flat
                     .iter()
@@ -12413,8 +12415,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(first.flat().iter().any(|(n, _)| n.starts_with("ycsb-")));
-        assert!(!first.flat().iter().any(|(n, _)| n.starts_with("ycsbs-")));
+        assert!(first.flat().iter().any(|(n, _)| n.starts_with("mix100-")));
+        assert!(!first.flat().iter().any(|(n, _)| n.starts_with("mix100s-")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -12553,14 +12555,17 @@ mod tests {
         let scans = size / ooc.scan_len as u64;
         assert_eq!(ooc.divided(size), size / OOC_OPS_DIV);
         assert_eq!(ooc.divided(scans), scans / OOC_OPS_DIV);
-        assert_eq!(ooc.divided(ycsb_ops(size)), ycsb_ops(size) / OOC_OPS_DIV);
+        assert_eq!(
+            ooc.divided(mix_ops_of(size)),
+            mix_ops_of(size) / OOC_OPS_DIV
+        );
         // The lag scans are the scan pass's count.
         assert_eq!(ooc.divided(scans.max(1)), scans / OOC_OPS_DIV);
         // The floor at ten thousand keys: the reads at a thousand, the
         // scans at the rung's hundred, the mixes at their own thousand.
         assert_eq!(ooc.divided(10_000), 1_000);
         assert_eq!(ooc.divided(10_000 / ooc.scan_len as u64), 100);
-        assert_eq!(ooc.divided(ycsb_ops(10_000)), 1_000);
+        assert_eq!(ooc.divided(mix_ops_of(10_000)), 1_000);
         assert_eq!(ooc.divided(0), 0);
         for scale in [Scale::Quick, Scale::Full] {
             let p = Plan::new(scale, vec![], 300_000, 4);

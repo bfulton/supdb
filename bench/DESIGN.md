@@ -61,9 +61,9 @@ bytes unless a row says otherwise.
 | `read-latency` | point reads on one thread again, each timed, a million at most | p99 of a read |
 | `scan` | scans of 100 entries from uniform starts, on one thread and on several | entries/s for each thread count |
 | `ycsb1-A..F` | YCSB's six core workloads, one operation a commit, on stores of their own ([YCSB](#ycsb)) | ops/s for each |
-| `ycsb-A..F` | YCSB's core mixes with the hot keys the lowest and contiguous ([Mixes](#mixes)) | ops/s for each mix |
+| `mix100-A..F` | mixes in YCSB's proportions, a hundred writes a commit, the hot keys the lowest and contiguous ([Mixes](#mixes)) | ops/s for each mix |
 | `scan-mixed` | the threaded scans again, on the store the mixes leave | entries/s for each thread count |
-| `ycsbs-A..F` | YCSB's core mixes with YCSB's own key distributions | ops/s for each mix |
+| `mix100s-A..F` | the same mixes with YCSB's key distributions | ops/s for each mix |
 | `read-cold` | point reads with every core's caches emptied first ([Warm and cold reads](#warm-and-cold-reads)) | reads/s |
 | `threads` | gets and updates (`A`) or read-modify-writes (`RMW`) from several threads, scrambled Zipfian or uniform | ops/s for each thread count |
 | `scan-lag` | 0, 1, 10 and 100% of the store updated in a burst, then scans, with nothing merged between | entries/s of each point's scans; updates/s of its burst |
@@ -204,13 +204,15 @@ a hundred bytes, so an update replaces the record and not a tenth of it.
 
 ### Mixes
 
-The six mixes run as two families. Both have YCSB's core proportions.
+Six mixes run as two families. Both have YCSB's core proportions, and neither
+is YCSB: a commit holds a hundred writes, a scan is of fifty entries, and the
+keys are the row's. They read an engine whose application batches its writes.
 
-- `ycsb-A..F` draws from a Zipfian over the key space itself, so the hot keys
+- `mix100-A..F` draws from a Zipfian over the key space itself, so the hot keys
   are the lowest keys, side by side, and D reads uniformly. It is what an
   unscrambled key space gives an engine with a sorted layout, and it is not
   YCSB's distribution.
-- `ycsbs-A..F` draws as YCSB does: its scrambled Zipfian for A, B, C, E and F,
+- `mix100s-A..F` draws as YCSB does: its scrambled Zipfian for A, B, C, E and F,
   so the hot keys are spread over the store, and its latest distribution for
   D. It runs on the store the first family and `scan-mixed` leave.
 
@@ -220,6 +222,9 @@ follow its point reads where every other arm's follows threaded scans that
 have pushed the store's index out of the last-level cache. The step brings
 every arm to the state the arm with no scans already begins in, and
 [`EVIDENCE.md`](EVIDENCE.md) has what it moves.
+
+A row from before the families had these names calls them `ycsb-A..F` and
+`ycsbs-A..F`, and is read under these (`Row::read`): the cells are the same.
 
 ### Warm and cold reads
 

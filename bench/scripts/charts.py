@@ -119,6 +119,7 @@ LOWER = {"p99_us", "bytes_on_disk_per_byte", "device_bytes_per_byte"}
 TODAY = {
     ("read", "reads_per_s"): ("read", "reads_per_s_1t"),
     ("read", "p99_us"): ("read-latency", "p99_us"),
+    **{(f"ycsb{s}-{x}", "ops_per_s"): (f"mix100{s}-{x}", "ops_per_s") for x in "ABCDEF" for s in ("", "s")},
 }
 
 
@@ -487,12 +488,12 @@ SUMMARY_ROWS = [
     ("Scans after a 10% burst", "scan-lag", "entries_per_s_lag10pct"),
     ("Scans after a 100% burst", "scan-lag", "entries_per_s_lag100pct"),
     ("The 100% burst itself", "scan-lag", "updates_per_s_lag100pct"),
-    ("Mix A, not YCSB's keys", "ycsb-A", "ops_per_s"),
-    ("Mix B, not YCSB's keys", "ycsb-B", "ops_per_s"),
-    ("Mix C, not YCSB's keys", "ycsb-C", "ops_per_s"),
-    ("Mix D, not YCSB's keys", "ycsb-D", "ops_per_s"),
-    ("Mix E, not YCSB's keys", "ycsb-E", "ops_per_s"),
-    ("Mix F, not YCSB's keys", "ycsb-F", "ops_per_s"),
+    ("Mix A, 100 writes a commit", "mix100-A", "ops_per_s"),
+    ("Mix B, 100 writes a commit", "mix100-B", "ops_per_s"),
+    ("Mix C, 100 writes a commit", "mix100-C", "ops_per_s"),
+    ("Mix D, 100 writes a commit", "mix100-D", "ops_per_s"),
+    ("Mix E, 100 writes a commit", "mix100-E", "ops_per_s"),
+    ("Mix F, 100 writes a commit", "mix100-F", "ops_per_s"),
     ("Bytes on disk per byte", "load", "bytes_on_disk_per_byte"),
     ("Device bytes per byte", "load", "device_bytes_per_byte"),
 ]
@@ -596,12 +597,12 @@ OOC_ROWS = [
     ("Scans", "scan", "entries_per_s"),
     ("Scans, 2 threads", "scan", "entries_per_s_2t"),
     ("Scans, 3 threads", "scan", "entries_per_s_3t"),
-    ("Mix A, not YCSB's keys", "ycsb-A", "ops_per_s"),
-    ("Mix B, not YCSB's keys", "ycsb-B", "ops_per_s"),
-    ("Mix C, not YCSB's keys", "ycsb-C", "ops_per_s"),
-    ("Mix D, not YCSB's keys", "ycsb-D", "ops_per_s"),
-    ("Mix E, not YCSB's keys", "ycsb-E", "ops_per_s"),
-    ("Mix F, not YCSB's keys", "ycsb-F", "ops_per_s"),
+    ("Mix A, 100 writes a commit", "mix100-A", "ops_per_s"),
+    ("Mix B, 100 writes a commit", "mix100-B", "ops_per_s"),
+    ("Mix C, 100 writes a commit", "mix100-C", "ops_per_s"),
+    ("Mix D, 100 writes a commit", "mix100-D", "ops_per_s"),
+    ("Mix E, 100 writes a commit", "mix100-E", "ops_per_s"),
+    ("Mix F, 100 writes a commit", "mix100-F", "ops_per_s"),
 ]
 
 
@@ -828,7 +829,7 @@ def ycsb_grid(g):
         rows.append(
             [
                 dict(
-                    workload=f"ycsb-{x}",
+                    workload=f"mix100-{x}",
                     quantity="ops_per_s",
                     guarantee=g,
                     title=f"Mix {x}",
@@ -914,8 +915,8 @@ FIGURES = [
             "updates / s",
         ),
     ),
-    dict(name="fig5a-ycsb-durable", title="Mixes in YCSB's proportions, not its keys, durable commits", grid=ycsb_grid("durable")),
-    dict(name="fig5b-ycsb-buffered", title="Mixes in YCSB's proportions, not its keys, buffered commits", grid=ycsb_grid("buffered")),
+    dict(name="fig5a-ycsb-durable", title="Mixes in YCSB's proportions, 100 writes a commit, durable", grid=ycsb_grid("durable")),
+    dict(name="fig5b-ycsb-buffered", title="Mixes in YCSB's proportions, 100 writes a commit, buffered", grid=ycsb_grid("buffered")),
     dict(
         name="fig6-space",
         title="Space",
@@ -985,9 +986,9 @@ def captions(cells, top, groups):
         return " and ".join(f"{fmt_ratio(v)} {c}" for c, v in have if v == v) or "–"
 
     for g, name in (("durable", "fig5a-ycsb-durable"), ("buffered", "fig5b-ycsb-buffered")):
-        parts = [f"{x} {vs(f'ycsb-{x}', 'ops_per_s', g)}" for x in "ABCDEF"]
+        parts = [f"{x} {vs(f'mix100-{x}', 'ops_per_s', g)}" for x in "ABCDEF"]
         cap[name] = (
-            f"The six mixes in YCSB's core proportions with {g} commits, operations per second: not YCSB's distributions, a Zipfian over the key space itself whose hot keys lie together, and D's reads uniform (the ycsbs family is YCSB's). "
+            f"The six mixes in YCSB's core proportions with {g} commits of a hundred writes, operations per second: not YCSB (the ycsb1 family is), a Zipfian over the key space itself whose hot keys lie together, and D's reads uniform. "
             f"At {T} keys: " + ", ".join(parts) + "."
         )
     cap["fig6-space"] = (
