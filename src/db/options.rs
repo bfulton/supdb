@@ -91,11 +91,11 @@ impl std::fmt::Debug for CreateSeam {
 pub enum KeyCheck {
     /// Every piece at the open, which so reads every segment whole: the
     /// open's time and its reads follow the store's size.
+    #[default]
     AtOpen,
-    /// The default. Each piece at the first read that touches it, through
-    /// the segment's reader (`blob::Blob::check_as_read`), and the pieces
-    /// the open itself reads at the open: a segment's header and its first
-    /// key. A
+    /// Each piece at the first read that touches it, through the segment's
+    /// reader (`blob::Blob::check_as_read`), and the pieces the open
+    /// itself reads at the open: a segment's header and its first key. A
     /// read that meets a piece that fails its word is answered with the
     /// damage, and so is every read of the store after it until the store
     /// is opened again, since a piece that failed stays failed; the read
@@ -104,7 +104,6 @@ pub enum KeyCheck {
     /// a store that checks so writes it; one whose index carries none that
     /// checks out is opened verified, as `AtOpen` opens it. The ordered
     /// indexes are checked at the open under every setting.
-    #[default]
     AtFirstRead,
     /// Never: what the section holds is read unchecked by the open and by
     /// every read after it -- its keys, each record's extents and every
@@ -252,10 +251,10 @@ pub struct Options {
     pub segment: SegmentOptions,
     /// When each segment's key section is held to its checksum row
     /// (`KeyCheck`): the CRC-32C of every 16 KiB piece of the section,
-    /// which with inline values is the whole segment. `AtFirstRead`, the
-    /// default, verifies a piece at the first read that touches it, so
-    /// that an open reads the sections' headers and nothing else of them;
-    /// `AtOpen` verifies every piece at the open; `Never` reads them
+    /// which with inline values is the whole segment. `AtOpen`, the
+    /// default, verifies every piece at the open; `AtFirstRead` verifies a
+    /// piece at the first read that touches it, so that an open reads the
+    /// sections' headers and nothing else of them; `Never` reads them
     /// unchecked. See `KeyCheck` for what each leaves checked.
     pub key_check: KeyCheck,
     /// The seed the store's hashes are keyed by, pinned: every table and
@@ -4189,7 +4188,7 @@ impl Default for Options {
             idle_sleep: true,
             memory_budget: None,
             l0_trigger: 4,
-            key_check: KeyCheck::AtFirstRead,
+            key_check: KeyCheck::AtOpen,
             #[cfg(feature = "testing")]
             compact: true,
             partition_on_flush: true,

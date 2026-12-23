@@ -656,8 +656,7 @@ impl Maint {
                 // Verified whole at its landing, whatever the store does at
                 // its own open: a file no open of this store's has read, and
                 // the landing is the segment work's, off every read's path.
-                // Left to its reads, as `AtFirstRead` leaves a reopened
-                // store's, the hashing moved
+                // Left to its reads under `AtFirstRead`, the hashing moved
                 // into the passes that first read the outputs: the scan after
                 // the load at 0.53x and the point reads a tenth slower, four
                 // reps of four (`pair.sh supdb supdb-keyfirstread 3000000

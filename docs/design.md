@@ -198,8 +198,8 @@ latency is the cost. The price is file size, and a little-endian format,
 which the open checks.
 
 The key section's checksums, which cover the values stored inline, are
-verified once: piece by piece at the first read that touches each, or at the
-open (`Options::key_check`). A block's are verified by the first
+verified once: at open by default, or piece by piece at the first read that
+touches each (`Options::key_check`). A block's are verified by the first
 read of it through an open segment. Damage found by either is an error,
 never an absent key.
 

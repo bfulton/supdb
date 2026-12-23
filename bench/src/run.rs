@@ -3114,10 +3114,10 @@ pub struct Recovered {
     /// as they are; none for a comparator, which has no such check.
     #[serde(default)]
     cold_noverify: Option<ColdOpen>,
-    /// The same for a supdb arm with the key sections checked whole at the
-    /// open (`KeyCheck::AtOpen`); none for a comparator.
+    /// The same for a supdb arm with the key sections checked at a piece's
+    /// first read (`KeyCheck::AtFirstRead`); none for a comparator.
     #[serde(default)]
-    cold_atopen: Option<ColdOpen>,
+    cold_firstread: Option<ColdOpen>,
     /// A supdb arm's alone, what its open replayed (`engines::Replayed`):
     /// the log's bytes, the live table's, and the seal threshold the
     /// reopened store holds its table to. Absent from a ledger written
@@ -3161,7 +3161,7 @@ impl Recovered {
         [
             (None, &self.cold),
             (Some(supdb::KeyCheck::Never), &self.cold_noverify),
-            (Some(supdb::KeyCheck::AtOpen), &self.cold_atopen),
+            (Some(supdb::KeyCheck::AtFirstRead), &self.cold_firstread),
         ]
         .into_iter()
         .filter_map(|(q, c)| c.as_ref().map(|c| (q, c)))
@@ -3170,10 +3170,10 @@ impl Recovered {
 
 /// The quantities of a cold open, its time, its bytes and its first read:
 /// under the arm's own options, with the check of the key sections off, or
-/// with it made whole at the open.
+/// with it made at a piece's first read.
 fn cold_quantities(check: Option<supdb::KeyCheck>) -> (&'static str, &'static str, &'static str) {
     match check {
-        None | Some(supdb::KeyCheck::AtFirstRead) => (
+        None | Some(supdb::KeyCheck::AtOpen) => (
             "cold_open_ms",
             "cold_open_read_bytes",
             "cold_open_first_read_us",
@@ -3183,10 +3183,10 @@ fn cold_quantities(check: Option<supdb::KeyCheck>) -> (&'static str, &'static st
             "cold_open_noverify_read_bytes",
             "cold_open_noverify_first_read_us",
         ),
-        Some(supdb::KeyCheck::AtOpen) => (
-            "cold_open_atopen_ms",
-            "cold_open_atopen_read_bytes",
-            "cold_open_atopen_first_read_us",
+        Some(supdb::KeyCheck::AtFirstRead) => (
+            "cold_open_firstread_ms",
+            "cold_open_firstread_read_bytes",
+            "cold_open_firstread_first_read_us",
         ),
     }
 }
@@ -5874,9 +5874,9 @@ fn recover_store_w<const N: usize>(
     let checks = [
         None,
         Some(supdb::KeyCheck::Never),
-        Some(supdb::KeyCheck::AtOpen),
+        Some(supdb::KeyCheck::AtFirstRead),
     ];
-    let (mut cold, mut cold_noverify, mut cold_atopen) = (None, None, None);
+    let (mut cold, mut cold_noverify, mut cold_firstread) = (None, None, None);
     for i in 0..checks.len() {
         let check = checks[(turn + i) % checks.len()];
         if check.is_some() && !supdb_arm {
@@ -5893,7 +5893,7 @@ fn recover_store_w<const N: usize>(
         match check {
             None => cold = c,
             Some(supdb::KeyCheck::Never) => cold_noverify = c,
-            Some(_) => cold_atopen = c,
+            Some(_) => cold_firstread = c,
         }
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -5903,7 +5903,7 @@ fn recover_store_w<const N: usize>(
         unrecovered_batches: (!durable).then_some(lost),
         cold,
         cold_noverify,
-        cold_atopen,
+        cold_firstread,
         replayed,
     })
 }
