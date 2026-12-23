@@ -101,7 +101,7 @@ SPREAD = 0.004
 
 # The passes a duet can time, in the order they are run.
 PASSES = (
-    "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load load-put recover multi"
+    "scan lag scan-threaded scan-mixed read read-absent mixes beside mixes-scrambled load load-put recover multi"
 ).split()
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
@@ -110,7 +110,6 @@ UNTIMED = {
     "read-cold": "it holds the machine to be steady",
     "read-threaded": "its threads contend across cores, and a duet has one",
     "mixes-threaded": "its threads contend across cores, and a duet has one",
-    "read-absent": "its threads contend across cores, and a duet has one",
     "memory": "it reads bytes held, and no rate",
     "beside-paced": "its writer keeps to a clock, whatever its engine could take",
     "ycsb": "its workloads that write sync at each one, which is the device's rate",

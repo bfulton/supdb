@@ -145,9 +145,10 @@ merge in flight whose work is after the window. LMDB has no background work.
 Each pass at an offered rate begins once an engine has nothing in flight
 (`Engine::settle`).
 
-RocksDB stores its blocks uncompressed in every arm but `rocksdb-tuned-lz4`,
-the tuned durable arm with [LZ4](https://github.com/lz4/lz4) over its SSTs,
-which the bounded roster (`ooc`) carries: past memory what the device holds
+RocksDB stores its blocks uncompressed in every arm but `rocksdb-tuned-lz4`
+and `rocksdb-tuned-lz4-block4k`, the tuned durable arm with
+[LZ4](https://github.com/lz4/lz4) over its SSTs, which the bounded roster
+(`ooc`) carries: past memory what the device holds
 is what a read costs, and an uncompressed RocksDB there is a shape no
 deployment would run. Every arm runs RocksDB on the system allocator, its
 own guidance being jemalloc; the `rocksdb-alloc` workflow builds the suite
@@ -622,8 +623,8 @@ stored bytes as the store grows past the MANIFEST's allocation.
 
 `supdb-v0` and `supdb-v0held` are the engine at
 `19131fa` (2026-08-22), the first that reads back what it wrote, in no
-roster: what today's engine is read against in the same cells (`bench
-cells`, below). It is built as it was, its own sources, its own release
+roster: what today's engine is read against in the same cells
+([`bench cells`](DESIGN.md#cells)). It is built as it was, its own sources, its own release
 profile and the compiler the earliest banked row records (rustc 1.94.1,
 `vendor/v0/rust-toolchain.toml`; the commit names none), into a library
 with a C interface that the suite opens (`vendor/v0`, `scripts/v0.sh`,

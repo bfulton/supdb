@@ -73,8 +73,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The held log's small bursts.** FASTER takes the one-percent burst at
   10,000 keys at twice the rate. Done when it reads level in both orders.
 - **Buffered bursts.** RocksDB without a sync leads all three update bursts at
-  nearly every size in memory, by up to two and a half times. The durable
-  arm's are level or ahead. Done when the buffered arm's are.
+  nearly every size in memory, by up to 2.7 times. The durable arm's are level or
+  ahead but for the burst of one percent at 30,000 keys, a mixed loss. Done when
+  both arms' are.
 - **The buffered arm against LMDB without sync.** LMDB leads the ordered load
   below a million keys, by up to a quarter, and the tail of its commits at
   every size; Supdb leads the shuffled load and its tail at every size. Over

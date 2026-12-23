@@ -297,8 +297,9 @@ mix A of the second family. At the end of each it records two quantities.
 
 An engine that maps its files is answered for by the second, and one that
 reads them into a cache of its own by the first, so they are read together.
-The README's table gives each engine the two of one arm in one row, the pair
-with the greatest sum, at the largest store in memory and under each limit.
+Where a row the README names has the pass, `bench readme` prints a table that
+gives each engine the two of one arm in one row, the pair with the greatest
+sum, at the largest store in memory and under each limit.
 Both are recorded beside the bytes on disk, and neither is a cell or judged by
 the gate.
 
@@ -1112,8 +1113,10 @@ comparator's in the direction the quantity is good.
 - **Mixed win**: ahead by more than 5% on average, with a round behind by more
   than 5%.
 - **Lost** and **mixed loss** mirror these.
-- **Level**: otherwise. The bytes a held snapshot keeps are read as a hundredth
-  of a byte stored where they are fewer, so a cell where both keep next to
+- **Level**: otherwise. The bytes a held snapshot keeps are read as a
+  twentieth of a byte stored where they are fewer, the measure's own slack
+  (`kept_disk_bytes_per_byte`; a hundredth in the rows from before it,
+  `held_disk_bytes_per_byte`), so a cell where both keep next to
   nothing is level.
 - **Unpaired**: the two arms' samples are not of the same rounds, as after a
   refused cold cell. It has no verdict.

@@ -10545,7 +10545,7 @@ pub const ENC_BUFFERED_ARMS: [&str; 6] = [
 /// What an encrypted comparator's name answers in a build without them.
 #[cfg(not(feature = "enc"))]
 const NO_ENC: &str = "the encrypted comparators are a build of their own: \
-    cargo build --release --no-default-features --features enc --bin bench";
+    cargo build --release --no-default-features --features enc,cipher --bin bench";
 
 /// What an `lmdb` arm's name answers in the build of the encrypted
 /// comparators, where LMDB's 1.0 line stands in the 0.9 line's place.
