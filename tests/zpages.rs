@@ -10670,7 +10670,12 @@ fn the_crossing_asks_for_what_the_budget_holds() {
     );
     db.close().unwrap();
 
-    cold();
+    if common::one_file_switch() {
+        // No file in it has a place of its own while no store is open.
+        evict(&dir.join("store.one"));
+    } else {
+        cold();
+    }
     let again = std::sync::Arc::new(supdb::ZInject::new());
     again.set_budget(budget);
     again.set_refault_rate(0.0);

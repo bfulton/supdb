@@ -5342,6 +5342,9 @@ fn a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned(
         }
         db.flush().unwrap();
         db.settle().unwrap();
+        // Every form file built, where the store has them: a checkpoint's
+        // steps are the files there are.
+        db.zpages_settle().unwrap();
         let want: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
         assert_eq!(want.iter().flatten().count(), 60, "premise: every value");
         let real = std::fs::canonicalize(&root).unwrap();
