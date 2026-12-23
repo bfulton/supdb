@@ -22668,7 +22668,7 @@ fn copy_store(from: &std::path::Path, to: &std::path::Path) {
 
 /// A crash with three seals in flight, the store copied as it stood with
 /// nothing writing a file: all three held before they write, and the
-/// oldest between its phases -- its segment renamed into place, unsynced
+/// oldest between its phases -- its segment renamed into place, synced
 /// and named in no manifest -- with the two behind it held before they
 /// write. Each copy opens to every committed key: the manifest covers
 /// nothing the three sealed, open sweeps the segments it does not name,
@@ -24476,13 +24476,14 @@ fn a_commit_that_freezes_leaves_the_carry_to_the_upkeep_thread() {
 
 /// Under the arm whose manifest rides the seal's fsync
 /// (`Options::manifest_pending`), the slot naming the seal's segment as
-/// pending is written at the readable landing, while the seal thread's
-/// fsync is still to come. A crash there leaves a segment that may not be
+/// pending is written at the readable landing, past the segment's fsync and
+/// before the slot that names it durable. A crash of an earlier release,
+/// which published before that fsync, leaves a segment that may not be
 /// whole, and the open takes the pending name only once the segment reads
 /// back whole -- never without block checksums -- else the slot before it
 /// is the store and the WAL, which retires only behind a slot naming the
 /// segment durable, replays the writes. The windows, emulated on the files
-/// a seal held before its fsync leaves.
+/// a seal held between its phases leaves.
 /// A pending segment the open reads back whole (`Options::manifest_pending`)
 /// has had its key section verified by that read, and the open carries the
 /// verdict under every check (`Options::key_check`): it opens the segment
@@ -24595,11 +24596,11 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
                     .iter()
                     .any(|(_, p)| *p)
         });
-        assert!(db.in_flight().0, "held before its fsync");
+        assert!(db.in_flight().0, "held before its durable landing");
         let (_, bytes) = newest_manifest(&d);
         let names = manifest_names_v4(&bytes);
         assert_eq!(names.len(), 1, "the slot names the seal's piece: {names:?}");
-        assert!(names[0].1, "named pending while the fsync is to come");
+        assert!(names[0].1, "named pending until its durable landing");
         let seg = d.join(&names[0].0);
         assert!(seg.is_file(), "the piece is in place under its name");
         // The crash: nothing of the store runs on, the seal thread parked

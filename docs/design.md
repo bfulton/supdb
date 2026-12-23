@@ -238,11 +238,12 @@ starts a new one, and hands the **frozen table**, an immutable memtable, to
 a thread that flushes it. This is a **seal**. Its output is cut at the
 partitions' boundaries into one level-0 file for each partition its keys
 touch, called a **piece**. Pieces are installed in the published
-version, a **landing**, in the order the seals were handed out, in two
+version, a **landing**, in the order the seals were handed, in two
 steps: readable, once synced, when readers see them and the frozen table
-goes, and durable, when a manifest names them. A flush of writes durable in
-the log is answered once the files are written. Commits go on while seals
-run. At most three frozen tables stand at once (`FROZEN_CAP`),
+goes, and durable, when a manifest names them. A flush that makes the first
+partition, of writes durable in the log, is answered once the files are
+written. Commits go on while seals
+run. At most three frozen tables stand (`FROZEN_CAP`),
 then the writer waits.
 
 The log is rotated by size, not by a seal. A log file is retired once a

@@ -1691,7 +1691,7 @@ fn frames_a_durable_seal_covers_are_never_written() {
 }
 
 /// A seal's readable landing covers nothing a crash keeps: its segments
-/// are published and their fsyncs and the manifest are still to come.
+/// are synced and published and the manifest is still to come.
 /// The frames it will cover stay held until that manifest is on the
 /// device, so a sync in the window writes them with what followed, and
 /// the store a crash leaves there opens with all of it from the log. Had

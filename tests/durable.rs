@@ -205,7 +205,7 @@ fn under_cipher() -> Options {
 
 /// Which window the seal carrying the tombstone is held in when the store
 /// crashes: before it writes anything, or with its segment renamed into
-/// place and published to readers but unsynced and named by no manifest.
+/// place, synced and published to readers but named by no manifest.
 #[derive(Clone, Copy, Debug)]
 enum SealHeld {
     BeforeWrite,
@@ -6373,7 +6373,7 @@ fn a_sync_makes_an_open_runs_commits_survive_a_power_cut() {
 }
 
 /// Commits into a hashed table, in the log and unsynced under the policy;
-/// the table frozen and handed to a seal held before its fsyncs, so no
+/// the table frozen and handed to a seal held between its phases, so no
 /// manifest names its segment; then a run opened beside it, and `sync`.
 /// The live table being ordered is no reason to leave the log unsynced:
 /// after a power cut the log's frames are the only copy of the first
@@ -14591,8 +14591,8 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
         !pieces || pend.len() >= 2,
         "{tag}: premise: the seal is several pieces: {pend:?}"
     );
-    // The kill: the seal thread parked before its fsync for good; a drop
-    // would join it and let it sync.
+    // The kill: the seal thread parked between its phases for good; a drop
+    // would join it and let it land.
     db.crash();
     let ords: Vec<String> = pend
         .iter()
@@ -15563,7 +15563,7 @@ fn dl_power_cut(db: &Db, d: &Path, crash: &Path, lives: &[&[(PathBuf, Option<u64
 type Traced = Vec<(PathBuf, Option<u64>)>;
 
 /// The log made to owe as `owes` says, a hashed table frozen and held
-/// before its fsyncs so no manifest names it, then the run's commits until
+/// between its phases so no manifest names it, then the run's commits until
 /// one is due, then a power cut: every key written before that commit,
 /// the log's and the run's, reads back once. With `fail_log_sync` the
 /// run's second commit is the due one and its log sync fails: the cut
