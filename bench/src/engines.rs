@@ -826,9 +826,9 @@ pub struct Supdb {
     advice: Option<supdb::ReadAdvice>,
     /// The block cache's budget in bytes, 0 for the engine's default of no
     /// bound. The default arm matches LMDB, whose cache is the page cache
-    /// with no bound but the machine's; `supdb-cache256` matches
-    /// `rocksdb-tuned`, whose block cache is 256 MB, so the pair is priced
-    /// on the same memory.
+    /// with no bound but the machine's; `supdb-cache256` bounds
+    /// it at 256 MB, what a deployment with other uses for its memory would
+    /// give it, and `rocksdb-tuned-cache256` is RocksDB on the same.
     budget: usize,
     /// Whether a commit reaches the device before it returns: the axis the
     /// arm's guarantee row is about, set here rather than inherited. Every
@@ -4381,8 +4381,8 @@ impl Supdb {
     }
 
     /// `supdb` with the block cache bounded at 256 MB, the budget
-    /// `rocksdb-tuned` runs its block cache on, so that comparison is on
-    /// the same memory. Below the bound the two arms are one.
+    /// `rocksdb-tuned-cache256` runs its block cache on. Below the bound
+    /// the two arms of the engine are one.
     pub fn create_cache256(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -7600,13 +7600,12 @@ thread_local! {
 /// RocksDB's block cache under a bound of `bound` bytes: a third of it,
 /// what RocksDB's "Setup Options and Basic Tuning" recommends a block
 /// cache be of the memory budget, where supdb sizes its own from the group
-/// it runs in. In core, and with no bound said, the 256 MB the tuned arms
-/// have always had.
-fn rocks_block_cache(bound: u64) -> u64 {
-    if bound == 0 {
-        256 << 20
-    } else {
-        bound / 3
+/// it runs in. In core, and with no bound said, a third of the machine's
+/// memory.
+fn rocks_block_cache(bound: u64) -> Res<u64> {
+    match bound {
+        0 => Ok(crate::env::memory_bytes()? / 3),
+        b => Ok(b / 3),
     }
 }
 
@@ -7624,17 +7623,16 @@ enum Moved {
     SmallBuffers,
     /// Level 0 compacted at eight files alone.
     L0Eight,
-    /// Blocks of 16 KiB where RocksDB's default is 4 KiB ("Setup Options
-    /// and Basic Tuning": `table_options.block_size = 16 * 1024`).
-    Block16k,
-    /// Table files handed to the device a mebibyte at a time as they are
-    /// written (the same list: `options.bytes_per_sync = 1048576`).
-    BytesPerSync,
+    /// Blocks of the 4 KiB RocksDB ships.
+    Block4k,
+    /// Table files left to the kernel's writeback until their sync, as
+    /// RocksDB ships them.
+    NoBytesPerSync,
     /// RocksDB's lock-free block cache in the LRU cache's place.
     HyperClock,
-    /// A block cache of a third of the machine's memory in core, the
-    /// page's "about 1/3 of your total memory budget".
-    ThirdCache,
+    /// A block cache of 256 MB in core, which holds the whole store up to
+    /// about 2.3 million of the suite's records.
+    Cache256,
     /// A hash index in each data block beside its binary search ("Data
     /// Block Hash Index").
     DataHash,
@@ -7654,18 +7652,18 @@ const ROCKS_PRICED: [(&str, bool, Moved); 16] = [
     ),
     ("rocksdb-tuned-l0eight", true, Moved::L0Eight),
     ("rocksdb-tuned-nosync-l0eight", false, Moved::L0Eight),
-    ("rocksdb-tuned-block16k", true, Moved::Block16k),
-    ("rocksdb-tuned-nosync-block16k", false, Moved::Block16k),
-    ("rocksdb-tuned-bytespersync", true, Moved::BytesPerSync),
+    ("rocksdb-tuned-block4k", true, Moved::Block4k),
+    ("rocksdb-tuned-nosync-block4k", false, Moved::Block4k),
+    ("rocksdb-tuned-nobytespersync", true, Moved::NoBytesPerSync),
     (
-        "rocksdb-tuned-nosync-bytespersync",
+        "rocksdb-tuned-nosync-nobytespersync",
         false,
-        Moved::BytesPerSync,
+        Moved::NoBytesPerSync,
     ),
     ("rocksdb-tuned-hyperclock", true, Moved::HyperClock),
     ("rocksdb-tuned-nosync-hyperclock", false, Moved::HyperClock),
-    ("rocksdb-tuned-thirdcache", true, Moved::ThirdCache),
-    ("rocksdb-tuned-nosync-thirdcache", false, Moved::ThirdCache),
+    ("rocksdb-tuned-cache256", true, Moved::Cache256),
+    ("rocksdb-tuned-nosync-cache256", false, Moved::Cache256),
     ("rocksdb-tuned-datahash", true, Moved::DataHash),
     ("rocksdb-tuned-nosync-datahash", false, Moved::DataHash),
     ("rocksdb-tuned-recyclelog", true, Moved::RecycleLog),
@@ -7712,8 +7710,8 @@ fn rocks_settings(s: &Sizing, moved: Option<Moved>) -> Res<RocksSettings> {
     let is = |m| moved == Some(m);
     Ok(RocksSettings {
         cache: match moved {
-            Some(Moved::ThirdCache) if bound == 0 => crate::env::memory_bytes()? / 3,
-            _ => rocks_block_cache(bound),
+            Some(Moved::Cache256) if bound == 0 => 256 << 20,
+            _ => rocks_block_cache(bound)?,
         },
         hyper: is(Moved::HyperClock),
         // "Setup Options and Basic Tuning": "a good value is `10`".
@@ -7729,8 +7727,10 @@ fn rocks_settings(s: &Sizing, moved: Option<Moved>) -> Res<RocksSettings> {
             ROCKS_L0_TRIGGER + ROCKS_L0_SLOWDOWN_AFTER,
             ROCKS_L0_TRIGGER + ROCKS_L0_STOP_AFTER,
         )),
-        block: is(Moved::Block16k).then_some(16 << 10),
-        bytes_per_sync: is(Moved::BytesPerSync).then_some(1 << 20),
+        // The same options: `table_options.block_size = 16 * 1024;` and
+        // `options.bytes_per_sync = 1048576;`.
+        block: (!is(Moved::Block4k)).then_some(16 << 10),
+        bytes_per_sync: (!is(Moved::NoBytesPerSync)).then_some(1 << 20),
         data_hash: is(Moved::DataHash),
         recycle: is(Moved::RecycleLog).then_some(4),
     })
@@ -7837,12 +7837,12 @@ impl Rocks {
     }
 
     /// The deployed shape rather than the shipped one, stated in full so the
-    /// claim can name it: a 256 MB LRU block cache in core, which holds the
-    /// whole store after its first touch up to about 2.3 million of the
-    /// suite's records, past which a block it let go is read again from the
-    /// page cache, and a third of the bound under one
-    /// (`rocks_block_cache`), a 10-bit Bloom filter per SST with index and
-    /// filter blocks cached and level 0's pinned, and six background jobs,
+    /// claim can name it: an LRU block cache of a third of the machine's
+    /// memory in core, so every block a read wants is in memory after the
+    /// first touch, as it is for the mapped engines, and of a third of the
+    /// bound under one (`rocks_block_cache`), a 10-bit Bloom filter per SST with index and
+    /// filter blocks cached and level 0's pinned, blocks of 16 KiB, tables
+    /// handed to the device a mebibyte at a time, and six background jobs,
     /// each as "Setup Options and Basic Tuning" sets it, the write side
     /// RocksDB's own, its memtables flushed and its compactions waited out
     /// at `sync` (see `with`). Not a tuning contest: one stated
@@ -9700,7 +9700,7 @@ pub const ARMS_EVERYWHERE: [&str; 18] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
-/// the page cache costs -- no block cache, the cache bounded at RocksDB's
+/// the page cache costs -- no block cache, the cache bounded at
 /// 256 MB and held to it by capacity (`supdb-cache256tofit`), and no read
 /// advice -- the raw form alone (`supdb-nozpages`, `Options::zpages` at
 /// `Off`), the shape the engine shipped before the controller was its
@@ -12159,7 +12159,7 @@ mod tests {
     /// commits and 128 MiB; thirty-two of them while their total stays within
     /// the base's four of 128 MiB, fewer as the buffer rises and four at
     /// its cap; under a bound, the buffers together a third of it; and the
-    /// block cache a third of the bound, 256 MB with none.
+    /// block cache a third of the bound, or of the machine's memory.
     #[test]
     fn rocksdb_is_sized_from_the_store_and_the_bound() {
         let batch = 116_000;
@@ -12201,13 +12201,14 @@ mod tests {
             rocks_write_side(32 << 30, 384 << 20, batch),
             Some((32 << 20, 4))
         );
-        assert_eq!(rocks_block_cache(0), 256 << 20);
-        assert_eq!(rocks_block_cache(3 << 30), 1 << 30);
+        let third = crate::env::memory_bytes().unwrap() / 3;
+        assert_eq!(rocks_block_cache(0), Ok(third));
+        assert_eq!(rocks_block_cache(3 << 30), Ok(1 << 30));
         // A store opened under a bound has the bound's third, as RocksDB
-        // reads its own cache's capacity; in core, 256 MB.
+        // reads its own cache's capacity; in core, the machine's.
         let root = std::env::temp_dir().join(format!("supdb-bench-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for (bound, cache) in [(Some(3u64 << 30), 1u64 << 30), (None, 256 << 20)] {
+        for (bound, cache) in [(Some(3u64 << 30), 1u64 << 30), (None, third)] {
             let sizing = Sizing {
                 keys: 10_000,
                 value: 100,
@@ -12461,7 +12462,11 @@ mod tests {
             assert_eq!(got, want.to_string(), "{name}");
         }
         let (levels, _) = e.sst_levels().unwrap();
-        assert_eq!(e.block_cache_bytes(), Some(256 << 20), "no bound: 256 MB");
+        assert_eq!(
+            e.block_cache_bytes(),
+            Some(rocks_block_cache(0).unwrap()),
+            "no bound"
+        );
         assert!(levels >= 1, "no table file");
         for i in (0..n).step_by(997) {
             assert_eq!(e.get(&key(i)).unwrap(), 100, "key {i}");
@@ -12945,11 +12950,11 @@ mod tests {
                     ("level0_stop_writes_trigger", "40"),
                 ],
             ),
-            (Moved::Block16k, &[("block_size", "16384")]),
-            (Moved::BytesPerSync, &[("bytes_per_sync", "1048576")]),
+            (Moved::Block4k, &[("block_size", "4096")]),
+            (Moved::NoBytesPerSync, &[("bytes_per_sync", "0")]),
             // RocksDB writes neither the cache nor its capacity in the file.
             (Moved::HyperClock, &[]),
-            (Moved::ThirdCache, &[]),
+            (Moved::Cache256, &[]),
             (
                 Moved::DataHash,
                 &[("data_block_index_type", "kDataBlockBinaryAndHash")],
@@ -12972,10 +12977,10 @@ mod tests {
             let shown = moved == Moved::SmallBuffers;
             assert_eq!(ARMS.contains(&arm), shown, "{arm} in the roster");
             let third = crate::env::memory_bytes().unwrap() / 3;
-            let want = if moved == Moved::ThirdCache {
-                third
-            } else {
+            let want = if moved == Moved::Cache256 {
                 256 << 20
+            } else {
+                third
             };
             assert_eq!(cache(&*e), want, "{arm}");
             drop(e);

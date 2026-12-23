@@ -335,9 +335,10 @@ would make.
 that is all in memory: PlainTable files, and `MDB_WRITEMAP`.
 
 **A cache is matched like a guarantee.** `supdb`'s block cache has no bound
-in core, as LMDB's page cache has none but the machine's, and
-`supdb-cache256` holds it to the 256 MB `rocksdb-tuned` runs on. Under a
-bound each takes its share of the bound.
+in core, as LMDB's page cache has none but the machine's, and RocksDB's is a
+third of the machine's memory, more than any in-core rung's store. `supdb-
+cache256` holds the engine's to 256 MB. Under a bound each takes its share
+of the bound.
 
 **Every arm is one build** (`.cargo/config.toml`): one machine level and one
 code-generation policy for the engine's Rust and the comparators' C and C++.

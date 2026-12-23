@@ -728,8 +728,10 @@ pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
 }
 
 /// The tuned RocksDB's arms that `row` opened with write buffers sized to
-/// the store, whatever it calls them: every one of them but those the row
-/// records at the 64 MiB RocksDB ships (`write_buffer_bytes`).
+/// the store and blocks of 4 KiB, under the names the arms have at
+/// RocksDB's own buffers and its guide's blocks: every one of them but
+/// those the row records at the 64 MiB RocksDB ships
+/// (`write_buffer_bytes`) and the arm of small buffers by name.
 fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
     let shipped = |arm: &str| {
         row.measurements.iter().any(|m| {
@@ -743,19 +745,17 @@ fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
         .iter()
         .map(|m| &m.arm)
         .filter(|a| a.starts_with("rocksdb-tuned") || *a == "rocksdb-plain")
-        .filter(|a| !shipped(a))
+        .filter(|a| !a.ends_with("-smallbuffers") && !shipped(a))
         .cloned()
         .collect()
 }
 
 /// The arm whose series a row's cell belongs to: its own, and of an arm in
-/// `small` (`small_buffered`) the one that is opened with such buffers by
-/// name, so that a change of what an arm is opened with is no move of its
-/// rates.
+/// `small` (`small_buffered`) one of those rows alone, so that a change of
+/// what an arm is opened with is no move of its rates.
 fn series_arm(small: &std::collections::HashSet<String>, arm: &str) -> String {
-    const SMALL: &str = "-smallbuffers";
-    if small.contains(arm) && !arm.ends_with(SMALL) {
-        format!("{arm}{SMALL}")
+    if small.contains(arm) {
+        format!("{arm} at buffers of the store's size")
     } else {
         arm.to_string()
     }
@@ -2077,10 +2077,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Rows whose tuned RocksDB had write buffers sized to the store are the
-    /// history of the arm that has them by name and of no other: the arm at
-    /// RocksDB's own buffers begins a series, and joins one of rows that
-    /// recorded 64 MiB.
+    /// Rows whose tuned RocksDB had write buffers sized to the store are
+    /// each other's history and no other's: the arm at RocksDB's own buffers
+    /// begins a series, and joins one of rows that recorded 64 MiB; the arm
+    /// of small buffers by name has its own rows' and none of theirs.
     #[test]
     fn a_tuned_rocksdbs_history_is_the_rows_of_its_write_buffers() {
         let reads = [100.0, 101.0, 99.5, 100.2, 100.8];
@@ -2119,13 +2119,23 @@ mod tests {
                 }
                 let now = |a, b| of("20260203T000000Z", a, b);
                 assert_eq!(judged_against(&now(arm, shipped), &dir), stands, "{was:?}");
-                assert_eq!(judged_against(&now(small, Some(464_000.0)), &dir), !stands);
+                assert!(!judged_against(&now(small, Some(464_000.0)), &dir));
+                assert!(!judged_against(&now(small, None), &dir));
                 // A row of before is judged among the rows of before.
                 if !stands {
                     assert!(judged_against(&now(arm, was), &dir), "{was:?}");
                 }
                 let _ = std::fs::remove_dir_all(dir);
             }
+            let (dir, _) = fixture(0);
+            for i in 0..WINDOW {
+                of(&format!("20260110T{i:02}0000Z"), small, Some(464_000.0))
+                    .write(&dir)
+                    .unwrap();
+            }
+            let now = of("20260203T000000Z", small, Some(464_000.0));
+            assert!(judged_against(&now, &dir));
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

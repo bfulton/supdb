@@ -60,12 +60,13 @@ Options and Basic Tuning" (the wiki page as edited on 1 November 2022): a
 Bloom filter of `10` bits a key ("a good value is `10`"),
 `cache_index_and_filter_blocks = true` and
 `pin_l0_filter_and_index_blocks_in_cache = true` from its suggested general
-options, `max_background_jobs = 6`, and a block cache of "about 1/3 of your
-total memory budget", which is a third of the bound under one and 256 MB in
-core (`rocks_block_cache`). The pin reads RocksDB's single-threaded point
-reads 1.08x, its threaded reads 1.19x-1.27x and YCSB B, C and D 1.10x-1.17x,
-its ordered and shuffled loads 0.93x-0.94x in one sitting and level in the
-other (`bench run --scale quick --reps 1 --passes
+options, `max_background_jobs = 6`, `block_size = 16 * 1024` and
+`bytes_per_sync = 1048576`, and a block cache of "about 1/3 of your total
+memory budget", which is a third of the bound under one and of the machine's
+memory in core (`rocks_block_cache`). The pin reads RocksDB's
+single-threaded point reads 1.08x, its threaded reads 1.19x-1.27x and YCSB
+B, C and D 1.10x-1.17x, its ordered and shuffled loads 0.93x-0.94x in one
+sitting and level in the other (`bench run --scale quick --reps 1 --passes
 load,read,read-threaded,mixes --arms rocksdb-tuned,rocksdb-tuned-nosync`
 with and without a probe that turned it off, six alternated rounds in each
 of two sittings, at `f9449a3c`). Compression is off, which is RocksDB's
@@ -119,6 +120,26 @@ and the buffered arm's threaded reads up to 1.9x at a hundred thousand. Each
 is the worse somewhere, so the tuned arms keep RocksDB's default, and the
 arms of small buffers stand beside them in every in-core row, where a load
 is read against both.
+
+**What else was paired**, each a setting moved alone in both arms, two
+sittings of opposite orders (`bench/scripts/pair.sh rocksdb-tuned
+rocksdb-tuned-SETTING SIZE --passes load,read,read-threaded,scan,mixes`, and
+the nosync pair, at `92e93ad8`, whose arm had the write side above, a 256 MB
+cache and blocks of 4 KiB). Blocks of 16 KiB (`block16k`), at a hundred
+thousand and a million keys: reads on two threads 1.03x-1.22x in every
+sitting, scans 0.95x-1.47x and better in seven of eight, the durable
+shuffled load 0.94x and 0.95x at a million and level at a hundred thousand,
+the other loads level. `bytes_per_sync` (`bytespersync`): the durable loads
+1.01x-1.10x, the rest level. A cache of a third of the memory
+(`thirdcache`), at three million keys, where 256 MB no longer holds the
+store: reads 1.07x-1.11x on one thread and 1.26x-1.34x on two and three, in
+every round, the loads level. So all three are as the guide has them. Level
+0 at eight files beside RocksDB's own buffers (`l0eight`), at three million
+keys: level or slower on the durable loads (0.93x-0.98x), level on the
+buffered; it is RocksDB's four. A hash index in each data block (`datahash`)
+read no quantity the same way in every sitting, and is off, as RocksDB ships
+it. The arms that move each setting are kept, in no roster
+(`engines::ROCKS_PRICED`).
 
 Two buffers merged at a flush, where RocksDB merges one, paired beside level
 0's eight, read the durable shuffled load faster by most rounds of both
@@ -282,14 +303,12 @@ the writer pays at its commits against what a scan past unsealed writes
 costs -- and `scan-mixed`, the threaded scans on the store the mixes leave,
 is the workload that reads it. A cache is matched like a guarantee:
 `supdb`'s block cache has no bound, as LMDB's page cache has none but the
-machine's, and `supdb-cache256` bounds it at the 256 MB `rocksdb-tuned` runs
-its block cache on in core, the arm to read RocksDB against on the same
-memory. The standing (`bench cells`, the README's table) reads every
-comparator against `supdb`, whose cache has no such bound; RocksDB's holds
-the whole store to about two million keys. Under a bound RocksDB's cache is
-a third of it (`engines::rocks_block_cache`), as supdb sizes its own from
-the group it runs in. An option that is never better than the default on any
-machine class is a question the series answers.
+machine's, RocksDB's holds a third of the machine's memory in core, more
+than any in-core rung's store, and `supdb-cache256` bounds the engine's at
+256 MB, what `rocksdb-tuned-cache256` gives RocksDB's. Under a bound
+RocksDB's cache is a third of it (`engines::rocks_block_cache`), as supdb
+sizes its own from the group it runs in. An option that is never better than
+the default on any machine class is a question the series answers.
 
 ## Buffers, seals and what a load ends with
 
