@@ -7750,3 +7750,84 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
     assert_eq!(lives_cut("lives-7", N, &[7], false, 1).lost, 7);
     assert_eq!(lives_cut("lives-8", N, &[8], false, 1).lost, 0);
 }
+
+/// The open after one whose own sync of the log failed: the pages that sync
+/// lost are in the page cache still and read back clean, and a sync of them
+/// answers `Ok` with nothing written. The second open takes the log from the
+/// device, so what it answers with, and what its headers name durable, stands
+/// after a cut, and the open after the cut is not refused for a commit no
+/// device took. Under every policy, in every form, with a header written
+/// after the second open, and whether or not the lost pages were given back.
+#[test]
+fn an_open_after_an_opens_own_failed_sync_names_only_what_the_device_holds() {
+    let policies = [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(u32::MAX),
+        SyncPolicy::Explicit,
+    ];
+    for (form, o) in forms() {
+        for (kept, sync) in [false, true]
+            .into_iter()
+            .flat_map(|k| policies.map(|s| (k, s)))
+        {
+            let tag = format!("{form}, {sync:?}, kept: {kept}");
+            let d = scratch(&format!("open-lost-{form}"));
+            let life = Options {
+                sync: SyncPolicy::EveryN(u32::MAX),
+                ..no_runs(o.clone())
+            };
+            let opts = Options {
+                sync,
+                ..life.clone()
+            };
+            // A batch is longer than two pages of the log.
+            let k = |b: usize, j: usize| format!("b{b}-{j:04}").into_bytes();
+            let batch = |db: &mut Db, b: usize| {
+                for j in (0..100).rev() {
+                    db.put(&k(b, j), &[b as u8; 100]);
+                }
+                db.commit().unwrap();
+            };
+            let has = |db: &Db, b: usize| {
+                let n = (0..100).filter(|&j| read_vec(db, &k(b, j)) == [[b as u8; 100]]);
+                n.count()
+            };
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, life).unwrap();
+            batch(&mut db, 0);
+            db.sync().unwrap();
+            batch(&mut db, 1);
+            db.crash();
+            let mut armed = true;
+            s.fault(Box::new(move |w, p| {
+                (a_log_sync(w, p) && std::mem::take(&mut armed)).then_some(libc::EIO)
+            }));
+            Db::open(&d, opts.clone())
+                .map(|_| ())
+                .expect_err("the device's error is answered");
+            assert_eq!(s.faults(), 1, "{tag}: premise, one sync failed");
+            if kept {
+                s.keep_pages();
+            }
+            let mut db =
+                Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: the second: {e}"));
+            assert_eq!(has(&db, 0), 100, "{tag}: what a sync had covered");
+            let second = has(&db, 1);
+            assert!([0, 100].contains(&second), "{tag}: {second}");
+            batch(&mut db, 2);
+            db.sync().unwrap();
+            batch(&mut db, 3);
+            db.sync().unwrap();
+            s.cut_now();
+            gone(db, &opts);
+            s.restore(Mode::Drop);
+            drop(s);
+            let db = Db::open(&d, opts.clone())
+                .unwrap_or_else(|e| panic!("{tag}: the open after the cut: {e}"));
+            let got = [0, 1, 2, 3].map(|b| has(&db, b));
+            assert_eq!(got, [100, second, 100, 100], "{tag}: what was answered");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
