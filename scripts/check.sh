@@ -605,10 +605,9 @@ for g in $groups; do
       # the group passes. A store in one file reserves its data file's
       # growth from the device, so a test's store of a few hundred
       # kilobytes holds a megabyte or three where a store of files holds
-      # what it wrote: the group's stores were three gigabytes beside the
-      # test group's one, and the first run of them left a test binary
-      # dead of a full disk. Spelled as the kernel resolves it, since the
-      # tests that find a store's mappings match /proc/self/maps by the
+      # what it wrote: the group's stores take 4.4 GiB at the most, by `du`
+      # of the directory each second of a run. Spelled as the kernel resolves
+      # it, since the tests that find a store's mappings match /proc/self/maps by the
       # store's directory. A group that fails leaves its stores to be read.
       one_tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-onefile.XXXXXX")
       one_tmp=$(cd "$one_tmp" && pwd -P)
