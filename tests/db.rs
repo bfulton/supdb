@@ -2007,6 +2007,9 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
         m.append(&mut db, &key(k), "old");
     }
     db.commit().unwrap();
+    // It has this commit's post and not the next one's, whose pass is over
+    // the live table.
+    wait_for("a pass at its hold", || db.upkeep_holding());
     db.seal().unwrap();
     for &k in keys.iter().rev().take(1000) {
         m.delete(&mut db, &key(k));
@@ -20803,11 +20806,11 @@ fn a_handle_whose_tables_pass_the_cache_budget_scans_without_them() {
         let (writer_tables, r0) = db.tables_held();
         assert!(writer_tables > 0, "{name}: the writer's scans made tables");
         // Each block at its vectors' bytes: two pointers, three words of
-        // four bytes, a flag and a list's header.
+        // four bytes, two flags and a list's header.
         let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
         assert_eq!(
             writer_tables,
-            census["tab_blocks"] * (2 * 8 + 3 * 4 + 1 + 24),
+            census["tab_blocks"] * (2 * 8 + 3 * 4 + 2 + 24),
             "{name}: the writer's tables at their blocks' bytes"
         );
         let off0 = db.forms_off_counts()[2];
@@ -30548,4 +30551,242 @@ fn a_merges_refusal_under_never_is_kept_and_answered_by_the_settle() {
     assert_eq!(read_vec(&db, b"key-99999"), vec![b"after".to_vec()]);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What an empty slot of the published forms says under tables called
+/// complete: that the block has no key above its partition. Each test empties
+/// a slot, or leaves one empty, some other way, and reads the block through a
+/// handle.
+mod empty_slots {
+    use super::common::{self, kv, scratch, vf, wait_for, wait_past};
+    use supdb::{Db, Options, Reader};
+
+    const BLOCK: u32 = 64;
+    const BLOCKS: u32 = 40;
+
+    fn key(i: u32) -> Vec<u8> {
+        format!("key-{i:07}").into_bytes()
+    }
+
+    /// The key at `slot` of block `b`: the store holds every tenth.
+    fn at(b: u32, slot: u32) -> Vec<u8> {
+        key((b * BLOCK + slot) * 10)
+    }
+
+    fn from(r: &Reader, start: &[u8], n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        r.scan(start, n, kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))))
+            .unwrap();
+        out
+    }
+
+    fn get(r: &Reader, k: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        r.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    }
+
+    /// One partition of `BLOCKS` blocks, scanned once by the writer.
+    fn loaded(name: &str, scan_cache_bytes: usize) -> Db {
+        let mut db = Db::create(
+            &scratch(name),
+            Options {
+                upkeep: supdb::Upkeep::Inline,
+                scan_cache_bytes,
+                // The keys past the store's last are a run of their own, and
+                // the block they make wide is first met frozen.
+                direct_puts: true,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        for i in 0..BLOCKS * BLOCK {
+            db.put(&key(i * 10), b"old");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert_eq!(from(&db, b"", usize::MAX).len(), (BLOCKS * BLOCK) as usize);
+        db
+    }
+
+    /// Two tables frozen and the older one landed. The block that only the
+    /// younger one overlays was counted against bounds the landing had emptied.
+    #[test]
+    fn a_block_only_the_table_still_frozen_overlays() {
+        let mut db = loaded("hole-landed", 0);
+        let h = db.reader().unwrap();
+        db.hold_seal_landing(true);
+        db.hold_seal_durable(true);
+        // More than two stores' worth of writes with no scan among them, so
+        // that no commit's pass files anything: into blocks 10 and up.
+        for i in 0..6000 {
+            db.put(&at(10 + i % 30, 3), b"f1");
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.seal().unwrap();
+        // The second table: one key, of block 3.
+        let k = at(3, 7);
+        db.put(&k, b"new");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        assert_eq!(db.frozen_tables(), 2);
+        // The live table has keys, so the snapshot has runs of its own.
+        for i in 0..200 {
+            db.put(&at(20, 5 * i), b"live");
+        }
+        db.commit().unwrap();
+        // The writer builds a block past the one asked for below: the build
+        // takes the bounds of the live run and of both frozen tables.
+        assert_eq!(from(&db, &at(8, 0), 10).len(), 10);
+
+        let landed = db.tables_landed();
+        db.hold_seal_landing(false);
+        wait_past("the older table's landing", landed, || db.tables_landed());
+        assert_eq!(db.frozen_tables(), 1, "the younger one stands");
+        // The commit whose pass calls the tables complete.
+        db.put(&at(20, 1), b"x");
+        db.commit().unwrap();
+        let (.., complete) = h.canonical_forms();
+
+        let (by_get, by_writer, by_handle) = (get(&h, &k), from(&db, &k, 1), from(&h, &k, 1));
+        db.hold_seal_durable(false);
+        assert!(
+            complete,
+            "the test's premise: the tables are called complete"
+        );
+        assert_eq!(by_get, vec![b"new".to_vec()]);
+        assert_eq!(by_writer, vec![(k.clone(), b"new".to_vec())]);
+        assert_eq!(by_handle, vec![(k, b"new".to_vec())], "the handle's scan");
+        db.close().unwrap();
+    }
+
+    /// A block of more new keys than a form patches, dropped by the writer
+    /// between a landing's copy of the published forms and its swap: its mark
+    /// went to the state the landing was about to replace.
+    #[test]
+    fn a_wide_block_dropped_under_a_landing() {
+        const NEW: u32 = 300;
+        let mut db = loaded("hole-wide", 0);
+        let last = BLOCKS * BLOCK * 10;
+        for i in 0..NEW {
+            db.put(&key(last + i), b"new");
+        }
+        db.commit().unwrap();
+        db.hold_landing_swap(true);
+        let landed = db.tables_landed();
+        db.seal().unwrap();
+        wait_for("the landing at its swap", || db.landing_holding());
+        // A scan, so that the commit after it files: its pass builds the wide
+        // block and calls the tables complete, with no handle to publish to.
+        assert_eq!(from(&db, b"", 1).len(), 1);
+        db.put(&key(1), b"a");
+        db.commit().unwrap();
+        // A key the writer's snapshot lacks, so that a claim replaces it.
+        db.put(&key(2), b"b");
+        db.commit().unwrap();
+        let h = db.reader().unwrap();
+
+        db.hold_landing_swap(false);
+        wait_past("the landing", landed, || db.tables_landed());
+        db.put(&key(3), b"c");
+        db.commit().unwrap();
+        let (.., complete) = h.canonical_forms();
+        assert!(
+            complete,
+            "the test's premise: the tables are called complete"
+        );
+        assert_eq!(get(&h, &key(last + 5)), vec![b"new".to_vec()]);
+        assert_eq!(from(&db, &key(last), usize::MAX).len(), NEW as usize);
+        assert_eq!(
+            from(&h, &key(last), usize::MAX).len(),
+            NEW as usize,
+            "the handle's scan"
+        );
+        db.close().unwrap();
+    }
+
+    /// The same block dropped by the look itself (`rebase_tables` keeps no wide
+    /// form across a publish), over a state the younger table's landing had
+    /// copied already.
+    #[test]
+    fn a_wide_block_a_look_drops_under_the_next_landing() {
+        const NEW: u32 = 300;
+        let mut db = loaded("hole-look", 0);
+        let last = BLOCKS * BLOCK * 10;
+        db.hold_seal_landing(true);
+        db.hold_seal_durable(true);
+        for i in 0..NEW {
+            db.put(&key(last + i), b"new");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.put(&at(3, 7), b"new");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        assert_eq!(db.frozen_tables(), 2);
+        // The wide block built, with no handle to mark it for.
+        assert_eq!(from(&db, b"", 1).len(), 1);
+        db.put(&key(1), b"a");
+        db.commit().unwrap();
+        assert!(db.forms_tables_complete(), "the premise: a whole fill");
+        assert_eq!(db.published_kind(&key(last)), None, "and nothing published");
+        let landed = db.tables_landed();
+        db.hold_seal_landing(false);
+        wait_past("the older table's landing", landed, || db.tables_landed());
+        // The younger one's landing held with the slots of this state copied.
+        db.hold_landing_swap(true);
+        db.hold_seal_durable(false);
+        wait_for("the landing at its swap", || db.landing_holding());
+        db.put(&key(2), b"b");
+        db.commit().unwrap();
+        assert_eq!(
+            db.published_kind(&key(last)),
+            Some("wide"),
+            "the look's mark"
+        );
+        db.hold_landing_swap(false);
+        wait_past("the younger table's landing", landed + 1, || {
+            db.tables_landed()
+        });
+        let h = db.reader().unwrap();
+        db.put(&key(3), b"c");
+        db.commit().unwrap();
+        let (.., complete) = h.canonical_forms();
+        assert!(complete, "the premise: the tables are called complete");
+        let (writer, handle) = (
+            from(&db, &key(last), usize::MAX).len(),
+            from(&h, &key(last), usize::MAX).len(),
+        );
+        assert_eq!((writer, handle), (NEW as usize, NEW as usize));
+        db.close().unwrap();
+    }
+
+    /// The blocks a pass has filed writes into and holds no form of are built by
+    /// it (`Options::forms_settle_builds`) in the pass that replaces the snapshot
+    /// too, whose tables have no bounds until they are asked for: counted without
+    /// them each block was clean, and all were left to the scans.
+    #[test]
+    fn a_pass_that_replaces_the_snapshot_builds_what_it_filed_into() {
+        const FILED: u32 = 11;
+        // A budget, so that no fill runs and every form a pass makes is the
+        // settle's.
+        let mut db = loaded("empty-settled", 1 << 20);
+        db.put(&at(3, 7), b"new");
+        db.commit().unwrap();
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        assert_eq!(from(&db, b"", 1).len(), 1);
+        let built = db.settle_built();
+        for b in 0..FILED {
+            db.put(&at(10 + b, 5), b"new");
+        }
+        db.commit().unwrap();
+        assert!(!db.forms_tables_complete(), "the premise: no fill");
+        assert_eq!(db.settle_built() - built, u64::from(FILED));
+        db.hold_seal_landing(false);
+        db.close().unwrap();
+    }
 }

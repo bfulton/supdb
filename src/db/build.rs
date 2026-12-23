@@ -951,11 +951,11 @@ impl<'s> BuildCtx<'s> {
         unsealed: &'a Snapshot,
     ) -> Result<Overlay<'a>> {
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let snap = sb.at[b] as usize..sb.at[b + 1] as usize;
-        let cuts = sb.cuts_of(self.rd, b, src.seg, unsealed)?;
+        let snap = sb.live.at[b] as usize..sb.live.at[b + 1] as usize;
+        let cuts = sb.live.cuts_of(self.rd, b, src.seg, unsealed)?;
         let mut frozen: FrozenRuns<'_> = Default::default();
         for (i, (f, base)) in frozen.iter_mut().zip(&unsealed.bases).enumerate() {
-            *f = match table.fsnap_at(self.rd, i, src.seg, unsealed)? {
+            *f = match &sb.bases[i] {
                 Some(fb) => Some((
                     fb.at[b] as usize..fb.at[b + 1] as usize,
                     fb.cuts_of(self.rd, b, src.seg, base)?,
@@ -982,15 +982,10 @@ impl<'s> BuildCtx<'s> {
     /// Every source's run over block `b`, summed: the entries a copy's
     /// merge reads (`Reader::wide_copy_pays`).
     pub(super) fn overlay_sum(table: &BlockTable, b: usize) -> usize {
-        let snap = table
-            .snap_at
-            .get()
-            .map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize);
-        let frozen: usize = table
-            .fsnap_at
-            .iter()
-            .map(|f| f.get().map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize))
-            .sum();
+        let bounds = table.snap_at.get();
+        let snap = bounds.map_or(0, |sb| sb.live.over(b));
+        let frozen: usize =
+            bounds.map_or(0, |sb| sb.bases.iter().flatten().map(|f| f.over(b)).sum());
         let pieces: usize = table
             .pieces
             .iter()
@@ -1008,25 +1003,18 @@ impl<'s> BuildCtx<'s> {
     /// floor; a block can hold more than the floor, spread thin across
     /// its sources, and the merge at `l0_trigger` bounds how thin.
     pub(super) fn overlay_count(table: &BlockTable, b: usize) -> usize {
-        // A table without its bounds has built nothing, and the one
-        // caller that asks before a build unlists, which on an unbuilt
-        // block is nothing.
-        let snap = table
-            .snap_at
-            .get()
-            .map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize);
-        let frozen = table
-            .fsnap_at
-            .iter()
-            .map(|f| f.get().map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize))
-            .max()
-            .unwrap_or(0);
+        // Without the bounds the floor is under the filed keys and the
+        // pieces alone, which is what the settle asks of it: whoever asks
+        // whether a block is clean takes them first (`BlockTable::overlaid`).
+        let runs = table.snap_at.get().map_or(0, |sb| {
+            let bases = sb.bases.iter().flatten().map(|f| f.over(b));
+            bases.fold(sb.live.over(b), usize::max)
+        });
         let pieces = table
             .pieces
             .iter()
             .map(|(_, at)| (at[b + 1] - at[b]) as usize);
-        snap.max(frozen)
-            .max(table.added[b].len())
+        runs.max(table.added[b].len())
             .max(pieces.max().unwrap_or(0))
     }
     /// PROTOTYPE: a wide block's keys above the partition from `cursor`
@@ -1053,12 +1041,13 @@ impl<'s> BuildCtx<'s> {
             |s: &Snapshot, s0: usize, s1: usize| BuildCtx::window_of(s, s0, s1, cursor, limit);
         let mut frontier: Option<&[u8]> = None;
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let snap = window_of(unsealed, sb.at[b] as usize, sb.at[b + 1] as usize);
-        Self::snap_cut(&mut frontier, unsealed, &snap, sb.at[b + 1] as usize);
-        let cuts = sb.cuts_of(self.rd, b, src.seg, unsealed)?;
+        let live = &sb.live;
+        let snap = window_of(unsealed, live.at[b] as usize, live.at[b + 1] as usize);
+        Self::snap_cut(&mut frontier, unsealed, &snap, live.at[b + 1] as usize);
+        let cuts = live.cuts_of(self.rd, b, src.seg, unsealed)?;
         let mut frozen: FrozenRuns<'_> = Default::default();
         for (i, (f, base)) in frozen.iter_mut().zip(&unsealed.bases).enumerate() {
-            *f = match table.fsnap_at(self.rd, i, src.seg, unsealed)? {
+            *f = match &sb.bases[i] {
                 Some(fb) => {
                     let w = window_of(base, fb.at[b] as usize, fb.at[b + 1] as usize);
                     Self::snap_cut(&mut frontier, base, &w, fb.at[b + 1] as usize);
@@ -1418,15 +1407,13 @@ impl<'s> BuildCtx<'s> {
         let lo = b * CACHE_BLOCK;
         let hi = ((b + 1) * CACHE_BLOCK).min(keys);
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let live = (sb.at[b + 1] - sb.at[b]) as usize;
+        let live = (sb.live.at[b + 1] - sb.live.at[b]) as usize;
         // Each base's entries over the block, and whether every base
         // with any carries its chains.
         let mut frozen = 0usize;
         let mut frozen_runs = true;
         for (i, base) in unsealed.bases.iter().enumerate() {
-            let n = table
-                .fsnap_at(self.rd, i, src.seg, unsealed)?
-                .map_or(0, |f| (f.at[b + 1] - f.at[b]) as usize);
+            let n = sb.bases[i].as_ref().map_or(0, |f| f.over(b));
             frozen += n;
             frozen_runs &= n == 0 || base.runs;
         }
