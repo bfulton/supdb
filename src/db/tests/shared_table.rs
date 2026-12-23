@@ -110,6 +110,22 @@ pub(super) fn clear_late() -> bool {
     CLEAR_LATE.with(|c| c.get())
 }
 
+thread_local! {
+    /// A test's: run once by this thread's next shared insert between
+    /// claiming its slot and making room for what it lays down
+    /// (`MemTable::insert_shared`), for another writer's writes past a
+    /// slot whose insert is then refused.
+    static SLOT_CLAIMED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam in `insert_shared`; see `SLOT_CLAIMED`.
+pub(super) fn slot_claimed() {
+    if let Some(f) = SLOT_CLAIMED.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
 /// A test's seam in `insert_shared`; see `HOLD_AFTER_CLAIM`.
 pub(super) fn hold_after_claim() {
     let us = HOLD_AFTER_CLAIM.with(|h| h.get());
@@ -1376,9 +1392,9 @@ fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it() {
         None,
         "the refused key is absent"
     );
-    // Refused again, and promptly: the slot the refused insert claimed
-    // went back, where a word left tentative would hold a writer of the
-    // key for ever.
+    // Refused again, and promptly: the refused insert left its word in the
+    // slot it claimed, and a writer of the key waits for it only while the
+    // table has room.
     assert!(!m
         .write_shared(
             &mut l,
@@ -1400,6 +1416,88 @@ fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it() {
     let st = m.shared.as_deref().unwrap();
     assert_eq!(st.claimed.load(Acquire), made as usize);
     assert_eq!(m.len(), made as usize);
+}
+
+/// An insert refused after it claimed its slot breaks no other key's
+/// probe: a writer steps past the claimed slot and makes its key at a later
+/// one, the insert that claimed the slot then finds the table full, and the
+/// other key reads. A write of the refused key is then answered as a full
+/// table's, promptly, whether or not on a condition; and a writer that read
+/// the slot vacant before the claim takes it for lost, where a slot vacant
+/// again would let it make a second entry for a key that stands past it.
+#[test]
+fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe() {
+    const CAP: usize = 1 << 20;
+    let m = std::sync::Arc::new(table(CAP));
+    let mask = m.index().unwrap().mask;
+    let home = |i: u64| slot_of(m.hash(&key(i)), mask);
+    let ka = 0u64;
+    let kb = (1..)
+        .find(|&i| home(i) == home(ka) && m.hash(&key(i)) >> 32 != m.hash(&key(ka)) >> 32)
+        .unwrap();
+    let far = (1..)
+        .find(|&i| home(i).abs_diff(home(ka)) > 64 && home(i) + 64 < mask)
+        .unwrap();
+    let put = |m: &MemTable, l: &mut TableLocal, k: u64, v: &[u8]| {
+        m.write_shared(l, None, m.hash(&key(k)), &key(k), SharedWrite::Put(v))
+            .unwrap()
+    };
+    // The other writer holds a stride with room in it, and the arena is
+    // at its cap: the first writer, which holds none, finds no room.
+    let mut lb = TableLocal::default();
+    assert!(put(&m, &mut lb, far, b"far"));
+    m.vals.shared_tail.fetch_max(CAP, Relaxed);
+    m.keys.shared_tail.fetch_max(CAP, Relaxed);
+    assert!(!m.full(), "nothing has found the table full");
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    {
+        let (m, ran) = (m.clone(), ran.clone());
+        SLOT_CLAIMED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                assert!(put(&m, &mut lb, kb, b"b"), "the other writer has room");
+                ran.set(true);
+            }))
+        });
+    }
+    let mut la = TableLocal::default();
+    assert!(!put(&m, &mut la, ka, b"a"), "the insert is refused");
+    assert!(ran.get(), "the other writer wrote inside the claim");
+    assert!(m.full());
+    assert_eq!(
+        head_value(&m, &key(kb)),
+        Some(Some(b"b".to_vec())),
+        "the key past the refused slot"
+    );
+    assert_eq!(head_value(&m, &key(ka)), None, "the refused key");
+    // Asked again, on a thread of its own so that a wait for the word ends
+    // the test.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let again = m.clone();
+    std::thread::spawn(move || {
+        let mut l = TableLocal::default();
+        let full = !put(&again, &mut l, ka, b"a");
+        let h = again.hash(&key(ka));
+        let cond = again.write_shared_if(&mut l, None, h, &key(ka), SharedWrite::Put(b"a"), None);
+        let cond = matches!(cond, super::SharedIf::Done(crate::CondWrite::Full));
+        let _ = tx.send((full, cond));
+    });
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(20)),
+        Ok((true, true)),
+        "a write of the refused key, and one on a condition"
+    );
+    // The slot read vacant before the claim, by a writer slower than all of
+    // that, which asked whether the table was full before it was.
+    m.full.store(false, Relaxed);
+    let h = m.hash(&key(kb));
+    let slot = home(ka);
+    assert!(
+        matches!(
+            m.insert_shared_if(&mut la, None, slot, h, &key(kb), SharedWrite::Put(b"2")),
+            super::SharedInsert::Lost
+        ),
+        "a slot once claimed is never vacant again"
+    );
 }
 
 /// A writer's own state of a table -- its reservation in the value
@@ -2321,6 +2419,14 @@ fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it_as_records() {
     as_records(a_full_shared_table_refuses_a_put_and_writes_nothing_of_it);
 }
 #[test]
+fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe_as_records() {
+    as_records(an_insert_refused_past_its_slot_cuts_no_other_keys_probe);
+}
+#[test]
+fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe_lazy() {
+    as_lazy(an_insert_refused_past_its_slot_cuts_no_other_keys_probe);
+}
+#[test]
 fn a_put_reuses_what_it_replaced_once_no_reader_can_hold_it_as_records() {
     as_records(a_put_reuses_what_it_replaced_once_no_reader_can_hold_it);
 }
@@ -2507,7 +2613,7 @@ fn a_range_over_a_block_is_laid_past_the_blocks_made_ahead() {
     let m = whole(cap, false, true);
     let block = m.vals.block_len();
     let n = cap.div_ceil(block);
-    let at = m.vals.reserve_shared_large(block + 1).unwrap();
+    let at = m.vals.reserve_shared_large(block + 1).unwrap().unwrap();
     assert_eq!(at, n * block, "past the blocks made ahead");
     assert_eq!(
         m.vals.caps[n].load(Acquire),
@@ -2525,7 +2631,7 @@ fn a_range_over_a_block_is_laid_past_the_blocks_made_ahead() {
     // With room past the range, so that the strides after it show.
     let roomy = 4 * block;
     let bare = whole(roomy, false, false);
-    assert_eq!(bare.vals.reserve_shared_large(block + 1).unwrap(), 0);
+    assert_eq!(bare.vals.reserve_shared_large(block + 1).unwrap(), Some(0));
     assert_eq!(bare.vals.caps[0].load(Acquire), 2 * block);
     let mut stride = (0, 0);
     assert_eq!(

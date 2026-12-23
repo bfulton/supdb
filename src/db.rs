@@ -514,6 +514,10 @@ mod shared_table;
 #[path = "db/tests/put_index.rs"]
 mod put_index;
 
+#[cfg(test)]
+#[path = "db/tests/table_ends.rs"]
+mod table_ends;
+
 /// Why a handle's unpin cannot be trusted to see a retire list
 /// (`Readers::unpin`), on the processors: a leave's unpin (a release) and
 /// then its read of the list's length, against a retirement's push and
