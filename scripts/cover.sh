@@ -64,7 +64,7 @@ command -v python3 >/dev/null || {
 }
 
 # The report over a run's directory: its counts (raw/), the binaries they
-# are of (objects.txt), and the tree, held to the list where one is given.
+# are of (objects.txt), what the tests said (runs.log), and the tree, held to the list where one is given.
 # Apart from the run, so that the red inputs (scripts/cover-red.sh) hand it
 # counts that are missing or wrong.
 report() {
@@ -80,6 +80,15 @@ report() {
   done
   [ $# -gt 0 ] || {
     echo "cover: could not read the profile: no process left its counts in $dir/raw"
+    return 1
+  }
+  none=$(empty "$dir/runs.log") || {
+    echo "cover: could not read the profile: $dir/runs.log, what the tests said, does not read"
+    return 1
+  }
+  [ -z "$none" ] || {
+    echo "$none"
+    echo "cover: could not read the profile: no test of the binaries above passed"
     return 1
   }
   nraw=$#
@@ -270,7 +279,7 @@ run() {
   echo "cover: $*"
   LLVM_PROFILE_FILE="$profile" "$@" >"$target/run.log" 2>&1 || {
     failed "$target/run.log"
-    tail -n 20 "$target/run.log"
+    python3 scripts/said.py "$target/run.log"
     echo "cover: did not run: a test failed (above; $target/run.log)"
     exit 1
   }
@@ -288,17 +297,11 @@ range() {
 }
 # shellcheck disable=SC2086
 run cargo test --profile checked --features cipher --no-fail-fast $targets -- --color never
-# Every binary of the list ran, as cargo names each it starts, and every one
-# ran a test.
+# Every binary of the list ran, as cargo names each it starts. That each ran a
+# test is the report's to hold.
 ran=$(grep -c "^     Running " "$target/run.log" || true)
 [ "$ran" -eq "$nobj" ] || {
   echo "cover: did not run: cargo built $nobj test binaries and ran $ran"
-  exit 1
-}
-none=$(empty "$target/run.log")
-[ -z "$none" ] || {
-  echo "$none"
-  echo "cover: did not run: no test of the binaries above passed"
   exit 1
 }
 # The test group's ranges (scripts/check.sh, `fuzz_ranges`; tests/source.rs

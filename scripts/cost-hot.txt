@@ -126,29 +126,10 @@ supdb::db::zlz4::
 # 3,718 instructions or none, 0.037 an op, since where the tick's steps fall
 # against the partition's landing follows the clock.
 ~load_durable,load_buffered: supdb::bytes::MmapBytes::resident_share 0.12
-# In the merge alone, whose writer's operations end while a background
-# thread's pin holds what they would free, so the sweep at an operation's end
-# walks the reader table for as long as the pin stands (WriterOp::drop +0.38
-# an op); and so the probe's own `main`, into which half of the operations'
-# ends are inlined (`Reader::leave_by`), whose call of the sweep is made at as
-# many of them as end while the pin stands: 0.34 an op between the least and
-# the most of ten listings of one tree. `work` holds the same lines at a
-# hundredth an op, and `land` holds the sweep to the instruction.
-~merge: supdb::db::WriterOp::drop 1.2
-~merge: merge_walk::main 1.1
-# The engine's free of its mapped blocks, as many as the seals and the merges
-# leave: 11,324 to 14,510 over the run in sixteen listings of one tree; the
-# loads read it the same in every one. And its block taken from the pool, or
-# mapped where the segment work's thread has not given one back yet: 6,429 to
-# 6,652 over the run.
-~merge: supdb::db::blocks::free 0.05
+# In the merge, the engine's block taken from the pool, or mapped where the
+# segment work's thread has not given one back yet: 6,429 to 6,652 over the
+# run.
 ~merge: supdb::db::blocks::Source::alloc 0.0035
-# The writer's wait for room in the frozen list, a look at each event and at
-# each floor of the wait, some 85,000 instructions a look with the census
-# inlined in it: two looks more between two counts of one tree (0.85 an op),
-# and the bound holds three. The loads and `land`, where it does not wait,
-# hold it at their slacks.
-~merge: supdb::db::Db::land_seal 1.3
 # The seal's wait in `land` lasts as long as the seal's thread takes, so its
 # turns, and the park and the clock of each, follow the box and are held to
 # nothing: a listing has a function's instructions and not its calls, so what
@@ -163,8 +144,6 @@ supdb::db::zlz4::
 # the run's eight landings of each.
 ~land: supdb::db::Maint::land_front_readable_as 0.013
 ~land: supdb::db::Maint::land_front 0.0037
-# The segment writer's look at its helper thread in the commit probes.
-~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its

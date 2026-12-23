@@ -1,11 +1,12 @@
 #!/bin/sh
 # Everything this project checks, in one place.
 #
-#   sh scripts/check.sh          # all of it, as a contributor runs before pushing
+#   sh scripts/check.sh          # the default groups, which main runs after a merge
 #   sh scripts/check.sh lint     # one group
 #   sh scripts/check.sh test wasm
 #
-#   sh scripts/check.sh dev      # a tier: the edit loop
+#   sh scripts/check.sh dev      # a tier: the edit loop; perf in it on Linux on
+#                                # x86-64 alone, and elsewhere named as left out
 #   sh scripts/check.sh ci       # a tier: what gates a merge
 #   sh scripts/check.sh ci lint  # some of a tier's groups, under its time limit
 #   sh scripts/check.sh main     # a tier: what main runs after a merge
@@ -243,6 +244,12 @@
 #            failed test and a binary that ran none, its red input (a read
 #            of a freed box) first. Not in the default set: it needs the
 #            tsan group's nightly
+#   miri     the library's tests of its unsafe code under Miri
+#            (scripts/miri.sh): those of each module in which one has a case
+#            for it, a process a test, failing what Miri stops, a test that
+#            fails and one past its minutes, its red input (a read past an
+#            end) first. Not in the default set: it needs Miri for the tsan
+#            group's nightly, and runs each test hundreds of times slower
 #   loom     the lock-free protocols under the model checker
 #            (scripts/loom.sh): the lib built with `--cfg loom`, under which
 #            the atomics of the reader table's pins, the retire lists, the
@@ -324,7 +331,7 @@ DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
 CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan msrv cost perf"
+MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -349,7 +356,19 @@ tier() { # name minutes its-groups [group...]
   exec python3 scripts/tier.py "$name" "$limit" "$@"
 }
 case "${1:-}" in
-  dev) shift && tier dev 0 "$DEV" "$@" ;;
+  dev)
+    shift
+    # perf times two builds on Linux on x86-64 alone (bench/scripts/duet.sh):
+    # elsewhere the tier is the rest, and its verdict says what it left out.
+    if [ $# -eq 0 ] && [ "$(uname -sm)" != "Linux x86_64" ]; then
+      SUPDB_TIER_LEFT="perf, which runs on Linux on x86-64 alone and is left to the request's ci"
+      export SUPDB_TIER_LEFT
+      for g in $DEV; do
+        case "$g" in perf=*) ;; *) set -- "$@" "$g" ;; esac
+      done
+    fi
+    tier dev 0 "$DEV" "$@"
+    ;;
   ci) shift && if [ $# -gt 0 ]; then tier ci 20 "$CI" "$@"; else tier ci 0 "$CI"; fi ;;
   main) shift && tier main 0 "$MAIN" "$@" ;;
 esac
@@ -844,6 +863,7 @@ for g in $groups; do
       say "lists"
       # What holds a tier to its limit, and a merge to main's verdict.
       python3 scripts/tier.py --self-test || exit 1
+      python3 scripts/said.py --self-test || exit 1
       sh scripts/main-green.sh --self-test || exit 1
       # The red input first, as the cost group's: a check that has not
       # failed where it must has earned no verdict on the tree.
@@ -942,6 +962,10 @@ for g in $groups; do
       say "asan"
       sh scripts/asan.sh || exit 1
       ;;
+    miri)
+      say "miri"
+      sh scripts/miri.sh || exit 1
+      ;;
     loom)
       say "loom"
       sh scripts/loom.sh || exit 1
@@ -1029,7 +1053,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac
