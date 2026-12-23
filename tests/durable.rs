@@ -14721,6 +14721,12 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
         }
     }
     if kernel {
+        // The control: a page written and synced by nobody is told apart.
+        let beside = d.with_extension("unsynced");
+        std::fs::write(&beside, [7; 4096]).unwrap();
+        let unwritten = os_page_unwritten(&beside);
+        std::fs::remove_file(&beside).unwrap();
+        assert_eq!(unwritten, Some(true), "{tag}: the control");
         for f in &files {
             let unwritten = os_page_unwritten(&d.join(f));
             if synced.contains(f) {
@@ -14732,8 +14738,14 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
             } else if !ord_durable && f.starts_with("ord-") {
                 assert_eq!(
                     unwritten,
-                    Some(true),
-                    "{tag}: the control, an index no fsync covered, still waits for writeback"
+                    Some(false),
+                    "{tag}: an index no fsync covered, written back before the open read it"
+                );
+                assert!(
+                    !calls
+                        .iter()
+                        .any(|(what, p)| *what == "sync_file" && *p == d.join(f)),
+                    "{tag}: the control, an index not durable by the option: {calls:?}"
                 );
             }
         }
