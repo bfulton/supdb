@@ -154,7 +154,8 @@ The symbols of the [cost tables](design.md#amplification):
 
 - **level-0 piece.** An L0 SSTable: a segment a seal wrote. It may overlap
   other pieces, and a Bloom filter guards it. Named `pcs-` where it was cut
-  at the partitions' fences, else `seg-` (`PieceWriter`).
+  at the partitions' fences or at the key section's limit, else `seg-`
+  (`PieceWriter`).
 - **tail.** The level-0 pieces, taken together. The merge keeps them few
   (`Options::l0_trigger`).
 - **partition.** An L1 SSTable: a segment a merge wrote, or a piece
@@ -354,8 +355,9 @@ The symbols of the [cost tables](design.md#amplification):
 - **block cache.** A cache of merged scan results, not of disk blocks: for a
   stretch of a partition that scans read beneath unsealed keys, one sorted
   copy. A block is *clean*, with no unsealed key in it; *sparse*, with a
-  few; a merged copy; or *wide*, the open last block, merged as it is walked
-  (`Cached`, `Options::scan_block_cache`, `BlockTable`).
+  few; a merged copy; or *wide*, merged as it is walked: the open last block,
+  and any whose values are more bytes than a form copies (`Cached`,
+  `Options::scan_block_cache`, `BlockTable`).
 - **shed.** Evict a block of the block cache, the least recently used of a
   few sampled (`Options::scan_cache_bytes`).
 - **upkeep.** Keeping the block cache and the scan snapshot current with

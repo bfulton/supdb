@@ -120,17 +120,18 @@ takes a returned commit under `Explicit` only.
 | `EveryN(n)` | all but the last `n - 1` at most | from its commit, or once its sync has returned where it makes one |
 | `Explicit` | all up to the last `sync`, `flush` or `close` | from its commit, durable or not |
 
+An experiment that no documented option opens lets handles write beside the
+writer (`Reader::put`). Such a write is read as it lands and is part of no
+batch, so neither these levels nor `rollback` hold.
+
 **Limits.** A key is at most 65,535 bytes (`MAX_KEY_LEN`), and a value is a
 little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused at the write.
 One segment's index records are bounded at 4 GiB (`flatindex::MAX_RECS`),
-and a merge cuts its output below that. The browser's reader refuses an
-object of 4 GiB or more. One process has a store open at a time.
-
-The store grows by adding partitions. Each takes two of the process's memory
-mappings, and a third while it has a second layout, so Linux's default of
-65,530 a process (`vm.max_map_count`) is reached between one and two TiB. Past
-it a `flush` or a `close` answers an error, and nothing committed is lost.
-Raise the setting, or `Options::partition_bytes`, before that.
+and seals and merges cut their output below that. A batch is at most what one
+memtable holds, 4 GiB of keys, 16 GiB of values and 2^28 writes, or 4 GiB in a
+run of ordered ingest; a larger one is refused. The browser's reader refuses an
+object of 4 GiB or more. One process has a store open at a time. A process's
+memory mappings [bound a store's size](rust.md#a-stores-files).
 
 **Platforms.** The engine runs on little-endian Unix. The checks run it on
 Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
@@ -148,7 +149,7 @@ were acknowledged.
 | `LOCK` | held under `flock` while the store is open |
 | `manifest`, `manifest.alt` | the two slots the manifest is written to in turn |
 | `wal-<id>` | the log's files; `spare-<id>`, a retired one kept for reuse |
-| `seg-*.sup`, `pcs-*.sup` | level-0 pieces: segments a seal wrote, a `pcs-` one cut at the partitions' boundaries |
+| `seg-*.sup`, `pcs-*.sup` | level-0 pieces, a `pcs-` one cut at a partition's boundary or a segment's limit |
 | `par-*.sup` | partitions, with their key range in the name |
 | `ord-*.oidx` | a segment's ordered index |
 | `zpg-*.zpg` | a partition's form file |
@@ -262,7 +263,7 @@ level-0 pieces, and the partitions under them, into new partitions cut to a
 target size (`Options::partition_bytes`, 64 MiB). A partition's boundary is
 a **fence**, a short prefix of the first key above it. The published version
 holds the fences in one array, so finding the one partition a key can be in
-is a search of memory already in cache, and no file is probed in vain.
+is a search of memory.
 
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
 lie over it. A merge takes ranges that are due, up to 64 MiB of partitions
@@ -276,10 +277,10 @@ without the key usually costs one cache line. A partition's own file has no
 filter: it would cost a miss of its own, and the fences have already said which
 file to read.
 
-Where pieces lie wholly above their partition's last key, as an ascending
-load's do, they become partitions by rename. This is **promotion**, the
-trivial move of other LSM-trees. A piece holding a key whose last write is a
-delete is not promoted, since every record of a partition holds a value.
+Where pieces lie wholly above their partition's last key, they become
+partitions by rename. This is **promotion**. A piece holding a key whose
+last write is a delete is not promoted, since every record of a partition
+holds a value.
 
 A delete writes a tombstone, and so does a `put` of a key that may have older
 values, whose value lies above it. A read starts at the newest source with a
@@ -305,9 +306,9 @@ make that cheap:
   common prefix, so a seek is a binary search over words and reads a record
   only where two keys tie.
 - The **block cache** holds merged results, not disk blocks. For each stretch
-  of 64 partition records that a scan reads beneath unsealed writes, it keeps
-  one sorted, merged copy, so the next scan walks that where it would merge
-  again. The copies are kept current with each commit.
+  of 64 partition records that a scan reads beneath unsealed writes, unless its
+  values are long, it keeps one merged copy for the next scan to walk. The
+  copies are kept current with each commit.
 
 ## Amplification
 
@@ -437,7 +438,7 @@ is handed the time and its inputs, so a test feeds it a trace.
 
 | input | where it comes from |
 |---|---|
-| *M_p*, the memory for file pages | the cgroup's limit less the group's anonymous memory, or the machine's memory less the process's; or `Options::memory_budget` as given; each less a margin |
+| *M_p*, the memory for file pages | the cgroup's limit less the group's anonymous memory, or the machine's memory less the process's; or `Options::memory_budget`; each less a margin |
 | `raw`, faults a read in the raw form | a model: two sets of pages, the partitions' hash tables and records, each read uniformly under an LRU cache of size *M_p* ([Che's approximation](https://doi.org/10.1109/JSAC.2002.801752)); zero while both fit |
 | `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in *M_p*, with the form's size taken from a sample of partitions |
 | faults and operations | counted by the handles' threads each 100 ms, only while `raw` says the store may not fit |
@@ -559,9 +560,10 @@ before a crash reads as a torn tail, since nothing durable names them yet
 Segments are read through mappings, so their bytes are the kernel's page
 cache, shared between processes and taken back under pressure. The process
 holds the tables, a sorted view of them for scans, the block cache, the
-filters, and what seals and merges have in flight. Frozen tables and the
-block cache each have a budget of their own, by default an eighth of memory
-(`Options::frozen_bytes`, `Options::scan_cache_bytes`).
+filters, and what seals and merges have in flight. Frozen tables have a budget
+(`Options::frozen_bytes`), the writer's block cache another, and the callers'
+handles twice that at most (`Options::scan_cache_bytes`): by default an eighth
+of memory.
 
 ### Reading through a mapping
 
