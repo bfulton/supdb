@@ -287,3 +287,18 @@ scan_at_probe::scans
 # Out of line, once a landed piece: what hands the helper thread the writer's
 # row stands in it, and so not in the write of a piece.
 +seal: supdb::db::AlignedWriter::landed 0.0038
+# A landing's look for neighbouring partitions to make one, so that a store
+# flushed in small batches keeps few, and its plan's for pieces whose deletes
+# make their range due.
++land: supdb::db::Maint::join_ranges 0.0099
++land: supdb::db::Reader::merge_due 0.0037
+# Once a segment: the path beside which a writer of its caller's puts the
+# blocks it holds past a bound, made and dropped, and once a piece, whether the
+# writer spreads its syncs, in either layout.
++seal: supdb::db::SegmentWriter::create 0.0013
++seal: core::ptr::drop_glue (over the engine) 0.0013
++commit_durable,commit_buffered: supdb::db::PieceWriter::create 0.0011
++commit_durable,commit_buffered: supdb::db::AlignedWriter::stream_flush 0.0012
+# A key's values asked against an extent's count ahead of its bytes, so that a
+# key of 2^30 values or more is cut into several extents and not refused.
++merge: supdb::db::SegmentWriter::end_with 4.09

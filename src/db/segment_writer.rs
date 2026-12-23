@@ -3223,14 +3223,15 @@ impl SegmentWriter {
         // its values' bytes held to the limit before the run is encoded,
         // since `value` took each length as 32 bits and a run's offsets are
         // 32 bits too, and the run, prefixed, after. So is one of more
-        // values than an extent's count holds.
-        if self.raw.len() > self.max_extent {
+        // values than an extent's count holds, asked first: behind the
+        // bytes it moved the seal's loop by two instructions a key.
+        if records > self.max_values() || self.raw.len() > self.max_extent {
             return self
                 .end_cut(start, len, tombstone)
                 .map_err(crate::Error::from);
         }
         let (last, flag) = crate::index::encode_run(&self.raw, &self.lens, &mut self.run);
-        if self.run.len() > self.max_extent || records > self.max_values() {
+        if self.run.len() > self.max_extent {
             return self
                 .end_cut(start, len, tombstone)
                 .map_err(crate::Error::from);
