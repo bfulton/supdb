@@ -353,3 +353,8 @@ scan_at_probe::scans
 +commit_buffered: supdb::db::blocks::Refusal::ask 0.0021
 +commit_buffered: supdb::db::blocks::Source::alloc 0.0074
 +commit_buffered: supdb::db::blocks::alloc 0.0043
+# A segment keeps its last key as it read at the open, so that a dropped batch
+# counts the greatest key by it and not by a file damaged since: a key read and
+# copied a segment opened.
++land: supdb::blob::Blob::key_at 0.0066
++land: supdb::db::Seg::open_full 0.0037
