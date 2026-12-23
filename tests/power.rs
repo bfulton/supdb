@@ -1119,6 +1119,9 @@ fn every_step_but(
                 if fails.len() >= most {
                     break;
                 }
+            } else {
+                // What the cut left is kept to be read where it failed.
+                std::fs::remove_dir_all(&kept).unwrap();
             }
         }
         if fails.len() >= most {
@@ -5572,6 +5575,28 @@ fn log_and_dir_syncs(trail: &[String], d: &Path) -> (usize, usize) {
     (logs, dirs)
 }
 
+/// The mappings a crashed store (`Db::crash`) left of the files in `d` taken
+/// away, as a dead process's go with it: an open gives back the pages of what
+/// it reads, and copies and syncs a file whose pages a mapping holds
+/// (`vault::from_device`), which is no sync of what it replays. How many
+/// there were.
+fn unmap_the_dead(d: &Path) -> usize {
+    let under = format!("{}/", std::fs::canonicalize(d).unwrap().display());
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let theirs = maps
+        .lines()
+        .filter(|l| common::maps_path(l).is_some_and(|p| p.starts_with(&under)));
+    theirs
+        .map(|l| {
+            let (a, b) = l.split(' ').next().unwrap().split_once('-').unwrap();
+            let [a, b] = [a, b].map(|x| usize::from_str_radix(x, 16).unwrap());
+            // SAFETY: a mapping of the crashed store's, of which nothing
+            // runs and nothing is ever dropped.
+            assert_eq!(unsafe { libc::munmap(a as *mut libc::c_void, b - a) }, 0);
+        })
+        .count()
+}
+
 /// What an open syncs of the log, and what the first sync by policy after
 /// it does, counted at the libc call and read beside the open's own record
 /// (`Db::open_synced_files`). After a close, which left nothing to replay:
@@ -5641,6 +5666,11 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
             let mut db = Db::open(&d, made.clone()).unwrap();
             commits(&mut db, 5, 40);
             db.crash();
+            let dead = unmap_the_dead(&d);
+            assert!(
+                dead > 0 || name.contains("cipher"),
+                "{name}: premise: the killed life had its files mapped"
+            );
             if out {
                 for n in names(&d) {
                     use std::os::fd::AsRawFd;

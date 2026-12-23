@@ -138,12 +138,23 @@ pub fn with_stride(mut o: supdb::Options) -> supdb::Options {
     o
 }
 
+/// The memory the tests' stores are told they have
+/// (`Options::memory_budget`), whatever the machine has.
+#[allow(dead_code)]
+pub const ROOM: u64 = 8 << 30;
+
 /// The options a test builds on in place of `Options::default()`: the
 /// default, and under the switch (`stride_switch`) the compact form forced
 /// (`ZPages::Always`) with its floor lowered, since the floor declines every
 /// partition a test can afford to write, and the stride form asked for. A
 /// test that names a form keeps it: the switch moves what a test builds on
 /// and nothing it says, so a field a test sets is the test's.
+///
+/// The memory is stated (`ROOM`), room for every table a test freezes. Sized
+/// by a machine or a group with little of it, a writer waited for room in the
+/// frozen list behind landings the test itself held, and never came back. A
+/// test that holds no landing builds on `machine_options`, where the store
+/// reads its machine as a user's does.
 ///
 /// `direct_puts` is off: a test that puts keys in order to have them in the
 /// live table and the log has them there. A test of the puts that are
@@ -153,6 +164,7 @@ pub fn options() -> supdb::Options {
     let o = supdb::Options {
         one_file: one_file_switch(),
         direct_puts: false,
+        memory_budget: Some(ROOM),
         ..supdb::Options::default()
     };
     if !stride_switch() {
@@ -163,6 +175,17 @@ pub fn options() -> supdb::Options {
         zpages_min_bytes: 0,
         ..o
     })
+}
+
+/// `options`, with the memory read from the machine and not stated, as a
+/// store opened with the defaults reads it: for a test that holds no
+/// landing, whose store has to come through on whatever room it finds.
+#[allow(dead_code)]
+pub fn machine_options() -> supdb::Options {
+    supdb::Options {
+        memory_budget: None,
+        ..options()
+    }
 }
 
 /// Whether the tests' stores are kept in one file (`Options::one_file`):
@@ -605,7 +628,7 @@ pub fn zpg_mapped_inodes(dir: &std::path::Path) -> Vec<(u64, String)> {
 /// permissions, offset, device and inode, the padding before it trimmed;
 /// none for an anonymous mapping.
 #[cfg(target_os = "linux")]
-fn maps_path(line: &str) -> Option<&str> {
+pub fn maps_path(line: &str) -> Option<&str> {
     let mut rest = line;
     for _ in 0..5 {
         rest = rest.trim_start();
