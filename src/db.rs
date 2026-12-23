@@ -609,6 +609,10 @@ mod an_older_releases_twin_ids;
 mod refused_threads;
 
 #[cfg(test)]
+#[path = "db/tests/promotions.rs"]
+mod promotions;
+
+#[cfg(test)]
 #[path = "db/tests/merges_refused.rs"]
 mod merges_refused;
 

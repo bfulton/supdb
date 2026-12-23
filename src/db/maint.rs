@@ -2930,10 +2930,10 @@ impl Maint {
                     }
                     match self.promotion_names(renames)? {
                         Some(named) => {
+                            self.apply_promotion(named)?;
                             let counts = &self.shared.seal_counts;
                             SealCounts::add(&counts.promoted, pieces.len() as u64);
                             SealCounts::add(&counts.promoted_open, open_cut);
-                            self.apply_promotion(named)?;
                         }
                         None => rest.push(f),
                     }
@@ -3042,9 +3042,6 @@ impl Maint {
         }
     }
 
-    /// Give each segment its new fence and level by hard link, publish,
-    /// then unlink the old names.
-    /// The renames are `promotion_names`' of the store as it stands.
     /// A segment this store wrote, opened to be installed: an index its
     /// open rebuilt is counted (`Db::ord_rebuilt_at_install`).
     pub(super) fn count_install(&self, seg: &Seg) {
@@ -3055,11 +3052,56 @@ impl Maint {
         }
     }
 
+    /// Give each segment its new fence and level by hard link, publish,
+    /// then unlink the old names.
+    /// The renames are `promotion_names`' of the store as it stands, and
+    /// a promotion that fails before its publish leaves the store as it
+    /// stood, its links taken back (`unlink_promoted`).
     pub(super) fn apply_promotion(&mut self, named: Vec<(usize, String, String)>) -> Result<()> {
-        let mut old_names = Vec::with_capacity(named.len());
+        let mut linked = 0;
+        let segs = match self.link_promoted(&named, &mut linked) {
+            Ok(segs) => segs,
+            Err(e) => {
+                self.unlink_promoted(&named[..linked]);
+                return Err(e);
+            }
+        };
+        self.publish_segs(segs);
+        self.publish()?;
+        for (_, old, _) in named {
+            self.retire_seg(&old);
+        }
+        Ok(())
+    }
+
+    /// The new names of a promotion that failed before its publish
+    /// removed: they are made of the segments' ids, sequences and fences,
+    /// so the next try of the same promotion asks for the same ones, and a
+    /// link onto a name that stands is refused. The names alone, and only
+    /// those this promotion linked: the ordered index and the form file go
+    /// by the id and the sequence, which the live old name shares.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unlink_promoted(&self, linked: &[(usize, String, String)]) {
+        let _io = self.r.unlend();
+        for (_, _, new) in linked {
+            let _ = vault::remove_file(self.dir.join(new));
+        }
+    }
+
+    /// A promotion up to its publish: each segment linked under its new
+    /// name and opened there, the links made durable, and the live set
+    /// that has them. `linked` counts the names made.
+    pub(super) fn link_promoted(
+        &mut self,
+        named: &[(usize, String, String)],
+        linked: &mut usize,
+    ) -> Result<Vec<std::sync::Arc<Seg>>> {
         let mut segs = self.segs().to_vec();
         for (si, old, new) in named {
-            vault::hard_link(self.dir.join(&old), self.dir.join(&new))?;
+            let si = *si;
+            vault::hard_link(self.dir.join(old), self.dir.join(new))?;
+            *linked += 1;
             // A segment is immutable once open, so the promoted one is
             // opened again under its new name: the partition's fences and
             // level come from the name. Its key index's checksum row is not
@@ -3076,7 +3118,7 @@ impl Maint {
             let mut seg = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
                 Some(checks) if !checks.all() => Seg::open_first_read(
                     &self.dir,
-                    &new,
+                    new,
                     self.advice_random(),
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
@@ -3085,7 +3127,7 @@ impl Maint {
                 )?,
                 _ => Seg::open(
                     &self.dir,
-                    &new,
+                    new,
                     self.advice_random(),
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
@@ -3114,16 +3156,10 @@ impl Maint {
                 _ => {}
             }
             segs[si] = std::sync::Arc::new(seg);
-            old_names.push(old);
         }
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;
-        self.publish_segs(segs);
-        self.publish()?;
-        for old in old_names {
-            self.retire_seg(&old);
-        }
-        Ok(())
+        Ok(segs)
     }
 
     /// A promotion's renames as names: each segment whose fences change,
