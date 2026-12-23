@@ -836,16 +836,13 @@ fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
                         round += 1;
                         write_round(&mut db, shape.keys, round, seal);
                     });
-                    // A read under `Dirty` reads the live table as it
-                    // stands at each key it comes to, so what the callback
-                    // wrote is its to see or not: it is held to ending.
-                    if begun_under != Isolation::Dirty {
-                        same(
-                            &got,
-                            &want_outer,
-                            &format!("{what}: the read the callback was in"),
-                        );
-                    }
+                    // Under `Dirty` too, whose reads see what was written
+                    // before they began.
+                    same(
+                        &got,
+                        &want_outer,
+                        &format!("{what}: the read the callback was in"),
+                    );
                     // The snapshot the callback left held is the handle's.
                     let after = after.expect("the callback ran");
                     assert_eq!(r.isolation(), Isolation::Snapshot, "{what}");

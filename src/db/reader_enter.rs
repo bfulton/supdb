@@ -144,9 +144,14 @@ impl Reader {
                     self.shared.readers.pin_at(self.own());
                     let p = self.shared.state.load(AtomicOrdering::Acquire);
                     self.held.store(p, AtomicOrdering::Relaxed);
-                    self.log_bound.set(usize::MAX);
-                    self.len_bound.set(usize::MAX);
-                    self.wm.set(SEE_ALL);
+                    // The writes made so far, for the whole operation: a
+                    // page, a cursor's next page and a chain looked at
+                    // twice all read to the one position.
+                    // SAFETY: pinned above, so not freed under this handle.
+                    let (log, len, wm) = unsafe { &*p }.mem.written_at();
+                    self.log_bound.set(log);
+                    self.len_bound.set(len);
+                    self.wm.set(wm);
                 }
             }
         }
@@ -988,7 +993,7 @@ impl Reader {
         // before this state was published: not freed under this handle.
         let mem = &unsafe { &*p }.mem;
         let (log, len, wm) = match isolation {
-            Isolation::Dirty => (usize::MAX, usize::MAX, SEE_ALL),
+            Isolation::Dirty => mem.written_at(),
             Isolation::Latest if mem.shared.as_deref().is_some_and(|st| st.lazy_len) => {
                 (usize::MAX, usize::MAX, SEE_ALL)
             }

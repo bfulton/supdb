@@ -5062,6 +5062,52 @@ impl MemTable {
         }
     }
 
+    /// Where the writes made so far end, the staged ones with them: the log
+    /// length, the entry count and the watermark a read under
+    /// `Isolation::Dirty` is held to for its length (`Reader::enter_by`).
+    /// The writer marks a commit and no other write, so the three are taken
+    /// from what every write leaves: its log entry, pushed last, and its
+    /// chunk, at an offset above every earlier write's.
+    ///
+    /// With nothing staged they are the commit's own. Otherwise the last
+    /// write logged names its entry, whose newest chunk is that write's, or
+    /// one still being made to the same key; the watermark ends at it. The
+    /// log unmoved across the loads says that no other write came between,
+    /// so every write below the length lies below the watermark, and none
+    /// above but that one, which only its own key shows. An entry the count
+    /// takes in of a write not yet logged holds no chunk below the
+    /// watermark, and reads as a key the table does not have. An ordered
+    /// table's entries are its log, and hide a write by the count alone; a
+    /// shared table's reads are unbounded, as they are under `Latest`.
+    ///
+    /// Out of line, where no read under a commit goes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn written_at(&self) -> (usize, usize, u64) {
+        if self.shared.is_some() {
+            return (usize::MAX, usize::MAX, SEE_ALL);
+        }
+        if self.log_range {
+            let n = self.len();
+            return (n, n, SEE_ALL);
+        }
+        loop {
+            let n = self.log.len();
+            let at = self.committed_at();
+            if at.0 == n {
+                return at;
+            }
+            if n > 0 {
+                let (id, _) = self.log_at(n - 1);
+                let wm = MemTable::head(self.entry(id)) + 1;
+                let len = self.len();
+                if self.log.len() == n {
+                    return (n, len, wm);
+                }
+            }
+        }
+    }
+
     /// The write log's length at the last commit.
     pub(super) fn committed_log(&self) -> usize {
         self.committed_at().0
