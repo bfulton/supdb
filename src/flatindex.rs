@@ -4073,7 +4073,7 @@ mod tests {
 
     #[test]
     fn every_key_is_found_with_its_extents() {
-        let all = corpus(5000);
+        let all = corpus(if cfg!(miri) { 300 } else { 5000 });
         let sec = padded(encode(&refs(&all), 7, None, H, 0, false).expect("encode"));
         let ix = FlatIndex::parse(&sec).expect("parse");
         assert_eq!(ix.len(), all.len());
@@ -4089,7 +4089,8 @@ mod tests {
     /// encoder's bytes, and every key is found.
     #[test]
     fn an_encoder_refused_its_threads_encodes_alone() {
-        let all = corpus(70_000);
+        // Under Miri there is one processor, and the section is the caller's.
+        let all = corpus(if cfg!(miri) { 300 } else { 70_000 });
         let alone = padded(encode(&refs(&all), 7, None, H, 0, false).expect("encode"));
         let threads = std::thread::available_parallelism()
             .map_or(1, |t| t.get())
@@ -4170,7 +4171,7 @@ mod tests {
 
     #[test]
     fn rank_order_matches_key_order() {
-        let all = corpus(1000);
+        let all = corpus(if cfg!(miri) { 200 } else { 1000 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         let ix = FlatIndex::parse(&sec).unwrap();
         for (i, (k, e)) in all.iter().enumerate() {
@@ -4191,7 +4192,7 @@ mod tests {
     /// every present key, every gap between keys, and both ends.
     #[test]
     fn the_fence_never_changes_where_a_seek_lands() {
-        for n in [0usize, 1, 17, 64, 65, 5000] {
+        for n in [0usize, 1, 17, 64, 65, if cfg!(miri) { 300 } else { 5000 }] {
             let all = corpus(n);
             let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
             let ix = FlatIndex::parse(&sec).expect("parse");
@@ -4285,6 +4286,10 @@ mod tests {
         for n in [
             1usize, 2, 3, 15, 16, 17, 63, 64, 65, 255, 257, 500, 999, 1025,
         ] {
+            // The larger ones take Miri past its minutes.
+            if cfg!(miri) && n > 257 {
+                continue;
+            }
             let all = corpus(n);
             let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
             let ix = FlatIndex::parse(&sec).unwrap();
@@ -4347,7 +4352,7 @@ mod tests {
 
     #[test]
     fn truncation_never_panics() {
-        let all = corpus(200);
+        let all = corpus(if cfg!(miri) { 20 } else { 200 });
         let sec = padded(encode(&refs(&all), 1, None, H, 0, false).unwrap());
         for cut in 0..sec.len() {
             if let Some(ix) = FlatIndex::parse(&sec[..cut]) {

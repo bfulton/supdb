@@ -6221,6 +6221,88 @@ fn a_verdict_that_names_a_log_prints_what_it_says() {
     }
 }
 
+/// The miri group's verdict over a stand-in for cargo: every test it is to run
+/// has to end ok, its red input has to be stopped, and a module that has a
+/// case for Miri has to have a test.
+#[test]
+fn the_miri_group_is_red_for_each_thing_it_holds() {
+    let at = common::scratch("miri");
+    for d in ["bin", "scripts", "src", "tests", "examples"] {
+        std::fs::create_dir_all(at.join(d)).expect("made");
+    }
+    for f in ["scripts/miri.sh", "scripts/said.py"] {
+        std::fs::copy(root().join(f), at.join(f)).expect("copied");
+    }
+    let cargo = r#"#!/bin/sh
+case "$*" in
+  *" --version") exit 0 ;;
+  *" --list") cat ../list 2>/dev/null || cat list; exit 0 ;;
+esac
+for name; do :; done
+case "$name $STAND_IN" in
+  *red_for_miri*" lets the red pass") echo "test result: ok. 1 passed; 0 failed" ;;
+  *red_for_miri*) echo "error: Undefined Behavior: a read past the end"; exit 1 ;;
+  *::b" fails") echo "test $name ... FAILED"; exit 101 ;;
+  *::b" is stopped") echo "error: Undefined Behavior: a stray read"; echo " --> src/a.rs"; exit 1 ;;
+  *::b" ran none") echo "test result: ok. 0 passed; 0 failed" ;;
+  *) echo "test result: ok. 1 passed; 0 failed" ;;
+esac
+"#;
+    let list = "blob::tests::a_segment_reads_wherever_its_bytes_lie: test\nblob::tests::other: test\nflatindex::tests::a: test\nflatindex::tests::b: test\n";
+    for (f, text) in [
+        ("bin/cargo", cargo),
+        ("scripts/tsan.sh", "echo nightly\n"),
+        ("list", list),
+        ("src/flatindex.rs", "// cfg!(miri)\n"),
+        ("Cargo.toml", ""),
+        ("Cargo.lock", ""),
+    ] {
+        std::fs::write(at.join(f), text).expect("written");
+    }
+    let run = |how: &str| {
+        let sh = "chmod +x bin/cargo && PATH=\"$PWD/bin:$PATH\" sh scripts/miri.sh 2>&1";
+        let out = std::process::Command::new("sh")
+            .args(["-c", sh])
+            .current_dir(&at)
+            .env("STAND_IN", how)
+            .output()
+            .expect("a shell");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.code(), said)
+    };
+    let (code, said) = run("");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.ends_with("miri: ok (3 tests)\n"), "{said}");
+    assert!(!said.contains("other"), "{said}");
+    for (how, words) in [
+        ("fails", "  | test flatindex::tests::b ... FAILED"),
+        ("is stopped", "  |  --> src/a.rs"),
+        ("ran none", "failed: flatindex::tests::b: exit 0"),
+    ] {
+        let (code, said) = run(how);
+        assert_eq!(code, Some(1), "{how}: {said}");
+        assert!(said.contains(words), "{how}: {said}");
+        assert!(
+            said.ends_with("miri: 2 of 3 tests ended ok\n"),
+            "{how}: {said}"
+        );
+    }
+    let (code, said) = run("lets the red pass");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("a read past an end was not stopped"),
+        "{said}"
+    );
+    std::fs::write(at.join("src/bytes.rs"), "// cfg!(miri)\n").expect("written");
+    let (code, said) = run("");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("src/bytes.rs has a case for Miri and no test"),
+        "{said}"
+    );
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
 /// What a sanitizer's run says of a binary that failed: the first report
 /// whole and the others' summaries, or its failed tests and their panics.
 #[test]

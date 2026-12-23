@@ -362,6 +362,27 @@ jobs:
       - name: The tests under the sanitizer
         run: sh scripts/check.sh asan
 
+  miri:
+    # The library's tests of its unsafe code under Miri, a process a test:
+    # an access the language does not allow passes a test wherever the
+    # machine does what was meant. The red input, a read past an end, runs
+    # first and has to be stopped.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      # The nightly the tsan job installs, named once, in its script.
+      - name: The nightly, and Miri for it
+        run: sh scripts/tsan.sh --install && sh scripts/miri.sh --install
+      - name: The tests under Miri
+        run: sh scripts/check.sh miri
+
   loom:
     # The reader table's pins, the state pointer's publish and a shared
     # table's stripes under the model checker, over the engine's own code

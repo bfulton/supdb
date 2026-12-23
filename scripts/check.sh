@@ -243,6 +243,12 @@
 #            failed test and a binary that ran none, its red input (a read
 #            of a freed box) first. Not in the default set: it needs the
 #            tsan group's nightly
+#   miri     the library's tests of its unsafe code under Miri
+#            (scripts/miri.sh): those of each module in which one has a case
+#            for it, a process a test, failing what Miri stops, a test that
+#            fails and one past its minutes, its red input (a read past an
+#            end) first. Not in the default set: it needs Miri for the tsan
+#            group's nightly, and runs each test hundreds of times slower
 #   loom     the lock-free protocols under the model checker
 #            (scripts/loom.sh): the lib built with `--cfg loom`, under which
 #            the atomics of the reader table's pins, the retire lists, the
@@ -324,7 +330,7 @@ DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
 CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan msrv cost perf"
+MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -950,6 +956,10 @@ for g in $groups; do
       say "asan"
       sh scripts/asan.sh || exit 1
       ;;
+    miri)
+      say "miri"
+      sh scripts/miri.sh || exit 1
+      ;;
     loom)
       say "loom"
       sh scripts/loom.sh || exit 1
@@ -1035,7 +1045,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac
