@@ -476,15 +476,12 @@ fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
 fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
     let dir = std::env::temp_dir().join(format!("supdb-next-cipher-sized-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(
-        &dir,
-        Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(22)),
-            seal_bytes: 256 << 20,
-            ..Options::default()
-        },
-    )
-    .unwrap();
+    let o = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(22)),
+        seal_bytes: 256 << 20,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
     const N: u32 = 20_000;
     let key = |i: u32| format!("k{i:05}").into_bytes();
     for i in 0..N {
@@ -524,6 +521,16 @@ fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
         let whole = raw.apart_bytes(5_000, raw.keys(), 1, SCAN_REST_BYTES);
         assert!(whole > Some(2 * SCAN_REST_BYTES), "{whole:?}");
     }
+    // No merge from here, which so many deletes would be due.
+    drop(db);
+    let mut db = Db::open(
+        &dir,
+        Options {
+            compact: false,
+            ..o
+        },
+    )
+    .unwrap();
     // As many deleted, above every scan, as a rest's bytes hold and more.
     for i in N - 6_000..N {
         db.delete(&key(i));
