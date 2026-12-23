@@ -73,8 +73,9 @@ long it is, and it returns the number of keys it handed over.
   from then on, but by a scan of a handle under `Isolation::Dirty` that had
   scanned it while it was staged on an ordered run (`ROADMAP.md`), and
   whether a reopened store holds it is not known until it is reopened.
-- A failed sync of any of the store's files, a seal that fails, and a
-  write that cannot be put back are kept: from then on the store refuses
+- A failed sync of any of the store's files, a seal that fails, a write that
+  cannot be put back, and a log that cannot be made to say an ordered run
+  closed unsynced before it are kept: from then on the store refuses
   every commit, `sync`, `flush` and `settle`, in the failure's own words,
   until it is reopened, a commit before anything of its batch reaches the
   log. Reads go on, and the reopen replays every log no manifest covers.
@@ -223,9 +224,11 @@ let seg = Blob::open(unsafe { MmapBytes::open(path) }?)?;
 seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
 ```
 
-A call that returns `Err` is the end of that file: `finish` after it does not
-answer `Ok` over a file with a part missing. Make the segment again from the
-input.
+Nobody uses the file before `finish` has answered `Ok`. A key a call refuses
+(`ErrorKind::Refused`: out of order, a duplicate, too long) is not in the file,
+and the writer goes on to the next. After any other error `finish` answers `Ok`
+only over a file with nothing missing; where it does not, make the segment again
+from the input.
 
 `finish` syncs the file's bytes. The directory entry is the caller's to make
 durable, by an fsync of the directory.

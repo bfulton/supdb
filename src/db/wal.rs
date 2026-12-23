@@ -813,9 +813,8 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     }
     let mut n = 0;
     for &id in ids {
-        // The first sector alone, which a file that lost none of it, every
-        // one but after a cut, is passed over by: read whole, each log file
-        // was a buffer of its length at every open.
+        // Only the first sector is read: a file whose first sector is not
+        // lost is passed over.
         let mut bytes = Vec::new();
         let Ok(mut f) = vault::open(Db::wal_path(dir, id)) else {
             continue;
@@ -1513,7 +1512,7 @@ impl Wal {
             plain = wal_plain_head(&mut file, written)?;
             let page = if wal_paged(&plain) { WAL_PAGE_HEAD } else { 0 };
             let len = (WAL_MAGIC.len() + page) as u64;
-            if !whole || written < len || (written == len && wal_kind(&plain) != Some(kind)) {
+            if written < len || (written == len && wal_kind(&plain) != Some(kind)) {
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 written = 0;

@@ -333,6 +333,14 @@ fn a_misuse_of_a_segment_writer_is_not_damage() {
     w.begin(b"c").unwrap();
     refused(w.finish(1), "a key still open");
     refused(make(0).mark(), "records-first");
+    let sorted = supdb::SegmentWriter::write_sorted(
+        &dir.join("t.sup"),
+        &supdb::SegmentOptions::default(),
+        &supdb::SegmentWrite::default(),
+        1,
+        &[(&long, &[b"v"])],
+    );
+    refused(sorted.map(drop), "cannot be a segment");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

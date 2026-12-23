@@ -2196,8 +2196,8 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             // Refused, the run is left as it stood, its table read on. The
-            // old writer's helper is heard first: what a sync of its lost of
-            // the commits before this one no later open of the file says.
+            // helper is joined first: a failed sync of its may have lost
+            // earlier commits, and no later open of the file reports it.
             let made =
                 d.w.0
                     .retire_helper()
@@ -3456,9 +3456,10 @@ impl Db {
             )));
         }
         self.loose_runs.push(run);
-        // A log that does not say it is kept, whoever closed the run: the
-        // frames after this would stand past a gap that no header owns, and
-        // the open after a cut that took the run's end would refuse them.
+        // If the log cannot be made to say the run closed unsynced, the
+        // failure is kept, whoever closed the run: the frames after it
+        // would stand past a gap that no header owns, and an open after a
+        // power cut that took the run's end would refuse them.
         self.wal_after_loose_run().map_err(|e| self.keep_lost(e))
     }
 

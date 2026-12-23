@@ -1651,10 +1651,14 @@ impl KeySource for RunWalk {
     }
 }
 
-/// Writes one segment, keys in byte order, to a file no reader opens before
-/// `finish` has answered `Ok`. A call that failed is the writer's last but
-/// for a `sync` or a `finish`: a file a write failed on part way finishes as
-/// an error.
+/// Writes one segment, keys in byte order, to a file nobody is to use
+/// before `finish` has answered `Ok`.
+///
+/// A key a call refused (`ErrorKind::Refused`: out of order, a duplicate,
+/// longer than [`MAX_KEY_LEN`]) is not in the file, and the writer goes on
+/// to the next. After any other error the file may lack a part of what it
+/// was given: `finish` answers `Ok` only where it lacks none, and otherwise
+/// the segment is made again from the input.
 pub struct SegmentWriter {
     pub(super) out: AlignedWriter,
     /// File offset the next write lands at. Data starts after the header
@@ -1933,7 +1937,7 @@ impl SegmentWriter {
             write.inline_max,
             opts.compact_records,
         )
-        .ok_or_else(|| err("segment writer: this input cannot be a segment"))?
+        .ok_or_else(|| misuse("segment writer: this input cannot be a segment"))?
         .bytes();
 
         let mut w = SegmentWriter::create_with(path, opts, write, reserve)?;
@@ -2345,23 +2349,26 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// The bytes the file holds: what the writer's buffer has carried to
-    /// it, a piece at a time or at a sync; the rest of what was written
-    /// waits in the buffer.
     /// The file offset the caller's record stream begins at, once the
     /// first batch of it was hashed (`AlignedWriter::stream_base`).
     pub(crate) fn stream_base(&self) -> Option<u64> {
         self.out.stream_base()
     }
 
+    /// The bytes the file holds: what the writer's buffer has carried to
+    /// it, a piece at a time or at a sync; the rest of what was written
+    /// waits in the buffer.
     pub(crate) fn file_written(&self) -> u64 {
         self.out.file_written()
     }
 
+    /// Write everything given so far to the file and fdatasync it: what a
+    /// caller spreads a large file's syncs with. The bytes are durable and
+    /// the file is no segment before `finish`. A failed fdatasync is every
+    /// later `sync`'s answer and the finish's.
     pub fn sync(&mut self) -> crate::Result<()> {
         // One compare for everything a sync may have to answer first
-        // (`AlignedWriter::fault`): a test's seam, a write that failed
-        // since the last sync, a sync that failed.
+        // (`AlignedWriter::fault`): a test's seam, a sync that failed.
         if self.out.fault != 0 {
             return self.sync_attended().map_err(crate::Error::from);
         }
@@ -2770,13 +2777,9 @@ impl SegmentWriter {
         Ok(w)
     }
 
-    /// Store runs up to `bytes` long inline in the index record, and write
-    /// the segment records-first so they stream. Zero keeps every run in a
-    /// block and the blocks-first layout `Store` writes. Must be set before
-    /// the first key.
     /// Hash the records batch by batch for `mark`. Must be set before
-    /// the first key; a marker on a writer without it is an error.
-    /// Called after it, the finish is refused.
+    /// the first key: changed after it, `finish` refuses. A marker on a
+    /// writer without it is an error.
     pub fn set_marks(&mut self, on: bool) {
         self.late |= self.mode.is_some() && on != self.marks;
         self.marks = on;
@@ -2851,6 +2854,10 @@ impl SegmentWriter {
         (self.out.flushes.clone(), self.out.hashed.clone())
     }
 
+    /// Store runs up to `bytes` long inline in the index record, and write
+    /// the segment records-first so they stream. Zero keeps every run in a
+    /// block and the blocks-first layout `Store` writes. Must be set before
+    /// the first key.
     pub fn set_inline_max(&mut self, bytes: usize) {
         self.inline_max = bytes;
     }
@@ -2906,8 +2913,8 @@ impl SegmentWriter {
     /// Leave `bytes` free after the superblock page for the block table and
     /// a copy of the fence, so a sparse open whose first probe is that
     /// generous needs no second round trip. Must be set before the first
-    /// key, and the finish is refused where it was not. Costs `bytes` of
-    /// file whether or not they fill.
+    /// key: changed after it, `finish` refuses. Costs `bytes` of file
+    /// whether or not they fill.
     pub fn set_head_reserve(&mut self, bytes: usize) {
         self.late |= self.mode.is_some() && bytes != self.head_reserve;
         self.head_reserve = bytes;
@@ -3544,7 +3551,7 @@ impl SegmentWriter {
         if self.sync_every > 0 {
             self.since_sync += bytes.len() as u64;
             if self.since_sync >= self.sync_every {
-                // The caller's own sync, which keeps the failure of one.
+                // `sync` keeps a failed fdatasync, so the finish answers it.
                 self.sync().map_err(std::io::Error::from)?;
                 self.since_sync = 0;
             }
@@ -3635,6 +3642,11 @@ impl SegmentWriter {
     /// file was created under is the caller's to make durable, by an fsync
     /// of the directory once the file is finished (and of its parent,
     /// after a rename into place), as a store's seal does for its own.
+    ///
+    /// Refused with a key still open, with a value given while none was,
+    /// where the head reserve or the marking was changed after the first
+    /// key, and after a call that failed part way through a write; and an
+    /// error after an fdatasync of the file's that failed.
     // Out of line, as it was before the finish returned its checksum row:
     // inlined into a caller that writes keys, it moved that caller's loop
     // by an instruction a key (the seal probe, +102,550 over 100,000 keys
@@ -3807,7 +3819,8 @@ impl SegmentWriter {
         }
         if self.late {
             return Err(misuse(
-                "segment writer: a setting changed after the first key, which wrote by it",
+                "segment writer: the head reserve or the marking was changed after the first \
+                 key, which was laid by it",
             ));
         }
         // Every byte the keys were counted by is on its way to the file and

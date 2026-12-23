@@ -138,7 +138,8 @@ impl Txn<'_> {
     }
 
     /// Stage `value` in place of every value of `key`, those staged here
-    /// before it included, as `Db::put` does.
+    /// before it included, as `Db::put` does. Two operations in
+    /// [`Txn::len`].
     pub fn put(&mut self, key: &[u8], value: &[u8]) {
         // A delete and an append behind it, which `commit` hands on as the
         // one put they are.
@@ -199,7 +200,8 @@ impl Txn<'_> {
         Ok(newest.as_deref() == expect)
     }
 
-    /// Staged operations so far.
+    /// Staged operations so far, a [`Txn::put`] counted as two: the end of
+    /// the key's values and the one after it.
     pub fn len(&self) -> usize {
         self.ops.len()
     }

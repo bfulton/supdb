@@ -535,8 +535,9 @@ A commit that returns `Err` has committed none of its batch, unless what
 failed is a sync, after which it is not known what the device holds. A
 failure of that kind is kept, never retried. Linux reports a writeback error
 once and marks the pages clean, so a second sync would answer `Ok` over
-bytes the device never took. A failed sync, a seal that fails, and a write
-that cannot be put back are all kept (`Db::lost`): no manifest is written
+bytes the device never took. A failed sync, a seal that fails, a write that
+cannot be put back, and a log that cannot be made to say an ordered run closed
+unsynced before it are all kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
 first failure until the store is reopened. Reads go on.
 
