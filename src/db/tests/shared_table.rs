@@ -4,6 +4,7 @@ use super::{
     TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, RECYCLE_KEEP, RECYCLE_LENGTHS,
     SLOT_TENTATIVE,
 };
+use crate::litmus;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
 thread_local! {
@@ -963,15 +964,14 @@ fn a_shared_index_has_the_slots_it_was_asked_for_and_fills_at_half() {
 /// so it is read at every round's end.
 /// The rounds of `rounds` whose length was short at their end, the
 /// writers' `advance_shared` fenced or bare (`ADVANCE_BARE`).
-fn advance_rounds(rounds: usize, bare: bool) -> usize {
+fn advance_rounds(rounds: u64, bare: bool) -> u64 {
+    let rounds = rounds as usize;
     let m = table(64 << 20);
     let started = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let short = std::sync::atomic::AtomicUsize::new(0);
+    let short = std::sync::atomic::AtomicU64::new(0);
     let wait = |c: &std::sync::atomic::AtomicUsize, n: usize| {
-        while c.load(Acquire) < n {
-            std::hint::spin_loop();
-        }
+        litmus::until(|| c.load(Acquire) >= n);
     };
     std::thread::scope(|s| {
         for t in 0..2usize {
@@ -1005,43 +1005,37 @@ fn advance_rounds(rounds: usize, bare: bool) -> usize {
 
 #[test]
 fn two_writers_inserting_at_once_leave_the_length_past_both() {
-    let _alone = crate::db::spin_alone();
+    let _alone = litmus::alone();
     let missed = advance_rounds(200_000, false);
-    crate::db::litmus_line(&format!("advance shared: 200000 rounds, {missed} missed"));
+    litmus::line(&format!("advance shared: 200000 rounds, {missed} missed"));
     assert_eq!(
         missed, 0,
         "rounds that left the length under both writers' entries"
     );
 }
 
-/// The same without the fence in `advance_shared` (`ADVANCE_BARE`):
-/// each writer's store of its entry's head is a release store, which
-/// its acquiring loads of the other's head may pass on x86-64, where
-/// both are plain moves, and on aarch64 with RCpc, where the load is
-/// `ldapr`. On aarch64 without it the store is `stlr` and the load
-/// `ldar`, which ARMv8 orders: four million rounds of hosted ARM Linux
-/// showed no miss, and there the line is read and nothing asked. Runs
-/// of 200,000 rounds until one shows it, two hundred at most: hosted
-/// Apple silicon shows it about once in a million rounds (sixteen
-/// misses in the eighteen million rounds of fifteen runs of this
-/// test, the longest wait 3,200,000 rounds and one run of 4,000,000
-/// with none, which a cap of twenty runs failed), where x86-64 shows
-/// ten or more in each run; forty million rounds there are about a
-/// minute.
-/// Under qemu-user and the cover and tsan groups' instrumentation the
-/// outcome is not asked for (`supdb_emulated`, `supdb_cover`,
-/// `supdb_tsan`), and one run is all there is to do.
+/// The same without the fence in `advance_shared` (`ADVANCE_BARE`): each
+/// writer's store of its entry's head is a release store, which its acquiring
+/// loads of the other's head may pass on x86-64, where both are plain moves,
+/// and on aarch64 with RCpc, where the load is `ldapr`. On aarch64 without it
+/// the store is `stlr` and the load `ldar`, which ARMv8 orders: four million
+/// rounds of hosted ARM Linux showed no miss, and there the line is read and
+/// nothing asked. Rounds until some show it, forty million at most
+/// (`litmus::missed_of`): hosted Apple silicon shows it about once in a
+/// million rounds (sixteen misses in the eighteen million rounds of fifteen
+/// runs of this test, the longest wait 3,200,000 rounds and one run of
+/// 4,000,000 with none, which a cap of twenty runs failed), where x86-64
+/// shows ten or more in each run; forty million rounds there are about a
+/// minute. Under qemu-user and the cover and tsan groups' instrumentation the
+/// outcome is not asked for (`supdb_emulated`, `supdb_cover`, `supdb_tsan`),
+/// and one run is all there is to do.
 #[test]
 fn two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short() {
-    let _alone = crate::db::spin_alone();
+    let _alone = litmus::alone();
     let asked = !cfg!(any(supdb_emulated, supdb_cover, supdb_tsan));
-    let runs = if asked { 200 } else { 1 };
-    let (mut ran, mut missed) = (0, 0);
-    while missed == 0 && ran < runs * 200_000 {
-        missed += advance_rounds(200_000, true);
-        ran += 200_000;
-    }
-    crate::db::litmus_line(&format!(
+    let most = if asked { 40_000_000 } else { 1 };
+    let (ran, missed) = litmus::missed_of(most, |n| advance_rounds(n, true));
+    litmus::line(&format!(
         "advance shared bare: {ran} rounds, {missed} missed"
     ));
     #[cfg(all(

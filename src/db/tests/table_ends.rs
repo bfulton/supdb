@@ -3,7 +3,7 @@ use super::*;
 thread_local! {
     /// The blocks an arena this thread makes may hold, for a test that
     /// reaches the end of one: sixteen gigabytes of values otherwise.
-    static ARENA_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(ARENA_BLOCKS) };
+    pub(super) static ARENA_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(ARENA_BLOCKS) };
 }
 
 /// `ByteArena::top` of an arena this thread makes; see `ARENA_TOP`.
@@ -420,20 +420,37 @@ fn logs_of_more_than_a_table_replay_into_several() {
         (2, 6, 5, 2, 1),
         (1, 7, 3, 6, 1),
     ] {
-        replayed_into_several(first, n, top, filled, live);
+        replayed_into_several(
+            Options::default(),
+            "",
+            (first, n, top),
+            filled,
+            live,
+            |_| (),
+        );
     }
 }
 
-fn replayed_into_several(first: usize, n: usize, top: usize, filled: u64, live: usize) {
+/// `logs_of_more_than_a_table_replay_into_several` of one shape, in a store
+/// of `of`'s, its directory told apart by `name`, which `before` leaves with
+/// what the crash's tables come after.
+pub(super) fn replayed_into_several(
+    of: Options,
+    name: &str,
+    (first, n, top): (usize, usize, usize),
+    filled: u64,
+    live: usize,
+    before: impl Fn(&mut Db),
+) {
     let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-replay-{first}-{top}-{}",
+        "supdb-next-table-ends-replay{name}-{first}-{top}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 4 << 20,
-        ..Options::default()
+        ..of
     };
     let wals = || {
         let names = crate::db::vault::names(&dir).unwrap();
@@ -470,14 +487,15 @@ fn replayed_into_several(first: usize, n: usize, top: usize, filled: u64, live: 
         db.commit().unwrap();
     };
     let mut db = Db::create(&dir, opts.clone()).unwrap();
+    before(&mut db);
     db.hold_seal_landing(true);
     for i in 0..n {
         batch(&mut db, i);
     }
-    let before = wals();
+    let files = wals();
     assert!(
-        db.frozen_tables() >= 2 && before == 4,
-        "{} tables frozen beside the live one, over {before} files",
+        db.frozen_tables() >= 2 && files == 4,
+        "{} tables frozen beside the live one, over {files} files",
         db.frozen_tables()
     );
     db.crash();
@@ -660,7 +678,14 @@ fn dropped_keys_are_held_to_the_number_of_the_held() {
 #[test]
 fn a_dropped_batch_takes_its_tombstones_with_it() {
     let (dir, mut db) = hashed("tombs", 4, 1000);
-    for committed in [0, 1] {
+    // What is committed before each turn: nothing, a delete, a put.
+    for turn in 0..3 {
+        match turn {
+            0 => {}
+            1 => db.delete(b"held-003"),
+            _ => db.put(b"held-000", b"x"),
+        }
+        db.commit().unwrap();
         for round in 0..3 {
             db.delete(b"held-001");
             db.put(b"held-001", b"x");
@@ -668,15 +693,63 @@ fn a_dropped_batch_takes_its_tombstones_with_it() {
             db.delete(b"new");
             db.rollback().unwrap();
             let _e = db.entered();
-            assert_eq!(db.mem().tombs(), committed, "round {round}");
-            assert_eq!(db.state().has_tombstones(), committed > 0);
-        }
-        if committed == 0 {
-            db.delete(b"held-003");
-            db.commit().unwrap();
+            let want = (usize::from(turn > 1), usize::from(turn > 0));
+            assert_eq!(tombs_of(db.mem()), want, "turn {turn}, round {round}");
+            assert_eq!(db.state().has_tombstones(), turn > 0);
         }
     }
     assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lies");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A table's tombstones: its puts' and its deletes' (`MemTable::tombs`).
+fn tombs_of(m: &MemTable) -> (usize, usize) {
+    (m.tombs() % DELETED, m.tombs() / DELETED)
+}
+
+/// A delete with an append of its key right after it lies as a put does. A
+/// dropped batch of them takes as many tombstones as it brought, and leaves
+/// no fewer counted as deletes than there are.
+#[test]
+fn a_dropped_delete_that_lies_as_a_put_leaves_the_deletes_counted() {
+    let (dir, mut db) = hashed("tombs-append", 8, 1000);
+    db.delete(b"held-003");
+    db.put(b"held-000", b"x");
+    db.put(b"held-004", b"x");
+    db.commit().unwrap();
+    for round in 0..5 {
+        for i in 5..8 {
+            db.delete(format!("held-{i:03}").as_bytes());
+            db.append(format!("held-{i:03}").as_bytes(), b"x");
+        }
+        db.rollback().unwrap();
+        let _e = db.entered();
+        let (puts, deletes) = tombs_of(db.mem());
+        assert_eq!(puts + deletes, 3, "round {round}");
+        assert!(deletes >= 1, "round {round}");
+    }
+    assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lies");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A table made again counts a put's tombstone as a put's, and a delete's as
+/// a delete's.
+#[test]
+fn a_table_made_again_counts_its_puts_and_its_deletes_apart() {
+    let (dir, mut db) = hashed("tombs-remade", 4, 10);
+    db.put(b"held-000", b"x");
+    db.delete(b"held-001");
+    db.put(b"held-001", b"x");
+    db.commit().unwrap();
+    db.append(b"big", &[b'v'; 1 << 20]);
+    db.delete(b"held-002");
+    db.rollback().unwrap();
+    assert_eq!(db.seal_waits().tables_remade, 1, "premise");
+    let _e = db.entered();
+    assert_eq!(tombs_of(db.mem()), (2, 1));
+    drop(_e);
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -691,6 +764,16 @@ fn a_dropped_batchs_keys_are_counted_among_no_unsealed_keys() {
     db.rollback().unwrap();
     assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lies");
     assert_eq!(db.unsealed_keys(), 1);
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    {
+        let _e = db.entered();
+        assert!(db.mem().is_empty() && !db.frozen().is_empty(), "premise");
+    }
+    assert_eq!(db.unsealed_keys(), 1, "of the table its seal reads");
+    db.hold_seal_landing(false);
+    db.flush().unwrap();
+    assert_eq!(db.unsealed_keys(), 0);
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
