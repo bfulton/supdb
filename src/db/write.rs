@@ -2937,9 +2937,15 @@ impl Db {
             // it in its blocks.
             let shared: &Shared = &self.r.shared;
             let d = self.direct.as_ref().expect("opened above");
-            // Never back, where the helper's extent no longer counts.
-            let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
-            let held = mapped.min(d.w.file_synced()).max(gone);
+            let held = if due {
+                // The sync above returned, over all the file held.
+                debug_assert!(mapped <= d.w.file_synced());
+                mapped
+            } else {
+                // Never back, where the helper's extent no longer counts.
+                let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
+                mapped.min(d.w.file_synced()).max(gone)
+            };
             mem.set_run_flushed(held);
             let n = mem.recycle_stream(self.wkey.writing(), held, &shared.readers);
             shared
