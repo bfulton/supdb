@@ -14,7 +14,9 @@ held to one of:
   slash must be;
 - an item path (`A::B`): each segment is defined in the Rust source, and a
   segment after a module's name in that module's file, after a type's name
-  in a file that defines the type. A leading `supdb::` is the crate;
+  in a file that defines the type. A leading `supdb::` is the crate. The
+  last segment is not public behind the `testing` feature alone, which the
+  crate as shipped does not have;
 - one identifier with a capital or an underscore in it: a whole word of the
   tracked source;
 - anything else (a file's name, a command, an expression): each stretch of
@@ -24,6 +26,11 @@ The tracked source is every tracked file but the Markdown and the generated
 rows and figures. `docs/design.md` is also held to its length, WORDS at
 most, and its table "The source by file" to naming each file under `src/`
 once and no file that is gone.
+
+Two more are held to what they repeat: `CITATION.cff` to the newest release
+`CHANGELOG.md` dates and to the licence and repository of `Cargo.toml`, and
+`THIRD-PARTY.md` to naming every crate the manifests of the crate and the
+suite depend on.
 
 Exit 0 green, 1 red.
 """
@@ -43,6 +50,9 @@ IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 ITEM = re.compile(rf"^{IDENT}(::{IDENT})+(\(\))?$")
 ONE = re.compile(rf"^{IDENT}(\(\))?$")
 HOLE = re.compile(r"<[^>]*>|\*|…|\.\.\.")
+# A public item; and the attribute that leaves it out of the crate as shipped.
+PUBLIC = r"^[ \t]*pub (?:unsafe )?(?:(?:fn|struct|enum|trait|const|static|type|mod|union) {n}\b|{n}:).*$"
+SEAM = re.compile(r"#\[cfg\((?!not\b).*feature = \"testing\"")
 PATHLIKE = re.compile(r"^[\w./-]*(/|\.(rs|md|sh|py|txt|toml|yml|mjs|json))[\w./-]*$")
 
 
@@ -58,6 +68,7 @@ class Source:
                 self.paths.add(p)
         self.text = "\n".join(files.values())
         self.rust = {p: t for p, t in files.items() if p.endswith(".rs")}
+        self.held = {}
 
     def defines(self, name, text):
         n = re.escape(name)
@@ -69,9 +80,38 @@ class Source:
             re.M,
         )
 
+    def lines(self, name):
+        """The lines that hold `name`, by file: the patterns are slow over
+        the whole source, and each asks about one line."""
+        if name not in self.held:
+            self.held[name] = {}
+            for p, text in self.rust.items():
+                got, at = [], text.find(name)
+                while at >= 0:
+                    end = text.find("\n", at)
+                    end = len(text) if end < 0 else end
+                    got.append(text[text.rfind("\n", 0, at) + 1 : end])
+                    at = text.find(name, end)
+                if got:
+                    self.held[name][p] = "\n".join(got)
+        return self.held[name]
+
     def module(self, name):
         """The files of the module `name`, where it is one."""
         return [p for p in self.rust if p.endswith(f"/{name}.rs") or p.endswith(f"/{name}/mod.rs")]
+
+    @staticmethod
+    def attributes(text, at):
+        """The attributes on the item whose line starts at `at`."""
+        out = []
+        while at:
+            start = text.rfind("\n", 0, at - 1) + 1
+            line = text[start:at].strip()
+            if not line.startswith("#["):
+                break
+            out.append(line)
+            at = start
+        return "\n".join(out)
 
     def item(self, span):
         """Why the item path `span` is not in the source, or None."""
@@ -80,7 +120,8 @@ class Source:
             segs = segs[1:]
         scope = list(self.rust)
         for i, seg in enumerate(segs):
-            here = [p for p in scope if self.defines(seg, self.rust[p])]
+            having = self.lines(seg)
+            here = [p for p in scope if p in having and self.defines(seg, having[p])]
             impls = re.compile(rf"^impl\b[^{{;\n]*\b{re.escape(seg)}\b", re.M)
             mods = self.module(seg)
             if not here and not (i == 0 and mods):
@@ -88,7 +129,12 @@ class Source:
                 return f"`{seg}` is defined in no file of {where}"
             # What follows a module is in its file; what follows a type is
             # in a file that defines the type or has an impl of it.
-            scope = mods if mods else [p for p in self.rust if p in here or impls.search(self.rust[p])]
+            within, scope = scope, mods if mods else [p for p in self.rust if p in here or p in having and impls.search(having[p])]
+        # The last segment, in the files it was looked for in.
+        attrs = [self.attributes(self.rust[p], m.start()) for p in within if p.startswith("src/") and segs[-1] in self.rust[p]
+                 for m in re.finditer(PUBLIC.replace("{n}", re.escape(segs[-1])), self.rust[p], re.M)]
+        if len(segs) > 1 and attrs and all(SEAM.search(a) for a in attrs):
+            return f"`{segs[-1]}` is public behind the `testing` feature alone"
         return None
 
     def holds(self, span):
@@ -150,6 +196,29 @@ def check_length(name, text):
     return n, ([f"named: {name}: {n} words, past {WORDS}"] if n > WORDS else [])
 
 
+def check_citation(cff, log, manifest):
+    """The citation's version and date are the newest release's, and its
+    licence and repository the manifest's."""
+    said = dict(re.findall(r'^([\w-]+): *"?([^"\n]*?)"?$', cff, re.M))
+    toml = dict(re.findall(r'^([\w-]+) = "([^"]*)"$', manifest, re.M))
+    top = re.search(r"^## (\d+\.\d+\.\d+) \((\d{4}-\d\d-\d\d)\)$", log, re.M)
+    if not top:
+        return ["named: CHANGELOG.md: no release with a date"]
+    want = {"version": top[1], "date-released": top[2], "license": toml.get("license"), "repository-code": toml.get("repository")}
+    return [f"named: CITATION.cff: {k} is {said.get(k)}, not {v}" for k, v in want.items() if v is None or said.get(k) != v]
+
+
+def check_parts(text, manifests):
+    """Every crate a manifest depends on from outside this tree is named."""
+    names = set()
+    for m in manifests:
+        for table in re.findall(r"^\[(?:[^\]\n]*\.)?(?:dev-|build-)?dependencies\]\n(.*?)(?=^\[|\Z)", m, re.M | re.S):
+            names |= {n for n, how in re.findall(r"^([\w-]+) = (.*)$", table, re.M) if "path = " not in how}
+    if not names:
+        return ["named: THIRD-PARTY.md: the manifests name no dependency"]
+    return [f"named: THIRD-PARTY.md: `{n}` is not named" for n in sorted(names - set(spans(text)))]
+
+
 def tracked_source():
     ls = subprocess.run(("git", "ls-files", "-z"), capture_output=True, text=True, check=True)
     files, others = {}, []
@@ -169,6 +238,9 @@ def red():
     src = Source(
         {
             "src/lib.rs": "pub mod alpha;\npub struct Outer {\n    pub field: u32,\n}\n",
+            "src/seam.rs": "pub struct Opts {\n    #[cfg(feature = \"testing\")]\n    #[doc(hidden)]\n    pub hidden: bool,\n"
+            "    #[cfg(not(feature = \"testing\"))]\n    pub shipped: bool,\n    #[doc(hidden)]\n    pub plain: bool,\n"
+            "    #[cfg(feature = \"testing\")]\n    pub twice: bool,\n}\nimpl Opts {\n    fn hidden(&self) {}\n    pub fn twice(&self) {}\n}\n",
             "src/alpha.rs": "pub struct Inner;\nimpl Inner {\n    pub fn go(&self) {}\n}\npub const LIMIT_BYTES: usize = 1;\n"
             "pub enum Kind {\n    First,\n    Second(u8),\n}\n",
             "bench/gamma.rs": "impl Inner {\n    fn far(&self) {}\n}\n",
@@ -176,9 +248,10 @@ def red():
         }
     )
     green = ["src/alpha.rs", "src", "Outer::field", "alpha::Inner", "Inner::go", "Inner::far", "supdb::alpha::Kind", "Kind::Second",
-             "LIMIT_BYTES", "ALPHA_SWITCH", "Inner", "seg-<n>.sup", "ls seg-1.sup"]
+             "LIMIT_BYTES", "ALPHA_SWITCH", "Inner", "seg-<n>.sup", "ls seg-1.sup",
+             "Opts::shipped", "Opts::plain", "Opts::twice"]
     refused = ["alpha.rs", "Outer::far", "lib/alpha.rs", "src/beta.rs", "Outer::gone", "alpha::Outer", "Inner::field", "Gone", "LIMIT_BITS", "par-<n>.sup",
-               "beta::Inner", "Kind::Third"]
+               "beta::Inner", "Kind::Third", "Opts::hidden"]
     for span in green:
         if src.holds(span):
             print(f"named red: `{span}` refused: {src.holds(span)}", file=sys.stderr)
@@ -187,11 +260,11 @@ def red():
         if not src.holds(span):
             print(f"named red: `{span}` let through", file=sys.stderr)
             return 1
-    table = "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs` | a |\n"
+    table = "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs`, `src/seam.rs` | a |\n"
     cases = [
         ("a file under src/ the table leaves out", table, 1),
         ("a table of every file", table + "| `src/alpha.rs` | b |\n", 0),
-        ("two files in a row", "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs`, `src/alpha.rs` | a |\n", 0),
+        ("two files in a row", "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs`, `src/alpha.rs`, `src/seam.rs` | a |\n", 0),
         ("a file named twice", table + "| `src/alpha.rs` | b |\n| `src/alpha.rs` | c |\n", 1),
         ("a file that is gone", table + "| `src/alpha.rs` | b |\n| `src/beta.rs` | c |\n", 1),
         ("no table", "## Another section\n", 1),
@@ -206,6 +279,27 @@ def red():
         return 1
     if spans("`a` <!-- `b` -->\n```\n`c`\n```\n") != ["a"]:
         print("named red: a span inside a comment or a code block is read", file=sys.stderr)
+        return 1
+    log = "## Unreleased\n\n## 0.2.0 (2027-01-02)\n\n## 0.1.0 (2026-12-03)\n"
+    toml = '[package]\nlicense = "MIT"\nrepository = "https://a.b"\n'
+    cff = 'version: 0.2.0\ndate-released: 2027-01-02\nlicense: MIT\nrepository-code: "https://a.b"\n'
+    cites = [("a true citation", cff, log, 0), ("no dated release", cff, "## Unreleased\n", 1)]
+    cites += [(f"a citation with {a} for {b}", cff.replace(b, a), log, 1)
+              for a, b in (("0.1.0", "0.2.0"), ("2026-12-03", "2027-01-02"), ("ISC", "MIT"), ("a.c", "a.b"))]
+    for what, text, changes, want in cites:
+        got = len(check_citation(text, changes, toml))
+        if got != want:
+            print(f"named red: {what}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    deps = ['[dependencies]\none = "1"\nown = { path = ".." }\n\n[build-dependencies]\ntwo = "1"\n',
+            "[target.'cfg(x)'.dev-dependencies]\nthree = { version = \"1\" }\n[features]\nfour = []\n"]
+    for text, want in (("`one` `two`, `three`", 0), ("`one` `three`", 1), ("`one` `two`", 1), ("`two` `three` one", 1)):
+        got = len(check_parts(text, deps))
+        if got != want:
+            print(f"named red: the parts {text}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    if not check_parts("`one`", ["[package]\n"]):
+        print("named red: manifests with no dependency are let through", file=sys.stderr)
         return 1
     print("named red: ok")
     return 0
@@ -227,6 +321,12 @@ def main():
         if name == DESIGN:
             words, over = check_length(name, text)
             bad += over + check_table(name, text, src)
+    held = {}
+    for p in ("CITATION.cff", "CHANGELOG.md", "Cargo.toml", "THIRD-PARTY.md", "bench/Cargo.toml"):
+        with open(p, encoding="utf-8") as f:
+            held[p] = f.read()
+    bad += check_citation(held["CITATION.cff"], held["CHANGELOG.md"], held["Cargo.toml"])
+    bad += check_parts(held["THIRD-PARTY.md"], (held["Cargo.toml"], held["bench/Cargo.toml"]))
     for line in bad:
         print(line, file=sys.stderr)
     if not bad:

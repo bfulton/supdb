@@ -1,23 +1,20 @@
 # Running the benchmark suite
 
-How fast is supdb against what you would otherwise use, on the workloads
-that matter, on the machines people actually run — and is that getting
-better or worse.
-
-The suite is a time series. A run measures every arm over a ladder of store
-sizes and writes one row under `runs/`. Nothing in a row is derived; median,
-error bars and the machine class are computed when the series is read.
-[`DESIGN.md`](DESIGN.md) is the specification.
+The suite measures supdb against LMDB, RocksDB and FASTER, and against its
+own past. A run measures every arm over a ladder of store sizes and writes
+one row of raw samples under `runs/`; medians, error bars and the machine
+class are computed when the rows are read. [`DESIGN.md`](DESIGN.md) is the
+specification.
 
 ## Running it
 
 ```sh
 cargo supdev setup                               # from the repository's root: what the build needs, FASTER's sources among it
 cd bench
-cargo build --release                            # takes 4.5 GB of disk
+cargo build --release                           # about ten minutes the first time, and 4.5 GB of disk
 ./target/release/bench run --scale quick        # tens of minutes
 ./target/release/bench run --scale full --top 1000000  # hours, on a quiet machine
-sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux (DESIGN.md, The bounded scale)
+sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
 ./target/release/bench long --size 10000000       # ten-minute passes, a count a second (DESIGN.md, Long passes); hours
 ./target/release/bench long --row ROW --workloads ycsb1-A  # a cut sitting, taken up where it stopped
@@ -30,21 +27,23 @@ sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB b
 ./target/release/bench cells --beside ROW MINE   # one row's cells against another machine's
 ./target/release/bench readme --print ../README.md  # the README's results, from the rows it names
 ./target/release/bench machine                  # the host as a row records it
-python3 scripts/charts.py ROW OUT                # a printable set of one row's durable and buffered arms; needs Python's matplotlib
+python3 scripts/charts.py ROW OUT                # a printable set of one row's durable and buffered arms; needs matplotlib
 sh scripts/pair.sh A B SIZE [ab options]          # two arms paired, a sitting in each order
 sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same in memory, for counts only; never a row
 ```
 
 `quick` tops its ladder at 300 000 keys. `full` sizes its ladder to the
-machine, up to a store of 1.5× its memory, unless `--top` stops it lower: on
-16 GB that is hundreds of millions of keys and weeks. A run says what it asks
-before it starts: its largest store, the disk it needs beside what is free,
-and about how long its timed passes take. A row lands at
-`runs/<scale>/<utc>-<sha7>.json`; commit the ones worth keeping. A run that
-was cut is resumed rather than repeated
-([how](DESIGN.md#runs-and-resumption)); a bounded row with a pass the bound
-killed lands under `runs/killed/` instead, with the kill named, and the
-command exits 137.
+machine: a store of 1.5× its memory is its top, unless `--top` stops it lower.
+On 16 GB that top is hundreds of millions of keys, and weeks. The committed full
+rows stop at three million keys, in memory. A run says what it asks before it
+starts: its largest store, the disk it needs beside what is free, and about how
+long its timed passes take. A row lands at `runs/<scale>/<utc>-<sha7>.json`. The
+rows CI measures on `main` all join the series, but for those
+[`runs/left-out.txt`](runs/left-out.txt) names with a reason. A run
+writes what it measures to `runs/inflight/` as it goes and composes its
+row from that, so a run that was cut is resumed rather than repeated;
+a bounded row with a pass the bound killed lands under `runs/killed/`
+instead, with the kill named, and the command exits 137.
 
 Build from `bench/`. Its `.cargo/config.toml` compiles every engine, the
 Rust and the comparators' C and C++, to one machine level and one
@@ -52,20 +51,11 @@ code-generation policy, and cargo reads that file from the directory it runs
 in; a build that did not get it refuses to finish, and `bench` refuses a host
 without the level. On x86-64 the level is x86-64-v3 with PCLMUL.
 
-Building the RocksDB comparator runs bindgen, which loads the libclang
-shared library as the build runs and needs clang's own headers beside it.
-A host with clang installed has both and needs nothing set.
-`sh scripts/libclang.sh` checks for them and names the directory it found;
-on a Debian-family host with neither it installs `libclang-dev`. CI runs
-the same script, and so does the engine's `scripts/deps.sh`, which readies
-a host for every check.
-
-The FASTER comparator is Microsoft's C++ store, which is not a crate and
-whose sources are not in this repository. `sh scripts/faster.sh` fetches
-them at the pinned commit (`vendor/faster/PIN`) and, on a Debian-family
-host, installs the libraries they link (libaio, TBB, uuid); the build fails
-until it has run. CI and `scripts/deps.sh` run it too. The arm is built on
-Linux x86-64 alone, and the script does nothing anywhere else.
+`sh ../scripts/deps.sh` readies a host for every arm. Two comparators need more
+than a Rust toolchain: RocksDB's build loads libclang
+(`sh scripts/libclang.sh` finds it, or installs it on a Debian-family host), and
+FASTER's sources are fetched at the commit pinned in `vendor/faster/PIN` by
+`sh scripts/faster.sh`. FASTER's arm is built on Linux x86-64 alone.
 
 ## What the README counts
 

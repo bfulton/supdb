@@ -149,14 +149,16 @@
 #            base carries a signature), and the red input of scripts/prune.sh,
 #            which the prune workflow runs by hand: on a remote made for it,
 #            a branch for each of its rules and refusals, and exactly the
-#            branches its rules name deleted; every note cited under
-#            release/findings/ or scratch/ in the tree of the commit it is
-#            cited at (scripts/cited.py); every link in the tracked Markdown
+#            branches its rules name deleted; every note, path, arm and
+#            script a document cites at a commit in that commit's tree
+#            (scripts/cited.py); every link in the tracked Markdown
 #            resolving to a file of the tree, and to a heading where it
 #            names one (scripts/links.py); and the glossary's and the
-#            design's names held to the source (scripts/named.py); and the
-#            stores of tests/data/v4 read by a second reader written from
-#            docs/layout.md alone (scripts/layout.py). Needs the
+#            design's names held to the source (scripts/named.py), and the
+#            design's cost figures to a row and the source
+#            (scripts/costs.py); and the
+#            checked-in stores in the clear, of every format an open reads,
+#            read by a second reader written from docs/layout.md alone (scripts/layout.py). Needs the
 #            history back to the base (no shallow clone), the pull
 #            requests' refs (git fetch origin
 #            '+refs/pull/*/head:refs/remotes/pull/*') and python3
@@ -565,6 +567,8 @@ for g in $groups; do
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
         --test cipher --test cipher_fds --test crypt --test dirkey --test refused
+      # docs/encryption.md's examples, which need the feature.
+      cargo test --profile checked --features cipher --doc
       cipher_ran modes ""
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --test db --test zpages
@@ -875,9 +879,8 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
-      # Every note cited under release/findings/ or scratch/ is in the
-      # tree of the commit it is cited at (scripts/cited.py), its red
-      # inputs first. Needs the pull requests' refs, and exits 2 without.
+      # Every note, path, arm and script cited at a commit is in that
+      # commit's tree (scripts/cited.py), its red inputs first. Needs the pull requests' refs, and exits 2 without.
       python3 scripts/cited.py --red || exit $?
       python3 scripts/cited.py || exit $?
       # Every link in the tracked Markdown names a file of the tree, and
@@ -889,13 +892,17 @@ for g in $groups; do
       # source (scripts/named.py).
       python3 scripts/named.py --red || exit 1
       python3 scripts/named.py || exit 1
+      # The design's cost figures are the row's and the source's
+      # (scripts/costs.py).
+      python3 scripts/costs.py --red || exit 1
+      python3 scripts/costs.py || exit 1
       # The second reader, written from docs/layout.md alone, reads every
-      # store of tests/data/v4 to what its expected.txt says, its red inputs
-      # (a segment's key section, or its extension, damaged) first
+      # checked-in store in the clear to what its expected.txt says, its red
+      # inputs (a segment's key section, or its extension, damaged) first
       # (scripts/layout.py).
-      for f in files-clean files-crashed onefile-clean onefile-crashed; do
-        python3 scripts/layout.py --red "tests/data/v4/$f" || exit 1
-        python3 scripts/layout.py "tests/data/v4/$f" || exit 1
+      for f in tests/data/v4/*/ tests/data/v0.1.0/*-clear/; do
+        python3 scripts/layout.py --red "$f" || exit 1
+        python3 scripts/layout.py "$f" || exit 1
       done
       # The script the prune workflow runs (.github/workflows/prune.yml)
       # deletes branches, and no change's check runs it: its red input, a

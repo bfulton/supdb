@@ -24,9 +24,10 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   merged by squash, so a cited commit lives in its pull request's history:
   `git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'`.
 - `README.md`, pull request descriptions and the crate docs are factual,
-  current and simple: no standing figures, no history, no narrative of the
-  change. A figure belongs in a row; a figure attached to a change belongs in
-  the pull request that made it, rounded.
+  current and simple: no figure but those `bench readme` holds the README to
+  in named rows, no history, no narrative of the change. A figure belongs in
+  a row; a figure attached to a change belongs in the pull request that made
+  it, rounded.
 - Open work goes in `ROADMAP.md` and nowhere else. A cell a comparator wins
   is an open target there. Nothing is a standing limitation: a quantity the
   design is willing to lose is stated in `bench/DESIGN.md` as an acceptable

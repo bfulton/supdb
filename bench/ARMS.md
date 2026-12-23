@@ -49,7 +49,7 @@ process's death alone, or neither until the arm's `sync`.
 | RocksDB | 10.4.2 | the `rocksdb` crate |
 | LMDB | 0.9.70, its development branch `mdb.master`, whose header is dated December 2015 | the `heed` crate |
 | LMDB, encrypted build | 0.9.90, its development branch `mdb.master3`, whose header is dated May 2017 | the `lmdb-master3-sys` crate |
-| FASTER | its C++ store at `332ea7d`, the last commit of the repository | `scripts/faster.sh` |
+| FASTER | its C++ store at [332ea7d](https://github.com/microsoft/FASTER/commit/332ea7d), the last commit of the repository | `scripts/faster.sh` |
 
 LMDB's latest release is 1.0.2 (September 2026). Over the 0.9.70 the arms
 run it loads, reads, scans and runs the mixes no faster: at a hundred
@@ -59,8 +59,9 @@ lower in every round, and mix E at a million is 0.93x and 0.78x, lower in
 every round (`bench/scripts/lmdb-release.sh 1.0.2`, then `python3
 scripts/pair_builds.py target/release/bench target-lmdb-1.0.2/release/bench
 SIZE --passes load,read,read-threaded,scan,mixes --arms lmdb,lmdb-nosync`,
-`ROUNDS=6` at the first and `4` at the second, at `90c9c0a5c`). So the arms
-run what the crate carries.
+`ROUNDS=6` at the first and `4` at the second, the two scripts as they are at
+`c74aa2b58`, over the suite of `90c9c0a5c`). So the arms run what the crate
+carries.
 
 ## LMDB and RocksDB
 

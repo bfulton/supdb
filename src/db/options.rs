@@ -316,9 +316,10 @@ pub struct Options {
     /// Whether `flush` partitions what it sealed before it returns, on by
     /// default. Partitioning leaves every later read touching one segment
     /// instead of a Bloom check on each of several overlapping ones, at the
-    /// price of a second pass over what was just sealed inside the flush. Off,
-    /// the flush promotes what it can by link and leaves the rest to the
-    /// background merges, which start once a range holds `l0_trigger` pieces.
+    /// price of rewriting, inside the flush, every partition that a new write
+    /// falls in, however few the writes. Off, the flush promotes what it can
+    /// by link and leaves the rest to a merge in the background, which it
+    /// starts, or which starts when the one already running lands.
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the

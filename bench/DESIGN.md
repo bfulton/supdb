@@ -4,9 +4,8 @@ One question: how fast is supdb against what people would use instead, on the
 workloads that matter, on the machines people actually run, and is that getting
 better or worse.
 
-The suite is a time series of measurements. There are no claims, no expected
-states, and no thresholds anyone typed. A run appends a row; a regression is a
-row outside the error bars its neighbours drew.
+The suite is a time series of measurements. A run appends a row, and nothing
+in a row is an expected value or a claim.
 
 The suite measures supdb against [LMDB](https://github.com/LMDB/lmdb),
 [RocksDB](https://github.com/facebook/rocksdb) and
@@ -17,11 +16,10 @@ in their proportions that commit a hundred writes at a time, over a
 ladder of store sizes in memory and under a memory bound set on each pass's
 process, and against floors that read the host with no engine in the way.
 Every comparison is matched in what it guarantees, durable against durable
-and buffered against buffered. A run writes one row of raw samples. `bench
-figures` draws every figure from the committed rows. `bench gate` reads a
-row against the last rows of its machine class. A change is held by `sh
-scripts/check.sh perf`, which runs the engine at the change against the
-engine at its base ([The pairing gate](#the-pairing-gate)).
+and buffered against buffered. A run writes one row of raw samples, `bench
+figures` draws every figure from the committed rows. A change is held by
+`scripts/check.sh perf`, which runs the engine with it against the engine
+without it ([What holds a change](#what-holds-a-change)).
 
 [`ARMS.md`](ARMS.md) has each arm's configuration, and
 [`EVIDENCE.md`](EVIDENCE.md) the measurements the method's choices rest on.
@@ -44,7 +42,7 @@ installed anywhere:
 
 A row's class is the runner's CPU model, and the hosted runners rotate
 between several, so the series reads a row against its class once ten rows
-of it are committed ([Machines](#machines)).
+of it are committed ([The series' gate](#the-series-gate)).
 
 ## Workloads
 
@@ -54,8 +52,8 @@ bytes unless a row says otherwise.
 
 | workload | shape | quantities |
 |---|---|---|
-| `load` | n keys in key order, a commit a batch under the arm's guarantee | ops/s; p99 of a commit; device bytes written and bytes on disk, each per byte stored |
-| `load-shuffled` | the same keys in shuffled order | ops/s; p99 of a commit; device bytes per byte stored |
+| `load` | n keys in key order, a commit every 1,000 records under the arm's guarantee | ops/s; p99 of a commit; device bytes written and bytes on disk, each per byte stored |
+| `load-shuffled` | the same keys in shuffled order, committed alike | ops/s; p99 of a commit; device bytes per byte stored |
 | `load-put` | `load` again on a store of its own, by the call that replaces a key's value | ops/s; p99 of a commit |
 | `read` | uniform point reads over the loaded keys, on one thread and on several | reads/s for each thread count |
 | `read-absent` | uniform point reads of keys that are not there, on a store of its own ([Absent keys](#absent-keys)) | reads/s for each thread count |
@@ -108,9 +106,9 @@ of its own.
 
 What an engine can make of a key is part of what is measured. Supdb reads a
 value by arithmetic where a partition's keys are a run of numbers, and
-cannot where they are ids, so every figure of numbered keys has its figure
-of ids beside it (`latest/` and `latest-ids/`), drawn wherever a row of ids
-is banked at the scale.
+cannot where they are ids. So a row of numbered keys is read beside a row of
+ids of the same engine where one is banked, and `bench figures` draws the two
+apart (`latest/` and `latest-ids/`).
 
 A row of another value length is a series of its own too (`--value-size
 1024`). At 100 bytes every supdb value lies inline in its index record
@@ -178,14 +176,6 @@ rate is all their operations over the span from the first release to the
 last finish. An engine's background threads are its own: the count is of
 threads reading.
 
-### Answers
-
-Every measured read and scan, on one thread or several, is held to what the
-store holds. The pass sums the bytes it was handed and compares them once its
-clock has stopped (`answered`), and a pass that differs fails the run: an
-engine that ended its scans early or missed a key would post a higher rate
-for it.
-
 `threads` runs on a store loaded fresh for it, each thread's updates
 committed a hundred at a time. Its two mixes are among the four of FASTER's
 own benchmark, which takes no checkpoint between its load and its run where this
@@ -195,6 +185,14 @@ writes from one thread, so no counted write against RocksDB or LMDB is one of
 several threads', which RocksDB's group commit is for. A read-modify-write
 is atomic where the engine has one, as supdb and FASTER have (`Reader::rmw`,
 `Rmw`); elsewhere it is a get and a put.
+
+### Answers
+
+Every measured read and scan, on one thread or several, is held to what the
+store holds. The pass sums the bytes it was handed and compares them once its
+clock has stopped (`answered`), and a pass that differs fails the run: an
+engine that ended its scans early or missed a key would post a higher rate
+for it.
 
 ### YCSB
 
@@ -420,14 +418,15 @@ threads, `bg_read_bytes_per_op` of everything else in the process, and
 `read_us_per_io` is the device's time for one read. None is a sum of any two,
 so the engine's reads, the kernel's readahead and a comparator's compaction
 can be told apart. An operation of `beside-rewrite` is a read or an update,
-and its reader and its writer are both operating threads. They are costs, and move with the machine.
+and its reader and its writer are both operating threads. They are costs, and
+move with the machine.
 
 Its read passes run a divided count of operations, never under a thousand.
 The divisor is ten times the store's size over the bound, the same for every
 arm of a rung and recorded in the row (`Plan::at_rung`, `ops_div`). Loads and
 bursts are whole, and `beside-rewrite` updates the divided count of keys, a
-thousand commits at least. A divided pass is a different pass in three ways, and a
-bounded row is read with them in mind:
+thousand commits at least. A divided pass is a different pass in three ways,
+and a bounded row is read with them in mind:
 
 - An engine that builds a structure at first use, or chooses one by its
   faults, spends more of a short pass doing so. A cell that trails is read
@@ -613,9 +612,9 @@ run once, one after the other, so a quantity is believed under the margin
 where it is under in run after run.
 
 **All arms run in one sitting, a rep at a time,** so a machine that drifts
-drifts across all of them: seven reps in one process in memory, and three
-under a bound, where each arm's rep is a process of its own in a group of its
-own. Each rep takes the arms in an order of its own
+drifts across all of them: seven reps in one process in memory, and three under
+a bound, where each arm's rep is [a process of its
+own](#the-bounded-scale). Each rep takes the arms in an order of its own
 (`run::rep_order`), since what a pass leaves is a variable of the pass after
 it. Every shipping option is an arm because a user can choose it, and no two
 arms open the store alike.
@@ -633,10 +632,9 @@ together, one of each arm, are a round. Where the arms share a process one
 warmup round is discarded.
 
 `full`'s top is by default a function of the machine, so that its curve crosses
-the memory line. The banked full rows are stopped at three million keys, in
-memory. A rung's time grows faster than its keys, and by a
-different factor for each engine, so a run is sized from the arm slowest at
-the rung wanted. A release's row is `bench run --scale full --release`, on a
+the memory line. The committed full rows were stopped at three million keys, in
+memory. A rung's time grows faster than its keys, and by a different factor for
+each engine, so a run is sized from the arm slowest at the rung wanted. A release's row is `bench run --scale full --release`, on a
 quiet machine at the commit tagged.
 
 ### The bounded scale
@@ -775,6 +773,22 @@ comparator wins is an open target in `ROADMAP.md`.
   than one table's share (`Db::pieces_over`). It buys the pass, which the
   bound kills without it.
 
+- **The bursts and the update mix that keep scans ready.** Near scans, a
+  commit files its writes into the block cache and builds the blocks they
+  fell in (`Options::forms_settle_builds`), and in memory a syncing commit
+  waits for the upkeep thread to come close behind
+  (`Options::upkeep_pace_syncs_bp`). The scrambled A mix and the update
+  bursts run slower for it. It buys the scans after them
+  ([measured](../docs/measurements.md#a-syncing-commit-paced-in-core)).
+- **The ordered load's builds ahead.** Past half the store's memory budget,
+  a load also builds compact form files (`Options::zpages_land_pct`), about a
+  tenth of its time, and a store that then stays in memory has no use for
+  them. It buys the reads straight after a load that does outgrow memory.
+- **The scrambled E mix past memory.** A writer whose scans rarely return to
+  a block keeps no block forms (`Options::scan_forms_off_unreused`), and that
+  mix is about a twentieth slower. It buys the scans after bursts
+  ([measured](../docs/measurements.md#scan-forms-given-up-where-blocks-are-not-reused)).
+
 ## The minimum pass
 
 Every timed pass lasts at least a tenth of a second (`run::MIN_PASS_SECS`). A
@@ -808,14 +822,8 @@ such a row goes under `limited/` and fails the gate.
 
 ## Rows
 
-One file per run: `runs/<scale>/<utc>-<engine-sha7>.json`. Nothing in it is
-derived; everything is what was read or measured.
-
-The file is written when each rung finishes, not once at the end, and every
-write replaces the last — so the row on disk always holds the rungs that
-have completed. A rung past the memory line takes days, which is long
-enough that the rungs below it must not depend on it. The file is JSON;
-this is its shape in outline:
+One file a run: `runs/<scale>/<utc>-<engine-sha7>.json`. It holds what was
+read and measured, and nothing derived:
 
 ```
 utc, sha, rustc, build, scale
@@ -829,518 +837,319 @@ measurements[]:
   workload, arm, size, quantity, unit, samples[]
 ```
 
-`size` is the ladder rung in keys. The floors carry no size.
-
-`build` is the flags every engine was compiled with: the Rust flags cargo
-passed and the C and C++ flags the comparators' builds read. A resume is held
-to it as it is to `sha` and `rustc`.
-
-`samples` is the raw per-rep values — three, five or seven floats. Median,
-confidence interval (CI) and spread are computed when the series is read,
-so a change to the statistic recomputes history rather than stranding it.
-
-`machine` is read, not classified. The class — which rows are comparable —
-is derived when reading `runs/`, from `arch`, `cpu_model`, `cpus`,
-`mem_total_kb` and `virtualised`. Change the classifier and history
-re-buckets. `virtualised` is what DMI names the product, or the kernel its
-hypervisor (`firecracker`, `kvm`, `qemu`, `hyper-v`, `xen` and the clouds'
-own), `hypervisor` where cpuinfo's flag says only that there is one, and
-`none`. A noisy VM is a class like any other. `filesystem` and `device` are
-what the stores are on. Stores in memory are refused, on a filesystem there
-(`tmpfs`, `ramfs`) or on a RAM-backed block device: a durable commit to one
-is no commit to a disk.
-
-`commits` is the operations a commit holds, in the loads, the mixes of each
-family and the threaded mixes; a sentence or a figure about a durable rate
-says it. `fresh_process` is whether each arm's rep had a process of its own.
-A row from before a field existed is read as it was run (`src/row.rs`).
+- `size` is the rung in keys; a floor has none. `samples` is each rep's
+  value. The median, its interval and the spread are computed when the series
+  is read, so a change of statistic recomputes history.
+- `build` is the flags every engine was compiled with. A resume is held to
+  it, to `sha` and to `rustc`.
+- `machine` is read, not classified. The class, which says what rows are
+  comparable, is derived at reading from `arch`, `cpu_model`, `cpus`,
+  `mem_total_kb` and `virtualised` (`kvm`, `firecracker` and their like by
+  name, `hypervisor` where only its presence is known, or `none`). No machine
+  is the canonical one, and a noisy virtual machine is a class like any other.
+- `filesystem` and `device` are what the stores are on. Stores in memory are
+  refused, on `tmpfs` or `ramfs` or on a RAM-backed device: a durable commit
+  to one is no commit to a disk.
+- `commits` is the operations a commit holds, in the loads, each family of
+  mixes and the threaded mixes. `fresh_process` is whether each arm's rep had a
+  process of its own. A row from before a field existed is read as it was run
+  (`src/row.rs`).
 
 Beside each timed phase is `cpu_us_per_op`, the CPU time of every thread of
-the process inside the phase, over its operations. A rate is one thread's, or
-the callers'; what the engine's own threads spend beside it is here and
-nowhere else. A phase that builds a store counts the builds alone, as its
-seconds do. The cold reads and the rewrite beside reads have none: the first
-walk the caches over between their reads, and the second is reads and updates
-at once. It is a record, and no cell.
+the process inside the phase, over its operations: what the engine's own
+threads spend beside a rate is here and nowhere else. The cold reads and the
+rewrite beside reads have none, since the first walk the caches over between
+their reads and the second is reads and updates at once. It is no cell.
 
-Rows are committed like any other change. `main.yml`'s `perf-record` jobs on
-the hosted runners publish theirs as artifacts, and the next request's first
-commit takes them into the series
-([how](../CONTRIBUTING.md#how-a-change-lands)); a row that is not history is
-named once, with why, in `runs/left-out.txt`. Bands come from whatever is in
-`runs/`.
+The file is written again as each rung finishes, so a run that is cut leaves
+the rungs it completed.
+
+Rows are committed like any other change. The `perf-record` jobs of
+`main.yml` publish theirs as artifacts, and the next request's first commit
+takes them into the series (`scripts/hosted_rows.py`), each read by `bench
+gate` first and the figures redrawn (`scripts/figures.sh`). A row that is not
+history is named once, with why, in `runs/left-out.txt`.
 
 ## Error bars
 
-For each measurement, the interval is the order statistics' interval of the
-median over its samples: the k-th smallest and the k-th largest, k the
-largest whose coverage reaches 95% (`stats::median_ci`). Under six samples
-no k reaches it, and the interval is the range, whose coverage is what the
-figures say: three quarters at three reps, fifteen sixteenths at five and
-sixty-three sixty-fourths at seven. It is coarse, and true; it cannot see
-a tenth.
+The interval of a cell is the order statistics' interval of its median: from
+the k-th smallest sample to the k-th largest, k the largest whose coverage
+reaches 95% (`stats::median_ci`). Under six samples no k does, and the
+interval is the range, whose coverage is three quarters at three reps and
+fifteen sixteenths at five; seven reps cover sixty-three sixty-fourths. It is
+coarse, and cannot see a tenth.
 
-## The gate
+## What holds a change
 
-A comparison is made within one row or one pairing, never between two
-separate runs, and no two timing runs share a machine. A change is gated
-by pairing, below; the series' gate reads a row against
-the rows before it and catches large drift, and in CI it is a report. Its
-intervals are a few reps' ranges and its history is other runs, so it does
-not see a tenth.
+No comparison is made between two separate runs, and no two timing runs share
+a machine. Three reads hold a change, and one of them gates it:
 
-For each (class, workload, arm, size, quantity), take the last 10 rows at
-the same scale in `runs/` for that class. The new row **regresses** if its CI lies
-entirely on the worse side of every one of those rows' CIs. A row with a
-regression fails. A row better than every prior CI is flagged, not failed:
-it is either a win or a broken measurement, and a person should know which.
+| | compares | when | effect |
+|---|---|---|---|
+| [the duet](#the-duet) | the engine with the change and without it, at once on one CPU | every push to a request, and in full on `main` | a slower rate fails |
+| [the pairing gate](#the-pairing-gate) | two builds alternated on a quiet machine | by hand | a worse cell fails |
+| [the series' gate](#the-series-gate) | a row and the last ten of its machine class | as a row is banked | a report of drift |
 
-A cell is judged against a whole window and nothing less: one with fewer
-than ten prior rows of its class behind it has no band. A row none of whose
-engine cells has a band is not judged, whatever its floors and comparators
-have: the report's last line says "not judged", with the rows the class
-has, and `bench gate` exits 3, a code of its own, since a row held to
-nothing has not passed. A row in which a control withheld an engine cell's
-verdict answers 3 as well. A row with nothing changed is the lowest of k+1
-with chance 1/(k+1), a quarter against three rows and an eleventh against
-ten. The window does not see a tenth, and is not asked to: the pairing does
-that, and the window is a report of drift.
+### The duet
 
-A cell of the engine's that every one of those ten rows holds and the new
-row does not fails it, by name: a cell that is not there is judged by nothing
-else. A change that takes a cell away names it in `gate::TAKEN_AWAY`.
+`scripts/check.sh perf` says whether the engine is slower than its base, on a
+shared machine; `perf 20m` says it in twenty minutes of measuring. A
+neighbour on the same physical core halves a rate for seconds at a time, so
+two runs one after the other differ by more than a change does. A duet runs
+the two at once. Both builds are held to one CPU, where the kernel alternates
+them every few milliseconds; they meet at the start of each pass, and neither
+ends it before both have made theirs (`src/duet.rs`). What the host takes from
+one it takes from the other, and the ratio of their rates stands. The method
+is that of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their
+two.
 
-A row with a pass killed under its bound fails whatever its cells read,
-and the gate names each kill: its roster did not fit the bound, which is
-the number to move. That holds a kill in a rep the run cut and took
-again, which the row keeps beside the retake's cells. A kill in the `memory`
-pass of a row under a limit is named and fails nothing: what an arm holds is judged by nothing.
-
-### The machine is judged first
-
-A class is the architecture, the CPU model, the core count, memory and
-whether the host is virtualised — which does not pin the host a guest lands
-on. So a row is read for its machine before it is read for its engine, from
-three controls the row already carries.
-
-**The comparators**, which are exact. LMDB and RocksDB are measured in the
-same process as the arms, interleaved within a rep, over the same data, and
-no engine change can touch their code. So a comparator below its own window
-is this row's own statement that this machine is slower at that workload
-and quantity, and an arm's regression there gets **no verdict**. It is a
-statement about a workload and a quantity, not about the row.
-
-**The floors**, which are coarse and global. When a floor's median is below
-every prior median in the window, every quantity that moves with the
-machine gets no verdict. A floor is judged on medians where an engine's
-quantity is judged on disjoint CIs, and the asymmetry is deliberate: a
-regression claim costs a day when it is wrong, so it must survive the
-noise; a control costs a rerun, so it must survive a bad machine. The CI
-rule cannot serve a floor: a floor's samples range over a factor of two
-inside one run, so its CI overlaps the window on a host that has moved.
-
-The wal, scan, mem and page floors are judged on that one side, below:
-a page that costs less or a chase that runs faster is a host that got
-better and takes the engine's cells with it. The two seek floors are
-judged on both sides: a seek faster than every prior row's is the host
-serving the device's reads from a cache the guest cannot see, which
-flatters every out-of-core cell under it, so a bounded row whose seek
-floor is above its window withholds the machine's verdicts as one below
-it does.
-
-**The comparators' share**, which is the rate. Of the cells that had a
-window, the share of the comparators' cells below theirs is what this
-machine and this window give code no change reaches. The engine's cells
-have a verdict only where their share of cells worse is above it; where
-it is not, the report says "no verdict", with both counts, and lists the
-engine's cells that were worse by name, so a loss in a few cells on a slow
-sitting is there to be read. With no comparator below its window the share
-withholds nothing (`gate::Share`).
-
-Any control withholds; none ever fails. A floor or a comparator below
-its window is the machine, and the run did not choose its machine. The
-disk-byte quantities are judged by neither the controls nor the window:
-they are shown (`Acceptable losses`).
-
-The price is a verdict withheld when the machine dips and the engine is
-fine, and a class's first ten rows, which get a report and no verdict: a
-step lands unfailed where a class is new and is caught where one is deep.
-
-That is the whole rule. The window is the only parameter and it is stated
-once, here.
-
-### The pairing gate
-
-A change is held to the suite built at its base by pairing the two builds
-on one machine: two binaries alternated a process at a time, in two
-sittings with the order flipped, as CLAUDE.md holds a pairing
-(`bench/scripts/alternate.py`). A cell is an arm, a quantity and a rung;
-its ratio is the head's over the base's in the direction the quantity is
-good, a round at a time, and its interval is taken over every round of
-both sittings. The family is the engine arms' cells, each interval at
-1 - 0.05/m for its m cells, so two builds that differ in nothing are
-called worse in some cell at most one time in twenty; the comparators and
-the floors run in the same rounds as the control and are printed at the
-same level. The rounds are fixed before the first and read once: a sitting
-that stopped where its cells first resolved would have looked once a round,
-and its intervals would cover less than they say.
-
-- **Worse**, and the change fails: the interval lies wholly below one, and
-  every sitting's median leans below one too. A loss of any size the
-  rounds can see is worse.
-- **Within a tenth**: the interval lies above 0.9.
-- **Unresolved**: anything else, printed with its half-width, the smallest
-  loss the rounds could have seen there.
-
-Every cell is printed, worst median first, with its interval, its rounds
-and its half-width. The count line after them counts the cells held within
-a tenth and gives the median and the widest half-width of the unresolved
-ones, and the verdict's line follows it. A pass claims that the rounds saw
-no loss, and a tenth only of the cells the count line holds. Where no cell
-is worse and not one engine cell was held within a tenth, or better by
-more, the pairing judged nothing: it is not judged to a tenth and fails as
-a check that did not run, however narrow its unresolved cells. A build
-against itself, the red input's control, is held to no cell reading worse
-and claims a tenth of none.
-
-A sitting that did not run fails, as a verdict the check has not earned. So
-does a row that holds a phase that did no operation or a load whose count
-of bytes read none, in either build, as a row with a killed pass does; and
-so does a pairing of one build with itself, by the binaries' contents as
-each sitting records them and by the base's commit where the builds are
-made: a run on the branch its base is taken from pairs nothing. The base is
-built in a worktree outside the head's tree, since cargo lays the
-configuration of every directory above a build over the build's own, and a
-base built under the head's `bench/` would carry the head's flags. An arm
-only the head names is new and an arm only the base names is removed: each
-is printed and judged by nothing, having no build to be paired with.
-
-Both builds run one suite, so that they differ in the engine alone
-(`pair-gate.sh`, `one_suite`): two suites over one engine read the shuffled
-load up to thirteen in a hundred slower, for what one of them did around it
-outside the clock. It is the head's, its committed `bench/` over the base's engine, or,
-where that does not compile because it calls what only the head's engine
-has, the base's over the head's engine. A head whose suite has changes not
-committed is refused, its suite no commit's. Where each compiles over its
-own engine alone the read holds the pairing to two suites (below), and a
-duet, which has no comparator to hold it by, does not run.
-
-With one suite in both builds the comparators are one code in both, and
-whatever their cells read is the sitting's. An engine cell is held to the
-lean of the comparators in its pass: the lowest median of the comparators'
-cells of its workload, its rung and its direction, a rate apart from a
-latency, read in the same sittings, since a slice's sittings are its own
-machines'. A cell whose interval lies below one and not below that lean is
-leaned: printed with the comparator's cell it leaned no further than,
-counted apart on the count line and judged neither way, as an effect no
-larger than its control's lean is unresolved (`CLAUDE.md`, "Measuring").
-A cell wholly below the lean is worse.
-
-With two suites, the comparators are the pairing's control while they
-are one code in both builds, and a change that redefines a comparator's
-arm ends that.
-With one rep a round every arm's ordered load, its first timed phase, runs
-straight after one other arm's whole pass in every round of both builds
-(`run::rep_order` at rep one is the plan's order, as the warmup's is, and
-the first arm follows the last's warmup), so the two builds hand the arm
-after a redefined comparator a different machine. Where a comparator has a
-cell worse at a rung, the read says in words that the comparators are no
-control of this pairing, and the ordered load's cells of the engine arm
-that follows that comparator in the order the sitting recorded are
-withheld at that rung: printed with their intervals, named with the
-comparator, counted apart on the count line, and judged neither way. The
-exit is the judged cells'. Nothing else is withheld: the same cell with no
-comparator moved, a later phase, an arm further down the order and a
-comparator moved at another rung are judged as ever, and a sitting that
-recorded no order withholds nothing and says so. A cell withheld is
-covered by the arm paired alone, where it has no predecessor.
-
-A cell's half-width says what judges it. A loss wider than the half-width
-reads worse here. What is narrower than it is held by the cost gate's
-count of what a store in the clear pays an operation, by function
-(`scripts/check.sh cost`), and by the two-sitting pairing of the change on
-a quiet machine before it merges (`scripts/check.sh pair`), which is this
-gate's statistics on a machine whose cells resolve further.
-
-A cell's interval is the signed-rank interval of the centre of its
-rounds' log ratios over both sittings. Its level is exact for the rounds
-it has where its premise holds, a distribution symmetric about one with
-nothing changed, and the pairing makes that premise from two assumptions:
-that the rounds are independent of one another, and that whatever going
-first does to a build it does the same in either order, so that the
-second sitting, the first with the order flipped, mirrors it. An order
-effect that differs between the orders, or rounds that drift together,
-is not covered, and a cell it moved reads as the change's.
-
-The pair group (`scripts/check.sh pair`, `bench/scripts/pair-gate.sh`)
-is the same read over `bench ab` tables, for the arms, passes, rungs and
-bound a change names. Its red input runs first: a build that reports its
-engine arms a tenth slower and its comparators as measured (feature
-`liar`, `run::LIAR_SCALE`, in the harness, so the engine reads nothing of
-it) has to read worse with not one engine cell within a tenth, and the
-head against itself has to pass, at a hundred thousand keys over the
-point reads. Variables the suite reads from the environment are given to
-both builds alike (`PAIR_SETS`), every other `SUPDB_` one scrubbed from
-both, and a bound to both (`PAIR_AB`). The two builds run the same
-passes, named (`--passes`), wherever one has a pass the other lacks: the
-engine's counters a pairing reads (`count ...`) sum over the whole pass,
-so a pass one build alone runs would move them with nothing changed.
-
-## The duet
-
-`scripts/check.sh perf` says whether the engine as it stands is slower than
-its base, on a shared machine, and `perf 5m` says it in five minutes of
-measuring. A neighbour on the same physical core halves a rate for seconds
-at a time, so two runs one after the other differ by more than the change
-does. A duet runs the two at once: both builds are held to one CPU, where
-the kernel alternates them every few milliseconds, they meet at the start
-of each pass, and neither ends it before both have made theirs
-(`src/duet.rs`). What the host takes from one it takes from the other, and
-the ratio of their rates stands. The method is that of Bulej et al., *Duet
-Benchmarking* (2020), with one CPU for their two.
-
-- **A test** is an arm, a pass and a size, run alone, so that one that failed
-  can be run first. A run is one rep of it, without the machine's floors.
+- **A test** is an arm, a pass and a size, run alone. A run is one rep of it,
+  without the floors.
 - **One suite** is over both engines: the head's, or the base's where the
   head's calls what the base's engine lacks. Where neither builds over the
-  other's engine `perf` did not run, and exits 2: what the base's suite calls
-  is taken out of the engine in a change of its own.
+  other's engine `perf` did not run, and exits 2.
 - **The order of the functions** is another in every run. An edit moves what
   lies after it in the binary, and three lines that do nothing, in a function
   no scan calls, read as scans three in a hundred slower on one CPU model and
   five on another. So each build is linked in forty orders
-  (`scripts/cc-layouts.sh`), which costs seconds, and every function starts
-  on a cache line (`scripts/duet.toml`), which the shipped build's do not.
+  (`scripts/cc-layouts.sh`), and every function starts on a cache line
+  (`scripts/duet.toml`), which the shipped build's do not.
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
-  the runs' log ratios: slower at one in a hundred thousand and by two in a
-  hundred at least, or not slower by three in a hundred at one in a hundred.
-  Slower has to hold by the runs' signs as well, which takes 18: of one build
-  either side is as likely the lower, so the share of all choices of signs
-  that sum as low is exact whatever the ratios' shape. Two sides that wait on
-  one device part by a quarter, either way, and Student's t alone took eight
-  such runs that fell alike for a loss.
+  the runs' log ratios. *Slower* is by two in a hundred at least, at a chance
+  of one in a hundred thousand, and has to hold by the runs' signs as well,
+  which takes 18 runs. *Not slower* rules out a loss of three in a hundred, at
+  one in a hundred. A rate that is neither after 40 runs is printed as not
+  settled, and fails nothing.
 - **A second sitting** follows a test that reads slower, a minute or more
-  later and of runs of its own, and it fails only if it reads slower there
-  too, at one in a thousand. Now and then something on a host favours one
-  side for a quarter of a minute: identical code read three in a hundred
-  slower over 27 runs that agreed, where 200 runs on each of twelve machines
-  were level, and nothing counted inside such a stretch can tell it from a
-  loss. A test that reads slower once and not again is printed. The clock
-  does not cut a second sitting while no test has failed.
-  A rate that is neither is run again, and after 40 is printed as not
-  settled: a loss of three in a hundred was not ruled out. That fails
-  nothing. A rate that reads slower on code that did not move is deleted.
-- **Counts** are judged beside the rates and are the same at every run of one
-  build: the bytes a load hands to the files and those it leaves there, and
-  the bytes an open reads and replays. One that grew by a hundredth is the
-  change's. One that was not the same at every run is the change's by the
-  signs, clear where no run or no more than half of them grew by a hundredth,
-  and otherwise not settled, as a rate is. What that can see is a matter of how
-  far one build's runs part. Of a thousand sittings drawn for each
-  (`python3 bench/scripts/duet.py chances`), a count that grew by twice its
-  spread read slower in 99 of 100 or more, whether the spread was one, three or
-  ten in a hundred; one that grew by its spread read clear in 2 of 100 at a
-  spread of ten, 6 at three, and 72 at one, where the growth is the hundredth
-  that is let pass; and one that grew by half its spread mostly read clear or
-  not settled. So a clear count is no word on growth within its spread, and one
-  that says not settled in run after run judges nothing.
+  later and of runs of its own, and the test fails only if it reads slower
+  there too, at one in a thousand. Something on a host now and then favours
+  one side for a quarter of a minute, and nothing counted inside such a
+  stretch can tell it from a loss.
+- **Counts** are judged beside the rates: the bytes a load hands to the files
+  and those it leaves there, and the bytes an open reads and replays. One that
+  grew by a hundredth fails. One that was not the same at every run is held to
+  the signs, and is otherwise clear or not settled. A clear count says nothing
+  of growth within its own spread between runs (`scripts/duet.py chances`).
 - **The CPU** each operation took, over every thread of its process, is printed
-  beside the rates of the workloads a test judges. The sides share a CPU, so a
-  thread one of them runs beside its pass slows both alike, and the ratio of
-  their rates does not see it. It fails nothing: `duet.py run --judge-cpu`
-  judges it as a rate is, and what one build reads against itself there over
-  every test says where that can stand. A burst's, and that of readers and
-  writers together, is left out. Where a side's suite does not record it the
-  run says of how many tests.
-- **Times** are judged by the same rule, less being better and printed as the
+  beside the rates. The sides share a CPU, so a thread one of them runs beside
+  its pass slows both alike, and the ratio of their rates does not see it. It
+  fails nothing, but under `duet.py run --judge-cpu`.
+- **Times** are judged by the same rule, less being better, and printed as the
   rate they make, so twice the time is -50%: the open of a store a run left
-  (`recover open_ms`) and the slowest hundredth of a load's commits
-  (`commit_p99_us`). One run of either says less than a rate's does, so what
-  is ruled out before it is settled is ten in a hundred of an open and
+  (`recover open_ms`) and a load's `commit_p99_us`. One run says less of either
+  than of a rate, so the loss to rule out is ten in a hundred of an open and
   twenty-five of a tail (`TIMES`, `scripts/duet.py`).
-- **The passes** are the suite's (`Passes::NAMES`), each timed or left out by
-  name with its reason, and the self-test fails on one that is neither.
-- **The order** is the tests that failed on GitHub most recently (each failed
-  run leaves their names as its annotations), then those that failed most
-  before there was that record (`scripts/duet-seed.txt`), then the rest, the
-  smallest stores first. The clock ends a length of `perf`, and the test it
-  cuts has no verdict. `main` runs them all, on twelve machines that each
-  take every twelfth test (`PERF_SHARD`).
+- **The passes** are the suite's (`Passes::NAMES`), each timed, or left out by
+  name with its reason.
+- **The order** is the tests that failed on GitHub most recently, then a list
+  of those that failed most before that record began (`scripts/duet-seed.txt`),
+  then the rest, the smallest stores first. The clock ends a length of `perf`,
+  and the test it cuts has no verdict. `main` runs them all, a twelfth on each
+  of twelve machines (`PERF_SHARD`).
 - **A loss that is meant** is a line of `scripts/slower.txt`, in the change
-  that makes it: the test, the rate, the loss as `perf` printed it, and what
-  it buys. The rate is then judged as if the base were that much slower, by
-  the same rule, so a change that loses more than it declared still fails.
-  The line counts only while the base lacks it, and is spent once the base
-  has it, since the loss is in the base by then. `perf` prints each line it
-  counted with what its rates came to, and under a failure the line that
-  would declare it.
+  that makes it: the test, the rate, the loss, and what it buys. The rate is
+  judged as if the base were that much slower, so a change that loses more
+  than it declared still fails. The line is spent once the base has it.
 - **What it cannot see**: threads that contend across cores, since they share
-  one; the rate of readers beside a writer, which on one CPU is the
-  kernel's division of it, and the tails there; a cold read, a cold open and
-  the first read after an open, which are the device's answer; the tail of a
-  read; a burst of updates too short to share; a write made by a call of its
-  own (`Db::put`, `Db::append`), since the suite writes in batches; YCSB's own
-  mixes, whose every write is a sync of the one device; and the
-  comparators, which the builds leave out. The `cost` group counts the
-  instructions of the writes made one a call (its `work` probe) on `main`.
+  one; the rate of readers beside a writer, which on one CPU is the kernel's
+  division of it, and the tails there; a cold read, a cold open and the first
+  read after an open, which are the device's answer; the tail of a read; a
+  burst of updates too short to share; a write made by a call of its own
+  (`Db::put`, `Db::append`), since the suite writes in batches; YCSB's own
+  workloads, whose every write is a sync of the one device; and the
+  comparators. The `cost` group's `work` probe counts the writes made one a
+  call, on `main`.
+
+A rate that reads slower on code that did not move is deleted.
+
+### The pairing gate
+
+`scripts/check.sh pair` (`scripts/pair-gate.sh`) holds a change to its base
+on a quiet machine, for the arms, passes, rungs and bound a person names.
+Two binaries alternate a process at a time, in two sittings with the order
+flipped (`scripts/alternate.py`). The rounds are fixed before the first and
+read once.
+
+A cell is an arm, a quantity and a rung. Its ratio is the head's over the
+base's, a round at a time, in the direction the quantity is good. Its
+interval is the signed-rank interval of the centre of the rounds' log ratios
+over both sittings, at 1 - 0.05/m for m engine cells, so two builds that
+differ in nothing are called worse in some cell at most one time in twenty.
+That level assumes that the rounds are independent, and that going first does
+the same to a build in either order.
+
+- **Worse**, and the change fails: the interval lies wholly below one, and
+  every sitting's median leans below one too.
+- **Within a tenth**: the interval lies above 0.9.
+- **Unresolved**: anything else, printed with its half-width, the smallest
+  loss the rounds could have seen there.
+
+Every cell is printed, the worst median first. A pass claims that the rounds
+saw no loss, and a tenth only of the cells counted within one. A pairing in
+which not one engine cell was held within a tenth judged nothing, and fails
+as a check that did not run. So does a sitting that did not run, a row that
+holds a phase that did nothing, and a build paired with itself.
+
+**One suite is in both builds**, so they differ in the engine alone
+(`one_suite`, `scripts/pair-gate.sh`): two suites over one engine read the
+shuffled load up to thirteen in a hundred slower. It is the head's committed
+`bench/` or, where that does not compile over the base's engine, the base's.
+The comparators are then the control: an engine cell whose interval is below one, but no lower than the lowest median of the
+comparators in its pass, is printed as *leaned* and judged neither way. Where
+each suite compiles over its own engine alone, each build keeps its own, the
+read says so, and the ordered load of the arm that runs straight after a
+comparator that moved is withheld at that rung ([the
+counts](EVIDENCE.md#the-arm-after-a-redefined-comparator)). A duet, which has
+no comparator, does not run then.
+
+**Its red input runs first**: a build that reports its engine arms a tenth
+slower has to read worse (feature `liar`), and the head against itself has to
+pass.
+
+### The series' gate
+
+`bench gate ROW` reads a row against the last ten of its class and scale. A
+cell **regresses** if its interval lies wholly on the worse side of every one
+of theirs. One better than all of them is flagged: it is a win or a broken
+measurement, and a person should know which. It sees large drift and not a
+tenth ([what it can see](EVIDENCE.md#what-the-series-gate-can-see)).
+
+A cell with fewer than ten rows of its class behind it has no band. A row
+none of whose engine cells has a band is *not judged*, and `bench gate` exits
+3, as it does where a control withheld an engine cell's verdict. A row with a
+pass killed under its bound fails whatever its cells read, but for a kill in the
+`memory` pass, which is named and fails nothing. So does a row that
+lacks an engine cell all ten hold, unless the change that takes it away names
+it in `gate::TAKEN_AWAY`.
+
+**The machine is judged first**, since a class does not pin the host a guest
+lands on. Three controls withhold a verdict, and none fails a row:
+
+- **The comparators.** They run in the same process over the same data, and no
+  engine change reaches their code. Where one is below its own window, an
+  engine cell of that workload and quantity has no verdict.
+- **The floors.** Where a floor's median is below every prior median, no
+  quantity that moves with the machine has a verdict. A seek floor above its
+  window withholds as well, since then the host serves the device's reads
+  from a cache the guest cannot see.
+- **The comparators' share.** The engine's cells have a verdict only where
+  more of them are worse, as a share, than of the comparators'
+  (`gate::Share`).
+
+The disk-byte quantities are shown and judged by nothing ([Acceptable
+losses](#acceptable-losses)).
 
 ## Figures
 
-A figure states one thing, and the thing is its title — a sentence, not a
-label: *Point reads stay ahead of LMDB until the store leaves memory*, not
-*Read throughput vs. keys*.
+A figure states one thing, and the thing is its title: a sentence, not a
+label. *Point reads stay ahead of LMDB until the store leaves memory*, not
+*Read throughput vs. keys*. The form is a curve an arm over the ladder, never
+a bar chart of one size, which would hide the knee.
 
-The form is a curve per arm over the size ladder. Never a bar chart of one
-size: a bar hides the knee, and the knee is the finding.
-
-- x is store size in keys, log scale, ticks at the ladder rungs and nowhere
-  else. y is the quantity; linear from zero unless the range forces log.
-- One curve per arm, and one colour an engine in every figure: Supdb blue,
-  LMDB orange, RocksDB green and FASTER magenta, an engine's arms told apart
-  by dash. The palette passes a normal-vision and a colour-blind separation
-  check, every mark at 3:1 against the surface (`bench/src/figures.rs`). Each
-  curve is labelled at its right end in its own colour. There is no legend.
-- The CI is a light band behind the curve. No whiskers, no markers unless
-  the points are sparse enough to need them.
-- A vertical rule where the store crosses `mem_total_kb`, labelled *memory*.
-  A horizontal rule for the floor where one applies, labelled *mmap floor*
-  or *one-barrier floor*; a floor more than three times above every curve
-  would flatten them into the axis, so it is stated in a note instead.
-- Two axes and nothing else: no frame, no gridlines, no fill, no shadow.
-  Tick labels are sparse and in the unit's natural form — 10⁴, 10⁵, not
-  10000, 100000 — with the unit stated once on the axis.
-- The title is the message in numbers: supdb's factor against each
-  comparator at the top rung, in whichever direction the quantity is good,
-  supdb being the guarantee's own arm of it (`supdb`, `supdb-ingest`,
-  `supdb-held`). The context and the provenance (class, engine commit,
-  date, reps) are the two lines under it.
-- A cell is a workload's quantity at a rung within a guarantee, and its
-  verdict against a comparator is read over its rounds, and a round's factor
-  is the engine's sample against the comparator's in the direction the
-  quantity is good. Won: ahead by more than 5% on average, the geometric mean
-  of the rounds' factors, and behind by more than 5% in no round. A mixed win:
-  ahead by more than 5% on average, with a round behind by more than 5%. Lost
-  and a mixed loss are the mirrors, the two arms exchanged. Otherwise level:
-  the average within 5% either way. The rule takes no account of chance: how
-  often it calls one of two arms that do the same work the better is counted
-  in [the suite's README](README.md#what-the-readme-counts), with how far the
-  cells of one round move together, which is why a verdict rests on the rounds
-  and not on how many cells agree. The bytes a held snapshot keeps are read as
-  a hundredth of a byte stored where they are fewer, so a cell where both arms
-  keep next to nothing is level. Where the two arms' samples are not the same
-  rounds (they hold different counts, or one holds fewer than the reps it ran,
-  as after a cold cell refused) the cell is unpaired and has no verdict. A
-  cell of a rate offered that one arm alone held is that arm's, its factor the
-  updates the two made. The
-  titles word a comparator by the verdict (ahead, level, behind, a mixed one
-  "on mixed rounds", and no word for an unpaired one), the factor beside the
-  word the rounds' mean, and `bench cells` lists it at every rung and counts
-  it by comparator under the six words, both from one function
-  (`cells::standing`) over the same rows. Where a row holds the first
-  version's arms (`cells::FIRST`), `bench cells` reads it in today's cells by
-  the same rule, against the same comparator at the same rung, through its arm
-  of the cell's guarantee; a cell where it has no such arm or no samples is
-  one it cannot run. It prints both engines' counts by comparator and the
-  share of the cells each won, from the one row (`cells::shares`): a mixed win
-  is not a win there, the shares are over the cells the first version ran, and
-  the count it could not run is said beside them. The row the README's two
-  shares are read from runs today's roster and both arms of the first version
-  under a limit of five seconds on a mix, so it is no row of the series, and
-  is kept beside it (`runs/first-version`, `cells::FIRST_RUNS`).
-- The default is held to itself with a choice fixed as well: `bench cells
-  --fixed ROW.json...` reads `supdb` against each arm that fixes one
-  (`cells::FIXED`, with what each fixes), by the same rule, the times apart
-  from the amplifications, and lists the times it loses to one by more than a
-  tenth. It then reads the default against the best fixed layout of each cell
-  as a regret: the time the default takes over the best's, at the median and
-  the 90th percentile. The best is picked for each round by the other rounds
-  (`cells::best_fixed`). Picked by the rounds it is read by, the best of
-  several equal arms would be ahead of the default by chance; so picked, equal
-  arms read 1.00x. It is a strict bar still, since no one arm is the best of
-  every cell. An arm that fixes no layout is counted and is in no best. `bench
-  cells --encrypted ROW.json` reads a row of the encrypted roster, each store
-  under a cipher against the encrypted comparators and its own plain twin.
-  `bench cells --beside ROW.json MINE.json` sets one row beside another
-  machine's (`band`): by kind of measure, how many cells both hold, how many
-  are ahead on one and behind on the other, how many have another verdict,
-  and the ratio by which their factors moved.
-- The README's results are written by `bench readme --print` from the rows the
-  README names, and `bench readme`, in the `figures` group, refuses a passage
-  that is not what those rows count, and a figure or a comparator's name in
-  those sections that no passage holds. The README has the factors by
-  workload, the counts, and what is lost in a line a comparator. How the rows
-  were run, how a cell is read and what chance decides are passages of
-  `bench/README.md`, *What the README counts*, and every kind of cell lost is
-  in *What Supdb loses* there, held the same way. So is *Checking a claim*: a
-  line for each passage of the README, with its rows and what another machine
-  should give, a line for each row, with the command that takes it again, and
-  how far a cell moved between the machines that measured one commit (`band`),
-  which the README's `band` comment names. A passage with no line is refused,
-  and so is a percentage, a factor or a time in milliseconds anywhere in the
-  README outside every passage. How far behind a cell is is said as it was
-  measured, and every rate and latency behind by over ten times in a cell is
-  named, on mixed rounds too. The README says what the keys' shape changes
-  only of rows that one processor took over both shapes.
-- The cells are the times (rates, and the latencies of operations) and
-  three amplifications. Read amplification is every byte the device
-  reads an operation, on every thread, the background's included: a
-  bounded row's `read_bytes_per_op` and `bg_read_bytes_per_op` summed
-  round by round, derived where the row is read
-  (`device_read_bytes_per_op`). Write amplification is the device's
-  bytes written a byte stored over the load (`device_bytes_per_byte`),
-  and space amplification the store's files a byte stored
-  (`bytes_on_disk_per_byte`, and `kept_disk_bytes_per_byte` under a held
-  snapshot). Stored bytes are a cell like any other: the design may
-  spend them for its rates, an acceptable loss, and the cell still reads
-  lost. Write amplification is counted of `beside-rewrite`'s updates as well,
-  the device's bytes an update. The list is of the cells (`cells::diagnostic`): a quantity is a
-  cell only as a time, named as a rate or a duration, or as one of the
-  three, and anything else is a diagnostic, so a quantity the suite
-  gains is one until it is named a cell. The diagnostics today: which
-  thread read, the faults, the refaults, the device's latency an I/O,
-  the two parts of the load's device bytes, the memory a held snapshot
-  kept, the batches a kill took, the bytes an open read, the records, the
-  rate a paced pass was offered and, in a row that holds paced passes, the
-  reads, the updates and the tails of `beside-rewrite`. Those leave the count
-  because each engine makes its own number of updates there, and the paced
-  passes ask the same question at one rate; a row with no paced pass is
-  counted by them, as before. A diagnostic is recorded and drawn, has no verdict and is in
-  no count, and its figure's title says what it shows and names no
-  comparator. Read amplification under one byte an
-  operation is read as one byte, so a cell both arms read next to
-  nothing in is level.
-- The README's counts, and the shares `bench cells` prints, are against the
-  arms that stand for their engine (`cells::stands_for_engine`). An arm that
-  prices one setting of a comparator, as `rocksdb-tuned-smallbuffers`,
-  `rocksdb-tuned-lz4-block4k` and `faster-readcache` do, is in the roster as
-  a price: `bench cells` reads it a line of its own and no count holds it.
-- A figure is a comparison: in the memory guarantee, whose two arms do
-  not run the same workloads, a cell one arm has alone is drawn nowhere.
-- One typeface, two sizes. Black on white. A palette that reads in
-  greyscale and to a colour-blind reader.
+- x is the store's size in keys, on a log scale, with ticks at the rungs. y is
+  the quantity, linear from zero unless its range forces a log scale.
+- One curve an arm, and one colour an engine in every figure: Supdb blue, LMDB
+  orange, RocksDB green and FASTER magenta, an engine's arms told apart by dash,
+  each curve labelled at its right end. The palette passes a colour-blind
+  separation check. There is no legend.
+- The interval is a light band behind the curve. Rules mark where the store
+  crosses the machine's memory, and a floor where one applies. Two axes and
+  nothing else: no frame, gridlines, fill or shadow.
+- The title gives supdb's factor against each comparator at the top rung,
+  whichever way it falls. The two lines under it give the context, the machine
+  class, the engine's commit, the date and the reps.
 
 The rules are Doumont's: maximise the signal-to-noise ratio, put the message
-where the eye lands first, and remove anything the reader would not miss.
-Every figure is SVG, drawn from `runs/` by one program, so a figure that
-disagrees with the data is a bug in that program and not a stale file.
+where the eye lands first, and remove what the reader would not miss.
+
+### Cells
+
+A cell is a workload's quantity at a rung within a guarantee, and its verdict
+against a comparator is read over its rounds. A round is a rep, in which
+every arm ran once, and its factor is the engine's sample over the
+comparator's in the direction the quantity is good.
+
+- **Won**: ahead by more than 5% on average, by the geometric mean of the
+  rounds' factors, and behind by more than 5% in no round.
+- **Mixed win**: ahead by more than 5% on average, with a round behind by more
+  than 5%.
+- **Lost** and **mixed loss** mirror these.
+- **Level**: otherwise. The bytes a held snapshot keeps are read as a hundredth
+  of a byte stored where they are fewer, so a cell where both keep next to
+  nothing is level.
+- **Unpaired**: the two arms' samples are not of the same rounds, as after a
+  refused cold cell. It has no verdict.
+
+A cell of a rate offered that one arm alone held is that arm's, its factor the
+updates the two made.
+
+`bench cells` lists and counts them, and the figures' titles are worded by
+them, from one function (`cells::standing`). The rule takes no account of
+chance: three or seven rounds that agree by a little over 5% are a win. How often
+it calls one of two arms that do the same work the better is counted in [the
+suite's README](README.md#what-the-readme-counts).
+
+The cells are the times, rates and latencies alike, and three amplifications
+(`cells::diagnostic`): every byte the device reads an operation, on every
+thread; the device's bytes written a byte stored over a load; and the bytes on
+disk a byte stored, at rest and under a held snapshot. The device's bytes an
+update of `beside-rewrite` are one too. Read amplification
+under one byte an operation is read as one byte, so a cell in which both arms
+read next to nothing is level. Any other quantity is a diagnostic: recorded,
+drawn, and in no count. In a row that holds the offered rates, so are the times
+of `beside-rewrite`, beside which each engine makes its own number of updates.
+
+The counts, and the shares `bench cells` prints, are against the arms that stand
+for their engine (`cells::stands_for_engine`). An arm that prices one setting of
+a comparator, as `rocksdb-tuned-smallbuffers` does, has a line of its own there
+and is in no count.
+
+**The first version** is read by the same rule from one row that holds its
+arms beside today's (`cells::FIRST`, `runs/first-version`), taken under a
+limit of five seconds on a mix, so it is no row of the series. The shares each
+won are over the cells the first version ran, and `bench cells` prints how many
+it could not.
+
+**The default against itself with a choice fixed** is `bench cells --fixed
+ROW...`: `supdb` against each arm that fixes one (`cells::FIXED`), by the same
+rule, with the times it loses by more than a tenth. It then reads the default
+against the best fixed layout of each cell, the best picked for each round by
+the other rounds, so that equal arms read 1.00x (`cells::best_fixed`): the time
+it takes over the best's, at the median and the 90th percentile. It is a strict
+bar still, since no one arm is the best of every cell. An arm that fixes no
+layout is counted and is in no best. `bench cells --encrypted ROW` reads a row
+of the encrypted roster, each store under a cipher against the encrypted
+comparators and its own plain twin. `bench cells --beside ROW MINE` sets one
+row beside another machine's (`band`): by kind of measure, how many cells both
+hold, how many are ahead on one and behind on the other, how many have another
+verdict, and the ratio by which their factors moved.
+
+**The README's results** are written by `bench readme --write` from the rows it
+names. `bench readme`, in the `figures` group, refuses a passage that is not
+what those rows count, and a figure or a comparator's name there that no
+passage holds. How the rows were run, how a cell is read and what chance decides
+are passages of [What the README counts](README.md#what-the-readme-counts), and
+every kind of cell lost is in [What Supdb loses](README.md#what-supdb-loses),
+held the same way. So is [Checking a
+claim](README.md#checking-a-claim): a line for each passage of the README, with
+its rows and what another machine should give, a line for each row, with the
+command that takes it again, and how far a cell moved between machines that
+measured one commit. A passage with no line is refused, and so is a percentage,
+a factor or a time in milliseconds anywhere in the README outside every passage.
+
+### The committed figures
 
 The figures the documents embed are committed under `docs/figures/`, and no
-other: `bench figures --runs runs --out DIR --scale SCALE` draws the rest,
-one directory a class, each guarantee's figures from the class's newest row
-that has any. `latest/` is a copy of each guarantee's figures from the class
-whose row of them is the newest, so a document can embed a figure by a path
-that survives a change of host. The checks hold the committed set to the
-rows: `bench/scripts/figures.sh --check` (the `figures` group) draws it
-again and fails where the committed one differs, or where a document embeds
-a figure the rows do not draw, so a committed figure is never older than its
-rows and never edited by hand. A row's banking commit redraws them (`sh
-bench/scripts/figures.sh`).
+other. `bench figures --runs runs --out DIR --scale SCALE` draws the rest, a
+directory a class; `latest/` is a copy of the newest. The `figures` group
+(`scripts/figures.sh --check`) draws the committed ones again and fails where
+one differs from its rows. The commit that banks a row redraws them.
 
-The overview is the durable engines over the ladder, a panel a workload,
-from the newest full row that holds every rung for each of them, so that it
-is of one machine and one sitting. Its mixes are YCSB's own workloads
-(`ycsb1-*`) where the row holds them whole, and the mixes drawn as YCSB draws
-(`mix100s-*`) where it does not, and its second line says what a commit holds:
+The overview is the durable engines over the ladder, a panel a workload, from
+the newest full row that holds every rung for each of them, so it is of one
+machine and one sitting. Its mixes are YCSB's own workloads (`ycsb1-*`) where
+the row holds them whole, and otherwise the mixes drawn as YCSB draws
+(`mix100s-*`). Its second line says what a commit holds:
 
 ![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
 
@@ -1354,22 +1163,11 @@ pictures' RocksDB panels is that before it is the keys:
 
 ![Supdb, LMDB and RocksDB over the ladder of random ids, every commit durable](../docs/figures/full/latest-ids/full-overview.svg)
 
-One figure is drawn across rows rather than from one: a bounded point
-read against the store's records over its bound
-(`ooc-read-reads_per_s-by-ratio.svg`), x the ratio on a log axis and a
-curve per arm, from the rows of one machine and one shape of keys and
-values at the newest row's commit, a point at every rung of each row's
-bound (`figures::render_ratios`). A row's bound is its class, so the
-rungs of one row reach a ratio or two and the bounds of a set of rows
-reach the rest. The one below is drawn from the two rows of numbered keys
-at the commit its caption names, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
-its bound; no row of values that do not compress is banked, so no `-c0`
-figure is drawn beside it.
+One figure is drawn across rows: a bounded point read against the store's
+records over its bound (`figures::render_ratios`), from the rows of one
+machine, one shape of keys and values and one commit, which its caption
+names. A row's bound is its class, so its rungs reach a ratio or two and the
+bounds of a set of rows reach the rest. The store is at 0.26 to 1.08 times
+its bound here, and no row of values that do not compress is banked:
 
 ![Point reads against the store's ratio to its bound](../docs/figures/ooc/latest/ooc-read-reads_per_s-by-ratio.svg)
-
-## Machines
-
-The series is columns, one per class. Nothing is the canonical machine. A
-figure is drawn per class from the class's rows, stamped with its engine
-commit and date.

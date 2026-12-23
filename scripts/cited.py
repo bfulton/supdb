@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every note the tree cites is where the citation says.
+"""Everything the tree cites at a commit is in that commit's tree.
 
     python3 scripts/cited.py          the tree's citations
     python3 scripts/cited.py --red    the check shown red on known-red inputs
@@ -16,11 +16,23 @@ backticks. Each is held to three things: the commit is an object here, a
 pull request's ref or origin/main reaches it, and the path is in its tree.
 The two directories named bare, with nothing after the slash, are prose.
 
+A tracked Markdown file cites more: any path in backticks that `at` and a
+commit follow at once, and a command, which is spans in backticks with the
+commit it ran at after them in the same paragraph. The commit is held to the
+same, the path to its tree, every arm a command names to the suite's roster
+in that tree (`bench/src/engines.rs`), and every script and every example it
+runs to a file of it. Every other commit in backticks, on its own, is held to
+being one that is reached.
+`pair.sh` is let off before the commit that brought it (`PAIR_SINCE`): the
+documents say to run today's over that commit's `bench`.
+
 Exit 0 green; 1 where a citation carries no commit, names a commit nothing
-reaches, or names a path its commit does not hold; 2 where the check did not
-run, because this clone holds no pull request ref to read a commit by.
+reaches, or names a path, an arm or a script its commit does not hold; 2
+where the check did not run, because this clone holds no pull request ref to
+read a commit by.
 """
 import contextlib
+import functools
 import io
 import re
 import subprocess
@@ -33,6 +45,19 @@ AT = re.compile(r"\bat `([0-9a-f]{7,40})`")
 LEADER = re.compile(r"^\s*(?://[/!]?|#)\s?", re.M)
 # How far past a path its commit may stand: a sentence's length.
 REACH = 200
+# In Markdown: a path at a commit, and what a command's spans are read for.
+PATH_AT = re.compile(r"`([\w.-]+(?:/[\w.-]+)+/?)`,? at `([0-9a-f]{7,40})`")
+SPAN = re.compile(r"`([^`]+)`")
+COMMIT = re.compile(r"[0-9a-f]{7,40}")
+# A commit that stands alone: of the lengths the documents write one at, with
+# a digit and a letter, since a word may be spelled in the letters and a count
+# in the digits.
+ALONE = re.compile(r"`((?=[a-f]*[0-9])(?=[0-9]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40}))`")
+ARM = re.compile(r"(?<![\w./-])(?:supdb|lmdb|rocksdb|faster)(?:-[a-z0-9]+)+(?![\w./-])")
+EXAMPLE = re.compile(r"--example[ =]([\w-]+)")
+SCRIPT = re.compile(r"(?<![\w./-])((?:[\w-]+/)*[\w-]+\.(?:sh|py))(?![\w/])")
+PAIR_SINCE = "00c5af0b"
+ROSTER = "bench/src/engines.rs"
 FETCH = "git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'"
 
 
@@ -55,6 +80,79 @@ def citations(name, text):
     return out
 
 
+def commands(name, text):
+    """(file, thing, commit) for what a Markdown file's paragraphs cite at a
+    commit: a path as `citations` gives it, an arm as `arm NAME`, a script as
+    `script NAME` and an example as the script `examples/NAME.rs`. What stands after a paragraph's last commit, or in a
+    paragraph with none, is of the tree as it is and cites nothing."""
+    out = []
+    for para in re.split(r"\n\s*\n", re.sub(r"^```[\s\S]*?^```", "", text, flags=re.M)):
+        flat = re.sub(r"\s+", " ", para)
+        # A note of the two directories is `citations`' to read.
+        out += [(name, *m.groups()) for m in PATH_AT.finditer(flat) if not m.group(1).startswith(DIRS)]
+        waiting = []
+        for m in SPAN.finditer(flat):
+            span = m.group(1)
+            if COMMIT.fullmatch(span) and flat[: m.start()].endswith((" at ", "(at ")):
+                out += [(name, what, span) for what in waiting if what]
+                waiting = []
+                continue
+            # An arm in a span of its own is a command's where a command
+            # stands before it ("A each of `...`"), and a mention otherwise.
+            if " " in span:
+                waiting += ["script " + x for x in SCRIPT.findall(span)] + [""]
+                waiting += [f"script examples/{x}.rs" for x in EXAMPLE.findall(span)]
+            if waiting:
+                waiting += ["arm " + a for a in ARM.findall(span)]
+    return out
+
+
+def alone(name, text):
+    """(file, None, commit) for each commit a Markdown file names in
+    backticks, wherever it stands."""
+    text = re.sub(r"^```[\s\S]*?^```", "", text, flags=re.M)
+    return [(name, None, c) for c in ALONE.findall(text)]
+
+
+@functools.lru_cache(None)
+def roster(commit):
+    return git("show", f"{commit}:{ROSTER}").stdout
+
+
+@functools.lru_cache(None)
+def files(commit):
+    names = git("ls-tree", "-r", "--name-only", commit).stdout.split("\n")
+    return {"/".join(n.split("/")[i:]) for n in names for i in range(n.count("/") + 1)}
+
+
+@functools.lru_cache(None)
+def reached(commit, refs):
+    """Why `commit` cannot be read, or None."""
+    if git("cat-file", "-e", commit + "^{commit}").returncode != 0:
+        return f"names {commit}, which is no commit here"
+    if not git("for-each-ref", "--count=1", "--contains", commit, *refs).stdout.strip():
+        return f"names {commit}, which no pull request's ref and no main reaches"
+    return None
+
+
+@functools.lru_cache(None)
+def holds(commit, thing):
+    """Why `commit`'s tree does not hold `thing`, or None."""
+    kind, _, what = thing.rpartition(" ")
+    if kind == "arm":
+        if f'"{what}"' in roster(commit):
+            return None
+        return f"is no arm of {commit}'s suite"
+    if kind == "script":
+        if what.endswith("pair.sh") and git("merge-base", "--is-ancestor", PAIR_SINCE, commit).returncode:
+            return None
+        if what in files(commit):
+            return None
+    elif git("cat-file", "-e", f"{commit}:{what.rstrip('/')}").returncode == 0:
+        return None
+    return f"is missing from {commit}'s tree"
+
+
 def tree_citations():
     names = git("ls-files", "-z").stdout.split("\0")
     out = []
@@ -67,6 +165,8 @@ def tree_citations():
         except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
             continue
         out += citations(name, text)
+        if name.endswith(".md"):
+            out += commands(name, text) + alone(name, text)
     return out
 
 
@@ -80,23 +180,20 @@ def check(cites, refs=("refs/remotes/pull", "refs/remotes/origin/main")):
         why = None
         if commit is None:
             why = "carries no commit (`PATH` at `COMMIT`, in one sentence)"
-        elif git("cat-file", "-e", commit + "^{commit}").returncode != 0:
-            why = f"names {commit}, which is no commit here"
-        elif not git("for-each-ref", "--count=1", "--contains", commit, *refs).stdout.strip():
-            why = f"names {commit}, which no pull request's ref and no main reaches"
-        elif git("cat-file", "-e", f"{commit}:{path.rstrip('/')}").returncode != 0:
-            why = f"is missing from {commit}'s tree"
+        else:
+            why = reached(commit, tuple(refs)) or (path and holds(commit, path))
         if why:
             bad += 1
-            print(f"cited: {name}: {path} {why}", file=sys.stderr)
+            print(f"cited: {name}: {path or 'a commit'} {why}", file=sys.stderr)
     return 1 if bad else 0
 
 
 def red():
     """The check refuses what it must, and passes what it should."""
-    # A commit some ref here reaches, whatever is checked out: a ref's own tip.
+    # A commit some ref here reaches, whatever is checked out: the newest that
+    # touched the suite's roster, whose tree holds what the green cases cite.
     space = "refs/remotes"
-    head = git("for-each-ref", "--count=1", "--format=%(objectname)", space).stdout.strip()
+    head = git("rev-list", "-1", "--remotes", "--", ROSTER).stdout.strip()
     if not head:
         print(f"cited red: did not run: no ref under {space}", file=sys.stderr)
         return 2
@@ -109,10 +206,26 @@ def red():
         ("a missing path cut by a line's end", f"`{d}/\n  note.md` at `{head}`", 1, 1, None),
         ("a commit that is no object", f"`{d}/note.md` at `{'0' * 39}1`", 1, 1, None),
         ("a commit no ref reaches", f"`{d}/note.md` at `{orphan}`", 1, 1, None),
+        ("a file of the tree its commit does not hold", f"`docs/no-such.md` at `{head}`", 1, 1, None),
+        ("a file of the tree its commit holds", f"`docs/design.md` at `{head}`", 1, 0, None),
+        ("an arm of the suite", f"`pair.sh supdb-ingest lmdb 1` at `{head}`", 2, 0, None),
+        ("an arm the suite never had", f"`bench ab --arms supdb,supdb-nosuch`, at `{head}`", 1, 1, None),
+        ("an arm named after its command", f"`pair.sh A lmdb 1`, A `supdb-nosuch`, at `{head}`", 2, 1, None),
+        ("an arm no command stands before", f"`supdb-nosuch` came at `{head}`", 0, 0, None),
+        ("a script its commit does not hold", f"`python3 scripts/nosuch.py x` at `{head}`", 1, 1, None),
+        ("an example its commit does not hold", f"`cargo run --example nosuch -- 1`, at `{head}`", 1, 1, None),
+        ("an example of the tree", f"`cargo run --release --example crypt -- x`, at `{head}`", 1, 0, None),
+        ("a command of the paragraph before", f"`bench ab --arms supdb-nosuch`\n\nThen, at `{head}`", 0, 0, None),
+        ("a file at a commit no ref reaches", f"`docs/design.md` at `{orphan}`", 1, 1, None),
+        ("two commands, each at its own commit", f"`pair.sh supdb-ingest lmdb 1` at `{head}`, `pair.sh faster lmdb 1` at `{head}`", 3, 0, None),
+        ("a commit alone that is no object", "", None, 1, alone("t", f"a trial (`{'0' * 39}a`)")),
+        ("a commit alone that no ref reaches", "", None, 1, alone("t", f"a trial (`{orphan}`)")),
+        ("a commit alone that a ref reaches", "", None, 0, alone("t", f"a trial (`{head}`)")),
+        ("a hash and a count, which are no commits", "", None, 0, alone("t", "`4e0db7c9257f9220`, `3000000`")),
         ("the directories named bare", f"notes under `{d}/` and `{DIRS[1]}/`", 0, 0, None),
     ]
     for what, text, found, want, cites in cases:
-        got_cites = citations("red", text)
+        got_cites = citations("red", text) + commands("red.md", text)
         if found is not None and len(got_cites) != found:
             print(f"cited red: {what}: read as {len(got_cites)} citations, not {found}", file=sys.stderr)
             return 1
