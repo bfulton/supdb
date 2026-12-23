@@ -58,7 +58,15 @@
 //! whose last name has gone, whose bytes are kept as they were then; a
 //! sector's bytes between two of its rewrites past the last `KEPT_OVER`;
 //! a journal's failed commit, which takes ext4 or
-//! xfs read only, and the block layer's own retries. `tests/kernel.rs`
+//! xfs read only, and the block layer's own retries. Nor a file's length
+//! between two appends since its sync, only the synced one and the present
+//! one; nor zeros inside the synced length, which a file cut short and
+//! written again can read after a crash. A page a failed sync lost is told
+//! from one written again by its bytes, so one written again with the same
+//! bytes reads as lost. The name of a watched directory in its parent is
+//! outside the session and stands through every cut, and a watch is begun
+//! over a tree at rest: a name made or removed as it begins is not the
+//! layer's to have seen. `tests/kernel.rs`
 //! holds the layer's answer beside a kernel's, on a device that fails
 //! writes for one call's length (`scripts/kernel.sh`, by hand).
 #![allow(dead_code)]
