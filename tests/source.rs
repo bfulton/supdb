@@ -8743,7 +8743,9 @@ fn names_check(src: &BTreeMap<String, String>) -> Result<(), String> {
             // breaks a chain or a call, on the next.
             let near = raw[i..raw.len().min(i + 2)].join(" ");
             let prefix = format!("\"{}", common::panics::STORES);
-            if !near.contains(&prefix) {
+            // A test's name for a thread that stands for a store's.
+            let stands_in = near.contains(&format!("\"{}\"", common::panics::ASKING));
+            if !near.contains(&prefix) || stands_in {
                 errs.push(format!(
                     "{f}:{}: {} makes a thread not named {}*",
                     i + 1,
@@ -8778,6 +8780,7 @@ fn a_thread_by_another_name_is_found() {
         "    let b = std::thread::Builder::new();",
         "    let b = shared.store_thread(\"other\", 1);",
         "    let b = thread_named(\"other\");",
+        "    let b = thread_named(\"supdb-x\");",
     ] {
         let src = edited("src/db/zselect.rs", |t| {
             format!("{t}\nfn planted_name() {{\n{body}\n}}\n")
@@ -8844,5 +8847,6 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
     };
     assert_eq!(ran("supdb-red/a check of the store's"), Some(101));
     assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
+    assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
     assert_eq!(ran("red/a check of the test's"), Some(0));
 }

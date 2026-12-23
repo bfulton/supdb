@@ -9,14 +9,13 @@
 //! Every thread the store makes is named `supdb-` and what it does, which
 //! `tests/source.rs` holds, and a scope's threads hand their panic to the
 //! thread that made them. A panic a test asked for says so in its first
-//! words (`ASKED`), or, where the words are the library's, on its thread
-//! (`ask`).
+//! words (`ASKED`), or, where the words are the library's, is on a thread
+//! named for it (`ASKING`).
 //!
 //! Each test binary has this through `tests/common`, and the library's own
 //! tests through `src/db.rs`. It is set before `main`, so that no test has
 //! to ask for it.
 
-use std::cell::Cell;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,6 +23,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const STORES: &str = "supdb-";
 /// How a panic begins that a test asked a thread of the store for.
 pub const ASKED: &str = "a test's panic of ";
+/// A thread of a test's own that stands for one of the store's and panics
+/// in the library's words. No store makes one of this name.
+pub const ASKING: &str = "supdb-x";
 
 static SEEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -34,19 +36,9 @@ pub fn seen() -> usize {
     SEEN.load(Ordering::SeqCst)
 }
 
-thread_local! {
-    static ASKS: Cell<bool> = const { Cell::new(false) };
-}
-
-/// This thread's panics are ones its test asks for, in whatever words.
-#[allow(dead_code)]
-pub fn ask() {
-    ASKS.set(true);
-}
-
 /// Whether a panic on the thread `name`, in these words, fails the run.
 pub fn fails(name: Option<&str>, words: &str) -> bool {
-    name.is_some_and(|n| n.starts_with(STORES)) && !words.starts_with(ASKED)
+    name.is_some_and(|n| n.starts_with(STORES) && n != ASKING) && !words.starts_with(ASKED)
 }
 
 extern "C" fn watch() {
@@ -60,8 +52,7 @@ extern "C" fn watch() {
             .or_else(|| p.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("");
         let thread = std::thread::current();
-        let asks = ASKS.try_with(Cell::get).unwrap_or(false);
-        if !asks && fails(thread.name(), words) {
+        if fails(thread.name(), words) {
             SEEN.fetch_add(1, Ordering::SeqCst);
             // Past the test harness, which keeps what `eprintln` says under a
             // test and drops it where the test passes.
