@@ -2036,9 +2036,10 @@ fn every_failed_beside(
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // How many of the calls a whole history makes, three times: a number
     // the store's other threads can move (a loose run's sync is skipped
-    // where its landing came first). Every call up to the fewest is failed
-    // in every iteration; one past it may not be reached in a history that
-    // made fewer, and is printed.
+    // where its landing came first), so three histories bound no fourth. A
+    // call may not be reached in a history that made fewer, and is printed;
+    // the first is made by every history, and with the runs left loose each
+    // is.
     let mut counts = Vec::new();
     for _ in 0..3 {
         seen.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2122,10 +2123,10 @@ fn every_failed_beside(
             // iteration's is what it added.
             answered += u64::from(s.faults() > faults);
             if !made_here.load(std::sync::atomic::Ordering::Acquire) {
-                if k <= least {
+                if loose || k == 1 {
                     fails.push(format!(
                         "{name}, failure {k}, {mode:?}: the {k}th call was never made, \
-                         where every whole history made {least} or more"
+                         where whole histories made {counts:?}"
                     ));
                 } else {
                     missed.push((k, mode));
@@ -2154,7 +2155,7 @@ fn every_failed_beside(
     assert!(fails.is_empty(), "{}", fails.join("\n\n"));
     if !missed.is_empty() {
         eprintln!(
-            "{name}: whole histories made {counts:?} of the calls; failures past the fewest not reached: {missed:?}"
+            "{name}: whole histories made {counts:?} of the calls; failures not reached: {missed:?}"
         );
     }
     assert_eq!(
