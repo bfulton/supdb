@@ -983,6 +983,8 @@ fn a_claim_carried_is_checked_where_it_is_carried() {
         db.flush().unwrap();
         db.settle().unwrap();
         let h = db.reader().unwrap();
+        // The forms are published for a handle that scans.
+        h.scan(b"", 1, |_: &[u8], _: &[u8]| ()).unwrap();
         scan_and_commit(&mut db);
         // The table frozen stays: a landing between would publish as well,
         // and leave the carry to the next look at the log.
