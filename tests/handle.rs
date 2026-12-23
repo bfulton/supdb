@@ -818,6 +818,13 @@ fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
                         let dirty = whole(&db, Isolation::Dirty);
                         assert_ne!(dirty, now, "{what}: the staged write is read by nobody");
                         same(&all.plain(&r), &dirty, &format!("{what}: dirty inside"));
+                        // And no more of it than stood at the call.
+                        db.append(&key(3), b"staged after the call");
+                        same(
+                            &all.plain(&r),
+                            &dirty,
+                            &format!("{what}: dirty inside, more staged"),
+                        );
                         r.set_isolation(Isolation::Latest);
                         same(
                             &all.plain(&r),
@@ -1176,6 +1183,52 @@ fn a_handle_that_writes_is_called_from_inside_its_callbacks() {
         assert_eq!(value(r, 3), want);
         assert_eq!(value(r, 280), [b"inside"]);
         assert_eq!(value(r, 281), [b"inside"]);
+    }
+}
+
+/// A read under `Dirty` of a run of ordered ingest is of the run as far as
+/// it had come when the read began: keys its callback appends, and has
+/// committed, are the next read's.
+#[test]
+fn a_dirty_read_of_a_run_ends_where_the_run_stood() {
+    for outer in [
+        Call::Scan(b"".to_vec(), usize::MAX),
+        Call::Cursor(b"".to_vec(), usize::MAX),
+    ] {
+        for commits in [false, true] {
+            let what = format!("{outer:?}, committing {commits}");
+            let mut db = Db::create(
+                &common::scratch("dirty-run"),
+                Options {
+                    direct_ingest: true,
+                    ..Options::default()
+                },
+            )
+            .expect("create");
+            for i in 0..50 {
+                db.append(&key(i), b"committed");
+            }
+            db.commit().expect("commit");
+            for i in 50..60 {
+                db.append(&key(i), b"staged");
+            }
+            let r = db.reader().expect("a handle");
+            r.set_isolation(Isolation::Dirty);
+            let want = outer.expect(&r);
+            let at = places(&want);
+            let at = [at[at.len() / 2]];
+            let got = outer.run(&r, Some(&at), &mut || {
+                for i in 60..200 {
+                    db.append(&key(i), b"after");
+                }
+                if commits {
+                    db.commit().expect("commit");
+                }
+            });
+            same(&got, &want, &what);
+            let after = whole(&db, Isolation::Dirty);
+            assert_ne!(after, want, "{what}: the premise, the run went on");
+        }
     }
 }
 

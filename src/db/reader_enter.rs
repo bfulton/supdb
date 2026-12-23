@@ -946,18 +946,13 @@ impl Reader {
     /// next read of the log, which reads the log again from its start
     /// (`log_behind`).
     ///
-    /// A read under `Dirty` reads the log once, at its start, and walks
-    /// on under no watermark: a block it builds after that holds every
-    /// write made by then, past the position the forms name, and nothing
-    /// says which -- a write made inside the read's callback, or by a
-    /// writer on another thread, whose write is seen before it is logged.
-    /// A page under `Dirty` built the rest of its blocks after its
-    /// callback had taken a snapshot and the writer committed past it,
-    /// and the snapshot's reads, which found the log where the forms said
-    /// they were, answered the writes after it out of those blocks. Read
-    /// to the log's end, as a scan under `Dirty` with a batch staged
-    /// reads it, the forms said so, and the next read found them ahead
-    /// of it; read short of a write the walk saw, they said nothing.
+    /// A read under `Dirty` is held to the last write logged where it
+    /// begins (`MemTable::written_at`), and its watermark may take in the
+    /// write after that one where both are of one key: a block it builds
+    /// then holds a write past the position the forms name, and a commit
+    /// that comes to end at that position does not hold it. Over a shared
+    /// table it is held to nothing, and a block it builds after its
+    /// callback holds every write made by then.
     ///
     /// Said where the isolation changes, outside every read's walk, and
     /// taken at the log's read (`sync_log`), which finds the forms ahead

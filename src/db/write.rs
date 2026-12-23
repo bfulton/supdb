@@ -1282,7 +1282,7 @@ impl Db {
             let _ = self.keep_lost(e);
         }
         #[cfg(test)]
-        super::leave_run::left();
+        super::dirty::look(super::dirty::At::LeftRun);
         for (k, v) in &tail {
             self.wal.append(k, v);
         }

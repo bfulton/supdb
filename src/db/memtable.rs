@@ -5178,6 +5178,8 @@ impl MemTable {
             if at.0 == n {
                 return at;
             }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::LogRead);
             if n > 0 {
                 let (id, _) = self.log_at(n - 1);
                 let wm = MemTable::head(self.entry(id)) + 1;
