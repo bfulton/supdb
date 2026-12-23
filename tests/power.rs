@@ -7,6 +7,8 @@
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 use supdb::{Db, Options, Reader, SyncPolicy};
 
 mod common;
@@ -2772,6 +2774,115 @@ fn an_open_that_refuses_zeroes_no_room_of_the_data_file() {
     assert!(std::fs::read(&path).unwrap() == was, "no byte changed: {e}");
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The sync the segment work makes of a one-file store's data file at rest
+/// (`Maint::one_look`), refused by the device in the middle of a life: what
+/// it was for, form files the store makes again, is listed by no manifest
+/// of that look's, and the store goes on. The bytes it lost are gone at a
+/// cut, after a commit alone and after a seal, whose own sync answers `Ok`
+/// and whose manifest lists those files: each leaves a store that opens
+/// with every commit it answered `Ok`, read before and after its forms are
+/// settled.
+#[test]
+fn a_refused_sync_at_rest_costs_a_one_file_store_no_commit_at_a_cut() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    // The raw pages kept behind the forms: a build that drops them syncs
+    // the data file itself and leaves the look nothing.
+    let opts = Options {
+        one_file: true,
+        sync: SyncPolicy::Always,
+        seal_bytes: 32 << 10,
+        partition_bytes: Some(32 << 10),
+        l0_trigger: 2,
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        zpages_drop_raw: false,
+        publish_in_background: true,
+        ..common::options()
+    };
+    for seal in [false, true] {
+        let tag = format!("a seal after {seal}");
+        let d = scratch("look-sync");
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let load = |db: &mut Db, n: usize, v: u8| {
+            for j in 0..n {
+                db.put(&key(j * 7919 % n), &[v; 20]);
+            }
+            db.commit().unwrap();
+        };
+        // Every look's sync, by the thread that makes it: a seal's and a
+        // merge's are on threads of their own.
+        let refuse = Arc::new(AtomicBool::new(true));
+        let on = refuse.clone();
+        s.fault(Box::new(move |w: &str, p: &Path| {
+            let look = std::thread::current().name() == Some("supdb-maint");
+            (on.load(Relaxed) && look && w == "fdatasync" && named(p, "store.one"))
+                .then_some(libc::EIO)
+        }));
+        load(&mut db, 2000, 1);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.zpages_settle().unwrap();
+        // The segment work sleeps only once no look is owed: a sleep after
+        // a turn begun here is past the last look's sync.
+        let sleeps = |db: &Db| {
+            let c = db.idle_counts();
+            c.sleeps + c.clock_sleeps
+        };
+        let slept = sleeps(&db);
+        drop(db.pause_segment_work());
+        wait_for_with(
+            || sleeps(&db) > slept,
+            || format!("{tag}: the segment work at rest: {:?}", db.idle_counts()),
+        );
+        refuse.store(false, Relaxed);
+        let before = db.stats().one.unwrap();
+        assert!(s.faults() > 0, "{tag}: premise: a look's sync refused");
+        assert!(
+            db.zpage_counts().builds > 0 && before.files > before.listed,
+            "{tag}: a refused sync listed what it was for: {before:?}"
+        );
+        let forms = || {
+            let names = Db::one_names(&d).into_iter();
+            names.filter(|n| n.ends_with(".zpg"))
+        };
+        let lost: Vec<String> = forms().collect();
+        load(&mut db, 200, 2);
+        if seal {
+            db.flush().unwrap();
+            db.settle().unwrap();
+            // More of the lost form files stand than files no manifest
+            // lists, so a manifest lists one of them at the least.
+            let sealed = db.stats().one.unwrap();
+            let stand = forms().filter(|n| lost.contains(n)).count() as u64;
+            assert!(
+                stand > sealed.files - sealed.listed,
+                "{tag}: premise: a lost file listed: {stand} stand, {sealed:?}"
+            );
+        }
+        s.cut_now();
+        drop(db);
+        s.restore(Mode::Drop);
+        drop(s);
+        let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        for settled in [false, true] {
+            if settled {
+                db.zpages_settle().unwrap();
+            }
+            for i in 0..2000 {
+                let v = if i < 200 { 2 } else { 1 };
+                assert_eq!(
+                    read_vec(&db, &key(i)),
+                    [[v; 20]],
+                    "{tag}, settled {settled}: {i}"
+                );
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A log whose pages an open could not give back is copied, synced and named
