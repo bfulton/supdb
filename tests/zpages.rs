@@ -22437,12 +22437,10 @@ fn a_conversions_file_is_dropped_as_it_is_written_and_asked_back() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_pieces_over_a_range_nobody_reads_leave_the_forms_their_room() {
-    let (dir, mut db, model, inject, _) = convert_store_with(
-        "auto-convert-deleted-range",
-        ZStride::Chosen,
-        true,
-        |o| o.l0_trigger = 64,
-    );
+    let (dir, mut db, model, inject, _) =
+        convert_store_with("auto-convert-deleted-range", ZStride::Chosen, true, |o| {
+            o.l0_trigger = 64
+        });
     let mut kept = keys_of_partition(&db, &model, 0);
     kept.extend(keys_of_partition(&db, &model, 1));
     let gone: Vec<Vec<u8>> = model
@@ -22479,7 +22477,11 @@ fn the_pieces_over_a_range_nobody_reads_leave_the_forms_their_room() {
     );
     let s = strides(&db);
     assert!(s[0] && s[1] && !s[2..].contains(&true), "{s:?}");
-    assert_eq!(db.seal_waits().merges, merges, "the pieces stood throughout");
+    assert_eq!(
+        db.seal_waits().merges,
+        merges,
+        "the pieces stood throughout"
+    );
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

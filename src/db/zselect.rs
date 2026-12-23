@@ -2692,10 +2692,13 @@ pub struct Budget {
     pub gives: u64,
 }
 
-/// A twentieth of the limit, and sixty-four mebibytes at least: what the
-/// model leaves for the kernel's own and the page cache's slack.
+/// What the model leaves for the kernel's own and the page cache's slack: a
+/// twentieth of the limit, and sixty-four mebibytes at least, or a tenth
+/// where that is less. Under 276 MiB of ten million keys written, read,
+/// scanned and deleted, the kernel held 13 MiB at most, and sixty-four left
+/// a store that fitted read as one that did not.
 pub fn margin(limit: u64) -> u64 {
-    (limit / 20).max(64 << 20)
+    (limit / 20).max((64 << 20).min(limit / 10))
 }
 
 /// The least of a stated memory a store's plaintext is given, and the block
@@ -3339,8 +3342,10 @@ mod tests {
 
     #[test]
     fn the_budget_takes_the_margin_and_the_anon_off_the_limit() {
-        // A small limit keeps the sixty-four mebibyte floor; a large one a
-        // twentieth.
+        // A large limit's is a twentieth; a smaller one's sixty-four
+        // mebibytes, and a tenth where that is over one.
+        assert_eq!(margin(276 << 20), (276 << 20) / 10);
+        assert_eq!(margin(640 << 20), 64 << 20);
         assert_eq!(margin(1 << 30), 64 << 20);
         assert_eq!(margin(16 << 30), (16 << 30) / 20);
         let b = Budget::of(1 << 30, 100 << 20, Some(7));
