@@ -1544,6 +1544,7 @@ impl Wal {
     /// own end where the slot's place is, the covered records before it lost
     /// with an unsynced tail: the file, its headers whole, goes on at the
     /// place, behind zeroes no walk reads.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_append(
         path: &Path,
         id: u64,
