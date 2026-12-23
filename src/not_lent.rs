@@ -175,3 +175,7 @@
 //!     unsafe { supdb::MmapBytes::open(p) }.is_ok()
 //! }
 //! ```
+
+/// The Rust of the browser reader's README, which compiles.
+#[doc = include_str!("../web/README.md")]
+mod web_readme {}
