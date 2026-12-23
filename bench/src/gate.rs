@@ -106,6 +106,8 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // What a supdb recovery replayed, and the threshold its live table
         // is held to (`is_record`): named, and judged by nobody.
         "replayed_log_bytes" | "replayed_table_bytes" | "seal_threshold_bytes" => false,
+        // What an engine holds in memory (`memory`).
+        q if is_memory(q) => false,
         // The audit's (`is_audit`): named, and judged by nobody.
         "group_bytes" | "process_bytes" => false,
         "room_above_bytes"
@@ -249,10 +251,20 @@ pub fn is_comparator(arm: &str) -> bool {
 /// A cell of a row: its workload, arm, rung and quantity.
 type CellKey = (String, String, Option<u64>, String);
 
+/// Whether a quantity is a point's of what an engine holds in memory
+/// (`memory::Memory::quantities`).
+pub fn is_memory(quantity: &str) -> bool {
+    ["anon_peak_bytes_", "cache_bytes_"].iter().any(|p| {
+        let point = quantity.strip_prefix(p);
+        point.is_some_and(|p| crate::memory::POINTS.contains(&p))
+    })
+}
+
 /// The disk-byte quantities, shown in the row and the report and judged by
 /// nothing: the load's device bytes, its two parts, and the bytes on disk.
 /// Disk bytes are a price the design is willing to pay for its rates
 /// (`bench/DESIGN.md`), so no row fails on them, whichever way they move.
+/// What an engine holds in memory is beside them.
 pub fn judged_by_nothing(quantity: &str) -> bool {
     matches!(
         quantity,
@@ -260,7 +272,8 @@ pub fn judged_by_nothing(quantity: &str) -> bool {
             | "handed_bytes_per_byte"
             | "fs_bytes_per_byte"
             | "bytes_on_disk_per_byte"
-    ) || crate::run::is_ops(quantity)
+    ) || is_memory(quantity)
+        || crate::run::is_ops(quantity)
         || crate::run::is_secs(quantity)
         || crate::run::is_cpu(quantity)
         || crate::run::is_tail_count(quantity)

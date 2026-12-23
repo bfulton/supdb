@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use supdb_bench::bound::Bound;
 use supdb_bench::ledger::{self, Ledger};
 use supdb_bench::workload::KeyShape;
-use supdb_bench::{cells, engines, env, figures, gate, long, long_figures, moves, readme, row, run, Scale};
+use supdb_bench::{
+    cells, engines, env, figures, gate, long, long_figures, memory, moves, readme, row, run, Scale,
+};
 
 /// Every allocation counted by its thread (`alloc_census`), in a build
 /// made to ask whose memory the allocator kept and in no other.
@@ -334,6 +336,19 @@ fn main() {
             }
             None => {
                 eprintln!("long-pass SPEC: the spec file `long` wrote is required");
+                2
+            }
+        },
+        // What an arm holds in memory, in its own process (`memory::child`),
+        // spawned by the run beside the arm's pass.
+        Some("memory-pass") => match args.get(1).map(|s| memory::child(Path::new(s))) {
+            Some(Ok(())) => 0,
+            Some(Err(e)) => {
+                eprintln!("memory-pass failed: {e}");
+                2
+            }
+            None => {
+                eprintln!("memory-pass SPEC: the spec file `run` wrote is required");
                 2
             }
         },

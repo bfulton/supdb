@@ -84,7 +84,11 @@ fn time_axis(s: &mut String, y: f64, secs: f64) {
         .into_iter()
         .find(|t| secs / t <= 8.0)
         .unwrap_or(3600.0);
-    let (unit, div) = if step < 60.0 { ("s", 1.0) } else { ("min", 60.0) };
+    let (unit, div) = if step < 60.0 {
+        ("s", 1.0)
+    } else {
+        ("min", 60.0)
+    };
     let mut t = 0.0;
     while t <= secs {
         let x = LEFT + t / secs * PLOT;
@@ -123,7 +127,11 @@ pub fn moved(l: &Line, count: &str) -> Vec<usize> {
 
 fn arms_of<'a>(row: &'a LongRow, workload: &str) -> Vec<&'a str> {
     let mut arms: Vec<&str> = Vec::new();
-    for r in row.runs.iter().filter(|r| r.workload == workload && !r.killed) {
+    for r in row
+        .runs
+        .iter()
+        .filter(|r| r.workload == workload && !r.killed)
+    {
         if !arms.contains(&r.arm.as_str()) {
             arms.push(&r.arm);
         }
@@ -144,7 +152,11 @@ fn store_said(row: &LongRow) -> String {
         Some(b) => format!("under {} MiB of memory", b >> 20),
         None => "in memory".into(),
     };
-    format!("{} keys of {} bytes, {limit}", si(row.size as f64), row.value_size)
+    format!(
+        "{} keys of {} bytes, {limit}",
+        si(row.size as f64),
+        row.value_size
+    )
 }
 
 /// `n` runs, in a caption's words.
@@ -162,7 +174,11 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
         return None;
     }
     let h = TOP + arms.len() as f64 * (PANEL + GAP) + 24.0;
-    let all = || row.runs.iter().filter(|r| r.workload == workload && !r.killed);
+    let all = || {
+        row.runs
+            .iter()
+            .filter(|r| r.workload == workload && !r.killed)
+    };
     let secs = all().map(|r| r.line.ops.len()).max().unwrap_or(1).max(1) as f64;
     // The title says the arm whose worst seconds were the most.
     let share = |arm: &str| {
@@ -215,7 +231,13 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
                 let x = LEFT + (*t as f64 + 0.5) / secs * PLOT;
                 let _ = write!(d, "M{x:.1},{yy:.1}v4 ");
             }
-            curve(&mut s, &d, if row_of % 2 == 0 { INK } else { MUTED }, 1.0, "");
+            curve(
+                &mut s,
+                &d,
+                if row_of % 2 == 0 { INK } else { MUTED },
+                1.0,
+                "",
+            );
             let _ = writeln!(
                 s,
                 r#"<text x="{:.1}" y="{:.1}" font-size="7" text-anchor="end" fill="{MUTED}">{name}</text>"#,
@@ -233,7 +255,14 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
                 si(w.median as f64),
                 si(w.worst as f64)
             );
-            text(&mut s, lx, top + 25.0 + 13.0 * j as f64, "start", MUTED, &said);
+            text(
+                &mut s,
+                lx,
+                top + 25.0 + 13.0 * j as f64,
+                "start",
+                MUTED,
+                &said,
+            );
         }
         let y = top + 25.0 + 13.0 * runs.len().min(4) as f64;
         text(&mut s, lx, y, "start", MUTED, &runs_said(runs.len()));
@@ -282,9 +311,17 @@ pub fn moving(row: &LongRow) -> Option<String> {
         store_said(row)
     );
     let h = TOP + 14.0 + held.len() as f64 * (PANEL + GAP) + 10.0;
-    let runs: Vec<&LongRun> = arms.iter().flat_map(|a| runs_of(row, moves::MOVES, a)).collect();
+    let runs: Vec<&LongRun> = arms
+        .iter()
+        .flat_map(|a| runs_of(row, moves::MOVES, a))
+        .collect();
     let secs = runs.iter().map(|r| r.line.ops.len()).max()?.max(1) as f64;
-    let top_rate = runs.iter().flat_map(|r| &r.line.ops).max().copied()?.max(10) as f64;
+    let top_rate = runs
+        .iter()
+        .flat_map(|r| &r.line.ops)
+        .max()
+        .copied()?
+        .max(10) as f64;
     let low = runs
         .iter()
         .flat_map(|r| &r.line.ops)
@@ -316,9 +353,8 @@ pub fn moving(row: &LongRow) -> Option<String> {
         }
         let mut draw = |arm: &str, col: &str, width: f64| {
             for r in runs_of(row, moves::MOVES, arm) {
-                let at = |(t, n): (usize, &u64)| {
-                    (LEFT + (t as f64 + 0.5) / secs * PLOT, y(*n as f64))
-                };
+                let at =
+                    |(t, n): (usize, &u64)| (LEFT + (t as f64 + 0.5) / secs * PLOT, y(*n as f64));
                 let d = path(r.line.ops.iter().enumerate().map(at));
                 curve(&mut s, &d, col, width, "");
             }
@@ -338,7 +374,14 @@ pub fn moving(row: &LongRow) -> Option<String> {
         text(&mut s, lx, top + 10.0, "start", GREY, layout(arm));
         for (j, f) in of(arm).iter().take(3).enumerate() {
             let said = format!("{f:.2}x the default's time");
-            text(&mut s, lx, top + 25.0 + 13.0 * j as f64, "start", MUTED, &said);
+            text(
+                &mut s,
+                lx,
+                top + 25.0 + 13.0 * j as f64,
+                "start",
+                MUTED,
+                &said,
+            );
         }
     }
     let foot = TOP + 14.0 + held.len() as f64 * (PANEL + GAP) - GAP;

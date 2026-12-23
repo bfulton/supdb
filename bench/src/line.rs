@@ -132,7 +132,8 @@ impl<'a> Timed<'a> {
             let p99 = |h: &Hist| h.percentile(99.0) as f64 / 1e3;
             let l = &mut self.line;
             l.ops.push(std::mem::take(&mut self.ops));
-            l.slowest_us.push(std::mem::take(&mut self.slowest) as f64 / 1e3);
+            l.slowest_us
+                .push(std::mem::take(&mut self.slowest) as f64 / 1e3);
             l.read_p99_us.push(p99(&self.reads));
             l.commit_p99_us.push(p99(&self.commits));
             self.reads = Hist::new();

@@ -72,7 +72,14 @@ fn every_workload_is_a_line_by_the_second() {
         assert!(r.end.bytes_on_disk < 20_000 * 116 * 40, "{of}");
     }
     let at = path.to_str().unwrap();
-    let more = ["--workloads", "updates-uniform", "--arms", "supdb", "--row", at];
+    let more = [
+        "--workloads",
+        "updates-uniform",
+        "--arms",
+        "supdb",
+        "--row",
+        at,
+    ];
     let (code, _, err) = bench(&[&base[..], &more[..]].concat(), &dir.0);
     assert_eq!(code, Some(0), "{err}");
     let row = long::read(&path).unwrap();

@@ -440,12 +440,7 @@ pub(crate) fn load(
 /// One of the mixes, by the suite's loop, for the run's seconds: past the
 /// count the suite would make, an insert writes an inserted key again, so
 /// the store grows alike whatever the arm's rate.
-fn mix(
-    e: &mut dyn Engine,
-    spec: &Spec,
-    km: &KeyMap,
-    payload: &Payload,
-) -> Result<u64, String> {
+fn mix(e: &mut dyn Engine, spec: &Spec, km: &KeyMap, payload: &Payload) -> Result<u64, String> {
     let (letter, w);
     match spec.workload.as_str() {
         MIX_A => (letter, w) = ('A', None),
@@ -517,7 +512,12 @@ fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
             l.total_ops
         ));
     }
-    let least = spec.secs * if r.phases.is_empty() { 1.0 } else { r.phases.len() as f64 };
+    let least = spec.secs
+        * if r.phases.is_empty() {
+            1.0
+        } else {
+            r.phases.len() as f64
+        };
     if l.secs < least || l.ops.len() != l.secs as usize {
         return wrong(format!(
             "{} seconds in the line of a pass of {least:.0} s that lasted {:.1}",
@@ -528,7 +528,11 @@ fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
     let durable = engines::guarantee(&r.arm) == Some(Guarantee::Durable);
     if let (true, Some(a), Some(b)) = (durable, r.end.device_start, r.end.device_settled) {
         // A delete is a key and no value.
-        let value = if r.phases.is_empty() { spec.plan.value_size } else { 0 };
+        let value = if r.phases.is_empty() {
+            spec.plan.value_size
+        } else {
+            0
+        };
         let least = l.total_written * (value as u64 + 16) / 2;
         if b.saturating_sub(a) < least {
             return wrong(format!(
@@ -661,12 +665,16 @@ pub(crate) mod tests {
         };
         let held = |r: &LongRun, made| did_its_work(r, made, &spec_of(r, 4.0));
         assert_eq!(held(&good(), 100), Ok(()));
-        assert!(held(&good(), 101).unwrap_err().contains("the loop made 101"));
+        assert!(held(&good(), 101)
+            .unwrap_err()
+            .contains("the loop made 101"));
         let none = run_of("supdb", UPDATES, 1, &[0, 0, 0, 0]);
         assert!(held(&none, 0).unwrap_err().contains("the loop made 0"));
         let mut short = good();
         short.line.ops.pop();
-        assert!(held(&short, 100).unwrap_err().contains("3 seconds in the line"));
+        assert!(held(&short, 100)
+            .unwrap_err()
+            .contains("3 seconds in the line"));
         let mut brief = good();
         brief.line.ops.pop();
         brief.line.secs = 3.9;
@@ -687,7 +695,9 @@ pub(crate) mod tests {
     fn an_arm_that_cannot_run_a_workload_is_named_with_why() {
         assert_eq!(cannot("supdb", MIX_E, 1_000, Some(1 << 28)), None);
         assert_eq!(cannot("faster", MIX_A, 10_000_000, None), None);
-        assert!(cannot("faster", MIX_E, 1_000, None).unwrap().contains("scan"));
+        assert!(cannot("faster", MIX_E, 1_000, None)
+            .unwrap()
+            .contains("scan"));
         // A quarter of the store's records is under FASTER's index of it.
         let quarter = 10_000_000 * 116 / 4;
         let why = cannot("faster", MIX_A, 10_000_000, Some(quarter)).unwrap();

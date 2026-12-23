@@ -80,7 +80,12 @@ pub fn left(size: u64, k: u64) -> u64 {
 }
 
 /// The store the workload begins on.
-pub(crate) fn load(e: &mut dyn Engine, size: u64, plan: &Plan, payload: &Payload) -> Result<(), String> {
+pub(crate) fn load(
+    e: &mut dyn Engine,
+    size: u64,
+    plan: &Plan,
+    payload: &Payload,
+) -> Result<(), String> {
     long::load(e, small(size), plan, payload)
 }
 

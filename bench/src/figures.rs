@@ -33,7 +33,8 @@ const MAGENTA: &str = "#b8327a";
 pub(crate) const GREY: &str = "#8c8c8c";
 pub(crate) const RULE: &str = "#c8c8c8";
 pub(crate) const MUTED: &str = "#6b6b6b";
-pub(crate) const FONT: &str = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+pub(crate) const FONT: &str =
+    "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
 
 const W: f64 = 760.0;
 const H: f64 = 420.0;
@@ -120,6 +121,8 @@ fn workload_noun(w: &str) -> &'static str {
         "heldout" => "Reads of the held-out keys",
         "heldout-latency" => "Reads of the held-out keys, each timed",
         "read-cold" => "Point reads, cold: every core's caches walked over before each 256 gets, each key read once",
+        crate::absent::WORKLOAD => "Point reads of keys the store does not hold",
+        crate::memory::WORKLOAD => "What the engine holds in memory",
         "scan" => "Ordered scans",
         "scan-mixed" => "Ordered scans on the store the mixes leave",
         "scan-lag" => "Ordered scans against merge lag",
@@ -1694,6 +1697,19 @@ fn message(
         "kept_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
         "held_disk_bytes_per_byte" => "file growth under the hold per byte".to_string(),
         "held_memory_bytes_per_byte" => "anonymous growth under the hold per byte".to_string(),
+        q if crate::gate::is_memory(q) => {
+            let (what, point) = q.split_once("_bytes_").unwrap_or((q, ""));
+            let what = match what {
+                "cache" => "page cache of its files",
+                _ => "anonymous bytes at their peak",
+            };
+            match point {
+                "load" => format!("{what} across the load"),
+                "read" => format!("{what} across the point reads"),
+                "scan" => format!("{what} across the scans"),
+                _ => format!("{what} across mix A"),
+            }
+        }
         q => match (
             q.strip_prefix(READ_AMPLIFICATION),
             crate::run::threads_of(q),

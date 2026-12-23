@@ -18,6 +18,7 @@ compile_error!(
 // test build without them is refused here rather than run short.
 #[cfg(all(test, not(feature = "testing")))]
 compile_error!("the suite's tests need the engine's seams: build them with `--features testing`");
+pub mod absent;
 #[cfg(feature = "alloc-census")]
 pub mod alloc_census;
 pub mod bound;
@@ -36,6 +37,7 @@ pub mod lmdb_free;
 pub mod long;
 pub mod long_figures;
 pub mod machine;
+pub mod memory;
 pub mod moves;
 pub mod multi;
 pub mod proto;

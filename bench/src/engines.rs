@@ -14982,7 +14982,13 @@ mod tests {
     fn each_forced_layout_is_the_default_but_for_the_layout() {
         let lines = |arm: &str| -> Vec<String> {
             let shape = shape_of(arm).unwrap_or_else(|| panic!("{arm} opens no shape"));
-            shape.split(", ").map(str::to_string).collect()
+            // The options, and then what the suite's own wrapper keeps, of
+            // which one says that the arm's reads are held to its form.
+            let (options, wrapper) = shape.split_once(" } | ").expect("options and wrapper");
+            assert!(wrapper.contains(" zpages "), "{wrapper}");
+            let wrapper = wrapper.replace(" zpages true", " zpages false");
+            let of = options.split(", ").chain([wrapper.as_str()]);
+            of.map(str::to_string).collect()
         };
         let base = lines("supdb");
         for (arm, moves) in [
