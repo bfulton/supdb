@@ -2447,6 +2447,20 @@ fn an_rmw_inside_anothers_closure_leaves_both_keys_held() {
                 .flush()
                 .unwrap_or_else(|e| panic!("{what}: {e}")))
             .unwrap());
+        // And one is refused from a closure of the other store's inside one
+        // of this store's.
+        assert!(a.put(b"outer", first).unwrap());
+        assert!(a
+            .rmw(b"outer", first, |_| {
+                assert!(o
+                    .rmw(b"k", b"cccc", |_| refused(
+                        db.flush().map(|_| true),
+                        "a flush from another store's closure"
+                    ))
+                    .unwrap());
+            })
+            .unwrap());
+        db.flush().unwrap();
         drop((o, beside));
         let _ = std::fs::remove_dir_all(&d2);
         assert_eq!(values(&db, b"outer"), vec![first.to_vec()], "{what}");
