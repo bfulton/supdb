@@ -1132,7 +1132,8 @@ pub(super) struct RetiringWal {
     pub(super) found: bool,
 }
 
-/// A merge that failed and may be made yet: its inputs, none planned
+/// A merge, or a promotion, that failed and may be made yet: its inputs,
+/// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
 /// failure that meets one of them (`Maint::merge_failed`). A flush, which
 /// is asked for the merge, waits for none.
@@ -1321,8 +1322,12 @@ pub(super) struct Maint {
     /// answered by the seal's landing that planned it
     /// (`landed_decisions`).
     pub(super) refused_due: Option<std::io::Error>,
+    /// The failure of a promotion that may be made yet
+    /// (`Maint::promotion_failed`), until a seal's landing or a flush
+    /// answers it, once. The first, where several failed since.
+    pub(super) promotion_due: Option<std::io::Error>,
     /// The inputs a merge refused as damaged, at its open or as it read
-    /// their values, with the
+    /// their values, or a promotion at its open, with the
     /// refusal's words (`InputDamage`): the failure is kept, the store's
     /// damage (`StoreChecks::keep`), and a merge planned over one of them
     /// answers it without reading the input again (`start_compact`).
