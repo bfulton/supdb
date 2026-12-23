@@ -3588,6 +3588,123 @@ fn given_ranges_cuts(name: &str, opts: &Options, last: bool) {
     }
 }
 
+/// A settle that merges range after range, each due by its deletes, cut
+/// before every step of the settle: whatever the cut, the store opens
+/// without the deleted keys and with the rest, and a settle of it then
+/// leaves no range due. Cuts are taken before the writes of its slots.
+#[test]
+fn every_step_of_a_settle_that_merges_what_deletes_made_due_holds_the_store() {
+    let plain = [("files", base()), ("one", one(base()))];
+    let coded = ciphered([("enc-files", base()), ("enc-one", one(base()))]);
+    for (arm, opts) in plain.into_iter().chain(coded) {
+        let opts = Options {
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(64 << 10),
+            // No range due by its count of pieces, and a merge a range.
+            l0_trigger: 64,
+            merge_bytes_cap: 1,
+            merge_parallel: 1,
+            merge_parallel_quiet: 0,
+            join_partitions: false,
+            ..opts
+        };
+        settled_cuts(&format!("dead-{arm}"), &opts);
+    }
+}
+
+fn settled_cuts(name: &str, opts: &Options) {
+    const N: usize = 400;
+    let key = |i: usize| format!("key-{i:05}").into_bytes();
+    let gone = |i: usize| i % 10 != 0;
+    let d = scratch(name);
+    let found = {
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for part in 0..2 {
+            for i in part * 200..(part + 1) * 200 {
+                db.append(&key(i), b"value");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (2, 0), "{name}: premise");
+        drop(db);
+        files_of(&d)
+    };
+    let s = cutfs::watch(&[&d]);
+    // Whether the deletes' commit returned before the cut, and the step the
+    // settle began at.
+    let run = |s: &cutfs::Session| -> (bool, usize) {
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        for i in (0..N).filter(|&i| gone(i)) {
+            db.delete(&key(i));
+        }
+        db.commit().unwrap();
+        let acked = !s.taken();
+        let merges = db.seal_waits().merges;
+        db.hold_merge_start(true);
+        db.seal().unwrap();
+        common::wait_for("a merge held at its start", || {
+            db.stats().merges_in_flight == 1
+        });
+        let at = s.steps();
+        db.hold_merge_start(false);
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (2, 0), "{name}: premise: no piece left");
+        let merged = db.seal_waits().merges - merges;
+        assert_eq!(merged, 2, "{name}: premise: a merge a range");
+        s.cut_now();
+        drop(db);
+        (acked, at as usize)
+    };
+    lay(&d, &found);
+    s.restore(Mode::Drop);
+    let before = s.steps();
+    let (_, settle) = run(&s);
+    let total = s.steps() - before;
+    assert!(total > 10, "{name}: {total} steps");
+    let settle = settle - before as usize;
+    let mut slots = 0;
+    for at in settle as u64..=total + 1 {
+        for mode in [Mode::Drop, Mode::Tear(at * 131)] {
+            s.restore(Mode::Drop);
+            lay(&d, &found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            let (acked, _) = run(&s);
+            let cut = s.cut_step();
+            s.restore(mode);
+            let what = format!("{name}: cut before step {at} ({cut:?}), {mode:?}");
+            if cut.is_some_and(|c| c.1.contains("manifest")) {
+                slots += 1;
+            }
+            let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let held = |db: &Db| -> Vec<usize> {
+                (0..N)
+                    .filter(|&i| !read_vec(db, &key(i)).is_empty())
+                    .collect()
+            };
+            let all: Vec<usize> = (0..N).collect();
+            let without: Vec<usize> = all.iter().copied().filter(|&i| !gone(i)).collect();
+            let got = held(&db);
+            assert!(
+                got == without || (!acked && got == all),
+                "{what}: {} keys, the deletes acknowledged {acked}",
+                got.len()
+            );
+            // What the log replayed sealed, as it was before the cut.
+            db.seal().unwrap_or_else(|e| panic!("{what}: {e}"));
+            db.settle().unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(held(&db), got, "{what}: after a settle");
+            assert_eq!(db.levels().1, 0, "{what}: a range still due");
+            drop(db);
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    eprintln!("{name}: {total} steps, the settle from {settle}, {slots} cuts at a slot");
+    assert!(slots > 0, "{name}: no cut before a slot of the settle's");
+}
+
 /// A store whose marker is of v0.1.0's layout has it written anew at its
 /// first open (`supdb.cipher`, by a temp name, a sync, a rename and a sync
 /// of the directory), after the open has decided the store is what it
