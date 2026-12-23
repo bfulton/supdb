@@ -458,15 +458,36 @@ fn a_link_refused_for_good_is_told_from_one_that_failed() {
         libc::ENOSYS,
         libc::EMLINK,
         libc::EXDEV,
+        // A policy of the system's over what a process may ask.
+        libc::EACCES,
     ];
-    let failed = [libc::ENOENT, libc::EACCES, libc::EIO, libc::ENOSPC];
+    let failed = [libc::ENOENT, libc::EEXIST, libc::EIO, libc::ENOSPC];
     for (codes, want) in [(&never[..], true), (&failed[..], false)] {
         for &c in codes {
             let e = std::io::Error::from_raw_os_error(c);
-            assert_eq!(takes_no_link(&e), want, "{e}");
+            assert_eq!(vault::takes_no_link(&e), want, "{e}");
         }
     }
-    assert!(!takes_no_link(&err("no system call's")));
+    assert!(!vault::takes_no_link(&err("no system call's")));
+}
+
+/// The copy a run's segment is made by where links are refused takes no
+/// name that stands, as a link takes none, and leaves nothing beside it.
+#[test]
+fn a_runs_copy_takes_no_name_that_stands() {
+    let d = std::env::temp_dir().join(format!("supdb-next-copy-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let run = d.join("direct-00000007.tmp");
+    std::fs::write(&run, b"the run").unwrap();
+    std::fs::write(d.join("seg"), b"another's").unwrap();
+    let e = Db::copy_run(&d, 7, &run, "seg").unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(std::fs::read(d.join("seg")).unwrap(), b"another's");
+    Db::copy_run(&d, 7, &run, "own").unwrap();
+    assert_eq!(std::fs::read(d.join("own")).unwrap(), b"the run");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "and the run's");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A store on a filesystem that takes no link: every range that a

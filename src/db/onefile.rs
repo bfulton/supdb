@@ -587,7 +587,8 @@ impl One {
             .open(&path)?;
         file.write_all_at(&One::head_page(), 0)?;
         file.set_len(HEAD)?;
-        file.sync_all()?;
+        file.sync_all()
+            .map_err(|e| super::vault::wanted(e, super::vault::SYNCS))?;
         Ok(One::over(dir, path, file, HEAD))
     }
 
@@ -734,7 +735,10 @@ impl One {
     /// The data file's blocks from `from` to `to` reserved and its length
     /// `to`: `fallocate` on Linux, which reserves and writes nothing, so a
     /// device with no room refuses here and not at a page's writeback; the
-    /// length alone elsewhere, and where the filesystem has no such call.
+    /// length alone elsewhere, and where the call is refused for any reason
+    /// but room or a device's failure: a filesystem or a filter of the
+    /// process's that has no such call says so in one of many ways, and a
+    /// store that took its writes is not refused for it.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
         if self.no_room.load(Ordering::Acquire) != 0 {
             return Err(Error::from_raw_os_error(libc::ENOSPC));
@@ -758,9 +762,9 @@ impl One {
                 return Ok(());
             }
             let e = Error::last_os_error();
-            if !matches!(
+            if matches!(
                 e.raw_os_error(),
-                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+                Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EIO | libc::EINTR)
             ) {
                 return Err(e);
             }
@@ -1545,9 +1549,9 @@ impl Using {
             memmap2::MmapOptions::new()
                 .offset(loc.base)
                 .len(len)
-                .map(&own)?
+                .map(&own)
         };
-        Ok((m, hold, loc.base))
+        Ok((super::vault::mapped(m)?, hold, loc.base))
     }
 }
 

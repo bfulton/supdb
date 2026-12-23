@@ -52,7 +52,8 @@ impl RunMap {
         // stays below `run_flushed`. Under a cipher the file is the run's
         // memory file, and `held` keeps the store's cache from giving its
         // pages back for as long as this maps them.
-        let map = unsafe { memmap2::MmapOptions::new().len(cap).map(file.as_os()?)? };
+        let map =
+            vault::mapped(unsafe { memmap2::MmapOptions::new().len(cap).map(file.as_os()?) })?;
         // Under a cipher the mapping reads the run's plaintext.
         held.keep_out_of_core(&map);
         Ok(RunMap { map, _held: held })
@@ -700,17 +701,28 @@ pub(super) const NOT_PUT_BACK: &str =
 /// synced where the creation made it. Under the kernel's key the
 /// directory's policy stays: the kernel sets one on an empty directory and
 /// takes none back. With no lock, nothing was decided under one and nothing
-/// of the store's was made but the directory. `e` is answered; a put back
-/// that fails is said beside it.
+/// of the store's was made but the directory and, where the lock itself was
+/// refused, its file, which stands in no creation's way and is not unlinked
+/// by a process that does not hold it. `e` is answered; a put back that
+/// fails is said beside it, but for a directory's sync where the slot had no
+/// name yet: what a power cut can bring back of the names removed is
+/// then an unfinished creation, which the next one takes.
 pub(super) fn put_back(
     dir: &Path,
     found: Found,
     lock: Option<StoreLock>,
     e: std::io::Error,
 ) -> std::io::Error {
+    let synced = |d: &Path, slot: bool| match vault::sync_dir(d) {
+        Err(b) if slot => Err(b),
+        _ => Ok(()),
+    };
+    let mut slot = false;
     let back = (|| -> Result<()> {
         if let Some(lock) = lock {
-            for n in vault::names(dir)? {
+            let names = vault::names(dir)?;
+            slot = names.iter().any(|n| n == MANIFEST_SLOTS[0]);
+            for n in names {
                 if n != StoreLock::NAME {
                     vault::remove_file(dir.join(&n))?;
                 }
@@ -718,12 +730,12 @@ pub(super) fn put_back(
             if !found.lock {
                 lock.give_back(dir)?;
             }
-            vault::sync_dir(dir)?;
+            synced(dir, slot)?;
         }
         if !found.dir && vault::names(dir)?.is_empty() {
             vault::remove_dir(dir)?;
             if let Some(parent) = dir.parent() {
-                vault::sync_dir(parent)?;
+                synced(parent, slot)?;
             }
         }
         Ok(())

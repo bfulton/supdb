@@ -229,7 +229,16 @@ impl Db {
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
         // any vault exists.
         #[allow(clippy::disallowed_methods)]
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            // A directory that is there and cannot be asked after is
+            // answered as something else in its place.
+            match vault::dir_exists(dir) {
+                Err(why) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    vault::wanted(why, "the attributes of its directory (statx)")
+                }
+                _ => e,
+            }
+        })?;
         // A store is created in a directory that is absent, empty, or holds
         // exactly what a creation a crash ended before its first slot
         // landed left (`dir_verdict`). Anything else -- a store of any form,
@@ -333,7 +342,7 @@ impl Db {
                     _ => Path::new("."),
                 };
                 match vault::sync_dir(above) {
-                    Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => return Err(e),
+                    Err(e) if !vault::not_here(&e) => return Err(e),
                     _ => {}
                 }
             }
@@ -426,8 +435,15 @@ impl Db {
                 let tmp = dir.join(CREATE_TEMP);
                 let f = vault::open_slot(&tmp)?;
                 f.plain().write_all_at(&out, 0)?;
-                f.sync_data()?;
+                f.sync_data().map_err(|e| vault::wanted(e, vault::SYNCS))?;
                 drop(f);
+                // Read back as every open of the store reads its files,
+                // through a shared mapping, before the store exists: one
+                // made where there is none to be had would take commits that
+                // no open could answer. The calls an open needs beside it
+                // the creation has made by here or makes below: the lock,
+                // the writes, the syncs of a file and of the directory.
+                crate::bytes::Bytes::read_at(&vault::map(&tmp)?, 0, &mut [0u8; 1])?;
                 vault::rename(&tmp, dir.join(MANIFEST_SLOTS[0]))?;
             }
             manifest_make_slots(dir, false, false)?;
@@ -574,6 +590,7 @@ impl Db {
                 finish_joining: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 form_joining: std::sync::atomic::AtomicBool::new(false),
+                no_links: Default::default(),
                 #[cfg(test)]
                 refuse_links: Default::default(),
                 #[cfg(test)]
@@ -1486,14 +1503,19 @@ impl Db {
         // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
         // open's descriptor says nothing of. Each log file and run temp
-        // name gets a guard, a new entry the sync after it covers, before
-        // the mark goes.
+        // name gets a guard, a new entry the sync after it covers -- or,
+        // where links are refused, its own entry made anew -- before the
+        // mark goes.
         if held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK) {
             for n in &listed {
                 let ours = (n.starts_with("wal-") && !n.ends_with(".aside"))
                     || (n.starts_with("direct-") && n.ends_with(".tmp"));
                 if ours {
-                    vault::guard(&dir.join(n))?;
+                    let file = dir.join(n);
+                    match vault::guard(&file)? {
+                        vault::Linked::Made => {}
+                        vault::Linked::NoLinks(_) => vault::renew_entry(&file)?,
+                    }
                 }
             }
             vault::sync_dir(dir)?;
@@ -2571,6 +2593,7 @@ impl Db {
             finish_joining: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             form_joining: std::sync::atomic::AtomicBool::new(false),
+            no_links: Default::default(),
             #[cfg(test)]
             refuse_links: Default::default(),
             #[cfg(test)]
