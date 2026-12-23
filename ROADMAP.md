@@ -540,10 +540,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The paged log's walk at the plain walk's count.** An open spends some 32
   instructions a record on finding which frame lies whole in its page. Done
   when the walk is within five a record of an unpaged log's.
-- **A form file built before its segment has an envelope.** Such a form file
-  stays a memory file the cache cannot give back until the store closes. Never
-  seen, and not tested. Done when a test holds a segment's persist past its
-  form file's build and the form file gets its envelope.
 - **The ordered indexes' tops read again before a publish, priced under a
   cipher.** `Maint::tops_before_publish` reads them up to ten times a landing.
   Done when a count says what that costs, and they are kept, read once or taken
