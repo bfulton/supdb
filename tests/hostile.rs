@@ -824,11 +824,25 @@ fn a_value_past_4_gib_is_refused_at_every_write() {
 /// reservation took, at an offset whose slot was never published: a
 /// panic, in either build. Each value reads back whole, live, after a
 /// flush and after a reopen, beside the short ones either side of it.
+/// The reopened store reads its key sections whole or by the piece, as its
+/// check of them says (`KeyCheck`): a record past any window is no absent
+/// key.
 #[test]
 fn a_value_past_what_a_run_names_is_taken_whole() {
+    for check in [
+        supdb::KeyCheck::AtOpen,
+        supdb::KeyCheck::AtFirstRead,
+        supdb::KeyCheck::Never,
+    ] {
+        long_values_read_whole(check);
+    }
+}
+
+fn long_values_read_whole(key_check: supdb::KeyCheck) {
     let dir = common::scratch("direct-long");
     let opts = supdb::Options {
         inline_bytes: 32 << 20,
+        key_check,
         ..common::options()
     };
     let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();

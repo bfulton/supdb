@@ -306,6 +306,49 @@ fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
     );
 }
 
+/// A value past 16 MiB held inline reads whole under a cipher, appended and
+/// put: live, after a flush, and after the open that finds it, with the
+/// short values beside it.
+#[test]
+fn a_long_inline_value_appended_or_put_reads_whole_under_a_cipher() {
+    let dir = common::scratch_name("long-inline");
+    let o = Options {
+        inline_bytes: 32 << 20,
+        ..under(1)
+    };
+    let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    db.append(b"a", b"short");
+    db.append(b"b", &long);
+    db.append(b"b", b"second");
+    db.commit().unwrap();
+    db.put(b"c", &long);
+    db.put(b"d", b"behind");
+    db.commit().unwrap();
+    let check = |db: &Db, what: &str| {
+        for (key, want) in [
+            (b"a", &[&b"short"[..]][..]),
+            (b"b", &[&long[..], b"second"]),
+            (b"c", &[&long[..]]),
+            (b"d", &[&b"behind"[..]]),
+        ] {
+            let mut got = Vec::new();
+            let n = db.read_all(key, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+            assert_eq!(n, want.len() as u64, "{what}: {key:?}");
+            assert!(got == want, "{what}: {key:?} as written");
+            assert_eq!(db.count(key).unwrap(), n, "{what}: {key:?}");
+        }
+    };
+    check(&db, "live");
+    db.flush().unwrap();
+    check(&db, "flushed");
+    db.close().unwrap();
+    let db = Db::open(&dir, o).unwrap();
+    check(&db, "reopened");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A value inline in a record of 40 MiB reads whole under a cipher, where
 /// every key section is read by the piece: out of a level-0 piece that lies
 /// over a partition holding the key's old value, through a scan, a crash and
