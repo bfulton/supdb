@@ -4408,27 +4408,28 @@ mod tests {
     /// begins with a page: its pages are found by address, which is what
     /// the kernel refuses an ask over. Not under qemu-user, as the test
     /// above.
-    #[cfg(not(supdb_emulated))]
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
     #[test]
     fn an_envelope_that_begins_inside_a_page_is_asked_about_by_its_pages() {
         let dir = scratch("inside-a-page");
         let bytes = plain(4 * 1024 * 1024, 3);
         let path = dir.join("e");
         envelope(&path, &bytes, 9);
-        // The envelope at byte 512 of a file, written a page at a time so
-        // that a drop of a range takes the range.
+        // The envelope past the file's third mebibyte and 512 bytes in,
+        // written a page at a time so that a drop of a range takes the range.
+        const AT: usize = (3 << 20) + 512;
         let alone = std::fs::read(&path).unwrap();
-        let whole = [&[0u8; 512][..], &alone].concat();
+        let whole = [&[0u8; AT][..], &alone].concat();
         let mut f = File::create(&path).unwrap();
         whole.chunks(4096).for_each(|c| f.write_all(c).unwrap());
         f.sync_all().unwrap();
         let back = || {
             let mut o = memmap2::MmapOptions::new();
             // SAFETY: the test's own file, written once above.
-            let map = unsafe { o.offset(512).map(&File::open(&path).unwrap()) }.unwrap();
+            let map = unsafe { o.offset(AT as u64).map(&File::open(&path).unwrap()) }.unwrap();
             assert_ne!(map.as_ptr() as usize % page_size(), 0, "the premise");
             let aead = secret_aead(|| Toy(9)).unwrap();
-            Back::over(map, &path, 512, None, aead, &[]).unwrap()
+            Back::over(map, &path, AT as u64, None, aead, &[]).unwrap()
         };
         let pager = Pager::new(u64::MAX);
         let p = Paged::sparse(&pager, back(), "test").unwrap();

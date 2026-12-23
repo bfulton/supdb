@@ -968,7 +968,10 @@ pub(crate) fn pages_of(at: std::ops::Range<usize>) -> std::ops::Range<usize> {
 
 /// The system pages wholly inside the addresses `at`, empty where none is
 /// (`pages_of`).
-#[cfg(not(target_family = "wasm"))]
+#[cfg(any(
+    target_os = "linux",
+    all(feature = "cipher", not(target_family = "wasm"))
+))]
 pub(crate) fn pages_inside(at: std::ops::Range<usize>) -> std::ops::Range<usize> {
     let page = os_page_size();
     let from = at.start.next_multiple_of(page);
