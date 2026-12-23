@@ -1296,6 +1296,8 @@ pub(super) struct Shared {
     pub(super) drop_reasons: [AtomicU64; 16],
     pub(super) rebase_refusals: [AtomicU64; 16],
     pub(super) abandons_pinned: AtomicU64,
+    /// The asks `Db::unscanned_look` made.
+    pub(super) abandons_unscanned: AtomicU64,
     /// `Options::scan_forms_off_unreused`: the times a handle gave its
     /// forms up and took them back, and the scans it made without them.
     pub(super) forms_off_entries: AtomicU64,
@@ -1326,6 +1328,11 @@ pub(super) struct Shared {
     /// trim; and the trims made. Only the trim thread reads the floor and
     /// writes the counts.
     pub(super) trim_wanted: std::sync::atomic::AtomicBool,
+    /// The bytes of forms the writer gave up (`Reader::give_up_blocks`) whose
+    /// look is not asked yet: the retire list holds their published copies
+    /// until every read that could be walking one has ended, so it is asked
+    /// once the list has emptied (`Shared::trim_swept`).
+    pub(super) trim_waiting: AtomicUsize,
     pub(super) trim_thread: std::sync::OnceLock<std::thread::Thread>,
     /// The trim thread in flight, where whoever starts it puts it: the
     /// writer at the open of a store that fits its forms from the start,
@@ -2232,6 +2239,26 @@ impl Shared {
     pub(super) fn outran(&self) -> bool {
         let at = self.outran_at.load(AtomicOrdering::Acquire);
         at != u64::MAX && at == self.scans_all()
+    }
+
+    /// The trim thread asked for a look at what the allocator holds free
+    /// (`Options::forms_trim_bytes`).
+    pub(super) fn ask_trim(&self) {
+        self.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = self.trim_thread.get() {
+            t.unpark();
+        }
+    }
+
+    /// The look for forms given up (`Reader::give_up_blocks`), asked where
+    /// nothing waits in the list that held their published copies.
+    pub(super) fn trim_swept(&self) {
+        if self.trim_waiting.load(AtomicOrdering::Relaxed) > 0
+            && self.retired_forms.len() == 0
+            && self.trim_waiting.swap(0, AtomicOrdering::Relaxed) > 0
+        {
+            self.ask_trim();
+        }
     }
 
     /// `path` noted retired, before it is unlinked or renamed: a durable

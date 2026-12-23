@@ -1694,6 +1694,7 @@ impl Shared {
         if end != QuietEnd::Nothing {
             IdleCounts::add(&self.idle.quiet_sweeps);
         }
+        self.trim_swept();
         end
     }
 }

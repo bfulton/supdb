@@ -479,9 +479,28 @@ impl Reader {
             return;
         }
         self.fs().freed.set(0);
-        self.shared.trim_wanted.store(true, AtomicOrdering::Release);
-        if let Some(t) = self.shared.trim_thread.get() {
-            t.unpark();
+        self.shared.ask_trim();
+    }
+
+    /// The writer's forms dropped until a scan takes them back, and their
+    /// memory given to the system: nothing builds into it meanwhile,
+    /// whether or not the store reads as short (`Reader::fits_short`),
+    /// which counts what the forms held as memory the records cannot have.
+    /// Asked once the published copies are free, which is when the reads
+    /// that could be walking one have ended (`Shared::trim_swept`): a trim
+    /// at the drop ran before the frees and nothing asked again, and a
+    /// cache of 350 MB given up under 1 GiB stayed with the allocator while
+    /// the records were read from the device.
+    pub(super) fn give_up_blocks(&self, why: usize) {
+        let bytes = self.fs().cache_bytes.get();
+        self.drop_blocks_for(why);
+        let stride = self.opts.forms_trim_bytes;
+        if stride > 0 && bytes >= stride {
+            start_trimmer(&self.shared, &self.opts);
+            self.shared
+                .trim_waiting
+                .fetch_add(bytes, AtomicOrdering::Relaxed);
+            self.shared.trim_swept();
         }
     }
 
@@ -772,7 +791,7 @@ impl Reader {
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
-        self.drop_blocks_for(7);
+        self.give_up_blocks(7);
         self.shared
             .upkeep_lives
             .store(u64::MAX, AtomicOrdering::Relaxed);
@@ -1274,6 +1293,7 @@ impl Reader {
         self.sweep_retired_snaps();
         self.sweep_retired_z();
         if self.shared.retired_forms.len() == 0 {
+            self.shared.trim_swept();
             return;
         }
         self.shared.readers.bump();
@@ -1282,6 +1302,7 @@ impl Reader {
         self.shared
             .retired_forms
             .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.trim_swept();
     }
 
     /// The sweep at the end of an operation (`Options::forms_fit_sweep`):
@@ -1508,7 +1529,7 @@ impl Reader {
     /// publish keeps tables for it.
     pub(super) fn forms_off_enter(&self) {
         self.stop_ahead();
-        self.forms_drop_all();
+        self.forms_drop_all(true);
         self.fs().forms_off.set(true);
         self.forms_off_now.set(true);
         self.shared
@@ -1535,7 +1556,7 @@ impl Reader {
     /// read, dropped with everything else, so the block path builds its
     /// own from the memtables as they stand.
     pub(super) fn forms_off_leave(&self) {
-        self.forms_drop_all();
+        self.forms_drop_all(false);
         self.fs().forms_off.set(false);
         self.forms_off_now.set(false);
         self.shared
@@ -1552,11 +1573,16 @@ impl Reader {
     /// build: a block the writer holds no form for has none published as
     /// the block, since the writer's next write into it would leave the
     /// published one standing short of the write.
-    pub(super) fn forms_drop_all(&self) {
+    /// Given up (`up`), their memory goes back to the system.
+    pub(super) fn forms_drop_all(&self, up: bool) {
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
-        self.drop_blocks_for(8);
+        if up {
+            self.give_up_blocks(8);
+        } else {
+            self.drop_blocks_for(8);
+        }
         if self.slot.is_none() {
             self.shared
                 .upkeep_lives

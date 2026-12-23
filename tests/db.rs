@@ -1219,6 +1219,133 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
     assert!(db.stats().upkeep_abandons >= 1);
 }
 
+/// Forms nobody scans stand down: once a point read has come since the
+/// last scan and the writer has waited for the filing longer than building
+/// every form again takes, the thread gives them up, the writer waits for
+/// it no more, and nothing is filed until a scan, which takes them back and
+/// reads every write. Each of the rule's terms alone keeps them: the wait
+/// with no read, as a burst's before its scans; the wait with a scan after
+/// it; and a read with a wait short of the building.
+#[test]
+fn forms_nobody_scans_stand_down_until_a_scan() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Case {
+        Handle,
+        Writer,
+        NoRead,
+        Scanned,
+        Short,
+    }
+    for case in [
+        Case::Handle,
+        Case::Writer,
+        Case::NoRead,
+        Case::Scanned,
+        Case::Short,
+    ] {
+        let d = scratch(&format!("unscanned-{case:?}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: supdb::Upkeep::Background(1),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+        let mut model = Model::new();
+        let keys = 20_000u32;
+        let key = |i: u32| format!("k{i:08}").into_bytes();
+        for i in 0..keys {
+            db.put(&key(i), b"a");
+            model.insert(key(i), b"a".to_vec());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(db.levels().0 > 0, "partitions for the forms to hang on");
+        let r = db.reader().unwrap();
+        let whole = |r: &Reader| {
+            let mut m = Model::new();
+            r.scan(
+                b"",
+                usize::MAX,
+                kv(&mut |k, v| {
+                    m.insert(k.to_vec(), v.to_vec());
+                }),
+            )
+            .unwrap();
+            m
+        };
+        assert!(whole(&db) == model);
+        // The commit after a scan starts the count, and the forms stand.
+        let write = |db: &mut Db, model: &mut Model, i: u32, v: &[u8]| {
+            db.put(&key(i % keys), v);
+            model.insert(key(i % keys), v.to_vec());
+            db.commit().unwrap();
+        };
+        write(&mut db, &mut model, 1, b"b");
+        db.settle().unwrap();
+        assert!(db.block_cache_bytes() > 0, "{case:?}: forms are kept");
+        let built = u64::from(keys).div_ceil(64) * 4_000;
+        // An hour's wait passes any share of the writer's time; a wait short
+        // of the building does not reach the rule's first term.
+        db.add_upkeep_wait(if case == Case::Short {
+            built / 2
+        } else {
+            3_600_000_000_000
+        });
+        match case {
+            Case::Handle | Case::Short => {
+                assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+            }
+            Case::Writer => {
+                assert_eq!(db.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+            }
+            Case::NoRead => {}
+            Case::Scanned => {
+                assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+                assert_eq!(r.scan(&key(7), 5, kv(&mut |_, _| {})).unwrap(), 5);
+            }
+        }
+        let gave0 = db.stats().upkeep_abandons;
+        write(&mut db, &mut model, 2, b"c");
+        db.settle().unwrap();
+        let down = matches!(case, Case::Handle | Case::Writer);
+        assert_eq!(
+            db.stats().upkeep_abandons_unscanned,
+            u64::from(down),
+            "{case:?}: the asks"
+        );
+        assert_eq!(db.stats().upkeep_abandons - gave0, u64::from(down));
+        assert_eq!(db.upkeep_outran(), down, "{case:?}");
+        if down {
+            assert_eq!(db.block_cache_bytes(), 0, "{case:?}: the forms are gone");
+            // Down, a commit files nothing and is asked nothing more.
+            let far = db.settle_refusals()[1];
+            for i in 0..50 {
+                write(&mut db, &mut model, i * 31, b"d");
+            }
+            db.settle().unwrap();
+            assert!(db.settle_refusals()[1] > far, "{case:?}: refused as far");
+            assert_eq!(db.block_cache_bytes(), 0, "{case:?}: nothing filed");
+            assert_eq!(db.stats().upkeep_abandons_unscanned, 1);
+        }
+        assert!(whole(&r) == model, "{case:?}: a handle's scan");
+        assert!(whole(&db) == model, "{case:?}: the writer's scan");
+        assert!(!db.upkeep_outran(), "{case:?}: a scan brings them back");
+        for i in 0..50 {
+            write(&mut db, &mut model, i * 37, b"e");
+        }
+        db.settle().unwrap();
+        assert!(db.block_cache_bytes() > 0, "{case:?}: kept again");
+        assert!(whole(&r) == model && whole(&db) == model, "{case:?}: after");
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// And the pass's own pin asks: a pass held pinned while a table the writer
 /// froze lands holds that table, and nobody else does, so with one table's
 /// worth allowed the pass gives its forms up as it goes on, though its look
@@ -9437,6 +9564,68 @@ fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
         (0, 0),
         "not kept to fit, nothing asks"
     );
+}
+
+/// Forms given up while a read may be walking their published copies are
+/// free only once that read has ended, and the trim is asked for then: with
+/// a snapshot held across the giving up nothing is asked, the bytes counted
+/// as waiting, and the sweep after its release asks. Asked at the giving up,
+/// the trim looks at memory not free yet, and nothing asks again.
+#[test]
+fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let _trims = trim_lock();
+    let d = scratch("trim-after-pin");
+    let mut db = Db::create(
+        &d,
+        Options {
+            upkeep: supdb::Upkeep::Background(1),
+            // Not kept to fit, and a store that is not short: the giving up
+            // alone asks.
+            forms_trim_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: u32| format!("k{i:08}").into_bytes();
+    for i in 0..20_000 {
+        db.put(&key(i), b"a");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // A handle's forms are published at the commit after the scan.
+    let held = db.reader().unwrap();
+    let mut n = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, 20_000);
+    db.put(&key(1), b"b");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    assert!(db.block_cache_bytes() > 0, "forms are kept");
+    held.snapshot();
+    let begun = db.forms_trims_begun();
+    db.add_upkeep_wait(3_600_000_000_000);
+    assert_eq!(db.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+    db.put(&key(2), b"c");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    assert!(db.upkeep_outran(), "the forms were given up");
+    assert_eq!(db.block_cache_bytes(), 0);
+    assert!(
+        db.forms_waiting_trim() > 0,
+        "the snapshot's pin holds the published copies"
+    );
+    held.release();
+    db.put(&key(3), b"d");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    wait_past("the trim the freed forms asked for", begun, || {
+        db.forms_trims_begun()
+    });
+    assert_eq!(db.forms_waiting_trim(), 0, "asked once");
 }
 
 /// A trim in progress holds nothing of the segment work: the trim is a

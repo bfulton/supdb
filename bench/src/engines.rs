@@ -6708,6 +6708,10 @@ impl Engine for Supdb {
             // the ones its own pin decided.
             ("upkeep_abandons", st.upkeep_abandons as f64),
             ("upkeep_abandons_pinned", st.upkeep_abandons_pinned as f64),
+            (
+                "upkeep_abandons_unscanned",
+                st.upkeep_abandons_unscanned as f64,
+            ),
             ("settle_apply_abandons", st.settle_apply_abandons as f64),
             // The times the cache's own budget bound
             // (`Options::scan_cache_auto`).

@@ -1301,6 +1301,7 @@ pub struct Db {
     pub(super) since_point: u64,
     pub(super) upkeep_life: u64,
     pub(super) upkeep_since_scan: u64,
+    pub(super) unscanned: Unscanned,
     /// The runs of commits between scans.
     pub(super) pace_runs: PaceRuns,
     /// The pre-writes the log's closed files made and the writer's time on

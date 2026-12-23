@@ -5242,9 +5242,11 @@ fn one_pass(
                 };
                 let d = |n: &str| of(&k1, n) - of(&k0, n);
                 eprintln!(
-                    "besideforms {arm} abandons {:.0} settle_off {:.0} settle_far {:.0} \
+                    "besideforms {arm} abandons {:.0} unscanned {:.0} trims {:.0} settle_off {:.0} settle_far {:.0} \
                      settle_noroom {:.0} settle_notdue {:.0} | majflt up {} maint {} main {}",
                     d("upkeep_abandons"),
+                    d("upkeep_abandons_unscanned"),
+                    d("forms_trims"),
                     d("settle_off"),
                     d("settle_far"),
                     d("settle_noroom"),

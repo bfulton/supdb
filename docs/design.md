@@ -496,7 +496,10 @@ The threads of a store:
   on a thread of its own, and writes manifests;
 - the **upkeep thread**, which keeps the block cache current. That work is
   the writer's, lent: one atomic word says who holds it, and the writer
-  never takes a lock the upkeep thread holds;
+  never takes a lock the upkeep thread holds. Forms stand down
+  where reads come and none is a scan: once the writer has waited for the
+  thread longer than building them again would take, they are given up,
+  their memory goes back to the system, and the next scan takes them back;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is
   written;
