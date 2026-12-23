@@ -528,7 +528,7 @@ leaves a state the open understands.
 - **A merge** starts only over inputs that a manifest on the device names,
   and its inputs are retired once a manifest names its outputs.
 
-An open takes the lock, takes the newest valid slot, and checks the format
+An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses and leaves every
 file as found. Then it removes what the manifest does not name, and replays
@@ -537,11 +537,11 @@ sequence. Under `SyncPolicy::Always` it makes what it replayed durable
 before it returns.
 
 A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which it is not known what the device holds. A
-failure of that kind is kept, never retried. Linux reports a writeback error
+failed is a sync, after which it is not known what the device holds. Such
+a failure is kept, never retried. Linux reports a writeback error
 once and marks the pages clean, so a second sync would answer `Ok` over
 bytes the device never took. A failed sync, a seal that fails, and a write
-that cannot be put back are all kept (`Db::lost`): no manifest is written
+that cannot be put back are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
 first failure until the store is reopened. Reads go on.
 
