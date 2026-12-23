@@ -7430,6 +7430,9 @@ impl Engine for Supdb {
             w.joins + w.merges
         })
     }
+    /// `formless_reads` and `formless_scans` are what the gate sent to the
+    /// form files and a partition had none for. What the gate serves raw the
+    /// engine counts nowhere: it is the operations less the forms' own.
     fn marks(&self) -> Vec<(&'static str, u64)> {
         let Some(db) = self.db.as_ref() else {
             return Vec::new();
@@ -7443,10 +7446,10 @@ impl Engine for Supdb {
             ("to_compact", z.sel_installs),
             ("to_raw", z.sel_exit_e1 + z.sel_exit_e2 + z.sel_exit_e3),
             ("form_reads", z.reads),
-            ("raw_reads", z.rawserves + z.fallbacks),
+            ("formless_reads", z.rawserves + z.fallbacks),
             ("stride_reads", z.stride_reads),
             ("form_scans", z.scans),
-            ("raw_scans", z.raw_scans),
+            ("formless_scans", z.raw_scans),
         ]
     }
     fn standing(&self) -> Vec<(&'static str, u64)> {
