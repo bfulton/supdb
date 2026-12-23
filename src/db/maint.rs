@@ -3061,11 +3061,7 @@ impl Maint {
                         };
                         renames.push((si, (bounds[j].clone(), hi)));
                     }
-                    if self.promote(renames)? {
-                        let counts = &self.shared.seal_counts;
-                        SealCounts::add(&counts.promoted, pieces.len() as u64);
-                        SealCounts::add(&counts.promoted_open, open_cut);
-                    } else {
+                    if !self.promote(renames, (pieces.len() as u64, open_cut))? {
                         rest.push(f);
                     }
                 }
@@ -3168,20 +3164,25 @@ impl Maint {
             };
             renames.push((si, (lo, hi)));
         }
-        self.promote(renames)
+        self.promote(renames, (0, 0))
     }
 
     /// The promotion that gives each of `renames`' segments its new fence,
     /// and whether it was made: not where a name refuses it
     /// (`promotion_names`), nor where it failed and was put back
-    /// (`promotion_failed`). An error is one that is kept.
-    pub(super) fn promote(&mut self, renames: Vec<(usize, Fence)>) -> Result<bool> {
+    /// (`promotion_failed`). An error is one that is kept. `counted` is
+    /// the pieces to count promoted, and those of them cut open-ended.
+    pub(super) fn promote(
+        &mut self,
+        renames: Vec<(usize, Fence)>,
+        counted: (u64, u64),
+    ) -> Result<bool> {
         let inputs: Vec<String> = renames
             .iter()
             .map(|&(si, _)| self.segs()[si].name.clone())
             .collect();
         match self.promotion_names(renames) {
-            Ok(Some(named)) => self.apply_promotion(inputs, named),
+            Ok(Some(named)) => self.apply_promotion(inputs, named, counted),
             Ok(None) => Ok(false),
             Err(e) => self.promotion_failed(inputs, e).map(|()| false),
         }
@@ -3207,6 +3208,7 @@ impl Maint {
         &mut self,
         inputs: Vec<String>,
         named: Vec<(usize, String, String)>,
+        counted: (u64, u64),
     ) -> Result<bool> {
         let mut linked = 0;
         let segs = match self.link_promoted(&named, &mut linked) {
@@ -3216,6 +3218,11 @@ impl Maint {
                 return self.promotion_failed(inputs, e).map(|()| false);
             }
         };
+        // Past the last step that can refuse it, and before a reader can
+        // see it: whoever finds the partitions finds them counted.
+        let counts = &self.shared.seal_counts;
+        SealCounts::add(&counts.promoted, counted.0);
+        SealCounts::add(&counts.promoted_open, counted.1);
         self.publish_segs(segs);
         self.publish()?;
         for (_, old, _) in named {

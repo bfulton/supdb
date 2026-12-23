@@ -6977,21 +6977,19 @@ fn a_flush_merges_out_a_partition_holding_no_value_whose_piece_a_landing_promote
         db.commit().unwrap();
         db.seal().unwrap();
         wait_for_with(
-            // The promotion is counted once its manifest is written, after
-            // the partitions it makes are read.
-            || !db.in_flight().0 && db.levels() == (3, 0) && db.promotions().0 == 1,
+            || !db.in_flight().0 && db.levels() == (3, 0),
             || {
                 format!(
-                    "{name}: the seal's piece promoted at its landing: {:?} {:?} {:?}",
+                    "{name}: the seal's piece promoted at its landing: {:?} {:?}",
                     db.in_flight(),
-                    db.levels(),
-                    db.promotions()
+                    db.levels()
                 )
             },
         );
-        assert!(
-            !db.in_flight().1,
-            "{name}: premise: no merge begun of the partition under it"
+        assert_eq!(
+            (db.promotions().0, db.in_flight().1),
+            (1, false),
+            "{name}: premise: the piece promoted, and no merge begun of the partition under it"
         );
         db.flush().unwrap();
         m.flushed();
