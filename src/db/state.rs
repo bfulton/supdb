@@ -749,7 +749,7 @@ pub(super) struct Shared {
     #[cfg(test)]
     pub(super) fail_finish_spawn: std::sync::atomic::AtomicBool,
     /// A test's: which of the store's next threads the system refuses, a
-    /// bit each (`REFUSE_SEAL`, `REFUSE_MERGE`, `REFUSE_AHEAD`), taken by
+    /// bit each (`REFUSE_SEAL` and those after it), taken by
     /// the spawn it refuses (`Shared::store_thread`).
     #[cfg(test)]
     pub(super) refuse_threads: std::sync::atomic::AtomicU8,
@@ -2174,6 +2174,15 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 pub(super) const PANIC_PASS: u8 = 1;
 #[cfg(test)]
 pub(super) const PANIC_SETTLE: u8 = 2;
+/// The segment work's own thread, made as the store is (`Db::go_away`):
+/// asked for ahead of the store by `REFUSE_AT_MAKING`.
+pub(super) const REFUSE_MAINT: u8 = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// The threads refused to the stores this thread makes from here on.
+    pub(super) static REFUSE_AT_MAKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub(super) const PANIC_AHEAD: u8 = 4;
 

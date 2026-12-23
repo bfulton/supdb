@@ -546,7 +546,7 @@ impl Db {
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
-                refuse_threads: std::sync::atomic::AtomicU8::new(0),
+                refuse_threads: std::sync::atomic::AtomicU8::new(REFUSE_AT_MAKING.get()),
                 #[cfg(test)]
                 panics: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(test)]
@@ -2523,7 +2523,7 @@ impl Db {
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            refuse_threads: std::sync::atomic::AtomicU8::new(0),
+            refuse_threads: std::sync::atomic::AtomicU8::new(REFUSE_AT_MAKING.get()),
             #[cfg(test)]
             panics: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]

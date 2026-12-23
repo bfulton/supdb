@@ -336,3 +336,49 @@ fn a_seal_past_a_table_with_no_seal_is_refused() {
         }
     }
 }
+
+/// A creation starts the segment work's thread last, the store made and its
+/// first slots synced: refused there, it puts back all it made and answers,
+/// and the next creation takes the directory. So an open, which leaves the
+/// store it found.
+#[test]
+fn a_store_whose_segment_works_thread_is_refused_is_not_made_or_opened() {
+    let refused = |f: &dyn Fn() -> crate::Result<Db>| {
+        REFUSE_AT_MAKING.set(REFUSE_MAINT);
+        let r = f();
+        REFUSE_AT_MAKING.set(0);
+        r.err().expect("refused")
+    };
+    let names = |d: &Path| {
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    for one_file in [false, true] {
+        let d = scratch(&format!("making-{one_file}"));
+        std::fs::create_dir(&d).unwrap();
+        let opts = Options {
+            publish_in_background: true,
+            one_file,
+            ..Options::default()
+        };
+        refused(&|| Db::create(&d, opts.clone()));
+        assert_eq!(
+            names(&d),
+            [""; 0],
+            "one file {one_file}: left by the creation"
+        );
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        db.close().unwrap();
+        refused(&|| Db::open(&d, opts.clone()));
+        let db = Db::open(&d, opts).unwrap();
+        assert_eq!(values(&db, b"k"), [b"v".to_vec()], "one file {one_file}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -767,7 +767,7 @@ impl Db {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = self.shared.clone();
-        let builder = std::thread::Builder::new().name("supdb-maint".into());
+        let builder = shared.store_thread("supdb-maint", REFUSE_MAINT);
         let handle = self.shared.life.thread(builder, move || {
             // A panic here leaves nothing to land a seal or write a
             // manifest for the rest of the open, which is the seal
