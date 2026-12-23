@@ -376,8 +376,8 @@ scan_at_probe::scans
 +land: supdb::db::Maint::maybe_compact_at 0.004
 +land: supdb::db::Maint::promote_ranges 0.0029
 +land: supdb::db::Maint::retire_segs 0.014
-+land: supdb::db::Maint::start_compact 0.0078
-+land: supdb::db::Reader::merge_due_in 0.0064
++land: supdb::db::Maint::start_compact 0.0071
++land: supdb::db::Reader::merge_due_in 0.0019
 +land: supdb::db::State::aligned_run 0.004
 +land: supdb::db::State::carry_published 0.0019
 +land: supdb::db::fences_met 0.0092
