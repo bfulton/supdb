@@ -149,17 +149,25 @@ fn a_key_created_after_the_empty_key_is_in_the_form_a_builder_installs() {
             db.append(&key(i), b"over");
         }
         db.commit().unwrap();
-        let [_, _, started, _, installed, ..] = db.forms_events();
-        // Held, or a builder quicker than the scan has its forms installed
-        // by the scan that started it, before the writes they are to miss.
+        let (started, installed) = (db.forms_events()[2], db.forms_events()[4]);
+        // Held with its forms in hand while the scan that starts it runs: a
+        // builder that ends first has them installed by that scan, before
+        // the writes they are to be installed over.
         db.hold_ahead(true);
         db.scan(&key(0), 1, kv(&mut |_, _| ())).unwrap();
-        let after = db.forms_events();
-        assert_eq!(after[2], started + 1, "premise: the scan started a builder");
-        assert_eq!(after[4], installed, "premise: with no form installed yet");
-        db.hold_ahead(false);
+        assert_eq!(
+            db.forms_events()[2],
+            started + 1,
+            "premise: the scan started a builder"
+        );
         // The builder done, its forms sent and not installed.
+        db.hold_ahead(false);
         db.settle().unwrap();
+        assert_eq!(
+            db.forms_events()[4],
+            installed,
+            "premise: no form installed before the writes"
+        );
         db.append(b"", b"e");
         db.append(fresh, b"created");
         if again {

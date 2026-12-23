@@ -2243,17 +2243,7 @@ impl Db {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 4, on);
     }
 
-    /// A test's: while `on`, the builder ahead waits before its first
-    /// block, so the scan that started it ends with none of its forms sent.
-    /// Whatever stops or joins the builder waits for the hold's end.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn hold_ahead(&self, on: bool) {
-        Db::set_hold_bit(&self.shared.upkeep_hold_at, 8, on);
-    }
-
-    /// Whether the upkeep thread, or a builder ahead, is waiting at a hold:
-    /// for a test.
+    /// Whether the upkeep thread is waiting at a hold: for a test.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn upkeep_holding(&self) -> bool {
