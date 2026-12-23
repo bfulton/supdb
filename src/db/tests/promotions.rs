@@ -448,3 +448,131 @@ fn a_first_promotion_that_fails_refuses_no_commit_after_a_scan() {
         }
     }
 }
+
+/// Which refusals of a link say none will be taken.
+#[test]
+fn a_link_refused_for_good_is_told_from_one_that_failed() {
+    let never = [
+        libc::EPERM,
+        libc::EOPNOTSUPP,
+        libc::ENOSYS,
+        libc::EMLINK,
+        libc::EXDEV,
+    ];
+    let failed = [libc::ENOENT, libc::EACCES, libc::EIO, libc::ENOSPC];
+    for (codes, want) in [(&never[..], true), (&failed[..], false)] {
+        for &c in codes {
+            let e = std::io::Error::from_raw_os_error(c);
+            assert_eq!(vault::takes_no_link(&e), want, "{e}");
+        }
+    }
+    assert!(!vault::takes_no_link(&err("no system call's")));
+}
+
+/// A store on a filesystem that takes no link: every range that a
+/// promotion would have made partitions of is merged, by the plans and by
+/// a flush, no call answers the refusal, and a plan asks for one link.
+#[test]
+fn a_store_whose_links_are_refused_merges_what_it_would_promote() {
+    for background in [false, true] {
+        let what = format!("background {background}");
+        let d = std::env::temp_dir().join(format!(
+            "supdb-next-promote-nolinks-{background}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        let o = Options {
+            publish_in_background: background,
+            direct_ingest: false,
+            partition_bytes: Some(16 << 10),
+            l0_trigger: 4,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        let sh = db.shared.clone();
+        sh.refuse_links
+            .0
+            .store(libc::EPERM, AtomicOrdering::Release);
+        let asked = || sh.refuse_links.1.load(AtomicOrdering::Acquire);
+        let none = Vec::<String>::new();
+        let mut model = Model::new();
+        let all: Vec<u32> = (0..6000).collect();
+        // The first partitions, which a store of one piece would promote.
+        assert_eq!(round(&mut db, &mut model, &all[..200], "first"), none);
+        db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(asked() > 0, "premise, {what}");
+        assert_eq!(db.levels(), (1, 0), "{what}");
+        assert_eq!(round(&mut db, &mut model, &all[200..], "first"), none);
+        db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+        let parts = db.levels().0;
+        assert!(parts >= 4 && db.levels().1 == 0, "{what}: {parts}");
+
+        // Pieces past the last partition's end, which the landings would
+        // promote: the plans merge them.
+        let before = asked();
+        for r in 0..12 {
+            let keys: Vec<u32> = (6000 + r * 100..6100 + r * 100).collect();
+            assert_eq!(round(&mut db, &mut model, &keys, "tail"), none, "{what}");
+            scans_and_commits(&mut db, &what);
+        }
+        assert!(asked() > before, "premise, {what}");
+        let pieces = db.levels().1;
+        assert!(pieces < o.l0_trigger, "{what}: {pieces} pieces");
+
+        // A piece above every partition's last key and below the next's
+        // first, so that each range is one to promote.
+        if !background {
+            db.with_maint(|m| {
+                m.r.opts.adaptive_shape = false;
+                Ok(())
+            })
+            .unwrap();
+            db.flush().unwrap();
+            for k in 0..7200 {
+                let mut k = key(k);
+                k.push(b'x');
+                let _op = db.op();
+                let ends = db.segs().iter().any(|s| {
+                    s.hi.as_ref().is_some_and(|h| {
+                        let raw = s.raw();
+                        let last = raw.key_at(raw.keys() - 1).unwrap().to_vec();
+                        last < k && k < *h
+                    })
+                });
+                drop(_op);
+                if ends {
+                    db.append(&k, b"between");
+                    model.insert(k, vec![b"between".to_vec()]);
+                }
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            db.with_maint(|m| {
+                let _op = m.op();
+                let due = m.merge_due(1, false).unwrap();
+                assert!(due.len() >= 4, "premise: {} ranges", due.len());
+                let (n, before) = (due.len(), asked());
+                let rest = m.promote_ranges(due)?;
+                assert_eq!((rest.len(), asked() - before), (n, 1), "left, and asked");
+                Ok(())
+            })
+            .unwrap();
+        }
+        db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+        db.commit().unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(db.levels().1, 0, "{what}");
+        assert_eq!(db.promotions(), (0, 0), "{what}");
+        holds(&db, &model, &what);
+
+        // Taken again, a link is what the next promotion is made by.
+        sh.refuse_links.0.store(0, AtomicOrdering::Release);
+        let keys: Vec<u32> = (8000..8100).collect();
+        assert_eq!(round(&mut db, &mut model, &keys, "again"), none, "{what}");
+        db.flush().unwrap();
+        assert!(db.promotions().0 > 0, "{what}: no promotion made");
+        holds(&db, &model, &what);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

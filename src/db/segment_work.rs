@@ -1132,6 +1132,17 @@ pub(super) struct RetiringWal {
     pub(super) found: bool,
 }
 
+/// What came of a promotion asked for (`Maint::promote`).
+#[derive(PartialEq)]
+pub(super) enum Promotion {
+    Made,
+    /// Not made, for a reason of these segments' own.
+    Left,
+    /// Not made, a link refused as the filesystem refuses every one
+    /// (`vault::takes_no_link`).
+    NoLinks,
+}
+
 /// A merge, or a promotion, that failed and may be made yet: its inputs,
 /// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each

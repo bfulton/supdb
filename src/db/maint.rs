@@ -2958,12 +2958,15 @@ impl Maint {
     /// A range that holds a segment no merge may take now is promoted no
     /// more than it is merged, and one whose promotion fails is such a
     /// range from then on (`promotion_failed`): both are left to
-    /// `past_kept_out`, and the ranges beside go on. The error is one that
-    /// is kept: a failed sync, or a manifest's.
+    /// `past_kept_out`, and the ranges beside go on. Where the filesystem
+    /// takes no link, this range and those after it are left to the merge,
+    /// and the next call asks again. The error is one that is kept: a
+    /// failed sync, or a manifest's.
     pub(super) fn promote_ranges(&mut self, due: Vec<Fence>) -> Result<Vec<Fence>> {
         let mut rest = Vec::new();
         let out = self.names_kept_out();
-        for f in due {
+        let mut due = due.into_iter();
+        while let Some(f) = due.next() {
             // The range's pieces: those cut at its fences and, for the last
             // range, those cut open-ended against an older set of fences,
             // whose range reached at least as low -- a tail's, named while
@@ -3065,8 +3068,13 @@ impl Maint {
                         };
                         renames.push((si, (bounds[j].clone(), hi)));
                     }
-                    if !self.promote(renames, (pieces.len() as u64, open_cut))? {
-                        rest.push(f);
+                    match self.promote(renames, (pieces.len() as u64, open_cut))? {
+                        Promotion::Made => {}
+                        Promotion::Left => rest.push(f),
+                        Promotion::NoLinks => {
+                            rest.push(f);
+                            rest.extend(due.by_ref());
+                        }
                     }
                 }
                 None => rest.push(f),
@@ -3168,27 +3176,27 @@ impl Maint {
             };
             renames.push((si, (lo, hi)));
         }
-        self.promote(renames, (0, 0))
+        Ok(self.promote(renames, (0, 0))? == Promotion::Made)
     }
 
     /// The promotion that gives each of `renames`' segments its new fence,
-    /// and whether it was made: not where a name refuses it
-    /// (`promotion_names`), nor where it failed and was put back
+    /// and what came of it: left where a name refuses it
+    /// (`promotion_names`), and where it failed and was put back
     /// (`promotion_failed`). An error is one that is kept. `counted` is
     /// the pieces to count promoted, and those of them cut open-ended.
     pub(super) fn promote(
         &mut self,
         renames: Vec<(usize, Fence)>,
         counted: (u64, u64),
-    ) -> Result<bool> {
+    ) -> Result<Promotion> {
         let inputs: Vec<String> = renames
             .iter()
             .map(|&(si, _)| self.segs()[si].name.clone())
             .collect();
         match self.promotion_names(renames) {
             Ok(Some(named)) => self.apply_promotion(inputs, named, counted),
-            Ok(None) => Ok(false),
-            Err(e) => self.promotion_failed(inputs, e).map(|()| false),
+            Ok(None) => Ok(Promotion::Left),
+            Err(e) => self.promotion_failed(inputs, e).map(|()| Promotion::Left),
         }
     }
 
@@ -3207,19 +3215,23 @@ impl Maint {
     /// The renames are `promotion_names`' of the store as it stands, and
     /// a promotion that fails before its publish leaves the store as it
     /// stood, its links taken back (`unlink_promoted`), and is not made
-    /// again at once (`promotion_failed`): whether it was made.
+    /// again at once (`promotion_failed`). A link refused for good
+    /// (`vault::takes_no_link`) is no failure: the merge does without one.
     pub(super) fn apply_promotion(
         &mut self,
         inputs: Vec<String>,
         named: Vec<(usize, String, String)>,
         counted: (u64, u64),
-    ) -> Result<bool> {
-        let mut linked = 0;
-        let segs = match self.link_promoted(&named, &mut linked) {
+    ) -> Result<Promotion> {
+        let (mut linked, mut no_links) = (0, false);
+        let segs = match self.link_promoted(&named, &mut linked, &mut no_links) {
             Ok(segs) => segs,
             Err(e) => {
                 self.unlink_promoted(&named[..linked]);
-                return self.promotion_failed(inputs, e).map(|()| false);
+                if no_links {
+                    return Ok(Promotion::NoLinks);
+                }
+                return self.promotion_failed(inputs, e).map(|()| Promotion::Left);
             }
         };
         // Past the last step that can refuse it, and before a reader can
@@ -3232,7 +3244,7 @@ impl Maint {
         for (_, old, _) in named {
             self.retire_seg(&old);
         }
-        Ok(true)
+        Ok(Promotion::Made)
     }
 
     /// The new names of a promotion that failed before its publish
@@ -3250,18 +3262,35 @@ impl Maint {
         }
     }
 
+    /// `old` linked under `new` in the store's directory.
+    fn link_name(&self, old: &str, new: &str) -> Result<()> {
+        #[cfg(test)]
+        {
+            let (refused, asked) = &self.shared.refuse_links;
+            let code = refused.load(AtomicOrdering::Acquire);
+            if code != 0 {
+                asked.fetch_add(1, AtomicOrdering::AcqRel);
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+        }
+        vault::hard_link(self.dir.join(old), self.dir.join(new))
+    }
+
     /// A promotion up to its publish: each segment linked under its new
     /// name and opened there, the links made durable, and the live set
-    /// that has them. `linked` counts the names made.
+    /// that has them. `linked` counts the names made, and `no_links` says
+    /// the error is a link's, refused for good.
     pub(super) fn link_promoted(
         &mut self,
         named: &[(usize, String, String)],
         linked: &mut usize,
+        no_links: &mut bool,
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
         let mut segs = self.segs().to_vec();
         for (si, old, new) in named {
             let si = *si;
-            vault::hard_link(self.dir.join(old), self.dir.join(new))?;
+            self.link_name(old, new)
+                .inspect_err(|e| *no_links = vault::takes_no_link(e))?;
             *linked += 1;
             // A segment is immutable once open, so the promoted one is
             // opened again under its new name: the partition's fences and

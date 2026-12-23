@@ -762,6 +762,10 @@ pub(super) struct Shared {
     /// as it panics.
     #[cfg(test)]
     pub(super) panics: std::sync::atomic::AtomicU8,
+    /// A test's: the error a promotion's links are refused with from here
+    /// on, zero for none, and how many were asked for since.
+    #[cfg(test)]
+    pub(super) refuse_links: (std::sync::atomic::AtomicI32, std::sync::atomic::AtomicU64),
     /// A test's: raised by the close as it joins a build at a merge's
     /// finish (`Maint::stop`), so that a test sees the close at its join
     /// and not only not returned yet.
