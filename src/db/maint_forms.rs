@@ -809,7 +809,7 @@ impl Maint {
                     "zconvert t={:.1} {} seg={} touches_s={:.0} gain_ms_s={:.3} now_x={:.2} rent_ms={:.1} price_ms={:.1} capacity_mb={} fill_mb={} other_mb={}",
                     now.as_secs_f64(),
                     if to_stride { "in" } else { "out" },
-                    name,
+                    zfile::trace_name(name),
                     parts[i].touches,
                     gain * 1e3,
                     now_over_heat,
@@ -840,7 +840,7 @@ impl Maint {
             eprintln!(
                 "zconvert t={:.1} due seg={} to {} of {dues} due",
                 now.as_secs_f64(),
-                seg.name,
+                zfile::trace_name(&seg.name),
                 if rows[i].stride { "block" } else { "stride" },
             );
         }
@@ -985,7 +985,7 @@ impl Maint {
                 eprintln!(
                     "zredrop t={:.1} {} ord_kb {} -> {} busy {} ask {}",
                     now.as_secs_f64(),
-                    seg.name,
+                    zfile::trace_name(&seg.name),
                     before >> 10,
                     after >> 10,
                     busy,
@@ -1323,7 +1323,7 @@ impl Maint {
             eprintln!(
                 "zhot t={:.1} {what} seg={} heat_ms_s={:.2} delta={} per_key={:.5} median={:.5} rated={rated}/{} forms={forms} raw={raws} line={line} fill={fill} budget={budget} room={}",
                 now.as_secs_f64(),
-                p.map_or("-", |p| p.seg.name.as_str()),
+                p.map_or_else(|| "-".to_string(), |p| zfile::trace_name(&p.seg.name)),
                 p.map_or(0.0, |p| p.heat / 1e6),
                 p.map_or(0, |p| p.delta),
                 p.map_or(0.0, per_key),
@@ -4084,7 +4084,7 @@ impl Maint {
                 eprintln!(
                     "zahead t={:.1} {} cold resident {:.3} past {}",
                     self.z_epoch.elapsed().as_secs_f64(),
-                    s.name,
+                    zfile::trace_name(&s.name),
                     resident,
                     self.z_past_budget
                 );
@@ -4293,7 +4293,7 @@ impl Maint {
                         eprintln!(
                             "zahead t={:.1} crossed asked raw {} resident {:.3}",
                             self.z_epoch.elapsed().as_secs_f64(),
-                            s.name,
+                            zfile::trace_name(&s.name),
                             s.records_resident()
                         );
                     }
@@ -5115,7 +5115,7 @@ impl Maint {
         // A turn takes in a build that has ended, and the join returns at
         // once. The sweep at the end of a settle of the form takes in a
         // build still in flight -- inline, the conversion that settle has
-        // just started for a test's request (`Db::zpages_settle_with`) --
+        // just started for a test's request (`Db::zpages_settle`) --
         // and waits here for its length under the segment work's pin, so
         // the wait says it holds nothing: pinned and silent, it holds the
         // evictor of a store under a cipher for as long.
@@ -5134,7 +5134,7 @@ impl Maint {
                 Ok(zfile::Outcome::Built(b)) => eprintln!(
                     "zbuild t={:.1} {}{} wall_ms {:.0} cpu_ms {:.0} majflt {} file_mb {:.1} asked_mb {:.1} sync_ms {:.1} collect_ms {:.0} gap_ms {:.0}",
                     self.z_epoch.elapsed().as_secs_f64(),
-                    seg.name,
+                    zfile::trace_name(&seg.name),
                     if dormant { " ahead" } else { "" },
                     b.wall_us as f64 / 1e3,
                     b.cpu_us as f64 / 1e3,
@@ -5148,7 +5148,7 @@ impl Maint {
                 other => eprintln!(
                     "zbuild t={:.1} {} {} collect_ms {:.0}",
                     self.z_epoch.elapsed().as_secs_f64(),
-                    seg.name,
+                    zfile::trace_name(&seg.name),
                     match other {
                         Ok(zfile::Outcome::Cancelled) => "cancelled",
                         Ok(zfile::Outcome::Declined(_)) => "declined",
@@ -5227,7 +5227,7 @@ impl Maint {
                         eprintln!(
                             "zask t={:.1} {} dropped by its conversion, asked_mb {:.1}",
                             self.z_epoch.elapsed().as_secs_f64(),
-                            seg.name,
+                            zfile::trace_name(&seg.name),
                             asked as f64 / 1048576.0
                         );
                     }
@@ -5342,7 +5342,7 @@ impl Maint {
                             eprintln!(
                                 "zask t={:.1} {} dropped by its build, asked_mb {:.1}",
                                 self.z_epoch.elapsed().as_secs_f64(),
-                                seg.name,
+                                zfile::trace_name(&seg.name),
                                 asked as f64 / 1048576.0
                             );
                         }

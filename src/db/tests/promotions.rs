@@ -313,6 +313,10 @@ fn a_range_whose_promotion_fails_waits_alone() {
             let ids = |db: &Db| db.shared.next_seg.load(AtomicOrdering::Acquire);
             let begun = ids(&db);
             let mut told = Vec::new();
+            // The wait before the range is tried again stopped: a try made
+            // between a scan and its commit answers that commit.
+            let stays = |db: &Db, on| db.shared.failing_stays.store(on, AtomicOrdering::Release);
+            stays(&db, true);
             for r in 3..20 {
                 told.extend(round(&mut db, &mut model, &keys(r), "later"));
                 scans_and_commits(&mut db, &what);
@@ -341,9 +345,9 @@ fn a_range_whose_promotion_fails_waits_alone() {
             );
             assert!(!told.is_empty(), "{what}: never answered");
             if fails == Fails::Link {
-                // Once a try, and a try a second at the soonest.
-                assert!(told.len() <= 4, "{what}: {told:?}");
+                assert_eq!(told.len(), 1, "{what}: once a try: {told:?}");
             }
+            stays(&db, false);
             // The flush merges what is beside, and answers.
             let e = db.flush().expect_err("the range that waits").to_string();
             assert!(!e.contains("drained nothing"), "{what}: the cause: {e}");
@@ -458,15 +462,36 @@ fn a_link_refused_for_good_is_told_from_one_that_failed() {
         libc::ENOSYS,
         libc::EMLINK,
         libc::EXDEV,
+        // A policy of the system's over what a process may ask.
+        libc::EACCES,
     ];
-    let failed = [libc::ENOENT, libc::EACCES, libc::EIO, libc::ENOSPC];
+    let failed = [libc::ENOENT, libc::EEXIST, libc::EIO, libc::ENOSPC];
     for (codes, want) in [(&never[..], true), (&failed[..], false)] {
         for &c in codes {
             let e = std::io::Error::from_raw_os_error(c);
-            assert_eq!(takes_no_link(&e), want, "{e}");
+            assert_eq!(vault::takes_no_link(&e), want, "{e}");
         }
     }
-    assert!(!takes_no_link(&err("no system call's")));
+    assert!(!vault::takes_no_link(&err("no system call's")));
+}
+
+/// The copy a run's segment is made by where links are refused takes no
+/// name that stands, as a link takes none, and leaves nothing beside it.
+#[test]
+fn a_runs_copy_takes_no_name_that_stands() {
+    let d = std::env::temp_dir().join(format!("supdb-next-copy-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let run = d.join("direct-00000007.tmp");
+    std::fs::write(&run, b"the run").unwrap();
+    std::fs::write(d.join("seg"), b"another's").unwrap();
+    let e = Db::copy_run(&d, 7, &run, "seg").unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(std::fs::read(d.join("seg")).unwrap(), b"another's");
+    Db::copy_run(&d, 7, &run, "own").unwrap();
+    assert_eq!(std::fs::read(d.join("own")).unwrap(), b"the run");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "and the run's");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A store on a filesystem that takes no link: every range that a

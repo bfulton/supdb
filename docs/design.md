@@ -302,7 +302,7 @@ written.
 
 `count` answers without handing over a value. Where a caller knows every
 value has one width, `count_fixed` answers by arithmetic on the records, and
-claims a count only when two independent quantities agree.
+claims only a count the records themselves state.
 
 A scan seeks to its first key in each source and merges them. Two structures
 make that cheap:
@@ -521,8 +521,7 @@ leaves a state the open understands.
 - **A seal** writes its segment under a temporary name, renames it, syncs
   it, gives it to readers, and only then writes a manifest that names it:
   a failed sync leaves the table answering. A crash before the
-  manifest leaves a file none names and a log that holds its writes:
-  the open replays that.
+  manifest leaves a file none names, and the open replays the log.
 - **A manifest** is written into whichever slot does not hold the newest
   manifest known durable, and synced. A crash tears at most that slot, and
   the open takes the other.
@@ -531,20 +530,21 @@ leaves a state the open understands.
 
 An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
-anything. Where the slot cannot be the store, it refuses and leaves every
-file as found. Then it removes what the manifest does not name, and replays
-the log and the runs of ordered ingest as one history past the manifest's
-sequence. Under `SyncPolicy::Always` it makes what it replayed durable
-before it returns.
+anything. Where the slot cannot be the store, it refuses, every file
+left as found. Then it removes what the manifest does not name, and replays
+log and runs as one history past the manifest's sequence, under a cipher
+from the place the slot names. It reads them from the device, since the page
+cache keeps what a failed writeback lost, and under `SyncPolicy::Always`
+syncs them.
 
 A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which it is not known what the device holds. Such
-a failure is kept, never retried. Linux reports a writeback error
-once and marks the pages clean, so a second sync would answer `Ok` over
-bytes the device never took. A failed sync, a seal that fails, and a write
-that cannot be put back are kept (`Db::lost`): no manifest is written
+failed is a sync, after which what the device holds is not known. Such a
+failure is kept, never retried. Linux reports a writeback error once and
+marks the pages clean, so a second sync would answer `Ok` over bytes never
+written. A failed sync, a failed seal, and a write that cannot be put back
+are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
-first failure until the store is reopened. Reads go on.
+first until a reopen; reads go on.
 
 The tests hold the store to this by cutting its history. A file layer under
 the whole test binary (`tests/cutfs`) keeps only what a sync covered, drops
@@ -629,7 +629,7 @@ There are three ways to keep data under a key:
   (`crypt::KeyWrap`), and file names are sealed too. The store decrypts a
   chunk into its own cache where it is first read. A caller that keeps the
   store's mark (`CipherMark`) and hands it back to the open has a store
-  taken back to an earlier copy refused.
+  taken back to before the mark refused.
 
 Two rules keep the third apart from the rest. The **door**: every file,
 mapping, advice, sync and `/proc` read in the library goes through seven
@@ -654,7 +654,7 @@ records one format version for the store: 4 for a store of files
 (`STORE_FORMAT`) and 5 for one kept in one file (`STORE_FORMAT_ONE`). An
 open also reads versions 2 and 3, the same two kinds, and rewrites their
 slots at the current version. It refuses any other before it changes
-anything, with an error that names both versions.
+anything, naming both versions.
 
 A magic moves when an older reader would misread the file, and not when that
 reader would refuse it anyway or skip what is new.
@@ -701,10 +701,11 @@ The browser reader is under `web/` and the suite under `bench/`.
 
 | file | what it holds |
 |---|---|
-| `src/lib.rs` | the crate's root |
-| `src/not_lent.rs` | doctests: calls that must not compile |
+| `src/lib.rs` | crate root |
+| `src/not_lent.rs` | calls that must not compile |
 | `src/error.rs` | the error and its kinds |
-| `src/sync.rs` | the atomics: the standard library's, or the model checker's |
+| `src/sync.rs` | atomics, std's or loom's |
+| `src/litmus.rs` | litmus tests' rounds |
 | `src/format.rs` | the superblock's fixed quantities |
 | `src/bytes.rs` | the byte source a reader reads through |
 | `src/blob.rs` | the reader of a segment, over any byte source |
@@ -722,7 +723,7 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
-| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs` | the published state, the two handles, a transaction |
+| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs`, `src/db/forked.rs` | the published state, the two handles, a transaction, a fork |
 | `src/db/reader_enter.rs`, `src/db/reader_get.rs`, `src/db/reader_scan.rs` | reads |
 | `src/db/block_cache.rs`, `src/db/reader_forms.rs`, `src/db/build.rs`, `src/db/ahead.rs` | the block cache and what builds it |
 | `src/db/write.rs`, `src/db/flush.rs` | writes, commits and runs; seals and checkpoints |
