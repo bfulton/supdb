@@ -363,8 +363,8 @@ pub struct StoreCipher {
     beside: bool,
     drops_keep: bool,
     room: Option<Arc<RoomFn>>,
-    /// The memory the store was told it may take
-    /// (`Options::memory_budget`), which the cache is sized by in the
+    /// The room of a store whose memory its caller stated
+    /// (`Options::stated_room`), which the cache is sized by in the
     /// platform's place (`within`).
     stated: Option<u64>,
 }
@@ -404,8 +404,8 @@ impl StoreCipher {
         }
     }
 
-    /// The cipher of a store whose memory is `stated`
-    /// (`Options::memory_budget`), or not.
+    /// The cipher of a store whose stated memory leaves it this room
+    /// (`Options::stated_room`), or whose memory is not stated.
     #[cfg(feature = "cipher")]
     pub(crate) fn within(mut self, stated: Option<u64>) -> StoreCipher {
         self.stated = stated;
@@ -1845,7 +1845,7 @@ struct PlatformRoom(Of, Arc<Coming>);
 enum Of {
     /// The platform.
     Platform,
-    /// The memory its caller stated (`Options::memory_budget`): this
+    /// The memory its caller stated (`Options::stated_room`): this
     /// store's alone, and nothing the process holds is charged to it.
     Stated(u64),
     /// What a test handed it (`StoreCipher::cache_room`).
@@ -1857,7 +1857,7 @@ impl super::pager::Room for PlatformRoom {
     fn read(&self, held: u64) -> Option<u64> {
         let room = match &self.0 {
             Of::Test(room) => room(held)?,
-            Of::Stated(bytes) => super::zselect::Budget::of(*bytes, 0, None).budget,
+            Of::Stated(room) => *room,
             Of::Platform => PlatformRoom::platform(held)?,
         };
         // Less what this store's own writers have said is coming: each
@@ -1867,7 +1867,7 @@ impl super::pager::Room for PlatformRoom {
     fn floor(&self) -> u64 {
         match &self.0 {
             Of::Test(_) => 0,
-            Of::Stated(bytes) => ROOM_FLOOR.min(*bytes),
+            Of::Stated(room) => ROOM_FLOOR.min(*room),
             Of::Platform => ROOM_FLOOR,
         }
     }
@@ -4771,8 +4771,12 @@ impl LogCipher {
         // operation after it is (`Pager::check`), so nothing a caller gives
         // it is acknowledged over it.
         self.pager.check()?;
-        let len = u32::try_from(plain.len())
-            .map_err(|_| refused("a commit too large for one log record"))?;
+        let len = u32::try_from(plain.len()).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "a commit too large for one log record",
+            )
+        })?;
         let nonce = self.nonces.take()?;
         out.clear();
         out.reserve(RECORD_HEAD + plain.len() + TAG);

@@ -98,6 +98,23 @@ fn a_child_that_exits_0_is_a_pass_and_was_handed_the_arguments_unchanged() {
     }
 }
 
+/// `cargo supdev` comes through rustup's proxy, which names the root's
+/// toolchain in `RUSTUP_TOOLCHAIN` for whatever it starts.
+#[test]
+fn a_child_is_not_handed_the_toolchain_cargos_proxy_chose() {
+    let refuse =
+        "[ -z \"${RUSTUP_TOOLCHAIN:-}\" ] || { echo \"handed $RUSTUP_TOOLCHAIN\" >&2; exit 7; }";
+    for (verb, script) in VERBS {
+        let tree = Tree::new(&format!("toolchain-{verb}"));
+        tree.script(script, &format!("{refuse}\n{}", ending(verb, "exit 0")));
+        let r = ran(Command::new(env!("CARGO_BIN_EXE_supdev"))
+            .arg(verb)
+            .env("SUPDEV_ROOT", &tree.0)
+            .env("RUSTUP_TOOLCHAIN", "1.0.0-none"));
+        assert_eq!(r.code, Some(0), "{verb}: {}", r.err);
+    }
+}
+
 #[test]
 fn a_child_that_exits_nonzero_is_its_own_exit_and_is_said_to_have_run() {
     for (verb, script) in VERBS {

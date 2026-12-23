@@ -1940,9 +1940,9 @@ pub struct Options {
     /// `put_in_place` and `adaptive_shape` off. A shared table stages
     /// nothing, the writer's own writes included: each is in the table as
     /// it lands, there is no batch for a commit to fail or a
-    /// `Db::rollback` to drop, and a commit's `Err` is of a write the
-    /// store did not take. Off: the one writer's table, and a handle that
-    /// writes is refused.
+    /// `Db::rollback` to drop, and a commit's `Err` drops no write the
+    /// table took (`Db::commit`). Off: the one writer's table, and a
+    /// handle that writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
     /// Under `shared_writers`: the bytes of values a fresh
@@ -4098,6 +4098,15 @@ impl Options {
     #[inline(always)]
     pub(super) fn inject(&self) -> Option<&std::sync::Arc<zfile::ZInject>> {
         None
+    }
+
+    /// The room a stated memory (`memory_budget`) leaves what a store holds
+    /// of it: the memory less the margin, and sixty-four mebibytes at least
+    /// where that much was stated.
+    #[cfg(feature = "cipher")]
+    pub(super) fn stated_room(&self) -> Option<u64> {
+        self.memory_budget
+            .map(|b| zselect::Budget::of(b, 0, None).budget.max(b.min(64 << 20)))
     }
 
     /// The platform's memory as the store reads it: the caller's statement
