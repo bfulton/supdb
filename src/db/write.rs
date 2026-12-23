@@ -3447,7 +3447,10 @@ impl Db {
             )));
         }
         self.loose_runs.push(run);
-        self.wal_after_loose_run()
+        // A log that does not say it is kept, whoever closed the run: the
+        // frames after this would stand past a gap that no header owns, and
+        // the open after a cut that took the run's end would refuse them.
+        self.wal_after_loose_run().map_err(|e| self.keep_lost(e))
     }
 
     /// The log made to say that a run of ordered ingest closed before its

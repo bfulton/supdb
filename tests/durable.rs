@@ -8530,6 +8530,71 @@ fn a_sync_after_a_loose_runs_landing_failed_answers_it() {
     sy_run(SyRun::Landing);
 }
 
+/// A run of ordered ingest that closes with a commit no sync reached, over
+/// a log holding frames, begins a log file that says so. Where that file
+/// cannot be made the store keeps the failure, whoever closed the run -- a
+/// `seal`, a commit whose batch filled the table, which answers `Ok` for a
+/// batch it committed -- since frames past the run under a header that says
+/// nothing of it are a gap no open takes.
+#[test]
+fn a_loose_run_the_log_cannot_say_is_kept_whoever_closed_it() {
+    for by_commit in [false, true] {
+        let d = scratch(&format!("dur-loose-unsaid-{by_commit}"));
+        let opts = Options {
+            sync: SyncPolicy::EveryN(100),
+            seal_bytes: 64 << 10,
+            recycle_wal: false,
+            ..common::files(base())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        // Falling keys go to the log; the table sealed, an append above
+        // them begins a run.
+        for k in ["b", "a"] {
+            db.append(k.as_bytes(), b"logged");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.append(b"m", b"run");
+        db.commit().unwrap();
+        assert_eq!(db.runs_unsynced(), (Some(true), 0), "premise: a loose run");
+        let (log, _, written) = db.wal_durable();
+        assert!(written > 24, "premise: frames in the log");
+        // A directory under the next log file's name: no file is made there.
+        let id: u64 = log
+            .to_string_lossy()
+            .rsplit('-')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let next = d.join(format!("wal-{:08}", id + 1));
+        std::fs::create_dir(&next).unwrap();
+        if by_commit {
+            // Past the table's bytes, in values a run holds.
+            for i in 0..1000 {
+                db.append(format!("n{i:04}").as_bytes(), &[b'x'; 128]);
+            }
+            db.commit().expect("the batch is committed");
+        } else {
+            db.seal().expect_err("no log file to say it in");
+        }
+        assert_eq!(db.runs_unsynced(), (None, 1), "premise: the run closed");
+        let what = format!("by_commit {by_commit}");
+        for _ in 0..3 {
+            db.append(b"z", b"after");
+            kept(db.commit(), &what);
+        }
+        kept(db.sync(), &what);
+        drop(db);
+        std::fs::remove_dir(&next).unwrap();
+        let db = Db::open(&d, opts).unwrap();
+        assert!(read_vec(&db, b"z").is_empty(), "{what}: refused");
+        assert_eq!(read_vec(&db, b"m"), vec![b"run".to_vec()], "{what}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A synced run's drain answered at its seal's readable landing, with the
 /// directory's fsync of the run's names left to the durable landing
 /// (`dir_owed`), which fails there: the queue stops with that failure as
