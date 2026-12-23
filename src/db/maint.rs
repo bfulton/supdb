@@ -541,6 +541,7 @@ impl Maint {
             && self.z_sampling.is_none()
             && self.z_rewarm.is_none()
             && self.spares.is_empty()
+            && self.quiet.is_empty()
             && self.retiring_tmps.is_empty())
         {
             return false;

@@ -346,3 +346,48 @@ fn a_rested_scan_ends_at_a_page_that_hands_nothing() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The names of form files the kernel was asked for, kept for the next
+/// settle to wait on, go with the files where the retention's end retires
+/// them: a name left kept the segment work awake (`Maint::idle_now`) until
+/// a settle came.
+#[test]
+fn the_files_the_retention_gives_up_are_no_longer_waited_for() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-asked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        zpages: ZPages::Off,
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.append(b"key", b"value");
+    db.commit().unwrap();
+    db.with_maint(|m| {
+        m.z_asked_note(vec!["asked".to_string()]);
+        let mut d = zselect::Decision {
+            phase: zselect::Phase::Fits,
+            gate: zselect::GATE_RAW,
+            census: false,
+            sample: false,
+            build: false,
+            retire: false,
+            event: None,
+        };
+        m.z_drive(&d);
+        assert_eq!(m.z_asked.len(), 1, "waited for until they go");
+        d.retire = true;
+        m.z_drive(&d);
+        assert!(m.z_asked.is_empty(), "gone with the files");
+        assert!(!m.z_past_fill, "the other word that keeps it awake");
+        // Segments a stretch of commits left the kernel's advice are put
+        // back by the steps after it, which a sleep would be before.
+        assert!(m.idle_now(), "nothing owed");
+        m.quiet.push(std::sync::Weak::new());
+        assert!(!m.idle_now(), "advice owed");
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

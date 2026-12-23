@@ -3683,6 +3683,8 @@ impl Maint {
             self.z_hot_fill_asks.clear();
             self.z_hot_back_ask = None;
             self.z_hot_raw_seen.clear();
+            // No partition has a file left for a settle to wait for.
+            self.z_asked.clear();
         }
         if self.zbuild.as_ref().is_some_and(|b| b.job.is_finished()) {
             let b = self.zbuild.take().expect("checked");
