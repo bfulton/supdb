@@ -349,3 +349,7 @@ scan_at_probe::scans
 # bisected, the count follows `src/db/onefile.rs` alone, which the probe never
 # runs, so that the compiler lays the loop's registers out another way.
 +seal: seal_probe::seal 4.0
+# A store's file is opened without following a link in its place, and so by an
+# open that takes flags: 26 instructions a file, in a function of its own.
++merge: supdb::bytes::MmapBytes::open_store 0.02
++land: supdb::bytes::MmapBytes::open_store 0.0105

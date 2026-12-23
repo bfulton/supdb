@@ -1396,6 +1396,28 @@ impl Db {
         key > self.max_key.as_slice()
     }
 
+    /// A put above the store's greatest key: there is nothing to replace,
+    /// so it is an append, with no tombstone to log, and goes into a run of
+    /// ordered ingest where one is open or may open. Where the store takes
+    /// no such puts, the greatest is raised to it and the put is made as any
+    /// other. Behind a call `put_pinned` does not come back from: what it
+    /// held across this one and read again after it was two to three
+    /// instructions of every put that is not above.
+    #[inline(never)]
+    fn put_above(&mut self, key: &[u8], value: &[u8]) {
+        // The caller's compare stands where the greatest it read was current.
+        if !self.max_key_stale || self.nothing_at(key) {
+            if self.opts.direct_puts {
+                return self.append_pinned(key, value);
+            }
+            // Ahead of the write, which may yet be refused: the greatest
+            // bounds the store's keys from above and need not be one.
+            self.max_key.clear();
+            self.max_key.extend_from_slice(key);
+        }
+        self.put_pinned(key, value)
+    }
+
     pub(super) fn put_pinned(&mut self, key: &[u8], value: &[u8]) {
         if !self.writes_go() {
             return;
@@ -1403,13 +1425,8 @@ impl Db {
         if self.mem().shared.is_some() {
             return self.write_shared_own(key, SharedWrite::Put(value));
         }
-        // Above every key the store holds there is nothing to replace, and
-        // a put is an append: with no tombstone to log, and into a run of
-        // ordered ingest where one is open or may open. A put that is not
-        // above is compared once: `max_key` only rises until this returns.
-        let above = key > self.max_key.as_slice();
-        if above && self.opts.direct_puts && self.nothing_at(key) {
-            return self.append_pinned(key, value);
+        if key > self.max_key.as_slice() {
+            return self.put_above(key, value);
         }
         if self.mem().ordered && !self.leave_direct() {
             return;
@@ -1425,13 +1442,9 @@ impl Db {
             return self.refuse_write(e);
         }
         debug_assert!(
-            above || key <= self.max_key.as_slice(),
+            key <= self.max_key.as_slice(),
             "the greatest key fell inside a put"
         );
-        if above && key > self.max_key.as_slice() {
-            self.max_key.clear();
-            self.max_key.extend_from_slice(key);
-        }
         self.wal.delete(key);
         self.wal.append(key, value);
         // A put overwrites only while no handle the caller made is live
