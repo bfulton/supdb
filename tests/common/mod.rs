@@ -29,6 +29,19 @@ pub fn scratch_name(name: &str) -> std::path::PathBuf {
     scratch_name_in(&std::env::temp_dir(), name)
 }
 
+/// The names in the temp directory of this process's scratch places whose
+/// name holds `name`, and of what a test put beside them.
+#[allow(dead_code)]
+pub fn scratch_left(name: &str) -> Vec<String> {
+    let pid = format!("-{}", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .expect("the temp directory")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(name) && n.contains(&pid))
+        .collect()
+}
+
 /// `scratch` under another root than the temp directory (`/dev/shm`, for
 /// a tmpfs): emptied and made.
 pub fn scratch_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
