@@ -3774,8 +3774,12 @@ impl Reader {
         // leave (`share_of`).
         let place = place.saturating_add(self.others_bytes());
         let fs = self.fs();
+        // The whole budget, as the grant is: a share is of it. Read before
+        // the grant is marked, since the read gives a standing one back where
+        // the store's own budget shrank (`auto_shrunk`).
+        let base = self.whole_budget();
         if !fs.auto_credit.replace(true) {
-            fs.auto_base.set(now);
+            fs.auto_base.set(base);
             self.shared
                 .copies_stand
                 .fetch_add(1, AtomicOrdering::Release);
@@ -3855,8 +3859,11 @@ impl Reader {
             return;
         }
         let (place, _) = self.copies_place(page_cache);
+        // And what the other handles hold, which this one's share leaves
+        // out, as where it was granted.
         let place = usize::try_from(place)
             .unwrap_or(usize::MAX)
+            .saturating_add(self.others_bytes())
             .max(fs.auto_base.get());
         if place != fs.auto_grown.get() {
             fs.auto_grown.set(place);
@@ -4734,8 +4741,10 @@ impl Reader {
                     // asks the budget what the fill asks it.
                     && !self.cache_binds()
                     && !self.cache_over_binds()
+                    // A damaged block's records are in no copy.
+                    && !table.is_unbuildable(b)
                 {
-                    self.convert_settled(at, b, table)?;
+                    self.convert_settled(at, b, table);
                     // The walk a patch left the fill where it left a form
                     // at the dense count (`patch_block`), which the form
                     // converted here no longer does: the fill meets the
@@ -4923,18 +4932,16 @@ impl Reader {
     /// copy, listed for the next publish as any built form is, replaces
     /// it there. The fill's conversion publishes a mark for the block
     /// first, which a store nobody reads through a handle would publish
-    /// from every scan of the writer's that settled a dense form.
-    pub(super) fn convert_settled(
-        &self,
-        at: usize,
-        b: usize,
-        table: &mut BlockTable,
-    ) -> Result<()> {
+    /// from every scan of the writer's that settled a dense form. The copy
+    /// is one the store can do without: where the block's records do not
+    /// read, the form stands as it was, and the scan or the commit whose
+    /// settle this is goes on.
+    pub(super) fn convert_settled(&self, at: usize, b: usize, table: &mut BlockTable) {
         let Some(form) = table.slots[b].clone() else {
-            return Ok(());
+            return;
         };
         let Cached::Sparse(sb) = &*form else {
-            return Ok(());
+            return;
         };
         let np = self.segs().partition_point(|s| s.level > 0);
         let src = Sources {
@@ -4948,13 +4955,20 @@ impl Reader {
         let lo = b * CACHE_BLOCK;
         let hi = ((b + 1) * CACHE_BLOCK).min(src.seg.blob.keys());
         let t = std::time::Instant::now();
-        let copied = ctx.copy_from_deltas(src, lo..hi, sb)?;
+        let copied = ctx.copy_from_deltas(src, lo..hi, sb);
         drop(ctx);
-        // More bytes than a form holds: the block's next build finds it so
-        // and holds it wide.
-        let Some(copied) = copied else {
-            self.unlist(at, b, table);
-            return Ok(());
+        let copied = match copied {
+            Ok(Some(copied)) => copied,
+            // More bytes than a form holds: the block's next build finds it
+            // so and holds it wide.
+            Ok(None) => {
+                self.unlist(at, b, table);
+                return;
+            }
+            Err(e) => {
+                self.block_not_made(table, b, &e);
+                return;
+            }
         };
         self.shared
             .convert_build_ns
@@ -4969,7 +4983,6 @@ impl Reader {
         self.shared
             .settle_converted
             .fetch_add(1, AtomicOrdering::Relaxed);
-        Ok(())
     }
 
     /// PROTOTYPE: a write settled into the block it landed in, in place:
@@ -5230,7 +5243,8 @@ impl Reader {
             .fetch_add(run.len() as u64, AtomicOrdering::Relaxed);
         let (ents, held) = table.slots[b].as_deref().map_or((0, 0), Cached::copied);
         let grown = held + key.len() + run.len();
-        if grown > 2 * FORM_BYTES_MIN && grown > self.most_grown(ents) {
+        // One compare for a form of a block's own few keys that is small.
+        if (grown > 2 * FORM_BYTES_MIN || ents > WIDE) && grown > self.most_grown(table, b, ents) {
             self.unlist(at, b, table);
             return Ok(());
         }
@@ -5733,13 +5747,18 @@ impl Reader {
         Ok(())
     }
 
-    /// The most bytes of keys and values patches grow a form of `entries`
-    /// keys to, asked of one past twice the least room a form is given:
-    /// twice what it is built to hold (`form_room`), and no more than a
-    /// block's part of the budget (`copy_part`).
+    /// The most bytes of keys and values patches grow block `b`'s form of
+    /// `entries` keys to: twice what it is built to hold (`form_room`), and
+    /// no more than a block's part of the budget (`copy_part`), which one
+    /// that is no wide block's copy passes to twice the least room a form is
+    /// given.
     #[cold]
     #[inline(never)]
-    fn most_grown(&self, entries: usize) -> usize {
-        (2 * form_room(entries)).min(self.copy_part())
+    fn most_grown(&self, table: &BlockTable, b: usize, entries: usize) -> usize {
+        let most = (2 * form_room(entries)).min(self.copy_part());
+        match table.slots[b].as_deref() {
+            Some(Cached::Block(blk)) if blk.wide => most,
+            _ => most.max(2 * FORM_BYTES_MIN),
+        }
     }
 }

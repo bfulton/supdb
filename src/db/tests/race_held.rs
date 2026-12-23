@@ -544,6 +544,10 @@ fn a_prefetching_scan_asks_for_what_it_walks() {
     let about = |got: u64, want: u64| (want..=want + 16).contains(&got);
     let got = asked(&db, 0, 10);
     assert!(about(got, 10), "{got} values asked for ten");
+    // One partition holds the walk, and those ahead of it are left alone.
+    db.r.fs().asked_segs.set(0);
+    asked(&db, 0, 10);
+    assert_eq!(db.r.fs().asked_segs.get(), 1, "of {parts} partitions");
     let got = asked(&db, 0, first + 10);
     assert!(about(got, first as u64 + 10), "{got} over a fence");
     let got = asked(&db, 5980, 100);
@@ -584,10 +588,26 @@ fn a_prefetching_scan_asks_for_what_it_walks() {
         page_of(db.r.state().mean_key_bytes, 1)
     };
     assert!(window < SCAN_REST, "the premise: values make the window");
-    let walks = || h.own().scans.load(AtomicOrdering::Relaxed) as usize;
-    let before = walks();
+    let counts = || {
+        let s = h.own();
+        [&s.scans, &s.blockpath, &s.tried].map(|c| c.load(AtomicOrdering::Relaxed))
+    };
+    let (before, asks) = (counts(), h.fs().asks.get());
     assert!(scan(0, usize::MAX) == want, "a scan of the whole store");
-    assert_eq!(walks() - before, want.len() / window + 1, "its walks");
+    let walks = h.fs().asks.get() - asks;
+    assert_eq!(walks as usize, want.len() / window + 1, "its walks");
+    let one = std::array::from_fn(|i| counts()[i] - before[i]);
+    assert_eq!(one, [1, 1, 1], "counted as one scan");
+    // And the writer's own, which says each of its scans.
+    let said = |db: &Db| {
+        let _in = db.r.entered();
+        let sh = &db.shared;
+        let life = sh.scans_life.load(AtomicOrdering::Relaxed);
+        (db.r.state().scans.load(AtomicOrdering::Relaxed), life)
+    };
+    let was = said(&db);
+    assert_eq!(db.scan(b"", usize::MAX, |_, _| {}).unwrap(), want.len());
+    assert_eq!(said(&db), (was.0 + 1, was.1 + 1), "the writer's, one scan");
     assert!(
         scan(0, window + 1) == want[..window + 1],
         "one past a window"
@@ -883,7 +903,8 @@ fn a_handles_grant_of_the_records_place_is_given_back() {
     db.commit().unwrap();
     scan(&a);
     assert_eq!(stand(&db), 0, "a grant past a point read come near");
-    assert_eq!(a.fs().auto_grown.get(), 4096, "the budget before the grant");
+    let before = db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+    assert_eq!(a.fs().auto_grown.get(), before, "the budget it was");
     assert_eq!(
         db.shared.cache_copies_revokes.load(AtomicOrdering::Relaxed),
         1
@@ -891,6 +912,62 @@ fn a_handles_grant_of_the_records_place_is_given_back() {
     drop(a);
     assert_eq!(stand(&db), 0, "a grant given back once");
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A grant is of the store's budget, of which a handle has what the others
+/// leave: held to its place, or given back, beside another handle's bytes it
+/// leaves the handle the share it had.
+#[test]
+fn a_grant_held_or_given_back_is_of_the_whole_budget() {
+    let d = std::env::temp_dir().join(format!("supdb-next-whole-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_copies_fit: true,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..3000 {
+        db.put(format!("k{k:05}").as_bytes(), &[b'x'; 96]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    assert_eq!(a.scan(b"", 100, |_, _| {}).unwrap(), 100);
+    let _in = a.entered();
+    let grown = db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) + (600 << 20);
+    a.fs().auto_grown.set(grown);
+    b.set_cache_bytes(grown / 3);
+    let before = a.cache_budget();
+    assert_eq!(before, grown - grown / 3, "the premise: a share");
+    let room = 4 * grown as u64;
+    assert!(a.grant_copies(room, before), "the premise: a grant");
+    let granted = a.cache_budget();
+    assert!(granted > before);
+    a.hold_copies_place(room);
+    assert_eq!(a.cache_budget(), granted, "held to the same place");
+    assert!(a.give_copies_back());
+    assert_eq!(a.cache_budget(), before, "given back");
+    // The store's own budget shrunk between the look and the grant, which is
+    // counted all the same, whether one stood or not.
+    let stand = || db.shared.copies_stand.load(AtomicOrdering::Acquire);
+    for stood in [false, true] {
+        let own = db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        a.fs().auto_own.set(own + 1);
+        assert_eq!(stand(), usize::from(stood), "the premise");
+        assert!(a.grant_copies(room, before), "the premise: a grant");
+        assert_eq!(a.fs().auto_own.get(), own, "the premise: it shrank");
+        assert!(a.fs().auto_credit.get());
+        assert_eq!(stand(), 1, "one grant stands, {stood}");
+    }
+    assert!(a.give_copies_back());
+    assert_eq!(stand(), 0);
+    drop(_in);
+    drop((a, b, db));
     let _ = std::fs::remove_dir_all(&d);
 }
 

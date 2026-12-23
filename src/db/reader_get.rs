@@ -3457,31 +3457,32 @@ impl Reader {
         self.settle_pending()
     }
 
-    /// The scan whole where it is longer than one window of the asks, or
-    /// none and its one window asked for (`prefetch_walk`). Out of line, and
-    /// through a pointer: the walk of a window is `scan_body` over a closure
-    /// of its own, which would otherwise be a type of its own at every turn.
+    /// `scan_body` under `ReadAdvice::Prefetch`, which never changes mode:
+    /// the segments are asked for the value bytes the scan will walk, before
+    /// it walks them, and a scan longer than one window of the asks is walked
+    /// a window at a time, so that what is asked for is what is walked next.
+    /// Out of line, and `f` taken whole: a scan that lent it from its own
+    /// frame kept it in memory for every other advice as well (`cost`, the
+    /// `scan` probe). The walks are over a pointer to it, one type whatever
+    /// the caller's.
     #[cold]
     #[inline(never)]
-    fn scan_asked(
+    fn scan_asked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
         limit: usize,
-        stops: bool,
-        f: &mut dyn FnMut(&[u8], &[u8]),
-    ) -> Option<Result<usize>> {
+        span: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
         let window = page_of(self.state().mean_key_bytes, 1);
         // A walk that stops at its bytes says where itself, and is one walk:
         // its first window is asked for.
-        if stops {
-            self.prefetch_walk(from, limit.min(window));
-            return None;
+        if !STOPS && limit > window {
+            return self.scan_windows(from, limit, window, f);
         }
-        if limit > window {
-            return Some(self.scan_windows(from, limit, window, f));
-        }
-        self.prefetch_walk(from, limit);
-        None
+        self.prefetch_walk(from, limit.min(window));
+        self.scan_walked::<_, STOPS>(from, limit, span, f)
     }
 
     /// Ask the segments for the value bytes a scan of `limit` keys from
@@ -3514,7 +3515,13 @@ impl Reader {
             end = [end, seg.raw().key_at(at)].into_iter().flatten().min();
         }
         let mut asked = 0;
-        for seg in &segs[first..] {
+        // The partitions the walk reaches, and every piece.
+        let ahead = segs[first..np]
+            .iter()
+            .take_while(|s| end.is_none_or(|e| s.lo.as_slice() < e));
+        for seg in ahead.chain(&segs[np..]) {
+            #[cfg(debug_assertions)]
+            self.fs().asked_segs.set(self.fs().asked_segs.get() + 1);
             let raw = seg.raw();
             let n = end.map_or(seg.blob.keys(), |e| raw.seek(e)) - raw.seek(from);
             if n > 0 {
@@ -3522,14 +3529,19 @@ impl Reader {
             }
         }
         #[cfg(debug_assertions)]
-        self.fs().asked.set(self.fs().asked.get() + asked);
+        {
+            let fs = self.fs();
+            fs.asked.set(fs.asked.get() + asked);
+            fs.asks.set(fs.asks.get() + 1);
+        }
         asked
     }
 
     /// A scan of more than a window of the asks, over the one state and at
     /// the one commit this read pinned, `window` keys at a time: each walk
-    /// asks for its own values as it starts (`scan_asked`), at the first key
-    /// after the last the walk before it gave.
+    /// asks for its own values as it starts, at the first key after the last
+    /// the walk before it gave; an error where a full one gave none. The
+    /// walks are one scan to whoever counts them.
     fn scan_windows(
         &self,
         from: &[u8],
@@ -3540,20 +3552,44 @@ impl Reader {
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
         let mut last: Vec<u8> = Vec::new();
+        let own = (self.counted && self.slot.is_some()).then(|| self.own());
+        let counts = || {
+            let (tick, s) = (self.fs().scan_tick.get(), self.slot.map(|_| self.own()));
+            (tick, s.map(|s| s.hit.load(AtomicOrdering::Relaxed)))
+        };
         loop {
             let want = (limit - seen).min(window);
+            let mut handed = false;
+            let before = counts();
             // Each walk advised by the scan's whole span, as the scan in
             // one walk is.
-            let n = self.scan_body::<_, false>(&next, want, limit, |k, v| {
+            self.prefetch_walk(&next, want);
+            let n = self.scan_walked::<_, false>(&next, want, limit, |k, v| {
+                handed = true;
                 if last.as_slice() != k {
                     last.clear();
                     last.extend_from_slice(k);
                 }
                 f(k, v)
             })?;
+            if seen > 0 {
+                let after = counts();
+                let blocks = after.0 != before.0;
+                if blocks {
+                    self.uncount_scan(after.1 != before.1);
+                }
+                if let Some(s) = own {
+                    s.scans.fetch_sub(1, AtomicOrdering::Relaxed);
+                    s.blockpath
+                        .fetch_sub(u64::from(blocks), AtomicOrdering::Relaxed);
+                }
+            }
             seen += n;
             if n < want || seen >= limit {
                 return Ok(seen);
+            }
+            if !handed {
+                return Err(page_of_no_values());
             }
             // The least key above the last: the last with a zero after it.
             next.clear();
@@ -3859,6 +3895,21 @@ impl Reader {
         from: &[u8],
         limit: usize,
         span: usize,
+        f: F,
+    ) -> Result<usize> {
+        if self.opts.read_advice == ReadAdvice::Prefetch {
+            return self.scan_asked::<F, STOPS>(from, limit, span, f);
+        }
+        self.scan_walked::<F, STOPS>(from, limit, span, f)
+    }
+
+    /// `scan_body` past what `ReadAdvice::Prefetch` asks for.
+    #[inline(always)]
+    fn scan_walked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        span: usize,
         mut f: F,
     ) -> Result<usize> {
         let long = match self.scan_wants_readahead(span) {
@@ -3873,15 +3924,6 @@ impl Reader {
         debug_assert!(limit > 0, "a walk of no key in a scan of {span}");
         if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
             self.advise_scan(long, from);
-        }
-        // `Prefetch` never changes mode, so `advise` above is a no-op for it.
-        // Instead the segments are asked for the value bytes this scan will
-        // walk, before it walks them, and a long scan is walked a window at
-        // a time so that what is asked for is what is walked next.
-        if self.opts.read_advice == ReadAdvice::Prefetch {
-            if let Some(whole) = self.scan_asked(from, limit, STOPS, &mut f) {
-                return whole;
-            }
         }
         let gen = self.state().gen;
         // The snapshot outlives writes on both paths. With the block

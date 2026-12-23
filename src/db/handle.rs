@@ -749,6 +749,11 @@ pub(super) struct FormsState {
     /// (`Reader::prefetch_walk`).
     #[cfg(debug_assertions)]
     pub(super) asked: std::cell::Cell<u64>,
+    /// The segments those asks looked in, and the asks.
+    #[cfg(debug_assertions)]
+    pub(super) asked_segs: std::cell::Cell<u64>,
+    #[cfg(debug_assertions)]
+    pub(super) asks: std::cell::Cell<u64>,
     /// The ask to give the forms up (`Shared::abandon_at`) as a step of
     /// the upkeep thread's pass found it, `u64::MAX` when none did: the
     /// step stops where it is, every caller up to the pass returns, and
@@ -1013,6 +1018,10 @@ impl FormsState {
             dead_owed: std::cell::Cell::new(0),
             #[cfg(debug_assertions)]
             asked: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            asked_segs: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            asks: std::cell::Cell::new(0),
             abandoned: std::cell::Cell::new(u64::MAX),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),
             reuse: std::cell::Cell::new((0, 0)),
@@ -3115,6 +3124,12 @@ impl Reader {
         if let Some(a) = half.ahead.borrow_mut().take() {
             // Its own panic, if it had one, gives way to the pass's.
             let _ = self.end_builder(a);
+        }
+        // Its grant of the records' place goes with it.
+        if half.auto_credit.get() {
+            self.shared
+                .copies_stand
+                .fetch_sub(1, AtomicOrdering::Release);
         }
         drop(half);
         let _e = self.entered();

@@ -7874,7 +7874,7 @@ fn a_page_of_counted_keys_with_no_value_is_an_error_and_not_a_loop() {
     assert_eq!(db.levels(), (1, 0), "one partition");
     db.close().unwrap();
     forge_bare_partition(&d, &keys);
-    let db = Db::open(&d, o).unwrap();
+    let db = Db::open(&d, o.clone()).unwrap();
     assert_eq!(db.bare_walks(), (0, 0), "the slot says it holds none");
     let mut handed = 0;
     assert_eq!(
@@ -7919,6 +7919,30 @@ fn a_page_of_counted_keys_with_no_value_is_an_error_and_not_a_loop() {
     db.read_all(&keys[0], common::vf(&mut |_| n += 1)).unwrap();
     assert_eq!(n, 0);
     db.close().unwrap();
+    // And a scan that asks ahead, which is walked a window at a time.
+    let asks = Db::open(
+        &d,
+        Options {
+            read_advice: ReadAdvice::Prefetch,
+            ..o
+        },
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = asks.reader().unwrap();
+    let walk = std::thread::spawn(move || {
+        for limit in [100_000, usize::MAX] {
+            let _ = tx.send(r.scan(b"", limit, common::kv(&mut |_, _| {})));
+        }
+    });
+    for what in ["a scan of a limit", "a scan of no limit"] {
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the scan ends");
+        said(what, got.map(|_| ()).expect_err(what));
+    }
+    walk.join().unwrap();
+    drop(asks);
     let _ = std::fs::remove_dir_all(&d);
 }
 
