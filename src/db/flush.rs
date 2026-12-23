@@ -49,6 +49,8 @@ impl Db {
     /// segment renamed into place (the name carrying the covered
     /// end-sequence), unsynced, and the segment work told; it publishes
     /// the segment to readers and retires the frozen table from there.
+    /// (Of a table over more than `Db::SEAL_FILES_HELD` partitions, the earlier
+    /// pieces are synced before the last is written.)
     /// Durable: the fsyncs, then the segment work writes the manifest,
     /// syncs the directory, and retires the log files it covers. A reader
     /// waits for no fsync, and the WAL holds the writes until the
@@ -141,7 +143,7 @@ impl Db {
             }
             let due = match self.opts.sync {
                 SyncPolicy::Always => staged,
-                SyncPolicy::EveryN(n) => staged && self.unsynced >= n.max(1),
+                SyncPolicy::EveryN(n) => staged && self.unsynced >= n,
                 SyncPolicy::Explicit => false,
             };
             if due {
@@ -660,6 +662,13 @@ impl Db {
         Ok(())
     }
 
+    /// The pieces a seal holds written and not yet synced, each with its files
+    /// open: two descriptors a piece, and more under a cipher or in one file. A
+    /// seal of more syncs and closes these before it opens the next, readable
+    /// or not, so that a table over any number of partitions is sealed under a
+    /// process's usual limit of 1,024.
+    const SEAL_FILES_HELD: usize = 64;
+
     #[inline(never)]
     pub(super) fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
         // The file this seal retires, when it rotates one; otherwise the
@@ -962,8 +971,33 @@ impl Db {
             };
             let mut names = Vec::new();
             let mut facts = Vec::new();
-            // The files of every piece, unsynced until phase D.
+            // The files of the pieces not yet durable, the last of `names`:
+            // `Db::SEAL_FILES_HELD` pieces' at the most, and the rest of them
+            // synced in phase D.
             let mut files: Vec<(vault::File, vault::File)> = Vec::new();
+            // Those pieces made durable, each through its writer's own
+            // handles, and the handles closed.
+            let settle = |names: &[String], files: Vec<(vault::File, vault::File)>| -> Result<()> {
+                if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
+                    && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
+                {
+                    return Err(err("a test failed this seal's fsync"));
+                }
+                // Under a cipher the pieces are memory files and their
+                // fsyncs below are of nothing: what makes each durable is
+                // its envelope, written here, where a plain seal pays its
+                // fsync.
+                let from = names.len() - files.len();
+                vault::persist(&dir, || Db::with_ords(&names[from..]))?;
+                for (seg, ordf) in files {
+                    seg.sync_all()?;
+                    shared.drain_steps.stamp(7);
+                    if ord_durable {
+                        ordf.sync_all()?;
+                    }
+                }
+                Ok(())
+            };
             // In a store kept in one file each piece is given the room it
             // will fill, its share of the table's bytes by its keys with a
             // quarter over for what a segment adds, so that a piece is not
@@ -988,6 +1022,11 @@ impl Db {
                 }
                 if at == start {
                     continue;
+                }
+                // Before another piece is opened, so that a seal over any
+                // number of partitions holds a bounded number of files.
+                if files.len() == Db::SEAL_FILES_HELD {
+                    settle(&names, std::mem::take(&mut files))?;
                 }
                 let id = first_id + ri as u64;
                 let tmp = dir.join(format!("seal-{id:08}.tmp"));
@@ -1170,26 +1209,11 @@ impl Db {
                 files.push((seg, ordf));
             }
             // Phase R: every piece is in place and complete, and the
-            // segment work may publish it to readers. Phase D: the
-            // fsyncs, which nothing but the manifest waits for.
+            // segment work may publish it to readers. Phase D: the fsyncs
+            // still owed, which nothing but the manifest waits for.
             seal_readable(&shared, readable, &names, facts);
             shared.drain_steps.stamp(6);
-            // Under a cipher the pieces are memory files and their fsyncs
-            // below are of nothing: what makes each durable is its
-            // envelope, written here, where a plain seal pays its fsync.
-            if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
-                && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
-            {
-                return Err(err("a test failed this seal's fsync"));
-            }
-            vault::persist(&dir, || Db::with_ords(&names))?;
-            for (seg, ordf) in files {
-                seg.sync_all()?;
-                shared.drain_steps.stamp(7);
-                if ord_durable {
-                    ordf.sync_all()?;
-                }
-            }
+            settle(&names, files)?;
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,
             // at the readable landing, before the WAL retires.
@@ -2272,7 +2296,7 @@ impl Db {
                     self.unlist(p, b, t);
                 }
                 if let Some(old) = t.dense[b].take() {
-                    self.fs().cache_bytes.set(
+                    self.set_cache_bytes(
                         self.fs()
                             .cache_bytes
                             .get()

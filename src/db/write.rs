@@ -1821,7 +1821,7 @@ impl Db {
             self.unsynced = self.unsynced.saturating_add(1);
             let due = match self.opts.sync {
                 SyncPolicy::Always => true,
-                SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+                SyncPolicy::EveryN(n) => self.unsynced >= n,
                 SyncPolicy::Explicit => false,
             };
             // A commit that does not sync marks here, before the upkeep
@@ -2694,7 +2694,7 @@ impl Db {
             }
             let due = match self.opts.sync {
                 SyncPolicy::Always => true,
-                SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+                SyncPolicy::EveryN(n) => self.unsynced >= n,
                 SyncPolicy::Explicit => false,
             };
             if due
@@ -2860,6 +2860,8 @@ impl Db {
             );
         }
         debug_assert!(mem.stream, "a direct run's table is its stream");
+        // The file's bytes the table's mapping of it covers.
+        let mut mapped = 0;
         {
             // The records are in the table's stream already, laid out as
             // the file takes them: the writer accounts for each and the
@@ -2919,19 +2921,12 @@ impl Db {
             d.stream_from = mem.stream_tail(wk.writing());
             mem.set_stream_committed(d.stream_from);
             if mem.recycle {
-                // The blocks the file holds whole given up, their records
-                // read through the run's mapping from here on: the mapping
-                // grown over the file and its length published first, so a
-                // reader that finds a block gone finds the bytes.
+                // The run's mapping grown over the file, whose records are
+                // read through it once their blocks are given up.
                 if let Some(base) = d.w.stream_base() {
                     mem.set_stream_base(base);
-                    let written = d.w.file_written();
-                    grow_run_map(wk.writing(), mem, &d.tmp, written, shared)?;
-                    mem.set_run_flushed(written);
-                    let n = mem.recycle_stream(wk.writing(), written, &shared.readers);
-                    shared
-                        .stream_recycled
-                        .fetch_add(n as u64, AtomicOrdering::Relaxed);
+                    mapped = d.w.file_written();
+                    grow_run_map(wk.writing(), mem, &d.tmp, mapped, shared)?;
                 }
             }
         }
@@ -2949,7 +2944,7 @@ impl Db {
         self.unsynced = self.unsynced.saturating_add(1);
         let due = match self.r.opts.sync {
             SyncPolicy::Always => true,
-            SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+            SyncPolicy::EveryN(n) => self.unsynced >= n,
             SyncPolicy::Explicit => false,
         };
         if due {
@@ -3001,7 +2996,29 @@ impl Db {
         // promises of it, and never a batch whose commit failed
         // (`Db::commit`). It stood before the sync, so a batch whose sync
         // failed was read by every handle.
-        self.r.mem().commit(self.wkey.writing());
+        let mem: &MemTable = self.r.mem();
+        mem.commit(self.wkey.writing());
+        if mapped > 0 {
+            // The blocks the file holds whole and synced given up, their
+            // records read through the run's mapping from here on: its
+            // length published first, so a reader that finds a block gone
+            // finds the bytes. Synced, since a page the device refuses is
+            // clean and may leave the cache, and a block given up above it
+            // was its records' other copy. And only of a batch that is
+            // committed: a failure cuts the file back to the commit before
+            // (`unwrite_run_batch`), and a reader of the batch staged reads
+            // it in its blocks.
+            let shared: &Shared = &self.r.shared;
+            let d = self.direct.as_ref().expect("opened above");
+            // Never back, where the helper's extent no longer counts.
+            let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
+            let held = mapped.min(d.w.file_synced()).max(gone);
+            mem.set_run_flushed(held);
+            let n = mem.recycle_stream(self.wkey.writing(), held, &shared.readers);
+            shared
+                .stream_recycled
+                .fetch_add(n as u64, AtomicOrdering::Relaxed);
+        }
         Ok(())
     }
 

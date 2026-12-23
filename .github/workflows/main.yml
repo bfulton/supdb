@@ -319,13 +319,13 @@ jobs:
         run: sh scripts/check.sh cross-arm
 
   tsan:
-    # The shared table's concurrency tests under ThreadSanitizer: its
-    # sequence lock's copies are a race no test sees, since a torn copy is
+    # The engine's tests under ThreadSanitizer: a shared table's sequence
+    # lock's copies are a race no test sees, since a torn copy is
     # thrown away, and the sanitizer does. The group's red inputs run
     # first, in a copy of the tree, and each has to be reported: a plain
     # copy at the lean read, and a read of a freed box.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -338,8 +338,29 @@ jobs:
       # names, installed by the script, so the date is written once.
       - name: The sanitizer's nightly
         run: sh scripts/tsan.sh --install
-      - name: The concurrency tests under the sanitizer
+      - name: The tests under the sanitizer
         run: sh scripts/check.sh tsan
+
+  asan:
+    # The engine's tests under AddressSanitizer: what a reader may still
+    # hold is freed only past every pin, and a read of freed memory passes a
+    # test wherever its bytes still stand. The group's red input, a read of
+    # a freed box, runs first and has to be reported.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      # The nightly the tsan job installs, named once, in its script.
+      - name: The sanitizer's nightly
+        run: sh scripts/tsan.sh --install
+      - name: The tests under the sanitizer
+        run: sh scripts/check.sh asan
 
   loom:
     # The reader table's pins, the state pointer's publish and a shared

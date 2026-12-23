@@ -311,8 +311,8 @@ make that cheap:
   a record only where two keys tie.
 - The **block cache** holds merged results, not disk blocks. For each
   stretch of 64 partition records that a scan reads beneath unsealed
-  writes, it keeps one sorted, merged copy, so the next scan walks that
-  where it would merge again. The copies are kept current with each commit.
+  writes, unless its values are long, it keeps one merged copy, so the next
+  scan walks that instead. The copies are kept current with each commit.
 
 ## Amplification
 
@@ -425,7 +425,7 @@ takes the time and its inputs from its caller, so a test feeds it a trace.
 
 | input | where it comes from |
 |---|---|
-| `B`, the memory for file pages | the cgroup's limit or the machine's memory, or `Options::memory_budget`, less the process's anonymous memory and a margin |
+| `B`, the memory for file pages | the cgroup's limit or the machine's memory, less anonymous memory and a margin; or `Options::memory_budget` less the margin |
 | `raw`, faults a read in the raw form | a model: two sets of pages, the partitions' hash tables and records, each read uniformly under an LRU cache of size `B` (Che's approximation); zero while both fit |
 | `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in `B`, with the form's size taken from a sample of partitions |
 | faults and operations | counted by the handles' threads each 100 ms, only while `raw` says the store may not fit |
@@ -528,7 +528,7 @@ leaves a state the open understands.
 - **A merge** starts only over inputs that a manifest on the device names,
   and its inputs are retired once a manifest names its outputs.
 
-An open takes the lock, takes the newest valid slot, and checks the format
+An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses and leaves every
 file as found. Then it removes what the manifest does not name, and replays
@@ -537,11 +537,11 @@ sequence. Under `SyncPolicy::Always` it makes what it replayed durable
 before it returns.
 
 A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which it is not known what the device holds. A
-failure of that kind is kept, never retried. Linux reports a writeback error
+failed is a sync, after which it is not known what the device holds. Such
+a failure is kept, never retried. Linux reports a writeback error
 once and marks the pages clean, so a second sync would answer `Ok` over
 bytes the device never took. A failed sync, a seal that fails, and a write
-that cannot be put back are all kept (`Db::lost`): no manifest is written
+that cannot be put back are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
 first failure until the store is reopened. Reads go on.
 
@@ -565,9 +565,10 @@ cache, shared between processes and taken back under pressure. The process
 itself holds the unsealed tables, the block cache, the pieces' filters, the
 parts of the form files kept resident, a scan's sorted view of the unsealed
 keys, and what seals and merges have in flight. The tables are bounded by
-the seal threshold and the number of seals in flight. Frozen tables and the
-block cache each have a budget of their own, by default an eighth of memory
-(`Options::frozen_bytes`, `Options::scan_cache_bytes`).
+the seal threshold and the seals in flight. Frozen tables
+have a budget (`Options::frozen_bytes`), the writer's block cache another,
+the callers' handles twice that at most (`Options::scan_cache_bytes`):
+by default an eighth of memory.
 
 ### Reading through a mapping
 
