@@ -178,6 +178,14 @@ pub fn is_cpu(quantity: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || is_ops(&format!("ops{rest}")))
 }
 
+/// Whether a phase's CPU is its operations' to divide: every phase's but
+/// two. The cold reads walk every core's caches over before each round and
+/// read rounds of a control between them, and the rewrite beside reads is
+/// two kinds of operation at once, of which its count is the reads.
+fn cpu_is_of_ops(workload: &str) -> bool {
+    workload != COLD_WORKLOAD && workload != BESIDE_WORKLOAD
+}
+
 /// The phase a lag point's burst is timed under (`lag_sweep`): its rate is
 /// the point's `updates_per_s_lag<N>pct` under `scan-lag`, its operations
 /// and its seconds under this name.
@@ -3595,6 +3603,9 @@ struct Counting<'a> {
     /// The process's CPU where the phase in hand began (`start_cpu`), taken
     /// by its end.
     cpu_at: std::cell::Cell<Option<u64>>,
+    /// The CPU spent in the timed parts of the phase in hand (`spent`),
+    /// where it named any.
+    cpu_in: std::cell::Cell<Option<u64>>,
     trace: Option<PhaseTrace>,
 }
 
@@ -3626,6 +3637,7 @@ impl<'a> Counting<'a> {
             secs: Vec::new(),
             cpu: Vec::new(),
             cpu_at: std::cell::Cell::new(None),
+            cpu_in: std::cell::Cell::new(None),
             trace,
         })
     }
@@ -3659,7 +3671,21 @@ impl<'a> Counting<'a> {
     /// Starts the phase's CPU: what `begin` does, for a phase no count is
     /// read around.
     fn start_cpu(&self) {
+        self.cpu_in.set(None);
         self.cpu_at.set(Some(Self::cpu_now()));
+    }
+
+    /// `work`, a timed part of the phase in hand: the phase's CPU is what
+    /// its parts spent, together, and nothing between them. A phase that
+    /// builds a store primes a pool, opens the store and drops the one
+    /// before it beside every build (`repeat_until_min`), none of it in the
+    /// phase's seconds.
+    fn spent<T>(&self, work: impl FnOnce() -> T) -> T {
+        let at = Self::cpu_now();
+        let got = work();
+        let us = Self::cpu_now().saturating_sub(at);
+        self.cpu_in.set(Some(self.cpu_in.get().unwrap_or(0) + us));
+        got
     }
 
     /// The readings before a phase's first operation, or none unbounded.
@@ -3692,10 +3718,16 @@ impl<'a> Counting<'a> {
         secs: f64,
     ) {
         // First, so that nothing read or written below is the phase's.
-        if let (Some(at), true) = (self.cpu_at.take(), ops > 0) {
-            let us = Self::cpu_now().saturating_sub(at) as f64 / ops as f64;
-            self.cpu
-                .push((workload.to_string(), suffix.to_string(), us));
+        if let (Some(at), true) = (self.cpu_at.take(), ops > 0 && cpu_is_of_ops(workload)) {
+            let us = self
+                .cpu_in
+                .take()
+                .unwrap_or_else(|| Self::cpu_now().saturating_sub(at));
+            self.cpu.push((
+                workload.to_string(),
+                suffix.to_string(),
+                us as f64 / ops as f64,
+            ));
         }
         self.mark(workload, suffix);
         self.ops
@@ -4118,7 +4150,7 @@ fn ordered_load(
 ) -> Result<Loaded, String> {
     let ((secs, _, commits), device) = device_window(e, arm, size, counting, false, |e| {
         e.ordered_load(true)?;
-        let got = load(e, size, plan, payload, Batch::flush, |i| i)?;
+        let got = counting.spent(|| load(e, size, plan, payload, Batch::flush, |i| i))?;
         e.ordered_load(false)?;
         Ok(got)
     })?;
@@ -4268,7 +4300,7 @@ fn shuffled_load(
 ) -> Result<Loaded, String> {
     let perm = Permutation::new(size, 0x5EED);
     let ((secs, _, commits), device) = device_window(e, arm, size, counting, true, |e| {
-        load(e, size, plan, payload, Batch::flush, |i| perm.at(i))
+        counting.spent(|| load(e, size, plan, payload, Batch::flush, |i| perm.at(i)))
     })?;
     zpages_refusal(arm, size, ZStage::Shuffled, e.zpages_state())?;
     Ok(Loaded {
@@ -5432,14 +5464,16 @@ fn one_pass(
         let (mut e, (form, values, append_s), _) =
             repeat_until_min(dir, plan, size, plan.min_pass_secs, |dir| {
                 let mut e = engines::open_sized(arm, dir, &sizing)?;
-                let got = multi::append(
-                    e.as_mut(),
-                    arm,
-                    size,
-                    plan,
-                    &shape,
-                    engines::multimap_form(arm),
-                )?;
+                let got = counting.spent(|| {
+                    multi::append(
+                        e.as_mut(),
+                        arm,
+                        size,
+                        plan,
+                        &shape,
+                        engines::multimap_form(arm),
+                    )
+                })?;
                 Ok((e, got))
             })?;
         counting.end(c0, &append_phase(workload), "", None, values, append_s);
@@ -5477,8 +5511,8 @@ fn one_pass(
                 dir,
                 &pass_sizing(plan, size, map_gb, plan.value_size as u64),
             )?;
-            let (secs, _, commits) =
-                load(e.as_mut(), size, plan, payload, Batch::flush_updates, |i| i)?;
+            let (secs, _, commits) = counting
+                .spent(|| load(e.as_mut(), size, plan, payload, Batch::flush_updates, |i| i))?;
             let got = Loaded {
                 loads: 1,
                 secs,
@@ -10333,13 +10367,34 @@ mod tests {
         c.start_cpu();
         c.end(None, "load", "_3t", None, 0, 1.0);
         c.end(None, "read", "", None, 5, 1.0);
-        let [(w, s, us)] = &c.cpu[..] else {
-            panic!("one phase began and made operations: {:?}", c.cpu)
-        };
-        assert_eq!((w.as_str(), s.as_str()), ("scan", ""));
+        // A phase of timed parts is what they spent together, whatever runs
+        // between them, and the phase after it has none of it. Each part's
+        // reading is set by hand, where the other tests of this process
+        // cannot move it.
+        let b = c.begin();
+        c.spent(|| spin(1));
+        c.cpu_in.set(Some(300));
+        c.spent(|| spin(1));
+        assert!(c.cpu_in.get() >= Some(1_300), "{:?}", c.cpu_in.get());
+        c.cpu_in.set(Some(300));
+        spin(40);
+        c.end(b, "load", "", None, 100, 1.0);
+        let b = c.begin();
+        c.spent(|| ());
+        c.end(b, COLD_WORKLOAD, "", None, 5, 1.0);
+        let b = c.begin();
+        c.end(b, BESIDE_WORKLOAD, "", None, 5, 1.0);
+        let b = c.begin();
+        spin(40);
+        c.end(b, "multi", "", None, 10, 1.0);
+        let named: Vec<_> = c.cpu.iter().map(|(w, s, _)| (&w[..], &s[..])).collect();
+        assert_eq!(named, [("scan", ""), ("load", ""), ("multi", "")]);
         // Forty milliseconds over ten operations, beside whatever the other
         // tests of this process did meanwhile.
-        assert!(*us >= 4_000.0, "{us}");
+        for i in [0, 2] {
+            assert!(c.cpu[i].2 >= 4_000.0, "{:?}", c.cpu);
+        }
+        assert_eq!(c.cpu[1].2, 3.0);
     }
 
     #[test]
