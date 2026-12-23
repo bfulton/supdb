@@ -497,7 +497,9 @@ impl Reader {
             return;
         }
         let since = &self.shared.own().memos_freed;
-        if since.fetch_add(freed, AtomicOrdering::Relaxed) + freed < stride {
+        // Asked at a quarter of the stride: the look trims at a stride of its
+        // own, and what it finds short stands beside what is not asked for.
+        if since.fetch_add(freed, AtomicOrdering::Relaxed) + freed < stride / 4 {
             return;
         }
         since.store(0, AtomicOrdering::Relaxed);

@@ -87,6 +87,16 @@ fn handles(name: &str, stated: Option<u64>) -> (u64, u64, Db) {
     );
     let with = anon();
     println!("{name}: {before} with no handle, {with} with {HANDLES}");
+    if stated.is_none() {
+        // One handle's, half a stride, are asked about by themselves: the
+        // look counts its own stride from the last trim.
+        let r = standing.pop().unwrap();
+        let begun = standing[0].forms_trims_begun();
+        drop(r);
+        common::wait_for("a look for one handle's", || {
+            standing[0].forms_trims_begun() > begun
+        });
+    }
     drop(standing);
     let _ = std::fs::remove_dir_all(&d);
     (before, with, db)
