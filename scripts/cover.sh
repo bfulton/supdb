@@ -140,6 +140,7 @@ report() {
     echo "cover: could not read the profile: llvm-cov warned of the counts"
     return 1
   fi
+  sed 's/^warning: /cover: llvm-cov: /' "$err"
   rm -f "$err"
   # shellcheck disable=SC2086
   python3 scripts/cover.py ${COVER_RELIST:+--relist} . "$dir/cover.lcov" "$dir/unreached.txt" $held || return 1
@@ -153,7 +154,7 @@ fi
 target=${COVER_TARGET:-target/cover}
 mkdir -p "$target"
 target=$(cd "$target" && pwd -P)
-rm -rf "$target/raw" "$target/build-raw" "$target/objects.txt" "$target/cover.profdata" "$target/cover.lcov" "$target/unreached.txt"
+rm -rf "$target/raw" "$target/build-raw" "$target/objects.txt" "$target/cover.profdata" "$target/cover.lcov" "$target/unreached.txt" "$target/runs.log"
 mkdir -p "$target/raw"
 
 list=tests/data/unreached.txt
@@ -236,7 +237,17 @@ run() {
     echo "cover: did not run: a test failed (above; $target/run.log)"
     exit 1
   }
+  cat "$target/run.log" >>"$target/runs.log"
   grep "^test result" "$target/run.log" | sort | uniq -c
+}
+# A range of the fuzz, held to having run: libtest answers 0 to a name no
+# test has.
+range() {
+  run env "$@" cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
+  grep -q "^test fuzz_range \.\.\. ok" "$target/run.log" || {
+    echo "cover: did not run: the fuzz has no fuzz_range"
+    exit 1
+  }
 }
 # shellcheck disable=SC2086
 run cargo test --profile checked --no-fail-fast $targets -- --color never
@@ -247,11 +258,9 @@ ran=$(grep -c "^     Running " "$target/run.log" || true)
   echo "cover: did not run: cargo built $nobj test binaries and ran $ran"
   exit 1
 }
-ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-  run cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
-ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
-  ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-  run cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
+range ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24
+range ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
+  ZFUZZ_FROM=0 ZFUZZ_TO=24
 
 # The red inputs first: a report that has not failed where it must has
 # earned no verdict on the run.

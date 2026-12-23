@@ -39,3 +39,16 @@ jobs:
         run: sh scripts/deps.sh cover
       - name: The lines no test reaches, held to the list
         run: sh scripts/check.sh cover
+      # What the count was read from, for a run whose rows another machine
+      # does not read.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: cover
+          if-no-files-found: ignore
+          path: |
+            target/cover/run.log
+            target/cover/runs.log
+            target/cover/objects.txt
+            target/cover/cover.lcov
+            target/cover/unreached.txt
