@@ -1242,6 +1242,7 @@ mod tests {
         }
         assert_eq!(renamed("read", "reads_per_s_3t"), None);
         assert_eq!(renamed("scan", "entries_per_s"), None);
+        assert_eq!(gone(&held("scan", "supdb", "entries_per_s", full), &[]), 1);
         // A snapshot's bytes are left out of a rep, and are gone with the last.
         let h = held("snapshot-hold", "supdb", "held_disk_bytes_per_byte", full);
         let mut row = new.clone();
