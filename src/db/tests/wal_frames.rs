@@ -91,6 +91,7 @@ fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
         0,
         0,
         true,
+        &Default::default(),
         |k, q, key, v| got.push((k, q, key.to_vec(), v.to_vec())),
         |a, _| Ok(a),
     );
@@ -494,6 +495,7 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
         true,
         None,
         &mut None,
+        &Default::default(),
         |kind, _, k, v| {
             got.push(match kind {
                 WAL_PUT => format!("{}={}", s(k), s(v)),

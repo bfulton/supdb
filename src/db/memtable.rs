@@ -2225,6 +2225,17 @@ impl ByteArena {
         })
     }
 
+    /// Writer: whether reservations of `n` bytes together are sure to fit
+    /// below the arena's end. Of two blocks in a row the second's first
+    /// range did not fit in the first, and a range of over a block takes its
+    /// length rounded up behind a block it may leave near empty: three
+    /// blocks for each block of bytes at the most.
+    pub(super) fn takes(&self, w: Writing<'_>, n: usize) -> bool {
+        self.tail.with(w, |t| {
+            Self::fits(t, n) || t.next_block + 3 * (n >> self.shift) + 3 <= self.top
+        })
+    }
+
     /// The tail stepped to a fresh block that holds `n` bytes.
     #[cold]
     #[inline(never)]
@@ -5139,6 +5150,23 @@ impl MemTable {
 
     /// The bytes of the value arena a delete takes: a tombstone.
     pub(super) const DELETE_BYTES: usize = CHUNK_HDR;
+
+    /// Writer, the one writer's hashed table: whether a batch whose frames
+    /// take `n` bytes of a log is sure to fit in what is left of what the
+    /// table addresses. A record's frame is longer than its key and what the
+    /// value arena keeps of it (`FRAME_HEADER`, a sequence and a kind), so
+    /// `n` bounds the batch in either arena, and by the shortest frame its
+    /// records in the two slabs. An empty table is not asked: it holds any
+    /// batch that a table held.
+    pub(super) fn takes(&self, mut w: Writing<'_>, n: usize) -> bool {
+        const _: () = assert!(CHUNK_HDR <= FRAME_HEADER + 9);
+        let records = n / (FRAME_HEADER + 9);
+        let numbers = SLAB_BLOCKS << SLAB_SHIFT;
+        self.vals.takes(w.by_ref(), n)
+            && self.keys.takes(w, n)
+            && self.log.len() + records <= numbers
+            && self.len() + records <= numbers
+    }
 
     /// Writer, the one writer's hashed table: room made for one write --
     /// an append, a put or a delete -- of a key `klen` bytes long whose

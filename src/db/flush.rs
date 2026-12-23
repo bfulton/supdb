@@ -227,7 +227,7 @@ impl Db {
             self.wal.seq += 1;
             self.unframed_to = self.wal.seq;
         }
-        self.seal_table(frozen)
+        self.seal_table(frozen, self.wal.seq)
     }
 
     /// Whether a handle alive has written since the store last found the
@@ -701,8 +701,34 @@ impl Db {
         Ok(())
     }
 
+    /// An open's: `table`, the live one, which holds what the replay met
+    /// below sequence `end` and no more, frozen under `next`, the table the
+    /// replay went on in, and handed to its seal, once the frozen list has
+    /// room for it as a commit's freeze waits for it (`land_seal`). A failure
+    /// is the open's, with every log file where it was.
+    #[cold]
     #[inline(never)]
-    pub(super) fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
+    pub(super) fn seal_replayed(
+        &mut self,
+        table: std::sync::Arc<MemTable>,
+        end: u64,
+        next: std::sync::Arc<MemTable>,
+    ) -> Result<()> {
+        let _op = self.op();
+        self.land_seal()?;
+        let frozen = self.freeze_table_under(&table, next);
+        debug_assert!(frozen, "the open's one thread writes, and has the room");
+        self.seal_table(table, end)
+    }
+
+    /// `table`, frozen, written out by a thread of its own as the segments
+    /// that hold what was written below sequence `end_seq`.
+    #[inline(never)]
+    pub(super) fn seal_table(
+        &mut self,
+        table: std::sync::Arc<MemTable>,
+        end_seq: u64,
+    ) -> Result<()> {
         // The file this seal retires, when it rotates one; otherwise the
         // seal ends at the live file's sequence and the files a size
         // rotation closed since the last seal retire with it. The new
@@ -756,7 +782,6 @@ impl Db {
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
         let ord_durable = self.opts.ord_durable;
-        let end_seq = self.wal.seq;
         let limit = self.partition_limit();
         let mem = table.clone();
         let shared = self.shared.clone();
@@ -1376,7 +1401,7 @@ impl Db {
             // behind it, and the writer's next write froze it into a slot
             // no landing would retire, so every `land_seal` after waited
             // on a seal that did not exist.
-            self.seal_table(table.clone())?;
+            self.seal_table(table.clone(), self.wal.seq)?;
         }
         self.mem_handed = Some(table);
         self.mem_bytes = 0;

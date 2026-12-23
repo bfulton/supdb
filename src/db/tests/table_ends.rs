@@ -145,6 +145,40 @@ fn a_tables_ends_refuse_and_take_nothing() {
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
 }
 
+/// A batch that an arena takes (`ByteArena::takes`) finds room for each of
+/// its ranges, whatever their lengths and wherever the tail stands: a range
+/// of over a block behind one that leaves its block near empty, pairs that
+/// share no block, and small ones.
+#[test]
+fn what_an_arena_takes_it_has_room_for() {
+    // SAFETY: the arenas below are this test's own, written on its thread,
+    // a proof at a time.
+    let writing = || unsafe { Writing::for_test() };
+    let (mut taken, mut full) = (0, 0);
+    for pair in [[1, 4097], [1, 8192], [2049, 2048], [4096, 1], [100, 700]] {
+        for before in [0, 1, 4095, 4096, 9000] {
+            for pairs in 1..12 {
+                let a = ByteArena::with_shift(12, heap()).ending_at(20 << 12);
+                let lay = |n: usize| {
+                    a.room(writing(), n).map(|()| {
+                        a.reserve(writing(), n);
+                    })
+                };
+                lay(before).unwrap();
+                if !a.takes(writing(), pairs * (pair[0] + pair[1])) {
+                    full += 1;
+                    continue;
+                }
+                taken += 1;
+                for n in (0..pairs).flat_map(|_| pair) {
+                    lay(n).unwrap_or_else(|e| panic!("{pair:?} x {pairs} at {before}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(taken > 50 && full > 50, "{taken} taken, {full} not");
+}
+
 /// A shared table whose cap lies past what it addresses is full there, by
 /// its values, by a value over many blocks, by its entry numbers and, a
 /// table of records, by the four gigabytes a slot and an entry name a
@@ -230,4 +264,167 @@ fn a_shared_table_is_full_at_the_end_of_what_it_addresses() {
         assert!(!put(&m, &mut l, b"k", b"v"));
         st.claimed.store(0, AtomicOrdering::Relaxed);
     }
+}
+
+/// The logs of the tables that stood at a crash, more together than one
+/// table addresses, open: the replay goes on in another table at a batch's
+/// start, and seals the ones it filled. Every value stands once and in its
+/// order, at that open and at the ones after it, with a crash behind each:
+/// a log file goes with the seal that covers it and never with one before.
+#[test]
+fn logs_of_more_than_a_table_replay_into_several() {
+    // The big values of the first batch, the batches, the blocks a table
+    // has at the opens, the tables the replay fills before the last, and
+    // the log files the last lies over. Three batches a table; a table
+    // begun in a file that another follows; a first batch past what an
+    // empty table is sure to take, which begins no other; and a table a
+    // batch, more of them than the frozen list has places.
+    for (first, n, top, filled, live) in [
+        (1, 7, 5, 2, 1),
+        (2, 6, 6, 1, 2),
+        (2, 6, 5, 2, 1),
+        (1, 7, 3, 6, 1),
+    ] {
+        replayed_into_several(first, n, top, filled, live);
+    }
+}
+
+fn replayed_into_several(first: usize, n: usize, top: usize, filled: u64, live: usize) {
+    let dir = std::env::temp_dir().join(format!(
+        "supdb-next-table-ends-replay-{first}-{top}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        direct_ingest: false,
+        seal_bytes: 4 << 20,
+        ..Options::default()
+    };
+    let wals = || {
+        let names = crate::db::vault::names(&dir).unwrap();
+        names.iter().filter(|n| n.starts_with("wal-")).count()
+    };
+    let bigs = |i: usize| if i == 0 { first } else { 1 };
+    // Every key's values, by their first bytes, and the batches' own keys.
+    let holds = |db: &Db, n: usize, what: &str| {
+        for k in 0..3 {
+            let mut got = Vec::new();
+            db.read_all(format!("m{k}").as_bytes(), |v| {
+                assert_eq!(v.len(), 3 << 20);
+                got.push(v[0] as usize)
+            })
+            .unwrap();
+            let want: Vec<usize> = (0..n)
+                .filter(|i| i % 3 == k)
+                .flat_map(|i| vec![i; bigs(i)])
+                .collect();
+            assert_eq!(got, want, "{what}: m{k}");
+        }
+        for i in 0..n {
+            let mut got = 0;
+            db.read_all(format!("b{i}").as_bytes(), |_| got += 1)
+                .unwrap();
+            assert_eq!(got, 1, "{what}: b{i}");
+        }
+    };
+    let batch = |db: &mut Db, i: usize| {
+        for _ in 0..bigs(i) {
+            db.append(format!("m{}", i % 3).as_bytes(), &vec![i as u8; 3 << 20]);
+        }
+        db.put(format!("b{i}").as_bytes(), b"v");
+        db.commit().unwrap();
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    for i in 0..n {
+        batch(&mut db, i);
+    }
+    let before = wals();
+    assert!(
+        db.frozen_tables() >= 2 && before == 4,
+        "{} tables frozen beside the live one, over {before} files",
+        db.frozen_tables()
+    );
+    db.crash();
+    ARENA_TOP.with(|t| t.set(top));
+    let mut db = Db::open(&dir, opts.clone()).unwrap();
+    holds(&db, n, "opened");
+    db.settle().unwrap();
+    assert_eq!(db.frozen_tables(), 0);
+    let joins = db.shared.seal_counts.joins.load(AtomicOrdering::Relaxed);
+    assert_eq!(joins, filled, "a seal for each table the replay filled");
+    assert!(db.open_replayed[1] >= ((n - 1 + first) * (3 << 20)) as u64);
+    {
+        let _op = db.op();
+        assert!(!db.segs().is_empty(), "the filled tables sealed");
+        assert!(!db.mem().is_empty(), "the last one is live");
+        assert_eq!(
+            db.segs()
+                .iter()
+                .filter_map(|s| Db::name_end_seq(&s.name))
+                .max(),
+            Some(db.mem().from.load(AtomicOrdering::Relaxed)),
+            "and begins where the segments end"
+        );
+    }
+    holds(&db, n, "sealed");
+    db.crash();
+    assert_eq!(wals(), live, "the files under the live table stand alone");
+    let mut db = Db::open(&dir, opts.clone()).unwrap();
+    holds(&db, n, "opened again");
+    batch(&mut db, n);
+    holds(&db, n + 1, "a batch on");
+    db.close().unwrap();
+    let db = Db::open(&dir, opts).unwrap();
+    holds(&db, n + 1, "closed and opened");
+    drop(db);
+    ARENA_TOP.with(|t| t.set(ARENA_BLOCKS));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Under `Options::manifest_pending` the slot that names a seal's segments
+/// before their sync retires none of the log files the open found, which
+/// the slot before it needs where a power cut leaves the segments torn;
+/// the slot that names them durable does.
+#[test]
+fn a_pending_slot_keeps_the_logs_an_open_found() {
+    let dir = std::env::temp_dir().join(format!(
+        "supdb-next-table-ends-pending-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        direct_ingest: false,
+        manifest_pending: true,
+        seal_bytes: 1 << 20,
+        ..Options::default()
+    };
+    let wals = || {
+        let names = crate::db::vault::names(&dir).unwrap();
+        names.iter().filter(|n| n.starts_with("wal-")).count()
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    for i in 0..3 {
+        db.put(format!("k{i}").as_bytes(), &vec![i; 2 << 20]);
+        db.commit().unwrap();
+    }
+    db.crash();
+    let found = wals();
+    assert!(found >= 3, "{found} files under the tables of the crash");
+    let mut db = Db::open(&dir, opts).unwrap();
+    db.hold_seal_durable(true);
+    db.seal().unwrap();
+    // Counted once the pending slot has landed and what it retires has
+    // gone.
+    let counts = &db.shared.seal_counts.publish_ns;
+    crate::bytes::wait_for("the pending slot", || {
+        counts.load(AtomicOrdering::Relaxed) > 0
+    });
+    assert_eq!(wals(), found, "a pending slot retired a log file");
+    db.hold_seal_durable(false);
+    db.flush().unwrap();
+    db.close().unwrap();
+    assert_eq!(wals(), 1, "the live file alone stands");
+    let _ = std::fs::remove_dir_all(&dir);
 }

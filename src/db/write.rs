@@ -849,6 +849,7 @@ impl Db {
                 i == 0,
                 None,
                 &mut None,
+                &Default::default(),
                 |_, _, _, _| {},
                 &mut fill,
             )?;
@@ -1011,6 +1012,7 @@ impl Db {
                 i == 0,
                 None,
                 &mut link,
+                &Default::default(),
                 |_, _, _, _| {},
                 &mut fill,
             )?;
@@ -2463,6 +2465,7 @@ impl Db {
                     true,
                     None,
                     &mut None,
+                    &Default::default(),
                     &mut apply,
                     |n, _| Ok(n),
                 )?
@@ -2478,6 +2481,7 @@ impl Db {
                     next,
                     from,
                     true,
+                    &Default::default(),
                     &mut apply,
                     |n, _| Ok(n),
                 )?
