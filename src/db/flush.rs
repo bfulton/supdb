@@ -1205,17 +1205,14 @@ impl Db {
                 files.push((seg, ordf));
             }
             shared.drain_steps.stamp(6);
-            seal_hold_wait(&shared, SEAL_HOLD_SYNC);
+            seal_placed(&shared, readable, &names, facts);
             settle(&names, files)?;
-            // Every piece in place and synced: the segment work may publish
-            // it to readers. Never before the syncs' `Ok`: the kernel drops
-            // the pages of a write it could not make, and a read of a
-            // segment published over them has what the device holds. Until
-            // here, and for good where a sync fails, the table answers.
-            seal_readable(&shared, readable, &names, facts);
+            // Until here, and for good where a sync fails, the table
+            // answers.
+            seal_readable(&shared, readable);
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,
-            // at the readable landing, before the WAL retires.
+            // beside the syncs above, before the WAL retires.
             Ok(names)
         };
         self.hand_seal(job, table, retiring, None, false)?;
@@ -1479,6 +1476,19 @@ impl Db {
     /// replayed ones among them, the flush answers only once the slot that
     /// names the segment is synced.
     ///
+    /// Where every write was durable before the flush -- under
+    /// `SyncPolicy::Always`, or with the log synced by the flush itself --
+    /// it is answered once its segment is written, and the segment takes
+    /// over from the table once its sync has returned: until then the
+    /// table answers every read, a scan several times slower than the
+    /// segment will, and a call that reports the store's segments
+    /// (`Db::stats`, `Reader::levels`) waits for that moment. A caller that
+    /// flushes to read fast makes one before it reads, or `settle`, which
+    /// waits for the merges as well. A
+    /// sync that fails after the answer lost nothing the flush promised,
+    /// which the log holds; it is kept, as below, and the table answers
+    /// the reads until the store is reopened.
+    ///
     /// Where the store does not partition on a flush
     /// (`Options::partition_on_flush` off), a merge in flight is not the
     /// flush's to wait for: a flush that finds one answers once its seal
@@ -1594,8 +1604,8 @@ impl Db {
         let sealed = sealed.map_err(|e| self.heard(std::io::Error::from(e)));
         if sealed.is_ok() {
             // Every seal handed before the drain has landed with its
-            // fsyncs done, or the drain was answered at its seal's readable
-            // landing with nothing owed a sync, no run loose among it
+            // fsyncs done, or the drain was answered with its seal's
+            // segments in place and nothing owed a sync, no run loose among it
             // (`Options::drain_answers_readable`): no run is loose, and a
             // handle kept on one would keep its file's blocks past the
             // merge that retires it.

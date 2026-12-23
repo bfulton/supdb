@@ -2109,20 +2109,24 @@ pub struct Options {
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
     /// (`Db::owes_sync`) and the drain's own run of ordered ingest, if it
     /// closed one, has every commit synced and its name behind a barrier
-    /// -- is answered once its seal's segments are synced and published, and the
-    /// rest of the seal's landing follows in the segment work's loop: the
-    /// directory's fsync of the segments' names, its
-    /// manifest slot and the retirement of the log and the temp name it
-    /// covers. Its durability never rested on them: a run of ordered
-    /// ingest synced its records and markers at every commit and keeps its
-    /// temp name until a slot names its segment, so an open after a crash
-    /// finishes the run again from it, and a memtable's frames were synced
-    /// in the log, which retires only behind that slot and replays where it
-    /// was not. What the strict drain waited for after the publish was the
-    /// directory's fsync at the readable landing, which waits on the
-    /// journal commit the seal's own fsync forces, and then the join: at
-    /// ten thousand keys 1.1 to 1.8 ms of the shuffled load's drain of 5.6
-    /// and 0.5 of the ordered load's 1.9, with the fsync done inside it.
+    /// -- is answered once its seal's segments are written, and the rest
+    /// follows behind the answer: the segments' syncs, on the seal's
+    /// thread, their opens and the directory's fsync of their names beside
+    /// those in the segment work's loop, and then the landings. The
+    /// segments take over from the table once their syncs have returned,
+    /// so a reader is given bytes from memory or from a file whose sync
+    /// answered `Ok`; what reports the store's segments waits for that
+    /// moment (`Shared::await_owed_landing`). The flush's durability never
+    /// rested on them: a run of ordered ingest synced its records and
+    /// markers at every commit and keeps its temp name until a slot names
+    /// its segment, so an open after a crash finishes the run again from
+    /// it, and a memtable's frames were synced in the log, which retires
+    /// only behind that slot and replays where it was not. A sync that
+    /// fails behind the answer is kept and told as every kept failure is
+    /// (`Db::lost`). Answered behind the segments' sync instead, the loads
+    /// of ten thousand to a hundred thousand keys, which end in a flush,
+    /// waited for the device to take the whole segment once more than
+    /// they had to.
     /// Only where the segment work has a thread of its own (inline, nothing
     /// would land the seal until the writer's next operation), where the
     /// drain's seal is the one in flight and leaves no level-0 piece and no

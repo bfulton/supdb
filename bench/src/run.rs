@@ -5206,8 +5206,8 @@ fn one_pass(
     }
     // What the loaded store occupies, read after the read pass and outside
     // every clock: reads write nothing, so it is the load's store, and the
-    // work the load's `sync` left standing -- supdb's seal answered at its
-    // readable landing, its fsyncs and manifest slot to come -- has had the
+    // work the load's `sync` left standing -- supdb's flush answered with its
+    // seal's files written, their fsyncs and manifest slot to come -- has had the
     // pass to land, where read straight after the `sync` it was read before
     // the slot and with the log the slot retires. Whether any stood still
     // is recorded beside it (`read_seal_in_flight` and the rest).
@@ -11271,6 +11271,10 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut e = engines::open(arm, &dir, 1).unwrap();
             load(e.as_mut(), size, &plan, &payload, Batch::flush, |i| i).unwrap();
+            // Asked before the reads, as the runner's pass asks it: supdb
+            // answers once the load's segment has landed, and a read before
+            // that is of the table, which no form or index serves.
+            e.memtable_entries();
             // The threads' own counters are Linux's `/proc` files, read by
             // the runner only for a bounded pass, whose bound is a
             // cgroup's; elsewhere the pass counts nothing, as the runner's

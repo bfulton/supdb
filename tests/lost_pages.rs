@@ -65,8 +65,12 @@ fn a_segment(p: &Path) -> bool {
 }
 
 /// A seal whose segment's fsync fails, its pages gone at once, beside a
-/// reader that reads every key in a loop.
-fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64) {
+/// reader that reads every key in a loop. `early`: the flush, whose
+/// writes were durable before it, is answered ahead of that fsync, and the
+/// next commit and flush answer its failure. A table with a replacing
+/// write in it makes a piece the flush has to merge, which waits.
+fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64, early: bool) {
+    let synced = matches!(sync, SyncPolicy::Always);
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     s.evict_lost();
@@ -77,10 +81,14 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
         sync,
         ..common::files(Options::default())
     };
-    let mut db = Db::create(&d, opts).unwrap();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
     for n in 0..KEYS {
         let i = if ordered { n } else { (n * 171) % KEYS };
-        db.put(&key(i), &val(i));
+        if early {
+            db.append(&key(i), &val(i));
+        } else {
+            db.put(&key(i), &val(i));
+        }
     }
     db.commit().unwrap();
     let r = db.reader().unwrap();
@@ -112,6 +120,7 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
     });
     s.before_sync({
         let (passes, held) = (passes.clone(), held.clone());
+        let h = std::sync::Mutex::new(db.reader().unwrap());
         Arc::new(move |w: &str, p: &Path| {
             // The writer's sync of a run's records, beside the close: made
             // between the close's last write and its fsync, it would cover
@@ -124,11 +133,22 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
                 common::wait_for("the reader's passes", || {
                     passes.load(SeqCst) >= from.saturating_add(PASSES)
                 });
+                if early {
+                    let h = h.lock().unwrap();
+                    common::wait_for("the look waiting", || h.wake_counts().owed.0 > 0);
+                }
                 held.fetch_add(1, SeqCst);
             }
         })
     });
+    // A look at the segments from another thread, begun before the failure:
+    // it waits, and the stop answers it, by its wake and not the wait's
+    // clock.
+    db.set_wait_floor(std::time::Duration::from_secs(120));
     let told = db.flush();
+    let look = db.reader().unwrap();
+    let (tx, looked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(look.levels()));
     // A flush answered before the fsync has failed, as it is at an early
     // landing, is read past the failure all the same.
     common::wait_for("the pages lost", || s.evicted() > 0);
@@ -146,25 +166,171 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
         bad.len(),
         bad[0]
     );
-    assert!(told.is_err(), "the flush over a failed fsync answered Ok");
-    drop(db);
+    assert_eq!(told.is_ok(), early, "the flush: {told:?}");
+    assert_eq!(db.seal_waits().drains_early, u64::from(early));
+    common::wait_for("the failure kept", || db.seals_wedged());
+    let at = looked.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(at, Ok((0, 0)), "the look over a failed sync");
+    db.put(b"after", b"the failure");
+    assert!(db.commit().is_err(), "a commit after the failure");
+    assert!(db.sync().is_err(), "a sync after the failure");
+    assert!(db.flush().is_err(), "a flush after the failure");
+    assert!(db.settle().is_err(), "a settle after the failure");
+    let bad = wrong(&db.reader().unwrap(), KEYS);
+    assert!(bad.is_empty(), "after it: {} wrong, {bad:?}", bad.len());
+    assert!(db.close().is_err(), "the close after the failure");
     drop(s);
+    let db = Db::open(&d, opts).unwrap();
+    // What no sync covered is the policy's to lose.
+    if synced {
+        let bad = wrong(&db.reader().unwrap(), KEYS);
+        assert!(bad.is_empty(), "reopened: {} wrong, {bad:?}", bad.len());
+    }
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn a_table_whose_seal_fails_its_sync_is_read_right() {
-    a_failed_seal("lost-seal", false, SyncPolicy::Always, 0);
+    a_failed_seal("lost-seal", false, SyncPolicy::Always, 0, true);
+}
+
+/// A table whose flush waits for its seal.
+#[test]
+fn a_table_whose_piece_fails_its_sync_is_read_right() {
+    a_failed_seal("lost-piece", false, SyncPolicy::Always, 0, false);
 }
 
 /// The run's close on the writer, whose commits were synced.
 #[test]
 fn an_ordered_run_whose_sync_fails_is_read_right() {
-    a_failed_seal("lost-run", true, SyncPolicy::Always, 1);
+    a_failed_seal("lost-run", true, SyncPolicy::Always, 1, true);
 }
 
 /// The run's close on the seal's thread, which a run owed a sync takes.
 #[test]
 fn an_ordered_run_closed_on_the_seal_thread_whose_sync_fails_is_read_right() {
-    a_failed_seal("lost-run-seal", true, SyncPolicy::EveryN(1000), 0);
+    a_failed_seal("lost-run-seal", true, SyncPolicy::EveryN(1000), 0, false);
+}
+
+/// The directory's fsync for a seal's names is made beside the segment's
+/// own and not after it: the segment's is held until the directory's has
+/// answered, which a landing that began its work at the segment's `Ok`
+/// would never come to. One device wait and not two, in the three places
+/// a seal is closed.
+#[test]
+fn a_seals_directory_is_synced_beside_its_segment() {
+    for (name, ordered, sync, closes_inline) in [
+        ("beside-seal", false, SyncPolicy::Always, 0),
+        ("beside-run", true, SyncPolicy::Always, 1),
+        ("beside-run-seal", true, SyncPolicy::EveryN(1000), 0),
+    ] {
+        let d = scratch(name);
+        let s = cutfs::watch(&[&d]);
+        let opts = Options {
+            sync,
+            ..common::files(Options::default())
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for n in 0..KEYS {
+            let i = if ordered { n } else { (n * 171) % KEYS };
+            db.append(&key(i), &val(i));
+        }
+        db.commit().unwrap();
+        let dirs = Arc::new(AtomicU64::new(0));
+        let held = Arc::new(AtomicU64::new(0));
+        let beside = Arc::new(AtomicBool::new(false));
+        s.after_sync({
+            let (dirs, d) = (dirs.clone(), d.clone());
+            Arc::new(move |_: &str, p: &Path, _, _| {
+                if p == d {
+                    dirs.fetch_add(1, SeqCst);
+                }
+            })
+        });
+        s.before_sync({
+            let (dirs, held, beside) = (dirs.clone(), held.clone(), beside.clone());
+            Arc::new(move |w: &str, p: &Path| {
+                // The seal's, the first: a merge the settle runs syncs its
+                // outputs with no directory's beside.
+                if w == "fsync" && a_segment(p) && held.fetch_add(1, SeqCst) == 0 {
+                    let from = dirs.load(SeqCst);
+                    // Caught, since a panic cannot leave the layer.
+                    let seen = std::panic::catch_unwind(|| {
+                        common::wait_for("the directory's fsync", || dirs.load(SeqCst) > from);
+                    });
+                    beside.store(seen.is_ok(), SeqCst);
+                }
+            })
+        });
+        db.flush().unwrap();
+        // By the segment work's own turn, with nobody asking.
+        common::wait_for("the seal's landing", || !db.in_flight().0);
+        assert!(held.load(SeqCst) > 0, "{name}: premise: the fsync was held");
+        assert!(beside.load(SeqCst), "{name}: the directory's fsync waited");
+        assert_eq!(db.seal_waits().closes_inline, closes_inline, "{name}");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A look at the store's segments from another thread, parked for the
+/// landing an answered flush left owed, and a writer in `settle` or in its
+/// next `flush` at the same time: the segment work's own thread makes the
+/// landing, so neither waits for the other. The segment's fsync is held
+/// until both wait.
+#[test]
+fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
+    for (name, again) in [("look-settle", false), ("look-flush", true)] {
+        let d = scratch(name);
+        let s = cutfs::watch(&[&d]);
+        let opts = common::files(Options::default());
+        let mut db = Db::create(&d, opts).unwrap();
+        for n in 0..KEYS {
+            db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
+        }
+        db.commit().unwrap();
+        let (r, look) = (db.reader().unwrap(), db.reader().unwrap());
+        let answered = Arc::new(AtomicBool::new(false));
+        let both = Arc::new(AtomicBool::new(false));
+        s.before_sync({
+            let (answered, both) = (answered.clone(), both.clone());
+            let (held, r) = (AtomicBool::new(false), std::sync::Mutex::new(r));
+            Arc::new(move |w: &str, p: &Path| {
+                if w == "fsync" && a_segment(p) && !held.swap(true, SeqCst) {
+                    // Caught, since a panic cannot leave the layer.
+                    let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let r = r.lock().unwrap();
+                        common::wait_for("the flush answered", || answered.load(SeqCst));
+                        let from = r.wake_counts();
+                        common::wait_for("the look and the writer waiting", || {
+                            let now = r.wake_counts();
+                            now.owed.0 > from.owed.0 && now.seal.0 > from.seal.0
+                        });
+                    }));
+                    both.store(seen.is_ok(), SeqCst);
+                }
+            })
+        });
+        db.flush().unwrap();
+        assert_eq!(db.seal_waits().drains_early, 1, "{name}: premise");
+        if again {
+            db.append(b"zz", b"the next flush's");
+            db.commit().unwrap();
+        }
+        let looker = std::thread::spawn(move || look.levels());
+        answered.store(true, SeqCst);
+        if again {
+            db.flush().unwrap();
+        } else {
+            db.settle().unwrap();
+        }
+        let (parts, _) = looker.join().unwrap();
+        assert_eq!(parts, 1, "{name}: the look found the flush's segment");
+        assert!(both.load(SeqCst), "{name}: both waited");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

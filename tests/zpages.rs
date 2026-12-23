@@ -1436,9 +1436,9 @@ fn a_build_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns() {
         common::wait_for(&format!("{name}: the build reaching its hold"), || {
             db.zpage_build_waiting()
         });
-        // The load's flush is answered at its seal's readable landing
+        // The load's flush is answered once its seal's files are written
         // (`Options::drain_answers_readable`), ahead of the manifest that
-        // names the partition, and the build starts at that landing too. A
+        // names the partition, and the build starts ahead of it too. A
         // crash inside the window leaves the run under its temp name, which
         // the open makes a piece: no partition and no form file, one run in
         // twenty here and every run with the seal held short of durable.

@@ -3276,7 +3276,7 @@ impl Db {
                     let (seg, ordf, names, fact) = rx.recv().map_err(|_| {
                         std::io::Error::other("the writer's close of the run went away")
                     })??;
-                    seal_hold_wait(&shared, SEAL_HOLD_SYNC);
+                    seal_placed(&shared, readable, &names, vec![fact]);
                     if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
                         && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
                     {
@@ -3293,7 +3293,7 @@ impl Db {
                     }
                     // To readers once synced, as a seal's job gives its
                     // pieces.
-                    seal_readable(&shared, readable, &names, vec![fact]);
+                    seal_readable(&shared, readable);
                     Ok(names)
                 }
             };
@@ -3407,7 +3407,7 @@ impl Db {
                 shared.drain_steps.stamp(5);
                 let names = vec![name];
                 shared.drain_steps.stamp(6);
-                seal_hold_wait(&shared, SEAL_HOLD_SYNC);
+                seal_placed(&shared, readable, &names, vec![fact]);
                 // Under a cipher the run's file is a memory file and the
                 // syncs below are of nothing: what makes the segment
                 // durable is its envelope, written here, as a seal's is.
@@ -3425,10 +3425,10 @@ impl Db {
                     ordf.sync_all()?;
                 }
                 // To readers once synced, as a seal's job gives its pieces.
-                seal_readable(&shared, readable, &names, vec![fact]);
-                // The directory's entry is made durable by the segment work,
-                // at the readable landing, before the WAL retires;
-                // a sync here as well was one more device round trip a drain
+                seal_readable(&shared, readable);
+                // The directory's entry is made durable by the segment work
+                // beside the syncs above, before the WAL retires; a sync
+                // here as well was one more device round trip a drain
                 // waited for.
                 Ok(names)
             }

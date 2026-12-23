@@ -157,11 +157,11 @@ supdb::db::zlz4::
 @land: std::sys::pal::unix::time::Timespec::now
 @land: supdb::db::Maint::seal_phase_wait
 # A landing's readable step as a call or not: which of the run's landings
-# reaches `land_front_readable_as` as a step of its own is the seal's thread
-# against the segment work's loop. 159 instructions a landing, and 46 in
-# `land_front` where a landing takes the step without the call: the bounds are
-# the run's eight landings of each.
-~land: supdb::db::Maint::land_front_readable_as 0.013
+# reaches `step_front` as steps of its own is the seal's thread against the
+# segment work's loop. 155 instructions a landing, and 46 in `land_front`
+# where a landing takes the step without the call: the bounds are the run's
+# eight landings of each.
+~land: supdb::db::Maint::step_front 0.013
 ~land: supdb::db::Maint::land_front 0.0037
 # The segment writer's look at its helper thread in the commit probes.
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
@@ -338,3 +338,15 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
+# A seal's segments are opened beside their syncs and published once those
+# have returned: a landing is two steps where it was one, 200 instructions in
+# opening what is in place and 32 more in the join that waits for both.
++land: supdb::db::Maint::open_placed 0.017
++land: supdb::db::Maint::join_seal 0.003
++land: core::ptr::drop_glue (over the engine) 0.002
+# The walk of a landing's bounds compiled into its callers: what
+# `table_bounds`' closure and `rank_before_publish` have more,
+# `bound_pieces_of`'s closure and `complete_forms` have less, over the same
+# calls.
++land: supdb::db::BuildCtx::table_bounds 13
++land: supdb::db::Maint::rank_before_publish 0.056

@@ -18,10 +18,11 @@ pub(super) struct MaintAway {
     pub(super) handle: Option<std::thread::JoinHandle<()>>,
 }
 
-/// The names of a seal's segments, set by the seal thread once every one
-/// of them is renamed into place and synced: what the segment work lands
-/// for readers. Set once, read by polling,
-/// with the segment work's thread woken at the set; no lock, since the
+/// What a seal's thread says of its segments as it goes: their names once
+/// every one is written whole and in place, which the segment work opens
+/// and shows nobody, then that every sync of them has returned `Ok`, which
+/// is when it lands them for readers. Each said once, read by polling,
+/// with the segment work's thread woken at each; no lock, since the
 /// seal thread never waits on the segment work and the segment work never
 /// waits on it.
 pub(super) struct SealReadable {
@@ -30,6 +31,8 @@ pub(super) struct SealReadable {
     /// would otherwise walk the records for: the Bloom and the tombstone
     /// flag (`PieceWriter::landing_facts`). Set before the names.
     pub(super) facts: std::sync::OnceLock<Vec<Option<(BlockedBloom, Tombs)>>>,
+    /// Every sync of the named segments has returned `Ok`.
+    pub(super) synced: std::sync::atomic::AtomicBool,
     pub(super) wake: Option<std::thread::Thread>,
     /// The seal's job has returned or unwound: set on its thread, then
     /// the waits woken (`SealEnd`). Its handle reads finished only after
@@ -39,17 +42,22 @@ pub(super) struct SealReadable {
 }
 
 impl SealReadable {
-    pub(super) fn get(&self) -> Option<&Vec<String>> {
+    /// The names of the segments in place, once they are.
+    pub(super) fn placed(&self) -> Option<&Vec<String>> {
         self.names.get()
     }
 
-    /// The names set, then whoever waits for them woken: the segment
-    /// work's thread, and whoever holds the segment work in a wait for
-    /// the seal's phase (`Shared::seal_wakers`).
-    pub(super) fn signal(&self, shared: &Shared, names: Vec<String>) {
-        let _ = self.names.set(names);
+    /// Whether every sync of the segments has returned `Ok`.
+    pub(super) fn synced(&self) -> bool {
+        self.synced.load(AtomicOrdering::Acquire)
+    }
+
+    /// Whoever waits for the seal's phase woken, after the phase is set:
+    /// the segment work's thread, and whoever holds the segment work in a
+    /// wait for it (`Shared::seal_wakers`).
+    fn wake(&self, shared: &Shared) {
         // The waits first: the segment work's thread unparked first can
-        // read the names and leave its wait before the wake reads its
+        // read the phase and leave its wait before the wake reads its
         // slot, and the wake is then counted for nobody.
         shared.seal_wakers.wake();
         if let Some(t) = &self.wake {
@@ -499,20 +507,37 @@ pub(super) fn landing_hold_expired(shared: &Shared) -> bool {
     }
 }
 
-/// Phase R of a seal's job: `names` handed to the segment work and its
-/// thread woken, then the hold a test may have set
-/// (`Db::hold_seal_durable`) waited out, so the job's end, which the
-/// durable landing -- phase D -- waits for, comes only after it lifts.
-/// Called once every sync of `names` has returned `Ok`, never before.
-pub(super) fn seal_readable(
+/// A seal's segments in place: every one written whole under its name and
+/// none of them synced yet. The segment work opens them and syncs the
+/// directory beside the syncs the job goes on to
+/// (`Maint::open_front`), and shows them to no reader; a flush whose
+/// writes were durable before it is answered here
+/// (`Maint::drain_early`). Then the hold a test may have set
+/// (`Db::hold_seal_sync`).
+pub(super) fn seal_placed(
     shared: &Shared,
-    readable: &SealReadable,
+    phase: &SealReadable,
     names: &[String],
     facts: Vec<Option<(BlockedBloom, Tombs)>>,
 ) {
     debug_assert_eq!(facts.len(), names.len(), "a fact a name");
-    let _ = readable.facts.set(facts);
-    readable.signal(shared, names.to_vec());
+    let _ = phase.facts.set(facts);
+    let _ = phase.names.set(names.to_vec());
+    phase.wake(shared);
+    seal_hold_wait(shared, SEAL_HOLD_SYNC);
+}
+
+/// Phase R of a seal's job: every sync of its segments has returned `Ok`,
+/// and the segment work may give them to readers. Never before: the
+/// kernel drops the pages of a write it could not make, and a read of a
+/// segment published over them has what the device holds. Then the hold a
+/// test may have set (`Db::hold_seal_durable`) waited out, so the job's
+/// end, which the durable landing -- phase D -- waits for, comes only
+/// after it lifts.
+pub(super) fn seal_readable(shared: &Shared, phase: &SealReadable) {
+    debug_assert!(phase.names.get().is_some(), "synced before it was in place");
+    phase.synced.store(true, AtomicOrdering::Release);
+    phase.wake(shared);
     seal_hold_wait(shared, SEAL_HOLD_DURABLE);
 }
 
@@ -567,6 +592,10 @@ impl MaintJob {
 pub(super) struct SealJob {
     pub(super) handle: SealHandle,
     pub(super) readable: std::sync::Arc<SealReadable>,
+    /// The segments opened once they were in place (`Maint::open_front`),
+    /// their names behind the directory's sync, and given to no reader
+    /// before `landed`. Dropped where a sync of theirs fails.
+    pub(super) opened: Option<Vec<std::sync::Arc<Seg>>>,
     pub(super) landed: bool,
     pub(super) table: std::sync::Arc<MemTable>,
     pub(super) wal: Vec<PathBuf>,
@@ -579,25 +608,20 @@ pub(super) struct SealJob {
     /// (`join_seal`), which follows the presync, whose failure stops the
     /// queue first.
     pub(super) awaits_writer: bool,
-    /// A drain answered at this seal's readable landing
-    /// (`Options::drain_answers_readable`), its durable landing left to
+    /// A drain answered once this seal's segments were in place
+    /// (`Options::drain_answers_readable`), its landings left to
     /// the loop: landed whole at the stop where the loop has not come to
     /// it (`Maint::stop`), as a strict drain's is before its answer.
     pub(super) early: bool,
-    /// A drain's seal whose writer signals it readable before the drain's
-    /// request is sent (`Options::close_readable_inline`), with the
-    /// request to ask its answer at that landing: the loop leaves the
-    /// readable landing to the request (`Maint::drain_readable`), which
-    /// lands it with the directory's fsync deferred, where the loop's own
-    /// landing, coming first, paid that fsync on the drain's path -- 0.3
-    /// ms of a 1.1 ms drain at ten thousand keys, one drain in three. A
-    /// request that never comes leaves it to the seal's whole landing at
-    /// its thread's return, as a strict drain's is.
+    /// A drain's seal whose segments the writer puts in place before the
+    /// drain's request is sent (`Options::close_readable_inline`), with
+    /// the request to ask its answer there: the loop leaves the seal's
+    /// phases to the request (`Maint::drain_early`), where opened by the
+    /// loop first they cost the drain the directory's fsync, 0.3 ms of a
+    /// 1.1 ms drain at ten thousand keys, one drain in three. A request
+    /// that never comes leaves them to the seal's whole landing at its
+    /// thread's return, as a strict drain's is.
     pub(super) early_hint: bool,
-    /// The readable landing left the directory's fsync of the segments'
-    /// names to the durable landing, ahead of the slot that names them
-    /// (`Maint::drain_readable`).
-    pub(super) dir_owed: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,
     /// since nothing else covers them.
@@ -608,8 +632,8 @@ pub(super) struct SealJob {
 pub(super) enum MaintAsk {
     /// A flush's: the seal landed, then the store left partitioned or its
     /// partitioning scheduled (`Maint::drain`). `early` where the flush
-    /// may be answered once its seal is readable
-    /// (`Options::drain_answers_readable`, `Maint::drain_readable`).
+    /// may be answered once its seal's segments are in place
+    /// (`Options::drain_answers_readable`, `Maint::drain_early`).
     Drain { early: bool },
     /// A settle's: the seal and every merge in flight landed.
     Settle,

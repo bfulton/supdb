@@ -1039,7 +1039,7 @@ pub struct Supdb {
     /// for the seal's fsync.
     drainreadable: Option<bool>,
     /// A flush over writes no sync has covered pays the sync it owes
-    /// beside its seal and is answered at the seal's readable landing
+    /// beside its seal and is answered once the seal's files are written
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
     /// `supdb-ingestsyncbeside` pins it on.
     syncbeside: Option<bool>,
@@ -1628,7 +1628,7 @@ struct Policy {
     /// for the seal's fsync.
     drainreadable: Option<bool>,
     /// A flush over writes no sync has covered pays the sync it owes
-    /// beside its seal and is answered at the seal's readable landing
+    /// beside its seal and is answered once the seal's files are written
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
     /// `supdb-ingestsyncbeside` pins it on.
     syncbeside: Option<bool>,
@@ -3783,7 +3783,7 @@ impl Supdb {
     /// `supdb-ingest` with the drain's sync beside its seal pinned on
     /// (`Options::drain_syncs_beside`, the engine's default): the buffered
     /// drain, whose writes no sync has covered, pays its log's sync beside
-    /// its seal and is answered at the readable landing, where it waited
+    /// its seal and is answered once the seal's files are written, where it waited
     /// for its slot's fdatasync. `supdb-ingestsyncbeside`, the arm it was
     /// priced as; no arm turns the option off.
     pub fn create_ingest_syncbeside(path: &Path) -> Res<Supdb> {
@@ -6668,7 +6668,7 @@ impl Engine for Supdb {
             // Seals the room's top made due under the threshold
             // (`Options::room_top`).
             ("seals_room", db.seal_waits().room_seals as f64),
-            // Flushes answered at their seal's readable landing
+            // Flushes answered once their seal's files are written
             // (`Options::drain_answers_readable`).
             ("drains_early", db.seal_waits().drains_early as f64),
             // Of them, the drains that paid the sync they owed beside their
@@ -6749,6 +6749,8 @@ impl Engine for Supdb {
             ("merge_ahead_asks", db.merge_ahead().0 as f64),
             ("merge_ahead_mb", db.merge_ahead().1 as f64 / 1048576.0),
             ("unsealed_keys", db.unsealed_keys() as f64),
+            // The states a publish replaced and a reader still holds.
+            ("retired_states", db.retired_states() as f64),
             // The writer's point reads by the path that answered them: the
             // partition and the live table alone, and the layered read of
             // every source (`Reader::point_lean_reads`); the rest took the
@@ -14017,7 +14019,7 @@ mod tests {
                     assert!(z.db.as_ref().unwrap().options().one_file);
                 }
                 // The strict flush, differing from the default, which is
-                // answered at its seal's readable landing, by that alone.
+                // answered once its seal's files are written, by that alone.
                 {
                     let z = Supdb::create_drainstrict(&dir("drainstrict")).unwrap();
                     assert_eq!(z.name(), "supdb-drainstrict");

@@ -1116,6 +1116,7 @@ impl Db {
         let readable = std::sync::Arc::new(SealReadable {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
+            synced: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1137,6 +1138,7 @@ impl Db {
         let job = SealJob {
             handle,
             readable,
+            opened: None,
             landed: false,
             table,
             wal,
@@ -1145,7 +1147,6 @@ impl Db {
             awaits_writer,
             early: false,
             early_hint: std::mem::take(&mut self.hand_early),
-            dir_owed: false,
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1381,6 +1382,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_left_seals(&self) -> usize {
+        self.shared.await_owed_landing();
         let names: std::collections::HashSet<String> = {
             let _op = self.op();
             self.segs()
@@ -1438,6 +1440,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_nos(&self) -> Vec<u8> {
+        self.shared.await_owed_landing();
         let _op = self.op();
         self.segs()
             .iter()
@@ -1452,6 +1455,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_foot(&self) -> u64 {
+        self.shared.await_owed_landing();
         let _op = self.op();
         self.segs()
             .iter()
@@ -1469,6 +1473,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn partition_ranges(&self) -> Vec<PartitionRange> {
+        self.shared.await_owed_landing();
         let _op = self.op();
         self.segs()
             .iter()
@@ -1482,7 +1487,10 @@ impl Db {
             .collect()
     }
 
+    /// The segments, and the tables on their way to being one, once the
+    /// segment of a flush already answered is among them (`Db::flush`).
     pub fn segments(&self) -> usize {
+        self.shared.await_owed_landing();
         let _op = self.op();
         // The segments and the seals in flight from one state: the frozen
         // table stands for the segment its seal has not yet published, and
@@ -1633,7 +1641,7 @@ impl Db {
         })
     }
 
-    /// A test's: the next seal's directory fsync at its readable landing
+    /// A test's: the next seal's directory fsync for its names
     /// fails, after its segments are published and its sequence counted.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -2747,6 +2755,9 @@ impl Db {
             MaintHome::Here(_) => None,
         };
         me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
+        // No landing comes from here: a handle that outlives the store and
+        // looks at its segments waits for none.
+        me.shared.landing_paid();
         // And the threads of an encrypted store's registration, which run
         // on past a forget where a dead process's do not.
         vault::crash(&me.dir);
@@ -3479,6 +3490,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_form_files(&self) -> Vec<(String, u64, usize, bool)> {
+        self.shared.await_owed_landing();
         let _op = self.op();
         self.segs()
             .iter()

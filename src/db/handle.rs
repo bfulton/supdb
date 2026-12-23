@@ -1299,7 +1299,7 @@ pub struct Db {
     /// The drain's own seal of a hashed table was named the store's first
     /// partition (`seals_first_partition`), so that nothing stands beside
     /// it once it lands -- no piece, no merge -- and the drain can be
-    /// answered at its readable landing (`Options::drain_syncs_beside`).
+    /// answered early (`Options::drain_syncs_beside`).
     pub(super) drain_first: bool,
     /// The upkeep thread, once a commit has had something
     /// for it; see `Upkeep::Background`.

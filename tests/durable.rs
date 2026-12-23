@@ -8209,10 +8209,12 @@ fn a_flush_after_a_failed_presync_is_not_ok_whichever_way_its_seal_lands() {
 /// run's segment, whose trailer no fsync covered. `strict` closes a
 /// flush's run on the seal thread and answers the drain behind its durable
 /// landing (`Options::close_readable_inline` and `drain_answers_readable`
-/// off); as shipped the writer closes it and the drain is answered at the
-/// readable landing, which comes only past the fsync, so the flush answers
-/// the failure either way. It is kept from then on (`Db::lost`): a write
-/// after it is refused, and every commit, `sync` and `flush` answers it.
+/// off), whose failure the flush answers; as shipped the writer closes it
+/// and the drain is answered with the segment written, its fsync still to
+/// come: held there, the flush answers `Ok`, which the records' own syncs
+/// earned, and the failure behind it is the next call's. It is kept from
+/// then on (`Db::lost`): a write after it is refused, and every commit,
+/// `sync` and `flush` answers it.
 fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
     eprintln!("ss_run_close_fails: {tag}");
     let d = scratch(&format!("dur-ss-runclose-{tag}"));
@@ -8234,7 +8236,17 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
     let synced = db.run_synced_bytes().expect("a run is open");
     db.fail_next_seal_sync();
     let cause = "a test failed this seal's fsync";
-    if by_flush {
+    let early = by_flush && !strict;
+    if early {
+        db.hold_seal_sync(true);
+        db.flush()
+            .unwrap_or_else(|e| panic!("{tag}: the flush waited for its segment's fsync: {e}"));
+        assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+        db.hold_seal_sync(false);
+        wait_for("the failed seal's end", || {
+            db.seals_wedged() && !db.in_flight().0
+        });
+    } else if by_flush {
         let e = db
             .flush()
             .err()
@@ -8257,7 +8269,7 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
     // The segment work's error, left for the writer where the work met
     // the failure on its own, answered by a commit first; then a write
     // below the run's keys, through the log, refused whole.
-    if !by_flush {
+    if !by_flush || early {
         let e = ss_commit_answer(&mut db);
         ss_wedged(Err(e), cause, &format!("{tag}: a commit after the failure"));
     }
@@ -8924,15 +8936,15 @@ fn a_loose_run_behind_a_refused_spill_is_owed_and_behind_a_stray_one_kept() {
     }
 }
 
-/// A synced run's drain answered at its seal's readable landing, with the
-/// directory's fsync of the run's names left to the durable landing
-/// (`dir_owed`), which fails there: the queue stops with that failure as
+/// A synced run's drain answered once its segment is written, and the
+/// directory's fsync of the run's names, which the segment work makes
+/// behind the answer, fails: the queue stops with that failure as
 /// its cause, and it is kept (`Db::lost`): every commit, `sync`, `flush`
 /// and `settle` answers it in its own words, a `sync` whose every commit
 /// was synced before the run closed among them, and the reopen holds
 /// every commit acknowledged before it.
 #[test]
-fn a_sync_after_a_seals_owed_directory_fsync_failed_answers_it() {
+fn a_sync_after_an_answered_seals_directory_fsync_failed_answers_it() {
     let d = scratch("dur-sy-dirowed");
     let opts = base();
     assert!(opts.close_readable_inline && opts.drain_answers_readable);
@@ -8949,22 +8961,21 @@ fn a_sync_after_a_seals_owed_directory_fsync_failed_answers_it() {
             db.commit().unwrap();
         }
     }
-    db.hold_seal_durable(true);
-    let release = db.release_seal_durable_after(std::time::Duration::from_secs(30));
+    // The loop leaves the seal to the flush's ask (`SealJob::early_hint`),
+    // so the directory's fsync comes after the answer.
+    db.hold_seal_sync(true);
+    db.fail_next_seal_dir_sync();
     db.flush().unwrap();
     assert_eq!(
         db.seal_waits().drains_early,
         1,
         "the drain was answered early"
     );
-    db.fail_next_seal_dir_sync();
-    db.hold_seal_durable(false);
-    drop(release);
+    db.hold_seal_sync(false);
     wait_for("the failed seal's stop", || {
         db.seals_wedged() && !db.in_flight().0
     });
     assert!(!db.seal_sync_fault_pending(), "the case was reached");
-    assert_eq!(db.seal_waits().dir_owed_syncs, 0, "the owed fsync failed");
     let cause = "a test failed this seal's directory fsync";
     ss_wedged(Err(ss_commit_answer(&mut db)), cause, "a commit");
     ss_wedged(db.sync(), cause, "the sync after the failure");
