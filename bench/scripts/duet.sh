@@ -4,7 +4,8 @@
 #
 #   PERF_BASE=SHA sh scripts/duet.sh MINUTES|all [TEST...]
 #
-# PERF_SHARD=I/N takes the Ith of N parts of it.
+# PERF_SHARD=I/N takes the Ith of N parts of it. A loss the change means is
+# declared in scripts/slower.txt, whose lines the base has too are spent.
 #
 # The time is of measuring, the two builds aside. They are the shipped
 # profile's, without the comparators, their functions aligned
@@ -68,5 +69,9 @@ LAYOUTS_DIR=$(fresh head) LAYOUTS_FROM=1001 CARGO_TARGET_DIR=target-duet \
 wait "$pid" || head=2
 [ "$head" = 0 ] || exit 2
 echo "perf: both builds in $(($(date +%s) - at)) s; the base is $base"
+# The lines the base has: an ask git refuses is no empty file.
+had=$(git ls-tree "$base" -- scripts/slower.txt)
+: > "$bin/spent"
+[ -z "$had" ] || git show "$base:./scripts/slower.txt" > "$bin/spent"
 # shellcheck disable=SC2086
-python3 scripts/duet.py run $length "$bin/base-$key" "$bin/head" "$@"
+python3 scripts/duet.py run $length --spent "$bin/spent" "$bin/base-$key" "$bin/head" "$@"

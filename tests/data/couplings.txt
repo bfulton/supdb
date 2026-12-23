@@ -89,6 +89,7 @@ src/db.rs	Db::land_seal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (
 src/db.rs	Db::log_run	run logged	code	2	S4 (conditional; else stays)	
 src/db.rs	Db::maint_request	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::next_wal_file	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
+src/db.rs	manifest_parse	vault::plain_name	code	1	stays	a name the manifest hands back is held to the door's plain-name test before it is joined to the store's directory (db::open, Seg::open_full, the orphan sweep, retire_seg), so a slot written by anyone who can write the directory cannot name a file above or beside the store
 src/db.rs	Db::open	attn/rest word	code	1	stays	the open names the mode: the bits every handle takes (Shared::attn_bits), ATTN_PAGED where the store is under a cipher, read by Reader::paged_bits
 src/db.rs	Db::open	cipher	code	5	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	crypt	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
@@ -311,6 +312,7 @@ src/db.rs	wal_set_aside	vault::under	code	1	S6	a log's lost first sector set asi
 src/db/onefile.rs	One::head_page	path out of the encryption modules	code	1	stays	the data file's head is checked by the format's CRC (block::crc32)
 src/db/onefile.rs	One::head_sum	path out of the encryption modules	code	1	stays	the checksum of a file's first page is the format's CRC (block::crc32), one definition
 src/db/onefile.rs	One::open	path out of the encryption modules	code	1	stays	the same check, read
+src/db/onefile.rs	One::parse	vault::plain_name	code	1	stays	a name the one-file store's table of extents holds is held to the door's plain-name test the same way, before it is joined to the store's directory
 src/db/onefile.rs	One::section_crc	path out of the encryption modules	code	2	stays	the manifest's table of places is checked by the format's CRC (block::crc32), over the manifest's sequence and the table
 src/db/pager.rs	Paged::make	file name prefix/suffix	code	1	S1	regenerable by the form file's name; R8 makes a form file's failure its own with the layer (decision 19)
 src/db/pager.rs	Paged::make	kind of form file	code	1	S1	regenerable by the form file's name; R8 makes a form file's failure its own with the layer (decision 19)
