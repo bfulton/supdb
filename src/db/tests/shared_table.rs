@@ -511,7 +511,7 @@ fn a_write_under_a_mark_left_standing_is_refused_by_its_guard() {
             }
         }));
         CLEAR_LATE.with(|c| c.set(false));
-        super::stripe_unmark();
+        super::stripe_unmark(0);
         let p = caught.expect_err("the guard fired");
         let said = p
             .downcast_ref::<String>()
