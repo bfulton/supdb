@@ -5709,6 +5709,31 @@ impl File {
         Ok(d)
     }
 
+    /// `drop_held` for a range whose bytes no one is to read, clean pages of
+    /// it asked for first and the rest written back: the writeback's error
+    /// is of bytes no file has, and leaves their pages clean. The pages the
+    /// cache holds after, a byte a page as `pages_cached` has them, and none
+    /// where the filesystem has no device behind its cache (`in_memory`);
+    /// `None` where they could not be counted.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn let_go(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+        let mut pages = None;
+        for ask in 0..=DROP_ASKS {
+            if ask > 0 {
+                let _ = self.written_back(at, len);
+            }
+            self.drop_range(at, len);
+            pages = self.pages_cached(at, len);
+            if pages.as_ref().is_some_and(|p| p.iter().all(|b| b & 1 == 0)) {
+                break;
+            }
+            if self.in_memory() {
+                return Some(Vec::new());
+            }
+        }
+        pages
+    }
+
     /// The pages of `[at, at + len)` the page cache holds, a length of
     /// nothing reaching the file's end: `mincore` over a read-only shared
     /// mapping of the range's pages, which faults nothing in and is unmapped
@@ -5722,7 +5747,7 @@ impl File {
 
     /// `mincore`'s answer for each page of the range `cached_pages` counts:
     /// the low bit set where the page cache holds it.
-    pub(crate) fn pages_cached(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+    fn pages_cached(&self, at: u64, len: u64) -> Option<Vec<u8>> {
         #[cfg(target_os = "linux")]
         {
             let (fd, at, len) = self.fd_range(at, len)?;
@@ -5965,7 +5990,7 @@ impl File {
     /// writes it to no device: Linux's tmpfs and ramfs.
     #[cold]
     #[inline(never)]
-    pub(crate) fn in_memory(&self) -> bool {
+    fn in_memory(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some((fd, ..)) = self.fd_range(0, 0) {
             const RAMFS_MAGIC: i64 = 0x8584_58f6;

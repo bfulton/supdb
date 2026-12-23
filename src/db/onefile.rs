@@ -1604,21 +1604,7 @@ impl One {
             .flat_map(|&(at, n)| (at..at + n).step_by(LOOK).map(move |a| (a, at + n - a)));
         for (at, left) in parts {
             let len = left.min(LOOK as u64);
-            let mut pages = None;
-            for ask in 0..=super::vault::DROP_ASKS {
-                if ask > 0 {
-                    // Its error is of pages no file has: they are clean now.
-                    let _ = file.written_back(at, len);
-                }
-                file.drop_range(at, len);
-                pages = file.pages_cached(at, len);
-                if pages.as_ref().is_some_and(|p| p.iter().all(|b| b & 1 == 0)) {
-                    break;
-                }
-                if file.in_memory() {
-                    return Vec::new();
-                }
-            }
+            let pages = file.let_go(at, len);
             for (from, n) in unlet(pages.as_deref(), at, len) {
                 match held.last_mut() {
                     Some((h, m)) if *h + *m == from => *m += n,
