@@ -1259,3 +1259,17 @@ scan_at_probe::scans
 # itself, which must then refuse inside a walk, moved a register in its
 # walk of the log: +87,482 over land's run, +32,522 over work's.
 ~scan,scan_long: supdb::db::Reader::scan 2.02
+# The segment writer counts a key's values by the lengths it holds, where
+# `value` bumped a count and `begin` zeroed it: in merge `end_with` reads
+# 682,064 more over 200,000 keys, `value`'s closure (`values_at_pieces`)
+# 400,002 fewer and `begin` 200,002, and the whole probe +0.01 an op. In
+# seal, which inlines the three, the sum is 4 a key fewer.
+~merge: supdb::db::SegmentWriter::end_with 3.42
+# The piece's question whether its writer spreads its syncs
+# (`AlignedWriter::spread`): 6 a piece handed to the file, 37 pieces.
+~commit_durable,commit_buffered: supdb::db::AlignedWriter::stream_flush 0.0023
+# A landing's look for neighbouring partitions to join
+# (`Maint::join_ranges`), and its plan's for pieces that hold a delete
+# (`Reader::merge_due`, `dead_ranges`): 8 landings.
+~land: supdb::db::Maint::join_ranges 0.01
+~land: supdb::db::Reader::merge_due 0.0038

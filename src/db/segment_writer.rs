@@ -1611,8 +1611,9 @@ pub struct SegmentWriter {
     /// in 32 bits, so a key's run past it is cut into several extents
     /// (`SegmentWriter::end_cut`). `u32::MAX` but under a test's seam.
     pub(super) max_extent: usize,
-    /// The most values one extent counts: `Ext::FIXED - 1`, but in a test
+    /// A test's, in place of the most values one extent counts
     /// (`set_max_extent_values`).
+    #[cfg(feature = "testing")]
     pub(super) max_values: usize,
     /// Whether the records are hashed batch by batch for `mark`: on for
     /// a direct segment, off for a seal, which never marks.
@@ -2022,6 +2023,7 @@ impl SegmentWriter {
             parallel_index: opts.parallel_index,
             inline_max: 0,
             max_extent: u32::MAX as usize,
+            #[cfg(feature = "testing")]
             max_values: Ext::FIXED as usize - 1,
             marks: false,
             mark_crc: 0,
@@ -2881,6 +2883,15 @@ impl SegmentWriter {
         self.max_values = values.clamp(1, Ext::FIXED as usize - 1);
     }
 
+    /// The most values one extent counts.
+    #[inline(always)]
+    fn max_values(&self) -> usize {
+        #[cfg(feature = "testing")]
+        return self.max_values;
+        #[cfg(not(feature = "testing"))]
+        return Ext::FIXED as usize - 1;
+    }
+
     /// Compress the blocks. Off by default, because a segment written by the
     /// the seal is read back by its own merge and the seal path
     /// has never paid for compression; a segment written as an index to be
@@ -3055,13 +3066,13 @@ impl SegmentWriter {
         // since `value` took each length as 32 bits and a run's offsets are
         // 32 bits too, and the run, prefixed, after. So is one of more
         // values than an extent's count holds.
-        if self.raw.len() > self.max_extent || records > self.max_values {
+        if self.raw.len() > self.max_extent {
             return self
                 .end_cut(start, len, tombstone)
                 .map_err(crate::Error::from);
         }
         let (last, flag) = crate::index::encode_run(&self.raw, &self.lens, &mut self.run);
-        if self.run.len() > self.max_extent {
+        if self.run.len() > self.max_extent || records > self.max_values() {
             return self
                 .end_cut(start, len, tombstone)
                 .map_err(crate::Error::from);
@@ -3209,7 +3220,7 @@ impl SegmentWriter {
             // its run, prefixed, within the limit, and its count.
             let mut end = g + 1;
             let mut size = uvarint(lens[g]) + lens[g] as usize;
-            while end < lens.len() && end - g < self.max_values {
+            while end < lens.len() && end - g < self.max_values() {
                 let more = uvarint(lens[end]) + lens[end] as usize;
                 if size + more > self.max_extent {
                     break;
@@ -3860,12 +3871,13 @@ impl SegmentWriter {
                 let total = total + row.len();
                 // Now the blocks that were held, each row taking its offset
                 // as it lands.
-                let held = std::mem::take(&mut self.pending_blocks);
-                for b in &mut self.blocks {
-                    b.off = self.pos;
-                    self.pos += u64::from(b.stored);
+                if !self.pending_blocks.is_empty() {
+                    for b in &mut self.blocks {
+                        b.off = self.pos;
+                        self.pos += u64::from(b.stored);
+                    }
+                    std::mem::take(&mut self.pending_blocks).write_to(&mut self.out)?;
                 }
-                held.write_to(&mut self.out)?;
                 (key_off, total, Some(header))
             }
             Layout::BlocksFirst => (0, 0, None),
