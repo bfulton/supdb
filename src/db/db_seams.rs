@@ -1382,7 +1382,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_left_seals(&self) -> usize {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let names: std::collections::HashSet<String> = {
             let _op = self.op();
             self.segs()
@@ -1440,7 +1440,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_nos(&self) -> Vec<u8> {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _op = self.op();
         self.segs()
             .iter()
@@ -1455,7 +1455,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_foot(&self) -> u64 {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _op = self.op();
         self.segs()
             .iter()
@@ -1473,7 +1473,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn partition_ranges(&self) -> Vec<PartitionRange> {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _op = self.op();
         self.segs()
             .iter()
@@ -1490,7 +1490,7 @@ impl Db {
     /// The segments, and the tables on their way to being one, once the
     /// segment of a flush already answered is among them (`Db::flush`).
     pub fn segments(&self) -> usize {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _op = self.op();
         // The segments and the seals in flight from one state: the frozen
         // table stands for the segment its seal has not yet published, and
@@ -3490,7 +3490,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_form_files(&self) -> Vec<(String, u64, usize, bool)> {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _op = self.op();
         self.segs()
             .iter()

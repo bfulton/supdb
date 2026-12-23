@@ -1479,12 +1479,13 @@ impl Db {
     /// Where every write was durable before the flush -- under
     /// `SyncPolicy::Always`, or with the log synced by the flush itself --
     /// it is answered once its segment is written, and the segment takes
-    /// over from the table once its sync has returned: until then the
-    /// table answers every read, a scan several times slower than the
-    /// segment will, and a call that reports the store's segments
-    /// (`Db::stats`, `Reader::levels`) waits for that moment. A caller that
-    /// flushes to read fast makes one before it reads, or `settle`, which
-    /// waits for the merges as well. A
+    /// over from the table once its sync has returned. Until then, as long
+    /// as the device takes over that sync, the table answers every read, a
+    /// scan several times slower than the segment will. A call that reports
+    /// the store's segments (`Db::stats`, `Reader::levels`) waits for that
+    /// moment, except inside a read of its own handle's, whose state the
+    /// landing does not change. A caller that flushes to read fast makes
+    /// one before it reads, or `settle`, which waits for the merges too. A
     /// sync that fails after the answer lost nothing the flush promised,
     /// which the log holds; it is kept, as below, and the table answers
     /// the reads until the store is reopened.

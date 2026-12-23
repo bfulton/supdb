@@ -2451,7 +2451,7 @@ impl Shared {
     /// reports the store's segments: a program that looks at them after a
     /// flush finds the flush's, where the flush was answered some
     /// milliseconds before a reader could be given them. Called before the
-    /// look is pinned.
+    /// look is pinned, and not at all inside a read (`Reader::await_landing`).
     #[inline]
     pub(super) fn await_owed_landing(&self) {
         if self.landing_owed.load(AtomicOrdering::Acquire) {

@@ -1840,7 +1840,7 @@ impl Db {
     /// it moves none of the counts. It waits for the segment of a flush
     /// already answered (`Db::flush`).
     pub fn stats(&self) -> Stats {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let sh = &self.shared;
         let ld = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
         let arr = |a: &[AtomicU64; 16]| {
@@ -1915,7 +1915,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn level0_facts_walked(&self) -> (u64, u64) {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _entered = self.entered();
         let l0 = self.segs().iter().filter(|s| s.level == 0);
         let (walked, all) = l0.fold((0u64, 0u64), |(w, a), s| {
@@ -1932,7 +1932,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn segments_checked_as_read(&self) -> u64 {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -1968,7 +1968,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn key_piece_asks(&self) -> u64 {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -2057,7 +2057,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_names(&self) -> Vec<String> {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _op = self.op();
         self.segs()
             .iter()
@@ -2090,7 +2090,7 @@ impl Db {
     /// the store's life, copies given back, and the bytes of the copies
     /// the live segments hold now (`Options::heads_owned`).
     pub fn heads_owned_counts(&self) -> (u64, u64, u64) {
-        self.shared.await_owed_landing();
+        self.await_landing();
         let _e = self.r.entered();
         let bytes: usize = self.r.segs().iter().map(|s| s.heads_bytes()).sum();
         (
