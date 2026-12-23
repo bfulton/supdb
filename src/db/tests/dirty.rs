@@ -7,6 +7,12 @@ pub(super) enum At {
     /// The writer between a run's close and its staged tail's frames
     /// (`Db::leave_direct`).
     LeftRun,
+    /// The writer between the cut of a run's staged tail from its table
+    /// and the publish of the table that has it (`Db::close_direct_under`).
+    RunCut,
+    /// A read under `Isolation::Dirty` that found the live table a run the
+    /// writer is leaving (`Reader::dirty_at`).
+    RunLeaving,
     /// A read under `Isolation::Dirty` between the write log's length and
     /// the write it names (`MemTable::written_at`).
     LogRead,
@@ -171,6 +177,81 @@ fn a_dirty_handle_reads_the_staged_tail_while_the_writer_leaves_a_run() {
         let mut n = 0;
         db.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
         assert_eq!(n, want.len() + 1, "{tag}: recovered");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A read under `Isolation::Dirty` that begins after the writer has cut a
+/// run's staged tail from the run's table and before the table that has it
+/// is live reads the tail: it waits for that publish and answers from it,
+/// begun as a read of its own and as a handle's move inside another read.
+#[test]
+fn a_dirty_read_begun_while_a_run_is_cut_reads_its_staged_tail() {
+    for nested in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-run-cut-{nested}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            direct_ingest: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        for i in 0..300 {
+            db.append(format!("k{i:06}").as_bytes(), b"committed");
+        }
+        db.commit().unwrap();
+        db.append(b"k000300", b"staged");
+        assert!(db.direct.is_some(), "premise: a run with a file");
+        let r = db.reader().unwrap();
+        #[derive(Debug, PartialEq)]
+        enum Said {
+            Waits,
+            Read(Vec<Vec<u8>>),
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = std::rc::Rc::new(rx);
+        let next = |rx: &std::sync::mpsc::Receiver<Said>| {
+            rx.recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the reader says what it met")
+        };
+        let first = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (met, theirs) = (first.clone(), rx.clone());
+        set_look(At::RunCut, move || {
+            let waits = tx.clone();
+            let reader = std::thread::spawn(move || {
+                set_look(At::RunLeaving, move || waits.send(Said::Waits).unwrap());
+                let mut got = Vec::new();
+                let mut staged = || {
+                    r.set_isolation(Isolation::Dirty);
+                    r.read_all(b"k000300", |v| got.push(v.to_vec())).unwrap();
+                };
+                if nested {
+                    r.read_all(b"k000000", |_| staged()).unwrap();
+                } else {
+                    staged();
+                }
+                tx.send(Said::Read(got)).unwrap();
+            });
+            // The writer goes on once the read has met the cut run, whether
+            // it waits there or has answered from it.
+            *met.borrow_mut() = Some((next(&theirs), reader));
+        });
+        // Below the run's greatest: the write leaves the run.
+        db.append(b"a", b"below");
+        let (first, reader) = first
+            .borrow_mut()
+            .take()
+            .expect("premise: the writer cut the run");
+        assert_eq!(first, Said::Waits, "nested {nested}: what the read met");
+        assert_eq!(
+            next(&rx),
+            Said::Read(vec![b"staged".to_vec()]),
+            "nested {nested}: the staged key"
+        );
+        reader.join().unwrap();
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }

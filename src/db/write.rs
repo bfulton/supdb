@@ -3122,9 +3122,11 @@ impl Db {
             self.set_mem(fresh);
             return Ok(());
         };
-        self.r
-            .mem()
-            .truncate_entries(self.wkey.writing(), d.committed);
+        let run = self.r.mem();
+        run.leaving.store(true, AtomicOrdering::Release);
+        run.truncate_entries(self.wkey.writing(), d.committed);
+        #[cfg(test)]
+        super::dirty::look(super::dirty::At::RunCut);
         let table = self.freeze_under(fresh);
         self.close_run(d, table)
     }

@@ -977,12 +977,12 @@ impl Reader {
         // from the operation's start, or from the snapshot it began under,
         // before this state was published: not freed under this handle.
         let mem = &unsafe { &*p }.mem;
-        let (log, len, wm) = match isolation {
-            Isolation::Dirty => mem.written_at(),
+        let (p, (log, len, wm)) = match isolation {
+            Isolation::Dirty => self.dirty_at(),
             Isolation::Latest if mem.shared.as_deref().is_some_and(|st| st.lazy_len) => {
-                (usize::MAX, usize::MAX, SEE_ALL)
+                (p, (usize::MAX, usize::MAX, SEE_ALL))
             }
-            Isolation::Latest | Isolation::Snapshot => mem.committed_at(),
+            Isolation::Latest | Isolation::Snapshot => (p, mem.committed_at()),
         };
         self.moved.set(Some(View {
             isolation,
@@ -995,6 +995,35 @@ impl Reader {
         self.depth.set(self.depth.get() | MOVED);
     }
 
+    /// The state a read under `Isolation::Dirty` begins at and where the
+    /// writes made so far end in its live table (`MemTable::written_at`),
+    /// for a handle whose slot is pinned.
+    ///
+    /// A run the writer is leaving has its staged writes cut from it
+    /// before the table that has them is live (`MemTable::leaving`), so a
+    /// position taken in it may be short of them: the state is read again
+    /// until that table is, which is the writer's own few steps to its
+    /// publish, none of which can fail or wait for a reader. The length is
+    /// loaded first, and the writer sets the word before the cut, so a
+    /// length that is short is met with the word set.
+    #[cold]
+    #[inline(never)]
+    fn dirty_at(&self) -> (*mut State, (usize, usize, u64)) {
+        loop {
+            let p = self.shared.state.load(AtomicOrdering::Acquire);
+            // SAFETY: the handle's slot is pinned, from before this load,
+            // so the state is not freed under it.
+            let mem = &unsafe { &*p }.mem;
+            let at = mem.written_at();
+            if !mem.leaving.load(AtomicOrdering::Acquire) {
+                return (p, at);
+            }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::RunLeaving);
+            std::thread::yield_now();
+        }
+    }
+
     /// An operation's start under `Isolation::Dirty`: held to the writes
     /// made so far for its whole length, so that a page, a cursor's next
     /// page and a chain looked at twice all read to the one position
@@ -1003,10 +1032,8 @@ impl Reader {
     #[inline(never)]
     fn enter_dirty(&self) -> Entered<'_> {
         self.shared.readers.pin_at(self.own());
-        let p = self.shared.state.load(AtomicOrdering::Acquire);
+        let (p, (log, len, wm)) = self.dirty_at();
         self.held.store(p, AtomicOrdering::Relaxed);
-        // SAFETY: pinned above, so not freed under this handle.
-        let (log, len, wm) = unsafe { &*p }.mem.written_at();
         self.log_bound.set(log);
         self.len_bound.set(len);
         self.wm.set(wm);
