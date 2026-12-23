@@ -250,6 +250,111 @@ fn a_landing_moves_the_bases_bounds_it_keeps_to_the_front() {
     assert_eq!(left(&t), vec![None; MAX_FROZEN]);
 }
 
+/// The bounds of a source against a partition whose keys are in two groups
+/// of one head each are found in a walk of the source and a step or two a
+/// boundary, and are the ones every boundary's record gives.
+#[test]
+fn bounds_by_heads_walk_a_group_of_one_head_once() {
+    const GROUP: usize = 16_000;
+    let d = std::env::temp_dir().join(format!("supdb-next-one-head-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    let key = |g: &str, i: usize| format!("{g}/orders/{i:012}").into_bytes();
+    let keys = |step: usize| -> Vec<Vec<u8>> {
+        ["a", "b"]
+            .iter()
+            .flat_map(|g| (0..GROUP).step_by(step).map(move |i| key(g, i)))
+            .collect()
+    };
+    for k in keys(1) {
+        db.put(&k, b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let steps = std::cell::Cell::new(0);
+    let _in = db.r.entered();
+    let seg = &db.r.segs()[0];
+    let counts = &db.shared.asks;
+    let bounds = |source: &[Vec<u8>], by_heads: bool| {
+        steps.set(0);
+        block_bounds_of(
+            seg,
+            seg.blocks(),
+            source.len(),
+            (by_heads, counts),
+            |k| source.partition_point(|s| s.as_slice() < k),
+            |from, end, bound| {
+                let mut i = from;
+                while i < end.min(source.len()) {
+                    steps.set(steps.get() + 1);
+                    if source[i].as_slice() >= bound {
+                        break;
+                    }
+                    i += 1;
+                }
+                i
+            },
+            |r, out| db.r.cache_key_at(seg, r, out),
+        )
+        .unwrap()
+    };
+    assert_eq!(seg.blob.keys(), 2 * GROUP, "the premise: one partition");
+    let (mut lo, mut hi) = (Vec::new(), Vec::new());
+    assert!(
+        seg.ord.whole_key_at(CACHE_BLOCK, &mut lo).is_none()
+            && seg.ord.head_bracket(CACHE_BLOCK, &mut lo, &mut hi),
+        "the premise: a head that is not the key"
+    );
+    // A source of both groups, and one that ends with the first.
+    let both = keys(7);
+    for source in [&both[..], &both[..both.len() / 2]] {
+        let by_records = bounds(source, false);
+        assert_eq!(bounds(source, true), by_records);
+        let most = source.len() + 3 * seg.blocks();
+        assert!(steps.get() <= most, "{} steps, past {most}", steps.get());
+    }
+    drop(_in);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A walk of the snapshot of unsealed keys stops where it is told to, before
+/// the first key not below its bound or at it.
+#[test]
+fn a_walk_of_a_snapshot_stops_where_it_is_told_to() {
+    let d = std::env::temp_dir().join(format!("supdb-next-snap-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    let key = |i: usize| format!("{i:08}").into_bytes();
+    for i in 0..100 {
+        db.put(&key(i), b"v");
+    }
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    h.scan(b"", 5, |_, _| {}).unwrap();
+    let kept = h.fs().scan_keys.borrow();
+    let (_, snap) = kept.as_ref().expect("the premise: a snapshot was taken");
+    assert_eq!(snap.len(), 100, "the premise: every key is in it");
+    for (from, end, at) in [
+        (0, 100, 40),
+        (0, 40, 40),
+        (0, 10, 40),
+        (40, 41, 40),
+        (50, 60, 40),
+    ] {
+        assert_eq!(
+            snap.advance_below(from, end, &key(at)),
+            at.min(end).max(from)
+        );
+    }
+    assert_eq!(snap.advance_below(100, 101, &key(40)), 100);
+    drop(kept);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store of one partition with its tables made and called complete, and a
 /// handle to publish for.
 fn whole_tables(name: &str) -> (std::path::PathBuf, Db, Reader) {

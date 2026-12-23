@@ -1549,10 +1549,10 @@ impl TableBounds {
 /// block's lower bound, and last the first not below the partition's
 /// upper fence, so block `b` holds positions `at[b]..at[b + 1]`. The two
 /// fences are answered by `seek`; between them the source is walked with
-/// `advance`, the first position at or past the given one not below a
-/// boundary key, reading each boundary key of the partition once. An open
-/// fence is the source's start or end, never a compare against an empty
-/// slice.
+/// `advance`, the first position from the one given not below a boundary
+/// key, or the end given or the source's where none before it is, reading
+/// each boundary key of the partition once. An open fence is the source's
+/// start or end, never a compare against an empty slice.
 ///
 /// With `by_heads` (`Options::bounds_by_heads`) a boundary whose head is
 /// not the whole of its key is placed by the head where the head is
@@ -1563,18 +1563,20 @@ impl TableBounds {
 /// both name, with no record read. Only where a key of the source falls
 /// inside the bracket -- the boundary's own key written again, or a key
 /// that shares its head -- is the record read, and the walk goes on from
-/// the lower position. The store's counters take the boundaries placed
-/// by the head and the boundary records read, whichever way the walk
-/// goes: with the option off every boundary whose head is not its key is
-/// a record, and with it on only the ties are, so two walks of one store
-/// read `records` against `placed + records`.
+/// the lower position. Whether one does is asked of the key at that position
+/// alone: a head many keys of both sides share spans many boundaries, and a
+/// walk to the upper from each is a walk of them all. The store's counters
+/// take the boundaries placed by the head and the boundary records read,
+/// whichever way the walk goes: with the option off every boundary whose
+/// head is not its key is a record, and with it on only the ties are, so two
+/// walks of one store read `records` against `placed + records`.
 pub(super) fn block_bounds_of(
     seg: &Seg,
     nblocks: usize,
     len: usize,
     (by_heads, counts): (bool, &AskCounts),
     seek: impl Fn(&[u8]) -> usize,
-    advance: impl Fn(usize, &[u8]) -> usize,
+    advance: impl Fn(usize, usize, &[u8]) -> usize,
     key_at: impl Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
     counts.bounds_walks.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1600,31 +1602,26 @@ pub(super) fn block_bounds_of(
             // the record is a cold line per block for every source the
             // table maps, the top level is in memory.
             if seg.ord.whole_key_at(rank, &mut kbuf).is_some() {
-                i = advance(i, &kbuf).min(len);
+                i = advance(i, len, &kbuf);
             } else if by_heads && seg.ord.head_bracket(rank, &mut kbuf, &mut above) {
-                // Below `lo`, below the key; from `hi` on, above it.
-                let lo = advance(i, &kbuf).min(len);
-                let hi = if lo < len {
-                    advance(lo, &above).min(len)
-                } else {
-                    lo
-                };
-                if lo == hi {
+                // Before `i`, below the key; from the first not below
+                // `above` on, above it.
+                i = advance(i, len, &kbuf);
+                if advance(i, i + 1, &above) == i {
                     placed += 1;
-                    i = lo;
                 } else {
                     records += 1;
                     if !key_at(rank, &mut kbuf) {
                         return Err(err("block cache: a rank did not resolve"));
                     }
-                    i = advance(lo, &kbuf).min(len);
+                    i = advance(i, len, &kbuf);
                 }
             } else {
                 records += 1;
                 if !key_at(rank, &mut kbuf) {
                     return Err(err("block cache: a rank did not resolve"));
                 }
-                i = advance(i, &kbuf).min(len);
+                i = advance(i, len, &kbuf);
             }
         }
         at.push(i as u32);

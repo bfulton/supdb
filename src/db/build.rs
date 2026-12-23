@@ -129,7 +129,7 @@ pub(super) fn bound_pieces_of(
                 p.blob.keys(),
                 by_heads,
                 |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                |i, end, bound| p.ord.advance_below_to(i, end, bound, |r| p.raw().key_at(r)),
                 |r, out| raw_key_into(seg, r, out),
             )?;
             p.bounds.put(against, std::sync::Arc::new(at));
@@ -296,7 +296,9 @@ impl<'s> BuildCtx<'s> {
                         p.blob.keys(),
                         self.rd.bounds_by_heads(),
                         |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                        |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                        |i, end, bound| {
+                            p.ord.advance_below_to(i, end, bound, |r| p.raw().key_at(r))
+                        },
                         |r, out| self.rd.cache_key_at(seg, r, out),
                     )?);
                     p.bounds.put(against, at.clone());
@@ -356,7 +358,7 @@ impl<'s> BuildCtx<'s> {
             unsealed.len(),
             rd.bounds_by_heads(),
             |k| unsealed.seek(k),
-            |i, bound| unsealed.advance_below(i, bound),
+            |i, end, bound| unsealed.advance_below(i, end, bound),
             |r, out| rd.cache_key_at(seg, r, out),
         )?;
         let cuts = (0..unsealed.len())
