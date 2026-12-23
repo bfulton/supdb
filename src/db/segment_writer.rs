@@ -166,11 +166,11 @@ impl AlignedWriter {
             fault: if placed { RUN_FILE_PLACED } else { 0 },
             fail_helper: None,
             helper_fault: None,
+            forks: forked::forks_now(),
             held_err: None,
         }
     }
 
-            forks: forked::forks_now(),
     /// The buffer written at `at` by a writer with something to answer
     /// (`fault`): through the write's own compare (`pwritev_all`), or, for
     /// a file of a store's data file with nothing else to answer, its
@@ -734,13 +734,13 @@ impl AlignedWriter {
     /// hint over the head alone wrote its page to the device once early
     /// and again at the finish's patch.
     pub(super) fn write_buf_with(&mut self, hint: bool) -> std::io::Result<()> {
+        if self.forks != forked::forks_now() {
+            return Err(forked::refusal());
+        }
         let at = self.written;
         let held = self.stream_held();
         if held > 0 {
             // The stream's tail, held for a whole piece, ahead of the
-        if self.forks != forked::forks_now() {
-            return Err(forked::refusal());
-        }
             // buffer's bytes in one write: the close's records and the
             // index behind them as the buffer path writes them, one write
             // and the folios it makes.
@@ -1840,7 +1840,7 @@ impl SegmentWriter {
             write.inline_max,
             opts.compact_records,
         )
-        .ok_or_else(|| err("segment writer: this input cannot be a segment"))?
+        .ok_or_else(|| misuse("segment writer: this input cannot be a segment"))?
         .bytes();
 
         let mut w = SegmentWriter::create_with(path, opts, write, reserve)?;
@@ -2004,17 +2004,17 @@ impl SegmentWriter {
     /// ends with one, before its sync, so a crash leaves whole batches.
     pub fn mark(&mut self) -> crate::Result<()> {
         if self.open_key.is_some() {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: mark while a key is open",
             )));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: a marker needs the records-first layout",
             )));
         }
         if !self.marks {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: mark on a writer not set to mark",
             )));
         }
@@ -2084,10 +2084,10 @@ impl SegmentWriter {
         value_len: u32,
     ) -> Result<()> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(misuse("segment writer: begin while a key is open"));
         }
         if key.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(misuse("segment writer: key longer than 65,535 bytes"));
         }
         let below_last = match self.deferred {
             Some(n) => n > 0 && key <= self.last_key.as_slice(),
@@ -2097,12 +2097,12 @@ impl SegmentWriter {
             },
         };
         if below_last {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: keys must arrive in strictly increasing order",
             ));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a streamed record needs the records-first layout",
             ));
         }
@@ -2128,7 +2128,7 @@ impl SegmentWriter {
         }
         self.recs_len += rec_len;
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(RECS_REFUSED));
+            return Err(misuse(RECS_REFUSED));
         }
         Ok(())
     }
@@ -2159,7 +2159,7 @@ impl SegmentWriter {
             return Ok(());
         }
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(misuse("segment writer: begin while a key is open"));
         }
         let Some(had) = self.deferred else {
             return Err(err(
@@ -2167,17 +2167,17 @@ impl SegmentWriter {
             ));
         };
         if first.len() > u16::MAX as usize || last.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(misuse("segment writer: key longer than 65,535 bytes"));
         }
         if (had > 0 && first <= self.last_key.as_slice())
             || if n == 1 { first != last } else { first >= last }
         {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: keys must arrive in strictly increasing order",
             ));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a streamed record needs the records-first layout",
             ));
         }
@@ -2199,7 +2199,7 @@ impl SegmentWriter {
         self.deferred = Some(had + n);
         self.recs_len += rec_bytes;
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(RECS_REFUSED));
+            return Err(misuse(RECS_REFUSED));
         }
         Ok(())
     }
@@ -2225,15 +2225,15 @@ impl SegmentWriter {
     /// byte for byte.
     pub(super) fn mark_stream(&mut self, w: Writing<'_>, src: &ByteArena) -> Result<()> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: mark while a key is open"));
+            return Err(misuse("segment writer: mark while a key is open"));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a marker needs the records-first layout",
             ));
         }
         if !self.marks {
-            return Err(err("segment writer: mark on a writer not set to mark"));
+            return Err(misuse("segment writer: mark on a writer not set to mark"));
         }
         debug_assert!(
             self.batch_buf.is_empty(),
@@ -2786,7 +2786,7 @@ impl SegmentWriter {
     #[doc(hidden)]
     pub fn set_chunk_bytes(&mut self, bytes: usize) -> crate::Result<()> {
         if crate::format::chunk_flags(bytes).is_none() {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: a chunk size is a power of two from 512 bytes to 64 KiB",
             )));
         }
@@ -2880,23 +2880,23 @@ impl SegmentWriter {
     /// [`MAX_KEY_LEN`] bytes.
     pub fn begin(&mut self, key: &[u8]) -> crate::Result<()> {
         if self.deferred.is_some() {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: a writer whose keys are deferred takes streamed records only",
             )));
         }
         if self.open_key.is_some() {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: begin while a key is open",
             )));
         }
         if key.len() > u16::MAX as usize {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: key longer than 65,535 bytes",
             )));
         }
         if let Some(&(s, l)) = self.spans.last() {
             if key <= &self.key_arena[s..s + l] {
-                return Err(crate::Error::from(err(
+                return Err(crate::Error::from(misuse(
                     "segment writer: keys must arrive in strictly increasing order",
                 )));
             }
@@ -2935,7 +2935,7 @@ impl SegmentWriter {
         let (start, len) = self
             .open_key
             .take()
-            .ok_or_else(|| err("segment writer: end without begin"))?;
+            .ok_or_else(|| misuse("segment writer: end without begin"))?;
         let value_len = if self.records == 1 { self.raw.len() } else { 0 };
         // A run past what one extent's length holds is cut into several:
         // its values' bytes held to the limit before the run is encoded,
@@ -2963,7 +2963,7 @@ impl SegmentWriter {
         self.lens.clear();
         let n = self.run.len();
         if self.records >= Ext::FIXED {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: a key's values exceed the extent's count",
             )));
         }
@@ -3013,7 +3013,7 @@ impl SegmentWriter {
                     tail,
                     self.compact_records,
                 )
-                .ok_or_else(|| err("segment writer: record exceeds the flat index's limits"))?;
+                .ok_or_else(|| misuse("segment writer: record exceeds the flat index's limits"))?;
                 if self.marks {
                     // Held to the marker, where the batch is hashed and
                     // written as one: a CRC call and a write a record, over
@@ -3042,7 +3042,7 @@ impl SegmentWriter {
                 self.recs_len += wrote;
                 self.hashes.push(self.seed.hash(key));
                 if self.recs_len > flatindex::MAX_RECS {
-                    return Err(crate::Error::from(err(RECS_REFUSED)));
+                    return Err(crate::Error::from(misuse(RECS_REFUSED)));
                 }
             }
             Layout::BlocksFirst => {
@@ -3084,10 +3084,10 @@ impl SegmentWriter {
         // its length does not name.
         let named: u64 = self.lens.iter().map(|&l| u64::from(l)).sum();
         if named != self.raw.len() as u64 {
-            return Err(err("segment writer: a value exceeds 4 GiB"));
+            return Err(misuse("segment writer: a value exceeds 4 GiB"));
         }
         if self.records >= Ext::FIXED {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a key's values exceed the extent's count",
             ));
         }
@@ -3139,7 +3139,7 @@ impl SegmentWriter {
             from = to;
             let n = self.run.len();
             if n > u32::MAX as usize {
-                return Err(err("segment writer: a value exceeds 4 GiB"));
+                return Err(misuse("segment writer: a value exceeds 4 GiB"));
             }
             if self.builder.would_overflow(n) {
                 self.flush_block()?;
@@ -3170,12 +3170,13 @@ impl SegmentWriter {
                 // The full form, the one a record of several extents takes,
                 // and the bytes `stream_record_tail_at` writes for it.
                 if exts.len() >= usize::from(flatindex::COMPACT) {
-                    return Err(err(
+                    return Err(misuse(
                         "segment writer: record exceeds the flat index's limits",
                     ));
                 }
-                let rec = flatindex::FlatIndex::encode_record(key, &exts)
-                    .ok_or_else(|| err("segment writer: record exceeds the flat index's limits"))?;
+                let rec = flatindex::FlatIndex::encode_record(key, &exts).ok_or_else(|| {
+                    misuse("segment writer: record exceeds the flat index's limits")
+                })?;
                 let wrote = rec.len();
                 self.rec_buf.clear();
                 self.rec_buf.extend_from_slice(&rec);
@@ -3190,7 +3191,7 @@ impl SegmentWriter {
                 self.recs_len += wrote;
                 self.hashes.push(self.seed.hash(key));
                 if self.recs_len > flatindex::MAX_RECS {
-                    return Err(err(RECS_REFUSED));
+                    return Err(misuse(RECS_REFUSED));
                 }
             }
             Layout::BlocksFirst => {
@@ -3215,7 +3216,7 @@ impl SegmentWriter {
     /// `begin` and `value` name is refused as they refuse it.
     pub fn put_one(&mut self, key: &[u8], value: &[u8]) -> crate::Result<()> {
         if self.deferred.is_some() {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: a writer whose keys are deferred takes streamed records only",
             )));
         }
@@ -3225,18 +3226,18 @@ impl SegmentWriter {
             return self.end();
         }
         if self.open_key.is_some() {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: begin while a key is open",
             )));
         }
         if key.len() > u16::MAX as usize {
-            return Err(crate::Error::from(err(
+            return Err(crate::Error::from(misuse(
                 "segment writer: key longer than 65,535 bytes",
             )));
         }
         if let Some(&(s, l)) = self.spans.last() {
             if key <= &self.key_arena[s..s + l] {
-                return Err(crate::Error::from(err(
+                return Err(crate::Error::from(misuse(
                     "segment writer: keys must arrive in strictly increasing order",
                 )));
             }
@@ -3272,7 +3273,7 @@ impl SegmentWriter {
         }
         let (wrote, tail_at) =
             flatindex::stream_record_tail_at(out, key, &[ext], value, self.compact_records)
-                .ok_or_else(|| err("segment writer: record exceeds the flat index's limits"))?;
+                .ok_or_else(|| misuse("segment writer: record exceeds the flat index's limits"))?;
         if !marks {
             self.out.write_all(&self.rec_buf)?;
         }
@@ -3282,7 +3283,7 @@ impl SegmentWriter {
         self.recs_len += wrote;
         self.hashes.push(self.seed.hash(key));
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(crate::Error::from(err(RECS_REFUSED)));
+            return Err(crate::Error::from(misuse(RECS_REFUSED)));
         }
         self.spans.push((start, key.len()));
         Ok(())
@@ -3662,7 +3663,7 @@ impl SegmentWriter {
     #[cold]
     #[inline(never)]
     pub(super) fn recs_refused(&self, keys: usize) -> std::io::Error {
-        err(&format!(
+        misuse(&format!(
             "{RECS_REFUSED}: {keys} keys, {} bytes of records, a cap of {} bytes",
             self.recs_len, self.recs_cap
         ))
@@ -3674,7 +3675,7 @@ impl SegmentWriter {
         compose: Option<&mut ComposeFn<'_>>,
     ) -> Result<(vault::File, Option<BlockedBloom>, u32)> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: finish with a key still open"));
+            return Err(misuse("segment writer: finish with a key still open"));
         }
         // The limit a test lowered (`SegmentOptions::max_recs`), held here
         // once: each record holds the section to the flat index's own,
