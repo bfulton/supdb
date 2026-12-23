@@ -309,7 +309,8 @@ fn a_freeze_forgets_the_blocks_that_were_marked() {
 /// The checks on an empty slot fire on what they are for: a block whose keys
 /// a complete table's state publishes nothing for (`check_empty_slots`), and
 /// a block called clean by a table without its bounds
-/// (`BlockTable::overlaid`).
+/// (`BlockTable::overlaid`). Both are a checked build's alone.
+#[cfg(debug_assertions)]
 #[test]
 fn an_empty_slot_over_keys_fails_the_check() {
     let (d, db, h) = whole_tables("unvouched");
