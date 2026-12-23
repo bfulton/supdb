@@ -638,3 +638,11 @@ src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	vault:
 src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	vault::under	test	1	stays	a log under a cipher replayed into several tables, found again from the slot of each: the test names the store's cipher and the place it asks for
 src/db.rs	a_file_closed_at_the_slots_place_leaves_the_place_said	vault::under	test	1	stays	a log file closed at the very end the slot says the place at: the test asks the vault for the place
 src/db.rs	bound_pieces_of	pager	code	1	stays	a walk of a table's bounds asks once whether the store has a cache, and rests before each key it reads where it has
+src/db.rs	a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once	cipher	test	4	stays	cipher_looks: the bounds of a piece whose keys share two heads, over a store under a cipher
+src/db.rs	a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once	crypt	test	2	stays	cipher_looks: the bounds of a piece whose keys share two heads, over a store under a cipher
+src/db.rs	a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once	vault::tests	test	1	stays	cipher_looks: the bounds of a piece whose keys share two heads, over a store under a cipher
+src/db.rs	a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end	cipher	test	2	stays	cipher_looks: a scan that asks ahead in walks that stop at their bytes, over a store under a cipher
+src/db.rs	a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end	crypt	test	2	stays	cipher_looks: a scan that asks ahead in walks that stop at their bytes, over a store under a cipher
+src/db.rs	a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end	vault::tests	test	1	stays	cipher_looks: a scan that asks ahead in walks that stop at their bytes, over a store under a cipher
+src/db.rs	Reader::bounds_rest	cipher	test	1	stays	a key a bounds walk reads under a cipher is counted for a test
+src/db.rs	BuildCtx::overlay_window	pager	code	1	stays	a checked build holds a scan's window to bounds walked before its cursor stood, where the store has a cache
