@@ -271,6 +271,9 @@ struct Super {
 }
 
 impl Super {
+    /// Out of line: an open calls it twice, and beside its own code it is
+    /// neither's gain.
+    #[inline(never)]
     fn decode(buf: &[u8]) -> Option<Super> {
         if buf.len() < SB_BYTES {
             return None;
