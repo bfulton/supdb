@@ -11,8 +11,9 @@ row outside the error bars its neighbours drew.
 The suite measures supdb against [LMDB](https://github.com/LMDB/lmdb),
 [RocksDB](https://github.com/facebook/rocksdb) and
 [FASTER](https://www.microsoft.com/en-us/research/project/faster/) on
-ordered and shuffled loads, point reads, ordered scans, and mixes in
-[YCSB](https://github.com/brianfrankcooper/YCSB)'s core proportions, over a
+ordered and shuffled loads, point reads, ordered scans,
+[YCSB](https://github.com/brianfrankcooper/YCSB)'s core workloads, and mixes
+in their proportions that commit a hundred writes at a time, over a
 ladder of store sizes in memory and under a memory bound set on each pass's
 process, and against floors that read the host with no engine in the way.
 Every comparison is matched in what it guarantees, durable against durable
@@ -59,6 +60,7 @@ bytes unless a row says otherwise.
 | `read` | uniform point reads over the loaded keys, on one thread and on several | reads/s for each thread count |
 | `read-latency` | point reads on one thread again, each timed, a million at most | p99 of a read |
 | `scan` | scans of 100 entries from uniform starts, on one thread and on several | entries/s for each thread count |
+| `ycsb1-A..F` | YCSB's six core workloads, one operation a commit, on stores of their own ([YCSB](#ycsb)) | ops/s for each |
 | `ycsb-A..F` | YCSB's core mixes with the hot keys the lowest and contiguous ([Mixes](#mixes)) | ops/s for each mix |
 | `scan-mixed` | the threaded scans again, on the store the mixes leave | entries/s for each thread count |
 | `ycsbs-A..F` | YCSB's core mixes with YCSB's own key distributions | ops/s for each mix |
@@ -175,6 +177,30 @@ row runs it for the arms of FASTER's guarantee, and `--passes
 mixes-threaded` for every arm. A read-modify-write is atomic where the
 engine has one, as supdb and FASTER have (`Reader::rmw`, `Rmw`); elsewhere it
 is a get and a put.
+
+### YCSB
+
+`ycsb1-A..F` are YCSB's core workloads as YCSB runs them (`src/ycsb.rs`). They
+run in core.
+
+- **Keys.** A key is YCSB's hash of its number, as sixteen hex digits, whatever
+  shape the row's other keys have. The store is loaded in the numbers' order,
+  so its keys arrive in none.
+- **Draws.** A, B, C, E and F draw from the scrambled Zipfian, D from the
+  latest distribution. E scans one to a hundred entries, every length as
+  likely as another.
+- **Commits.** Every update and every insert is a commit of its own under the
+  arm's guarantee. F reads a key and then updates it.
+- **Order.** A, B, C, F and D run on one store, and E on one loaded for it,
+  the sequence YCSB asks for.
+- **Length.** A workload makes as many operations as the store has records, or
+  as many as a quarter of a second holds, and the row records which (`ops`,
+  `secs`). For a durable arm it is most often the second, since each commit is
+  a sync of the device: those cells read the device and how few syncs an
+  engine asks of it.
+
+A record is one value of the row's size, where YCSB's default is ten fields of
+a hundred bytes, so an update replaces the record and not a tenth of it.
 
 ### Mixes
 
@@ -512,7 +538,8 @@ whole window, and the row records both (`ops`, `secs`).
 
 - Past its count a pass's reads and updates are of keys the store holds, and
   an insert writes again a key the count inserted, so the keys every later
-  pass meets are the same whatever the arm's rate. An arm that writes faster
+  pass meets are the same whatever the arm's rate. YCSB's workloads insert new
+  records throughout, and D and E end their stores. An arm that writes faster
   does write more, as in a run of YCSB bounded by its time.
 - A pass that builds a store is made again into a fresh one until the builds
   together have lasted the minimum. Its rate is over every build, and a

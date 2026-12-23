@@ -25,6 +25,7 @@ use crate::ledger::{Head, Ledger, RepState};
 use crate::multi::{self, Multi, HELDOUT_WORKLOAD, MULTI_WORKLOAD};
 use crate::row::{ColdRefused, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row};
 use crate::workload::{db_key_into, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
+use crate::ycsb;
 use crate::{ladder_from, Scale};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -300,6 +301,12 @@ pub struct Passes {
     /// own. Absent from a plan written before it, where it reads as off.
     #[serde(default)]
     pub load_put: bool,
+    /// YCSB's six workloads as YCSB runs them (`ycsb`), on two stores of
+    /// their own. In core alone, and in a pairing where it is named: a
+    /// durable commit an operation is the device's time. Absent from a plan
+    /// written before it, where it reads as off.
+    #[serde(default)]
+    pub ycsb: bool,
     /// The held-out workload (`multi::HELDOUT`), on a store of its own:
     /// never in a pairing nor in a row but a release's (`--release`), and
     /// not a name `--passes` takes.
@@ -308,7 +315,7 @@ pub struct Passes {
 }
 
 impl Passes {
-    pub const NAMES: [&'static str; 15] = [
+    pub const NAMES: [&'static str; 16] = [
         "load",
         "read",
         "read-threaded",
@@ -324,6 +331,7 @@ impl Passes {
         "beside",
         "multi",
         LOAD_PUT_WORKLOAD,
+        "ycsb",
     ];
 
     pub fn all() -> Passes {
@@ -344,17 +352,19 @@ impl Passes {
             beside: true,
             multi: true,
             load_put: true,
+            ycsb: true,
             heldout: false,
         }
     }
 
     /// What a pairing runs where it names no passes (`bench ab`): every
-    /// pass but the recovery workloads, which load two stores more an arm
-    /// a rep and are run by the pairing that asks for them, and the
-    /// threaded mixes, which a pairing names.
+    /// pass but the recovery workloads and YCSB's, which load two stores
+    /// more an arm a rep each and are run by the pairing that asks for
+    /// them, and the threaded mixes, which a pairing names.
     pub fn paired() -> Passes {
         Passes {
             recover: false,
+            ycsb: false,
             threads_held: false,
             ..Passes::all()
         }
@@ -416,6 +426,7 @@ impl Passes {
         self.beside &= !named.beside;
         self.multi &= !named.multi;
         self.load_put &= !named.load_put;
+        self.ycsb &= !named.ycsb;
         Ok(self)
     }
 
@@ -440,6 +451,7 @@ impl Passes {
             (self.beside, "beside"),
             (self.multi, "multi"),
             (self.load_put, LOAD_PUT_WORKLOAD),
+            (self.ycsb, "ycsb"),
             (self.heldout, "heldout"),
         ]
         .into_iter()
@@ -467,6 +479,7 @@ impl Passes {
             beside: false,
             multi: false,
             load_put: false,
+            ycsb: false,
             heldout: false,
         };
         let mut any = false;
@@ -488,6 +501,7 @@ impl Passes {
                 "beside" => p.beside = true,
                 "multi" => p.multi = true,
                 LOAD_PUT_WORKLOAD => p.load_put = true,
+                "ycsb" => p.ycsb = true,
                 "heldout" => {
                     return Err(
                         "the held-out workload is read only at a release (bench run --release), \
@@ -2174,6 +2188,16 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             *ops_s,
         );
     }
+    for (letter, ops_s) in &one.ycsb1_ops_s {
+        s.push(
+            &format!("{}-{letter}", ycsb::FAMILY),
+            sz,
+            arm,
+            g,
+            ("ops_per_s", "ops/s"),
+            *ops_s,
+        );
+    }
     for (threads, v) in &one.scan_mixed_threaded {
         let q = threaded_quantity("entries_per_s", *threads);
         s.push("scan-mixed", sz, arm, g, (q.as_str(), "entries/s"), *v);
@@ -2946,6 +2970,8 @@ pub struct OnePass {
     /// The second mix family (`YCSBS`), on the store the first and the
     /// threaded scans after it leave.
     ycsbs_ops_s: Vec<(char, f64)>,
+    /// YCSB's workloads, one operation a commit (`ycsb`).
+    ycsb1_ops_s: Vec<(char, f64)>,
     /// The threaded scans again on the store the mixes leave, where the
     /// keys they updated and inserted are unsealed: (threads, aggregate
     /// throughput).
@@ -3380,6 +3406,9 @@ impl OnePass {
         }
         for (c, x) in &self.ycsbs_ops_s {
             v.push((format!("ycsbs-{c} ops_per_s"), *x));
+        }
+        for (c, x) in &self.ycsb1_ops_s {
+            v.push((format!("{}-{c} ops_per_s", ycsb::FAMILY), *x));
         }
         if let Some(h) = self.snapshot_held {
             v.push((
@@ -5544,6 +5573,36 @@ fn one_pass(
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // YCSB's workloads, on a store loaded for them and another for E.
+    let mut ycsb1_ops_s = Vec::new();
+    if passes.ycsb && !engines::write_once(arm) {
+        let sizing = engines::Sizing {
+            key: 16,
+            ..pass_sizing(plan, size, map_gb, plan.value_size as u64)
+        };
+        for mixes in ycsb::STORES {
+            if !can_scan && mixes.iter().all(ycsb::Mix::scans) {
+                continue;
+            }
+            prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let mut e = engines::open_sized(arm, dir, &sizing)?;
+            let mut store = ycsb::Store::load(e.as_mut(), arm, size, plan.batch, payload)?;
+            for m in mixes {
+                let c0 = counting.begin();
+                let bound = ycsb::BOUND_SECS.max(plan.min_pass_secs);
+                let ran = store.run(m, size, plan.min_pass_secs, bound)?;
+                let name = format!("{}-{}", ycsb::FAMILY, m.letter);
+                counting.end(c0, &name, "", None, ran.ops, ran.secs);
+                ycsb1_ops_s.push((m.letter, ran.ops as f64 / ran.secs));
+            }
+            drop(e);
+            release_freed_memory();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     // The recovery workloads, each on a store of its own: the ordered
     // load's batches and then the shuffled load's, committed by a process
     // that is killed where the last was acknowledged, and the store it
@@ -5644,6 +5703,7 @@ fn one_pass(
         scan_entries_s_threaded,
         ycsb_ops_s,
         ycsbs_ops_s,
+        ycsb1_ops_s,
         scan_mixed_threaded,
         mix_threaded,
         counters: counters
@@ -11767,7 +11827,7 @@ mod tests {
         let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         plan.passes = Passes::parse(
-            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,mixes-threaded",
+            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,mixes-threaded,ycsb",
         )
         .unwrap();
         let one = one_pass("supdb", &root.join("one"), 2_000, 1, &plan, &payload, None).unwrap();
@@ -11777,6 +11837,16 @@ mod tests {
         assert!(
             row.iter().any(|m| m.workload.starts_with("threads-")),
             "the pass ran the threaded writers' mixes"
+        );
+        let ycsb: Vec<&str> = row
+            .iter()
+            .filter(|m| m.quantity == "ops_per_s")
+            .filter_map(|m| m.workload.strip_prefix("ycsb1-"))
+            .collect();
+        assert_eq!(
+            ycsb,
+            ["A", "B", "C", "D", "E", "F"],
+            "every workload of YCSB"
         );
         for m in &row {
             let name = format!("{} {}", m.workload, m.quantity);
@@ -11935,7 +12005,7 @@ mod tests {
         assert_eq!(plan.min_pass_secs, MIN_PASS_SECS);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         plan.passes = Passes::parse(
-            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,beside,multi,load-put,mixes-threaded",
+            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,beside,multi,load-put,mixes-threaded,ycsb",
         )
         .unwrap();
         let one = one_pass("supdb", &root.join("one"), 2_000, 1, &plan, &payload, None).unwrap();
@@ -11951,6 +12021,8 @@ mod tests {
             "beside",
             "multi",
             "load-put",
+            "ycsb1-A",
+            "ycsb1-E",
         ] {
             assert!(secs.iter().any(|m| m.workload == w), "no seconds of {w}");
         }
@@ -12563,6 +12635,13 @@ mod tests {
                 .filter(|p| !["multi", "beside"].contains(p))
                 .collect::<Vec<_>>()
         );
+        for name in Passes::NAMES.iter().filter(|n| **n != "mixes-threaded") {
+            let less = Passes::all().without(name).unwrap().on();
+            assert_eq!(less.len(), on.len() - 1, "{name}");
+            assert!(!less.contains(name), "{name}");
+        }
+        // YCSB's are a row's in core, and a pairing's that names them.
+        assert!(!Passes::paired().ycsb && Passes::parse("ycsb").unwrap().ycsb);
         assert!(on.contains(&"threads-held") && !on.contains(&"mixes-threaded"));
         assert!(Passes::all().without("no-such").is_err());
         assert!(Passes::all().without("mixes-threaded").is_err());

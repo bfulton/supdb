@@ -39,6 +39,7 @@ pub mod run;
 pub mod stats;
 pub mod v0;
 pub mod workload;
+pub mod ycsb;
 
 /// How big a run is. Chosen by whoever starts it; it is in the row's path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
