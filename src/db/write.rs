@@ -3300,9 +3300,7 @@ impl Db {
             // The early answer the flush will ask for, as it asks it: the
             // run's own close owes nothing (`drain_run`, kept for a run
             // owed a sync, is clear for this one).
-            self.hand_early = self.opts.drain_answers_readable
-                && matches!(self.maint, MaintHome::Away(_))
-                && !self.owes_sync();
+            self.hand_early = self.drain_early && !self.owes_sync();
             self.hand_seal(job, table, wals, Some(retiring), false)?;
             self.shared.drain_steps.stamp(1);
             let closed = (|| -> Synced {

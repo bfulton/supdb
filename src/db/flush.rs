@@ -1509,8 +1509,21 @@ impl Db {
     /// sync or barrier of the store's files -- is the answer of the flush
     /// that meets it and of every flush after it until the store is
     /// reopened, which seals nothing.
+    ///
+    /// A copy of the store's directory as it stood at one instant after the
+    /// flush -- a snapshot of the volume -- opens with every commit, from
+    /// the segment or from the log beside it. A copy made file by file
+    /// while the store is open is of no one instant, since files are named
+    /// and retired under it: `checkpoint` makes one that can be opened.
     pub fn flush(&mut self) -> crate::Result<()> {
-        self.flush_drain()?;
+        self.flush_as(true)
+    }
+
+    /// `flush`, answered with its segments in place and their sync owed
+    /// only where `early` says so (`Options::drain_answers_readable`): a
+    /// caller that goes on to the store's files asks for the drain whole.
+    fn flush_as(&mut self, early: bool) -> crate::Result<()> {
+        self.flush_drain(early)?;
         // Every commit so far is in a segment a slot on the device names:
         // what a mark may say (`cipher_mark`).
         self.flushed = self.flushed.max(self.wal.seq);
@@ -1518,11 +1531,13 @@ impl Db {
     }
 
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.
-    pub(super) fn flush_drain(&mut self) -> Result<()> {
+    fn flush_drain(&mut self, early: bool) -> Result<()> {
         let _op = self.op();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
         self.draining = true;
+        self.drain_early =
+            early && self.opts.drain_answers_readable && matches!(self.maint, MaintHome::Away(_));
         self.drain_first = false;
         // Reads come after a drain: its landings, and whatever lands
         // before the next seal says otherwise, take their pieces' ranks,
@@ -1551,7 +1566,6 @@ impl Db {
             // loose (`drain_run`), with every commit synced and its name
             // behind a barrier -- covers writes that were all durable
             // before it.
-            let away = matches!(self.maint, MaintHome::Away(_));
             // What the drain owes a sync, paid here beside the seal where
             // that is all that keeps it from the early answer
             // (`Options::drain_syncs_beside`): the log and what was left
@@ -1560,8 +1574,7 @@ impl Db {
             // seal is a hashed table's, so the drain closed no run of its
             // own, which the answer below asks after as well.
             if self.opts.drain_syncs_beside
-                && self.opts.drain_answers_readable
-                && away
+                && self.drain_early
                 && self.drain_first
                 && !matches!(self.opts.sync, SyncPolicy::Explicit)
                 && self.owes_sync()
@@ -1570,10 +1583,7 @@ impl Db {
                 SealCounts::add(&self.shared.seal_counts.drains_beside, 1);
                 self.shared.drain_steps.stamp(18);
             }
-            let early = self.opts.drain_answers_readable
-                && away
-                && !self.owes_sync()
-                && self.drain_run.is_none();
+            let early = self.drain_early && !self.owes_sync() && self.drain_run.is_none();
             self.maint_request(MaintAsk::Drain { early })
                 .map_err(crate::Error::from)
         });
@@ -1680,7 +1690,7 @@ impl Db {
         if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
             vault::dir_exists(parent)?;
         }
-        self.flush()?;
+        self.flush_as(false)?;
         let _op = self.op();
         // The live table's keys where it is the one writer's, which the
         // flush froze: a shared one takes the handles' writes from the

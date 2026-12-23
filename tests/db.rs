@@ -28030,6 +28030,36 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
     }
 }
 
+/// What `Db::flush` says of a copy of the directory as it stood at one
+/// instant: made with the flush answered and its segment's sync held, so
+/// that nothing is named or retired under it, it opens with every key.
+#[test]
+fn a_copy_of_the_directory_after_an_answered_flush_opens_with_every_key() {
+    for ordered in [true, false] {
+        for one_file in [false, true] {
+            let tag = format!("ordered {ordered}, one file {one_file}");
+            let d = scratch(&format!("drain-copy-{ordered}-{one_file}"));
+            let copy = scratch(&format!("drain-copy-{ordered}-{one_file}-to"));
+            let opts = Options {
+                one_file,
+                ..common::options()
+            };
+            let keys = drain_keys(ordered, 3000);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            drain_load(&mut db, &keys);
+            db.hold_seal_sync(true);
+            db.flush().unwrap();
+            assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+            assert!(db.in_flight().0, "{tag}: the seal waits at its sync");
+            copy_store(&d, &copy);
+            db.hold_seal_sync(false);
+            let at = Db::open(&copy, opts).unwrap();
+            drain_check(&at, &keys, &tag);
+            db.close().unwrap();
+        }
+    }
+}
+
 /// A flush whose writes were all durable before it is answered with its
 /// seal's segments written and none of them synced
 /// (`Maint::drain_early`), and what readers are given stays the table until

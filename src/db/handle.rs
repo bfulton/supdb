@@ -1296,6 +1296,9 @@ pub struct Db {
     /// The seal `hand_seal` hands next is a drain's whose answer will be
     /// asked early (`SealJob::early_hint`), read and cleared by it.
     pub(super) hand_early: bool,
+    /// The drain under way may be answered with its segments' sync owed
+    /// (`Options::drain_answers_readable`): read while `draining` alone.
+    pub(super) drain_early: bool,
     /// The drain's own seal of a hashed table was named the store's first
     /// partition (`seals_first_partition`), so that nothing stands beside
     /// it once it lands -- no piece, no merge -- and the drain can be

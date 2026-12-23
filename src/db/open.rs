@@ -913,6 +913,7 @@ impl Db {
                 vault: held,
                 one,
                 hand_early: false,
+                drain_early: false,
                 drain_first: false,
                 lock: lock.take().expect("the creation's lock, taken above"),
             };
@@ -2926,6 +2927,7 @@ impl Db {
             vault: held,
             one,
             hand_early: false,
+            drain_early: false,
             drain_first: false,
             lock,
         };
