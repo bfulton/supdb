@@ -17,6 +17,7 @@ enum Number<'a> {
     Usize(&'a mut usize),
     U64(&'a mut u64),
     U32(&'a mut u32),
+    #[cfg(feature = "testing")]
     U8(&'a mut u8),
     /// One that may be left out, which no bound refuses.
     SomeUsize(&'a mut Option<usize>),
@@ -29,6 +30,7 @@ impl Number<'_> {
             Number::Usize(n) => Some(**n as u64),
             Number::U64(n) => Some(**n),
             Number::U32(n) => Some(**n as u64),
+            #[cfg(feature = "testing")]
             Number::U8(n) => Some(**n as u64),
             Number::SomeUsize(n) => n.map(|n| n as u64),
             Number::SomeU64(n) => **n,
@@ -301,6 +303,7 @@ impl Options {
             Number::Usize(n) => *n = word,
             Number::U64(n) => *n = to,
             Number::U32(n) => *n = u32::try_from(to).unwrap_or(u32::MAX),
+            #[cfg(feature = "testing")]
             Number::U8(n) => *n = u8::try_from(to).unwrap_or(u8::MAX),
             Number::SomeUsize(n) => *n = Some(word),
             Number::SomeU64(n) => *n = Some(to),

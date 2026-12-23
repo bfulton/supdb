@@ -849,7 +849,7 @@ impl Maint {
                 why.1
             );
         }
-        let among = Among::of(&inputs);
+        let among = Among::of(inputs);
         let kept: Vec<std::sync::Arc<Seg>> = self
             .segs()
             .iter()

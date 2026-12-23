@@ -1010,9 +1010,9 @@ impl Db {
             // will fill, its share of the table's bytes by its keys with a
             // quarter over for what a segment adds (`piece_room`), so that a
             // piece is not moved for outgrowing the room its first write
-            // took; what it
-            // does not fill goes back where its writer lets go. Nothing
-            // asked of a store of files, nor of one under a cipher.
+            // took; what it does not fill goes back where its writer lets
+            // go. Nothing asked of a store of files, nor of one under a
+            // cipher.
             let said = match vault::one_under(&dir) {
                 Some(_) => mem.arena_used() as u64,
                 None => 0,
