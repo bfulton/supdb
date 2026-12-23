@@ -4929,7 +4929,7 @@ pub(super) fn piece_facts(bloom: &BlockedBloom, tombs: Tombs, row: u32) -> Vec<u
     let mut v = Vec::with_capacity(FACT_WORDS * 8 + bloom.blocks.len() * 64 + 4);
     v.extend_from_slice(&BLOOM_SIG.to_le_bytes());
     v.extend_from_slice(&(bloom.blocks.len() as u64).to_le_bytes());
-    v.extend_from_slice(&(u64::from(tombs.any) | u64::from(tombs.bare()) << 1).to_le_bytes());
+    v.extend_from_slice(&tomb_word(tombs).to_le_bytes());
     v.extend_from_slice(&u64::from(row).to_le_bytes());
     for b in &bloom.blocks {
         for w in &b.0 {
@@ -4941,6 +4941,28 @@ pub(super) fn piece_facts(bloom: &BlockedBloom, tombs: Tombs, row: u32) -> Vec<u
     v
 }
 
+/// The facts' word of a piece's deletes: whether a record has a tombstone,
+/// whether one has no value, and above those two bits how many have none.
+fn tomb_word(t: Tombs) -> u64 {
+    u64::from(t.any) | u64::from(t.bare()) << 1 | (t.dels as u64) << 2
+}
+
+/// `tomb_word` read back, for a piece of `keys` keys: none of a word no
+/// writer writes. A word that says there is a record with no value and not
+/// how many, as the writers before the count left it, is read as every key,
+/// so that a range is never taken to hold fewer deletes than it does
+/// (`dead_due`).
+fn tombs_of(word: u64, keys: usize) -> Option<Tombs> {
+    let (bare, n) = (word & 2 != 0, usize::try_from(word >> 2).ok()?);
+    if n > keys || (n > 0 && !bare) {
+        return None;
+    }
+    Some(Tombs {
+        any: word & 1 != 0,
+        dels: if bare && n == 0 { keys } else { n },
+    })
+}
+
 /// The words before a piece's facts' blocks (`piece_facts`).
 pub(super) const FACT_WORDS: usize = 4;
 
@@ -4948,8 +4970,8 @@ pub(super) const FACT_WORDS: usize = 4;
 /// checksum row's CRC they are bound to, which the caller holds to the
 /// piece it opens: none where their checksum does not hold, the Bloom's
 /// signature is not the running engine's (`BLOOM_SIG`), its block count is
-/// not the one the engine builds for the key count, or the flags hold a bit no
-/// writer sets -- a filter is a function of engine code no checksum can
+/// not the one the engine builds for the key count, or the deletes' word is one
+/// no writer writes (`tombs_of`) -- a filter is a function of engine code no checksum can
 /// see, and a stale one would answer present keys absent with nothing
 /// raised.
 pub(super) fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, Tombs, u64)> {
@@ -4960,9 +4982,10 @@ pub(super) fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, T
     let (words, blocks) = body.split_first_chunk::<{ FACT_WORDS * 8 }>()?;
     let w = |i: usize| u64::from_le_bytes(words[i * 8..i * 8 + 8].try_into().expect("a word"));
     let n = BlockedBloom::blocks_for(keys);
-    if w(0) != BLOOM_SIG || w(1) != n as u64 || w(2) > 3 || blocks.len() != n * 64 {
+    if w(0) != BLOOM_SIG || w(1) != n as u64 || blocks.len() != n * 64 {
         return None;
     }
+    let tombs = tombs_of(w(2), keys)?;
     let blocks = blocks
         .as_chunks::<64>()
         .0
@@ -4973,16 +4996,7 @@ pub(super) fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, T
             }))
         })
         .collect();
-    Some((
-        BlockedBloom::of_blocks(blocks),
-        Tombs {
-            any: w(2) & 1 != 0,
-            // The facts say whether there is one and not how many: every
-            // key, the most there can be, until the piece is merged.
-            dels: if w(2) & 2 != 0 { keys } else { 0 },
-        },
-        w(3),
-    ))
+    Some((BlockedBloom::of_blocks(blocks), tombs, w(3)))
 }
 
 impl PieceWriter {

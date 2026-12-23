@@ -91,15 +91,30 @@ fn the_writers_facts_are_the_walks() {
         (handed.tombs, handed.bare, handed.dels)
     );
     assert!(walked.bare, "the walk found the records with no value");
-    // The ordered index's facts keep whether there is such a record and not
-    // how many, which is read back as every key: a range is never taken to
-    // hold fewer deletes than it does (`dead_due`).
-    let kept = |t: Tombs| {
-        let bloom = handed.bloom.as_ref().unwrap();
-        stored_facts(&piece_facts(bloom, t, 0), 5000).unwrap().1
+    // The ordered index's facts keep how many such records there are. A
+    // word without the count is read back as every key: a range is never
+    // taken to hold fewer deletes than it does (`dead_due`). And a count no
+    // writer writes is no facts.
+    let facts = piece_facts(
+        handed.bloom.as_ref().unwrap(),
+        Tombs { any: true, dels: 3 },
+        0,
+    );
+    let read = |word: u64| {
+        let mut f = facts.clone();
+        f[16..24].copy_from_slice(&word.to_le_bytes());
+        let body = f.len() - 4;
+        let crc = crate::block::crc32(&f[..body]);
+        f[body..].copy_from_slice(&crc.to_le_bytes());
+        stored_facts(&f, 5000).map(|f| (f.1.any, f.1.dels))
     };
-    assert_eq!(kept(Tombs { any: true, dels: 3 }).dels, 5000);
-    assert_eq!(kept(Tombs { any: true, dels: 0 }).dels, 0);
+    assert_eq!(facts[16..24], (3u64 | 3 << 2).to_le_bytes());
+    assert_eq!(read(3 | 3 << 2), Some((true, 3)));
+    assert_eq!(read(2 | 5000 << 2), Some((false, 5000)));
+    assert_eq!(read(3), Some((true, 5000)));
+    assert_eq!(read(1), Some((true, 0)));
+    assert_eq!(read(1 | 3 << 2), None);
+    assert_eq!(read(3 | 5001 << 2), None);
     assert_eq!(
         walked.bloom.as_ref().unwrap().blocks,
         handed.bloom.as_ref().unwrap().blocks,
