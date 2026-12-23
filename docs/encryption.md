@@ -252,16 +252,13 @@ An envelope names its version the same way, and is refused the same way.
 
 #### What it costs
 
-Beside the cipher's own time, an ordered load is written to the log as well
-as to its segment. Every option a store in the
-clear runs with, a store under a cipher runs with, the compact form's
-controller under `ZPages::Auto` among them; `ZPages::Always` builds the
-compact form there as anywhere, in either of its layouts. One mechanism
-that reads a file as its mapping lies does not act under a cipher: the
-copy of the ordered index's heads is not made. And `Db::checkpoint` is
-refused, under a cipher as under `Encryption::Kernel`, before it touches
-the store or the destination. `Db::cipher_counts` says what
-the cache holds, has decrypted and has given back. `cargo run --release
---features cipher --example cipher_store` has the adapter and opens a store under a cache
-smaller than it, and the `supdb::db::vault` module docs have the layout,
-the keys and what is and is not refused.
+Beside the cipher's own time, an ordered load is written to the log as well as
+to its segment. Every option a store in the clear runs with, a store under a
+cipher runs with, but for two. The copy of the ordered index's heads is not
+made, and `Db::checkpoint` is refused, as it is under `Encryption::Kernel`,
+before it touches the store or the destination. `Db::cipher_counts` says what
+the cache holds, has decrypted and has given back.
+
+`cargo run --release --features cipher --example cipher_store` has the adapter
+and opens a store under a cache smaller than it. The `supdb::db::vault` module
+docs have the layout, the keys, and what is and is not refused.

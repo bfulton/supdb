@@ -486,10 +486,7 @@ second form pays only if the other paths leave the records alone.
 
 ### The controller
 
-`ZPages::Auto`, the default, is handed the time and what it measures. It models whether the raw form fits
-the memory the platform gives the store, counts the major faults of its handles
-only where it may not, and buys the form when the faults it would save have paid
-for the build.
+[The design](design.md) gives the rules of `ZPages::Auto`, the default.
 
 - In memory it does nothing: no cell resolves, and no build, sample or install
   happens. `pair.sh supdb supdb-autozpages 100000 --reps 12`, and at 300000, two

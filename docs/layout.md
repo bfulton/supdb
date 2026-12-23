@@ -836,7 +836,7 @@ Example: with seed `0x0123456789ABCDEF`, `crc32c(seed)` is `0x65B0D823`. The rec
 
 ### 7.3 Where the run ends
 
-1. Find the note: 2048, then 3072 (section 6.3). With no valid note the run has no place in the history, and its records are not read. If its id is not a named segment's, walk it as step 2 does, holding each marker to its `len` and `count` alone, since the seed was in the note. A marker whose `named` is not 0 says a sync covered the note, so the note is damaged and the open refuses. Otherwise the open removes the file.
+1. Find the note: 2048, then 3072 (section 6.3). With no valid note, a run whose id has a `pcs-` or `seg-` file and whose section header is whole is placed by that file's name: its `start` is the end sequence in the name less the records the walk reads. This is asked of an unseeded run alone, since the walk needs the seed. Any other run with no valid note has no place in the history, and its records are not read. If its id is not a named segment's, walk it as step 2 does, holding each marker to its `len` and `count` alone, since the seed was in the note. A marker whose `named` is not 0 says a sync covered the note, so the note is damaged and the open refuses. Otherwise the open removes the file.
 2. From `p` = 4288, while `p + 4 ≤ length`:
    - If `klen` and `n` are both 0, it is a marker. Require `p + 24 ≤ length`, the tag `SUPE`, `len == p − batch start`, `count` equal to the records parsed so far, and the CRC. If all hold, the commit point is `p + 24`. Otherwise stop.
    - Otherwise parse a record: one extent, inline, not a tombstone, wholly inside the file. Otherwise stop.
@@ -844,7 +844,7 @@ Example: with seed `0x0123456789ABCDEF`, `crc32c(seed)` is `0x65B0D823`. The rec
 
 ### 7.4 Search past the end
 
-If the walk stopped before the file's end, the open searches each byte offset `q` past the stop for a marker: 8 bytes `00 00 00 00 53 55 50 45`, a `len ≤ q − 4288`, and a CRC that holds over the `len` bytes before `q`. Let `named` = the greatest `4288 + word@20` over the markers found. If `named` lies past the commit point, a commit that was durable is missing from the run. The open refuses if the history (section 5.6) reaches the run's `start`. If it does not, the run stands past the end of the history and is treated as section 7.5 says.
+If the walk stopped before the file's end, the open searches each byte offset `q` past the commit point for a marker: 8 bytes `00 00 00 00 53 55 50 45`, a `len ≤ q − 4288`, and a CRC that holds over the `len` bytes before `q`. Let `named` = the greatest `4288 + word@20` over the markers found. If `named` lies past the commit point, a commit that was durable is missing from the run. The open refuses if the history (section 5.6) reaches the run's `start`. If it does not, the run stands past the end of the history and is treated as section 7.5 says.
 
 ### 7.5 Sequence numbers
 

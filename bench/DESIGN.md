@@ -354,8 +354,9 @@ on the load, the point reads and the scans at every rung, or the job fails.
 The two are run once, one after the other, so a quantity is believed under
 the margin where it is under in run after run.
 
-**All arms run in one process, a rep at a time,** so a machine that drifts
-drifts across all of them. Each rep takes the arms in an order of its own
+**All arms run in one process, a rep at a time,** but under a memory bound,
+where each arm's rep is [a process of its own](#the-bounded-scale). So a
+machine that drifts drifts across all of them. Each rep takes the arms in an order of its own
 (`run::rep_order`), since what a pass leaves is a variable of the pass after
 it. Every shipping option is an arm because a user can choose it, and no two
 arms open the store alike.

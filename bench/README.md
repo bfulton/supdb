@@ -40,20 +40,11 @@ code-generation policy, and cargo reads that file from the directory it runs
 in; a build that did not get it refuses to finish, and `bench` refuses a host
 without the level. On x86-64 the level is x86-64-v3 with PCLMUL.
 
-Building the RocksDB comparator runs bindgen, which loads the libclang
-shared library as the build runs and needs clang's own headers beside it.
-A host with clang installed has both and needs nothing set.
-`sh scripts/libclang.sh` checks for them and names the directory it found;
-on a Debian-family host with neither it installs `libclang-dev`. CI runs
-the same script, and so does the engine's `scripts/deps.sh`, which readies
-a host for every check.
-
-The FASTER comparator is Microsoft's C++ store, which is not a crate and
-whose sources are not in this repository. `sh scripts/faster.sh` fetches
-them at the pinned commit (`vendor/faster/PIN`) and, on a Debian-family
-host, installs the libraries they link (libaio, TBB, uuid); the build fails
-until it has run. CI and `scripts/deps.sh` run it too. The arm is built on
-Linux x86-64 alone, and the script does nothing anywhere else.
+`sh ../scripts/deps.sh` readies a host for every arm. Two comparators need more
+than a Rust toolchain: RocksDB's build loads libclang
+(`sh scripts/libclang.sh` finds it, or installs it on a Debian-family host), and
+FASTER's sources are fetched at the commit pinned in `vendor/faster/PIN` by
+`sh scripts/faster.sh`. FASTER's arm is built on Linux x86-64 alone.
 
 ## The documents
 

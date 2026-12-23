@@ -1,8 +1,8 @@
 # Supdb roadmap
 
 Open work on the engine, by priority and then by area, and after it the
-[chores](#chores) of its tests, tools and source. An item is what is open, why it
-matters and when it is done. High priority is a wrong answer, an interface or
+[chores](#chores) of its tests, tools and source. An item is what is open, why
+it matters and when it is done. High priority is a wrong answer, an interface or
 format that is harder to change later, a number not yet fair to publish, a
 store the memory bound kills, or a cell a comparator wins by more than a
 tenth.
