@@ -1182,8 +1182,9 @@ fn first_bound(dir: &Path) -> Result<u64> {
 /// that the new marker was written and not made durable leaves it under
 /// `to`, and a power loss may put it back under `from`: keep both keys, and
 /// ask `cipher_key_id` which the marker names.
-/// Asked again with the same two, this answers that `from` is wrong; asked
-/// from `to` to `to`, it writes the marker again and syncs it.
+/// After the second kind, this asked again with the same two answers that
+/// `from` is wrong; asked from `to` to `to`, it writes the marker again and
+/// syncs it.
 pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
     // The caller's ciphers are asked with nothing held, and the marker is
     // written only over the bytes the wrap was made from, read again
@@ -9496,6 +9497,19 @@ pub(crate) mod tests {
         assert!(vmclock_page(&d.join("other")).is_none(), "another magic");
         assert!(vmclock_page(&d.join("none")).is_none(), "no page");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The cache is made before the marker is written: a creation whose cache
+    /// is refused its thread leaves the directory with nothing in it.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_creation_with_no_evictor_writes_no_marker() {
+        let real = dir("no-evictor");
+        pager::REFUSE_EVICTOR.set(true);
+        assert!(Vault::create(&real, &cipher(1)).is_err());
+        assert!(!pager::REFUSE_EVICTOR.get(), "the premise: refused");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&real);
     }
 
     /// Memory for a key refused, with the key's wrap whole, is the memory's

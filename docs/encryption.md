@@ -105,9 +105,11 @@ let mut db = Db::create(std::path::Path::new("./store"), opts)?;
 
 Everything the store writes to its directory is sealed and authenticated:
 the segments, the log and the manifest. What that hides is the store's
-contents, not its files' names or their sizes; a segment's file goes under
-a name of the store's own making, where a plain store's carries the first
-bytes of keys. Your cipher wraps one key, the
+contents. It does not hide how many files there are and how large each is,
+the size of each commit, how many records the store has taken, how many
+times a manifest was published, the store's id, or your name for your key.
+A segment's file goes under a name of the store's own making, where a plain
+store's carries the first bytes of keys. Your cipher wraps one key, the
 store's own, at `create` and unwraps it at each `open`, so your key can be
 slow to reach or kept elsewhere: it is a `supdb::crypt::KeyWrap`, which
 any `Aead` is, and which a key service implements with a wrap of its own

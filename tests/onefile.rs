@@ -287,7 +287,9 @@ fn a_handle_past_its_store_reads_what_it_held_in(small: fn(bool) -> Options, tag
     drop(db);
 
     let mut db = Db::open(&d, small(true)).unwrap();
-    assert!(db.stats().one.unwrap().waiting > 0);
+    // The room kept for the handles, all of it, since nothing is retired yet.
+    let kept = db.stats().one.unwrap().waiting;
+    assert!(kept > 0);
     for round in 0..6 {
         load(&mut db, &mut model, 3000, &format!("new{round}"));
         db.flush().unwrap();
@@ -310,17 +312,26 @@ fn a_handle_past_its_store_reads_what_it_held_in(small: fn(bool) -> Options, tag
         assert_eq!(seen, want, "a handle read room written over");
     }
     assert_eq!(dump(&db), model);
-    let end = db.stats().one.unwrap().end;
-    for round in 0..6 {
-        load(&mut db, &mut model, 3000, &format!("then{round}"));
+    // Taken back where a file next wants room that is free nowhere else.
+    for round in 0.. {
+        let c = db.stats().one.unwrap();
+        if c.waiting < kept {
+            break;
+        }
+        assert!(
+            round < 40,
+            "the handles' room never came back: {kept} of {c:?}"
+        );
+        // More than is free elsewhere in a few rounds, none of it retired.
+        for i in 0..10 {
+            let (k, v) = (format!("wide{round:02}{i}"), vec![round as u8; 100 << 10]);
+            db.put(k.as_bytes(), &v);
+            model.insert(k.into_bytes(), v);
+        }
+        db.commit().unwrap();
         db.flush().unwrap();
         db.settle().unwrap();
     }
-    let c = db.stats().one.unwrap();
-    assert!(
-        c.end <= end + (512 << 10),
-        "the handles' room never came back: {end} and then {c:?}"
-    );
     assert_eq!(dump(&db), model);
     db.close().unwrap();
     assert_eq!(dump(&Db::open(&d, small(true)).unwrap()), model);

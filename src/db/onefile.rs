@@ -3080,7 +3080,6 @@ mod tests {
 
     /// A reservation a signal cuts short is asked again.
     #[cfg(target_os = "linux")]
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_reservation_a_signal_cuts_short_is_asked_again() {
         let d = scratch("signal");

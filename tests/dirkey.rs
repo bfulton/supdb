@@ -494,6 +494,16 @@ fn a_directory_under_one_key_refuses_a_store_under_another() {
         DirState::Locked,
         "a key refused was handed to the kernel"
     );
+    // An open under another key is refused as a creation is.
+    let e = Db::open(&outer, under(&other))
+        .err()
+        .expect("opened under another key");
+    assert_eq!(e.kind(), supdb::ErrorKind::WrongKey, "{e}");
+    assert_eq!(
+        dirkey::state(&others).unwrap(),
+        DirState::Locked,
+        "a key an open refused was handed to the kernel"
+    );
     let _ = std::fs::remove_dir_all(&others);
 
     let mut db = Db::create(&inner, under(&key)).expect("the same key again");
