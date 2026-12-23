@@ -616,8 +616,8 @@ pub(super) struct MemTable {
     /// replaced by a larger one when the file outgrows it; the one
     /// replaced is retired under the readers' epoch as an index is.
     pub(super) run: AtomicPtr<RunMap>,
-    /// The length of the run's file its mapping is read below: what a sync
-    /// of it covered, of batches that are committed. Behind it alone are
+    /// The length of the run's file its mapping is read below: what the
+    /// device has taken of it, of batches that are committed. Behind it alone are
     /// blocks given up.
     pub(super) run_flushed: AtomicU64,
     pub(super) retired_runs: WriterOnly<Vec<(u64, Box<RunMap>)>>,
@@ -5979,7 +5979,8 @@ impl MemTable {
     }
 
     /// Writer, `stream` with `recycle`, once a commit: the stream's
-    /// blocks wholly below the file's `written` bytes, synced, given up, their
+    /// blocks wholly below the file's `written` bytes, which the device has
+    /// taken (`AlignedWriter::file_taken`), given up, their
     /// records read through the run's mapping from here on
     /// (`ByteArena::recycle_below`), the mapping covering `written` and
     /// `run_flushed` published at it first. Returns the blocks taken.

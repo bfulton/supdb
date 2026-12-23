@@ -2733,6 +2733,10 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
+            // Where each commit syncs, its sync has covered every block.
+            if self.opts.sync != SyncPolicy::Always {
+                w.set_gives_up();
+            }
             // A run whose file is a memory file until its envelope has no
             // file to watch.
             let memory_file = self.r.mem().after & RUN_LOGGED != 0;
@@ -2929,12 +2933,12 @@ impl Db {
         let mem: &MemTable = self.r.mem();
         mem.commit(self.wkey.writing());
         if mapped > 0 {
-            // The blocks the file holds whole and synced given up, their
-            // records read through the run's mapping from here on: its
-            // length published first, so a reader that finds a block gone
-            // finds the bytes. Synced, since a page the device refuses is
-            // clean and may leave the cache, and a block given up above it
-            // was its records' other copy. And only of a batch that is
+            // The blocks the device has taken whole given up, their records
+            // read through the run's mapping from here on: its length
+            // published first, so a reader that finds a block gone finds
+            // the bytes. Taken, by a sync or a writeback waited for, since
+            // a page the device refuses is clean and may leave the cache,
+            // and a block given up above it was its records' other copy. And only of a batch that is
             // committed: a failure cuts the file back to the commit before
             // (`unwrite_run_batch`), and a reader of the batch staged reads
             // it in its blocks.
@@ -2942,12 +2946,12 @@ impl Db {
             let d = self.direct.as_ref().expect("opened above");
             let held = if due {
                 // The sync above returned, over all the file held.
-                debug_assert!(mapped <= d.w.file_synced());
+                debug_assert!(mapped <= d.w.file_taken());
                 mapped
             } else {
                 // Never back, where the helper's extent no longer counts.
                 let gone = mem.run_flushed.load(AtomicOrdering::Relaxed);
-                mapped.min(d.w.file_synced()).max(gone)
+                mapped.min(d.w.file_taken()).max(gone)
             };
             mem.set_run_flushed(held);
             let n = mem.recycle_stream(self.wkey.writing(), held, &shared.readers);

@@ -5395,6 +5395,52 @@ fn a_rotation_refused_its_files_handle_loses_no_failure_of_the_file() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A run's blocks are given up behind a writeback its helper waited for,
+/// and none behind one the device refused: the next sync answers the
+/// failure, whatever its own fdatasync is told, and every record committed
+/// is still read.
+#[test]
+fn a_run_gives_up_no_block_behind_a_refused_writeback() {
+    let d = scratch("run-back");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        seal_bytes: 64 << 20,
+        ..common::files(every(u32::MAX))
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    s.fault(Box::new(|w, p| {
+        (w == "sync_file_range" && named(p, "direct-")).then_some(libc::EIO)
+    }));
+    let k = |i: usize| format!("key {i:08}").into_bytes();
+    let mut n = 0;
+    let mut commit = |db: &mut Db, keys: usize| {
+        for i in n..n + keys {
+            db.append(&k(i), &[7; 200]);
+        }
+        n += keys;
+        db.commit().unwrap();
+        n
+    };
+    commit(&mut db, 15_000);
+    assert!(
+        db.run_written_and_held().unwrap().0 > 3 << 20,
+        "premise: a run past the helper's start"
+    );
+    common::wait_for("the helper's refused writeback", || s.faults() > 0);
+    // The refusal is stored before the extent moves, so whichever of the
+    // two these commits find gives up nothing.
+    let last = (0..50).fold(0, |_, _| commit(&mut db, 1));
+    assert_eq!(db.stream_recycled(), 0, "a block given up behind it");
+    for i in (0..last).step_by(97) {
+        assert_eq!(read_vec(&db, &k(i)), [[7; 200]], "key {i}");
+    }
+    let e = db.sync().expect_err("a sync over a refused writeback");
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    db.crash();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A checkpoint that returned is durable under its name: on the layer's
 /// trail its slot is written and synced under the temp name, that
 /// directory is synced behind it, renamed, and the parent synced behind

@@ -2063,7 +2063,14 @@ impl Db {
     pub fn run_device_synced(&self) -> Option<(u64, u64)> {
         self.direct.as_ref().map(|d| {
             let out = &d.w.0.out;
-            (out.file_synced(), out.flushes.load(AtomicOrdering::Relaxed))
+            let helper = out
+                .helper
+                .as_ref()
+                .map_or(0, |h| h.shared.synced.load(AtomicOrdering::Acquire));
+            (
+                out.synced.max(helper),
+                out.flushes.load(AtomicOrdering::Relaxed),
+            )
         })
     }
 

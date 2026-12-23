@@ -52,6 +52,10 @@ pub(super) struct AlignedWriter {
     /// nothing below; and where the key section starts, for the thread's
     /// hashing, once the layout has said.
     pub(super) ahead: u64,
+    /// Bytes the thread waits for the writeback of at a time, for a run
+    /// whose table gives its blocks up behind them (`RUN_BACK`); zero for
+    /// none. The thread then starts at two of these.
+    pub(super) back: u64,
     pub(super) helper: Option<WriterHelper>,
     pub(super) helper_done: bool,
     pub(super) synced: u64,
@@ -142,6 +146,7 @@ impl AlignedWriter {
             bound: 0,
             writeback: !placed,
             ahead,
+            back: 0,
             helper: None,
             helper_done: false,
             synced: 0,
@@ -516,7 +521,11 @@ impl AlignedWriter {
     /// file is an `ahead` long, is told how far the file goes.
     pub(super) fn landed(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
-            if self.helper_done || self.written < self.ahead {
+            let from = match self.back {
+                0 => self.ahead,
+                back => (2 * back).min(self.ahead),
+            };
+            if self.helper_done || self.written < from {
                 return Ok(());
             }
             // The helper's own open file description of the file, so that a
@@ -548,6 +557,7 @@ impl AlignedWriter {
                 WriterHelper::spawn::<true>(
                     desc,
                     self.ahead,
+                    self.back,
                     self.synced,
                     section,
                     flushes,
@@ -561,6 +571,7 @@ impl AlignedWriter {
                 WriterHelper::spawn::<false>(
                     desc,
                     self.ahead,
+                    self.back,
                     self.synced,
                     section,
                     flushes,
@@ -970,6 +981,15 @@ pub(super) fn run_write_fault(
     }))
 }
 
+/// What a run's helper waits for the writeback of at a time
+/// (`AlignedWriter::back`): one block of the run's table (`STREAM_SHIFT`).
+/// A block is given up once the device has taken its bytes, and until then
+/// the run takes a fresh one, every page of it a fault: with the wait at
+/// `SegmentOptions::sync_ahead` a run of a hundred thousand keys made nine
+/// blocks and with this three. A wait and not a sync, since a sync flushes
+/// the device and nothing here is acknowledged.
+pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
+
 /// The thread behind a segment's writer (`SegmentOptions::sync_ahead`):
 /// it syncs the file whenever `ahead` bytes are on it past what is synced,
 /// an fdatasync on an open file description of its own
@@ -991,7 +1011,9 @@ pub(super) fn run_write_fault(
 /// hundred thousand keys, and it moved here for the same reason.
 ///
 /// The thread parks between pieces and is woken by each; told to stop, it
-/// hashes to the section's end and exits. An fdatasync that fails is kept
+/// hashes to the section's end and exits. Behind a run it waits for the
+/// writeback of each `RUN_BACK` too, which gives the run's table its blocks
+/// back and is no sync. A failure of either is kept
 /// for the writer's next sync and for `finish`, each of which answers it
 /// whatever its own fdatasync returns; a read that fails
 /// ends the hashing where it is, and the finish reads the rest itself.
@@ -1008,8 +1030,14 @@ pub(super) struct HelperShared {
     pub(super) landed: AtomicU64,
     /// Bytes synced, by this thread or by the writer itself.
     pub(super) synced: AtomicU64,
+    /// Bytes the device has taken, for the run's table to give up its
+    /// blocks below: synced, or their writeback waited for and its error
+    /// read (`vault::File::written_back`). Never what a power cut keeps,
+    /// which is `synced`'s to say.
+    pub(super) taken: AtomicU64,
     pub(super) stop: std::sync::atomic::AtomicBool,
-    /// The first fdatasync error's code, zero for none.
+    /// The first error's code of an fdatasync or of a writeback waited
+    /// for, zero for none.
     pub(super) error: std::sync::atomic::AtomicI32,
     pub(super) flushes: std::sync::Arc<AtomicU64>,
     pub(super) hashed: std::sync::Arc<AtomicU64>,
@@ -1027,6 +1055,21 @@ impl HelperShared {
     pub(super) fn failure(&self) -> Option<std::io::Error> {
         let code = self.error.load(AtomicOrdering::Acquire);
         (code != 0).then(|| vault::sync_failed(std::io::Error::from_raw_os_error(code)))
+    }
+
+    /// The answer of a sync or a writeback the thread made: a failure's
+    /// code stored, before the extent it covers is moved.
+    fn answered(&self, r: std::io::Result<()>, seams: Option<&HelperSeams>) {
+        let Err(e) = r else { return };
+        let code = e.raw_os_error().unwrap_or(libc::EIO);
+        let _ =
+            self.error
+                .compare_exchange(0, code, AtomicOrdering::AcqRel, AtomicOrdering::Acquire);
+        // Counted after the error is stored: a test that sees the count
+        // sees the error.
+        if let Some(m) = seams {
+            m.counted();
+        }
     }
 
     pub(super) fn set_section(&self, at: u64) {
@@ -1055,6 +1098,16 @@ impl HelperSeams {
             Some(f) => f.helper_sync(dup),
             None => dup.sync_data(),
         }
+    }
+
+    /// `vault::File::written_back`, failed where a sync would be.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn written_back(&self, dup: &vault::File, at: u64, len: u64) -> std::io::Result<()> {
+        if self.fail.is_some() || self.fault.as_ref().is_some_and(|f| f.armed()) {
+            return self.sync(dup);
+        }
+        dup.written_back(at, len)
     }
 
     #[cold]
@@ -1100,6 +1153,7 @@ impl WriterHelper {
     pub(super) fn spawn<const SEAMED: bool>(
         dup: vault::File,
         ahead: u64,
+        back: u64,
         synced: u64,
         section: Option<u64>,
         flushes: std::sync::Arc<AtomicU64>,
@@ -1114,6 +1168,7 @@ impl WriterHelper {
         let shared = std::sync::Arc::new(HelperShared {
             landed: AtomicU64::new(0),
             synced: AtomicU64::new(synced),
+            taken: AtomicU64::new(synced),
             stop: std::sync::atomic::AtomicBool::new(false),
             error: std::sync::atomic::AtomicI32::new(0),
             flushes,
@@ -1137,7 +1192,7 @@ impl WriterHelper {
             // its writer is on a seal's or a merge's thread, which a
             // crash waits for.
             let _covered = vault::counted("joined by its writer's finish, on a counted thread");
-            WriterHelper::run::<SEAMED>(&s, &dup, ahead, seams.as_ref())
+            WriterHelper::run::<SEAMED>(&s, &dup, ahead, back, seams.as_ref())
         })?;
         Ok(WriterHelper {
             shared,
@@ -1149,6 +1204,7 @@ impl WriterHelper {
         s: &HelperShared,
         dup: &vault::File,
         ahead: u64,
+        back: u64,
         seams: Option<&HelperSeams>,
     ) {
         let piece = 1u64 << flatindex::PIECE_SHIFT;
@@ -1186,6 +1242,19 @@ impl WriterHelper {
                 }
             }
             let stop = s.stop.load(AtomicOrdering::Acquire);
+            if back > 0 && !stop {
+                let taken = s.taken.load(AtomicOrdering::Acquire).max(synced);
+                if landed.saturating_sub(taken) >= back {
+                    let len = landed - taken;
+                    let r = match seams {
+                        Some(m) => m.written_back(dup, taken, len),
+                        None => dup.written_back(taken, len),
+                    };
+                    s.answered(r, seams);
+                    s.taken.fetch_max(landed, AtomicOrdering::AcqRel);
+                    continue;
+                }
+            }
             // No sync begins once a stop is asked: the fsync that closes
             // the segment covers what is left, and the finish waits for the
             // join.
@@ -1198,21 +1267,9 @@ impl WriterHelper {
                     Some(m) => m.sync(dup),
                     None => dup.sync_data(),
                 };
-                if let Err(e) = r {
-                    let code = e.raw_os_error().unwrap_or(libc::EIO);
-                    let _ = s.error.compare_exchange(
-                        0,
-                        code,
-                        AtomicOrdering::AcqRel,
-                        AtomicOrdering::Acquire,
-                    );
-                    // Counted after the error is stored: a test that sees
-                    // the count sees the error.
-                    if let Some(m) = seams {
-                        m.counted();
-                    }
-                }
+                s.answered(r, seams);
                 s.synced.fetch_max(landed, AtomicOrdering::AcqRel);
+                s.taken.fetch_max(landed, AtomicOrdering::AcqRel);
                 s.flushes.fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             }
@@ -1313,13 +1370,14 @@ impl AlignedWriter {
         self.written
     }
 
-    /// Bytes of the file a returned fdatasync covered, the writer's own or
-    /// its helper's. The helper moves its extent past a sync that failed as
-    /// well, its error stored first, so the extent is read before the error
-    /// is asked for, and counts for nothing behind one.
-    pub(super) fn file_synced(&self) -> u64 {
+    /// Bytes of the file the device has taken, by a sync of the writer's or
+    /// by its helper's word (`HelperShared::taken`). The helper moves its
+    /// extent past a failure as well, its error stored first, so the extent
+    /// is read before the error is asked for, and counts for nothing behind
+    /// one.
+    pub(super) fn file_taken(&self) -> u64 {
         let ahead = self.helper.as_ref().map_or(0, |h| {
-            let to = h.shared.synced.load(AtomicOrdering::Acquire);
+            let to = h.shared.taken.load(AtomicOrdering::Acquire);
             match h.shared.error.load(AtomicOrdering::Acquire) {
                 0 => to,
                 _ => 0,
@@ -4970,8 +5028,15 @@ impl PieceWriter {
         self.0.file_written()
     }
 
-    pub(super) fn file_synced(&self) -> u64 {
-        self.0.out.file_synced()
+    pub(super) fn file_taken(&self) -> u64 {
+        self.0.out.file_taken()
+    }
+
+    /// A run whose table gives its blocks up under a policy that leaves
+    /// commits unsynced: the helper waits for each `RUN_BACK` of the file's
+    /// writeback, so the blocks come back before a sync would give them.
+    pub(super) fn set_gives_up(&mut self) {
+        self.0.out.back = RUN_BACK;
     }
 
     pub(super) fn end_with(&mut self, tombstone: bool) -> Result<()> {

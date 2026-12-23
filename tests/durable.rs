@@ -6902,7 +6902,16 @@ fn a_run_gives_up_no_block_a_sync_has_not_covered() {
         ("explicit", SyncPolicy::Explicit),
     ] {
         let d = scratch(&format!("dur-run-page-{tag}"));
-        let mut db = Db::create(&d, sr_opts(policy, base())).unwrap();
+        // No helper, so that no writeback is waited for and only the
+        // `sync` below covers the run.
+        let opts = Options {
+            segment: SegmentOptions {
+                sync_ahead: 0,
+                ..Default::default()
+            },
+            ..sr_opts(policy, base())
+        };
+        let mut db = Db::create(&d, opts).unwrap();
         let commit = |db: &mut Db, b: u32| {
             for i in b * N..(b + 1) * N {
                 db.append(&key(i), &val(i));
@@ -6932,6 +6941,51 @@ fn a_run_gives_up_no_block_a_sync_has_not_covered() {
             assert_eq!(read_vec(&r, &key(i)), [val(i)], "{tag}: from the file, {i}");
         }
         drop((r, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A block comes back once the device has taken its bytes, which the run's
+/// helper waits for a megabyte at a time under a policy that leaves commits
+/// unsynced, and long before it syncs: with no sync of the run made, all
+/// but its last blocks are given up and read from the file.
+#[test]
+fn a_run_gives_its_blocks_up_behind_their_writeback() {
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
+    for (tag, policy) in [
+        ("every", SyncPolicy::EveryN(u32::MAX)),
+        ("explicit", SyncPolicy::Explicit),
+    ] {
+        let d = scratch(&format!("dur-run-back-{tag}"));
+        let mut db = Db::create(&d, sr_opts(policy, base())).unwrap();
+        let mut n = 0;
+        let mut commit = |db: &mut Db, keys: u32| {
+            for i in n..n + keys {
+                db.append(&key(i), &val(i));
+            }
+            n += keys;
+            db.commit().unwrap();
+            n
+        };
+        (0..30).for_each(|_| _ = commit(&mut db, 1000));
+        let (written, _) = db.run_written_and_held().unwrap();
+        assert!(written > 6 << 20, "{tag}: premise: {written} bytes");
+        // Each commit gives up what the helper has waited for so far.
+        let mut last = 0;
+        wait_for("the blocks given up", || {
+            last = commit(&mut db, 1);
+            db.stream_recycled() >= 5
+        });
+        assert_eq!(
+            db.run_device_synced(),
+            Some((0, 0)),
+            "{tag}: the run was synced"
+        );
+        for i in 0..last {
+            assert_eq!(read_vec(&db, &key(i)), [val(i)], "{tag}: key {i}");
+        }
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
