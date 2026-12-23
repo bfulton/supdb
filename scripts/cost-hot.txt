@@ -395,3 +395,58 @@ scan_at_probe::scans
 # open that takes flags: 26 instructions a file, in a function of its own.
 +merge: supdb::bytes::MmapBytes::open_store 0.02
 +land: supdb::bytes::MmapBytes::open_store 0.0105
+# The forms a publish goes over are the blocks marked since the last, kept as a
+# list: a write filed into a block tests its mark where it only set it, and the
+# publish asks no block of the store that is not marked.
++work: supdb::db::Reader::sync_log 0.11
++land: supdb::db::Reader::mark_dirty 0.33
++land: supdb::db::Reader::rebase_tables 0.37
++land: supdb::db::Reader::sync_log 1.9
++land_many: supdb::db::Reader::mark_dirty 0.76
++land_many: supdb::db::Reader::rebase_tables 4.6
++land_many: supdb::db::Reader::sync_log 1.7
+# A retire list's sweep, a function of its own where each list's was inlined,
+# asks first whether the pin that kept everything still stands. The ends of
+# operations that asked the whole list cost less by more.
++commit_durable: supdb::db::RetireList::sweep_unless 0.0019
++commit_buffered: supdb::db::RetireList::sweep_unless 0.0019
++merge: supdb::db::RetireList::sweep_unless 9.5
++land: supdb::db::RetireList::sweep_unless 0.054
++land_many: supdb::db::RetireList::sweep_unless 0.097
+# A landing finds each partition's pieces by a search a piece and lays them in
+# one run, where it asked every piece about every partition: land_many costs
+# four tenths less, and land, over few of them, a thousandth more with the
+# marks above.
++scan: supdb::db::Reader::make_table 0.12
++scan: supdb::db::part_at 0.089
++scan_long: supdb::db::Reader::make_table 0.12
++scan_long: supdb::db::part_at 0.089
++land: <[supdb::db::reader_forms::Stood]>::binary_search_by_key (over the engine) 0.00099
++land: alloc::raw_vec::RawVec::grow_one 0.019
++land: alloc::raw_vec::RawVecInner::finish_grow 0.035
++land: alloc::raw_vec::RawVecInner::try_allocate_in 0.0029
++land: alloc::vec::Vec::extend_trusted 0.0041
++land: core::cell::RefCell::replace (over the engine) 0.0016
++land: core::iter::adapters::zip::Zip::next (over the engine) 0.0022
++land: core::ptr::drop_glue (over the engine) 0.00081
++land: supdb::db::Db::commit 0.00100
++land: supdb::db::Db::freeze_table_under 0.00083
++land: supdb::db::Maint::publish_segs_with 0.0055
++land: supdb::db::Maint::rank_before_publish 0.0038
++land: supdb::db::Reader::make_table 0.23
++land: supdb::db::fences_met 0.014
++land: supdb::db::part_at 0.00089
++land: supdb::db::pieces_met 0.039
++land_many: <[supdb::db::reader_forms::Stood]>::binary_search_by_key (over the engine) 6.7
++land_many: alloc::raw_vec::RawVec::grow_one 0.034
++land_many: alloc::raw_vec::RawVecInner::finish_grow 0.061
++land_many: alloc::raw_vec::RawVecInner::try_allocate_in 0.0050
++land_many: alloc::vec::Vec::extend_trusted 3.5
++land_many: core::cell::RefCell::replace (over the engine) 1.2
++land_many: core::iter::adapters::zip::Zip::next (over the engine) 1.5
++land_many: core::slice::sort::unstable::ipnsort 1.1
++land_many: supdb::db::Maint::publish_segs_with 1.9
++land_many: supdb::db::Reader::merge_due_in 0.12
++land_many: supdb::db::fences_met 159
++land_many: supdb::db::part_at 13
++land_many: supdb::db::pieces_met 19

@@ -29,6 +29,14 @@ thread_local! {
     pub(super) static BLOCKS_TABLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Where a table stood or stands, `at`, by what names it, `of`, in whose
+/// order a list of these is searched.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Stood {
+    of: u64,
+    at: u32,
+}
+
 impl Reader {
     /// The memtables of `st` noted as the ones this handle's upkeep is
     /// now current over; see `FormsState::over`.
@@ -289,14 +297,17 @@ impl Reader {
         let old = std::mem::take(&mut *self.fs().tables.borrow_mut());
         let tables = Db::tables_for(st.segs.len());
         // By the layout, which no two partitions of a state share.
-        let mut held: Vec<(u64, u32)> = Vec::with_capacity(old.len());
+        let mut held: Vec<Stood> = Vec::with_capacity(old.len());
         for (i, c) in old.iter().enumerate() {
-            held.extend(c.borrow().as_ref().map(|t| (t.layout, i as u32)));
+            held.extend(c.borrow().as_ref().map(|t| Stood {
+                of: t.layout,
+                at: i as u32,
+            }));
         }
         held.sort_unstable();
         for (cell, want) in tables.iter().zip(&st.layout[..np]) {
-            if let Ok(i) = held.binary_search_by_key(want, |h| h.0) {
-                *cell.borrow_mut() = old[held[i].1 as usize].take();
+            if let Ok(i) = held.binary_search_by_key(want, |h| h.of) {
+                *cell.borrow_mut() = old[held[i].at as usize].take();
             }
         }
         drop(old);
@@ -894,12 +905,15 @@ impl Reader {
             *tables = Db::tables_for(st.segs.len());
         }
         // In the order of the places the tables stood at.
-        let mut now: Vec<(u32, u32)> = Vec::with_capacity(held.len());
+        let mut now: Vec<Stood> = Vec::with_capacity(held.len());
         for (mut t, (p, place)) in held.into_iter().zip(to) {
             let Some((at, pieces, ranks)) = place else {
                 continue;
             };
-            now.push((p as u32, at as u32));
+            now.push(Stood {
+                of: p as u64,
+                at: at as u32,
+            });
             t.pieces = pieces;
             t.piece_ranks = ranks;
             t.unbuildable.clear();
@@ -918,10 +932,10 @@ impl Reader {
         let mut built = fs.built.borrow_mut();
         let mut kept = Vec::with_capacity(built.len());
         for &(p, b) in built.iter() {
-            let Ok(i) = now.binary_search_by_key(&p, |n| n.0) else {
+            let Ok(i) = now.binary_search_by_key(&u64::from(p), |n| n.of) else {
                 continue;
             };
-            let at = now[i].1;
+            let at = now[i].at;
             if let Some(t) = tables[at as usize].borrow_mut().as_mut() {
                 t.listed[b as usize] = kept.len() as u32;
                 bytes += t.slots[b as usize].as_ref().map_or(0, |f| self.fbytes(f));
