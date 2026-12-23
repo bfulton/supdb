@@ -2109,6 +2109,81 @@ impl Session {
         .expect("not inside the layer");
     }
 
+    /// Write what stood at the cut into the watched directory, a flat one
+    /// whose store is gone, as the death of the process alone leaves it:
+    /// every write made is there, and what no sync covered is covered by
+    /// none still, so a cut after it loses that as the first would have.
+    /// The descriptors died with the process, and the session goes on from
+    /// there with no cut.
+    pub fn kill(&self) {
+        self.cut_now();
+        self.check_names();
+        enter(|| {
+            let mut st = state();
+            let s = st.sessions[self.sid].as_mut().expect("the session is open");
+            assert_eq!(s.roots.len(), 1, "one root to lay");
+            assert!(s.lossy.is_empty() && s.wb.is_empty(), "no failure to carry");
+            let root = s.roots[0].clone();
+            let cut = s.cut.take().expect("a cut was taken");
+            let states = cut.dirs.get(&root).expect("the root was read").clone();
+            assert!(
+                states.iter().all(|l| l.values().all(|e| !e.dir)),
+                "a flat directory"
+            );
+            clear(&root);
+            let mut done: HashMap<Id, PathBuf> = HashMap::new();
+            let mut ids: HashMap<Id, Id> = HashMap::new();
+            for (name, e) in states.last().expect("a state stands") {
+                let p = root.join(name);
+                if let Some(first) = done.get(&e.id) {
+                    std::fs::hard_link(first, &p).expect("a link made");
+                    continue;
+                }
+                let present = cut.data[&e.id].1.as_ref().expect("a named file was read");
+                std::fs::write(&p, present).expect("a file written");
+                ids.insert(e.id, id_of(&p).expect("a file just written"));
+                done.insert(e.id, p);
+            }
+            baseline(s);
+            // The files as the cut knew them, each under the identity it was
+            // laid with; one no name reached at the cut keeps its own.
+            for (id, (synced, present)) in cut.data {
+                match ids.get(&id) {
+                    Some(&new) => {
+                        s.images.insert(new, synced);
+                        if let Some(over) = cut.over.get(&id) {
+                            s.over.insert(new, over.clone());
+                        }
+                    }
+                    None => {
+                        s.images.insert(id, synced);
+                        s.gone.extend(present.map(|b| (id, b)));
+                        if let Some(over) = cut.over.get(&id) {
+                            s.over.insert(id, over.clone());
+                        }
+                    }
+                }
+            }
+            let mut states: Vec<Listing> = states;
+            for e in states.iter_mut().flat_map(|l| l.values_mut()) {
+                e.id = ids.get(&e.id).copied().unwrap_or(e.id);
+            }
+            let tick = s.tick;
+            let d = s.dirs.get_mut(&root).expect("the root was read");
+            d.durable = states.remove(0);
+            d.since = states.into_iter().map(|l| (tick, l)).collect();
+            s.torn.clear();
+            s.inflight.clear();
+            s.owed.clear();
+            s.fault = None;
+            s.steps = 0;
+            s.cut_at = None;
+            s.trail.clear();
+            self.taken.store(false, Ordering::SeqCst);
+        })
+        .expect("not inside the layer")
+    }
+
     /// Write the cut's state under `mode` into the watched trees, which
     /// nothing else may touch meanwhile (the store that wrote them is
     /// gone), and take it as synced: the session goes on from there with

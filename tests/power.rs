@@ -644,6 +644,61 @@ fn a_tear_lays_a_sectors_middle_state_and_a_gone_files_bytes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A process killed at a cut leaves every write it made and no sync more
+/// than it made: the bytes and the names stand, a cut after it with nothing
+/// synced since loses what the first would have, and a sync since keeps
+/// what it covers.
+#[test]
+fn a_kill_keeps_every_write_and_syncs_none() {
+    use std::io::Write;
+    let d = scratch("layer-kill");
+    let s = cutfs::watch(&[&d]);
+    for name in ["kept", "gone", "wide"] {
+        let mut f = std::fs::File::create(d.join(name)).unwrap();
+        f.write_all(b"synced").unwrap();
+        f.sync_all().unwrap();
+    }
+    sync_dir(&d);
+    let lay = || {
+        for name in ["kept", "wide"] {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(d.join(name))
+                .unwrap()
+                .write_all(b" and not")
+                .unwrap();
+        }
+        std::fs::remove_file(d.join("gone")).unwrap();
+        std::fs::rename(d.join("wide"), d.join("moved")).unwrap();
+        let mut f = std::fs::File::create(d.join("new")).unwrap();
+        f.write_all(b"new").unwrap();
+        f.sync_all().unwrap();
+        s.kill();
+        assert_eq!(names(&d), ["kept", "moved", "new"]);
+        assert_eq!(std::fs::read(d.join("kept")).unwrap(), b"synced and not");
+        assert_eq!(std::fs::read(d.join("moved")).unwrap(), b"synced and not");
+    };
+    lay();
+    s.restore(Mode::Drop);
+    assert_eq!(names(&d), ["gone", "kept", "wide"]);
+    for name in ["gone", "kept", "wide"] {
+        assert_eq!(std::fs::read(d.join(name)).unwrap(), b"synced", "{name}");
+    }
+    lay();
+    std::fs::File::open(d.join("kept"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    sync_dir(&d);
+    s.restore(Mode::Drop);
+    assert_eq!(names(&d), ["kept", "moved", "new"]);
+    assert_eq!(std::fs::read(d.join("kept")).unwrap(), b"synced and not");
+    assert_eq!(std::fs::read(d.join("moved")).unwrap(), b"synced");
+    assert_eq!(std::fs::read(d.join("new")).unwrap(), b"new");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 // -- the store -------------------------------------------------------------
 
 fn read_vec(db: &Reader, key: &[u8]) -> Vec<Vec<u8>> {
@@ -658,6 +713,61 @@ fn key(i: usize) -> Vec<u8> {
 
 fn val(i: usize) -> Vec<u8> {
     format!("v{i:06}-").repeat(1 + i % 5).into_bytes()
+}
+
+/// The values commit `c` of every history here appends.
+const VALUES: usize = 3;
+
+/// The key commit `c` deletes, where it deletes one: every sixth commit,
+/// a key the history gave a value before and gives another after.
+fn deleted(c: usize) -> Option<Vec<u8>> {
+    (c % 6 == 5).then(|| key(c * VALUES - 10))
+}
+
+/// The writes of commit `c`, not committed: a delete, where the commit has
+/// one, and its appends.
+fn write(db: &mut Db, c: usize) {
+    if let Some(k) = deleted(c) {
+        db.delete(&k);
+    }
+    for i in c * VALUES..(c + 1) * VALUES {
+        db.append(&key(i), &val(i));
+    }
+}
+
+/// Whether commit `c` of a history under `put_in_place` puts the pin: all
+/// but every fourth, which comes behind a dropped batch that overwrote it,
+/// so that what the drop left of it stands for the cuts to find.
+fn pinned(c: usize) -> bool {
+    c % 4 != 3
+}
+
+/// The values of every key after the commits `cs`, in that order (`write`).
+fn written(cs: impl Iterator<Item = usize>) -> Vec<Vec<Vec<u8>>> {
+    let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
+    for c in cs {
+        if deleted(c).is_some() {
+            want[(c * VALUES - 10) % 37].clear();
+        }
+        for i in c * VALUES..(c + 1) * VALUES {
+            want[i % 37].push(val(i));
+        }
+    }
+    want
+}
+
+/// The values of every key a store holds.
+fn values(db: &Reader) -> Vec<Vec<Vec<u8>>> {
+    (0..37).map(|k| read_vec(db, &key(k))).collect()
+}
+
+/// The commits of the history the store holds, each whole, up to `most`.
+fn c_of(db: &Reader, most: usize) -> usize {
+    let got = values(db);
+    (0..=most)
+        .rev()
+        .find(|&k| written(0..k) == got)
+        .unwrap_or_else(|| panic!("the store holds no prefix of {most} commits: {got:?}"))
 }
 
 /// The batches a history dropped after a put overwrote in place.
@@ -724,12 +834,11 @@ fn history_in(
                     break;
                 }
             }
-            db.put(b"pin", format!("pin-{c:04}").as_bytes());
+            if pinned(c) {
+                db.put(b"pin", format!("pin-{c:04}").as_bytes());
+            }
         }
-        for j in 0..3 {
-            let i = c * 3 + j;
-            db.append(&key(i), &val(i));
-        }
+        write(&mut db, c);
         if db.commit().is_err() {
             break;
         }
@@ -779,6 +888,14 @@ fn land_held(db: &mut Db) -> supdb::Result<()> {
     db.settle()
 }
 
+/// The watched directory `d` emptied, and its names synced.
+fn clear(d: &Path) {
+    for e in std::fs::read_dir(d).unwrap().flatten() {
+        let _ = std::fs::remove_file(e.path());
+    }
+    sync_dir(d);
+}
+
 /// The store ended once the cut is taken: by a drop, since whatever it
 /// writes after the cut is no part of what the restore lays. A crash
 /// (`Db::crash`) forgets the store's descriptors, and the hundreds of cuts
@@ -818,7 +935,7 @@ fn holds_a_prefix(
         }
         Err(e) => return Err(format!("open: {e}")),
     };
-    let got: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
+    let got = values(&db);
     let pin = read_vec(&db, b"pin");
     if db.ord_rebuilt() > 0 {
         let at = LAID.with(|l| l.get());
@@ -829,15 +946,11 @@ fn holds_a_prefix(
         });
     }
     for k in at_least..=at_most {
-        let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
-        for i in 0..k * 3 {
-            want[i % 37].push(val(i));
-        }
-        // Under `put_in_place` commit c left `pin-{c}`, and the batch
-        // dropped before it nothing.
+        let want = written(0..k);
+        // Under `put_in_place` commit c left `pin-{c}` where it put it
+        // (`pinned`), and the batch dropped before it nothing.
         let want_pin: Vec<Vec<u8>> = (0..k)
-            .next_back()
-            .filter(|_| opts.put_in_place)
+            .rfind(|&c| opts.put_in_place && pinned(c))
             .map(|c| format!("pin-{c:04}").into_bytes())
             .into_iter()
             .collect();
@@ -923,6 +1036,12 @@ fn every_step(name: &str, opts: Options, n: usize, tears: u64) {
     );
 }
 
+/// The failures a matrix gathers before it ends (`CUT_FAILS`).
+fn most_fails() -> usize {
+    let set = std::env::var("CUT_FAILS").ok();
+    set.and_then(|v| v.parse().ok()).unwrap_or(3)
+}
+
 /// `every_step`, with the syncs `skip` names taken as not made: the
 /// failures, where `skip` is given, for the control to read.
 fn every_step_but(
@@ -943,17 +1062,11 @@ fn every_step_but(
     assert!(total > 20, "the history took {total} steps");
     s.restore(Mode::Drop);
     let mut fails = Vec::new();
-    let most = std::env::var("CUT_FAILS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3);
+    let most = most_fails();
     for at in from..=total + 1 {
         for mode in std::iter::once(Mode::Drop).chain((0..tears).map(|t| Mode::Tear(at * 131 + t)))
         {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let _ = std::fs::remove_file(e.path());
-            }
-            sync_dir(&d);
+            clear(&d);
             s.restore(Mode::Drop);
             if let Some(f) = skip {
                 s.skip(Box::new(move |w: &str, p: &Path| f(w, p)));
@@ -1291,10 +1404,7 @@ fn a_creation_names_its_temp_behind_a_barrier_and_its_first_slot_whole_at_every_
         for at in 1..=total {
             for mode in std::iter::once(Mode::Drop).chain((0..24).map(|t| Mode::Tear(at * 131 + t)))
             {
-                for e in std::fs::read_dir(&d).unwrap().flatten() {
-                    let _ = std::fs::remove_file(e.path());
-                }
-                sync_dir(&d);
+                clear(&d);
                 s.restore(Mode::Drop);
                 s.cut_at(at);
                 let made = Db::create(&d, opts.clone());
@@ -1568,6 +1678,7 @@ fn faulted_history(
     s: &cutfs::Session,
     n: usize,
     fault: cutfs::Fault,
+    made: &std::sync::atomic::AtomicBool,
     loose: bool,
 ) -> (usize, usize, Vec<String>) {
     let mut db = Db::create(d, opts.clone()).unwrap();
@@ -1584,10 +1695,7 @@ fn faulted_history(
     let mut failed = false;
     let mut stopped = false;
     for c in 0..n {
-        for j in 0..3 {
-            let i = c * 3 + j;
-            db.append(&key(i), &val(i));
-        }
+        write(&mut db, c);
         match db.commit() {
             Ok(()) if failed => {
                 wrong.push(format!("commit {c} answered Ok after the failure"));
@@ -1641,7 +1749,8 @@ fn faulted_history(
     if loose {
         let _ = land_held(&mut db);
     }
-    if failed {
+    // A failure no call has answered yet is the last ones' to answer.
+    if failed || made.load(std::sync::atomic::Ordering::Acquire) {
         if db.flush().is_ok() {
             wrong.push("the last flush answered Ok after the failure".into());
         }
@@ -1660,6 +1769,239 @@ fn faulted_history(
 /// prefix of what was committed that holds everything a call promised.
 fn every_failed(name: &str, opts: Options, n: usize, hits: fn(&str, &Path) -> bool) {
     every_failed_beside(name, opts, n, hits, None, false);
+}
+
+/// The commits of a second life in `two_lives`, numbered past every one of
+/// the first's, so that a commit the reopen dropped is told from the one
+/// made in its place.
+const SECOND: usize = 600;
+
+/// How a life ends, in `two_lives`: a power cut, or the process's death,
+/// which leaves unsynced what was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Cut(Mode),
+    Kill,
+}
+
+/// A store whose life ends twice: a history (`history`) cut or killed
+/// before each of its steps, the store opened, commits made in it and
+/// synced, and a power cut that drops every byte no sync covered. The
+/// second cut comes in turn once the commits are made, with the store alive,
+/// and before a step of the open or of the commits, so that what the open
+/// does is cut as what the history did is. What is left is what the open
+/// answered with and the commits since, in order, and all of them that a
+/// call which returned before the cut promised: under `SyncPolicy::Always`
+/// the open's own answer is one, held to with no commit after it in every
+/// third. The failures, and of the reopens the ones that found commits, the
+/// ones short of what the first life had made, and the ones cut inside.
+fn two_lives(
+    name: &str,
+    opts: &Options,
+    n: usize,
+    ends: &[fn(u64) -> End],
+) -> (Vec<String>, [usize; 3]) {
+    let always = matches!(opts.sync, SyncPolicy::Always);
+    let d = scratch(name);
+    let s = cutfs::watch(&[&d]);
+    history(&d, opts, &s, n);
+    let total = s.steps();
+    s.restore(Mode::Drop);
+    let mut fails = Vec::new();
+    let mut counts = [0; 3];
+    for at in 1..=total + 1 {
+        for end in ends {
+            let end = end(at);
+            clear(&d);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            let (acked, done) = history(&d, opts, &s, n);
+            let cut = s.cut_step();
+            match end {
+                End::Cut(mode) => drop(s.restore(mode)),
+                End::Kill => s.kill(),
+            }
+            if at % 2 == 1 {
+                s.cut_at(1 + at * 7 % 40);
+            }
+            let mut db = match Db::open(&d, opts.clone()) {
+                Ok(db) => db,
+                Err(e) if acked == 0 && e.kind() == supdb::ErrorKind::NoStore => continue,
+                Err(e) => {
+                    fails.push(format!(
+                        "{name}: {end:?} before step {at} ({cut:?}): open: {e}"
+                    ));
+                    continue;
+                }
+            };
+            let inside = s.taken();
+            let k = c_of(&db, done);
+            assert!(
+                k >= acked,
+                "{name}: {end:?} before step {at}: {k} held of {acked} promised"
+            );
+            counts[0] += usize::from(k > 0);
+            counts[1] += usize::from(k < done);
+            counts[2] += usize::from(inside);
+            // The commits promised, of the `k` found and the ones made.
+            let mut promised = if always && !inside { k } else { acked };
+            let more = if always && at % 3 == 0 { 0 } else { 4 };
+            for c in 0..more {
+                write(&mut db, SECOND + c);
+                db.commit().unwrap();
+                if always && !s.taken() {
+                    promised = k + c + 1;
+                }
+            }
+            if !always {
+                db.sync().unwrap();
+                if !s.taken() {
+                    promised = k + more;
+                }
+            }
+            s.cut_now();
+            let (again, trail) = (s.cut_step(), s.cut_trail().unwrap());
+            drop(db);
+            s.restore(Mode::Drop);
+            // Of a creation killed before it returned and opened since, with
+            // no commit promised, the cut may leave no store.
+            let held = match Db::open(&d, opts.clone()) {
+                Err(e) if promised == 0 && e.kind() == supdb::ErrorKind::NoStore => continue,
+                r => r.map(|db| values(&db)),
+            };
+            let made = |m: usize| written((0..k).chain(SECOND..SECOND + more).take(m));
+            let ok = |got: &_| (promised..=k + more).any(|m| made(m) == *got);
+            if !held.as_ref().is_ok_and(ok) {
+                fails.push(format!(
+                    "{name}: {end:?} before step {at} ({cut:?}), {k} commits held of {done}, \
+                     {more} more and the cut {again:?}, {promised} promised: {held:?}\n  {}",
+                    trail.join("\n  ")
+                ));
+            }
+        }
+        if fails.len() >= most_fails() {
+            break;
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    (fails, counts)
+}
+
+/// What an open answers with, and what its life commits and syncs behind
+/// it, stands through a power cut, whatever ended the life before: a cut
+/// that dropped or tore what no sync covered, or a kill between any two
+/// calls, which leaves it for the open to make durable.
+fn holds_through_two_lives(name: &str, opts: &Options) {
+    let ends: [fn(u64) -> End; 3] = [
+        |_| End::Cut(Mode::Drop),
+        |at| End::Cut(Mode::Tear(at * 131)),
+        |_| End::Kill,
+    ];
+    let (fails, counts) = two_lives(name, opts, 24, &ends);
+    let [held, short, inside] = counts;
+    eprintln!(
+        "{name}: reopens that held commits {held}, short of the ones made {short}, cut inside {inside}; failures {}",
+        fails.len()
+    );
+    assert!(fails.is_empty(), "{}", fails.join("\n\n"));
+    assert!(!counts.contains(&0), "{name}: premise: {counts:?}");
+}
+
+#[test]
+fn a_store_opened_past_a_cut_or_a_kill_holds_what_it_answered_through_the_next_cut() {
+    holds_through_two_lives("two-always", &base());
+}
+
+#[test]
+fn a_store_opened_so_under_every_n_holds_what_it_synced_through_the_next_cut() {
+    holds_through_two_lives("two-every", &every(5));
+}
+
+#[test]
+fn a_store_opened_so_with_a_held_log_holds_what_it_synced_through_the_next_cut() {
+    holds_through_two_lives("two-held", &held());
+}
+
+#[test]
+fn a_store_in_one_file_opened_so_holds_what_it_answered_through_the_next_cut() {
+    holds_through_two_lives("two-one", &one(base()));
+}
+
+/// A commit the open cut from the end of the log stays cut. The first life
+/// flushes a commit, makes one in a run of ordered ingest and one in the log
+/// behind it, and the power cut keeps the log's bytes and loses the run's
+/// name: the history ends at the hole, and the open cuts the log there. The
+/// second life's commit is ordered ingest again, whose sync is of its run
+/// and not of the log, and takes the sequence the lost run had, which is
+/// the one the cut commit follows. The power cut after it brings back
+/// whatever of the log's end no sync took away, and the open after would
+/// read the cut commit as the history's next.
+#[test]
+fn a_commit_cut_from_the_end_of_the_log_does_not_follow_the_life_after() {
+    let d = scratch("tail-cut");
+    let opts = common::files(base());
+    let first = common::files(every(u32::MAX));
+    let mut db = Db::create(&d, first).unwrap();
+    let commit = |db: &mut Db, k: &[u8]| {
+        db.append(k, b"v");
+        db.commit().unwrap();
+    };
+    commit(&mut db, b"m");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // The run's close is handed to a seal, held here before its first sync:
+    // landed, a slot would name what the cut below loses.
+    db.hold_seal_durable(true);
+    commit(&mut db, b"x-lost");
+    commit(&mut db, b"b-cut");
+    db.crash();
+    let mut found = files_of(&d);
+    // The run's name, and the one its close may have given it since.
+    let run = |n: &str| n.starts_with("direct-") || n.starts_with("pcs-");
+    assert!(
+        found.iter().any(|(n, _)| run(n)),
+        "premise: the second commit's run"
+    );
+    found.retain(|(n, _)| !run(n));
+    let s = cutfs::watch(&[&d]);
+    lay(&d, &found);
+    s.restore(Mode::Drop);
+    let log = |d: &Path| -> u64 {
+        let logs = files_of(d)
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("wal-"));
+        logs.map(|(_, b)| b.len() as u64).sum()
+    };
+    let before = log(&d);
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let held = |db: &Db| -> Vec<&[u8]> {
+        let keys: [&[u8]; 4] = [b"b-cut", b"m", b"x-lost", b"y-after"];
+        keys.into_iter()
+            .filter(|k| !read_vec(db, k).is_empty())
+            .collect()
+    };
+    assert_eq!(
+        held(&db),
+        [b"m"],
+        "premise: the history ends at the lost run"
+    );
+    let after = log(&d);
+    assert!(after < before, "premise: the open cut the log");
+    commit(&mut db, b"y-after");
+    assert_eq!(
+        log(&d),
+        after,
+        "premise: the second life's commit is in a run"
+    );
+    s.cut_now();
+    drop(db);
+    s.restore(Mode::Drop);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(held(&db), [&b"m"[..], b"y-after"]);
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// `every_failed` of histories whose seals each leave their run loose for
@@ -1715,10 +2057,7 @@ fn every_failed_beside(
         // The history's cut taken up, and the directory emptied for the
         // next.
         s.restore(Mode::Drop);
-        for e in std::fs::read_dir(&d).unwrap().flatten() {
-            let _ = std::fs::remove_file(e.path());
-        }
-        sync_dir(&d);
+        clear(&d);
         s.restore(Mode::Drop);
     }
     let (least, total) = (*counts.iter().min().unwrap(), *counts.iter().max().unwrap());
@@ -1753,10 +2092,7 @@ fn every_failed_beside(
     let mut answered = 0;
     for k in 1..=total {
         for mode in [Mode::Drop, Mode::Tear(k * 977)] {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let _ = std::fs::remove_file(e.path());
-            }
-            sync_dir(&d);
+            clear(&d);
             s.restore(Mode::Drop);
             made.store(false, std::sync::atomic::Ordering::Release);
             let faults = s.faults();
@@ -1779,6 +2115,7 @@ fn every_failed_beside(
                     }
                     None
                 }),
+                &made_here,
                 loose,
             );
             // The layer's count of failures is the session's: this
@@ -2333,9 +2670,7 @@ fn a_reopen_with_nothing_replayed_makes_no_fdatasync() {
         let s = cutfs::watch(&[&d]);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         for c in 0..5 {
-            for j in 0..3 {
-                db.append(&key(c * 3 + j), &val(c * 3 + j));
-            }
+            write(&mut db, c);
             db.commit().unwrap();
         }
         db.close().unwrap();
@@ -2394,9 +2729,7 @@ fn killed_history(
     let mut db = Db::create(d, opts.clone()).unwrap();
     let mut acked = 0;
     for c in 0..n {
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
         if c % 4 == 3 && (!settled || c + 4 < n) {
             db.seal().unwrap();
@@ -2423,18 +2756,14 @@ fn killed_history(
     // What the reopen holds is what the kill left it: every commit, but
     // for a held log's, whose batches the process held unwritten are gone
     // with it. The history goes on from there.
-    let held = (0..n)
-        .take_while(|&c| read_vec(&db, &key(c * 3)).contains(&val(c * 3)))
-        .count();
+    let held = c_of(&db, n);
     REPLAYED.with(|r| r.set(held));
     let mut done = held;
     if always && !s.taken() {
         acked = done;
     }
     for c in held..held + n {
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
         done += 1;
         if always && !s.taken() {
@@ -2495,10 +2824,7 @@ fn every_step_past_a_kill(
     let mut fails = Vec::new();
     for at in 1..=total + 1 {
         for mode in [Mode::Drop, Mode::Tear(at * 31)] {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let _ = std::fs::remove_file(e.path());
-            }
-            sync_dir(&d);
+            clear(&d);
             s.restore(Mode::Drop);
             if let Some(rule) = skip {
                 let flag = open_dir.clone();
@@ -3301,7 +3627,6 @@ fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// `d` made to hold exactly `files`, each synced and the names with them:
 /// what the layer takes as on the device.
-#[cfg(feature = "cipher")]
 fn lay(d: &Path, files: &[(String, Vec<u8>)]) {
     use std::io::Write;
     for e in std::fs::read_dir(d).unwrap().flatten() {
@@ -3330,9 +3655,7 @@ fn reopened_history(
     let every = matches!(opts.sync, SyncPolicy::Always);
     let (mut acked, mut done) = (from, from);
     for c in from..from + n {
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
         done += 1;
         if every && !s.taken() {
@@ -3413,9 +3736,7 @@ fn closed_store(name: &str, opts: &Options, n: usize) -> (PathBuf, Vec<(String, 
     let d = scratch(name);
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for c in 0..n {
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
         if c % 4 == 3 {
             db.seal().unwrap();
@@ -3538,9 +3859,7 @@ fn a_bare_log_file_begun_again_holds_the_store_at_every_cut() {
     let mut c = 0;
     while logs(&fix).len() < 2 {
         assert!(c < 4000, "the premise: a rotation");
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
         c += 1;
     }
@@ -3609,9 +3928,7 @@ fn holed_store(name: &str, opts: &Options, seal_at: &[usize], n: usize) -> (File
             }
         }
         let at = db.wal_durable().2;
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
         records.push((at, db.wal_durable().2));
     }
@@ -3665,15 +3982,13 @@ fn a_life_after(
         std::fs::write(p.join(f), b).unwrap();
     }
     let mut db = Db::open(&p, opts.clone()).unwrap();
-    assert_eq!(
-        db.cipher_counts().unwrap().looked_past,
-        1,
+    // Once a walk of the log, which an open that found a run makes twice.
+    assert!(
+        db.cipher_counts().unwrap().looked_past > 0,
         "the premise: the open looked past the hole"
     );
     for c in from..from + n {
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
     }
     db.sync().unwrap();
@@ -3827,7 +4142,11 @@ fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
 #[test]
 fn a_store_appended_past_a_hole_with_its_slots_put_back_is_refused() {
     const NAME: &str = "past-a-hole-slots-back";
-    let opts = cipher(every(u32::MAX));
+    // No merge, which would remove the files the slot fallen back to names.
+    let opts = cipher(Options {
+        l0_trigger: 1 << 20,
+        ..every(u32::MAX)
+    });
     let (made, i, early) = holed_store(NAME, &opts, &[8, 16], 18);
     assert!(
         i >= 8 && early.len() == 2,
@@ -3915,9 +4234,7 @@ fn ended_at_a_loose_boundary(
             .collect()
     };
     let commit = |db: &mut Db, c: usize| {
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(db, c);
         db.commit().unwrap();
     };
     let k = 8;
@@ -3997,16 +4314,13 @@ fn a_log_ended_at_a_loose_boundary_under_a_cipher_is_begun_again_after_what_the_
     lay(&d, &found);
     s.restore(Mode::Drop);
     let mut db = Db::open(&d, opts.clone()).unwrap();
-    let held: usize = (0..37).map(|i| read_vec(&db, &key(i)).len()).sum();
     assert_eq!(
-        held,
-        k * 3,
+        c_of(&db, k + 24),
+        k,
         "the premise: the log ends at the boundary, at the {k} commits the sync covered"
     );
     for c in k..k + 4 {
-        for j in 0..3 {
-            db.append(&key(c * 3 + j), &val(c * 3 + j));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
     }
     db.sync().unwrap();
@@ -4075,9 +4389,7 @@ fn a_log_ended_at_a_loose_boundary_under_a_cipher_and_rotated_at_once_opens_afte
             "{name}: the premise: the seal rotated the log out of {live}"
         );
         for c in k..k + 4 {
-            for j in 0..3 {
-                db.append(&key(c * 3 + j), &val(c * 3 + j));
-            }
+            write(&mut db, c);
             db.commit().unwrap();
         }
         db.sync().unwrap();
@@ -4367,9 +4679,7 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
             let s = cutfs::watch(&[&d]);
             let commits = |db: &mut Db, from: usize, n: usize| {
                 for c in from..from + n {
-                    for j in 0..3 {
-                        db.append(&key(c * 3 + j), &val(c * 3 + j));
-                    }
+                    write(db, c);
                     db.commit().unwrap();
                 }
             };
@@ -4487,9 +4797,7 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
             let mut db = Db::create(d, opts.clone()).unwrap();
             let mut made = 0;
             let mut commit = |db: &mut Db| {
-                for j in 0..3 {
-                    db.append(&key(made * 3 + j), &val(made * 3 + j));
-                }
+                write(db, made);
                 db.commit().unwrap();
                 made += 1;
                 made
@@ -4547,9 +4855,7 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
             let mut db = Db::open(d, opts.clone()).unwrap();
             let mut c = from;
             let mut commit = |db: &mut Db| {
-                for j in 0..3 {
-                    db.append(&key(c * 3 + j), &val(c * 3 + j));
-                }
+                write(db, c);
                 db.commit().unwrap();
                 c += 1;
                 c
@@ -4631,13 +4937,6 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
     }
 }
 
-/// The commits of the history the store holds, each whole, up to `most`.
-fn c_of(db: &Db, most: usize) -> usize {
-    (0..most)
-        .take_while(|&c| read_vec(db, &key(c * 3)).contains(&val(c * 3)))
-        .count()
-}
-
 /// Under `SyncPolicy::Always`, a sync of what the open replayed that fails
 /// fails the open, in words that name what it could not make durable, and
 /// leaves the directory as found: with nothing else for the open to do,
@@ -4669,9 +4968,7 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                 let s = cutfs::watch(&[&d]);
                 let mut db = Db::create(&d, opts.clone()).unwrap();
                 for c in 0..6 {
-                    for j in 0..3 {
-                        db.append(&key(c * 3 + j), &val(c * 3 + j));
-                    }
+                    write(&mut db, c);
                     db.commit().unwrap();
                 }
                 db.crash();
@@ -5106,10 +5403,7 @@ fn drain_beside_merge_history(
     db.hold_merge_sync(true);
     let mut acked = 0;
     for c in 0..n {
-        for j in 0..3 {
-            let i = c * 3 + j;
-            db.append(&key(i), &val(i));
-        }
+        write(&mut db, c);
         db.commit().unwrap();
         if !s.taken() {
             acked = c + 1;
@@ -5159,10 +5453,7 @@ fn a_slot_torn_inside_a_drain_beside_a_merge_reopens_to_every_acknowledged_write
         let mut fails = Vec::new();
         for at in from + 1..=total + 1 {
             for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
-                for e in std::fs::read_dir(&d).unwrap().flatten() {
-                    let _ = std::fs::remove_file(e.path());
-                }
-                sync_dir(&d);
+                clear(&d);
                 s.restore(Mode::Drop);
                 s.cut_at(at);
                 let (acked, done, _) = drain_beside_merge_history(&d, &opts, &s, 48);
