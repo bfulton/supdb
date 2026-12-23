@@ -4588,14 +4588,18 @@ impl MemTable {
     /// and the handle's own writes may stand above it.
     #[inline(always)]
     pub(super) fn log_end(&self, bound: usize) -> usize {
+        // The one writer's hashed table in one test, as `log_len` asks it.
+        if !(self.log_range || self.shared.is_some()) {
+            return self.log.len().min(bound);
+        }
         // An ordered table is answered first, as `len` answers it: it is
         // never shared, and it is the table a load of keys in order reads.
-        if self.log_range {
-            return self.len().min(bound);
+        if self.slim_entries {
+            return self.slim.len().min(bound);
         }
         match self.shared.as_deref() {
             Some(st) => self.len_claimed(st),
-            None => self.log.len().min(bound),
+            None => self.entries.len().min(bound),
         }
     }
 
