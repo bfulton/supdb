@@ -124,6 +124,11 @@ commit named with it, which `git fetch origin
 
 ### Evidence
 
+- **The layouts the store picks against the best it could have.** Against the
+  best fixed layout of each cell the default takes 1.09 times the time at the
+  median and 1.48 at the 90th percentile (`bench cells --fixed` over the rows
+  README names). Done when the median is 1.00 and no cell is lost to a fixed
+  layout by more than a tenth in two sittings.
 - **Rows the defaults were not chosen on.** The rows behind the README's table
   are of consecutive numbers, which Supdb has a layout for, and of one
   100-byte value a key. Done when a full row and both bounded rows of random
@@ -299,6 +304,12 @@ commit named with it, which `git fetch origin
 
 ### Performance in memory
 
+- **A burst of updates pays for the block cache.** From three hundred thousand
+  keys up in memory the update bursts of the lag sweep run at 0.48 to 0.69 of
+  `supdb-nocache`'s rate, but for the one-percent burst at three hundred
+  thousand, and at three million under a bound at 0.36 to 0.56 in five cells of
+  six (`bench cells --fixed` over the rows README names). Done when the default
+  is level with it or ahead in every such cell.
 - **The first read after an ordered recovery.** It is some 0.6 µs of 4 slower
   than at `80ca119`, at the same count of instructions and cache lines, and
   only in the microseconds after the open. Done when what it waits on is named
@@ -357,6 +368,18 @@ commit named with it, which `git fetch origin
 
 ### Performance past memory
 
+- **A bounded ordered load's commits wait on the compressed copy.** At ten
+  million keys the default's p99 commit is about twice `supdb-nozpages`'s under
+  either bound, and its rate 0.86. Done when both are level.
+- **The advice to the kernel costs reads at ten million keys under a bound.**
+  `supdb-noadvice` reads several values a key at 1.6 and 4.3 times the
+  default's rate, and scans after a ten-percent burst at 1.8 and 2.9 times.
+  Done when the default is level with it there.
+- **The default trails a fixed cache in the update mixes past memory.** Where
+  the mixes A, B, D and F, which commit a hundred writes at a time, are lost to
+  `supdb-nocache` or `supdb-cache256tofit`, they read 0.48 to 0.83 of it under
+  1.25 GiB, and 0.90 under 1 GiB. Done when the default is within a twentieth
+  of the best fixed layout of each.
 - **The full rewrite of a store ten times its bound at the writer's pace.** The
   writer waits for merges once the pieces standing cost more than a table's
   share (`Db::pieces_over`), and a rewrite of thirty million keys under 332 MiB
@@ -769,6 +792,11 @@ commit named with it, which `git fetch origin
   otherwise. `cargo audit` runs in no workflow. Done when `cargo package` leaves
   out the documents, the `cdylib` that every dependent now links is a crate of
   its own, and `cargo audit` runs in a workflow.
+- **What a git dependency fetches.** `README.md` gives a git dependency as the
+  way in, and cargo fetches the whole repository and checks the tree out: 137 MB
+  of files, 102 MB of them `bench/runs` and 17 MB `tests/data`. Done when a
+  library's user fetches neither, by a crate on crates.io or by the rows kept
+  outside this tree.
 - **An S3 key outside the plain characters.** `web/s3.mjs` signs the path encoded
   and fetches it raw, so a key with `?`, `#` or `%` does not reach its object.
   Done when the path fetched is the path signed, held by a test.
@@ -926,6 +954,13 @@ Work on what holds the engine, not on the engine itself.
   `scripts/apt.sh` stops when any source refuses `apt-get update`, one its
   packages do not come from included. Done when it goes on where its own
   sources were fetched and names the one that refused, with a red input.
+- **`main-green` on a fork's request.** A `pull_request` run of a fork has a
+  token that only reads, so `scripts/main-green.sh post` cannot set the status
+  and the request waits for the next run on `main` to end. `pull_request_target`
+  has the token, and GitHub takes its workflow from the default branch alone:
+  the change cannot be tried on a request, and from its merge the workflow must
+  check out no commit of the request's. Done when a request from a fork has its
+  status within its own run.
 - **The workflows' leftovers.** There is no `dependabot.yml`, a fork's request
   saves caches nothing deletes, and `.localmostrc` lets a job on the owner's
   runner write all of `~/.cargo`. Done when each is changed, or accepted in the
