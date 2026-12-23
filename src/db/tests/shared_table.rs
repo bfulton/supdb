@@ -1347,6 +1347,53 @@ fn own_put_beside_a_claim(name: &str, scanned: bool) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A failure of the segment work that lands between a commit's own look
+/// for one and the seal its look at the handles makes: with a batch
+/// staged the seal drops it, and the commit answers the failure; with
+/// nothing staged nothing is lost, and the failure is the next commit's,
+/// a batch dropped before the look and answered then notwithstanding.
+#[test]
+fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
+    for staged in [true, false] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-look-failure-{staged}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = crate::db::Db::create(
+            &dir,
+            crate::Options {
+                share_on_write: true,
+                sync: crate::SyncPolicy::Explicit,
+                held_frames: false,
+                direct_ingest: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = db.reader().unwrap();
+        assert!(!r.put(b"handle", b"v").unwrap(), "refused, and counted");
+        db.append(b"k", b"rolled back");
+        db.rollback().unwrap();
+        assert!(db.look_dropped, "premise: a drop before the look");
+        if staged {
+            db.append(b"k", b"x");
+        }
+        db.shared.put_maint_err(std::io::Error::other("a merge's"));
+        // Inside an operation, as the commit whose look it is.
+        let op = db.op();
+        let e = db.share_look().unwrap_err();
+        assert_eq!(db.share_look_failed(e).is_err(), staged);
+        drop(op);
+        assert_eq!(db.count(b"k").unwrap(), 0);
+        assert_eq!(db.commit().is_err(), !staged, "answered once");
+        db.commit().unwrap();
+        drop(r);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A table that fills says so and refuses the put that found it full,
 /// writing nothing of it: the key a refused put was to make is absent,
 /// and a key a refused put was to rewrite keeps the value it had; the

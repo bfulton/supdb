@@ -761,6 +761,51 @@ fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A handle asks, and the run's file refuses the batch staged behind it
+/// as the look closes the run: the batch is dropped, and the call that
+/// looked -- a commit, or a claim of a handle that writes -- answers it,
+/// once. With a commit in the run before it and with none, where the
+/// run's first write is the one that fails.
+#[test]
+fn a_batch_the_look_at_the_handles_drops_is_that_commits_error() {
+    let _w = Watchdog::arm("the dropped batch's test waited a minute");
+    for (before, claim) in [(true, false), (false, false), (true, true)] {
+        let what = format!("a commit before: {before}, a claim: {claim}");
+        let d = common::scratch("look-drops");
+        let mut db = Db::create(&d, options()).unwrap();
+        if before {
+            db.append(&key(0), b"a");
+            db.commit().unwrap();
+            assert!(db.run_attends().is_some(), "{what}: a run is open");
+        }
+        let r = db.reader().unwrap();
+        assert!(!r.put(b"handle", b"v").unwrap(), "{what}: refused");
+        db.append(&key(1), b"x");
+        let was = db.seal_waits().batches_dropped;
+        db.fail_next_run_write();
+        let got = if claim {
+            db.writer().map(drop)
+        } else {
+            db.commit()
+        };
+        assert!(!db.fail_no_run_write(), "{what}: the write was failed");
+        assert_eq!(db.seal_waits().batches_dropped, was + 1, "{what}");
+        assert!(got.is_err(), "{what}: Ok over a batch it dropped");
+        let first: &[Vec<u8>] = if before { &[b"a".to_vec()] } else { &[] };
+        assert_eq!(values(&db, &key(0)), first, "{what}");
+        assert!(values(&db, &key(1)).is_empty(), "{what}");
+        // Answered once: the batch staged again commits, and reads once.
+        db.append(&key(1), b"x");
+        db.commit().unwrap();
+        assert_eq!(values(&db, &key(1)), [b"x".to_vec()], "{what}");
+        write(&mut db, || r.put(b"handle", b"v"));
+        assert_eq!(values(&db, b"handle"), [b"v".to_vec()], "{what}");
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The option acts only where a handle's write may go unlogged: under a
 /// policy that logs, or with frames held, a handle's write is refused as
 /// it is without the option.

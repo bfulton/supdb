@@ -267,6 +267,7 @@ impl Db {
         // (`fresh_table`). A seal that makes none leaves it for the next
         // of these, which sets it again.
         self.share_flip.set(true);
+        self.look_dropped = false;
         self.seal()?;
         if self.share_next && self.mem().shared.is_none() {
             self.set_mem(std::sync::Arc::new(self.fresh_table()?));

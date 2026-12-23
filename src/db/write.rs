@@ -1761,7 +1761,9 @@ impl Db {
     /// A store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand) stages
     /// nothing: each write is in the table as it lands, as a handle's is,
-    /// and a commit's `Err` there is of a write the store did not take.
+    /// and a commit's `Err` there drops none of them. It is of a write the
+    /// store did not take, or of an earlier failure answered once, behind
+    /// which every write the store took stands.
     pub fn commit(&mut self) -> crate::Result<()> {
         let _op = self.op();
         if let Some(e) = self.pending_err.take() {
@@ -1964,8 +1966,8 @@ impl Db {
     }
 
     /// A failure of what a commit did after its batch was committed
-    /// (`Db::commit`), or of the look that came before it and left
-    /// nothing staged (`share_look_failed`): kept for the next commit to
+    /// (`Db::commit`), or of the look that came before it and dropped
+    /// nothing (`share_look_failed`): kept for the next commit to
     /// answer, as a failure of the segment work's own is
     /// (`Shared::put_maint_err`), since the commit it followed is
     /// committed and answers `Ok`. A failure the store keeps for every
@@ -1988,18 +1990,28 @@ impl Db {
 
     /// The look at the handles failed (`share_look`), which seals where it
     /// changes the live table's kind, and a seal commits what is staged as
-    /// a commit does: a failure before that leaves the batch staged, for
-    /// this commit to go on and commit, and one after it has committed the
-    /// batch, so either way the failure is the next commit's (`Db::owe`)
-    /// and this one goes on. A failure the store keeps is this commit's
-    /// answer, with what is staged dropped.
+    /// a commit does. A failure before the batch was committed dropped it,
+    /// and is this commit's answer; one after it, or with nothing staged,
+    /// is the next commit's (`Db::owe`), and this one goes on. A failure
+    /// the store keeps is this commit's answer, with what is staged
+    /// dropped.
     #[inline(never)]
     pub(super) fn share_look_failed(&mut self, e: std::io::Error) -> Result<()> {
         if self.lost.is_some() {
             return Err(self.fail_staged(e));
         }
+        if std::mem::take(&mut self.look_dropped) {
+            return Err(e);
+        }
         self.owe(e);
         Ok(())
+    }
+
+    /// A staged batch dropped: counted, and said to the look at the
+    /// handles, where its seal is what dropped it (`share_look_failed`).
+    pub(super) fn note_dropped(&mut self) {
+        self.look_dropped = true;
+        SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
     }
 
     /// A commit's failure before its batch was committed: what was staged
@@ -2198,7 +2210,7 @@ impl Db {
             d.committed = n;
             self.direct = Some(d);
         }
-        SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
+        self.note_dropped();
         self.close_direct_with_room()?;
         self.recount_max_key();
         Ok(())
@@ -2336,7 +2348,7 @@ impl Db {
         self.set_mem(std::sync::Arc::new(fresh));
         self.mem_bytes = bytes;
         self.recount_max_key();
-        SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
+        self.note_dropped();
         Ok(())
     }
 
@@ -2536,7 +2548,7 @@ impl Db {
                 .mem()
                 .truncate_entries(self.wkey.writing(), committed);
         }
-        SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
+        self.note_dropped();
         if let Err(e) = self.close_direct_with_room() {
             return Err(self.keep_lost(e));
         }

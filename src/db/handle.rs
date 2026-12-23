@@ -1162,6 +1162,10 @@ pub struct Db {
     /// seal in the same commit chooses the next table by (`seal_live`).
     pub(super) share_seen: u64,
     pub(super) share_wrote: bool,
+    /// Whether the seal the look at the handles made has dropped the batch
+    /// staged behind it (`Db::share`, `Db::note_dropped`): the commit that
+    /// looked answers that failure itself (`share_look_failed`).
+    pub(super) look_dropped: bool,
     /// A shared table has been frozen since `max_key` was last brought up
     /// to the store (`refresh_max_key`): a handle's write, and the
     /// writer's own into a shared table, moves no `max_key`, so the keys
