@@ -800,13 +800,19 @@ mod a_last_key_that_does_not_read {
     /// keeps the failure.
     #[test]
     fn leaves_no_write_past_every_key() {
-        for shared in [false, true] {
+        type Write = fn(&mut Db, &[u8]);
+        let append: Write = |db, k| db.append(k, b"past");
+        let put: Write = |db, k| db.put(k, b"past");
+        let batch: Write = |db, k| db.put_batch(&[(k, b"past")]);
+        for (shared, write) in [(true, put), (true, batch), (false, append), (true, append)] {
             let (d, o) = store_over("unread-greatest", 1, &between());
+            let o = Options {
+                direct_ingest: shared,
+                ..o
+            };
             let mut db = Db::open(&d, o).unwrap();
             let past = key(KEYS);
-            let op = db.op();
-            assert!(db.nothing_at(&past), "premise: past every key");
-            drop(op);
+            assert!(past > db.max_key, "premise: past every key");
             let at = out_of_cache(&db, &d, last_key);
             flip(&at);
             // The greatest known short of the store's, as a batch dropped
@@ -815,13 +821,20 @@ mod a_last_key_that_does_not_read {
             let op = db.op();
             if shared {
                 db.max_key_stale = true;
-                assert!(!db.nothing_at(&key(2)), "a key the store holds");
+                assert!(!db.refresh_max_key(), "a greatest that does not read");
                 assert!(db.max_key_stale, "asked again");
             } else {
                 assert!(db.recount_max_key().is_err());
             }
             drop(op);
-            db.append(&past, b"past");
+            write(&mut db, &past);
+            let op = db.op();
+            let empty = db.mem().is_empty();
+            drop(op);
+            assert!(
+                !shared || empty,
+                "a write no key of the store was known to be below"
+            );
             let e = db.commit().expect_err("a commit after it");
             assert!(e.to_string().contains(KEPT_KEYS), "{e}");
             drop(db);

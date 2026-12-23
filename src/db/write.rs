@@ -142,8 +142,10 @@ impl Db {
             return self.write_shared_own(key, SharedWrite::Append(value));
         }
         if self.mem().ordered || self.direct_can_open() {
-            if self.max_key_stale {
-                self.refresh_max_key();
+            // A greatest key that is not known refuses the write: the
+            // failure is kept, and the commit answers it.
+            if self.max_key_stale && !self.refresh_max_key() {
+                return;
             }
             if self.goes_direct(key, value) {
                 // A run that is not open opens where it may, and a key it
@@ -1634,19 +1636,12 @@ impl Db {
         }
     }
 
-    /// Whether the store holds nothing at `key`, a key above `max_key`:
-    /// so it is once `max_key` counts the keys the shared tables frozen
-    /// since it was last current took (`refresh_max_key`), since it is then
-    /// at or above every key any source holds, a tombstone's and a staged
-    /// write's among them.
-    pub(super) fn nothing_at(&mut self, key: &[u8]) -> bool {
-        if self.max_key_stale && !self.refresh_max_key() {
-            return false;
-        }
-        key > self.max_key.as_slice()
-    }
-
-    /// A put above the store's greatest key: there is nothing to replace,
+    /// A put above `max_key`, which is the store's greatest once it counts
+    /// the keys the shared tables frozen since it was last current took
+    /// (`refresh_max_key`): at or above every key any source holds, a
+    /// tombstone's and a staged write's among them. Where that greatest does
+    /// not read, the write ends here: the failure is kept, and the commit
+    /// answers it. Past the greatest there is nothing to replace,
     /// so it is an append, with no tombstone to log, and goes into a run of
     /// ordered ingest where one is open or may open. Where the store takes
     /// no such puts, the greatest is raised to it and the put is made as any
@@ -1656,7 +1651,10 @@ impl Db {
     #[inline(never)]
     fn put_above(&mut self, key: &[u8], value: &[u8]) {
         // The caller's compare stands where the greatest it read was current.
-        if !self.max_key_stale || self.nothing_at(key) {
+        if self.max_key_stale && !self.refresh_max_key() {
+            return;
+        }
+        if key > self.max_key.as_slice() {
             if self.opts.direct_puts {
                 return self.append_pinned(key, value);
             }
