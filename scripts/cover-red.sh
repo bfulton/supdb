@@ -94,7 +94,7 @@ rm -f "$work/case/raw/$sig"-*.profraw
 red "a binary's gone" "left no counts"
 
 fresh
-readlink -f /bin/sh >"$work/case/objects.txt"
+command -v sh >"$work/case/objects.txt"
 red "another build's" "left no counts"
 
 fresh
