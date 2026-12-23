@@ -1268,9 +1268,18 @@ fn on_names(what: &str, paths: &[Option<PathBuf>], real: impl FnOnce() -> c_long
 
 /// # Safety
 /// libc's `close`. Where a writeback error is recorded on the file and this
-/// is its last description, the record goes with it (`WbFault`, line 4).
+/// is its last description, the record goes with it (`WbFault`, line 4). What
+/// the descriptor was owed goes with it wherever anything is watched: the
+/// next file opened is given its number, and is owed nothing.
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
+    if ACTIVE.load(Ordering::Acquire) != 0 {
+        enter(|| {
+            for s in state().sessions.iter_mut().flatten() {
+                s.owed.retain(|&(o, _, _)| o != fd);
+            }
+        });
+    }
     if WB_LIVE.load(Ordering::Acquire) != 0 {
         enter(|| {
             let id = id_of_fd(fd)?;
