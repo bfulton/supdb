@@ -804,6 +804,32 @@ fn absent_keys_are_absent_through_the_form_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A handle read as its thread ends, by a local that outlived the buffers
+/// the form's groups decode into, answers from the form.
+#[test]
+fn a_read_at_its_threads_end_answers_through_the_form_file() {
+    let test = "a_read_at_its_threads_end_answers_through_the_form_file";
+    common::a_read_at_the_threads_end(test, || {
+        let mut db = Db::create(&scratch("at-exit"), forced(|_| {})).unwrap();
+        let model = ordered_load(&mut db, 4000, 0x4AA);
+        db.zpages_settle().unwrap();
+        let r = db.reader().unwrap();
+        // One key before the end, which makes the thread's buffers, and
+        // every key at it.
+        let first = std::sync::atomic::AtomicBool::new(true);
+        Box::new(move || {
+            let n = if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                1
+            } else {
+                model.len()
+            };
+            let was = db.zpage_counts().reads;
+            model.iter().take(n).all(|(k, v)| read_vec(&r, k) == *v)
+                && db.zpage_counts().reads > was
+        })
+    });
+}
+
 #[test]
 fn the_filter_asked_ahead_turns_away_what_the_filter_asked_first_does() {
     // Asked ahead of the fence (`Options::zpages_filter_ahead`), the

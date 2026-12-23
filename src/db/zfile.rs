@@ -2569,12 +2569,17 @@ thread_local! {
     static ZBUF: Cell<Option<GroupBuf>> = const { Cell::new(None) };
 }
 
+/// A read made as the thread's locals are destroyed, by another local's
+/// drop, may find this one gone: it decodes into a buffer of its own.
 fn take_buf() -> GroupBuf {
-    ZBUF.with(|c| c.take()).unwrap_or_default()
+    ZBUF.try_with(|c| c.take())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn put_buf(b: GroupBuf) {
-    ZBUF.with(|c| c.set(Some(b)));
+    let _ = ZBUF.try_with(|c| c.set(Some(b)));
 }
 
 thread_local! {
@@ -2584,11 +2589,15 @@ thread_local! {
 }
 
 fn take_verify_buf() -> GroupBuf {
-    ZVERIFY.with(|c| c.take()).unwrap_or_default()
+    ZVERIFY
+        .try_with(|c| c.take())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn put_verify_buf(b: GroupBuf) {
-    ZVERIFY.with(|c| c.set(Some(b)));
+    let _ = ZVERIFY.try_with(|c| c.set(Some(b)));
 }
 
 /// The pages a scan asks for ahead of its walk at most
