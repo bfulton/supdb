@@ -3632,8 +3632,8 @@ fn a_life_after(
     files
 }
 
-/// `found` laid and opened outside the layer: it holds `n` commits, and
-/// its open took one record past the hole.
+/// `found` laid and opened outside the layer: it holds `n` commits, those
+/// behind the hole among them.
 #[cfg(feature = "cipher")]
 fn holds_past_the_hole(name: &str, opts: &Options, found: &[(String, Vec<u8>)], n: usize) {
     let p = scratch(&format!("{name}-premise"));
@@ -3664,8 +3664,9 @@ fn cut_counts(cuts: &[String]) -> [usize; 4] {
 }
 
 /// A store under a cipher whose live log holds a hole in the middle of
-/// the commits the manifest covers is opened: the open looks past the hole
-/// and appends behind the records it took there. A power cut before any
+/// the commits the manifest covers is opened: the walk begins at the place
+/// the slot says, behind the hole, and the open appends after the last
+/// record it reads there. A power cut before any
 /// step of that open, or of the commits after it -- the life's records
 /// past the hole among them, synced and not -- leaves a store that opens
 /// with what it held and every commit promised since. Held to a count:
@@ -3691,17 +3692,11 @@ fn a_reopen_past_a_hole_in_a_sealed_log_holds_the_store_at_every_cut() {
 }
 
 /// The store a life past a hole in its sealed log appended behind it and
-/// synced, opened again: the look past the hole finds the record the first
-/// life's walk took, ahead of every record the life appended -- one of
-/// which bears the count the hole's nonce names as its next -- and goes on
-/// into them. A power cut before any step of that open or of the commits
-/// after it, which tears this life's records past the hole as well, leaves
-/// a store that opens -- a second time past the hole, and a third -- with
-/// what it held and every commit promised since. Scanned whole under the
-/// hole's nonce first, the look found the life's record ahead of the
-/// first life's, refused it as a batch above the floor, and the open cut
-/// the file back to the hole with every commit the life had synced (seed
-/// 1000790 of the fuzz's `cipher-rollback`).
+/// synced, opened again: the walk begins at the place the slot says and
+/// goes on into the records that life appended. A power cut before any step
+/// of that open or of the commits after it, which tears this life's records
+/// past the hole as well, leaves a store that opens with what it held and
+/// every commit promised since.
 #[cfg(feature = "cipher")]
 #[test]
 fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut() {
@@ -3727,9 +3722,8 @@ fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut
 /// again, and a seal and its publish in that life: a power cut before
 /// any step of it -- the manifest slot's write, cut and torn, and its
 /// fdatasync among them -- leaves a store that opens with what it held
-/// and every commit promised since. The slot the open after takes is the
-/// newest that checks, and the floor the look past the hole is taken
-/// against never falls below what the open before took. Held to a count:
+/// and every commit promised since: the slot the open after takes is the
+/// newest that checks, and its place is behind the hole. Held to a count:
 /// cuts were taken before the slot's writes and its fdatasync.
 #[cfg(feature = "cipher")]
 #[test]
@@ -3753,14 +3747,12 @@ fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
 }
 
 /// A store whose live log holds a hole under what its manifest covers,
-/// which a life opened past -- its look taking the record behind the hole
-/// against the manifest's floor -- and appended behind and synced, with its
-/// manifest's slots then put back, on the device, to an earlier publish
-/// whose floor is below the hole: what only damage to a synced slot
-/// leaves, the one way the floor the look is taken against falls. Against
-/// the lower floor the look past the hole refuses the record behind it,
-/// and the walk ends at the hole; the commits behind it -- the ones the
-/// later publish covered and the ones the life synced -- are not cut
+/// which a life opened past, from the place its slot says, and appended
+/// behind and synced, with its manifest's slots then put back, on the
+/// device, to an earlier publish whose place is ahead of the hole: what
+/// only damage to a synced slot leaves. From that place the walk ends at
+/// the hole; the commits behind it -- the ones the later publish covered
+/// and the ones the life synced -- are not cut
 /// silently: the open is refused, in words that say a durable record is
 /// missing, and the directory is left as it was found. And with one slot
 /// damaged the open takes the other, the newest that checks, counted as a

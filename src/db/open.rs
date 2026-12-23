@@ -1195,9 +1195,8 @@ impl Db {
         // check -- the write a power cut tore, which is the newer, since a
         // publish writes the slot an open did not take and the open syncs
         // both before it writes anything. So the sequence the walk of the
-        // log takes as covered never falls below what an earlier open took
-        // but by damage to a synced slot, and a look past a hole the
-        // earlier open's walk took, below that sequence, is taken again.
+        // log takes as covered, and the place it begins at, never fall
+        // behind what an earlier open took but by damage to a synced slot.
         // A fall back past the other slot is counted (`Db::slot_fell_back`).
         debug_assert!(
             passed_over.is_none_or(|s| s >= manifest.seq)
@@ -2377,8 +2376,9 @@ impl Db {
         // The live file ends where its walk did, and a cut that put its end
         // there returned from its sync: this life appends from the walk's
         // end, behind every record the walk took: over none a cut took
-        // back, and, where the walk looks past a hole
-        // (`vault::LogCipher::by_nonce`), behind what the look took.
+        // back, and, in a file whose records say no link and whose slot
+        // says no place, behind what the look past a hole took
+        // (`vault::LogCipher::by_nonce`).
         debug_assert!(
             keep_tail > 1
                 || vault::len(&wal_path).map_or(true, |n| n <= valid_len)

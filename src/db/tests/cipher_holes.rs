@@ -496,6 +496,159 @@ fn a_log_file_is_walked_by_where_the_slots_place_is() {
     assert!(link.is_none());
 }
 
+/// The log files a slot needs, held to the listing: the file its place is
+/// in or any after it, and the oldest it names. With files before the
+/// place's alone, the log from the place on is gone, and the file named is
+/// the place's, whatever older one the slot still names and finds.
+#[test]
+fn a_log_that_ends_before_the_slots_place_is_refused_by_the_places_file() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-ends-before-{}", std::process::id()));
+    let place = vault::Place {
+        id: 4,
+        own: None,
+        at: 500,
+        tag: [8; vault::TAG_LEN],
+        exact: true,
+        synced: false,
+    };
+    let told = |ids: &[u64], needs: u64| {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut listed = Vec::new();
+        for id in ids {
+            listed.push(format!("wal-{id:08}"));
+            std::fs::write(dir.join(listed.last().unwrap()), b"held").unwrap();
+        }
+        Db::log_refusal(&dir, "manifest", true, needs, Some(place), &listed)
+            .map_err(|e| e.to_string())
+    };
+    for (ids, needs) in [
+        (&[4][..], 4),
+        (&[3, 4], 3),
+        (&[3, 4, 5], 4),
+        // The place's own file retired by a later slot.
+        (&[5], 5),
+        (&[5, 6], 5),
+    ] {
+        assert_eq!(told(ids, needs), Ok(()), "{ids:?}, {needs}");
+    }
+    for (ids, needs, gone) in [
+        (&[3][..], 3, 4),
+        (&[2, 3], 2, 4),
+        (&[], 3, 4),
+        (&[5], 4, 4),
+        (&[6], 5, 5),
+    ] {
+        let e = told(ids, needs).expect_err("the file is gone");
+        assert!(
+            e.contains(&format!("needs the log file wal-{gone:08}")),
+            "{ids:?}, {needs}: {e}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A slot written with covered batches still held says a place before
+/// them; they were written behind it, a file was begun after them, and a
+/// power cut took them and kept that file. Nothing the store promised is
+/// missing: the log ends at that file, in words of no other history. Where
+/// the place is exact nothing covered stands behind it, and where a commit
+/// past the slot was applied the file after it follows that one: either
+/// way a file begun after some other record is another history's. And a
+/// file whose records say no link is read from a place to the first record
+/// that does not open, with none behind it looked for.
+#[test]
+fn a_file_begun_after_a_covered_record_a_cut_took_ends_the_log() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-short-on-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = vault::Vault::create(&dir, &vault::tests::cipher(9)).unwrap();
+    held.vault().unbounded();
+    type File = (Vec<u8>, Vec<usize>);
+    let path = |id: u64| held.dir().join(format!("wal-{id:08}"));
+    // A file of one-put batches at the sequences given, a record each, and
+    // where each record ends.
+    let file = |id: u64, kind: u8, link: vault::Link, seqs: &[u64]| -> File {
+        let (enc, mut file) = Wal::begin(&path(id), id, kind, 0, link).unwrap();
+        let mut enc = enc.unwrap();
+        let mut ends = Vec::new();
+        for &seq in seqs {
+            let (mut frames, mut record) = (Vec::new(), Vec::new());
+            wal_frame(&mut frames, 0, seq, wal_seed(id), WAL_PUT, b"k", b"v");
+            wal_frame(&mut frames, 0, seq + 1, wal_seed(id), WAL_COMMIT, b"", b"");
+            enc.seal_into(wal_stream_at(file.len() as u64), &frames, &mut record)
+                .unwrap();
+            file.extend_from_slice(&record);
+            ends.push(file.len());
+        }
+        (file, ends)
+    };
+    let tag = |f: &File, i: usize| -> vault::Link {
+        f.0[f.1[i] - vault::TAG_LEN..f.1[i]].try_into().unwrap()
+    };
+    let place = |f: &File, own: Option<vault::Link>, exact: bool| vault::Place {
+        id: 4,
+        own,
+        at: wal_stream_at(f.1[0] as u64),
+        tag: tag(f, 0),
+        exact,
+        synced: false,
+    };
+    // Two files walked from a slot that covers every sequence below 12:
+    // where each walk ended, and the puts applied.
+    let walked = |p: vault::Place, first: &[u8], next: Option<&[u8]>| {
+        let (mut at, mut link, mut applied) = (12, None, 0);
+        let mut ended = false;
+        for (id, prev, bytes) in [(4, None, Some(first)), (5, Some(4), next)] {
+            let Some(bytes) = bytes else { break };
+            let walk = Wal::walk_of(Some(p), prev, id, &mut link).unwrap();
+            let (to, _, end) = Wal::replay_view(
+                &path(id),
+                bytes,
+                id,
+                at,
+                12,
+                id == 4,
+                walk.place(),
+                &mut link,
+                |_, _, _, _| applied += 1,
+                |next, _| Ok(next),
+            )
+            .map_err(|e| e.to_string())?;
+            (at, ended) = (to, end);
+        }
+        Ok::<_, String>((at, ended, applied))
+    };
+    let own = [7; vault::TAG_LEN];
+    let a = file(4, WAL_CHAINED, own, &[8, 10, 12]);
+    let whole = |p| walked(p, &a.0, Some(&file(5, WAL_LOOSE, tag(&a, 2), &[14]).0));
+    assert_eq!(whole(place(&a, Some(own), false)), Ok((16, false, 2)));
+    // The covered record of 10 and 11 lost, and the next file begun after it.
+    let after = file(5, WAL_LOOSE, tag(&a, 1), &[12]);
+    let cut = &a.0[..a.1[0]];
+    let p = |exact| place(&a, Some(own), exact);
+    assert_eq!(walked(p(false), cut, Some(&after.0)), Ok((12, true, 0)));
+    let e = walked(p(true), cut, Some(&after.0)).unwrap_err();
+    assert!(e.contains("was not written after the history"), "{e}");
+    // The commit of 12 applied, and a next file begun after another record.
+    let other = file(5, WAL_LOOSE, tag(&a, 1), &[14]);
+    let e = walked(p(false), &a.0, Some(&other.0)).unwrap_err();
+    assert!(e.contains("was not written after the history"), "{e}");
+
+    // A file of v0.1.0's form, the covered record damaged.
+    vault::OLD_FORM.with(|o| o.set(true));
+    let mut old = file(4, WAL_CHAINED, vault::NO_LINK, &[8, 10, 12]);
+    vault::OLD_FORM.with(|o| o.set(false));
+    let p = place(&old, None, false);
+    assert_eq!(walked(p, &old.0, None), Ok((14, false, 1)), "the premise");
+    old.0[old.1[0] + 20] ^= 1;
+    vault::LOOK_TOOK.with(|t| t.borrow_mut().clear());
+    assert_eq!(walked(p, &old.0, None).map(|w| (w.0, w.2)), Ok((12, 0)));
+    assert!(vault::LOOK_TOOK.with(|t| t.borrow().is_empty()));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A hole in the covered part of a live log: an open that goes on in the
 /// file keeps the place the slot said, for the slots it writes before it
 /// freezes a table of its own; and a batch that overwrote in place is
