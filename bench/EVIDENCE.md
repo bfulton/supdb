@@ -155,22 +155,17 @@ lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync`, at `7501efd7`).
 
 ## The store read through before each family of mixes
 
-A pass an arm skips leaves the next pass a different machine for that
-arm. FASTER has no ordered scan and runs neither scan pass, nor E, nor
-`scan-mixed`, nor the lag sweep's scans, so its first mix follows its
-threaded reads where every other arm's follows its threaded scans, its
-scrambled family follows its D where theirs follows `scan-mixed`, and
-its lag bursts follow its own bursts where theirs follow their scans.
-Three threads scanning a store a hundred times over push out of the
-last-level cache what scans never read, a point read's slot table among
-it, and the C after them waited on memory where FASTER's C found its
-index in the cache. So before each mix family the runner reads every
-arm's store through, outside the clock (`run::rewarm`): the read pass's
-count of point reads, each of a key drawn uniformly over the loaded set,
-the bytes held to a value of the suite's size each, as the threaded
-reads' are. Every arm's mixes then begin on a store a read pass has just
-been through, the state the arm with no scans begins them in, and
-reached by the arm's own reads, so no replacement policy of the cache
+FASTER has no ordered scan, so its mixes and its lag bursts would follow other
+passes than every other arm's ([the workloads](DESIGN.md#mixes)). Three
+threads scanning a store a hundred times over push out of the last-level cache
+what scans never read, a point read's slot table among it, and the C after
+them waited on memory where FASTER's C found its index in the cache. So before
+each mix family the runner reads every arm's store through, outside the clock
+(`run::rewarm`): the read pass's count of point reads, each of a key drawn
+uniformly over the loaded set, the bytes held to a value of the suite's size
+each, as the threaded reads' are. Every arm's mixes then begin on a store a
+read pass has just been through, the state the arm with no scans begins them
+in, and reached by the arm's own reads, so no replacement policy of the cache
 can keep it from a scanning arm.
 
 The rule that places the step: it brings every arm to the state the arm
@@ -395,14 +390,14 @@ after it in others (`bench run --scale quick --reps 3 --passes load`, at
 
 ## A bounded row's divided passes
 
-The base is ten and not more because a
-divided pass has to outlast the engine's own adaptation: a controller
-that reads its faults to choose a form needs the pass long enough to
-choose. A divided pass is a different pass where its first operation
-builds what the rest reuse, so a bounded row's divided passes are read
-beside an undivided rung of the same size before a trailing cell is
-called the engine's, and the engine's anonymous memory is read by phase
-first, since under the bound it is page cache the store does not have.
+The base is ten and not more because a divided pass has to be long enough for
+a controller that reads its faults to choose a form once. It does not hold the
+engine's adaptation: two switches of layout are at least a minute apart. A
+divided pass is a different pass where its first operation builds what the
+rest reuse, so a bounded row's divided passes are read beside an undivided
+rung of the same size before a trailing cell is called the engine's, and the
+engine's anonymous memory is read by phase first, since under the bound it is
+page cache the store does not have.
 
 ### The first commit of a mix
 
@@ -476,15 +471,15 @@ back.
 
 ## The minimum pass
 
-Every timed pass lasts at least a tenth of a second (`run::MIN_PASS_SECS`).
-A pass's count of operations is its rung's -- a read a key, a sixth of the
-keys a mix (`run::mix_ops_of`), `size` scans a thread -- and at the engines' rates
-that is milliseconds at the small rungs and tens of them at the top: in the
-hosted row `20261204T190351Z-f22b2fc`, by the count over the rate, 1,554 of
-its 1,792 rate cells were passes under a tenth of a second, and supdb's
-`mix100s-B` at 300,000 keys lasted 20 ms. One stall of the host is then most
-of a pass, and a rep at a fraction of the rate: that cell's five reps read
-2.5M, 0.25M, 2.4M, 2.6M and 2.7M ops/s.
+[`DESIGN.md`](DESIGN.md#the-minimum-pass) has the rule: a pass lasts at least
+a tenth of a second. A pass's count of operations is its rung's -- a read a
+key, a sixth of the keys a mix (`run::mix_ops_of`), `size` scans a thread --
+and at the engines' rates that is milliseconds at the small rungs and tens of
+them at the top: in the hosted row `20261204T190351Z-f22b2fc`, by the count
+over the rate, 1,554 of its 1,792 rate cells were passes under a tenth of a
+second, and supdb's `mix100s-B` at 300,000 keys lasted 20 ms. One stall of the
+host is then most of a pass, and a rep at a fraction of the rate: that cell's
+five reps read 2.5M, 0.25M, 2.4M, 2.6M and 2.7M ops/s.
 
 A tenth of a second is where the banked rows stop gaining from length. Over
 the 107 quick rows banked before the minimum, each cell's slowest rep over
@@ -494,8 +489,11 @@ and a hundred, and 1.7-2.1x from a tenth of a second to ten seconds; at the
 ninetieth, 1.6-1.8x, 1.5-1.6x and 1.35-1.46x (`python3
 scripts/pass_length.py length` over the rows banked at `6889cc8e`). Past a
 tenth what separates a cell's reps is the host's speed over the sitting,
-which no length of pass takes away, and every tenth of a second more is
-paid by every pass of every arm (below).
+and every tenth of a second more is paid by every pass of every arm (below).
+
+This is about how well a pass repeats and not about what it holds: a flush, a
+merge, a stall or a switch of layout that comes every ten seconds is in hardly
+any pass of a tenth.
 
 ### Its cost
 

@@ -1,4 +1,4 @@
-# The benchmark suite
+# How the suite measures
 
 One question: how fast is supdb against what people would use instead, on the
 workloads that matter, on the machines people actually run, and is that getting
@@ -17,8 +17,8 @@ in their proportions that commit a hundred writes at a time, over a
 ladder of store sizes in memory and under a memory bound set on each pass's
 process, and against floors that read the host with no engine in the way.
 Every comparison is matched in what it guarantees, durable against durable
-and buffered against buffered. A run writes one row of raw samples, `bench
-figures` draws every figure from the committed rows, and `bench gate` reads a
+and buffered against buffered. A run writes one row of raw samples. `bench
+figures` draws every figure from the committed rows. `bench gate` reads a
 row against the last rows of its machine class. A change is held by `sh
 scripts/check.sh perf`, which runs the engine at the change against the
 engine at its base ([The pairing gate](#the-pairing-gate)).
@@ -83,9 +83,6 @@ A point read's rate is taken with no clock read between the reads, whose own
 cost would be in it. How long a read takes is a pass of its own, over the same
 store.
 
-Every timed pass lasts at least a tenth of a second ([The minimum
-pass](#the-minimum-pass)).
-
 `heldout` is the check on tuning. No pairing runs it, no list of passes
 names it and no other row carries it, so every default is chosen without it
 and read on it once, at a release (`bench run --release`,
@@ -135,12 +132,12 @@ none and FASTER takes a checkpoint. What an engine still runs then is
 recorded in the row's audit and not waited for, for every engine alike
 (`Engine::background`).
 
-`load` appends where the engine has a call for keys that come in order:
-supdb's `append` and LMDB's `MDB_APPEND`. RocksDB's call for sorted keys, an
-`SstFileWriter`'s file ingested, puts nothing in the store until a finished
-file is ingested, and the load commits every thousand records, so RocksDB
-loads by its write batches. `load-put` makes the same load by `put` on every
-engine.
+Supdb's loads give their keys to `append`, in either order. LMDB's ordered
+load uses `MDB_APPEND`, its call for keys that come in order, and every other
+load puts. RocksDB's call for sorted keys, an `SstFileWriter`'s file ingested,
+puts nothing in the store until a finished file is ingested, and the load
+commits every thousand records, so RocksDB loads by its write batches.
+`load-put` makes the ordered load by `put` on every engine.
 
 Two byte quantities are read when the guarantee is met.
 
@@ -231,6 +228,9 @@ keys are the row's. They read an engine whose application batches its writes.
   so the hot keys are spread over the store, and its latest distribution for
   D. It runs on the store the first family and `scan-mixed` leave.
 
+A mix named alone, as *mix A* or *the scrambled A*, is of the second family.
+*Mix A with adjacent hot keys*, or *the plain A*, is of the first.
+
 Before each family the store is read through by the arm's own reads, outside
 the clock (`run::rewarm`). FASTER has no ordered scan, so its first mix would
 follow its point reads where every other arm's follows threaded scans that
@@ -275,19 +275,24 @@ its own. A row whose points are named `_lag<N>pct` drew its updates with
 repeats, and its last point left more than a third of the keys as they were:
 those are cells of their own.
 
-`snapshot-hold` runs in core, on Linux, for the arms that have a snapshot. It
-is what the held rewrite grew the store and the process by, less what the same
-rewrite did with nothing held. That control is made until the store's files
-stop growing, six times at most. The engine's background work is joined after
-each batch of a rewrite, since a snapshot keeps what each merge beside it
-replaced, and one merge more or fewer is another figure. One entry is scanned
-before the process's memory is read, since supdb keeps the tables a rewrite
-replaced until its upkeep looks at them, which a scan brings; so the figure is
-of a store that is scanned as well as written. Pages of its file an engine may
-write again are not counted as its store's: LMDB takes a rewrite's pages from
-its free list, and its file can keep its length while the snapshot keeps the
-whole store it replaced. A quantity whose control does not settle, or which
-reads under nothing, is no cell of the rep and is named in the row with why
+`snapshot-hold` runs in core, on Linux, for the arms that have a snapshot.
+Every key is rewritten with nothing held until two rewrites in a row no longer
+grow the store's files, six rewrites at most, and then once under a held
+snapshot. The cell is what the held rewrite added to the store's files and to
+the process's memory, less what the last one before it added.
+
+- The engine's background work is joined after each batch of a rewrite: a
+  snapshot keeps what each merge beside it replaced, and one merge more or
+  fewer is another figure.
+- One entry is scanned before the process's memory is read. Supdb keeps the
+  tables a rewrite replaced until its upkeep looks at them, which a scan
+  brings, so the figure is of a store that is scanned as well as written.
+- Pages of its file an engine may write again are not counted as its store's.
+  LMDB takes a rewrite's pages from its free list, and its file can keep its
+  length while the snapshot keeps the whole store it replaced.
+
+Where the last two rewrites with nothing held differ, or the held one added
+less than they did, the quantity is left out and the row says why
 (`left_out`).
 
 `beside-rewrite` reads the last commit at every read. Both of its loops are
@@ -435,11 +440,14 @@ are off, as it ships them, and F2 is not run.
 `rocksdb-plain` is RocksDB's own form for a store that is all in memory,
 PlainTable files. `lmdb` alone stands for LMDB there.
 
-**A cache is matched like a guarantee.** `supdb`'s block cache has no bound
-in core, as LMDB's page cache has none but the machine's, and RocksDB's is a
-third of the machine's memory, more than any store of the quick ladder.
-`supdb-cache256` holds the engine's to 256 MB. Under a bound each takes its
-share of the bound, FASTER's log the whole of its own, with no read cache.
+**A cache is matched like a guarantee.** Supdb reads through the kernel's page
+cache, as LMDB does. Its [block cache](../docs/glossary.md) holds merged
+results of scans and no disk blocks, starts at an eighth of the machine's
+memory, and grows into what the store's files leave free. It has no bound
+where the memory cannot be read. RocksDB reads through its block cache, a third
+of the machine's memory in core, more than any store of the quick ladder.
+`supdb-cache256` holds Supdb's to 256 MB. Under a bound each takes its share of
+the bound, FASTER's log the whole of its own, with no read cache.
 
 **Every arm is one build** (`.cargo/config.toml`): one machine level and one
 code-generation policy for the engine's Rust and the comparators' C and C++.
@@ -473,8 +481,9 @@ arms open the store alike.
 | `full` | the rung at which the store is at least 1.5 times the machine's memory | 7 | on demand, on a quiet machine |
 | `ooc` | ten million keys, under a memory bound (`--bound BYTES`) | 3 | on demand: `scripts/ooc.sh` on a quiet Linux machine, or `ooc-hosted.yml` by hand |
 
-A rep is one complete pass of a workload for one arm. Where the arms share a
-process one warmup rep is discarded.
+A rep is one run of every workload by one arm at one rung. The reps taken
+together, one of each arm, are a round. Where the arms share a process one
+warmup round is discarded.
 
 `full`'s top is by default a function of the machine, so that its curve crosses
 the memory line. The banked full rows are stopped at three million keys, in
@@ -699,12 +708,12 @@ seconds do. The cold reads and the rewrite beside reads have none: the first
 walk the caches over between their reads, and the second is reads and updates
 at once. It is a record, and no cell.
 
-Rows are committed like any other change. `main.yml`'s `perf-record` jobs
-on the hosted runners publish theirs as artifacts, and the next request's
-first commit takes them into the series (`scripts/hosted_rows.py`), each
-read by `bench gate` first and the figures redrawn (`scripts/figures.sh`);
-a row that is not history is named once, with why, in `runs/left-out.txt`.
-Bands come from whatever is in `runs/`.
+Rows are committed like any other change. `main.yml`'s `perf-record` jobs on
+the hosted runners publish theirs as artifacts, and the next request's first
+commit takes them into the series
+([how](../CONTRIBUTING.md#how-a-change-lands)); a row that is not history is
+named once, with why, in `runs/left-out.txt`. Bands come from whatever is in
+`runs/`.
 
 ## Error bars
 
@@ -1030,11 +1039,11 @@ size: a bar hides the knee, and the knee is the finding.
 
 - x is store size in keys, log scale, ticks at the ladder rungs and nowhere
   else. y is the quantity; linear from zero unless the range forces log.
-- One curve per arm: the default in ink, the shipping option in one accent,
-  both comparators in one grey told apart by dash. The palette passes a
-  normal-vision and a colour-blind separation check, every mark at 3:1
-  against the surface (`bench/src/figures.rs`). Each curve is labelled at its right end in
-  its own colour. There is no legend.
+- One curve per arm, and one colour an engine in every figure: Supdb blue,
+  LMDB orange, RocksDB green and FASTER magenta, an engine's arms told apart
+  by dash. The palette passes a normal-vision and a colour-blind separation
+  check, every mark at 3:1 against the surface (`bench/src/figures.rs`). Each
+  curve is labelled at its right end in its own colour. There is no legend.
 - The CI is a light band behind the curve. No whiskers, no markers unless
   the points are sparse enough to need them.
 - A vertical rule where the store crosses `mem_total_kb`, labelled *memory*.
@@ -1050,65 +1059,72 @@ size: a bar hides the knee, and the knee is the finding.
   `supdb-held`). The context and the provenance (class, engine commit,
   date, reps) are the two lines under it.
 - A cell is a workload's quantity at a rung within a guarantee, and its
-  verdict against a comparator is read over its rounds. A round is a rep,
-  in which every arm ran once, and a round's factor is the engine's
-  sample against the comparator's in the direction the quantity is good.
-  Won: ahead by more than 5% on average, the geometric mean of the
-  rounds' factors, and behind by more than 5% in no round. A mixed win:
-  ahead by more than 5% on average, with a round behind by more than 5%.
-  Lost and a mixed loss are the mirrors, the two arms exchanged.
-  Otherwise level: the average within 5% either way. The bytes a held
-  snapshot keeps are read as a hundredth of a byte stored where they are
-  fewer, so a cell where both arms keep next to nothing is level. Where the two arms'
-  samples are not the same rounds (they hold different counts, or one
-  holds fewer than the reps it ran, as after a cold cell refused) the
-  cell is unpaired and has no verdict. A cell of a rate offered that one
-  arm alone held is that arm's, its factor the updates the two made. The
-  titles word a comparator by
-  the verdict (ahead, level, behind, a mixed one "on mixed rounds", and
-  no word for an unpaired one), the factor beside the word the rounds'
-  mean, and `bench cells` lists it at every rung and counts it by
-  comparator under the six words, both from
-  one function (`cells::standing`) over the same rows.
-  Where a row holds the first version's arms (`cells::FIRST`), `bench
-  cells` reads it in today's cells by the same rule, against the same
-  comparator at the same rung, through its arm of the cell's guarantee;
-  a cell where it has no such arm or no samples is one it cannot run.
-  It prints both engines' counts by comparator and the share of the
-  cells each won, from the one row (`cells::shares`): a mixed win is not
-  a win there, the shares are over the cells the first version ran, and
+  verdict against a comparator is read over its rounds, and a round's factor
+  is the engine's sample against the comparator's in the direction the
+  quantity is good. Won: ahead by more than 5% on average, the geometric mean
+  of the rounds' factors, and behind by more than 5% in no round. A mixed win:
+  ahead by more than 5% on average, with a round behind by more than 5%. Lost
+  and a mixed loss are the mirrors, the two arms exchanged. Otherwise level:
+  the average within 5% either way. The rule takes no account of chance: how
+  often it calls one of two arms that do the same work the better is counted
+  in [the suite's README](README.md#what-the-readme-counts), with how far the
+  cells of one round move together, which is why a verdict rests on the rounds
+  and not on how many cells agree. The bytes a held snapshot keeps are read as
+  a hundredth of a byte stored where they are fewer, so a cell where both arms
+  keep next to nothing is level. Where the two arms' samples are not the same
+  rounds (they hold different counts, or one holds fewer than the reps it ran,
+  as after a cold cell refused) the cell is unpaired and has no verdict. A
+  cell of a rate offered that one arm alone held is that arm's, its factor the
+  updates the two made. The
+  titles word a comparator by the verdict (ahead, level, behind, a mixed one
+  "on mixed rounds", and no word for an unpaired one), the factor beside the
+  word the rounds' mean, and `bench cells` lists it at every rung and counts
+  it by comparator under the six words, both from one function
+  (`cells::standing`) over the same rows. Where a row holds the first
+  version's arms (`cells::FIRST`), `bench cells` reads it in today's cells by
+  the same rule, against the same comparator at the same rung, through its arm
+  of the cell's guarantee; a cell where it has no such arm or no samples is
+  one it cannot run. It prints both engines' counts by comparator and the
+  share of the cells each won, from the one row (`cells::shares`): a mixed win
+  is not a win there, the shares are over the cells the first version ran, and
   the count it could not run is said beside them. The row the README's two
-  shares are read from runs today's roster and both arms of the first
-  version under a limit of five seconds on a mix, so it is no row of the
-  series, and is kept beside it (`runs/first-version`, `cells::FIRST_RUNS`).
+  shares are read from runs today's roster and both arms of the first version
+  under a limit of five seconds on a mix, so it is no row of the series, and
+  is kept beside it (`runs/first-version`, `cells::FIRST_RUNS`).
 - The default is held to itself with a choice fixed as well: `bench cells
   --fixed ROW.json...` reads `supdb` against each arm that fixes one
   (`cells::FIXED`, with what each fixes), by the same rule, the times apart
   from the amplifications, and lists the times it loses to one by more than a
-  tenth. It then reads the default against the best fixed layout of each cell,
-  chosen after the fact, as a regret: the time the default takes over the
-  best's, at the median and the 90th percentile. That is a stricter bar, since
-  no one arm is the best of every cell. An arm that fixes no layout is counted
-  and is in no best. `bench cells --encrypted ROW.json` reads a row of the
-  encrypted roster, each store under a cipher against the encrypted
-  comparators and its own plain twin. `bench cells --beside ROW.json
-  MINE.json` sets one row beside another machine's (`band`): by kind of
-  measure, how many cells both hold, how many are ahead on one and behind on
-  the other, and the ratio by which their factors moved.
-- The README's results are written by `bench readme --print` from the rows
-  the README names, and `bench readme`, in the `figures` group, refuses a
-  passage that is not what those rows count, and a figure or a comparator's
-  name in those sections that no passage holds. How the rows were run, how a
-  cell is read and every kind of time lost under a memory limit are passages
-  of `bench/README.md`, *What the README counts*, held the same way. So is
-  *Checking a claim* there: a line for each passage of the README, with its
-  rows and what another machine should give, a line for each row, with the
-  command that takes it again, and how far a cell moved between the machines
-  that measured one commit (`band`), which the README's `band` comment names.
-  A passage with no line is refused, and so is a percentage, a factor or a
-  time in milliseconds anywhere in the README outside every passage. A
-  size the README claims under a limit is claimed only as far as it would hold
-  past what nine cells of ten move.
+  tenth. It then reads the default against the best fixed layout of each cell
+  as a regret: the time the default takes over the best's, at the median and
+  the 90th percentile. The best is picked for each round by the other rounds
+  (`cells::best_fixed`). Picked by the rounds it is read by, the best of
+  several equal arms would be ahead of the default by chance; so picked, equal
+  arms read 1.00x. It is a strict bar still, since no one arm is the best of
+  every cell. An arm that fixes no layout is counted and is in no best. `bench
+  cells --encrypted ROW.json` reads a row of the encrypted roster, each store
+  under a cipher against the encrypted comparators and its own plain twin.
+  `bench cells --beside ROW.json MINE.json` sets one row beside another
+  machine's (`band`): by kind of measure, how many cells both hold, how many
+  are ahead on one and behind on the other, how many have another verdict,
+  and the ratio by which their factors moved.
+- The README's results are written by `bench readme --print` from the rows the
+  README names, and `bench readme`, in the `figures` group, refuses a passage
+  that is not what those rows count, and a figure or a comparator's name in
+  those sections that no passage holds. The README has the factors by
+  workload, the counts, and what is lost in a line a comparator. How the rows
+  were run, how a cell is read and what chance decides are passages of
+  `bench/README.md`, *What the README counts*, and every kind of cell lost is
+  in *What Supdb loses* there, held the same way. So is *Checking a claim*: a
+  line for each passage of the README, with its rows and what another machine
+  should give, a line for each row, with the command that takes it again, and
+  how far a cell moved between the machines that measured one commit (`band`),
+  which the README's `band` comment names. A passage with no line is refused,
+  and so is a percentage, a factor or a time in milliseconds anywhere in the
+  README outside every passage. How far behind a cell is is said as it was
+  measured, and every rate and latency behind by over ten times in a cell is
+  named, on mixed rounds too. The README says what the keys' shape changes
+  only of rows that one processor took over both shapes.
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a
@@ -1190,7 +1206,7 @@ values at the newest row's commit, a point at every rung of each row's
 bound (`figures::render_ratios`). A row's bound is its class, so the
 rungs of one row reach a ratio or two and the bounds of a set of rows
 reach the rest. The one below is drawn from the two rows of numbered keys
-at `5488cd3`, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
+at the commit its caption names, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
 its bound; no row of values that do not compress is banked, so no `-c0`
 figure is drawn beside it.
 
