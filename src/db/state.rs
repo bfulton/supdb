@@ -743,6 +743,11 @@ pub(super) struct Shared {
     /// A test's: the next build at a merge's finish fails to spawn.
     #[cfg(test)]
     pub(super) fail_finish_spawn: std::sync::atomic::AtomicBool,
+    /// A test's: which of the store's next threads the system refuses, a
+    /// bit each (`REFUSE_SEAL`, `REFUSE_MERGE`, `REFUSE_AHEAD`), taken by
+    /// the spawn it refuses (`Shared::store_thread`).
+    #[cfg(test)]
+    pub(super) refuse_threads: std::sync::atomic::AtomicU8,
     /// A test's: raised by the close as it joins a build at a merge's
     /// finish (`Maint::stop`), so that a test sees the close at its join
     /// and not only not returned yet.
@@ -2146,6 +2151,11 @@ impl Drop for Shared {
     }
 }
 
+/// The threads a test has the system refuse (`Shared::refuse_threads`).
+pub(super) const REFUSE_SEAL: u8 = 1;
+pub(super) const REFUSE_MERGE: u8 = 2;
+pub(super) const REFUSE_AHEAD: u8 = 4;
+
 impl Shared {
     /// A test's (`twin_next_merge`): the id a merge output is named by,
     /// the output's own or, where the test asked for the twin, the one
@@ -2337,6 +2347,20 @@ impl Shared {
         // for a seal's names.
         self.room_wakers.wake();
         self.seal_wakers.wake();
+    }
+
+    /// A thread of the store's to be made, by its name. In the tests'
+    /// build one that `refuse_threads` names by `bit` asks for a stack no
+    /// address space holds, so that the kernel refuses it as it does past a
+    /// limit on threads or out of memory.
+    pub(super) fn store_thread(&self, name: &str, bit: u8) -> std::thread::Builder {
+        let builder = std::thread::Builder::new().name(name.into());
+        #[cfg(test)]
+        if self.refuse_threads.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {
+            return builder.stack_size(1 << 50);
+        }
+        let _ = bit;
+        builder
     }
 
     /// The store's answer once its segment work's failure is kept

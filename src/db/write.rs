@@ -3228,7 +3228,7 @@ impl Db {
             self.hand_early = self.opts.drain_answers_readable
                 && matches!(self.maint, MaintHome::Away(_))
                 && !self.owes_sync();
-            let readable = self.hand_seal(job, table, wals, Some(retiring), false);
+            let readable = self.hand_seal(job, table, wals, Some(retiring), false)?;
             self.shared.drain_steps.stamp(1);
             let closed = (|| -> Synced {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
@@ -3366,13 +3366,15 @@ impl Db {
         // and writes nothing to the log -- so its landing covers the
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
-        {
+        let handed = {
             let job = move |readable: &SealReadable| -> Result<Vec<String>> {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
                 let done = finish(w, &keys);
                 after(readable, done)
             };
-            self.hand_seal(job, table, wals, Some(retiring), presync.is_some());
+            self.hand_seal(job, table, wals, Some(retiring), presync.is_some())
+        };
+        if handed.is_ok() {
             // The records' sync, on this thread while the seal thread
             // composes the trailer: the writer waits for the drain anyway,
             // and the seal's fsync then flushes the trailer alone. Its
@@ -3409,9 +3411,12 @@ impl Db {
         }
         if let Some(run) = loose {
             seal_hold_wait(&self.shared, SEAL_HOLD_LOOSE);
-            self.note_loose_run(run)?;
+            let noted = self.note_loose_run(run);
+            // The hand-over's failure is the answer, whatever this says.
+            handed?;
+            return noted;
         }
-        Ok(())
+        handed.map(|_| ())
     }
 
     /// A run that closed with a commit no sync had covered, or with its

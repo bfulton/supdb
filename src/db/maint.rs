@@ -1132,6 +1132,7 @@ impl Maint {
             spares: Vec::new(),
             compacting: Vec::new(),
             merges_refused: Vec::new(),
+            merge_unstarted: None,
             refused: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
@@ -1567,6 +1568,16 @@ impl Maint {
         if self.shared.fail_landing.swap(false, AtomicOrdering::AcqRel) {
             return Err(err("a test failed this landing"));
         }
+        // Before the slot and the publish: a table another stands frozen
+        // before, whose seal never came, is not this landing's to pass. Its
+        // segments published beside it, its values were read twice, and the
+        // sequence they cover took in the older table's commits, which the
+        // next open then skipped.
+        if !self.lands_next(table) {
+            return Err(err(
+                "a seal landed out of its order: a table frozen before its own has no seal",
+            ));
+        }
         // The pending publish first, before anything else this landing does:
         // the slot naming the seal's segments as pending, written now and
         // made durable with the directory's entries by the sync helper, so
@@ -1728,6 +1739,15 @@ impl Maint {
             self.seal_dir_sync()?;
         }
         Ok(false)
+    }
+
+    /// Whether `table` is the one a landing retires next: the oldest frozen
+    /// table, or with none frozen the live one.
+    pub(super) fn lands_next(&self, table: &std::sync::Arc<MemTable>) -> bool {
+        // SAFETY: this handle is pinned for its operation, and a state is
+        // freed only past every pinned slot.
+        let st = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
+        std::sync::Arc::ptr_eq(st.frozen.first().unwrap_or(&st.mem), table)
     }
 
     /// The store's directory fsynced through the segment work's own
@@ -2181,6 +2201,7 @@ impl Maint {
         round: &mut dyn FnMut(&mut Maint) -> Result<()>,
     ) -> Result<()> {
         let mut left = self.drain_left();
+        self.merge_unstarted = None;
         while left > 0 {
             let before: Vec<String> = self.segs().iter().map(|s| s.name.clone()).collect();
             round(self)?;
@@ -2188,6 +2209,9 @@ impl Maint {
             // round retired (`refusals_standing`).
             let standing = self.refusals_standing();
             let now = self.drain_left();
+            if let Some(e) = self.merge_unstarted.take() {
+                return Err(e);
+            }
             if now >= left {
                 if standing
                     && self.compacting.is_empty()
@@ -2339,7 +2363,8 @@ impl Maint {
                 Some(_) => {
                     // Neither the live table nor the oldest frozen one: the
                     // table's own seal is the only publish that retires it,
-                    // and seals land in the order they were handed. Left
+                    // seals land in the order they were handed, and the
+                    // landing looked before it began (`lands_next`). Left
                     // as it is rather than a list emptied of some other
                     // table, whose seal has not landed.
                     debug_assert!(

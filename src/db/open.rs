@@ -542,6 +542,8 @@ impl Db {
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
+                refuse_threads: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(test)]
                 finish_joining: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 finish_end_pause: std::sync::atomic::AtomicBool::new(false),
@@ -2513,6 +2515,8 @@ impl Db {
             panic_finish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_threads: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             finish_joining: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

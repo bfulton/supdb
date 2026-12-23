@@ -412,7 +412,7 @@ impl Maint {
         let live = self.shared.life.job();
         // Named, so that the door knows the thread for the store's
         // (`vault::counted`).
-        let handle = Db::spawn_merge(Box::new(move || {
+        let thread: MergeThread = Box::new(move || {
             let _live = live.on_thread();
             // Dropped after the job's return or through its unwind.
             let _end = end;
@@ -471,7 +471,14 @@ impl Maint {
                     .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
             }
             out
-        }));
+        });
+        let handle = match Db::spawn_merge(&self.shared, thread) {
+            Ok(h) => h,
+            Err(e) => {
+                self.merge_unstarted = Some(e);
+                return Ok(());
+            }
+        };
         if !self.compacting.is_empty() {
             SealCounts::add(&self.shared.seal_counts.merges_beside, 1);
         }

@@ -1290,6 +1290,12 @@ pub(super) struct Maint {
     /// refusal, so none is planned again until its inputs change. Pruned
     /// of a set an input of which is no longer live.
     pub(super) merges_refused: Vec<Vec<String>>,
+    /// The system's refusal of the last merge's thread
+    /// (`start_compact`): nothing was started or marked, so the ranges
+    /// stay due for the next plan, and nobody is told, since the merge is
+    /// owed to nobody yet -- but a drain, whose round promised it
+    /// (`drain_rounds`).
+    pub(super) merge_unstarted: Option<std::io::Error>,
     /// The inputs a merge's own open refused as damaged, with the
     /// refusal's words (`InputDamage`): the failure is kept, the store's
     /// damage (`StoreChecks::keep`), and a merge planned over one of them

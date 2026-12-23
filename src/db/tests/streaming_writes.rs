@@ -145,6 +145,54 @@ fn a_writer_with_no_helper_keeps_its_own_row() {
     assert_eq!(blob.count(b"key-00002999").unwrap(), 1);
 }
 
+/// A writer whose helper's thread the system refuses goes on alone too:
+/// the write that asked for it answers `Ok`, the row the writer had hashed
+/// stays its own, and the file's checksums hold.
+#[test]
+fn a_writer_whose_helpers_thread_is_refused_goes_on_alone() {
+    let dir = fresh("no-helper-thread");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.refuse_thread(true);
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: 16384,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    for i in 0..3000u32 {
+        let key = format!("key-{i:08}");
+        w.begin(key.as_bytes()).unwrap();
+        w.value(format!("value-{i:0100}").as_bytes());
+        w.end_with(false).unwrap();
+    }
+    assert_eq!(fault.refused(), 1, "the helper's thread was asked for once");
+    assert!(w.out.helper.is_none(), "no helper runs");
+    assert!(w.out.own_on, "the writer hashes its own row still");
+    // From the section's first whole piece, with none missing for the
+    // pieces hashed before the thread was refused.
+    let piece = 1u64 << flatindex::PIECE_SHIFT;
+    assert_eq!(
+        w.out.own_from + w.out.own_row.len() as u64 * piece,
+        w.out.own_at / piece * piece,
+        "the row holds every whole piece so far"
+    );
+    assert!(w.out.own_row.len() >= 8, "and there were some to hold");
+    w.finish(1).unwrap();
+    let blob = crate::blob::Blob::open_with(
+        crate::bytes::MmapBytes::open_store(&path).unwrap(),
+        crate::blob::BlobOptions {
+            verify_index: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(blob.count(b"key-00000000").unwrap(), 1);
+    assert_eq!(blob.count(b"key-00002999").unwrap(), 1);
+}
+
 /// The row the helper hashes as the pieces land is the row a re-read
 /// of the finished section gives: a segment written with the helper
 /// verifies, and is byte-identical past the superblock, whose
