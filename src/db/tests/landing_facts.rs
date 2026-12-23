@@ -92,9 +92,7 @@ fn the_writers_facts_are_the_walks() {
     );
     assert!(walked.bare, "the walk found the records with no value");
     // The ordered index's facts keep how many such records there are. A
-    // word without the count is read back as every key: a range is never
-    // taken to hold fewer deletes than it does (`dead_due`). And a count no
-    // writer writes is no facts.
+    // word no writer writes is no facts, and the records are read.
     let facts = piece_facts(
         handed.bloom.as_ref().unwrap(),
         Tombs { any: true, dels: 3 },
@@ -111,7 +109,7 @@ fn the_writers_facts_are_the_walks() {
     assert_eq!(facts[16..24], (3u64 | 3 << 2).to_le_bytes());
     assert_eq!(read(3 | 3 << 2), Some((true, 3)));
     assert_eq!(read(2 | 5000 << 2), Some((false, 5000)));
-    assert_eq!(read(3), Some((true, 5000)));
+    assert_eq!(read(3), None);
     assert_eq!(read(1), Some((true, 0)));
     assert_eq!(read(1 | 3 << 2), None);
     assert_eq!(read(3 | 5001 << 2), None);

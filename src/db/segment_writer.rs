@@ -4948,18 +4948,12 @@ fn tomb_word(t: Tombs) -> u64 {
 }
 
 /// `tomb_word` read back, for a piece of `keys` keys: none of a word no
-/// writer writes. A word that says there is a record with no value and not
-/// how many, as the writers before the count left it, is read as every key,
-/// so that a range is never taken to hold fewer deletes than it does
-/// (`dead_due`).
+/// writer writes, whose count is past the keys or at odds with the flag.
 fn tombs_of(word: u64, keys: usize) -> Option<Tombs> {
-    let (bare, n) = (word & 2 != 0, usize::try_from(word >> 2).ok()?);
-    if n > keys || (n > 0 && !bare) {
-        return None;
-    }
-    Some(Tombs {
+    let dels = usize::try_from(word >> 2).ok()?;
+    (dels <= keys && (dels > 0) == (word & 2 != 0)).then_some(Tombs {
         any: word & 1 != 0,
-        dels: if bare && n == 0 { keys } else { n },
+        dels,
     })
 }
 

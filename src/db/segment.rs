@@ -1154,8 +1154,7 @@ pub(super) struct Seg {
     /// the merge paths (`State::segs_bare`).
     pub(super) bare: bool,
     /// How many records here hold no value: what makes a range due by its
-    /// deletes (`dead_due`). Every key, for a piece whose stored facts say
-    /// that there is one and not how many (`tombs_of`).
+    /// deletes (`dead_due`).
     pub(super) dels: usize,
     /// The key and value bytes the segment holds, as its writer recorded
     /// them; for a segment that recorded none, two thirds of its file,

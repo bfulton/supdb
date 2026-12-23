@@ -883,7 +883,7 @@ Facts are present only when the store checks sections at first read.
 |---|---|---|---|---|
 | 0 | 8 | u64 | `sig` | 2 (`BLOOM_SIG`) |
 | 8 | 8 | u64 | `blocks` | `max(1, ⌈10·n / 512⌉)` |
-| 16 | 8 | u64 | `flags` | Bit 0: a tombstone. Bit 1: a record with no value. Bits 2 and up: how many have none, or 0 for a count not kept. A count past the keys, or without bit 1, is refused, and so is any count by a release that keeps none, which reads the records instead. |
+| 16 | 8 | u64 | `flags` | Bit 0: a tombstone. Bit 1: a record with no value. Bits 2 and up: how many have none. A count past the keys, or not 0 without bit 1 or 0 with it, is refused: the records are read. |
 | 24 | 8 | u64 | `row` | The segment's row CRC, zero-extended |
 | 32 | 64·`blocks` | | Bloom blocks | Each block is 8 `u64` words |
 | end | 4 | u32 | `crc` | CRC-32C of the facts' preceding bytes |
