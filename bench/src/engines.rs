@@ -15005,6 +15005,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An arm has no room where any rung's store has none, and it is named;
+    /// one that takes its memory as it goes is never refused for it.
+    #[test]
+    fn an_arm_has_room_for_every_rung_or_none() {
+        let (quarter, five) = (Some(256 << 20), Some(1280 << 20));
+        let rungs = [3_000_000, 10_000_000];
+        assert_eq!(no_room("faster", &rungs, five), None);
+        assert_eq!(no_room("faster", &rungs, None), None);
+        assert_eq!(no_room("supdb", &rungs, quarter), None);
+        let why = no_room("faster", &rungs, quarter).unwrap();
+        assert!(why.starts_with("at 3000000 keys a bound of"), "{why}");
+        let last = no_room("faster", &[1_000, 100_000_000], five).unwrap();
+        assert!(last.starts_with("at 100000000 keys"), "{last}");
+    }
+
     /// Each arm that forces a layout is the default but for the options that
     /// name the layout, read off the options the engine is opened with, so
     /// that a line of `moves` prices the layout and not a cache or a budget
