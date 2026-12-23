@@ -2501,7 +2501,8 @@ impl<B: Bytes> Blob<B> {
         // What is fetched: the chunks the run spans when the block is plain
         // and carries per-chunk checksums, else the block. The plan in
         // `plan_exts` names the same bytes, which is what keeps a plan
-        // exactly what the read after it touches.
+        // exactly what the read after it touches, where the thread does not
+        // hold them already (`fetch`).
         let (c0, c1) = chunk_span(&loc, &e);
         let mut fetched = None;
         let out = (|| -> Result<R> {
