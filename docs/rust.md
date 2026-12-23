@@ -231,7 +231,9 @@ partitions' size, before that.
 The files take more room than the live data: values written over stay until
 their range is merged, and a merge's outputs stand beside its inputs until it
 lands. [Space](design.md#amplification) lists what is kept. A snapshot that is
-held keeps every file retired since it was taken.
+held keeps every file retired since it was taken. A delete frees nothing while it
+stands among the unsealed writes, where `settle` leaves it: after the last
+deletes, `flush` gives their space back.
 
 Of the filesystem it is on and of the kernel, a store asks:
 

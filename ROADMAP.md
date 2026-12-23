@@ -217,6 +217,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A larger-than-memory B-tree in the roster.** LMDB is the only B-tree here,
   and it reads through a mapping. Done when one with a buffer pool of its own,
   such as WiredTiger, is a bounded comparator, or the owner turns it down.
+- **F2 as an arm under a memory limit.** [F2](https://arxiv.org/abs/2305.01516)
+  is FASTER's successor for skewed data several times the size of memory: a log
+  of the records being written and a second of the rest, each under an index of
+  its own, with a read cache before the first. Its code is `core/f2.h` at the
+  commit `bench/vendor/faster/PIN` names, and has not been compiled here. Done
+  when an arm runs it in the bounded roster, or a pairing says why not.
 - **The shuffled load's bytes, written and kept.** The suite counts the bytes
   the shuffled load writes (`load-shuffled device_bytes_per_byte`) and no
   committed row holds them; [`docs/design.md`](docs/design.md) gives a model

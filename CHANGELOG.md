@@ -50,8 +50,11 @@ the open, and refuses a newer one by its version.
   first key. `sync` and `mark` refuse one after a write that failed inside a
   marked batch, where the call made again answered `Ok` over a batch written
   twice.
-- `SyncPolicy::EveryN(0)` is refused at the create and the open. 0.1.0 took it
-  as `EveryN(1)`.
+- `Db::create` and `Db::open` refuse an option out of its bounds, by its name and
+  with `ErrorKind::Unsupported`, before they touch the store. 0.1.0 took
+  `inline_bytes` over 1,073,741,823, `partition_bytes` under 1 KiB,
+  `segment.block_size` over 1 GiB, `segment.write_piece` under 4 KiB or over
+  64 MiB, and `SyncPolicy::EveryN(0)`, which it read as `EveryN(1)`.
 - `Db::create` and `Db::open` remove nothing they did not make: a directory
   that is not a store is refused and left as found.
 - A `put` of a key above every key in the store is written as an append is,
