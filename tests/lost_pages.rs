@@ -101,9 +101,24 @@ fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64
     };
     common::wait_for("a pass before the seal", || passes.load(SeqCst) > 0);
     let held = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    s.after_sync({
+        let failed = failed.clone();
+        Arc::new(move |w: &str, p: &Path, a: Option<i32>, _| {
+            if w == "fsync" && a_segment(p) && a.is_some() {
+                failed.store(true, SeqCst);
+            }
+        })
+    });
     s.before_sync({
         let (passes, held) = (passes.clone(), held.clone());
         Arc::new(move |w: &str, p: &Path| {
+            // The writer's sync of a run's records, beside the close: made
+            // between the close's last write and its fsync, it would cover
+            // the file whole and leave that fsync nothing to lose.
+            if w == "fdatasync" && a_segment(p) {
+                common::wait_for("the segment's fsync", || failed.load(SeqCst));
+            }
             if w == "fsync" && a_segment(p) {
                 let from = passes.load(SeqCst);
                 common::wait_for("the reader's passes", || {
