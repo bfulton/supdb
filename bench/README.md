@@ -12,10 +12,11 @@ error bars and the machine class are computed when the series is read.
 ## Running it
 
 ```sh
+cargo supdev setup                               # from the repository's root: what the build needs, FASTER's sources among it
 cd bench
-cargo build --release
+cargo build --release                            # takes 4.5 GB of disk
 ./target/release/bench run --scale quick        # tens of minutes
-./target/release/bench run --scale full         # hours, on a quiet machine
+./target/release/bench run --scale full --top 1000000  # hours, on a quiet machine
 sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux (DESIGN.md, The bounded scale)
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
@@ -25,13 +26,17 @@ sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB b
 ./target/release/bench cells --encrypted ROW     # a row of the encrypted roster
 ./target/release/bench readme --print ../README.md  # the README's results, from the rows it names
 ./target/release/bench machine                  # the host as a row records it
-python3 scripts/charts.py ROW OUT                # a printable set of one row's durable and buffered arms
+python3 scripts/charts.py ROW OUT                # a printable set of one row's durable and buffered arms; needs Python's matplotlib
 sh scripts/pair.sh A B SIZE [ab options]          # two arms paired, a sitting in each order
 sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same in memory, for counts only; never a row
 ```
 
 `quick` tops its ladder at 300 000 keys. `full` sizes its ladder to the
-machine, up to a store of 1.5× its memory, unless `--top` stops it lower: no banked full row is past three million keys, which is in memory. A
+machine, up to a store of 1.5× its memory, unless `--top` stops it lower: on
+16 GB that is hundreds of millions of keys and weeks. No banked full row is
+past three million keys, which is in memory. A run says what it asks before
+it starts: its largest store, the disk it needs beside what is free, and
+about how long its timed passes take. A
 row lands at
 `runs/<scale>/<utc>-<sha7>.json`; commit the ones worth keeping. A run
 writes what it measures to `runs/inflight/` as it goes and composes its

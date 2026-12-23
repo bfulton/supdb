@@ -1450,6 +1450,7 @@ fn cmd_run(a: Args) -> i32 {
             .map(|(a, why)| format!("; {a} left out: {why}"))
             .collect::<String>()
     );
+    eprintln!("bench run: {}", run::asks(&plan, &root));
     // The first engine's library, which the run opens and does not link:
     // what it was built from and by, before anything is measured.
     if plan
