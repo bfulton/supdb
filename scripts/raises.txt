@@ -8,7 +8,8 @@
 #   to      its number in the tree
 #   reason
 # A line passes only where it matches what the check observed, all four
-# columns. A line the base already has is spent: printed, never matched,
+# columns, or where the lines of its key new since the base run from one to
+# the next over what it observed. A line the base already has is spent: printed, never matched,
 # and removed by any later change at will. A line for a list the base does
 # not have yet holds nothing, as its list holds nothing: printed as not
 # held yet, and spent with the first base that has it.

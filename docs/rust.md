@@ -5,7 +5,7 @@
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-The engine runs on little-endian Unix. Choosing a layout at run time and
+It needs Rust 1.95 or later. The engine runs on little-endian Unix. Choosing a layout at run time and
 encrypting a live store need Linux, and `wasm32-unknown-unknown` gets the
 reader alone.
 
@@ -30,6 +30,7 @@ db.rollback()?;                      // drop what is staged
 
 let mut tx = db.begin();             // atomic: all of it or none of it
 tx.append(b"user:42", b"logged out");
+tx.put(b"user:43", b"logged in");
 tx.delete(b"config");
 tx.commit()?;                        // or tx.abort()
 
@@ -244,6 +245,12 @@ w.finish(1)?;
 let seg = Blob::open(unsafe { MmapBytes::open(path) }?)?;
 seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
 ```
+
+Nobody uses the file before `finish` has answered `Ok`. A key a call refuses
+(`ErrorKind::Refused`: out of order, a duplicate, too long) is not in the file,
+and the writer goes on to the next. After any other error `finish` answers `Ok`
+only over a file with nothing missing; where it does not, make the segment again
+from the input.
 
 `finish` syncs the file's bytes. The directory entry is the caller's to make
 durable, by an fsync of the directory.

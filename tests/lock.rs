@@ -487,7 +487,8 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
         let _ = go_r.read(&mut [0u8]);
         let refused = |e: supdb::Error| e.to_string().contains("forked from");
         let put = put(&mut w, 2000..6000, 2).is_err_and(refused);
-        let end = w.finish(1).is_err_and(refused);
+        // Of the call before it, which failed part way.
+        let end = w.finish(1).is_err();
         // SAFETY: ends the child.
         unsafe { libc::_exit(i32::from(!put) + 2 * i32::from(!end)) };
     }

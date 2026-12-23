@@ -3,20 +3,19 @@ name: cost
 # What a store in the clear pays an operation, counted by function under
 # callgrind against a base (scripts/check.sh cost: scripts/cost.sh, after
 # the count has been shown red on a known-red input and green on the tree
-# against itself, scripts/cost-red.sh). Run by hand: it builds the suite's
-# probes three times and runs them under valgrind, most of an hour, and a
-# branch that has grown apart from the line it is counted against reads red
-# by function on what the compiler moved as well as on work a change added,
-# so its verdict is one a person reads (ROADMAP.md, a verdict from the
-# count). Instruction counts are the same on any runner, so a hosted one
-# serves. The base left empty is the merge-base of the run's head and main
-# (scripts/base.sh).
+# against itself, scripts/cost-red.sh). main.yml calls it after every merge,
+# where the base is the last commit main passed at and red turns main red,
+# and it is run by hand on a branch: it builds the suite's probes three times
+# and runs them under valgrind, most of an hour. Instruction counts are the
+# same on any runner, so a hosted one serves. The base left empty is the
+# merge-base of the run's head and main on a branch (scripts/base.sh), and
+# main's last green commit on main (scripts/main-green.sh).
 
 on:
   workflow_dispatch:
     inputs:
       base:
-        description: 'The commit the count is against (empty: the merge-base with main)'
+        description: 'The commit the count is against (empty: the merge-base with main, and on main its last green commit)'
         required: false
         default: ''
   workflow_call:
@@ -56,8 +55,8 @@ jobs:
       # No cache of the suite's build: the count and its red input build in
       # the count's own target at a fixed path (scripts/cost.sh), so a
       # restored bench/target is read by nothing.
-      # The base the person named, or none, which scripts/base.sh reads as
-      # the merge-base with main.
+      # The base named, or main's last green commit on main, or none, which
+      # scripts/base.sh reads as the merge-base with main.
       - name: The base
         env:
           GH_TOKEN: ${{ github.token }}

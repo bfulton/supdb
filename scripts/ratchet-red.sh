@@ -28,7 +28,12 @@
 #    whose registry cannot be read and a base that is no commit are red; a list new since the base
 #    is green and says so, and so is a raise declared for such a list,
 #    which is red against a base that has the list; a declaration at the
-#    base is spent, and green with the raise kept or the line removed.
+#    base is spent, and green with the raise kept or the line removed. Two
+#    raises of one key since the base are green where each is declared from
+#    where the last ended, in one change or in two, and red with one missing,
+#    one too far, a gap, or a third over both; and, where the parent has
+#    them, green with the count lowered since, and red past the last or with
+#    one from past what the others reach.
 # G. the group: `sh scripts/check.sh lists` exits non-zero where this script
 #    fails, and runs no check after it, and where scripts/ratchet.sh fails;
 #    and `sh scripts/check.sh cost` takes its base from COST_BASE before the
@@ -426,6 +431,50 @@ bump "$CP" 5 1
 expect l_raised_again 1 check "$c3"
 at "$c3"; bump "$CP" 5 1; decl $cpl "$ckey" "$ctotal" "$craise" "raised again"
 expect l_raised_again_declared 0 check "$c3"
+
+# Two changes since the base, each held against the one before it.
+s1=$((craise + 1))
+at "$c2"; bump "$CP" 5 1; decl $cpl "$ckey" "$craise" "$s1" "a second raise"
+expect l_two_in_one_change 0 check "$c1"
+commit "$L" "c6: raised again, declared"
+c6=$(git -C "$L" rev-parse HEAD)
+expect l_two_raises 0 check "$c1"
+has l_two_raises "ratchet: raise let through: $cpl $ckey $craise -> $s1: a second raise"
+expect l_two_raises_tip 0 check "$c2"
+git -C "$L" -c user.name=r -c user.email=r@r commit -q --allow-empty -m c7
+expect l_two_raises_later 0 check "$c1"
+# One of the two wrong, missing, or beside one that reaches past them.
+at "$c1"; bump "$CP" 5 2; decl $cpl "$ckey" "$ctotal" "$craise" "one"; decl $cpl "$ckey" "$craise" "$((s1 + 1))" "too far"
+expect l_two_raises_far 1 check "$c1"
+at "$c1"; bump "$CP" 5 2; decl $cpl "$ckey" "$ctotal" "$craise" "one alone"
+expect l_two_raises_missing 1 check "$c1"
+at "$c1"; bump "$CP" 5 2; decl $cpl "$ckey" "$ctotal" "$craise" "one"
+decl $cpl "$ckey" "$craise" "$s1" "two"; decl $cpl "$ckey" "$ctotal" "$s1" "both"
+expect l_two_raises_over 1 check "$c1"
+at "$c1"; bump "$CP" 5 3; decl $cpl "$ckey" "$ctotal" "$craise" "one"; decl $cpl "$ckey" "$s1" "$((s1 + 1))" "a gap"
+expect l_two_raises_gap 1 check "$c1"
+# Merged and then lowered: part of the way, all of it, and raised again from
+# there; each of the changes is green against the one before it.
+at "$c6"; bump "$CP" 5 -1; commit "$L" "c8: lowered by one"
+expect l_lowered_since 0 check "$c1"
+bump "$CP" 5 -1; commit "$L" "c9: lowered to the base's"
+expect l_lowered_whole_since 0 check "$c1"
+bump "$CP" 5 1; decl $cpl "$ckey" "$ctotal" "$craise" "raised once more"
+expect l_raised_after 0 check "$(git -C "$L" rev-parse HEAD)"
+commit "$L" "c10: raised once more"
+expect l_raised_after_since 0 check "$c1"
+# The later raises from under what the first reached.
+at "$c1"; bump "$CP" 5 3; decl $cpl "$ckey" "$ctotal" "$((ctotal + 3))" "three at once"; commit "$L" "c13"
+bump "$CP" 5 1; decl $cpl "$ckey" "$((ctotal + 3))" "$((ctotal + 4))" "one more"; commit "$L" "c14"
+bump "$CP" 5 -3; commit "$L" "c15: lowered"
+bump "$CP" 5 1; decl $cpl "$ckey" "$craise" "$s1" "from there"; commit "$L" "c16"
+expect l_raised_from_under 0 check "$c1"
+# A count past every line stays red, and so does a line that starts past
+# what the others reach.
+at "$c6"; bump "$CP" 5 1; commit "$L" "c11: undeclared"
+expect l_past_the_lines 1 check "$c1"
+at "$c6"; decl $cpl "$ckey" "$((s1 + 3))" "$((s1 + 4))" "from nowhere"; commit "$L" "c12"
+expect l_from_nowhere 1 check "$c1"
 
 }
 

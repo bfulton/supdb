@@ -4806,8 +4806,12 @@ impl LogCipher {
         // operation after it is (`Pager::check`), so nothing a caller gives
         // it is acknowledged over it.
         self.pager.check()?;
-        let len = u32::try_from(plain.len())
-            .map_err(|_| refused("a commit too large for one log record"))?;
+        let len = u32::try_from(plain.len()).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "a commit too large for one log record",
+            )
+        })?;
         let nonce = self.nonces.take()?;
         out.clear();
         out.reserve(RECORD_HEAD + plain.len() + TAG);
@@ -9776,20 +9780,23 @@ mod sync_marks {
         );
     }
 
+    /// Over a plain file whose filesystem syncs none, which Linux's `/proc`
+    /// holds.
+    #[cfg(target_os = "linux")]
     #[test]
     fn every_sync_answers_its_failure_marked() {
-        let null = Path::new("/dev/null");
-        let f = open(null).unwrap();
+        let none = Path::new("/proc/self/comm");
+        let f = open(none).unwrap();
         marked(f.sync_data(), "File::sync_data");
-        marked(f.sync_data_at(null), "File::sync_data_at");
+        marked(f.sync_data_at(none), "File::sync_data_at");
         marked(f.sync_all(), "File::sync_all");
         marked(f.plain().sync_data(), "Plain::sync_data");
-        marked(f.plain().sync_data_at(null, 0), "Plain::sync_data_at");
-        marked(sync_slot(&f, null, None), "sync_slot");
-        marked(sync_file(null), "sync_file");
-        marked(sync_dir(null), "sync_dir");
-        marked(watch(null).unwrap().sync_data(), "Watch::sync_data");
-        marked(hold_dir(null).unwrap().sync(), "HeldDir::sync");
+        marked(f.plain().sync_data_at(none, 0), "Plain::sync_data_at");
+        marked(sync_slot(&f, none, None), "sync_slot");
+        marked(sync_file(none), "sync_file");
+        marked(sync_dir(none), "sync_dir");
+        marked(watch(none).unwrap().sync_data(), "Watch::sync_data");
+        marked(hold_dir(none).unwrap().sync(), "HeldDir::sync");
     }
 
     #[test]

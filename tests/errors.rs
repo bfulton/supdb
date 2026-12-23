@@ -249,12 +249,99 @@ fn each_kind_is_answered_where_its_failure_is_made() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A transaction refused for a size leaves nothing staged, as any commit
+/// that fails: what the writer staged before `begin` is dropped with it,
+/// out of a run of ordered ingest as out of the hashed table, and neither
+/// the next commit nor a reopen finds it.
+#[test]
+fn a_transaction_refused_for_a_size_drops_what_was_staged_before_it() {
+    for direct_ingest in [true, false] {
+        let dir = scratch(&format!("txn-size-{direct_ingest}"));
+        let opts = Options {
+            direct_ingest,
+            ..plain()
+        };
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        db.append(b"a", b"0");
+        db.commit().unwrap();
+        for staged in [false, true] {
+            if staged {
+                db.append(b"k", b"1");
+                assert_eq!(db.runs_unsynced().0.is_some(), direct_ingest);
+            }
+            let mut tx = db.begin();
+            tx.append(b"small", b"v");
+            tx.append(&vec![7u8; supdb::MAX_KEY_LEN + 1], b"v");
+            let e = tx.commit().expect_err("a key past the longest");
+            assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+            db.commit().unwrap();
+            assert_eq!(db.count(b"k").unwrap(), 0, "{direct_ingest}, {staged}");
+            assert_eq!(db.count(b"small").unwrap(), 0);
+        }
+        db.append(b"k", b"2");
+        db.commit().unwrap();
+        assert_eq!(value(&db), b"2", "staged again, once");
+        drop(db);
+        let db = Db::open(&dir, opts).unwrap();
+        assert_eq!(value(&db), b"2");
+        assert_eq!(db.count(b"a").unwrap(), 1);
+        assert_eq!(db.count(b"small").unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// What `k` holds.
 fn value(db: &Db) -> Vec<u8> {
     let mut v = Vec::new();
     db.read_all(b"k", vf(&mut |b| v.extend_from_slice(b)))
         .unwrap();
     v
+}
+
+/// A mistake in a call to a `SegmentWriter` is `Refused`, by each of its
+/// calls: no byte of a file is wrong for it.
+#[test]
+fn a_misuse_of_a_segment_writer_is_not_damage() {
+    let dir = scratch("segment-misuse");
+    let _ = std::fs::create_dir_all(&dir);
+    let make = |inline: usize| {
+        let mut w =
+            supdb::SegmentWriter::create(&dir.join("s.sup"), &supdb::SegmentOptions::default())
+                .unwrap();
+        w.set_inline_max(inline);
+        w
+    };
+    let refused = |r: supdb::Result<()>, words: &str| {
+        let e = r.expect_err(words);
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains(words), "{words}: {e}");
+    };
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let mut w = make(256);
+    refused(w.mark(), "a writer not set to mark");
+    refused(w.end(), "end without begin");
+    refused(w.begin(&long), "longer than 65,535");
+    refused(w.put_one(&long, b"v"), "longer than 65,535");
+    w.begin(b"b").unwrap();
+    refused(w.begin(b"c"), "begin while a key is open");
+    refused(w.put_one(b"c", b"v"), "begin while a key is open");
+    refused(w.mark(), "mark while a key is open");
+    w.end().unwrap();
+    refused(w.begin(b"a"), "strictly increasing");
+    refused(w.put_one(b"b", b"v"), "strictly increasing");
+    w.begin(b"c").unwrap();
+    refused(w.finish(1), "a key still open");
+    refused(make(0).mark(), "records-first");
+    let sorted = supdb::SegmentWriter::write_sorted(
+        &dir.join("t.sup"),
+        &supdb::SegmentOptions::default(),
+        &supdb::SegmentWrite::default(),
+        1,
+        &[(&long, &[b"v"])],
+    );
+    refused(sorted.map(drop), "cannot be a segment");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A call the store does not take is `Refused` and a combination of options
