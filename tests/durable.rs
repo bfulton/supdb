@@ -20598,6 +20598,96 @@ fn a_thousand_rollbacks_between_two_commits_leave_a_table_standing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The bytes a store keeps for a reader pinned before they were replaced.
+fn kept_for_readers(db: &Db) -> u64 {
+    db.memory_census()
+        .into_iter()
+        .filter(|(k, _)| k.contains("retired") && !k.ends_with("_n"))
+        .map(|(_, v)| v)
+        .sum()
+}
+
+/// A snapshot held beside a writer that commits and rolls back keeps nothing
+/// the size of the live table: no table is made again for a batch dropped.
+#[test]
+fn a_snapshot_held_beside_rollbacks_keeps_no_table() {
+    let d = scratch("dur-contract-rollback-held");
+    let opts = Options {
+        seal_bytes: 256 << 20,
+        seal_max_pct: 0,
+        ..logged()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let live = 20 << 20;
+    for i in 0..live / 1000 {
+        db.append(format!("m-{:05}", i * 7 % 20_971).as_bytes(), &[b'v'; 1000]);
+    }
+    db.commit().unwrap();
+    let held = db.reader().unwrap();
+    held.snapshot();
+    let want = whole(&held);
+    let r = db.reader().unwrap();
+    let before = kept_for_readers(&db);
+    for i in 0..300u32 {
+        for j in 0..3 {
+            db.put(format!("m-{:05}", i + j * 700).as_bytes(), &[b'c'; 100]);
+        }
+        db.commit().unwrap();
+        for j in 0..3 {
+            db.put(format!("m-{:05}", i + j * 700).as_bytes(), &[b'x'; 100]);
+        }
+        db.rollback().unwrap();
+        let mut n = 0;
+        r.scan(b"m-00500", 20, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, 20);
+    }
+    let kept = kept_for_readers(&db) - before;
+    assert!(
+        kept < live as u64 / 2,
+        "{kept} bytes kept for one snapshot past 300 rollbacks"
+    );
+    assert_eq!(whole(&held), want, "the snapshot stands");
+    drop((held, r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Where what dropped batches left outweighs the table, one table is made
+/// again and no other while a reader keeps the one it replaced.
+#[test]
+fn a_snapshot_held_keeps_one_table_made_again_at_the_most() {
+    let d = scratch("dur-contract-rollback-one");
+    let mut db = Db::create(&d, base()).unwrap();
+    db.append(b"k-2", b"two");
+    db.append(b"k-1", b"one");
+    db.commit().unwrap();
+    let held = db.reader().unwrap();
+    held.snapshot();
+    let want = whole(&held);
+    let tries = |db: &mut Db| {
+        let from = db.seal_waits();
+        for i in 0..100u32 {
+            db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
+            db.rollback().unwrap();
+        }
+        assert_eq!(whole(db), want);
+        let now = db.seal_waits();
+        (
+            now.tables_remade - from.tables_remade,
+            now.remakes_put_off - from.remakes_put_off,
+        )
+    };
+    let (made, put_off) = tries(&mut db);
+    assert_eq!(made, 1, "while the snapshot is held");
+    assert!(put_off > 10, "each due after it put off: {put_off}");
+    assert_eq!(whole(&held), want);
+    drop(held);
+    let (made, put_off) = tries(&mut db);
+    assert!(made > 10, "once it is let go: {made}");
+    assert_eq!(put_off, 0);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What rollbacks leave in a table is bounded by what the table holds: a
 /// store that drops every batch makes its table again once in as many
 /// batches as wrote its size, and the greatest key a dropped batch raised

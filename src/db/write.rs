@@ -2313,7 +2313,8 @@ impl Db {
     /// place, the writer's forms dropped with the table they were of: for a
     /// batch that wrote over committed values where they lay, and where
     /// what dropped batches have left outweighs what the table holds
-    /// (`MemTable::outweighed`). An ordered run's table is cut to its last
+    /// (`MemTable::outweighed`) and no reader keeps the table the last such
+    /// copy replaced. An ordered run's table is cut to its last
     /// commit and closed, as a write the run cannot take closes it
     /// (`leave_direct`). Nothing where nothing is staged in the table.
     ///
@@ -2354,7 +2355,7 @@ impl Db {
             return Ok(());
         }
         let over = self.in_place_at == (self.state().lives, mem.marks.count());
-        if !over && !mem.outweighed(self.wkey.writing()) {
+        if !over && !(mem.outweighed(self.wkey.writing()) && self.remade_is_gone()) {
             // A log that cannot be given room leaves the table as it was,
             // for the copy, whose refusal is the answer.
             if let Ok(greatest) = mem.unlink_staged(self.wkey.writing()) {
@@ -2411,10 +2412,23 @@ impl Db {
         self.fs().snap_stale.borrow_mut().clear();
         self.drop_blocks_for(10);
         self.set_mem(std::sync::Arc::new(fresh));
+        self.remade_at = self.shared.readers.bump();
         self.mem_bytes = bytes;
         self.recount_max_key();
         self.note_dropped();
         Ok(())
+    }
+
+    /// Whether no reader keeps the live table the last dropped batch had
+    /// made again (`remade_at`), asked where another is due: a refusal is
+    /// counted (`SealWaits::remakes_put_off`).
+    fn remade_is_gone(&self) -> bool {
+        let at = self.remade_at;
+        if at == 0 || self.shared.readers.oldest_for(at) >= at {
+            return true;
+        }
+        SealCounts::add(&self.shared.seal_counts.remakes_put_off, 1);
+        false
     }
 
     /// The live table's committed writes made again in `fresh` from the
@@ -2618,10 +2632,19 @@ impl Db {
                 .truncate_entries(self.wkey.writing(), committed);
         }
         self.note_dropped();
+        // A run's keys rise, each above every key the store held, so its
+        // last committed one is the greatest there is.
+        let last = committed.checked_sub(1).map(|i| {
+            let mem = self.mem();
+            mem.key_of(mem.entry(i)).to_vec()
+        });
         if let Err(e) = self.close_direct_with_room() {
             return Err(self.keep_lost(e));
         }
-        self.recount_max_key();
+        match last {
+            Some(k) => self.max_key = k,
+            None => self.recount_max_key(),
+        }
         Ok(())
     }
 

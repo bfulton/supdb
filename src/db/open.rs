@@ -840,6 +840,7 @@ impl Db {
                 open_replayed: [0; 2],
                 puts_in_place: 0,
                 in_place_at: (u64::MAX, u64::MAX),
+                remade_at: 0,
                 undo: Undo {
                     on: undo_on,
                     ..Undo::default()
@@ -2843,6 +2844,7 @@ impl Db {
             open_replayed: [replay_log_bytes, mem_bytes as u64],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
+            remade_at: 0,
             undo: Undo {
                 on: undo_on,
                 ..Undo::default()

@@ -2135,6 +2135,10 @@ pub(super) struct SealCounts {
     /// The hashed live tables made again without the batch dropped
     /// (`Db::drop_staged`).
     pub(super) tables_remade: AtomicU64,
+    /// The batches dropped where they lay though the table was due to be
+    /// made again, a reader keeping the one the last such drop replaced
+    /// (`Db::remade_is_gone`).
+    pub(super) remakes_put_off: AtomicU64,
     /// Drains answered once their seal was readable, with its fsync and
     /// its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
@@ -2221,6 +2225,7 @@ impl SealCounts {
             room_seals: get(&self.room_seals),
             batches_dropped: get(&self.batches_dropped),
             tables_remade: get(&self.tables_remade),
+            remakes_put_off: get(&self.remakes_put_off),
             drains_early: get(&self.drains_early),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
@@ -2433,6 +2438,9 @@ pub struct SealWaits {
     /// Those of them that made the live table again without the batch,
     /// where the others took it out where it lay.
     pub tables_remade: u64,
+    /// The drops that would have made it again and did not, since a reader
+    /// kept the table the last of them had replaced.
+    pub remakes_put_off: u64,
     /// Drains answered once their seal was readable
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,

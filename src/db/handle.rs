@@ -1103,6 +1103,11 @@ pub struct Db {
     /// table at both holds a put no commit has covered over a value one
     /// had, which a rollback cannot give back (`Db::drop_staged`).
     pub(super) in_place_at: (u64, u64),
+    /// The epoch past the live table a dropped batch had made again last
+    /// (`Db::drop_staged`), zero for none: no other is made again while a
+    /// pin from before it stands, or a snapshot held beside a writer that
+    /// drops batches would keep a table for each.
+    pub(super) remade_at: u64,
     /// What the overwrites of the batch being staged wrote over, where the
     /// log builds no frames (`Undo`).
     pub(super) undo: Undo,
