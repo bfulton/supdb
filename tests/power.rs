@@ -2030,13 +2030,15 @@ fn every_slot_and_run_a_failed_sync_lost_is_not_taken_by_the_next_open() {
                             (of && at == nth + 1).then_some(libc::EIO)
                         }));
                         let ordered = runs || life == "promotion";
-                        let live = |db: &mut Db| -> supdb::Result<()> {
+                        let mut committed = 0;
+                        let mut live = |db: &mut Db| -> supdb::Result<()> {
                             for part in 0..2 {
                                 for j in 0..N / 2 {
                                     let j = if ordered { j } else { N / 2 - 1 - j };
                                     db.put(&key(part * N / 2 + j), &[7; 100]);
                                 }
                                 db.commit()?;
+                                committed += N / 2;
                                 db.flush()?;
                             }
                             db.settle()
@@ -2067,6 +2069,11 @@ fn every_slot_and_run_a_failed_sync_lost_is_not_taken_by_the_next_open() {
                                     .collect()
                             };
                             let answered = has(&db);
+                            // A slot's failed sync loses no commit: each is
+                            // in the log or in the segments besides.
+                            if file == "manifest" {
+                                assert!(answered.len() >= committed, "{tag}: every commit");
+                            }
                             db.sync().unwrap();
                             s.cut_now();
                             drop(db);
