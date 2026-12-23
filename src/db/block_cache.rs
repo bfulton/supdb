@@ -1280,6 +1280,10 @@ pub(super) struct BlockTable {
     pub(super) added: Vec<Vec<(u32, u32)>>,
     /// Blocks built or patched since the last publish.
     pub(super) dirty: Vec<bool>,
+    /// The blocks whose bytes a fill found damaged: no fill builds them
+    /// again while this table stands (`Reader::block_not_made`), and a
+    /// scan that walks one reads it and answers the damage.
+    pub(super) unbuildable: Vec<u32>,
     /// The layout (`State::layout`) and the blob this table was built
     /// over: carried to a later state's partition of the same layout, and
     /// rebased where the blob is another -- a merge's rewrite over the
@@ -1332,6 +1336,13 @@ impl Drop for TableCharge {
 }
 
 impl BlockTable {
+    /// Whether a fill found block `b` damaged. One test of an empty list
+    /// in every store with no damage.
+    #[inline]
+    pub(super) fn is_unbuildable(&self, b: usize) -> bool {
+        !self.unbuildable.is_empty() && self.unbuildable.contains(&(b as u32))
+    }
+
     /// PROTOTYPE: nothing above the partition anywhere in its range: no
     /// piece meets it, the snapshot's run over it is empty, and nothing
     /// was filed since. A scan then walks the partition's records as the
