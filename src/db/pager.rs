@@ -1577,6 +1577,14 @@ pub(crate) struct Paged {
     /// held.
     #[cfg(test)]
     pause: AtomicU8,
+    /// As `pause`, on a reader between its claim of an empty chunk and its
+    /// look at the unit.
+    #[cfg(test)]
+    pause_claim: AtomicU8,
+    /// As `pause`, on the evictor between a unit's pages going and its
+    /// chunks being said empty (`free`).
+    #[cfg(test)]
+    pause_sweep: AtomicU8,
     /// The memory file this is the one view of (`VIEWED`).
     #[cfg(debug_assertions)]
     viewed: Option<u64>,
@@ -1740,6 +1748,10 @@ impl Paged {
             given: AtomicU64::new(0),
             #[cfg(test)]
             pause: AtomicU8::new(0),
+            #[cfg(test)]
+            pause_claim: AtomicU8::new(0),
+            #[cfg(test)]
+            pause_sweep: AtomicU8::new(0),
             #[cfg(debug_assertions)]
             viewed,
         });
@@ -2041,6 +2053,8 @@ impl Paged {
                     {
                         continue;
                     }
+                    #[cfg(test)]
+                    stand_there(&self.pause_claim);
                     // A fill must not land in pages on their way out: the
                     // unit is taken back first, or waited for -- with the
                     // chunk put back before the wait, since the evictor
@@ -2078,15 +2092,7 @@ impl Paged {
     /// says its chunk is lent, until the test lets it go.
     #[cfg(test)]
     fn pause_after_rescue(&self) {
-        if self
-            .pause
-            .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            while self.pause.load(Ordering::SeqCst) == 2 {
-                std::thread::yield_now();
-            }
-        }
+        stand_there(&self.pause);
     }
 
     /// The unit lent from: true where it is `LIVE`, having been so or
@@ -2163,8 +2169,10 @@ impl Paged {
         }
         let lo = u * self.unit_chunks;
         let hi = (lo + self.unit_chunks).min(self.state.len());
-        // A reader that moved a chunk to `BUSY` and then found the unit
-        // going puts it back and waits; nothing fills here.
+        // The fills begun before the unit was going, waited out. A reader
+        // that moves a chunk to `BUSY` from here on finds the unit going,
+        // puts the chunk back and waits, or finds it lent from again and
+        // fills: the claim is its own, and `taken_back` leaves it.
         for s in &self.state[lo..hi] {
             while s.load(Ordering::SeqCst) == BUSY {
                 std::thread::yield_now();
@@ -2185,10 +2193,12 @@ impl Paged {
                 unsafe { libc::mprotect(self.base.add(a).cast(), b - a, libc::PROT_NONE) };
             }
         }
+        #[cfg(test)]
+        stand_there(&self.pause_sweep);
         let mut bytes = 0u64;
         let mut chunks = 0usize;
         for (i, s) in self.state[lo..hi].iter().enumerate() {
-            let was = s.swap(EMPTY, Ordering::SeqCst);
+            let was = taken_back(s);
             // Dying, as the mark left it: a chunk lent in a unit given
             // back is one a reader after the mark was reading.
             debug_assert!(
@@ -3913,6 +3923,39 @@ fn dying<const FENCED: bool>(s: &AtomicU8) -> bool {
     }
 }
 
+/// A chunk of a unit whose pages have gone (`Paged::free`) said to be
+/// empty, where the mark left it present: what it was. One a reader has
+/// claimed (`BUSY`) stays claimed. The reader puts it back itself where it
+/// finds the unit going, and fills it where it finds the unit lent from
+/// again; taken from it here, a second reader's claim stood beside its
+/// own, and one of the two wrote ciphertext over what the other had lent.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn taken_back(s: &AtomicU8) -> u8 {
+    let mut was = s.load(Ordering::SeqCst);
+    while !matches!(was, EMPTY | BUSY) {
+        match s.compare_exchange(was, EMPTY, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(now) => was = now,
+        }
+    }
+    was
+}
+
+/// A test's: the thread that comes here while `seam` is asked for (1)
+/// stands here (2) until the test lets it go (0).
+#[cfg(all(test, feature = "cipher"))]
+fn stand_there(seam: &AtomicU8) {
+    if seam
+        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        while seam.load(Ordering::SeqCst) == 2 {
+            std::thread::yield_now();
+        }
+    }
+}
+
 /// The cache's two store-buffering pairs (`pair_fence`) under the model
 /// checker (`sh scripts/check.sh loom`): each side the cache's own function
 /// over `loom`'s atomics (`PairWord`), explored across every
@@ -3991,6 +4034,7 @@ mod loom_models {
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 mod tests {
     use super::*;
+    use crate::bytes::wait_for;
     use crate::crypt::{EncryptOptions, NONCE};
     use std::io::Write;
 
@@ -5334,6 +5378,67 @@ mod tests {
         );
         assert_eq!(p.free(0), 0, "a unit with a chunk lent was given back");
         assert_eq!(read(&p, 0, 100).unwrap(), &bytes[..100]);
+        drop(h);
+        drop(p);
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reader's claim of an empty chunk stands through the end of a pass
+    /// that gives the chunk's unit back. The claim comes before the look at
+    /// the unit, so a reader may claim while the pages go and look once the
+    /// unit is lent from again. The pass ends in between, by hand: the
+    /// chunk is claimed still, so a second reader of it waits for the first
+    /// one's fill, and the chunk is decrypted once and counted once.
+    #[test]
+    fn a_claim_made_while_a_unit_goes_stands_when_it_has_gone() {
+        let dir = scratch("claim");
+        let bytes = plain(4 * 1024 * 1024, 9);
+        envelope(&dir.join("e"), &bytes, 23);
+        // The marks are the test's, as above.
+        let pager = Pager::new(1 << 40);
+        let p = sparse(&pager, &dir.join("e"), 23);
+        let h = pager.hold();
+        assert!(p.ensure(0, 100));
+        assert_eq!(p.state[1].load(Ordering::SeqCst), EMPTY);
+        wait_for("the unit marked", || p.mark(0) > 0);
+        let fills = pager.counts().fills;
+        p.pause_sweep.store(1, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let evictor = scope.spawn(|| p.free(0));
+            wait_for("the pages gone", || {
+                p.pause_sweep.load(Ordering::SeqCst) == 2
+            });
+            assert_eq!(p.unit[0].load(Ordering::SeqCst), FREEING);
+            p.pause_claim.store(1, Ordering::SeqCst);
+            let read_one = || {
+                let _h = pager.hold();
+                read(&p, CHUNK as u64, 100)
+            };
+            let first = scope.spawn(read_one);
+            wait_for("the reader's claim", || {
+                p.pause_claim.load(Ordering::SeqCst) == 2
+            });
+            assert_eq!(p.state[1].load(Ordering::SeqCst), BUSY);
+            p.pause_sweep.store(0, Ordering::SeqCst);
+            let given = evictor.join().unwrap();
+            let (unit, claimed) = (
+                p.unit[0].load(Ordering::SeqCst),
+                p.state[1].load(Ordering::SeqCst),
+            );
+            let second = scope.spawn(read_one);
+            // Let go before anything is asserted, so that a failure ends.
+            p.pause_claim.store(0, Ordering::SeqCst);
+            let (first, second) = (first.join().unwrap(), second.join().unwrap());
+            assert_eq!(given, CHUNK as u64, "the one chunk that was present");
+            assert_eq!(unit, LIVE);
+            assert_eq!(claimed, BUSY, "the pass took a reader's claim from it");
+            assert_eq!(first.as_deref(), Some(&bytes[CHUNK..CHUNK + 100]));
+            assert_eq!(second, first);
+        });
+        assert_eq!(pager.counts().fills, fills + 1, "one chunk, one fill");
+        assert_eq!(p.present_chunks(), 1);
+        assert_eq!(pager.held(), CHUNK as u64);
         drop(h);
         drop(p);
         pager.stop();
