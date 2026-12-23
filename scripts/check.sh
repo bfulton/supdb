@@ -631,6 +631,18 @@ for g in $groups; do
       say "lint: supdev/"
       cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
         --target-dir target/supdev -- -D warnings
+      # A target the engine does not run on is refused by its words, asked
+      # of this host's compiler with the target's own cfg set.
+      say "lint: the targets refused"
+      mkdir -p target
+      for t in 'target_endian="big"' 'target_pointer_width="32"'; do
+        rustc --edition 2021 --crate-type lib --emit metadata -o target/refused.rmeta \
+          -A explicit_builtin_cfgs_in_flags --cfg "$t" src/lib.rs 2>&1 |
+          grep -q "^error: supdb's engine runs on" || {
+          echo "lint: a build for $t is not refused" >&2
+          exit 1
+        }
+      done
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint

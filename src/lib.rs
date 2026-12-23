@@ -48,8 +48,8 @@
 //!
 //! ## Platforms and features
 //!
-//! The engine runs on little-endian Unix. Picking a layout at run time and
-//! encrypting a live store need Linux. The reader alone also builds for
+//! The engine runs on little-endian 64-bit Unix. Picking a layout at run time
+//! and encrypting a live store need Linux. The reader alone also builds for
 //! `wasm32-unknown-unknown`. The `cipher` feature adds a live store under a
 //! cipher the caller supplies.
 //!
@@ -114,6 +114,17 @@ macro_rules! switch {
         read()
     }};
 }
+
+// A segment is written in the machine's order and read as little-endian, and
+// a memtable's addresses are of 64 bits: refused here, not at the first seal
+// or the first `put`.
+#[cfg(all(not(target_family = "wasm"), target_endian = "big"))]
+compile_error!("supdb's engine runs on little-endian machines, and this target is big-endian");
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(target_pointer_width = "16", target_pointer_width = "32")
+))]
+compile_error!("supdb's engine runs on 64-bit machines, and this target is not one");
 
 // The format modules below came from the design artifact rather than being
 // written here; every one holds to -D warnings now, `block` and `flatindex`
