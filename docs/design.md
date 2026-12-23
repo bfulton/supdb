@@ -225,21 +225,21 @@ A commit appends its batch to the log as frames, ends it with a commit
 frame, and, where the policy syncs, makes one `fdatasync`. Each record takes
 the next sequence number in one count for the store's whole history, so a
 manifest says what it covers with one number. The same writes go to the
-**live table**, the active memtable, which is a hash table.
+**live table**, the active memtable, a hash table.
 
-The log is laid in 4,096-byte pages. Each page begins with a header that
-names the sequence a sync had made durable when the page was begun. That
+The log is laid in 4,096-byte pages. Each begins with a header naming
+the sequence a sync had made durable when the page was begun. That
 tells damage from a torn tail at open: a commit that a header names was
-durable, so losing it is damage and the open refuses, while the last commit
+durable, so losing it is damage and the open refuses; the last commit
 may have been torn by the crash and ends the log before it.
 
 When the live table reaches the **seal threshold**, the commit freezes it,
 starts a new one, and hands the **frozen table**, an immutable memtable, to
 a thread that flushes it. This is a **seal**. Its output is cut at the
 partitions' boundaries into one level-0 file for each partition its keys
-touch, called a **piece**. The new files are then installed in the published
+touch, called a **piece**. The new files are installed in the published
 version, a **landing**, in the order the seals were handed out and in two
-steps: readable, when readers see them and the frozen table is let go, and
+steps: readable, when readers see them and the frozen table goes, and
 durable, when their syncs have returned and a manifest names them. Commits
 go on while seals run. At most three frozen tables stand at once
 (`FROZEN_CAP`), and the writer waits when that list is full.
@@ -249,7 +249,7 @@ durable manifest covers every record in it, and is kept to be written over
 as a later one (`Options::recycle_wal`).
 
 A **run of ordered ingest** is the path for keys that arrive above the
-store's greatest key with an inline value. They are already in their final
+store's greatest key with an inline value. They are in their final
 order, so a commit appends them to a segment open for append and syncs that
 file, and the log is not written. The keys wait in an ordered table in
 memory for reads and scans. When the run closes, its file joins level 0 as
@@ -261,12 +261,11 @@ manifest comes to cover is never written to the log.
 
 ## Compaction and routing
 
-Compaction, called a **merge** here, is what routes a read. It rewrites
-level-0 pieces, and the partitions under them, into new partitions cut to a
-target size (`Options::partition_bytes`, 64 MiB). A partition's boundary is
-a **fence**, a short prefix of the first key above it. The published version
-holds the fences in one array, so finding the one partition a key can be in
-is a search of memory.
+Compaction, called a **merge** here, routes a read. It rewrites level-0 pieces,
+and the partitions under them, into new partitions cut to a target size
+(`Options::partition_bytes`, 64 MiB). A partition's boundary is a **fence**, a
+short prefix of the first key above it. The published version holds the fences
+in one array, so a key's partition is found in memory.
 
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
 lie over it, or deletes of a quarter of its keys. A merge takes due
@@ -277,8 +276,7 @@ or is due by its deletes. `flush` merges every range with a piece.
 Pieces may overlap, so a read considers each piece over its key, newest
 first. Each has a blocked Bloom filter held in memory, of 10 bits a key and
 4 probes in one 64-byte block, so a piece without the key usually costs one
-cache line. Partitions carry no filter: any structure that is consulted on
-every lookup and grows with the number of keys pays a miss of its own, and
+cache line. Partitions carry no filter: it would cost each lookup a miss, and
 the fences have already said which file to read.
 
 Where pieces lie wholly above their partition's last key, they become
@@ -286,11 +284,10 @@ partitions by rename. This is **promotion**. A piece holding a key whose
 last write is a delete is not promoted, since every record of a partition
 holds a value.
 
-A partition whose every key was deleted gives its range to a neighbour by
-rename, and small neighbours are merged into one (`Maint::join_ranges`): those
-whose files are under 128 KiB, or a 4096th of a store large enough for that to
-be more. So a flushed store has no empty partition beside another, and at most
-sixteen small ones between two that are larger.
+An emptied partition gives its range to a neighbour by rename, and small ones
+are merged (`Maint::join_ranges`): under 128 KiB, or a 4096th of a store past
+512 MiB. A flushed store has none empty beside another, and at most sixteen
+small between two larger.
 
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
 A read starts at the newest source with a tombstone for its key. A merge

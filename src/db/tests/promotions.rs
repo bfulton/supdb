@@ -624,7 +624,11 @@ fn a_partition_takes_a_former_name_that_still_stands() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(live(&db), [first], "the range and the name it had");
+    assert_eq!(
+        live(&db),
+        std::slice::from_ref(&first),
+        "the range and the name it had"
+    );
     assert_eq!(named(&d, false), live(&db));
     drop(db);
     let db = Db::open(&d, opts).unwrap();
