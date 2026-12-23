@@ -1474,6 +1474,19 @@ fn a_rewrap_that_failed_says_which_marker_stands() {
         ..common::options()
     };
     const WRITTEN: &str = "new marker was written and stands";
+    // A creation's marker replaces none, and its failure says nothing of one.
+    let d = std::fs::canonicalize(scratch("everysync-marker")).unwrap();
+    let s = cutfs::watch(&[&d]);
+    let root = d.clone();
+    s.fault(Box::new(move |w, p| {
+        (w == "fsync" && p == root && root.join("supdb.cipher").exists()).then_some(libc::EIO)
+    }));
+    let e = Db::create(&d, opts(1)).map(drop).unwrap_err();
+    assert!(s.faults() > 0, "premise: the marker's directory: {e}");
+    assert!(!e.to_string().contains("new marker"), "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{e}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
     for (of_dir, stands) in [(false, 1u8), (true, 2)] {
         let d = std::fs::canonicalize(scratch("everysync-rewrap")).unwrap();
         let mut db = Db::create(&d, opts(1)).unwrap();
