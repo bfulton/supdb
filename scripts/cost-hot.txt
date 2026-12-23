@@ -275,7 +275,8 @@ scan_at_probe::scans
 # The function is held as if its base had counted that much more, so it still
 # fails where it gains past it. Two lines on one function add up. A line the
 # base's list has as well is spent and allows nothing more: the gain is in the
-# base's count by then. Any later change may remove it. A line is written once
+# base's count by then. One on a function that takes the place of another of its
+# type is its growth past that one, not its whole count. Any later change may remove it. A line is written once
 # the gain has been chosen, with what it buys, never for one nobody asked for.
 # The sync of a run whose file is its log counts the commits it covered itself,
 # one instruction, so that a batch the run refused leaves the commits before it
