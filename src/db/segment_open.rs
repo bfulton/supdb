@@ -104,16 +104,33 @@ impl Seg {
     /// written unsynced -- is written back by the drop and goes at a later
     /// reclaim.
     pub(super) fn drop_raw_pages(&self, dir: &Path, ev: &zfile::ZEvents) {
+        self.drop_keys_again(dir);
+        self.drop_ord_again(dir);
+        zfile::ZEvents::add(&ev.raw_dropped, 1);
+    }
+
+    /// The raw file's half of `drop_raw_pages`, made again where the
+    /// background check has read the file through this mapping
+    /// (`Maint::key_check_return`).
+    pub(super) fn drop_keys_again(&self, dir: &Path) {
         self.blob.advise_dontneed();
+        if let Ok(f) = vault::open(dir.join(&self.name)) {
+            f.drop_all();
+        }
+    }
+
+    /// The ordered index's half of `drop_raw_pages`, made again where a
+    /// promotion's open has read the index through a mapping of its own: a
+    /// page a mapping holds is not the file's advice to take. Its pages
+    /// still dirty are owed to the second drop.
+    pub(super) fn drop_ord_again(&self, dir: &Path) {
         self.ord.advise_dontneed();
-        let names = [Some(self.name.clone()), Db::ord_name_for(&self.name)];
-        for name in names.into_iter().flatten() {
-            if let Ok(f) = vault::open(dir.join(&name)) {
+        if let Some(name) = Db::ord_name_for(&self.name) {
+            if let Ok(f) = vault::open(dir.join(name)) {
                 f.drop_all();
             }
         }
         self.z_drop_noted.store(true, AtomicOrdering::Release);
-        zfile::ZEvents::add(&ev.raw_dropped, 1);
     }
 
     /// The ordered index's drop made again (`Options::zpages_drop_again`),
@@ -1946,6 +1963,17 @@ mod taken_over_tests {
         })
         .unwrap();
         assert_eq!(serving(&db), (z, false, name.clone()), "returned");
+        #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+        {
+            let seg = at(&db, &first);
+            let file = seg.blob.0.source();
+            use crate::bytes::Bytes as _;
+            let mapped = file.mapped_share(0, file.len() as usize);
+            assert!(
+                mapped.is_some_and(|m| m < 0.5),
+                "raw pages the check read: {mapped:?}"
+            );
+        }
         at(&db, &first)
             .z_drop_noted
             .store(false, AtomicOrdering::Release);
@@ -1955,6 +1983,14 @@ mod taken_over_tests {
         let (now, _, closed) = serving(&db);
         assert_ne!(closed, name, "premise: closed under another name");
         assert_eq!(now, z, "the partition's form file through a promotion");
+        #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+        {
+            let mapped = at(&db, &first).ord.mapped_share();
+            assert!(
+                mapped.is_some_and(|m| m < 0.5),
+                "raw pages the open read: {mapped:?}"
+            );
+        }
         // The promotion's open read the ordered index, whose pages the
         // attach had dropped: the drop is owed again.
         db.with_maint(|m| {

@@ -3410,9 +3410,9 @@ impl Maint {
             // last one ends by the fences that have changed.
             seg.take_over(&segs[si]);
             // The open above read the ordered index whole, where the form
-            // file serving the partition had its pages dropped: owed again.
+            // file serving the partition had its pages dropped: dropped again.
             if seg.z.get().is_some() && z_drop_now(&self.opts, &self.shared) {
-                seg.z_drop_noted.store(true, AtomicOrdering::Release);
+                seg.drop_ord_again(&self.dir);
             }
             let seg = std::sync::Arc::new(seg);
             replaced.push((std::mem::replace(&mut segs[si], seg.clone()), seg));

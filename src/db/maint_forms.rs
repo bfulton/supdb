@@ -289,6 +289,11 @@ impl Maint {
         self.publish_segs(segs);
         for (old, new) in &returned {
             self.builds_follow(old, new);
+            // The check read the raw file whole, where the form file
+            // serving the partition had its pages dropped.
+            if new.z.get().is_some() && z_drop_now(&self.opts, &self.shared) {
+                new.drop_keys_again(&self.dir);
+            }
         }
         true
     }
