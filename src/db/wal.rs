@@ -2502,10 +2502,13 @@ impl Wal {
         }
     }
 
-    /// Under a cipher, the log's place where a table an open's replay filled
-    /// ends, at `seq`, a record of the log file `id`, which the open has
-    /// `synced` or not: the file's head, which every record ahead of holds a
-    /// sequence below. The slot that covers the
+    /// Under a cipher, the heads of the log files `ids`, as their headers say
+    /// them and each on the device where the open has `synced` it, noted for
+    /// the slots that come to need one of them (`vault::Vault::note_head`).
+    ///
+    /// With `seq`, a record of the one file given, its head is also the log's
+    /// place where a table an open's replay filled ends, at `seq`: every
+    /// record ahead of it holds a sequence below. The slot that covers the
     /// table and no more says it, and leaves the file standing, whose records
     /// end past it; the place the open began from may be in a file the slot
     /// retires. None for a file of v0.1.0's form, which is read whole and past
@@ -2513,28 +2516,54 @@ impl Wal {
     #[cfg(feature = "cipher")]
     #[cold]
     #[inline(never)]
-    pub(super) fn note_head(dir: &Path, id: u64, seq: u64, synced: bool) -> Result<()> {
+    pub(super) fn note_heads(
+        dir: &Path,
+        ids: &[u64],
+        synced: &[u64],
+        seq: Option<u64>,
+    ) -> Result<()> {
         let Some(v) = vault::under(dir) else {
             return Ok(());
         };
-        let mut head = Vec::new();
-        vault::open(Db::wal_path(dir, id))?
-            .take(WAL_SEALED_LEN as u64)
-            .read_to_end(&mut head)?;
-        if let Sealed::Open(enc, _) = Wal::sealed(&v, id, &head)? {
-            if let Some(link) = enc.link() {
-                let place = vault::Place {
-                    id,
-                    own: Some(link),
-                    at: wal_sealed_len(&enc) as u64,
-                    tag: link,
-                    exact: false,
-                    synced,
-                };
-                v.note_place(seq, place);
+        for &id in ids {
+            let mut head = Vec::new();
+            vault::open(Db::wal_path(dir, id))?
+                .take(WAL_SEALED_LEN as u64)
+                .read_to_end(&mut head)?;
+            let Sealed::Open(enc, _) = Wal::sealed(&v, id, &head)? else {
+                continue;
+            };
+            let at = wal_sealed_len(&enc) as u64;
+            if let Some(head) = enc.head(at, synced.contains(&id)) {
+                if let Some(seq) = seq {
+                    v.note_place(seq, head);
+                }
+                v.note_head(head);
             }
         }
         Ok(())
+    }
+
+    /// Under a cipher, this file's own head noted, where the store begins it
+    /// or an open goes on in it, and again once a sync has covered it.
+    #[inline]
+    pub(super) fn note_begun(&self) {
+        #[cfg(feature = "cipher")]
+        if self.enc.is_some() {
+            self.note_begun_sealed();
+        }
+    }
+
+    #[cfg(feature = "cipher")]
+    #[cold]
+    #[inline(never)]
+    fn note_begun_sealed(&self) {
+        let Some(enc) = self.enc.as_ref() else { return };
+        let head = enc.head(wal_sealed_len(enc) as u64, self.head_synced);
+        let v = self.path.parent().and_then(vault::under);
+        if let (Some(v), Some(head)) = (v, head) {
+            v.note_head(head);
+        }
     }
 
     /// The file synced, its held batches written first by the caller
@@ -2548,9 +2577,11 @@ impl Wal {
         );
         self.file.plain().sync_data_at(&self.path, self.written)?;
         self.synced = self.written;
+        // Said again to the slots that may come to say this file's head: a
+        // header lost past here is no power cut's (`Db::log_refusal`).
         #[cfg(feature = "cipher")]
-        {
-            self.head_synced = true;
+        if !std::mem::replace(&mut self.head_synced, true) {
+            self.note_begun();
         }
         // What a page begun from here names: every commit handed to this
         // file is on the device, and its only caller syncs every file
