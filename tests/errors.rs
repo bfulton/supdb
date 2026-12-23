@@ -249,6 +249,48 @@ fn each_kind_is_answered_where_its_failure_is_made() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A transaction refused for a size leaves nothing staged, as any commit
+/// that fails: what the writer staged before `begin` is dropped with it,
+/// out of a run of ordered ingest as out of the hashed table, and neither
+/// the next commit nor a reopen finds it.
+#[test]
+fn a_transaction_refused_for_a_size_drops_what_was_staged_before_it() {
+    for direct_ingest in [true, false] {
+        let dir = scratch(&format!("txn-size-{direct_ingest}"));
+        let opts = Options {
+            direct_ingest,
+            ..plain()
+        };
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        db.append(b"a", b"0");
+        db.commit().unwrap();
+        for staged in [false, true] {
+            if staged {
+                db.append(b"k", b"1");
+                assert_eq!(db.runs_unsynced().0.is_some(), direct_ingest);
+            }
+            let mut tx = db.begin();
+            tx.append(b"small", b"v");
+            tx.append(&vec![7u8; supdb::MAX_KEY_LEN + 1], b"v");
+            let e = tx.commit().expect_err("a key past the longest");
+            assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+            db.commit().unwrap();
+            assert_eq!(db.count(b"k").unwrap(), 0, "{direct_ingest}, {staged}");
+            assert_eq!(db.count(b"small").unwrap(), 0);
+        }
+        db.append(b"k", b"2");
+        db.commit().unwrap();
+        assert_eq!(value(&db), b"2", "staged again, once");
+        drop(db);
+        let db = Db::open(&dir, opts).unwrap();
+        assert_eq!(value(&db), b"2");
+        assert_eq!(db.count(b"a").unwrap(), 1);
+        assert_eq!(db.count(b"small").unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// What `k` holds.
 fn value(db: &Db) -> Vec<u8> {
     let mut v = Vec::new();

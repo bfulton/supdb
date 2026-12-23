@@ -1699,7 +1699,7 @@ impl Db {
         }
     }
 
-    /// Start a transaction: puts and deletes staged until `Txn::commit`
+    /// Start a transaction: appends, puts and deletes staged until `Txn::commit`
     /// applies them as one batch. It borrows the store mutably, so no other
     /// write can interleave with it and no read can observe it half-applied.
     pub fn begin(&mut self) -> Txn<'_> {

@@ -30,6 +30,7 @@ db.rollback()?;                      // drop what is staged
 
 let mut tx = db.begin();             // atomic: all of it or none of it
 tx.append(b"user:42", b"logged out");
+tx.put(b"user:43", b"logged in");
 tx.delete(b"config");
 tx.commit()?;                        // or tx.abort()
 
