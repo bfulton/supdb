@@ -235,8 +235,9 @@ pub enum MidLife {
     Recycles,
 }
 
-/// `lives` lives of a store under `SyncPolicy::Always`, each opened,
-/// committed to `each` times and left without a close: dropped, or killed
+/// `lives` lives of a store, each opened, committed to `each` times, every
+/// commit synced by its policy or by a `sync` after it, and left without a
+/// close: dropped, or killed
 /// (`kill`), its directory put back as it stood at the last commit. Then
 /// one bit is flipped in the middle of each commit's record in turn, the
 /// last commit's aside: each open is refused, since a page header names
@@ -249,7 +250,6 @@ pub fn lives_in_a_log(
     mid: MidLife,
 ) {
     use supdb::Db;
-    assert!(matches!(opts().sync, supdb::SyncPolicy::Always));
     assert!(kill || mid != MidLife::Rotates, "a drop lands the seal");
     let d = scratch(name);
     let copy = |d: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
@@ -281,8 +281,11 @@ pub fn lives_in_a_log(
             let (_, _, from) = db.wal_durable();
             db.put(format!("k{n:04}").as_bytes(), b"value");
             db.commit().unwrap();
+            if !matches!(opts().sync, supdb::SyncPolicy::Always) {
+                db.sync().unwrap();
+            }
             let (path, synced, to) = db.wal_durable();
-            assert_eq!(synced, to, "premise: synced at its commit");
+            assert_eq!(synced, to, "premise: every commit synced");
             at.push((path, (from + to) / 2));
             n += 1;
         };

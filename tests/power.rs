@@ -2993,7 +2993,7 @@ fn a_held_log_is_copied_with_no_step_that_loses_a_commit() {
 
 /// What a killed process left written and not synced is in the page cache
 /// dirty: the open has it written back and takes it from there, with no copy
-/// of the file and no sync the policy did not ask for.
+/// of the file, and syncs it once, as whatever it replays.
 #[test]
 fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
     for (form, o) in forms() {
@@ -3018,7 +3018,10 @@ fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
         let of = |what: &str, name: &str| did.iter().any(|t| t.contains(what) && t.contains(name));
         assert!(of("sync_file_range", "wal-"), "{form}: premise: {did:#?}");
         assert!(!of("", "held.tmp"), "{form}: {did:#?}");
-        assert!(!of("fdatasync", "wal-"), "{form}: {did:#?}");
+        let synced = did
+            .iter()
+            .filter(|t| t.contains("fdatasync") && t.contains("wal-"));
+        assert_eq!(synced.count(), 1, "{form}: {did:#?}");
         drop(db);
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
@@ -3938,9 +3941,7 @@ fn a_reopen_with_nothing_replayed_makes_no_fdatasync() {
 /// A history past a kill: `n` commits that no sync covers, the store
 /// killed as a process is (its page cache kept, its threads ended), the
 /// reopen, and `n` more commits with a sync every few. What the reopen
-/// replayed is promised once it returns: an open makes durable what stands
-/// before it first, and under a policy that promises a commit at a sync
-/// alone, the commits it replayed are promised there. `open_dir` is the
+/// replayed is promised once it returns, under every policy. `open_dir` is the
 /// flag a control's rule reads, set while the reopen runs, or after it.
 /// Where the life before the kill is settled (`SETTLED_KILL`), it seals
 /// only a group a later commit follows and settles before the kill: else
@@ -3978,9 +3979,8 @@ fn killed_history(
     open_dir.store(!after, std::sync::atomic::Ordering::SeqCst);
     let mut db = Db::open(d, opts.clone()).unwrap();
     open_dir.store(after, std::sync::atomic::Ordering::SeqCst);
-    // What a policy promises of the commits an open replayed: under
-    // `Always`, that they are durable once the open returns; under the
-    // others, what it promises of any commit, the next sync.
+    // The commits an open replayed are durable once it returns, whatever
+    // the policy; those after it are promised as the policy promises them.
     let always = matches!(opts.sync, SyncPolicy::Always);
     // What the reopen holds is what the kill left it: every commit, but
     // for a held log's, whose batches the process held unwritten are gone
@@ -3988,7 +3988,7 @@ fn killed_history(
     let held = c_of(&db, n);
     REPLAYED.with(|r| r.set(held));
     let mut done = held;
-    if always && !s.taken() {
+    if !s.taken() {
         acked = done;
     }
     for c in held..held + n {
@@ -4910,6 +4910,11 @@ fn reopened_history(
 /// it, cut, dropped and torn: every open after reads the `from` commits
 /// the store held and what a call promised since. The calls the cuts
 /// were taken before, each once.
+/// The asks an open makes of the page cache are no steps here: a cut before
+/// one leaves what a cut before the call after it leaves, and how many there
+/// are is the kernel's to say, by the pages it has written out, so that a
+/// call counted behind them was a step of one number in one life and of
+/// another in the next, and no cut came before it.
 #[cfg(feature = "cipher")]
 fn every_step_of_a_reopen(
     name: &str,
@@ -4921,6 +4926,9 @@ fn every_step_of_a_reopen(
 ) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
+    s.count_only(Box::new(|what, _| {
+        !matches!(what, "dropped" | "sync_file_range")
+    }));
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
@@ -5750,12 +5758,11 @@ fn kill_shapes(of: &[(&str, Options)]) -> Vec<(String, Options, bool)> {
         .collect()
 }
 
-/// What an open replayed is promised as the policy promises a commit. The
+/// What an open replayed is promised once it returns. The
 /// frames a killed process left are read back out of the page cache: under
 /// `SyncPolicy::Always`, where a handle reads as committed only what is
-/// durable, the open syncs each log file it replayed a frame of, and the
-/// directory, before it returns; under the others the first sync by policy
-/// does. With no run of ordered ingest to take -- the keys' order in the
+/// durable, and under the others alike, the open syncs each log file it
+/// replayed a frame of, and the directory, before it returns. With no run of ordered ingest to take -- the keys' order in the
 /// clear, and any store under a cipher, whose runs are memory files -- a
 /// power cut at every step of the reopen and of the commits after it
 /// leaves a store that holds what was promised: a store written under a
@@ -5799,10 +5806,10 @@ fn a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised() {
     );
 }
 
-/// The controls, each at the place the policy puts the sync: under
-/// `Always` the reopen's own syncs of the log taken as not made, and under
-/// a policy that syncs at a `sync` the log's syncs after the reopen, lose
-/// what was promised at a cut, in the clear and under a cipher.
+/// The controls, each at a place a sync is made: the reopen's own syncs of
+/// the log taken as not made, under every policy, and under one that syncs
+/// at a `sync` the log's syncs after the reopen, lose what was promised at
+/// a cut, in the clear and under a cipher.
 #[test]
 fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the_cut() {
     let shapes = kill_shapes(
@@ -5823,16 +5830,21 @@ fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the
                     ..opts.clone()
                 })
             });
-            SKIP_AFTER.with(|a| a.set(!always));
             SETTLED_KILL.with(|k| k.set(true));
-            let fails = every_step_past_a_kill(&name, opts, 12, Some(a_log_sync));
+            for after in [false, true] {
+                if after && always {
+                    continue;
+                }
+                SKIP_AFTER.with(|a| a.set(after));
+                let fails = every_step_past_a_kill(&name, opts.clone(), 12, Some(a_log_sync));
+                assert!(
+                    !fails.is_empty(),
+                    "{name}: the log's syncs taken out lost nothing, after the reopen: {after}"
+                );
+            }
             REOPEN_AS.with(|r| *r.borrow_mut() = None);
             SKIP_AFTER.with(|a| a.set(false));
             SETTLED_KILL.with(|k| k.set(false));
-            assert!(
-                !fails.is_empty(),
-                "{name}: the log's sync taken out lost nothing"
-            );
             println!("shape {name} held");
         },
     );
@@ -5877,17 +5889,14 @@ fn unmap_the_dead(d: &Path) -> usize {
         .count()
 }
 
-/// What an open syncs of the log, and what the first sync by policy after
-/// it does, counted at the libc call and read beside the open's own record
-/// (`Db::open_synced_files`). After a close, which left nothing to replay:
-/// nothing. After a kill that left commits in the log and nothing else for
-/// the open to act on: under `SyncPolicy::Always` each log file the open
-/// replayed a frame of and the directory, at the open; under a policy
-/// that promises a commit at a sync, nothing at the open, each replayed
-/// file and the directory once at the first `sync`, and nothing at the
-/// second.
+/// What an open syncs of the log, counted at the libc call and read beside
+/// the open's own record (`Db::open_synced_files`). After a close, which
+/// left nothing to replay: nothing. After a kill that left commits in the
+/// log and nothing else for the open to act on, under every policy: each
+/// log file the open replayed a frame of and the directory, and nothing at
+/// the first `sync` after it.
 #[test]
-fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_not() {
+fn an_open_syncs_what_it_replays_under_every_policy() {
     for (name, made) in [
         ("open-syncs-log", no_runs(every(u32::MAX))),
         ("open-syncs-held", no_runs(spilling(held()))),
@@ -5973,33 +5982,15 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
             );
             println!("{name}: after a kill, the open: {logs} of the log, {dirs} of the directory, {said} said");
             assert_eq!(logs, said, "{name}: after a kill, the open's record");
-            if always {
-                assert!(
-                    logs >= 1 && dirs == 1,
-                    "{name}: at the open: {logs}, {dirs}"
-                );
-                // And nothing is owed after it.
-                let from = s.trail().len();
-                db.sync().unwrap();
-                let owed = log_and_dir_syncs(&s.trail().split_off(from), &d);
-                assert_eq!(owed, (0, 0), "{name}: a sync after the open");
-            } else {
-                assert_eq!((logs, dirs), (0, 0), "{name}: at the open");
-                let sync = |db: &mut Db| {
-                    let from = s.trail().len();
-                    db.sync().unwrap();
-                    log_and_dir_syncs(&s.trail().split_off(from), &d)
-                };
-                let (logs, dirs) = sync(&mut db);
-                println!("{name}: the first sync: {logs} of the log, {dirs} of the directory");
-                assert!(
-                    logs >= 1 && dirs == 1,
-                    "{name}: the first sync: {logs}, {dirs}"
-                );
-                let (logs, dirs) = sync(&mut db);
-                println!("{name}: the second sync: {logs} of the log, {dirs} of the directory");
-                assert_eq!((logs, dirs), (0, 0), "{name}: the second sync");
-            }
+            assert!(
+                logs >= 1 && dirs == 1,
+                "{name}: at the open: {logs}, {dirs}"
+            );
+            // And nothing is owed after it.
+            let from = s.trail().len();
+            db.sync().unwrap();
+            let owed = log_and_dir_syncs(&s.trail().split_off(from), &d);
+            assert_eq!(owed, (0, 0), "{name}: a sync after the open");
             drop(db);
             drop(s);
             let _ = std::fs::remove_dir_all(&d);
@@ -6454,8 +6445,8 @@ fn a_commit_after_an_open_covers_the_name_of_a_log_file_that_held_nothing() {
     }
 }
 
-/// Under `SyncPolicy::Always`, a sync of what the open replayed that fails
-/// fails the open, in words that name what it could not make durable, and
+/// Under every policy, a sync of what the open replayed that fails fails
+/// the open, in words that name what it could not make durable, and
 /// leaves the directory as found: with nothing else for the open to do,
 /// and with a name for it to sweep, which it has not swept. The log's sync
 /// and the directory's, in the clear and under a cipher, over a store a
@@ -6480,7 +6471,15 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                 "the open could not make durable the directory that names the log",
             ),
         ] {
-            for planted in [false, true] {
+            let policies = [
+                SyncPolicy::Always,
+                SyncPolicy::EveryN(u32::MAX),
+                SyncPolicy::Explicit,
+            ];
+            for (planted, sync) in [false, true]
+                .into_iter()
+                .flat_map(|p| policies.map(|s| (p, s)))
+            {
                 let d = scratch(name);
                 let s = cutfs::watch(&[&d]);
                 let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -6514,12 +6513,12 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                     }
                     None
                 }));
-                let tag = format!("{name}, the {what}'s sync, planted: {planted}");
-                let always = Options {
-                    sync: SyncPolicy::Always,
+                let tag = format!("{name}, the {what}'s sync, planted: {planted}, {sync:?}");
+                let reopen = Options {
+                    sync,
                     ..opts.clone()
                 };
-                let e = match Db::open(&d, always) {
+                let e = match Db::open(&d, reopen) {
                     Ok(_) => panic!("{tag}: opened"),
                     Err(e) => e.to_string(),
                 };
@@ -8217,15 +8216,13 @@ fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool, records: usize)
 }
 
 /// `EveryN(n)` bounds a loss at n batches, and a process's death between
-/// two of the policy's syncs does not move the bound: the commits an open
-/// replays out of the page cache are counted with the ones written after
-/// it (`Db::unsynced`), so the n-th commit since the last sync syncs them
-/// all, whichever life each was written in, and a cut at any commit
-/// loses no more than the bound.
+/// two of the policy's syncs does not move the bound: an open syncs the
+/// commits it replays out of the page cache, so a cut at any commit loses
+/// only commits of the life it is in, and no more than the bound.
 ///
 /// Every history is cut after each of its commits. A run of ordered
 /// ingest is the other file a commit can be in: the open that finds one
-/// makes it durable, and the log before it first, and counts nothing.
+/// makes it durable, and the log before it first.
 /// The count is of commits and not of their records: a history whose
 /// commits hold three records each syncs where one of single records
 /// does, and no sooner.
@@ -8266,31 +8263,25 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
             );
             worst = worst.max(got.lost);
             if !ordered {
-                // The premise: an open after a death syncs no file of
-                // the log, so what it replayed is behind no sync but the
-                // policy's.
                 assert_eq!(
-                    got.open_log_syncs, 0,
-                    "{name}: premise: no open synced a file of the log"
+                    got.open_log_syncs,
+                    lives.len() - 1,
+                    "{name}: every open synced the one file of the log"
                 );
                 replaying_opens += lives.len() - 1;
                 // The count, kept here as the store keeps it: an open
-                // counts every commit its log holds, since it cannot
-                // tell which of them a sync of another life covered, and
-                // a commit that brings the count to n syncs and starts
-                // it again. The loss is the commits since the last such
-                // sync, and that sync reaches the file they are in.
-                let (mut count, mut done, mut unsynced) = (0, 0, 0);
+                // starts it again, and so does the commit that brings it
+                // to n. The loss is the commits since the last sync of
+                // either, and that sync reaches the file they are in.
+                let mut unsynced = 0;
                 let mut synced_last = false;
-                for (k, &c) in lives.iter().enumerate() {
-                    if k > 0 {
-                        count = done;
-                    }
+                for &c in &lives {
+                    unsynced = 0;
                     for _ in 0..c {
-                        (count, done, unsynced) = (count + 1, done + 1, unsynced + 1);
-                        synced_last = count >= n;
+                        unsynced += 1;
+                        synced_last = unsynced >= n;
                         if synced_last {
-                            (count, unsynced) = (0, 0);
+                            unsynced = 0;
                         }
                     }
                 }
@@ -8308,11 +8299,11 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
             }
         }
         // Nothing synced sooner than the policy says: a cut before the
-        // n-th commit loses every commit of the log's.
+        // n-th commit loses every commit of its life's.
+        let longest = full.iter().copied().max().unwrap().min(n - 1);
         assert!(
-            ordered || worst == n - 1,
-            "{name}: the worst loss over the cuts is {worst}, and the policy's is {}",
-            n - 1
+            ordered || worst == longest,
+            "{name}: the worst loss over the cuts is {worst}, and the policy's is {longest}"
         );
         eprintln!(
             "{name}: EveryN({N}), lives {full:?}: the worst loss over {total} cuts is {worst}"
@@ -8324,4 +8315,85 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
     // syncs them.
     assert_eq!(lives_cut("lives-7", N, &[7], false, 1).lost, 7);
     assert_eq!(lives_cut("lives-8", N, &[8], false, 1).lost, 0);
+}
+
+/// The open after one whose own sync of the log failed: the pages that sync
+/// lost are in the page cache still and read back clean, and a sync of them
+/// answers `Ok` with nothing written. The second open takes the log from the
+/// device, so what it answers with, and what its headers name durable, stands
+/// after a cut, and the open after the cut is not refused for a commit no
+/// device took. Under every policy, in every form, with a header written
+/// after the second open, and whether or not the lost pages were given back.
+#[test]
+fn an_open_after_an_opens_own_failed_sync_names_only_what_the_device_holds() {
+    let policies = [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(u32::MAX),
+        SyncPolicy::Explicit,
+    ];
+    for (form, o) in forms() {
+        for (kept, sync) in [false, true]
+            .into_iter()
+            .flat_map(|k| policies.map(|s| (k, s)))
+        {
+            let tag = format!("{form}, {sync:?}, kept: {kept}");
+            let d = scratch(&format!("open-lost-{form}"));
+            let life = Options {
+                sync: SyncPolicy::EveryN(u32::MAX),
+                ..no_runs(o.clone())
+            };
+            let opts = Options {
+                sync,
+                ..life.clone()
+            };
+            // A batch is longer than two pages of the log.
+            let k = |b: usize, j: usize| format!("b{b}-{j:04}").into_bytes();
+            let batch = |db: &mut Db, b: usize| {
+                for j in (0..100).rev() {
+                    db.put(&k(b, j), &[b as u8; 100]);
+                }
+                db.commit().unwrap();
+            };
+            let has = |db: &Db, b: usize| {
+                let n = (0..100).filter(|&j| read_vec(db, &k(b, j)) == [[b as u8; 100]]);
+                n.count()
+            };
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, life).unwrap();
+            batch(&mut db, 0);
+            db.sync().unwrap();
+            batch(&mut db, 1);
+            db.crash();
+            let mut armed = true;
+            s.fault(Box::new(move |w, p| {
+                (a_log_sync(w, p) && std::mem::take(&mut armed)).then_some(libc::EIO)
+            }));
+            Db::open(&d, opts.clone())
+                .map(|_| ())
+                .expect_err("the device's error is answered");
+            assert_eq!(s.faults(), 1, "{tag}: premise, one sync failed");
+            if kept {
+                s.keep_pages();
+            }
+            let mut db =
+                Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: the second: {e}"));
+            assert_eq!(has(&db, 0), 100, "{tag}: what a sync had covered");
+            let second = has(&db, 1);
+            assert!([0, 100].contains(&second), "{tag}: {second}");
+            batch(&mut db, 2);
+            db.sync().unwrap();
+            batch(&mut db, 3);
+            db.sync().unwrap();
+            s.cut_now();
+            gone(db, &opts);
+            s.restore(Mode::Drop);
+            drop(s);
+            let db = Db::open(&d, opts.clone())
+                .unwrap_or_else(|e| panic!("{tag}: the open after the cut: {e}"));
+            let got = [0, 1, 2, 3].map(|b| has(&db, b));
+            assert_eq!(got, [100, second, 100, 100], "{tag}: what was answered");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 }

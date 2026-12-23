@@ -1201,7 +1201,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
     };
     // After a file of this layout, by the walk of one.
     let path = held.dir().join("wal-00000003");
-    let mut w = Wal::open_append(&path, 3, 10, WAL_CHAINED, false, 0, None, 0).unwrap();
+    let mut w = Wal::open_append(&path, 3, 10, 0, None, 0).unwrap();
     w.append(b"k", b"v");
     w.mark_commit();
     w.write().unwrap();
@@ -1242,7 +1242,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             short: false,
             gone: None,
         };
-        let mut w = Wal::open_append(&path, 6, 10, WAL_CHAINED, false, 0, Some(after), 0).unwrap();
+        let mut w = Wal::open_append(&path, 6, 10, 0, Some(after), 0).unwrap();
         w.append(b"k", b"v");
         w.mark_commit();
         w.write().unwrap();
@@ -1432,6 +1432,53 @@ fn a_sealed_log_with_no_record_walked_first_hands_on_its_own_link() {
 #[test]
 fn a_failed_commit_of_a_logged_run_gives_up_no_block_of_its_batch() {
     streaming_writes::a_failed_commit_gives_up_no_block(opts(), true);
+}
+
+/// The file a slot's place is in gone, with a later file of the log there:
+/// refused by the file's name, the log's first among them, whose id is the
+/// word a slot that needs no file by its id says.
+#[test]
+fn a_places_file_gone_beside_a_later_one_is_refused_by_name() {
+    for id in [0u64, 3] {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-place-gone-{id}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let tag = [1; vault::TAG_LEN];
+        let place = vault::Place {
+            id,
+            own: Some(tag),
+            at: 0,
+            tag,
+            exact: true,
+            synced: true,
+        };
+        let ask = |there: &[u64]| {
+            let listed: Vec<String> = there
+                .iter()
+                .map(|&i| {
+                    let p = Db::wal_path(&d, i);
+                    std::fs::write(&p, b"").unwrap();
+                    p.file_name().unwrap().to_str().unwrap().to_owned()
+                })
+                .collect();
+            // A slot that does not say that none had retired: the place alone
+            // asks for the file.
+            let says = (false, true);
+            Db::log_refusal(&d, "manifest", says, id, Some(place), &listed)
+        };
+        let e = ask(&[id + 1])
+            .expect_err("the place's file is gone")
+            .to_string();
+        assert!(
+            e.contains(&format!("needs the log file wal-{id:08}")),
+            "{id}: {e}"
+        );
+        // The control: with the file there, and one behind it, nothing is
+        // refused here.
+        assert!(ask(&[id, id + 1]).is_ok(), "{id}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The logs of a store under a cipher that hold more than a table replay

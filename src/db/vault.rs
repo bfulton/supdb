@@ -6903,8 +6903,8 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// store's next sync of the file to cover, and the answer says so: `true`
 /// where the file was written and not synced.
 ///
-/// A page the device took may still be in the device's own cache, so the
-/// policy's sync is owed as before.
+/// A page the device took may still be in the device's own cache, so a
+/// sync is owed as before: the open's own, of a log it replays.
 ///
 /// The length is the kernel's, which a failed append may leave past what the
 /// device holds: the pages there, given back, read as zeroes, which end a

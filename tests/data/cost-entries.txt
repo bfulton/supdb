@@ -38,6 +38,7 @@ Reader::cursor	-	a scan held as a cursor: `scan`'s walk beneath it, a page at a 
 Reader::block_state	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::canonical_forms	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::stats	-	the store's counts read at no key, entry, block or step of an operation, for the suite's counters between passes and for the tests
+Db::drop_loose_wal_files	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::stats	-	the writer's handle on those counts, with the store's own beside them
 Reader::block_cache_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::memory_census	-	the census the suite prints after a pass, never inside one

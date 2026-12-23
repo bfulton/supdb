@@ -554,9 +554,11 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The replay's length.** The seal threshold grows with the store, and with
   it the log a killed store's open replays. It buys a bound on the bytes
   written a byte stored.
-- **The durable shuffled recovery's two syncs.** An open under
-  `SyncPolicy::Always` makes durable what it replayed before it answers. It
-  buys readers that never read a commit a power cut can still take.
+- **The recovery's syncs.** An open makes durable what it replayed before it
+  answers, under every `SyncPolicy`: a buffered arm's open after a kill
+  writes out the log its load left unsynced. It buys readers that never read
+  a commit a power cut can still take, and an open that can tell damage to a
+  synced commit from the log's end.
 - **The held log's scan after a lent burst.** The scan straight after a burst
   pays for the block forms the burst did not file. It buys the burst at the
   writer's own rate.

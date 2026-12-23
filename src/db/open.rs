@@ -1112,10 +1112,10 @@ impl Db {
     /// run's from its temp name.
     ///
     /// What the open replays from the log is visible from the open on, and
-    /// is not taken as durable: after a process kill it is read out of the
-    /// page cache, where a power cut can still take it, so the first
-    /// `sync` or `flush` after an open that replayed frames makes them
-    /// durable as it would frames committed since. A log file that begins
+    /// durable once the open has returned, under every `SyncPolicy`: after a
+    /// process kill it is read out of the page cache, where a power cut can
+    /// still take it, so the open syncs each log file it replayed a frame
+    /// of, and fails where that sync does. A log file that begins
     /// with a sector of zeroes, the first page of a file no sync ever
     /// covered and a power cut lost, is a log with nothing in it; a header
     /// that is neither a log's nor zeroes over its first sector is refused.
@@ -1576,14 +1576,12 @@ impl Db {
                     .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
                     .is_ok())
             || held.as_ref().is_some_and(|h| h.vault().sweep_due());
-        // An open's sync of what it replays is the policy's: under
-        // `SyncPolicy::Always` a handle reads as committed only what is
-        // durable, so the open returns with what it replayed durable;
-        // under the others a commit is promised by the next sync, flush or
-        // close, and so is what an open replayed after a process's death,
-        // which stays unsynced until then (`loose_wals`).
-        let sync_replays = matches!(opts.sync, SyncPolicy::Always);
-        // The log files the walk below finds frames to apply in.
+        // The log files the walk below finds frames to apply in. An open
+        // makes what it replays durable under every `SyncPolicy`: under
+        // `Always` a handle reads as committed only what is durable, and
+        // under the others the log's page headers name a commit an earlier
+        // life synced only where this one can say so, or damage to it
+        // reads as the log's end.
         let mut replays: Vec<u64> = Vec::new();
         let dry_walked = Db::log_named_past_runs(
             dir,
@@ -1596,7 +1594,7 @@ impl Db {
             acts,
             place,
             expect_seq,
-            sync_replays.then_some(&mut replays),
+            &mut replays,
         )?;
         // What the walk found the replay will apply is made durable here,
         // before the open removes or writes anything: a sync that fails
@@ -1807,13 +1805,10 @@ impl Db {
             // (`run_refusals`): it stands past where the history ends, and
             // goes with the runs that stand past it, once every run is
             // asked.
-            let mut note = SegmentWriter::run_start_of(&tmp)?;
+            let note = Db::run_placed(&tmp, &listed, &live, id, run_walks.get(&id))?;
             if note.is_none() && !named {
-                note = Db::run_start_by_name(&listed, id, run_walks.get(&id)).map(|s| (s, false));
-                if note.is_none() {
-                    noteless.push(tmp);
-                    continue;
-                }
+                noteless.push(tmp);
+                continue;
             }
             match note {
                 // A temp file whose id the manifest names is a close that
@@ -1921,35 +1916,15 @@ impl Db {
             // What is left starts past where the history ends: commits a
             // crash kept without the ones before them. Gone before the
             // store takes a write, and durably, since a write could bring
-            // the log to such a run's start. Unless such a run says it
-            // began with everything before it behind a sync
-            // (`RUN_NOTE_CHAINED`): then what is missing before it was
-            // promised, a record lost and not a tail a crash may take, and
-            // the open refuses as it refuses a gap at a chained file of
-            // the log. A run inside the log's frames that holds no commit
-            // claims no number: an open before this one removed it and a
-            // cut lost the removal, and it goes with the rest. Every run
-            // left is asked before any is removed, so a refusal takes
-            // nothing with it.
+            // the log to such a run's start; unless one says a commit
+            // before it was promised (`runs_left`), which the walk ahead
+            // asked before anything was removed or written.
+            let mut left = Vec::with_capacity(runs.len());
             for (&start, (id, tmp, chained)) in &runs {
-                if start < at {
-                    if !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty() {
-                        return Err(crate::Error::from(err(
-                            "a run of ordered ingest starts inside the sequence the log's frames hold",
-                        )));
-                    }
-                    continue;
-                }
-                if *chained {
-                    return Err(crate::Error::from(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "a record is lost: the history ends at sequence {at}, and a run of \
-                             ordered ingest that began at {start} says everything before it was synced"
-                        ),
-                    )));
-                }
+                let holds = !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty();
+                left.push((start, holds, *chained));
             }
+            Db::runs_left(at, left.into_iter())?;
             let cut = !runs.is_empty() || !noteless.is_empty();
             for (_, (_, tmp, _)) in std::mem::take(&mut runs) {
                 vault::remove_file(&tmp)?;
@@ -2043,6 +2018,9 @@ impl Db {
         // SAFETY: the one key of the store this open makes, moved into the
         // `Db` it returns; the replay writes the table with it first.
         let mut wkey = unsafe { WriterKey::new() };
+        // The last record's sequence the replay was handed: a batch's records
+        // share none, and one that does not follow it is a batch's first.
+        let mut last_seq: Option<u64> = None;
         let mut from = sealed;
         let mut valid_len = 0u64;
         // The file the writer appends to: the last, unless the log ended
@@ -2059,13 +2037,6 @@ impl Db {
         // it: what a slot must cover before it says the file is not needed
         // (`Maint::retiring_wals`).
         let mut file_ends: Vec<u64> = Vec::with_capacity(wal_ids.len());
-        // The commits replay applied of each file, for the count
-        // `SyncPolicy::EveryN` keeps (`Db::unsynced`): a commit's frame
-        // takes the number behind its last record's, so a record whose
-        // number is not the one after the record before it begins a
-        // batch.
-        let mut replayed_commits: Vec<u32> = Vec::with_capacity(wal_ids.len());
-        let mut last_seq: Option<u64> = None;
         // The numbers the pieces of runs taken at an open hold, here or
         // above: no frame has them, and none is missing.
         let mut run_held = |mut next: u64, upto: u64| -> Result<u64> {
@@ -2107,11 +2078,9 @@ impl Db {
                 links.push(None);
                 applied.push(false);
                 file_ends.push(from);
-                replayed_commits.push(0);
                 continue;
             }
             let first = !std::mem::replace(&mut walked, true);
-            let mut commits = 0u32;
             #[cfg(feature = "cipher")]
             let had = filled.len();
             let (next, valid, ended) = Wal::replay(
@@ -2126,7 +2095,6 @@ impl Db {
                 &batch_bytes,
                 |kind, seq, k, v| {
                     if last_seq.and_then(|s| s.checked_add(1)) != Some(seq) {
-                        commits = commits.saturating_add(1);
                         // At a batch's first record and nowhere else: a
                         // segment ends at a batch's end, where the next
                         // open's replay begins.
@@ -2201,7 +2169,6 @@ impl Db {
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
             file_ends.push(next);
-            replayed_commits.push(commits);
             from = next;
             valid_len = valid;
             replay_log_bytes += valid;
@@ -2228,34 +2195,32 @@ impl Db {
         // the replay was made to say so (`log_named_past_runs`).
         Wal::behind_mark(from, expect_seq)?;
         // What the replay applied it read back, out of the page cache as
-        // readily as off the device. Under `SyncPolicy::Always` it is made
-        // durable here, each file it applied a frame of and the directory
-        // that names them, before the open rests anything on it and before
-        // it returns: a reader of the store this open returns reads those
-        // commits as committed, and the life after a power cut must too.
+        // readily as off the device. It is made durable here, each file it
+        // applied a frame of and the directory that names them, before the
+        // open rests anything on it and before it returns: a reader of the
+        // store this open returns reads those commits as committed, and the
+        // life after a power cut must too.
         // Nothing where the walk ahead of the replay synced them already,
         // or where nothing was applied; and not the file the log ends in
         // where a torn tail stands behind its last commit, which is cut
         // off below and synced there, once.
-        if sync_replays {
-            let torn = wal_ids
-                .get(live_wal)
-                .copied()
-                .filter(|&id| vault::len(Db::wal_path(dir, id)).is_ok_and(|len| len > valid_len));
-            let replayed: Vec<u64> = wal_ids
-                .iter()
-                .zip(&applied)
-                .filter(|&(&id, &a)| a && Some(id) != torn)
-                .map(|(&id, _)| id)
-                .collect();
-            Wal::sync_replayed(
-                dir,
-                &replayed,
-                &mut log_synced,
-                &mut open_synced,
-                &mut wal_opened,
-            )?;
-        }
+        let torn = wal_ids
+            .get(live_wal)
+            .copied()
+            .filter(|&id| vault::len(Db::wal_path(dir, id)).is_ok_and(|len| len > valid_len));
+        let replayed: Vec<u64> = wal_ids
+            .iter()
+            .zip(&applied)
+            .filter(|&(&id, &a)| a && Some(id) != torn)
+            .map(|(&id, _)| id)
+            .collect();
+        Wal::sync_replayed(
+            dir,
+            &replayed,
+            &mut log_synced,
+            &mut open_synced,
+            &mut wal_opened,
+        )?;
         #[cfg(feature = "cipher")]
         for (id, end) in heads {
             Wal::note_heads(dir, &[id], &log_synced, Some(end))?;
@@ -2273,28 +2238,6 @@ impl Db {
         // listed, the ones past where the log ended included.
         let set_aside = wal_set_aside(dir, &wal_ids)?;
         wal_ids.truncate(live_wal + 1);
-        // The older files whose frames replay applied are loose, as a
-        // rotation that left them unsynced would have left them, unless
-        // the open synced them (`sync_replayed`): the first sync by policy
-        // syncs each before the live file's header can say chained over it
-        // (`Db::sync_wal`). Synced alone, the live file's header would be
-        // rewritten chained over files a power cut can still cut, and the
-        // open after that cut would read the gap as a record lost.
-        let unsynced = |i: usize| applied[i] && !log_synced.contains(&wal_ids[i]);
-        // The commits replay read back from files no sync of this open
-        // covered, which `SyncPolicy::EveryN` counts as it counts the
-        // commits this life writes: read back is not synced, so the count
-        // runs across a process's death, and the n-th commit since the
-        // last sync syncs them with its own.
-        let replayed_unsynced = wal_ids
-            .iter()
-            .zip(&replayed_commits)
-            .filter(|&(id, _)| !log_synced.contains(id))
-            .fold(0u32, |n, (_, &c)| n.saturating_add(c));
-        let loose_wals: Vec<PathBuf> = (0..live_wal.min(applied.len()))
-            .filter(|&i| unsynced(i))
-            .map(|i| Db::wal_path(dir, wal_ids[i]))
-            .collect();
         // What replayed is what the WAL had committed: a reader under
         // `Latest` sees it from the open on, not from the first commit
         // after. The builder ahead of the reader found it missing, reading
@@ -2534,7 +2477,6 @@ impl Db {
         // frames of the file and nothing has synced its name: a file a
         // killed process rotated into has its name behind no barrier
         // (`rotate_wal`), and the cut's sync says its frames are durable.
-        let mut cut_named = false;
         // A test's liar: the open leaves the live log's tail past where its
         // walk ended, so that this life appends behind it (`KEEP_TAIL`).
         #[cfg(test)]
@@ -2547,10 +2489,9 @@ impl Db {
                 f.set_len(valid_len)?;
                 wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
                 cut = true;
-                if live_wal < applied.len() && unsynced(live_wal) {
+                if applied.get(live_wal) == Some(&true) && !log_synced.contains(&wal_id) {
                     vault::sync_dir(dir)?;
                     open_synced.push(".".into());
-                    cut_named = true;
                 }
             }
         }
@@ -2566,24 +2507,15 @@ impl Db {
                     && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
             "the live log appended from where its walk ended, its cut synced"
         );
-        // A header written now, over a file replay found without one or
-        // with nothing behind another's, says whether a file before it is
-        // loose.
-        let kind = if loose_wals.is_empty() {
-            WAL_CHAINED
-        } else {
-            WAL_LOOSE
-        };
-        // What the live file holds needs no sync where the replay applied
-        // none of its frames, or the open synced it: above, or at its torn
-        // tail's cut just now.
-        let settled = cut || live_wal >= applied.len() || !unsynced(live_wal);
-        // And the directory that names the files it replayed and did not
-        // sync: a file a killed process rotated into had its name behind
-        // no barrier (`rotate_wal`), and the first sync by policy, which
-        // makes its frames durable, owes its name the same (`sync_wal`).
-        let replayed_dir_owed =
-            (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
+        // Nothing the replay applied is left to a sync by policy: each file
+        // is behind this open's own sync, or, the live one, its cut's.
+        debug_assert!(
+            wal_ids.iter().zip(&applied).all(|(id, &a)| !a
+                || log_synced.contains(id)
+                || keep_tail > 0
+                || cut && *id == wal_id),
+            "every log file the open replayed a frame of is synced"
+        );
         // The live file goes on after the last record its walk kept; a file
         // with no header yet takes the link the history before it ends at.
         // So does the file the log ended at, which is cut to its header:
@@ -2595,21 +2527,12 @@ impl Db {
         // under the link it had, the commits this life synced in it were
         // refused at the open after as another history's.
         let after = links.get(live_wal).copied().flatten();
-        // What the life's first page header names: every commit replayed,
-        // where a sync this open issued covers each file they were read
-        // from, and otherwise what the headers and the slot say already.
-        // Left at those where the open had synced the rest, a store of
-        // one commit a life never named one, and a record lost before its
-        // last read as the log's end. A name behind no barrier yet, lost,
-        // takes this header with it.
-        let known = if loose_wals.is_empty() && settled {
-            from
-        } else {
-            named.max(sealed)
-        };
-        let mut wal = Wal::open_append(
-            &wal_path, wal_id, from, kind, settled, known, after, valid_len,
-        )?;
+        // The life's first page header names every commit replayed, which a
+        // sync of this open covers (`from`, twice). Left at what the
+        // headers and the slot said already, a store of one commit a life
+        // never named one, and a record lost before its last read as the
+        // log's end.
+        let mut wal = Wal::open_append(&wal_path, wal_id, from, from, after, valid_len)?;
         // Under a slot that says no place none is noted: a table the replay
         // fills then ends at the head of the file that holds the next
         // record (`Wal::note_heads`), which a slot of it leaves standing.
@@ -2619,11 +2542,15 @@ impl Db {
             let found = &wal_ids[past..live_wal.max(past)];
             Wal::note_heads(dir, found, &log_synced, None)?;
         }
-        wal.note_begun();
-        // So does a live file that holds a header alone: one just made, as
-        // in a checkpoint, which holds no log, or one a killed process had
-        // made and not yet named durably, which says nothing of it.
-        let live_name_owed = replayed_dir_owed || wal.written <= wal.head;
+        // On the device already where this open synced the frames it replayed
+        // of it, and their file's name: above, or at its torn tail's cut.
+        #[cfg(feature = "cipher")]
+        wal.note_taken(log_synced.contains(&wal_id) || cut && applied.get(live_wal) == Some(&true));
+        // The name of a live file that holds a header alone is owed: one just
+        // made, as in a checkpoint, which holds no log, or one a killed
+        // process had made and not yet named durably, which says nothing of
+        // it. Of a file it replayed a frame of the open synced the directory.
+        let live_name_owed = wal.written <= wal.head;
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);
         }
@@ -3071,7 +2998,7 @@ impl Db {
             wal,
             wal_id,
             closed_wals: Vec::new(),
-            loose_wals,
+            loose_wals: Vec::new(),
             loose_wal_files: Vec::new(),
             loose_runs: Vec::new(),
             drain_run: None,
@@ -3136,7 +3063,7 @@ impl Db {
             upkeep_big: 0,
             upkeep_hand: Hand::Lend,
             upkeep_file_first: false,
-            unsynced: replayed_unsynced,
+            unsynced: 0,
             // The caller's own word for it, which the replay has been held to.
             flushed: expect_seq.unwrap_or(0),
             unframed_to: 0,

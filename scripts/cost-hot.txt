@@ -375,6 +375,14 @@ scan_at_probe::scans
 # copied a segment opened.
 +land: supdb::blob::Blob::key_at 0.0066
 +land: supdb::db::Seg::open_full 0.0037
+# The first sync of a run of ordered ingest that returns says so in the run's
+# file (`SegmentWriter::say_synced`), once a run: an open tells a run whose
+# note is damaged from one no sync covered.
++commit_durable: supdb::db::Db::sync_run 0.0031
+# A file's name is a log's, a spare's or a run's only as the store writes it
+# (`Db::id_named`), asked of each name a listing of the directory gives: a
+# stranger's file is never taken for the store's own.
++merge: supdb::db::Db::id_named 0.035
 # A landing's walk of a segment lent by the piece asks for each record by the
 # record's own length, so that one longer than any window reads whole, and
 # answers a rank whose record does not read as damage and not as a key with no

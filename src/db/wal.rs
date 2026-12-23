@@ -160,7 +160,8 @@ pub(super) struct Wal {
     /// The bytes of that page on the file, from its header to the file's
     /// end -- a page's, or page 0's after the file's own header -- for a
     /// write that names more there to write from the page's start
-    /// (`Wal::ride`); nothing where the end is a page's start.
+    /// (`Wal::ride`), which lays a header of its own in place of the one
+    /// kept; nothing where the end is a page's start.
     pub(super) tail: Vec<u8>,
     /// The headers of the pages a write of the plain log begins, written
     /// beside its frames (`Wal::put_out`).
@@ -239,9 +240,9 @@ pub(super) struct Wal {
     /// before one rotated since with no sync between: what `chain` names in
     /// the file's first page. Zero for a file behind none.
     pub(super) run_end: u64,
-    /// Whether a sync of this file this process issued returned, which
-    /// `synced` does not say of a file an open took on: what a place in it
-    /// says (`vault::Place::synced`).
+    /// Whether a sync of this file this process issued returned, an open's
+    /// among them (`note_taken`): what a place in it says
+    /// (`vault::Place::synced`).
     #[cfg(feature = "cipher")]
     head_synced: bool,
     /// How far from the file's start its pages have been dropped from
@@ -1532,29 +1533,19 @@ impl Wal {
     /// its last commit frame. A file that does not exist yet, one that
     /// replay read as a lost header and cut to nothing, one cut inside its
     /// header or page 0's, and a plain one that holds nothing under a
-    /// header of another kind, get a header of `kind` so the next replay
-    /// finds one.
-    ///
-    /// `settled` says that what the file holds needs no sync: replay
-    /// applied none of its frames, every one of them covered by the
-    /// manifest's sequence, or the open synced it, at its torn tail's cut
-    /// or as the policy has an open sync what it replayed
-    /// (`SyncPolicy::Always`). Otherwise its frames are unsynced, whatever
-    /// replay read: after a process kill an open reads them out of the
-    /// page cache, where a power cut can still take them, and the first
-    /// sync by policy is what makes them durable.
+    /// header of another kind, get a chained header so the next replay finds
+    /// one: the open has synced every file it replayed a frame of, this one
+    /// among them, so nothing before what it writes is loose and what the
+    /// file holds needs no sync.
     ///
     /// `end` is where the walk ended. Under a cipher that is past the file's
     /// own end where the slot's place is, the covered records before it lost
     /// with an unsynced tail: the file, its headers whole, goes on at the
     /// place, behind zeroes no walk reads.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_append(
         path: &Path,
         id: u64,
         seq: u64,
-        kind: u8,
-        settled: bool,
         durable: u64,
         after: Option<After>,
         end: u64,
@@ -1617,8 +1608,8 @@ impl Wal {
         }
         // A plain file's header, read ahead of its use below. A file cut
         // inside it, page 0's among it, is begun again; and so is one that
-        // holds nothing behind a header of another kind than this open
-        // worked out: the last life's, left under this file's name by a
+        // holds nothing behind a header of another kind than chained: the
+        // last life's, left under this file's name by a
         // crash at the rotation that recycled it (`recycle`).
         let mut plain = [0u8; WAL_MAGIC.len()];
         if written > 0 && sealed.is_none() {
@@ -1626,7 +1617,7 @@ impl Wal {
             plain = wal_plain_head(&mut file, written)?;
             let page = if wal_paged(&plain) { WAL_PAGE_HEAD } else { 0 };
             let len = (WAL_MAGIC.len() + page) as u64;
-            if written < len || (written == len && wal_kind(&plain) != Some(kind)) {
+            if written < len || (written == len && wal_kind(&plain) != Some(WAL_CHAINED)) {
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 written = 0;
@@ -1640,14 +1631,14 @@ impl Wal {
         if written == 0 {
             let (e, h) = {
                 let link = after.map(|a| a.link).unwrap_or_default();
-                Wal::begin(path, id, kind, durable, link)?
+                Wal::begin(path, id, WAL_CHAINED, durable, link)?
             };
             file.write_all(&h)?;
             written = h.len() as u64;
             head = written;
             enc = e;
-            loose = kind != WAL_CHAINED;
-            after_run = kind == WAL_LOOSE_RUN;
+            loose = false;
+            after_run = false;
             paged = true;
         } else if let Some((e, kind, h)) = sealed {
             let kind: u8 = kind;
@@ -1685,11 +1676,7 @@ impl Wal {
             tail.resize((written - from) as usize, 0);
             file.read_exact_at(&mut tail, from)?;
         }
-        let synced = if written == head || !settled {
-            0
-        } else {
-            written
-        };
+        let synced = if written == head { 0 } else { written };
         Ok(Wal {
             #[cfg(feature = "cipher")]
             record_max: RECORD_MAX,
@@ -2549,13 +2536,21 @@ impl Wal {
     }
 
     /// Under a cipher, this file's own head noted, where the store begins it
-    /// or an open goes on in it, and again once a sync has covered it.
+    /// or an open goes on in it (`note_taken`), and again once a sync has covered it.
     #[inline]
     pub(super) fn note_begun(&self) {
         #[cfg(feature = "cipher")]
         if self.enc.is_some() {
             self.note_begun_sealed();
         }
+    }
+
+    /// `note_begun` for the file an open goes on in, whose header is on the
+    /// device where the open `synced` it and did not write it anew.
+    #[cfg(feature = "cipher")]
+    pub(super) fn note_taken(&mut self, synced: bool) {
+        self.head_synced = synced && self.written > self.head;
+        self.note_begun();
     }
 
     #[cfg(feature = "cipher")]
@@ -2806,7 +2801,6 @@ impl Wal {
             self.named.1 = known;
             if self.written < WAL_PAGE {
                 self.named.0 = 0;
-                self.tail[..WAL_PAGE_HEAD].copy_from_slice(&head[1..1 + WAL_PAGE_HEAD]);
             }
         }
         self.loose = false;
