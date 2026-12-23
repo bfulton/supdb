@@ -9702,3 +9702,15 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
     assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
     assert_eq!(ran("red/a check of the test's"), Some(0));
 }
+
+/// The texts that say where the engine runs say what the library's own
+/// refusals do (`src/lib.rs`): 64-bit machines alone.
+#[test]
+fn every_text_that_names_the_platform_says_64_bit() {
+    for f in ["README.md", "docs/design.md", "docs/rust.md", "src/lib.rs"] {
+        let text = std::fs::read_to_string(f).unwrap();
+        let said = text.matches("engine runs on little-endian 64-bit Unix");
+        assert_eq!(said.count(), 1, "{f}");
+        assert!(!text.contains("little-endian Unix"), "{f}");
+    }
+}

@@ -131,8 +131,8 @@ ordered ingest of at most 4 GiB; a larger one is refused. The store as a
 whole has no fixed size limit: it grows by adding partitions. The browser's
 reader refuses an object of 4 GiB or more.
 
-**Platforms.** The engine runs on little-endian Unix. The checks run it on
-Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
+**Platforms.** The engine runs on little-endian 64-bit Unix. The checks run
+it on Linux on x86-64 and arm64, and macOS on arm64. Choosing a layout at run
 time, and both ways of encrypting a live store, need Linux. The reader alone
 also builds for `wasm32`.
 
