@@ -8265,6 +8265,12 @@ fn damage_met_before_the_return_keeps_the_segment_checked_and_its_reads_refused(
 /// keeps it beside `value-<n>`, in its one segment; the digit there before
 /// is `0`, which a second call with `to` puts back.
 fn set_key_digit(d: &std::path::Path, n: &str, to: &[u8; 1]) {
+    set_key_byte(d, n, 4, to);
+}
+
+/// The byte `from` past the first of `key-<n>`, or before it, set to `to`
+/// where `set_key_digit` finds the key.
+fn set_key_byte(d: &std::path::Path, n: &str, from: i64, to: &[u8; 1]) {
     use std::io::{Seek, Write};
     let value = format!("value-{n}");
     let mut changed = 0;
@@ -8292,7 +8298,7 @@ fn set_key_digit(d: &std::path::Path, n: &str, to: &[u8; 1]) {
             continue;
         };
         let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        f.seek(std::io::SeekFrom::Start((near + at) as u64 + 4))
+        f.seek(std::io::SeekFrom::Start(((near + at) as i64 + from) as u64))
             .unwrap();
         f.write_all(to).unwrap();
         changed += 1;
@@ -8358,6 +8364,55 @@ fn an_open_refuses_a_segment_whose_last_key_does_not_read() {
     assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
     set_key_digit(&d, "02999", b"0");
     let db = Db::open(&d, o).unwrap();
+    for k in 0..3000u32 {
+        assert_eq!(
+            read_vec(&db, format!("key-{k:05}").as_bytes()),
+            vec![format!("value-{k:05}").into_bytes()]
+        );
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Checked never, a last key whose record does not parse is refused as well,
+/// by the open, and by a flush of a store it was damaged under: no
+/// promotion is made of a segment whose greatest key is not known, and the
+/// store that reads whole again holds every key. Nothing is kept of such a
+/// damage, so nothing but the key's own answer stands before the promotion.
+#[test]
+fn a_last_key_that_does_not_parse_is_refused_with_no_checks() {
+    let (d, o) = lone_piece_store("never-last-key", false);
+    let o = Options {
+        key_check: supdb::KeyCheck::Never,
+        publish_in_background: false,
+        ..o
+    };
+    // The high byte of the record's count, which stands before the key.
+    let damage = || set_key_byte(&d, "02999", -1, &[0xff]);
+    let mend = || set_key_byte(&d, "02999", -1, &[0x80]);
+    let missing = "a rank the index does not have";
+    damage();
+    let e = Db::open(&d, o.clone())
+        .err()
+        .expect("the open takes a store whose greatest key does not parse");
+    assert!(e.to_string().contains(missing), "{e}");
+    mend();
+    let mut db = Db::open(&d, o.clone()).unwrap();
+    assert_eq!(db.levels(), (0, 1), "premise: a piece");
+    db.append(b"key-01500x", b"between");
+    db.commit().unwrap();
+    damage();
+    let e = db
+        .flush()
+        .expect_err("a flush over a last key that does not parse");
+    // The merge the range is left to refuses its input by the checks it
+    // makes of it.
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    assert_eq!(db.promotions().0, 0, "a promotion was decided");
+    mend();
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(read_vec(&db, b"key-01500x"), vec![b"between".to_vec()]);
     for k in 0..3000u32 {
         assert_eq!(
             read_vec(&db, format!("key-{k:05}").as_bytes()),
