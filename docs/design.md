@@ -285,6 +285,14 @@ load's do, they become partitions by rename. This is **promotion**, the
 trivial move of other LSM-trees. A piece holding a key whose last write is a
 delete is not promoted, since every record of a partition holds a value.
 
+Promoted from small batches, partitions are small too, and a merge that
+drops every key of its range leaves an empty one. Where no piece lies over
+them, empty neighbours are made one by rename, and neighbours under an
+eighth of a partition or of a table, whichever is less, are merged into one
+once they hold four times what the largest of them does
+(`Maint::join_ranges`). A partition that a full table became is never
+rewritten for this.
+
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
 A read starts at the newest source with a tombstone for its key. A merge
 writes level 1, which has nothing below it, so no tombstone outlives a

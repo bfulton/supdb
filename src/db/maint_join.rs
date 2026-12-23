@@ -8,7 +8,163 @@ use super::*;
 /// is held to (`Maint::start_compact`).
 const PART_FLOOR: usize = 4 << 20;
 
+/// A small partition is one whose keys and values take under this share of
+/// a partition's target, or of a table's where that is less
+/// (`Maint::join_ranges`): a table's seal lands promoted, so an ascending
+/// load that fills its tables makes no small partition and is rewritten by
+/// no join.
+const JOIN_SMALL: u64 = 8;
+
+/// A join's partitions hold together this many times what the largest of
+/// them does, so each join leaves every byte it writes in a partition that
+/// many times the size of the one it was in, and a byte is written once
+/// for each such step from its first partition to a small one's bound.
+const JOIN_FAN: u64 = 4;
+
+/// Ranges that lie side by side, in key order, as the one they make.
+fn joined(fences: Vec<Fence>) -> Vec<Fence> {
+    debug_assert!(fences.windows(2).all(|w| w[0].1.as_ref() == Some(&w[1].0)));
+    match (fences.first(), fences.last()) {
+        (Some(a), Some(b)) => vec![(a.0.clone(), b.1.clone())],
+        _ => fences,
+    }
+}
+
+/// The run of neighbours a join takes of `sizes`, the partitions' bytes in
+/// key order, `None` for one that may not be joined: the longest whose sum
+/// is `JOIN_FAN` times its largest and no more than `cap`.
+fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
+    let mut best: Option<std::ops::Range<usize>> = None;
+    for i in 0..sizes.len() {
+        let (mut sum, mut most) = (0u64, 0u64);
+        for (j, s) in sizes.iter().enumerate().skip(i) {
+            let Some(s) = s else {
+                break;
+            };
+            sum += s;
+            most = most.max(*s);
+            if sum > cap {
+                break;
+            }
+            if j > i
+                && sum >= JOIN_FAN * most
+                && j + 1 - i > best.as_ref().map_or(0, ExactSizeIterator::len)
+            {
+                best = Some(i..j + 1);
+            }
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod join_runs {
+    use super::*;
+
+    /// The run is the longest that holds four times its largest under the
+    /// cap, and never crosses a partition that may not be joined.
+    #[test]
+    fn a_join_takes_the_longest_run_of_like_sizes() {
+        let run = |s: &[i64], cap| {
+            let s: Vec<Option<u64>> = s.iter().map(|&n| u64::try_from(n).ok()).collect();
+            join_run(&s, cap)
+        };
+        assert_eq!(run(&[], 100), None);
+        assert_eq!(run(&[1, 1, 1], 100), None);
+        assert_eq!(run(&[1, 1, 1, 1], 100), Some(0..4));
+        assert_eq!(run(&[1, 1, 1, 1], 3), None);
+        assert_eq!(run(&[9, 1, 1, 1, 1, 9], 100), Some(1..5));
+        assert_eq!(run(&[4, 4, 4, 1, 1, 2], 100), Some(0..6));
+        assert_eq!(run(&[1, 1, -1, 1, 1], 100), None);
+        assert_eq!(run(&[-1, 5, 5, 5, 5, 0], 100), Some(1..6));
+        // Appended one at a time, joined whenever one may be: the count
+        // stays a few for each step in size.
+        let mut sizes: Vec<Option<u64>> = Vec::new();
+        let (mut most, mut written) = (0, 0);
+        for _ in 0..10_000 {
+            sizes.push(Some(1));
+            while let Some(r) = join_run(&sizes, u64::MAX) {
+                let sum: u64 = sizes[r.clone()].iter().flatten().sum();
+                written += sum;
+                sizes.splice(r, [Some(sum)]);
+            }
+            most = most.max(sizes.len());
+        }
+        assert!(most <= 24, "{most} partitions");
+        assert!(written <= 7 * 10_000, "{written} written");
+    }
+}
+
 impl Maint {
+    /// One step towards no more partitions than the store's bytes call for,
+    /// and whether one was taken. A promotion makes a partition of every
+    /// piece above the last, however small, and a merge writes one for a
+    /// range it left no key, so a store appended to and flushed in small
+    /// batches, or a queue, gained a partition, two files and two mappings
+    /// a flush for its whole life.
+    ///
+    /// Neighbours that hold no key are made one by a rename, and small
+    /// ones merged into one (`join_run`). Taken only where no seal or merge
+    /// is in flight and no piece lies over them, since a piece cut at a
+    /// fence a join takes away is aligned to no partition.
+    #[inline(never)]
+    pub(super) fn join_ranges(&mut self) -> Result<bool> {
+        if !(self.opts.join_partitions() && self.opts.compact() && self.opts.promote())
+            || !self.compacting.is_empty()
+            || !self.sealing.is_empty()
+            || self.seal_between_phases()
+        {
+            return Ok(false);
+        }
+        let segs = self.segs();
+        let np = segs.partition_point(|s| s.level > 0);
+        let pb = self.opts.partition_bytes.unwrap_or(self.opts.seal_bytes);
+        let small = (pb.min(self.opts.seal_bytes) as u64 / JOIN_SMALL).max(1);
+        // Each partition's bytes where it may be joined.
+        let sizes: Vec<Option<u64>> = segs[..np]
+            .iter()
+            .map(|p| {
+                let bytes = if p.blob.keys() == 0 { 0 } else { p.data.max(1) };
+                let free = || {
+                    !segs[np..]
+                        .iter()
+                        .any(|s| fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
+                };
+                (bytes < small && !p.bare && free()).then_some(bytes)
+            })
+            .collect();
+        if !sizes.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
+            return Ok(false);
+        }
+        let mut renames: Vec<(usize, Fence)> = Vec::new();
+        let mut gone: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < np {
+            let n = sizes[i..].iter().take_while(|s| **s == Some(0)).count();
+            if n > 1 {
+                renames.push((i, (segs[i].lo.clone(), segs[i + n - 1].hi.clone())));
+                gone.extend(i + 1..i + n);
+            }
+            i += n.max(1);
+        }
+        if !gone.is_empty() {
+            let Some(named) = self.promotion_names(renames)? else {
+                return Ok(false);
+            };
+            self.apply_promotion(named, &gone)?;
+            return Ok(true);
+        }
+        let Some(run) = join_run(&sizes, pb as u64 / 2) else {
+            return Ok(false);
+        };
+        let fences = segs[run]
+            .iter()
+            .map(|s| (s.lo.clone(), s.hi.clone()))
+            .collect();
+        self.start_compact(Some(fences), true)?;
+        Ok(!self.compacting.is_empty())
+    }
+
     /// The next run's file made, where the writer has reserved its id and
     /// it is not made yet (`Options::run_spare`): the empty file under
     /// the run's temp name, its name behind no sync. Under the slot's
@@ -156,7 +312,9 @@ impl Maint {
         !self.merges_refused.is_empty()
     }
 
-    pub(super) fn start_compact(&mut self, fences: Option<Vec<Fence>>) -> Result<()> {
+    /// `join` makes the ranges, which lie side by side, one range of the
+    /// output, cut again only where it passes a partition's size.
+    pub(super) fn start_compact(&mut self, fences: Option<Vec<Fence>>, join: bool) -> Result<()> {
         if !self.compacting.is_empty() {
             let joins =
                 self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_JOINS != 0;
@@ -219,7 +377,10 @@ impl Maint {
                 return Ok(());
             }
         }
-        let fences = fences.map(|fs| self.cover_inputs(fs));
+        let mut fences = fences.map(|fs| self.cover_inputs(fs));
+        if join {
+            fences = fences.map(joined);
+        }
         let inputs: Vec<String> = match &fences {
             None => self.live_names(),
             Some(fs) => self

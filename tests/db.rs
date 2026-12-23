@@ -6778,6 +6778,11 @@ fn a_promotion_takes_no_piece_that_holds_a_key_with_no_value() {
             };
             let mut db = Db::create(&d, o.clone()).unwrap();
             let mut m = ScanModel::default();
+            // Keys enough that the deletes above are no share of them that
+            // has the range merged (`dead_due`).
+            for k in 0..64 {
+                m.append(&mut db, &format!("a-{k:05}"), &format!("v{k}"));
+            }
             for k in 0..4 {
                 m.append(&mut db, &key(k), &format!("v{k}"));
             }
@@ -11500,7 +11505,7 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
         forms_copy_hot_wide: false,
         ..common::options()
     };
-    let mut db = Db::create(&d, opts).unwrap();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut m = ScanModel::default();
     let key = |k: u32| format!("key-{k:05}");
     for k in (0..600).step_by(3) {
@@ -11509,6 +11514,16 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
     db.commit().unwrap();
     db.flush().unwrap();
     m.flushed();
+    // And none merged for the deletes it holds.
+    db.close().unwrap();
+    let mut db = Db::open(
+        &d,
+        Options {
+            compact: false,
+            ..opts
+        },
+    )
+    .unwrap();
     let tail = |k: u32| format!("key-00600x{k:04}");
     for round in 0..4u32 {
         for k in 0..1280u32 {

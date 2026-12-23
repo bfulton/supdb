@@ -374,6 +374,12 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub promote: bool,
+    /// Whether neighbouring partitions that are small or empty are made one
+    /// (`Maint::join_ranges`). False leaves each as the promotion or the
+    /// merge that made it did, for a test that needs one to stand.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub join_partitions: bool,
     /// Whether a flush that does not partition (`partition_on_flush`
     /// false) schedules the partitioning it skipped: what promotion alone
     /// turns into partitions -- a lone tombstone-free piece that fits one,
@@ -3847,6 +3853,15 @@ impl Options {
         true
     }
     #[cfg(feature = "testing")]
+    pub(crate) fn join_partitions(&self) -> bool {
+        self.join_partitions
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn join_partitions(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn compact(&self) -> bool {
         self.compact
     }
@@ -4202,6 +4217,8 @@ impl Default for Options {
             partition_bytes: Some(64 << 20),
             #[cfg(feature = "testing")]
             promote: true,
+            #[cfg(feature = "testing")]
+            join_partitions: true,
             flush_schedules: true,
             asym_pins: false,
             point_via_ord: false,

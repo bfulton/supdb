@@ -308,6 +308,9 @@ impl Maint {
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
                 self.plan_made();
             }
+            if done.is_ok() {
+                done = self.join_ranges().map(|_| ());
+            }
         }
         // A merge landed with no plan after it, or one that failed: the
         // plan it was owed is not coming from this turn, and the writer
@@ -899,7 +902,7 @@ impl Maint {
             Ok(true) => Ok(()),
             Ok(false) if read != self.shaped_at => {
                 self.shaped_at = read;
-                self.start_compact(None)
+                self.start_compact(None, false)
             }
             Ok(false) => Ok(()),
             Err(e) => Err(e),
@@ -1990,6 +1993,7 @@ impl Maint {
     pub(super) fn landed_decisions(&mut self) -> Result<()> {
         if self.opts.compact() {
             self.maybe_compact()?;
+            self.join_ranges()?;
         }
         self.chain_life = self.scan_life();
         SealCounts::add(&self.shared.seal_counts.plans, 1);
@@ -2126,7 +2130,19 @@ impl Maint {
         // Partitioning them costs one merge now and makes every later read
         // touch exactly one segment, which is the arrangement the read
         // lead was measured in.
-        self.drain_rounds(&mut Maint::drain_round)
+        self.drain_rounds(&mut Maint::drain_round)?;
+        // And its small neighbours joined, a step at a time while each
+        // leaves fewer partitions than it found.
+        let mut parts = usize::MAX;
+        while self.join_ranges()? {
+            self.join_compact()?;
+            let now = self.segs().iter().filter(|s| s.level > 0).count();
+            if now >= parts {
+                break;
+            }
+            parts = now;
+        }
+        Ok(())
     }
 
     /// One round of a flush's drain: the ranges that hold pieces merged,
@@ -2145,13 +2161,13 @@ impl Maint {
                     fences
                 };
                 if !fences.is_empty() {
-                    self.start_compact(Some(fences))?;
+                    self.start_compact(Some(fences), false)?;
                 }
             }
             Some(_) => {}
             None => {
                 if !(self.opts.promote() && self.promote_unpartitioned()?) {
-                    self.start_compact(None)?;
+                    self.start_compact(None, false)?;
                 }
             }
         }
@@ -2229,7 +2245,7 @@ impl Maint {
             // itself (`bare_due`).
             if self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
                 match self.merge_due(1, false) {
-                    None => self.start_compact(None)?,
+                    None => self.start_compact(None, false)?,
                     Some(due) if !due.is_empty() => {
                         let due = if self.opts.promote() {
                             self.promote_ranges(due)?
@@ -2237,7 +2253,7 @@ impl Maint {
                             due
                         };
                         if !due.is_empty() {
-                            self.start_compact(Some(due))?;
+                            self.start_compact(Some(due), false)?;
                         }
                     }
                     Some(_) => {}
@@ -2596,7 +2612,7 @@ impl Maint {
                     if self.opts.promote() && self.promote_unpartitioned()? {
                         return Ok(());
                     }
-                    return self.start_compact(None);
+                    return self.start_compact(None, false);
                 }
                 Ok(())
             }
@@ -2695,7 +2711,7 @@ impl Maint {
                         by.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
                     );
                 }
-                self.start_compact(Some(due))
+                self.start_compact(Some(due), false)
             }
             Some(_) => Ok(()),
         }
@@ -2914,7 +2930,7 @@ impl Maint {
                             let counts = &self.shared.seal_counts;
                             SealCounts::add(&counts.promoted, pieces.len() as u64);
                             SealCounts::add(&counts.promoted_open, open_cut);
-                            self.apply_promotion(named)?;
+                            self.apply_promotion(named, &[])?;
                         }
                         None => rest.push(f),
                     }
@@ -3016,7 +3032,7 @@ impl Maint {
         }
         match self.promotion_names(renames)? {
             Some(named) => {
-                self.apply_promotion(named)?;
+                self.apply_promotion(named, &[])?;
                 Ok(true)
             }
             None => Ok(false),
@@ -3036,7 +3052,13 @@ impl Maint {
         }
     }
 
-    pub(super) fn apply_promotion(&mut self, named: Vec<(usize, String, String)>) -> Result<()> {
+    /// `gone` are partitions that hold no key, whose ranges the renames give
+    /// to a neighbour: retired with the old names.
+    pub(super) fn apply_promotion(
+        &mut self,
+        named: Vec<(usize, String, String)>,
+        gone: &[usize],
+    ) -> Result<()> {
         let mut old_names = Vec::with_capacity(named.len());
         let mut segs = self.segs().to_vec();
         for (si, old, new) in named {
@@ -3096,6 +3118,10 @@ impl Maint {
             }
             segs[si] = std::sync::Arc::new(seg);
             old_names.push(old);
+        }
+        for &i in gone.iter().rev() {
+            debug_assert!(segs[i].level > 0 && segs[i].blob.keys() == 0);
+            old_names.push(segs.remove(i).name.clone());
         }
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;

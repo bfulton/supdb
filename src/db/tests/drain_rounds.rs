@@ -102,7 +102,7 @@ fn a_drain_whose_rounds_each_drain_a_little_takes_as_many_as_it_needs() {
                 .flatten()
                 .take(1)
                 .collect();
-            m.start_compact(Some(one))?;
+            m.start_compact(Some(one), false)?;
             m.join_compact()
         })?;
         assert_eq!(m.drain_left(), 0);

@@ -982,6 +982,202 @@ fn a_range_of_deleted_keys_is_merged_without_a_flush() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store appended to in small batches, each flushed, holds the few
+/// partitions its bytes call for and not one a flush: small neighbours are
+/// joined, each join leaving its bytes in a partition four times the size,
+/// and neighbours that hold no key are made one.
+#[test]
+fn small_flushes_leave_few_partitions_and_a_store_emptied_one() {
+    let d = scratch("join-small");
+    let opts = || Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(1 << 20),
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut most = 0;
+    for round in 0..300u32 {
+        for i in 0..10u32 {
+            let k = format!("key-{round:04}-{i:02}").into_bytes();
+            db.append(&k, b"twenty bytes of data");
+            keys.push(k);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.levels().1, 0, "round {round}: a piece left");
+        most = most.max(db.levels().0);
+    }
+    assert!(db.promotions().0 >= 290, "each batch was promoted first");
+    assert!(most <= 16, "{most} partitions of 300 flushes");
+    hold_to(&db, &keys);
+    drop(db);
+    let mut db = Db::open(&d, opts()).unwrap();
+    assert!(db.levels().0 <= 16);
+    hold_to(&db, &keys);
+    for k in &keys {
+        db.delete(k);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "an emptied store");
+    hold_to(&db, &[]);
+    // The range it left takes keys anywhere.
+    let keys = vec![b"a".to_vec(), b"key-0100".to_vec(), b"z".to_vec()];
+    for k in &keys {
+        db.append(k, b"n");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    hold_to(&db, &keys);
+    drop(db);
+    let db = Db::open(&d, opts()).unwrap();
+    hold_to(&db, &keys);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A queue -- ascending keys, each deleted a window behind -- keeps the
+/// window's bytes and partitions with no flush, whatever has passed
+/// through it: the ranges behind the window are merged by their deletes,
+/// and the empty partitions that leaves are made one.
+#[test]
+fn a_queue_never_flushed_holds_its_window() {
+    let d = scratch("queue");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 256 << 10,
+            seal_max_pct: 0,
+            partition_bytes: Some(256 << 10),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    const WINDOW: u32 = 10_000;
+    const TURNS: u32 = 12;
+    let key = |i: u32| format!("job-{i:08}").into_bytes();
+    let value = [b'v'; 200];
+    for i in 0..TURNS * WINDOW {
+        db.append(&key(i), &value);
+        if i >= WINDOW {
+            db.delete(&key(i - WINDOW));
+        }
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    let window = u64::from(WINDOW) * 212;
+    // The merges its last landings chain have what they are due to do.
+    wait_for_with(
+        || seg_bytes(&db) < 3 * window && db.levels().0 < 40,
+        || {
+            format!(
+                "{} bytes in {:?} partitions and pieces, a window of {window}",
+                seg_bytes(&db),
+                db.levels()
+            )
+        },
+    );
+    let mut first = Vec::new();
+    db.scan(b"", 1, kv(&mut |k, _| first = k.to_vec())).unwrap();
+    assert_eq!(first, key((TURNS - 1) * WINDOW));
+    db.flush().unwrap();
+    hold_to(
+        &db,
+        &((TURNS - 1) * WINDOW..TURNS * WINDOW)
+            .map(key)
+            .collect::<Vec<_>>(),
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An ascending load whose batches near a table's size is promoted and
+/// joined with nothing, however far a partition's target is above them: no
+/// merge rewrites it.
+#[test]
+fn an_ordered_load_of_whole_tables_is_joined_by_no_merge() {
+    let d = scratch("join-none");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 128 << 10,
+            partition_bytes: Some(1 << 20),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let value = [b'v'; 1000];
+    let mut keys = Vec::new();
+    for round in 0..16u32 {
+        for i in 0..64u32 {
+            let k = format!("key-{round:04}-{i:03}").into_bytes();
+            db.append(&k, &value);
+            keys.push(k);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    assert_eq!((db.seal_waits().merges, db.levels()), (0, (16, 0)));
+    hold_to(&db, &keys);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Empty partitions are made one only where no piece lies over them, which
+/// a fence taken away would leave aligned to none: with a piece over the
+/// middle of five, the two on either side of it are joined and it is not.
+#[test]
+fn an_empty_partition_under_a_piece_is_not_joined() {
+    let d = scratch("join-under-piece");
+    let opts = |join| Options {
+        seal_bytes: 32 << 10,
+        partition_bytes: Some(32 << 10),
+        l0_trigger: 4,
+        join_partitions: join,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts(false)).unwrap();
+    let keys: Vec<Vec<u8>> = (0..6000u32)
+        .map(|k| format!("key-{k:05}").into_bytes())
+        .collect();
+    for k in &keys {
+        db.append(k, b"0");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let fences = partition_fences(&d);
+    assert!(fences.len() >= 7, "partitions: {}", fences.len());
+    let end = &fences[5].0;
+    for k in keys.iter().filter(|k| *k < end) {
+        db.delete(k);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(partition_fences(&d), fences, "the premise: none joined");
+    let empty = db.partition_ranges().iter().filter(|p| p.keys == 0).count();
+    assert_eq!(empty, 5, "the premise: the first five hold no key");
+    drop(db);
+    let mut db = Db::open(&d, opts(true)).unwrap();
+    let plans = db.seal_waits().plans;
+    let k = [fences[2].0.as_slice(), b"-new"].concat();
+    db.append(&k, b"n");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    wait_past("the seal's plan", plans, || db.seal_waits().plans);
+    let now = partition_fences(&d);
+    assert_eq!(now.len(), fences.len() - 2);
+    assert_eq!(now[1], fences[2], "the range under the piece");
+    assert_eq!(pieces_of(&d, &now, 1), 1, "the piece is aligned");
+    let mut keys: Vec<_> = keys.into_iter().filter(|k| k >= end).collect();
+    keys.push(k);
+    hold_to(&db, &keys);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The capped run of due ranges a merge takes starts at the range that
 /// holds the most pieces (`Maint::cap_due`), not at the lowest key: of two
 /// ranges due at one plan, the higher, with four pieces, is merged before
@@ -2833,6 +3029,7 @@ enum CountedAgain {
 
 fn emptied_options() -> Options {
     Options {
+        join_partitions: false,
         seal_bytes: 32 << 10,
         partition_bytes: Some(32 << 10),
         l0_trigger: 2,
