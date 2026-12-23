@@ -300,10 +300,42 @@ fn chain_len(m: &MemTable, k: &[u8]) -> usize {
     n
 }
 
+/// A shared table's replaced ranges are written again under a snapshot
+/// taken before the table was made, which cannot reach them, and wait for
+/// one taken after.
+#[test]
+fn a_table_reuses_its_ranges_under_a_snapshot_older_than_it() {
+    for older in [true, false] {
+        let rd = Readers::new(false);
+        let s = rd.claim().unwrap();
+        rd.pin(s);
+        let end = rd.close_at(&rd.slots[s]);
+        let mut m = shaped(64 << 20, true);
+        m.born = end + u64::from(older);
+        rd.bump();
+        let mut l = TableLocal::default();
+        const PUTS: u64 = 20_000;
+        for n in 0..PUTS {
+            let v = [n as u8; 100];
+            let k = key(n % 8);
+            assert!(m
+                .write_shared(&mut l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v))
+                .unwrap());
+        }
+        let used = m.vals.shared_used();
+        if older {
+            assert!(used < 1 << 20, "{used} bytes for eight keys");
+        } else {
+            assert!(used as u64 > PUTS * 100, "{used} bytes, some reused");
+        }
+        rd.release(s);
+    }
+}
+
 /// A pin in a chunk past the reader table's first array is found by
-/// every sweep's walk: the epochs' alone (`oldest_pinned`, which the
+/// every sweep's walk: the epochs' alone (`oldest_reaching`, which the
 /// tables' retired indexes and recycled ranges wait out), the walk that
-/// remembers its slot (`oldest_for`), and the cipher's (`oldest_lent`);
+/// remembers its slot (`pins_for`), and the cipher's (`oldest_lent`);
 /// and once it unpins, by none. The other slots are given back first,
 /// so that the pin is the only one.
 #[test]
@@ -325,13 +357,13 @@ fn a_pin_past_the_tables_first_array_holds_every_sweep() {
     let e = rd.epoch.load(Acquire);
     rd.bump();
     rd.bump();
-    assert_eq!(rd.oldest_pinned(), e);
-    assert_eq!(rd.walk_pins_at(), (e, past));
-    assert_eq!(rd.oldest_for(u64::MAX), e);
+    assert_eq!(rd.oldest_reaching(0), e);
+    let found = rd.pins_for(u64::MAX);
+    assert_eq!((found.oldest, found.at), (e, past));
     assert_eq!(rd.oldest_lent(), e);
     rd.unpin(past);
-    assert_eq!(rd.oldest_pinned(), u64::MAX);
-    assert_eq!(rd.oldest_for(u64::MAX), u64::MAX);
+    assert_eq!(rd.oldest_reaching(0), u64::MAX);
+    assert_eq!(rd.pins_for(u64::MAX).oldest, u64::MAX);
     rd.release(past);
 }
 

@@ -203,6 +203,8 @@ impl Reader {
                 }
             }
         }
+        // A form published past a snapshot's end is one the walk may load.
+        let _reach = canonical.then(|| self.reach());
         let complete = canonical && st.forms_complete.load(AtomicOrdering::Acquire);
         // One context for the scan: its tombstone flag is a walk over every
         // segment, which a context per block paid on every sparse walk.
@@ -838,6 +840,7 @@ impl Reader {
                     );
                 }
             }
+            let _reach = self.reach();
             let published = st.forms.get(p).and_then(|f| f.get(b)).map(|s| {
                 let ptr = s.load(AtomicOrdering::Acquire);
                 if ptr.is_null() {
@@ -1423,6 +1426,7 @@ impl Reader {
                 s.census(&mut seen, &mut snaps[0]);
             }
         }
+        let _reach = self.reach();
         let sp = st.snap.load(AtomicOrdering::Acquire);
         if !sp.is_null() && seen.snaps.insert(sp as usize) {
             // SAFETY: published into the state, which this read holds,

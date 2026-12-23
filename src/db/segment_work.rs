@@ -1702,9 +1702,8 @@ impl std::ops::Deref for Maint {
 /// the bump makes and freed once no reader is pinned before it.
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
     // SAFETY: the caller swapped it out of the state pointer and owns it.
-    retire_in(&shared.readers, &shared.retired, unsafe {
-        Box::from_raw(old)
-    });
+    let old = unsafe { Box::from_raw(old) };
+    retire_in(&shared.readers, &shared.retired, old.born, old);
     shared.owe();
 }
 
@@ -1788,7 +1787,7 @@ impl<T> QuietList for RetireList<T> {
         RetireList::len_quiet(self)
     }
     fn sweep_past(&self, rd: &Readers) {
-        self.sweep(|low| rd.oldest_for(low));
+        self.sweep(rd);
     }
 }
 
@@ -1989,18 +1988,21 @@ pub(super) fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
 /// at (`Readers::read_in_flight`): an item pushed at the epoch past the
 /// current one before its bump is held by a pin at the current one, which
 /// that count passes over, and the thread slept on it.
-pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+/// `born` is the epoch the item was published at, or one before it, or
+/// `REACHED_OPEN`.
+pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
+    list.push(born, tag, item);
 }
 
 /// `item`, which its caller has just replaced in what readers follow,
 /// retired at an epoch the bump makes -- one no reader that pins from here
 /// on is below -- and the list swept past every pin.
-pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+/// `born` is `retire_bumped`'s.
+pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
-    list.sweep(|low| readers.oldest_for(low));
+    list.push(born, tag, item);
+    list.sweep(readers);
 }
 
 /// `p` published over `cur` in what readers follow, or nothing where

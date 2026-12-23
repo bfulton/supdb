@@ -10237,10 +10237,9 @@ fn a_block_shed_from_any_partition_takes_its_published_form_with_it() {
 }
 
 /// The sweep at an operation's end that a handle's pin holds remembers
-/// the pin (`Readers::oldest_for`): under a snapshot held, a
-/// flush's landing retires the state before it and the writer's scans
-/// after a commit retire snapshots, and each waits for that pin, so the
-/// sweep at every operation's end finds it. The first finds it by a walk
+/// the pin (`Readers::pins_for`): under a snapshot held, a
+/// flush's landing retires the state before it, which waits for that pin,
+/// so the sweep at every operation's end finds it. The first finds it by a walk
 /// of the reader table and remembers the slot; the ends after read that
 /// slot and walk no more -- the shortcut count moves by about one an
 /// operation and the walk count by a few. The pin released, the next
@@ -10292,9 +10291,8 @@ fn a_sweep_a_pin_holds_remembers_the_pin() {
             hits >= ops / 2 && walks <= ops / 4,
             "{name}: the ends read the remembered pin: {hits} shortcuts, {walks} walks over {ops} operations"
         );
-        let held = db.retired_waiting();
         assert!(
-            held.0 + held.1 > 0,
+            db.retired_states() > 0,
             "{name}: the pin held nothing back, so nothing tested the sweep"
         );
         r.release();

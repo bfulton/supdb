@@ -366,10 +366,13 @@ outputs of a merge beside its inputs, until it lands; the log and one
 retired file of it; and a compact form where one is built, which is a second
 copy.
 
-**A held snapshot** keeps every file, table and version that was retired
-after it was taken, until it is released. Rewriting the store under a
-snapshot therefore keeps the old store as well, in memory for what was in
-tables and on disk for what was in files. The writer never waits for it.
+**A held snapshot** keeps the files, tables and versions it reads, until it
+is released: in memory what was in tables, and on disk what was in files. The
+table that was live as it was taken is among them, with what was written to it
+until its seal. Rewriting the store under a snapshot therefore keeps the old
+store beside the new one, and rewriting it again keeps no more: what was
+published after the snapshot and replaced since is freed under it. The writer
+never waits for it.
 
 These are derived from the code. What the suite measures of them is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
@@ -477,7 +480,14 @@ Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
 reader is pinned before the bump. Neither side waits for the other: a pin
-holds memory and nothing else. The one exception is a store under a cipher,
+holds memory and nothing else. A read pins first and loads what it walks
+after, so its pin holds whatever is replaced while it stands. A snapshot loads
+its state once and then records an end beside its pin, the epoch after that
+load, and holds nothing that was published past it: each thing replaced carries
+the epoch it was published at beside the one it was replaced at. What a publish
+replaces in place inside the state a snapshot holds, a form or the scan
+snapshot, it walks with the end taken away, for that walk alone. The one
+exception to the waiting is a store under a cipher,
 where the cache waits for readers before it frees plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the

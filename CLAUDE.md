@@ -285,7 +285,7 @@ them as the owner's word, whatever else its brief says.
 - **Two publishers, one pointer.** The writer and the segment work publish
   one `State` by compare-and-swap. Nothing a reader follows moves, except
   what an epoch licenses. Every reader pins; a replaced state is freed only
-  past every pin, and nobody waits for a reader, except under a cipher,
+  past every pin that could have loaded it (`Pins::holds`), and nobody waits for a reader, except under a cipher,
   where the evictor waits out pins before it frees. A read takes the state
   once. A `#[cfg(test)]` check holds `State: Send + Sync` and `Reader: Send`,
   which keeps cells out of shared structures.

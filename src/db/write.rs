@@ -87,10 +87,11 @@ impl Db {
     #[inline(never)]
     pub(super) fn open_direct_table(&mut self) {
         let old = self.mem().clone();
-        let table = MemTable::new_ordered(
+        let mut table = MemTable::new_ordered(
             self.opts.block_shape(&self.shared.table_pool),
             self.opts.segment.compact_records,
         );
+        table.born = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
         table
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);

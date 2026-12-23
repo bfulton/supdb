@@ -112,6 +112,10 @@ pub(super) struct State {
     /// are keyed by, so either is rebuilt when the segments or the
     /// memtables change under it.
     pub(super) gen: u64,
+    /// The epoch before the state was published (`Db::swap_state`): a
+    /// snapshot whose end is short of it (`Slot::upto`) holds an older
+    /// state and cannot reach this one.
+    pub(super) born: u64,
     /// The live tables before `mem` over the store's life: bumped by
     /// every publish that replaces the live table -- a freeze, a switch,
     /// a landing that empties a handed one -- so the writer's upkeep can
@@ -447,11 +451,15 @@ pub(super) const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 /// (`Reader::set_cache_bytes`), which the others read where one of them
 /// decides to build or shed (`Reader::others_bytes`): kept by the one that
 /// builds, so that handles building side by side write no line in common.
+///
+/// And the reads and scans the handle made over a store with pieces and no
+/// partition (`Options::adaptive_shape`, `Reader::merge_asked`).
 #[repr(align(128))]
 pub(super) struct WriteCount(
     pub(super) AtomicU64,
     pub(super) std::sync::atomic::AtomicBool,
     pub(super) AtomicUsize,
+    pub(super) AtomicU64,
 );
 
 impl WriteCount {
@@ -460,6 +468,7 @@ impl WriteCount {
             AtomicU64::new(0),
             std::sync::atomic::AtomicBool::new(false),
             AtomicUsize::new(0),
+            AtomicU64::new(0),
         )
     }
 }
@@ -1887,9 +1896,42 @@ mod heads_left_raw_tests {
 /// thread every landing goes through.
 pub(super) const HEADS_A_LOOK: usize = 4;
 
-/// Things replaced in what readers follow, each with the first epoch no
-/// reader pinned at or after can reach it by, freed once every pinned
-/// reader is at or past that epoch. Any thread
+/// `RetireNode::born` of what a snapshot reaches only while its pin has no
+/// end (`Reader::reach`): a published form, a published scan snapshot. The
+/// slot it stood in is read then alone, so a snapshot between its walks
+/// holds none, whenever each was published.
+pub(super) const REACHED_OPEN: u64 = u64::MAX;
+
+/// What a sweep asks of the pins: the reader table (`Readers`), or a
+/// test's stand-in.
+pub(super) trait PinTable {
+    /// See `Readers::stands`.
+    fn stands(&self, by: usize, at: u64, born: u64) -> bool;
+    /// See `Readers::pins_for`.
+    fn pins_for(&self, lowest: u64) -> Pins;
+    /// A sweep whose every item waits for the pin that held it before.
+    fn answered(&self) {}
+}
+
+impl PinTable for Readers {
+    #[inline]
+    fn stands(&self, by: usize, at: u64, born: u64) -> bool {
+        Readers::stands(self, by, at, born)
+    }
+    #[inline]
+    fn pins_for(&self, lowest: u64) -> Pins {
+        Readers::pins_for(self, lowest)
+    }
+    fn answered(&self) {
+        self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Things replaced in what readers follow, each with the epoch it was
+/// published at and the first epoch no reader pinned at or after can reach
+/// it by, freed once no pin can reach it: none stands from before the
+/// second epoch but a snapshot's that ends short of the first
+/// (`Pins::holds`). Any thread
 /// pushes and any thread sweeps, and none of them waits: a push is one
 /// compare-and-swap onto the head, and a sweep takes the whole list with
 /// one swap, drops what no pinned reader can reach and puts the rest back
@@ -1952,7 +1994,17 @@ thread_local! {
 }
 
 pub(super) struct RetireNode<T> {
+    /// The epoch the item was published at, or one before it: a pin that
+    /// ends short of it (`Slot::upto`) cannot reach the item.
+    pub(super) born: u64,
     pub(super) epoch: u64,
+    /// The pin the last sweep found holding the item, by its slot and its
+    /// epoch, `usize::MAX` as the slot before the first: while it stands
+    /// (`Readers::stands`) the item is held, and a sweep of nothing but
+    /// such items walks no slot.
+    pub(super) by: (usize, u64),
+    /// Whether that pin stood at the look of the sweep in progress.
+    pub(super) stood: bool,
     /// Never read: held to be dropped.
     pub(super) _item: T,
     pub(super) next: *mut RetireNode<T>,
@@ -2023,10 +2075,14 @@ impl<T> RetireList<T> {
         self.splice(first, last);
     }
 
-    /// `item`, which no reader pinned at `epoch` or later can reach.
-    pub(super) fn push(&self, epoch: u64, item: T) {
+    /// `item`, published at `born` or after it, which no reader pinned at
+    /// `epoch` or later can reach.
+    pub(super) fn push(&self, born: u64, epoch: u64, item: T) {
         let node = Box::into_raw(Box::new(RetireNode {
+            born,
             epoch,
+            by: (usize::MAX, 0),
+            stood: false,
             _item: item,
             next: std::ptr::null_mut(),
         }));
@@ -2067,19 +2123,21 @@ impl<T> RetireList<T> {
         }
     }
 
-    /// Drop every item no reader pinned at `oldest()` or later can reach
-    /// -- `oldest` answering the oldest epoch a reader is pinned at -- and
-    /// keep the rest. The list is taken before the pins are read, never
+    /// Drop every item no pin of `pins` can reach (`Pins::holds`), and
+    /// keep the rest, each with the pin that holds it. The list is taken before the pins are read, never
     /// after: an item another thread retired between a read of the pins
     /// and the taking was judged against pins read before its retirement
     /// bumped the epoch, and a reader pinned at the epoch before, holding
     /// what the item is, was one those pins could miss. Taken first, every
     /// item's bump precedes the read of the pins, which is what the pin
     /// protocol (`Readers::pin`) asks of a sweep. An empty list asks
-    /// nothing, and `oldest` is where the sweep's barrier is: it is told
-    /// the lowest tag in the list, so it can answer without one when no
-    /// pin it can see is at or past that tag (`Readers::oldest_for`).
-    pub(super) fn sweep(&self, mut oldest: impl FnMut(u64) -> u64) {
+    /// nothing, and so does one whose every item waits for a pin that
+    /// stands as the last sweep found it (`RetireNode::by`): under a
+    /// snapshot held, the writer's every operation ends in such a sweep.
+    /// `pins_for` is where the sweep's barrier is: it is told the lowest
+    /// tag of the items no such pin holds, so it can answer without one
+    /// when a pin with no end is below that tag (`Readers::pins_for`).
+    pub(super) fn sweep(&self, pins: &impl PinTable) {
         // Nothing retired, in the list or in a sweep's hands.
         if self.len.load(AtomicOrdering::Relaxed) == 0 {
             return;
@@ -2101,12 +2159,17 @@ impl<T> RetireList<T> {
             while !q.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
-                unsafe {
-                    lowest = lowest.min((*q).epoch);
-                    q = (*q).next;
+                let n = unsafe { &mut *q };
+                n.stood = pins.stands(n.by.0, n.by.1, n.born);
+                if !n.stood {
+                    lowest = lowest.min(n.epoch);
                 }
+                q = n.next;
             }
-            let oldest = oldest(lowest);
+            let found = (lowest != u64::MAX).then(|| pins.pins_for(lowest));
+            if found.is_none() {
+                pins.answered();
+            }
             #[cfg(feature = "testing")]
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -2114,16 +2177,28 @@ impl<T> RetireList<T> {
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
-                let next = unsafe { (*p).next };
-                if unsafe { (*p).epoch } <= oldest {
-                    drop(unsafe { Box::from_raw(p) });
-                    freed += 1;
-                } else {
-                    unsafe { (*p).next = first };
-                    if first.is_null() {
-                        last = p;
+                let n = unsafe { &mut *p };
+                let next = n.next;
+                // What was found is of the items not held already: where a
+                // pin below them all answered, it names no other.
+                let by = match &found {
+                    Some(found) if !n.stood => found.holds(n.born, n.epoch),
+                    _ => Some(n.by),
+                };
+                match by {
+                    None => {
+                        // SAFETY: as above, and no pin can reach it.
+                        drop(unsafe { Box::from_raw(p) });
+                        freed += 1;
                     }
-                    first = p;
+                    Some(by) => {
+                        n.by = by;
+                        n.next = first;
+                        if first.is_null() {
+                            last = p;
+                        }
+                        first = p;
+                    }
                 }
                 p = next;
             }
@@ -2243,6 +2318,15 @@ impl Shared {
         let n = self.slots_claimed.load(AtomicOrdering::Relaxed);
         (ENGINE_SLOTS..n)
             .map(|s| self.write_counts[s].2.load(AtomicOrdering::Relaxed))
+            .sum()
+    }
+
+    /// The reads the handles made of a store with pieces and no partition
+    /// (`Reader::merge_asked`), summed over their slots.
+    pub(super) fn handles_unshaped(&self) -> u64 {
+        self.write_counts
+            .iter()
+            .map(|c| c.3.load(AtomicOrdering::Relaxed))
             .sum()
     }
 

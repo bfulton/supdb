@@ -49,9 +49,7 @@ impl Maint {
         // pinned before it: here and nowhere else, before this look pins,
         // and whatever the gate reads now.
         if self.shared.retired_heads.len() > 0 {
-            self.shared
-                .retired_heads
-                .sweep(|low| self.shared.readers.oldest_for(low));
+            self.shared.retired_heads.sweep(&self.shared.readers);
         }
         if !self.opts.heads_owned {
             return;
@@ -98,9 +96,7 @@ impl Maint {
             };
             let owned = seg.ord.heads_owned();
             if covered && owned {
-                if let Some(buf) = seg.disown_heads() {
-                    let tag = self.shared.readers.bump();
-                    self.shared.retired_heads.push(tag, buf);
+                if heads_retire(&self.shared, seg) {
                     self.shared.heads_events[1].fetch_add(1, AtomicOrdering::Relaxed);
                 }
             } else if near
@@ -5269,10 +5265,7 @@ impl Maint {
                         let stride = side.is_stride();
                         let old = target.z.replace(side);
                         if !old.is_null() {
-                            let tag = shared.readers.bump();
-                            shared.retired_z.push(tag, RetiredZ(old));
-                            shared.retired_z.sweep(|low| shared.readers.oldest_for(low));
-                            shared.owe();
+                            z_retire(&shared, &target, old);
                         }
                         ev.built(&built);
                         zfile::ZEvents::add(&ev.attached, 1);

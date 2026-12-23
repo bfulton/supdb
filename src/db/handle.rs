@@ -103,6 +103,14 @@ pub struct Reader {
     /// says at once (`Reader::snapshot_settle`) is owed to the outermost
     /// operation's end (`leave_by`).
     pub(super) snap_owed: std::cell::Cell<bool>,
+    /// The end of what this handle's snapshot holds, as its slot says it
+    /// (`Slot::upto`): `u64::MAX` where the handle holds no snapshot, or
+    /// one with no end (`Reader::pin_at`).
+    pub(super) upto: std::cell::Cell<u64>,
+    /// How many of the handle's walks have that end taken away
+    /// (`Reader::reach`), one more while a move of its isolation holds a
+    /// state taken since (`Reader::move_to`).
+    pub(super) reached: std::cell::Cell<u32>,
     /// What this handle's reads are to see from here on, where its caller
     /// said so from inside one of its operations (`snapshot`, `release`,
     /// `set_isolation` in a read's callback or while a cursor stands):

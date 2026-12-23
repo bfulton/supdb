@@ -28,6 +28,15 @@
 #   the publish       the compare-and-swap an unconditional swap
 #                     (`publish_over`): two publishers both replace the
 #                     state one of them read, which is retired twice;
+#   a snapshot's end  the end of a slot's pin read before the pin
+#                     (`Pins::take`): the end of the slot's last snapshot
+#                     with the pin of its next, whose state the sweep frees;
+#                     its store as it is taken away a release
+#                     (`Readers::reopen_at`): the walk loads what a sweep
+#                     that read the end still there frees; and a snapshot
+#                     with none not counted as a read in flight
+#                     (`Readers::read_in_flight`): what its walk held stands
+#                     as the thread sleeps;
 #   a stripe's hold   the reader's second reading of the lock gone
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
@@ -135,6 +144,8 @@ db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
 db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
+db::loom_models::a_snapshots_end_is_never_read_with_the_next_ones_pin
+db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
@@ -255,26 +266,24 @@ EOF
 
 red bumped src/db.rs db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind \
   "a retired state left behind past every pin" <<'EOF'
-fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
+    list.push(born, tag, item);
 }
 =>
-fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.epoch.load(AtomicOrdering::SeqCst) + 1;
-    list.push(tag, item);
+    list.push(born, tag, item);
 }
 EOF
 
 red oldest src/db.rs db::loom_models::a_pin_holds_what_it_read_beside_another_reader \
   "Causality violation" <<'EOF'
-        for (i, s) in self.slots.first().iter().enumerate() {
-            let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && v < low.0 {
+        let v = s.epoch.load(AtomicOrdering::SeqCst);
+        if v != 0 && v < self.oldest {
 =>
-        for (i, s) in self.slots.first().iter().enumerate() {
-            let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && low.0 == u64::MAX {
+        let v = s.epoch.load(AtomicOrdering::SeqCst);
+        if v != 0 && self.oldest == u64::MAX {
 EOF
 
 red release src/db.rs db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind \
@@ -293,10 +302,38 @@ EOF
 red walk src/db.rs db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read \
   "Causality violation" <<'EOF'
         if self.slots.grew() {
-            let past = self.walk_past();
+            self.walk_past(&mut pins);
 =>
         if !self.slots.grew() && self.slots.grew() {
-            let past = self.walk_past();
+            self.walk_past(&mut pins);
+EOF
+
+red end src/db.rs db::loom_models::a_snapshots_end_is_never_read_with_the_next_ones_pin \
+  "Causality violation" <<'EOF'
+        let v = s.epoch.load(AtomicOrdering::SeqCst);
+        if v != 0 && v < self.oldest {
+            match s.upto.load(AtomicOrdering::SeqCst) {
+=>
+        let upto = s.upto.load(AtomicOrdering::SeqCst);
+        let v = s.epoch.load(AtomicOrdering::SeqCst);
+        if v != 0 && v < self.oldest {
+            match upto {
+EOF
+
+red reopen src/db.rs db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads \
+  "Causality violation" <<'EOF'
+        s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
+        let _ = self.epoch.load(AtomicOrdering::SeqCst);
+=>
+        s.upto.store(u64::MAX, AtomicOrdering::Release);
+        let _ = self.epoch.load(AtomicOrdering::SeqCst);
+EOF
+
+red walks-look src/db.rs db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads \
+  "a retired state left behind past every pin" <<'EOF'
+                && !(snapshot(i) && s.upto.load(AtomicOrdering::SeqCst) != u64::MAX)
+=>
+                && !snapshot(i)
 EOF
 
 red relook src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \

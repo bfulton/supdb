@@ -2554,7 +2554,8 @@ pub struct Options {
     pub forms_fit_sweep: bool,
     /// With `forms_to_fit`: one stride, counted twice. A handle that has
     /// freed this many bytes of forms, by a shed or by dropping its
-    /// tables, asks the trim thread to look at the allocator; and the
+    /// tables, or, with `forms_to_fit` or without, by a snapshot's release,
+    /// asks the trim thread to look at the allocator; and the
     /// thread trims (`malloc_trim`) when the allocator holds this much
     /// more free than it did after its last trim, so a cache that frees
     /// what its next build takes again, on one thread, is not trimmed at

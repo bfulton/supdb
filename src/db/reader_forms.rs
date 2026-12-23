@@ -471,8 +471,16 @@ impl Reader {
     /// the option off) is asked nothing, and one whose thread is gone is
     /// asked in vain.
     pub(super) fn note_freed(&self, bytes: usize) {
+        if self.opts.forms_to_fit || self.fits_short() {
+            self.freed(bytes);
+        }
+    }
+
+    /// `note_freed` whatever the forms are kept to: what a snapshot's
+    /// release frees too (`Reader::release`).
+    pub(super) fn freed(&self, bytes: usize) {
         let stride = self.opts.forms_trim_bytes;
-        if !(self.opts.forms_to_fit || self.fits_short()) || stride == 0 || bytes == 0 {
+        if stride == 0 || bytes == 0 {
             return;
         }
         let total = self.fs().freed.get() + bytes;
@@ -1003,6 +1011,7 @@ impl Reader {
     }
 
     pub(super) fn canonical(&self, p: usize, b: usize) -> Option<&Cached> {
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
         let st = self.state();
         let e = st.forms.get(p)?.get(b)?.load(AtomicOrdering::Acquire);
         if e.is_null() {
@@ -1164,6 +1173,7 @@ impl Reader {
         if !self.opts.share_snapshot {
             return None;
         }
+        let _reach = self.reach();
         let p = self.state().snap.load(AtomicOrdering::Acquire);
         if p.is_null() {
             return None;
@@ -1187,6 +1197,7 @@ impl Reader {
         if !self.opts.share_snapshot {
             return false;
         }
+        let _reach = self.reach();
         let st = self.state();
         let mut cur = st.snap.load(AtomicOrdering::Acquire);
         loop {
@@ -1219,6 +1230,7 @@ impl Reader {
                         retire_bumped(
                             &self.shared.readers,
                             &self.shared.retired_snaps,
+                            REACHED_OPEN,
                             RetiredSnap(cur),
                         );
                         self.shared.owe();
@@ -1248,9 +1260,7 @@ impl Reader {
         }
         // Replaced in the state; one is dropped, and so freed, once every
         // handle that could be between the load and the clone has left.
-        self.shared
-            .retired_snaps
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_snaps.sweep(&self.shared.readers);
     }
 
     /// The replaced states no pinned reader can still be walking.
@@ -1259,9 +1269,7 @@ impl Reader {
     // instructions of every read's end.
     #[inline(never)]
     pub(super) fn sweep_retired_states(&self) {
-        self.shared
-            .retired
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired.sweep(&self.shared.readers);
     }
 
     /// The form files taken out of their cells that no pinned reader can
@@ -1274,9 +1282,7 @@ impl Reader {
         if self.shared.retired_z.len() == 0 {
             return;
         }
-        self.shared
-            .retired_z
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_z.sweep(&self.shared.readers);
     }
 
     /// Free the replaced canonical forms no pinned reader can
@@ -1292,9 +1298,7 @@ impl Reader {
         self.shared.readers.bump();
         // Replaced by the writer and unreachable since; one is dropped,
         // and so freed, once every reader that could hold it has left.
-        self.shared
-            .retired_forms
-            .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.retired_forms.sweep(&self.shared.readers);
     }
 
     /// The sweep at the end of an operation (`Options::forms_fit_sweep`):
@@ -1371,8 +1375,10 @@ impl Reader {
             return;
         }
         match (self.counted, self.slot) {
-            (true, Some(_)) => {
-                self.own().unshaped.fetch_add(1, AtomicOrdering::Relaxed);
+            (true, Some(slot)) => {
+                self.shared.write_counts[slot]
+                    .3
+                    .fetch_add(1, AtomicOrdering::Relaxed);
             }
             _ => SealCounts::add(&self.shared.seal_counts.unshaped, 1),
         }
@@ -1664,6 +1670,7 @@ impl Reader {
         let Some(slot) = st.forms.get(p).and_then(|f| f.get(b)) else {
             return;
         };
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
         let cur = slot.load(AtomicOrdering::Acquire);
         // SAFETY: as in `canonical`.
         if !cur.is_null() && matches!(*unsafe { &*cur }.form, Cached::Wide(_)) {
@@ -1841,6 +1848,7 @@ impl Reader {
             retire_bumped(
                 &self.shared.readers,
                 &self.shared.retired_forms,
+                REACHED_OPEN,
                 RetiredForm(old),
             );
             self.shared.owe();
@@ -1916,6 +1924,7 @@ impl Reader {
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
         let seg = self.segs()[..np].get(at)?;
         let (b, _) = self.cache_owner_of(seg, key, 0);
+        let _reach = self.reach();
         Some(match self.canonical(at, b)? {
             Cached::Clean => "clean",
             Cached::Sparse(_) => "sparse",
@@ -1964,6 +1973,7 @@ impl Reader {
         let _e = self.entered();
         let st = self.state();
         let (mut recorded, mut len, mut cap) = (0, 0, 0);
+        let _reach = self.reach();
         for slot in st.forms.iter().flat_map(|f| f.iter()) {
             let p = slot.load(AtomicOrdering::Acquire);
             if p.is_null() {
@@ -2086,6 +2096,7 @@ impl Reader {
         if *g != gen || mine.frozen_copied() {
             return false;
         }
+        let _reach = self.reach();
         let p = st.snap.load(AtomicOrdering::Acquire);
         // SAFETY: as in `adopt_snapshot`: published into the state this
         // handle has pinned, and freed only past every reader pinned then.

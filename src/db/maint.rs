@@ -899,7 +899,7 @@ impl Maint {
         if !look && !self.shared.unshaped_wake.load(AtomicOrdering::Acquire) {
             return;
         }
-        let read = self.shared.readers.stat(|s| &s.unshaped)
+        let read = self.shared.handles_unshaped()
             + self
                 .shared
                 .seal_counts
@@ -1747,7 +1747,7 @@ impl Maint {
             // Bound by its records as every table the writer makes is
             // (`Db::fresh_table`): made unbound, it took writes past the key
             // section's limit and its seal was refused.
-            let t = self.opts.live_table(
+            let mut t = self.opts.live_table(
                 &self.shared.table_pool,
                 self.shared.shared_cap.load(AtomicOrdering::Relaxed),
                 // What a merge over the set this publishes would hold for
@@ -1757,6 +1757,7 @@ impl Maint {
                 &self.shared.seal_counts.publishes,
                 Platform::Unread,
             )?;
+            t.born = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
             t.recs_bound
                 .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
             Some(std::sync::Arc::new(t))
@@ -2495,6 +2496,7 @@ impl Maint {
                 mem,
                 frozen,
                 gen: cur.gen + 1,
+                born: 0,
                 lives: cur.lives + u64::from(swapped_live),
                 replaced: std::sync::Mutex::new(
                     cur.replaced_after(swapped_live.then_some(&cur.mem), from),
@@ -3203,6 +3205,10 @@ impl Maint {
     /// A segment this store wrote, opened to be installed: an index its
     /// open rebuilt is counted (`Db::ord_rebuilt_at_install`).
     pub(super) fn count_install(&self, seg: &Seg) {
+        seg.born.store(
+            self.shared.readers.epoch.load(AtomicOrdering::SeqCst),
+            AtomicOrdering::Relaxed,
+        );
         if seg.ord_rebuilt {
             self.shared
                 .ord_rebuilt_at_install

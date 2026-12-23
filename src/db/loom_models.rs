@@ -25,7 +25,7 @@ use super::{
     asleep_seen, close_to_writes, look_lives, look_stands, publish_over, put_where_empty,
     raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
     seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists, take_waiting,
-    write_reads_closed, QuietEnd, QuietList, Readers, RetireList,
+    write_reads_closed, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -36,11 +36,15 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
 /// once a sweep has freed it.
 struct Payload {
     cell: UnsafeCell<u32>,
+    /// The epoch before it was published, as `State::born`: no word of the
+    /// model's, being written before the publish and read past it.
+    born: std::sync::atomic::AtomicU64,
 }
 
 fn payload() -> *mut Payload {
     Box::into_raw(Box::new(Payload {
         cell: UnsafeCell::new(1),
+        born: std::sync::atomic::AtomicU64::new(0),
     }))
 }
 
@@ -134,15 +138,7 @@ impl World {
     fn leave(&self, slot: usize) {
         self.readers.unpin(slot);
         if self.retired.len() > 0 {
-            self.retired.sweep(|low| {
-                let pre = self.readers.block_slot.load(Relaxed);
-                let o = self.readers.oldest_for(low);
-                let post = self.readers.block_slot.load(Relaxed);
-                self.log.lock().unwrap().push(format!(
-                    "slot {slot} sweep low {low} oldest {o} block {pre}->{post}"
-                ));
-                o
-            });
+            self.retired.sweep(&self.readers);
             let len = self.retired.len();
             self.log
                 .lock()
@@ -162,12 +158,19 @@ impl World {
         loop {
             let cur = self.state.load(Acquire);
             read(cur);
+            // As `Db::swap_state` stamps the state it publishes.
+            // SAFETY: the model keeps every payload until its run ends.
+            unsafe { &*next }
+                .born
+                .store(self.readers.epoch.load(SeqCst), Relaxed);
             if publish_over(&self.state, cur, next) {
                 self.log
                     .lock()
                     .unwrap()
                     .push(format!("slot {slot} published"));
-                retire_in(&self.readers, &self.retired, Gone(cur));
+                // SAFETY: as above.
+                let born = unsafe { &*cur }.born.load(Relaxed);
+                retire_in(&self.readers, &self.retired, born, Gone(cur));
                 let len = self.retired.len();
                 self.log
                     .lock()
@@ -188,7 +191,7 @@ impl World {
         let cur = self.state.load(Acquire);
         read(cur);
         assert!(publish_over(&self.state, cur, next), "the one publisher");
-        retire_bumped(&self.readers, &self.forms, Gone(cur));
+        retire_bumped(&self.readers, &self.forms, REACHED_OPEN, Gone(cur));
         self.leave(slot);
     }
 
@@ -211,12 +214,38 @@ impl World {
     }
 
     /// A handle's snapshot and its release (`Reader::snapshot`,
-    /// `Reader::release`): pinned and flagged, the state read; then the
-    /// flag down, and the release's unpin and sweep (`release_and_sweep`).
+    /// `Reader::release`): pinned, the state loaded, the pin given its end
+    /// (`Readers::close_at`) and flagged, and the state read; then the end
+    /// taken away, the flag down, and the release's unpin and sweep
+    /// (`release_and_sweep`).
     fn snapshot_read(&self, slot: usize) {
+        let s = &self.readers.slots[slot];
         self.readers.pin(slot);
+        let held = self.state.load(Acquire);
+        self.readers.close_at(s);
         self.snapshots[slot].store(true, SeqCst);
+        read(held);
+        self.release(slot);
+    }
+
+    /// A snapshot's walk of what is replaced in place in the state it holds
+    /// (`Reader::reach`): the end taken away, the word loaded and what it
+    /// named read, and the end put back; then the release. The model's one
+    /// pointer is that word here, so the snapshot loads nothing by it as it
+    /// is taken.
+    fn snapshot_walk(&self, slot: usize) {
+        let s = &self.readers.slots[slot];
+        self.readers.pin(slot);
+        let end = self.readers.close_at(s);
+        self.snapshots[slot].store(true, SeqCst);
+        self.readers.reopen_at(s);
         read(self.state.load(Acquire));
+        self.readers.reclose_at(s, end);
+        self.release(slot);
+    }
+
+    fn release(&self, slot: usize) {
+        self.readers.reopen_at(&self.readers.slots[slot]);
         self.snapshots[slot].store(false, SeqCst);
         let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
         release_and_sweep(&self.readers, &self.readers.slots[slot], &lists);
@@ -363,6 +392,50 @@ fn a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind() {
     });
 }
 
+/// Two snapshots of one handle, one after the other, beside two publishes:
+/// each reads the state it loaded until its release. The sweep judges a
+/// slot by its pin and its end, two words, and the end it reads with the
+/// second snapshot's pin is that one's or none, never the first's, which
+/// is short of the state the second loaded (`Pins::take`).
+#[test]
+fn a_snapshots_end_is_never_read_with_the_next_ones_pin() {
+    model(2, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || {
+            r.snapshot_read(rs);
+            r.snapshot_read(rs);
+        });
+        w.publish(ws);
+        w.publish(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(2);
+    });
+}
+
+/// A snapshot's walk of a word a publish replaces in place, published past
+/// the snapshot's end: the end is taken away before the word is loaded
+/// (`Readers::reopen_at`), so that either the sweep of what was replaced
+/// finds a pin with no end, or the walk loads what replaced it. And what
+/// the walk held is freed though the walk's end sweeps nothing: the quiet
+/// sweep counts a snapshot with no end as a read in flight
+/// (`Readers::read_in_flight`).
+#[test]
+fn a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads() {
+    model(3, || {
+        let w = World::new(2);
+        let (rs, ws) = (w.claim(), w.claim());
+        let r = w.clone();
+        let reader = loom::thread::spawn(move || r.snapshot_walk(rs));
+        w.publish_form(ws);
+        w.quiet();
+        reader.join().unwrap();
+        w.settled(1);
+    });
+}
+
 /// A handle's read against a retirement to a list no leave sweeps, pushed
 /// at the epoch its bump makes (`retire_bumped`): the quiet sweep counts
 /// the read's pin, below the epoch the sweep began at, as holding what
@@ -409,7 +482,7 @@ fn a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read() {
 }
 
 /// Two readers' pins against one publish: the oldest pin holds the state
-/// whichever reader the sweep finds first (`Readers::oldest_for`'s
+/// whichever reader the sweep finds first (`Readers::pins_for`'s
 /// remembered pin).
 #[test]
 fn a_pin_holds_what_it_read_beside_another_reader() {
@@ -543,13 +616,13 @@ fn a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind() {
         let list = Arc::new(RetireList::<u64>::new());
         let slot = rd.claim_in(0..1).expect("a slot");
         rd.pin(slot);
-        list.push(rd.bump(), 0);
+        list.push(0, rd.bump(), 0);
         let (r, l) = (rd.clone(), list.clone());
         let leaver = loom::thread::spawn(move || {
             r.unpin(slot);
-            l.sweep(|low| r.oldest_for(low));
+            l.sweep(&*r);
         });
-        list.sweep(|low| rd.oldest_for(low));
+        list.sweep(&*rd);
         leaver.join().unwrap();
         assert_eq!(list.len(), 0, "an item left behind past every pin");
     });
