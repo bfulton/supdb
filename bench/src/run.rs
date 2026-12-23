@@ -10916,8 +10916,10 @@ fn round_secs(size: u64) -> f64 {
 /// What a run asks of the machine, said before it starts: the keys and
 /// bytes of its largest store, the disk it needs beside what is free, and
 /// about how long its timed passes take. The time is for every pass of the
-/// scale with the store in memory; a rung past memory waits on the device
-/// and takes longer, by how much no banked row says.
+/// scale with the store in memory and values of a hundred bytes, and it is
+/// not the run's: a rung past memory waits on the device, longer values take
+/// longer, and a round does work outside its timed passes. No banked row
+/// says how much any of the three adds, so the line names them.
 pub fn asks(plan: &Plan, root: &Path) -> String {
     let rungs = ladder_from(plan.bottom, plan.top);
     let top = rungs.last().copied().unwrap_or(0);
@@ -10930,7 +10932,8 @@ pub fn asks(plan: &Plan, root: &Path) -> String {
         .or_else(|| Some(crate::env::capture().mem_total_kb * 1024));
     let past = memory.is_some_and(|m| top * record > m);
     format!(
-        "up to {top} keys, {} of records; {} of disk{}; about {} of timed passes{}",
+        "up to {top} keys, {} of records; {} of disk{}; about {} of timed passes{}{}; the run \
+         takes longer than its timed passes, by what is done between them",
         gb(top * record),
         gb(disk_need(plan, top)),
         free_bytes(root).map_or(String::new(), |f| format!(", of {} free", gb(f))),
@@ -10940,6 +10943,14 @@ pub fn asks(plan: &Plan, root: &Path) -> String {
             format!("{:.0} hours", secs / 3600.0)
         } else {
             format!("{:.0} days", secs / 86_400.0)
+        },
+        if plan.value_size > VALUE_SIZE {
+            format!(
+                " with values of {VALUE_SIZE} bytes, and more with these of {}",
+                plan.value_size
+            )
+        } else {
+            String::new()
         },
         if past {
             ", and more for the stores past memory; --top N stops it lower"
@@ -12579,6 +12590,16 @@ mod tests {
         );
         assert!(small.contains(" minutes of timed passes"), "{small}");
         assert!(!small.contains("past memory"), "{small}");
+        // It is not the run's length, and says so; nor is it that of longer
+        // values, which only a run of them is told.
+        let whole = "; the run takes longer than its timed passes, by what is done between them";
+        assert!(small.ends_with(whole), "{small}");
+        assert!(!small.contains("with values of"), "{small}");
+        let mut long = plan(10_000);
+        long.value_size = 1024;
+        let long = super::asks(&long, &root);
+        let more = " of timed passes with values of 100 bytes, and more with these of 1024; the";
+        assert!(long.contains(more), "{long}");
         let vast = super::asks(&plan(10_000_000_000), &root);
         assert!(vast.contains(" days of timed passes, and more for the stores past memory"));
         let mut twice = plan(3_000_000);

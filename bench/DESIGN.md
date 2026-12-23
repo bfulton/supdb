@@ -116,6 +116,10 @@ of ids beside it (`latest/` and `latest-ids/`).
 A row of another value length is a series of its own too (`--value-size
 1024`). At 100 bytes every supdb value lies inline in its index record
 (`Options::inline_bytes` is 256); at 1,024 every one is in a value block.
+Such a row asks whether the engines' order holds for larger values. It is
+`bench run --scale full --top 1000000 --value-size 1024`: it stops at a
+million keys, a gigabyte of values, for the hours a larger store would take.
+FASTER is not in it, since its binding takes values of 100 bytes alone.
 
 ### Sizes
 
