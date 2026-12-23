@@ -85,7 +85,17 @@ pub(super) fn draw_run_seed(start: u64) -> u64 {
 /// a file too short to hold one, without one, or whose note's CRC does not
 /// hold.
 pub(super) fn head_note_of(head: &[u8]) -> Option<(u64, u64)> {
-    let n = head.get(RUN_NOTE_OFF..RUN_NOTE_OFF + 24)?;
+    head_note_at(head, RUN_NOTE_OFF)
+}
+
+/// Whether a run's file says a sync of it returned (`RUN_SYNCED_OFF`).
+pub(super) fn run_said_synced(head: &[u8]) -> bool {
+    head_note_at(head, RUN_SYNCED_OFF).is_some_and(|(magic, _)| magic == RUN_SYNCED_MAGIC)
+}
+
+/// `head_note_of`, of the note at `at`.
+pub(super) fn head_note_at(head: &[u8], at: usize) -> Option<(u64, u64)> {
+    let n = head.get(at..at + 24)?;
     let w = |i: usize| u64::from_le_bytes(n[i * 8..i * 8 + 8].try_into().expect("eight"));
     (w(2) == crc32(&n[..16]) as u64).then(|| (w(0), w(1)))
 }
@@ -218,6 +228,10 @@ pub(super) struct Wal {
     /// Whether the header is `WAL_LOOSE_RUN`, so a second run closing
     /// loose before the file's first frame rewrites nothing.
     pub(super) after_run: bool,
+    /// Where such a run this process closed ends, the file's first
+    /// sequence: what `chain` names in the file's first page. Zero for a
+    /// file behind none.
+    pub(super) run_end: u64,
     /// How far from the file's start its pages have been dropped from
     /// the page cache (`WAL_DROP_BYTES`), a page boundary.
     pub(super) dropped: u64,
@@ -1131,6 +1145,7 @@ impl Wal {
             seed: wal_seed(id),
             loose: kind != WAL_CHAINED,
             after_run: kind == WAL_LOOSE_RUN,
+            run_end: 0,
             dropped: 0,
             head: head.len() as u64,
             enc,
@@ -1394,6 +1409,7 @@ impl Wal {
             seed: wal_seed(id),
             loose: kind != WAL_CHAINED,
             after_run: kind == WAL_LOOSE_RUN,
+            run_end: 0,
             dropped: 0,
             extent,
             pads: enc.is_none(),
@@ -1614,6 +1630,7 @@ impl Wal {
             seed: wal_seed(id),
             loose,
             after_run,
+            run_end: 0,
             dropped: 0,
             head,
             enc,
@@ -2429,6 +2446,19 @@ impl Wal {
         let mut head = [0u8; WAL_SEALED_LEN - WAL_HEAD.len()];
         head[0] = WAL_CHAINED | if self.paged { WAL_PAGED } else { 0 };
         let n = match &self.enc {
+            // Every file and run before this one is on the device as this is
+            // called, so a file begun behind a run says so by number in its
+            // first page's header, beside the kind and in its sector: the
+            // run holds no frame for a page of the log to name, and lost
+            // with nothing after it would read as one no sync covered.
+            None if self.run_end > 0 && self.paged => {
+                head[1..1 + WAL_PAGE_HEAD].copy_from_slice(&wal_page_header(
+                    self.id,
+                    0,
+                    self.run_end,
+                ));
+                1 + WAL_PAGE_HEAD
+            }
             None => 1,
             Some(enc) => {
                 head[1..9].copy_from_slice(&enc.id().to_le_bytes());
@@ -2447,6 +2477,7 @@ impl Wal {
         f.write_all(&head[..n])?;
         self.loose = false;
         self.after_run = false;
+        self.run_end = 0;
         if let Some(t) = trace {
             t.push((vault::real(&self.path), None));
         }
@@ -2476,6 +2507,7 @@ impl Wal {
     pub(super) fn mark_loose_run(&mut self) -> Result<()> {
         debug_assert!(self.holds_no_frame(), "a header marked ahead of its frames");
         debug_assert!(self.enc.is_none(), "a sealed log marked for a run");
+        self.run_end = self.seq;
         if self.after_run {
             return Ok(());
         }

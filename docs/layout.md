@@ -347,6 +347,8 @@ Page header:
 | 4 | 8 | u64 | `durable` | Every commit with a sequence below this was on the device when the header was written. |
 | 12 | 4 | u32 | `check` | `crc32c(magic ‖ durable as u64 ‖ id as u64 ‖ page_index as u64) ^ wal_seed(id)`, where `page_index` = the header's page number (0 for the header at offset 8). |
 
+Page 0's header is written once more where the file began behind a run that closed unsynced (`WAL_LOOSE_RUN`). The first sync that covers the run writes the chained kind and, in the same sector, a page header whose `durable` is the file's first sequence.
+
 The frame walk does not read page headers. It skips them by position. Their only use is the open's check that no header that verifies names a `durable` past the history the walk reached (section 5.6).
 
 Example: id 7, page 1, `durable` 5 gives `53 55 50 47 05 00 00 00 00 00 00 00 98 6d 7a 7c`.
@@ -443,7 +445,9 @@ Every segment a store writes has this order, called *records first*. Section 6.1
 | 1024 | 360 | Extension (section 6.2) |
 | 1384 | 664 | Zero |
 | 2048 | 32 | Note: a run's note or a merge note (section 6.3), or zero |
-| 2080 | 992 | Zero |
+| 2080 | 480 | Zero |
+| 2560 | 24 | A run's word that a sync of it returned (section 6.3), or zero |
+| 2584 | 488 | Zero |
 | 3072 | 32 | A copy of a run's note, or zero |
 | 3104 | 992 | Zero |
 
@@ -526,6 +530,8 @@ The reader tries 2048, then 3072, and takes the first note whose kind is one of 
 
 Example: unchained, `start` 100, `seed` `0x0123456789ABCDEF`:
 `33 4e 55 52 44 50 55 53 64 00 00 00 00 00 00 00 ef cd ab 89 67 45 23 01 3b 24 a1 cf 00 00 00 00`.
+
+Once a sync that covered a commit of the run has returned, the writer puts a word at 2560. It is `kind u64 ‖ start u64 ‖ crc u64`, with kind `0x5355504452555359` (`RUN_SYNCED_MAGIC`, bytes `59 53 55 52 44 50 55 53`), the run's `start`, and the CRC-32C of bytes 0..16, zero-extended. The next sync of the file covers it, and the finish writes it again. An open refuses a run with no valid note that has this word, since the note was on the device before it.
 
 A merge note marks a merge's output. It is at 2048 only, and 3072 stays zero:
 
@@ -849,7 +855,7 @@ A run's records take sequence numbers one each, from the note's `start`, in file
 
 When a run closes, or an open resumes it, the file is cut at its last good marker and finished as a segment in place, with generation 1:
 
-- The superblock page is written whole: slots, extension, and the note again at 2048 and 3072.
+- The superblock page is written whole: slots, extension, the note again at 2048 and 3072, and the word at 2560 where the file had it.
 - The section header is written at 4096. Its `recs_len` covers the whole stream, markers included.
 - The fence, directory, hash table, row and an empty block table follow the last marker (section 6.5).
 
@@ -1100,7 +1106,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Superblock field 9 bits 1-7 and 16-63 | 0 | refused if set |
 | segment | Superblock fields 5, 8 | = fields 4, 7 | checked equal to fields 4 and 7 |
 | segment | Slot B | Copy of slot A | used only when slot A is invalid; a damaged slot A is therefore silent damage |
-| segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..3072, 3104..4096 | 0 | ignored, under the rule below |
+| segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..2560, 2584..3072, 3104..4096 | 0 | ignored, under the rule below |
 | segment | Extension words 6, 7 (`hash`) | Written | ignored, under a checksum |
 | segment | Extension words 10-17 | 0 | used: a zero length or offset means no copy (section 6.2) |
 | segment | Extension words 14, 17, high 32 bits | 0 | ignored, under a checksum |
