@@ -85,6 +85,11 @@ pub struct LongRow {
     /// The reads for each one timed (`line::READS`).
     pub every: u32,
     pub runs: Vec<LongRun>,
+    /// What the store's device wrote over `IDLE_SECS` with nothing of a run
+    /// going, once a sitting: its count is the whole device's, so this is
+    /// what else is in a run's.
+    #[serde(default)]
+    pub idle_bytes: Vec<u64>,
     /// The runs an arm cannot make, each with why: arm, workload, reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<(String, String, String)>,
@@ -121,9 +126,14 @@ pub struct LongRun {
     /// Which run of the arm and the workload this is, from one.
     pub run: u32,
     pub utc: String,
-    /// The run was killed by its limit, and holds nothing.
+    /// The run was killed by its limit, and holds no line.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub killed: bool,
+    /// The seconds the killed run's pass had gone on, by the clock of the
+    /// process that started it; none where it had not begun, and died in
+    /// its load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed_after: Option<f64>,
     pub line: Line,
     /// `moves`' phases, each with the second it began in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -138,6 +148,11 @@ pub struct LongRun {
 pub struct End {
     pub device_start: Option<u64>,
     pub device_stop: Option<u64>,
+    /// The seconds of the filesystem's sync the stop is read after, through
+    /// which the engine's own threads go on: what they wrote then is the
+    /// pass's by this count, and not owed.
+    #[serde(default)]
+    pub stop_sync_secs: f64,
     pub device_settled: Option<u64>,
     pub settle_secs: f64,
     /// The engine's own word of what stood over it, at the stop and settled.
@@ -147,7 +162,8 @@ pub struct End {
 }
 
 impl End {
-    /// What the device wrote for the engine to finish.
+    /// What the device wrote for the engine to finish, less what its own
+    /// threads wrote of it during the sync at the stop (`stop_sync_secs`).
     pub fn owed(&self) -> Option<u64> {
         Some(self.device_settled?.saturating_sub(self.device_stop?))
     }
@@ -190,8 +206,9 @@ pub fn cannot(arm: &str, workload: &str, size: u64, limit: Option<u64>) -> Optio
     ))
 }
 
-/// Runs `arms` over `workloads`, `runs` times, each a process of its own,
-/// adding each to `row` and writing it at `path` as it ends. The arms take
+/// Runs `arms` over `workloads` until `row` has `runs` of each, each a
+/// process of its own, adding each to `row` and writing it at `path` as it
+/// ends, so a sitting that was cut is taken up by the next. The arms take
 /// turns inside a workload, in an order each run has of its own.
 pub fn sitting(
     row: &mut LongRow,
@@ -208,16 +225,19 @@ pub fn sitting(
     plan.value_size = row.value_size;
     plan.compress = row.compress;
     let made = (|| {
+        row.idle_bytes.extend(idle_bytes(&root, IDLE_SECS)?);
         let mut n = 0;
-        for _ in 0..runs {
+        for turn in 0..runs {
             for workload in workloads {
                 let before = |row: &LongRow, arm: &str| {
                     let of = |r: &&LongRun| r.arm == arm && r.workload == *workload;
                     row.runs.iter().filter(of).count() as u32
                 };
-                let turn = before(row, &arms[0]) as usize;
-                for ai in run::rep_order(arms.len(), turn) {
+                for ai in run::rep_order(arms.len(), turn as usize) {
                     let arm = &arms[ai];
+                    if before(row, arm) > turn {
+                        continue;
+                    }
                     let limit = bound.map(Bound::limit);
                     if let Some(why) = cannot(arm, workload, row.size, limit) {
                         let out = (arm.clone(), workload.clone(), why);
@@ -252,6 +272,21 @@ pub fn sitting(
     made
 }
 
+/// The seconds a sitting counts its device idle.
+const IDLE_SECS: f64 = 10.0;
+
+/// What the device under `dir` writes in `secs` with nothing of this process
+/// going, or none where it has no count.
+fn idle_bytes(dir: &Path, secs: f64) -> Result<Option<u64>, String> {
+    let device = DeviceWrites::of(dir);
+    let written = || device.as_ref().and_then(DeviceWrites::written_bytes);
+    env::sync_filesystem(dir)?;
+    let before = written();
+    std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+    let after = written();
+    Ok(after.zip(before).map(|(a, b)| a.saturating_sub(b)))
+}
+
 /// The row at `path`, whole at every moment.
 pub fn write(row: &LongRow, path: &Path) -> Result<(), String> {
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
@@ -274,7 +309,7 @@ pub fn read(path: &Path) -> Result<LongRow, String> {
 fn said(r: &LongRun) -> String {
     let head = format!("{} {} run {}", r.arm, r.workload, r.run);
     if r.killed {
-        return format!("{head}: killed under its limit");
+        return format!("{head}: {}", death(r));
     }
     let whole = Whole::of(&r.line);
     format!(
@@ -288,6 +323,14 @@ fn said(r: &LongRun) -> String {
         r.end.owed().map_or("?".into(), |b| (b >> 20).to_string()),
         r.end.settle_secs
     )
+}
+
+/// How a killed run ended, in words.
+pub fn death(r: &LongRun) -> String {
+    match r.killed_after {
+        Some(s) => format!("killed under its limit after {s:.0} s"),
+        None => "killed under its limit in its load".into(),
+    }
 }
 
 /// A line's own summary, derived whenever it is read and never kept.
@@ -340,6 +383,8 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
     let status = cmd
         .status()
         .map_err(|e| format!("spawning the run's process: {e}"))?;
+    let began = std::fs::metadata(began(&spec.dir)).and_then(|m| m.modified());
+    let killed_after = (began.ok()).and_then(|t| Some(t.elapsed().ok()?.as_secs_f64()));
     let _ = std::fs::remove_dir_all(&spec.dir);
     if !status.success() {
         use std::os::unix::process::ExitStatusExt as _;
@@ -350,6 +395,7 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
                 run: spec.run,
                 utc: crate::row::utc_now(),
                 killed: true,
+                killed_after,
                 line: Line::default(),
                 phases: Vec::new(),
                 end: End::default(),
@@ -362,6 +408,11 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
     }
     let text = std::fs::read_to_string(&spec.out).map_err(|e| format!("the run's result: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("the run's result: {e}"))
+}
+
+/// The file a run's process makes as its pass begins, beside its store.
+fn began(store: &Path) -> PathBuf {
+    store.with_extension("began")
 }
 
 /// A run's own process: `bench long-pass SPEC`.
@@ -394,18 +445,21 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         run: spec.run,
         utc: crate::row::utc_now(),
         killed: false,
+        killed_after: None,
         line: Line::default(),
         phases: Vec::new(),
         end: End::default(),
     };
     let device = DeviceWrites::of(&spec.dir);
     let written = || device.as_ref().and_then(DeviceWrites::written_bytes);
+    let begins = || std::fs::write(began(&spec.dir), "").map_err(|e| format!("its mark: {e}"));
     // The pass's own count of its operations, held to the line's.
     let made = if spec.workload == YCSB_A {
         let mix = &ycsb::STORES[0][0];
         ycsb::Store::load(e, arm, size, spec.plan.batch, &payload)?;
         env::sync_filesystem(&spec.dir)?;
         done.end.device_start = written();
+        begins()?;
         let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, spec.secs, spec.every);
         let mut s = ycsb::Store::over(&mut timed, arm, size, &payload);
         let ran = s.run(mix, 0, spec.secs, spec.secs)?;
@@ -424,6 +478,7 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
             moves::MOVES => spec.secs * moves::PHASES.len() as f64,
             _ => spec.secs,
         };
+        begins()?;
         let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, whole, spec.every);
         let made = if spec.workload == moves::MOVES {
             let made = moves::run(&mut timed, size, &km, spec.secs, &payload)?;
@@ -503,7 +558,9 @@ fn end(
         named.map(|(n, v)| (n.to_string(), v)).collect()
     };
     end.standing_stop = standing(e);
+    let t = Instant::now();
     env::sync_filesystem(dir)?;
+    end.stop_sync_secs = t.elapsed().as_secs_f64();
     end.device_stop = written();
     let t = Instant::now();
     e.sync()?;
@@ -603,6 +660,7 @@ pub(crate) mod tests {
             run,
             utc: "20261223T000000Z".into(),
             killed: false,
+            killed_after: None,
             line: Line {
                 ops: ops.to_vec(),
                 slowest_us: vec![1.0; ops.len()],
@@ -630,6 +688,7 @@ pub(crate) mod tests {
             secs: 4.0,
             every: 1,
             runs,
+            idle_bytes: Vec::new(),
             left_out: Vec::new(),
         }
     }

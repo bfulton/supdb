@@ -142,7 +142,8 @@ long   passes of minutes, read by the second (DESIGN.md, Long passes), each a pr
        --every reads for each one timed (default 16)
        --bound as for run, --quarter a quarter of the store's records
        --show  print a row's tables, and with --figures draw its figures into DIR
-       --row   add the runs to this row, which the same binary wrote on the same machine
+       --row   run what this row lacks of --runs, which the same binary wrote on a machine
+               of the same class
 gate   compares ROW to the last ten rows of its class and scale under runs/ (--runs, default runs);
        exits 1 if any quantity is worse than every one of them, or if the row carries a pass
        killed under its bound; 3, not judged, where no engine cell had ten prior rows of its
@@ -738,6 +739,7 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
         secs,
         every,
         runs: Vec::new(),
+        idle_bytes: Vec::new(),
         left_out: Vec::new(),
     };
     let path = match a.get("--row") {

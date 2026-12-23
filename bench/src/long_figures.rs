@@ -14,7 +14,7 @@
 
 use crate::figures::{dash_attr, esc, pretty, si, style, BLUE, FONT, GREY, INK, MUTED, RULE};
 use crate::line::Line;
-use crate::long::{LongRow, LongRun, Whole};
+use crate::long::{death, LongRow, LongRun, Whole};
 use crate::moves;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -217,7 +217,14 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
     if arms.is_empty() {
         return None;
     }
-    let without: Vec<_> = row.left_out.iter().filter(|l| l.1 == workload).collect();
+    let left = row.left_out.iter().filter(|l| l.1 == workload);
+    let mut without: Vec<(&str, &str, String)> = left
+        .map(|(arm, _, why)| (arm.as_str(), "does not run here", why.clone()))
+        .collect();
+    let killed = |r: &&LongRun| r.workload == workload && r.killed;
+    for r in row.runs.iter().filter(killed) {
+        without.push((&r.arm, "killed", format!("run {}: {}", r.run, death(r))));
+    }
     let under = |arm: &str| {
         let l = &runs_of(row, workload, arm)[0].line;
         MARKS.iter().filter(|(c, _)| grew(l, c).is_some()).count() as f64 * MARK
@@ -294,7 +301,7 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
         top = foot + GAP;
     }
     time_axis(&mut s, foot + 6.0, secs);
-    for (arm, _, why) in without {
+    for (arm, what, why) in &without {
         top += 10.0;
         rule(&mut s, LEFT, top + PANEL, LEFT + PLOT, top + PANEL, RULE);
         rule(&mut s, LEFT, top, LEFT, top + PANEL, RULE);
@@ -306,14 +313,7 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
             style(arm).0,
             pretty(arm),
         );
-        text(
-            &mut s,
-            LEFT + PLOT + 8.0,
-            top + 25.0,
-            "start",
-            MUTED,
-            "does not run here",
-        );
+        text(&mut s, LEFT + PLOT + 8.0, top + 25.0, "start", MUTED, what);
         for (i, line) in wrapped(why, 84).iter().enumerate() {
             let y = top + 14.0 + 14.0 * i as f64;
             text(&mut s, LEFT + 8.0, y, "start", MUTED, line);
@@ -489,7 +489,14 @@ pub fn tables(row: &LongRow) -> String {
     );
     for r in &row.runs {
         if r.killed {
-            let _ = writeln!(s, "| {} | {} | {} | killed |", r.workload, r.arm, r.run);
+            let _ = writeln!(
+                s,
+                "| {} | {} | {} | {} |",
+                r.workload,
+                r.arm,
+                r.run,
+                death(r)
+            );
             continue;
         }
         let w = Whole::of(&r.line);
@@ -520,6 +527,12 @@ pub fn tables(row: &LongRow) -> String {
             n(grew("merges")),
             grew("stall_us").map_or("-".into(), |u| format!("{:.1}", u as f64 / 1e6)),
             n(switched)
+        );
+    }
+    if let Some(most) = row.idle_bytes.iter().max() {
+        let _ = writeln!(
+            s,
+            "\nThe device wrote {most} bytes over ten idle seconds at most."
         );
     }
     for (arm, workload, why) in &row.left_out {
@@ -613,9 +626,14 @@ mod tests {
         let mut row = row_of(vec![run_of("supdb", "mix100s-E", 1, &[1, 2])]);
         let out = |w: &str| ("faster".to_string(), w.to_string(), "no scan".to_string());
         row.left_out = vec![out("mix100s-E"), out("mix100s-A")];
+        let mut dead = run_of("lmdb", "mix100s-E", 1, &[]);
+        (dead.killed, dead.killed_after) = (true, Some(41.7));
+        row.runs.push(dead);
         let svg = steadiness(&row, "mix100s-E").unwrap();
         assert_eq!(svg.matches("does not run here").count(), 1);
         assert!(svg.contains(">no scan<") && svg.contains(">FASTER<"));
+        assert!(svg.contains(">run 1: killed under its limit after 42 s<"));
+        assert!(tables(&row).contains("| lmdb | 1 | killed under its limit after 42 s |"));
         assert_eq!(wrapped("a bb ccc d", 4), ["a bb", "ccc", "d"]);
     }
 

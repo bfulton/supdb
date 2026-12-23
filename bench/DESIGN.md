@@ -267,8 +267,9 @@ second half can be answered from an engine's bounds, and the first only by
 what the engine keeps for the purpose or by a search.
 
 Each engine has what it ships for it, as its arm has in every pass: RocksDB a
-Bloom filter of ten bits a key in each table, supdb its index and filters,
-FASTER the hash bits its index keeps. LMDB ships nothing and searches its
+Bloom filter of ten bits a key in each table; supdb the same on each level-0
+piece, and in its partitions, which have none, the eight bits of a key's hash
+in each slot of their index; FASTER the hash bits its index keeps. LMDB ships nothing and searches its
 tree. The one-thread cell reads through a handle as the threaded ones do. A
 read that finds a value fails the pass.
 
@@ -428,6 +429,20 @@ the time that took. For supdb that is its `sync` and `settle`, for RocksDB
 checkpoint, which the suite asks for and its arm's promise does not: what it
 writes is what a user who asked would wait for. The engine's own word of what
 stood over it at the stop is in the row beside it (`Engine::standing`).
+The stop is read once the filesystem is synced, and an engine's own threads go
+on through that sync, so a merge under way at the stop is partly counted as
+the pass's: the sync's seconds are in the row (`stop_sync_secs`).
+
+The device's bytes are the whole device's. A sitting counts them over ten idle
+seconds before its first run, and the row holds the count (`idle_bytes`).
+
+A run its limit killed is a result: the row has the seconds it had run, by the
+clock of the process that started it, and the figure says so.
+
+A sitting stops anywhere and is taken up by `--row ROW`, which runs what the
+row lacks of `--runs`. A workload is taken whole on one machine, and the
+workloads can be shared out, a row each (`--workloads`): a row takes no run of
+another machine's class.
 
 A tenth of the way in, a run whose store has grown at a rate the disk has no
 room for stops and says how much it would need.

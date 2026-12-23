@@ -9,8 +9,10 @@
 //!
 //! What each engine ships for that is on, as it is in every pass of its
 //! arm: RocksDB's Bloom filter of ten bits a key in each table
-//! (`Rocks::create_tuned`), supdb's index and filters, and FASTER's hash
-//! index, which holds bits of each key's hash. LMDB ships nothing for it
+//! (`Rocks::create_tuned`); supdb's Bloom filter of ten bits a key on each
+//! level-0 piece, and below them, where no filter stands, the tag of eight
+//! hash bits in each slot of a partition's index; and FASTER's hash index,
+//! which holds bits of each key's hash. LMDB ships nothing for it
 //! and searches its tree.
 //!
 //! A read that finds a value fails the pass.
