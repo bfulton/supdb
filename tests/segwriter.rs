@@ -309,12 +309,13 @@ fn the_two_segment_layouts_agree_with_checksums_off_too() {
 
 /// The writer's piece decides how the file is written, never what it
 /// holds: the same keys written in pieces of 4 KB, of a megabyte and of
-/// 2 MB make the same bytes, so the piece is priced as a write path alone.
+/// 2 MB make the same bytes, so the piece is priced as a write path alone,
+/// and a size no buffer can have is brought to one that can.
 #[test]
 fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
     let dir = common::scratch("piece");
     let data = varlen(4_000, 23);
-    let files: Vec<Vec<u8>> = [4096usize, 1 << 20, 2 << 20]
+    let files: Vec<Vec<u8>> = [4096usize, 1 << 20, 2 << 20, 0, usize::MAX]
         .iter()
         .map(|&piece| {
             let path = dir.join(format!("piece-{piece}.sup"));
@@ -333,7 +334,12 @@ fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
         files[0].len() > 2 * (2 << 20),
         "the segment spans several 2 MB pieces, or the pieces were never tested"
     );
-    for (a, b, what) in [(0, 1, "4 KB and 1 MB"), (1, 2, "1 MB and 2 MB")] {
+    for (a, b, what) in [
+        (0, 1, "4 KB and 1 MB"),
+        (1, 2, "1 MB and 2 MB"),
+        (0, 3, "4 KB and no"),
+        (0, 4, "4 KB and the largest"),
+    ] {
         let first = files[a].iter().zip(&files[b]).position(|(x, y)| x != y);
         assert!(
             files[a].len() == files[b].len() && first.is_none(),

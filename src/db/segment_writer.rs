@@ -118,6 +118,10 @@ pub(super) struct HelperRow {
     pub(super) crcs: Vec<u32>,
 }
 
+/// The most a writer's piece may be (`SegmentOptions::write_piece`): each
+/// file being written holds a buffer of a piece.
+pub(super) const WRITE_PIECE_MOST: usize = 64 << 20;
+
 impl AlignedWriter {
     pub(super) fn new(
         file: vault::File,
@@ -125,7 +129,7 @@ impl AlignedWriter {
         ahead: u64,
         maps: blocks::PieceMaps,
     ) -> AlignedWriter {
-        let piece = piece.max(4096);
+        let piece = piece.clamp(4096, WRITE_PIECE_MOST);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
         // own writes to the device where the writer would have after each
@@ -4119,7 +4123,8 @@ pub struct SegmentOptions {
     /// 2 MB folio takes a whole free 2 MB block, which a guest whose
     /// balloon reports free memory has handed back to its host, and the
     /// write pays the host's fault for every page of it. `supdb-pmd` and
-    /// `supdb-ingestpmd` price 2 MB.
+    /// `supdb-ingestpmd` price 2 MB. Taken as 4 KiB where it is less, and
+    /// as 64 MiB where it is more.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the

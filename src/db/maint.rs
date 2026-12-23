@@ -2984,7 +2984,7 @@ impl Maint {
                 .opts
                 .partition_bytes
                 .unwrap_or(self.opts.seal_bytes)
-                .max(1) as u64;
+                .max(PARTITION_LEAST) as u64;
             match vault::len(self.dir.join(&s.name)) {
                 Ok(len) if len <= pb => {}
                 _ => return Ok(false),

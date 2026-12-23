@@ -45,6 +45,43 @@ fn scan_list(db: &Db) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
     l
 }
 
+/// A partition is a file, and the least one a kibibyte: asked for of a few
+/// bytes, a
+/// flush cuts what it cuts for a kibibyte, and not a file a key.
+#[test]
+fn a_partition_asked_for_of_a_few_bytes_is_a_kibibytes() {
+    let parts = |bytes: usize| {
+        let dir = scratch(&format!("least-partition-{bytes}"));
+        let mut db = Db::create(
+            &dir,
+            Options {
+                seal_bytes: 1 << 20,
+                partition_bytes: Some(bytes),
+                partition_on_flush: true,
+                publish_in_background: false,
+                upkeep: Upkeep::Inline,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        for i in 0..300 {
+            db.put(format!("k{i:05}").as_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert_eq!(scan_model(&db).len(), 300);
+        let n = partition_fences(&dir).len();
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        n
+    };
+    let least = parts(1024);
+    assert!((2..100).contains(&least), "the premise, a cut: {least}");
+    assert_eq!(parts(1), least);
+    assert_eq!(parts(0), least);
+}
+
 /// The empty key takes no bytes of the arena, so the key created after it
 /// starts at the same arena offset; folded by offset, that key's creating
 /// write vanished into the empty key's entry and was never filed, and a
