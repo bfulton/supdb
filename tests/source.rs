@@ -3644,28 +3644,21 @@ fn a_new_allow_of_the_door_fails_in_each_spelling() {
 #[test]
 fn an_allow_moved_or_taken_away_fails_until_the_list_follows() {
     let listed = door_listed(&root());
-    // `thread_major_faults`'s allow moved onto `drop_written`.
+    // `major_faults_of`'s allow moved onto `drop_written`.
     let src = edited("src/db/zfile.rs", |t| {
         let t = t.replacen(
             "fn drop_written(",
             "#[allow(clippy::disallowed_methods)]\nfn drop_written(",
             1,
         );
-        let at = t
-            .find("\npub(super) fn thread_major_faults(")
-            .expect("thread_major_faults");
-        let allow = t[..at]
-            .rfind("#[allow(")
-            .expect("thread_major_faults's allow");
+        let at = t.find("\nfn major_faults_of(").expect("major_faults_of");
+        let allow = t[..at].rfind("#[allow(").expect("major_faults_of's allow");
         let end = allow + t[allow..].find('\n').unwrap() + 1;
         format!("{}{}", &t[..allow], &t[end..])
     });
     let e = door_check(&src, &listed).expect_err("a move");
     assert!(e.contains("drop_written: 1 > 0"), "{e}");
-    assert!(
-        e.contains("thread_major_faults: 0 < 1 listed: lower"),
-        "{e}"
-    );
+    assert!(e.contains("major_faults_of: 0 < 1 listed: lower"), "{e}");
 }
 
 #[test]
