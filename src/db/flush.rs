@@ -1131,7 +1131,7 @@ impl Db {
             // at the readable landing, before the WAL retires.
             Ok(names)
         };
-        self.hand_seal(job, table, retiring, None, false);
+        self.hand_seal(job, table, retiring, None, false)?;
         Ok(())
     }
 
@@ -1276,7 +1276,12 @@ impl Db {
                 );
                 return Ok(());
             };
-            self.close_run(d, table.clone())?;
+            // Handed whatever the close answers: the run is closed, and a
+            // write after it into its table would be in no file.
+            self.mem_handed = Some(table.clone());
+            self.close_run(d, table)?;
+            self.mem_bytes = 0;
+            return Ok(());
         } else {
             // Marked handed only once the seal is in flight: marked before,
             // a seal that failed to start -- the WAL rotation's create or
@@ -1429,11 +1434,12 @@ impl Db {
         self.shared.reads_near.store(true, AtomicOrdering::Release);
         // A run's close that awaits the writer's word for its durable
         // landing (`SealJob::awaits_writer`) is the last step of the
-        // seal's ordered branch and cannot fail (`close_direct` waits for
-        // room before it takes the run, and `close_run` answers nothing),
-        // so the ask below follows every such hand-over: a seal that
-        // fails has handed none, and one whose job fails is answered by
-        // the ask, which lands it or stops the queue.
+        // seal's ordered branch that can fail (`close_direct` waits for
+        // room before it takes the run, and a run noted loose after its
+        // hand-over is never a drain's), so the ask below follows every
+        // such hand-over: a seal that fails has handed none, and one whose
+        // job fails is answered by the ask, which lands it or stops the
+        // queue.
         let sealed = self.seal().and_then(|_| {
             self.shared.drain_steps.stamp(1);
             // The tests' hold between the hand-over and the ask, which the

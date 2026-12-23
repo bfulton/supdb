@@ -157,7 +157,7 @@ pub fn stamp() -> Res<String> {
 }
 
 /// Whether this thread's copy of the last value the library read holds
-/// `v`: a test's, as `engines::sink_holds` is for the suite's own copy.
+/// `v`, as `engines::sink_holds` says of the suite's own copy.
 pub fn sink_holds(v: &[u8]) -> Res<bool> {
     let lib = lib()?;
     // SAFETY: the bytes lent for the call.
@@ -266,6 +266,10 @@ impl V0 {
 }
 
 impl Engine for V0 {
+    /// By the library's own buffer, which its reads copy into.
+    fn holds(&mut self, key: &[u8], value: &[u8]) -> Res<bool> {
+        Ok(self.h.get(key)? == value.len() && sink_holds(value)?)
+    }
     fn name(&self) -> &'static str {
         self.name
     }
@@ -471,6 +475,9 @@ mod tests {
             e.update_batch(&[(k5.as_slice(), v5.as_slice())]).unwrap();
             assert_eq!(e.get(&k5).unwrap(), crate::run::VALUE_SIZE);
             assert!(sink_holds(&v5).unwrap(), "{arm}: the update read back");
+            assert!(e.holds(&k5, &v5).unwrap(), "{arm}");
+            assert!(!e.holds(&k5, &value(5, 0)).unwrap(), "{arm}: the old value");
+            assert!(!e.holds(b"absent", &v5).unwrap(), "{arm}");
             // Readers on threads of their own.
             let openers: Vec<ReaderOpener> = (0..3).map(|_| e.thread_reader().unwrap()).collect();
             std::thread::scope(|s| {

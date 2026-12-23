@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """alternate.py: two builds of the suite priced against each other, a
 process at a time. The pairing gate's one implementation
-(`scripts/check.sh pair` and `quick`, through `bench/scripts/pair-gate.sh`).
+(`scripts/check.sh pair`, through `bench/scripts/pair-gate.sh`).
 
     alternate.py run BASE_BIN HEAD_BIN OUT [--first base|head]
                      [--rounds N] [--plan FILE] [--set VAR=VALUE ...]
@@ -204,9 +204,9 @@ def measured(quantity, x):
 
 def is_ops(q):
     """Whether a quantity is a phase's operations (`run::is_ops`): `ops`,
-    under a thread suffix (`ops_3t`) or a lag suffix (`ops_lag10pct`) or
+    under a thread suffix (`ops_3t`) or a lag suffix (`ops_upd10pct`) or
     none."""
-    return re.fullmatch(r"ops(_\d+t|_lag\d+pct)?", q) is not None
+    return re.fullmatch(r"ops(_\d+t|_(?:lag|upd)\d+pct)?", q) is not None
 
 
 # The disk-byte counts a load reads from a counter of the machine's or the
@@ -1404,7 +1404,7 @@ def self_test():
         assert f"holds a load whose bytes read none: load {q} of lmdb at 10000" in said, said
     rest = ("load", "lmdb", 10000, "fs_bytes_per_byte")
     assert quiet(read, row_sittings({**both, rest: -0.1}, lambda r: {**head(r), rest: -0.1}, plan=False)) == 0
-    assert is_ops("ops") and is_ops("ops_lag100pct") and not is_ops("ops_per_s") and not is_ops("ops_div")
+    assert is_ops("ops") and is_ops("ops_lag100pct") and is_ops("ops_upd100pct") and not is_ops("ops_per_s") and not is_ops("ops_div")
     # A cell both builds measured but never in one round, or in fewer
     # rounds than recorded, is no verdict: it would be read on none, or on
     # fewer, in silence.

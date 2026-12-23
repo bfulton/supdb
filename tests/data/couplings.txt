@@ -85,7 +85,6 @@ src/db.rs	Db::guard_names	vault::under	code	1	S6	the lost-directory mark is a pl
 src/db.rs	Db::hold_for_upkeep	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::hold_within	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::join_upkeep	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
-src/db.rs	Db::land_seal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::log_run	run logged	code	2	S4 (conditional; else stays)	
 src/db.rs	Db::maint_request	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::next_wal_file	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
@@ -141,7 +140,6 @@ src/db.rs	LifeJob::on_thread	vault::Counted	code	1	stays	a counted thread's coun
 src/db.rs	LifeJob::on_thread	vault::counted	code	1	stays	a thread a crash waits for says so to the door at its start, which asks every thread of the store's at a file for it
 src/db.rs	WriterHelper::spawn	vault::counted	code	1	stays	the writer's helper says what covers it: its writer's finish joins it, on a thread a crash waits for
 src/db.rs	in_order	vault::counted	code	1	stays	an open's helper threads say what covers them: the open joins them before it returns, before there is a store
-src/db.rs	Maint::join_merge	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::land_front	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::merge_window	cipher	code	1	stays	the window a merge asks ahead of its inputs, the plain store's option or the cipher's (merge_read_ahead_cipher), chosen once a merge by whether the store has a cache
 src/db.rs	Maint::merge_window	pager	code	1	stays	the same: whether the store has a cache, once a merge
@@ -515,3 +513,16 @@ src/db.rs	a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held	vault
 src/db.rs	opts	vault::tests	test	1	stays	the sealed log's open: a look past a hole in the live log, held to what it found before a later life appended (cipher_holes)
 src/db/vault.rs	LogCipher::by_nonce_whole_each	log record	test	2	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db/vault.rs	a_look_past_a_hole_finds_what_it_found_before_later_lives_appended	log record	test	6	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
+src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	cipher	test	4	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	crypt	test	2	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	vault::tests	test	1	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
+src/db.rs	Maint::merged_set	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
+src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+src/db/vault.rs	an_envelope_that_fails_leaves_no_file	kind of form file	test	2	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+src/db/vault.rs	an_envelope_that_fails_leaves_no_file	seg/ord/form ident	test	10	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
+src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	crypt	test	2	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
+src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	vault::tests	test	1	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options

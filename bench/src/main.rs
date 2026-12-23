@@ -25,7 +25,9 @@ usage:
            [--min-pass-ms MS]
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
-  bench readme [README.md] [--red]
+  bench cells [--runs DIR] [--scale quick|full|ooc] [--counts]
+  bench cells --fixed|--encrypted ROW.json... [--counts]
+  bench readme [README.md] [--red|--print]
   bench machine
   bench stamp
 
@@ -65,12 +67,14 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                and named in the row, which records the limit and is written under
                <out>/limited/<scale>/, where neither the gate nor the figures read
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
-               refused at quick and full. Under cgroup v1 the run makes a group of its own
-               and moves into it before anything is measured; under v2 alone it attaches to
-               the group it was started in, whose limit has to be this number (systemd-run
-               -p MemoryMax=BYTES -p MemorySwapMax=0). The limit as read back goes into the
+               refused at quick and full. It is each pass's: a pass is a process of its own
+               in a group of its own with the bound on it, and the run is in none. Under
+               cgroup v2 the run needs a delegated service to make them in (systemd-run
+               -p Delegate=yes -p MemorySwapMax=0). The limit as read back goes into the
                row's class, and a bound too small for the floors is refused before the floors
-       --ops-div what the read passes' operation counts are divided by at ooc (default 10);
+       --ops-div what the read passes' operation counts are divided by at ooc (default 10
+               times the store's size over the bound, and 10 at least; a number given is
+               the divisor at every rung);
                loads and bursts are never divided, and no divided count goes below 1000
        --passes as for ab: the passes the row is made of, where it is not to be the series'
                whole row; it is then written under <out>/passes/<scale>/, which neither the
@@ -84,8 +88,9 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                count; --resume-passes keeps a cut rep's passes, for a loop that is not the series'
        A pass killed under the bound is a cell of the row, which then goes under
        <out>/killed/<scale>/, and the command exits 137 once the row is written.
-       Stores on a RAM-backed block device (zram, loop) are refused: a row's rates are
-       the device's, and that one is nobody's; scripts/zram.sh runs ab on one for counts.
+       Stores in memory are refused, on a filesystem there (tmpfs, ramfs) or on a RAM-backed
+       block device (zram, loop): a row's rates are the disk's. Set TMPDIR to a directory on
+       one. scripts/zram.sh runs ab on zram for counts.
 ab     two arms in one process, alternating and paired rep by rep, for choosing
        between them rather than for the series: the order swaps every other rep
        so neither stands first more often, and the verdict is a sign test over
@@ -97,8 +102,8 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        --bound as for run: the pairing under a memory bound, with the counts per
                operation a bounded row records paired like any other quantity.
        --passes a comma-separated subset of load,read,read-threaded,scan,scan-threaded,
-               mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded (default: all but
-               recover and mixes-threaded),
+               mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded,ycsb (default: all
+               but recover, mixes-threaded and ycsb),
                for a question one phase answers at a rung where the whole pass is an hour.
        --ops-div as for run, here at any scale (default 1): the read passes' counts
                divided, for a pairing at a rung where the whole pass is an hour.
@@ -114,8 +119,9 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        --fresh-process each pass in a process of its own, --one-process both arms in this one
                (default: fresh under a bound, one in core); a pass killed under the bound
                loses its rep's pair, the pairing goes on, and the command exits 137.
-       On a RAM-backed block device (scripts/zram.sh) the table names the device at its
-       head and its foot: the counts are the disk's own, the rates are not.
+       With the stores in memory the table names what they are on at its head and its foot:
+       on a RAM-backed block device (scripts/zram.sh) the counts are the disk's own and the
+       rates are not, and on a filesystem in memory neither are.
        An arm against itself (--arms supdb,supdb) is the control: what a
        verdict looks like when nothing differs.
 gate   compares ROW to the last ten rows of its class and scale under runs/ (--runs, default runs);
@@ -133,7 +139,18 @@ cells  where the engine stands against each comparator, from the rows the figure
        rounds, counted by comparator and then listed a cell a line. The cells are the times
        and three amplifications (read, write, space); a bounded row's other counts an
        operation are diagnostics and are not listed. --counts for the counts alone. Reads
-       the rows and writes nothing
+       the rows and writes nothing.
+       --fixed of the rows named, the default against each arm that fixes one of its choices
+               (cells::FIXED), times and amplifications apart, and against the best fixed
+               layout of each cell by its regret; then the times lost to a fixed arm by more
+               than a tenth, which --counts leaves out
+       --encrypted of the rows named, which `run --arms enc` wrote: each store under a cipher
+               against the encrypted comparators and its own plain twin, by the same rule
+readme holds README.md (default ../README.md) to the rows it names: every passage they give is
+       there word for word, or in bench/README.md beside it where the passage is of the method,
+       and the results of either name no figure and no comparator besides. --print
+       writes the passages, for the README to take; --red damages one figure first and passes
+       where that is refused
 machine prints the machine fields as a row records them, and its derived class";
 
 /// The least a timed pass lasts as `--min-pass-ms` names it, in seconds,
@@ -340,6 +357,8 @@ fn cmd_machine() -> i32 {
         compress: run::COMPRESS,
         build: String::new(),
         left_out: Vec::new(),
+        commits: Default::default(),
+        fresh_process: None,
         measurements: vec![],
     };
     println!("class: {}", probe.class());
@@ -379,7 +398,44 @@ fn cmd_figures(a: Args) -> i32 {
     }
 }
 
+/// The rows a command line names, each with its class.
+fn rows_named(a: &Args) -> Result<Vec<(String, row::Row)>, String> {
+    let rows: Result<Vec<_>, String> =
+        a.0.iter()
+            .filter(|s| !s.starts_with("--"))
+            .map(|p| {
+                let r = row::Row::read(Path::new(p)).map_err(|e| format!("{p}: {e}"))?;
+                Ok((r.class(), r))
+            })
+            .collect();
+    match rows {
+        Ok(r) if r.is_empty() => Err("no ROW.json is named".into()),
+        r => r,
+    }
+}
+
 fn cmd_cells(a: Args) -> i32 {
+    if a.has("--fixed") || a.has("--encrypted") {
+        let rows = match rows_named(&a) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("cells: {e}");
+                return 2;
+            }
+        };
+        let text = if a.has("--fixed") {
+            cells::render_fixed(&rows, !a.has("--counts"))
+        } else {
+            rows.iter()
+                .map(|(class, r)| {
+                    let pairs = cells::render_encrypted(r, !a.has("--counts"));
+                    format!("{class} {}\n{pairs}", r.utc)
+                })
+                .collect()
+        };
+        print!("{text}");
+        return 0;
+    }
     let runs = PathBuf::from(a.get("--runs").unwrap_or("runs"));
     let scales = match a.get("--scale") {
         None => vec![Scale::Quick, Scale::Full, Scale::Ooc],
@@ -414,7 +470,8 @@ fn cmd_cells(a: Args) -> i32 {
 }
 
 /// The README's results against the rows it names (`readme::check`); with
-/// `--red`, its table damaged by one first, which has to fail.
+/// `--red`, its table damaged by one first, which has to fail; with
+/// `--print`, the passages the rows give, for the README to hold.
 fn cmd_readme(a: Args) -> i32 {
     let path = PathBuf::from(
         a.0.iter()
@@ -429,6 +486,20 @@ fn cmd_readme(a: Args) -> i32 {
         }
     };
     let dir = path.parent().unwrap_or(Path::new("."));
+    if a.has("--print") {
+        return match readme::said_of(&text, dir) {
+            Ok(said) => {
+                for s in said {
+                    println!("[{}: {}]\n{}\n", s.page.words(), s.what, s.text);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("readme: {e}");
+                1
+            }
+        };
+    }
     let red = a.has("--red");
     let text = if red {
         match readme::damaged(&text) {
@@ -441,7 +512,15 @@ fn cmd_readme(a: Args) -> i32 {
     } else {
         text
     };
-    match readme::check(&text, dir) {
+    let method = dir.join(readme::METHOD);
+    let method = match std::fs::read_to_string(&method) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("readme: {}: {e}", method.display());
+            return 1;
+        }
+    };
+    match readme::check(&text, &method, dir) {
         Ok(wrong) if red && wrong.is_empty() => {
             eprintln!("readme --red: a damaged table passed");
             1
@@ -451,7 +530,7 @@ fn cmd_readme(a: Args) -> i32 {
             0
         }
         Ok(wrong) if wrong.is_empty() => {
-            println!("readme: every figure is the rows' count");
+            println!("readme: every figure and every comparator, here and in {}, is a passage the rows give", readme::METHOD);
             0
         }
         Ok(wrong) => {
@@ -492,25 +571,32 @@ fn cmd_gate(a: Args) -> i32 {
     }
 }
 
-/// The refusal of a RAM-backed device under the stores for a command that
-/// writes a row, or none. A row's out-of-core rates are the faults an
-/// operation takes times the device's answer, and on zram the answer is a
-/// tenth of the disk's; the counts are the same, which is what
-/// `scripts/zram.sh` runs `ab` for, and a row of them would be the
-/// series' only by a reader's care.
+/// The refusal of stores in memory for a command that writes a row, or
+/// none. A row's durable rates wait for a device's sync and its out-of-core
+/// rates are the faults an operation takes times the device's answer: a
+/// filesystem in memory has neither, and on zram the answer is a tenth of
+/// the disk's, its counts the same, which is what `scripts/zram.sh` runs
+/// `ab` for.
 fn ram_backed_refusal() -> Option<String> {
-    let dev = env::ram_backed_device(&std::env::temp_dir())?;
+    let ram = env::ram_backed(&std::env::temp_dir())?;
     Some(format!(
-        "the stores would be on {dev}, a RAM-backed block device, whose rates are nobody's; \
-         a row of the series is the machine's disk's. For the counts, run a pairing through \
-         scripts/zram.sh instead"
+        "the stores would be on {}, whose rates are nobody's; a row of the series is the \
+         machine's disk's: set TMPDIR to a directory on a disk. For the counts, run a pairing \
+         through scripts/zram.sh instead",
+        ram.what()
     ))
 }
 
-/// The line a pairing on a RAM-backed device carries at its table's head
-/// and foot, so a table read later says what its rates are not.
-const RAM_BACKED_LINE: &str =
-    "a RAM-backed block device: the counts are the disk's own, the rates are not; quote none";
+/// The line a pairing with its stores in memory carries at its table's
+/// head and foot, so a table read later says what its rates are not, and
+/// its counts where no device took them.
+fn ram_backed_line(ram: &env::RamBacked) -> String {
+    let counts = match ram {
+        env::RamBacked::Device(_) => "the counts are the disk's own, the rates are not",
+        env::RamBacked::Filesystem(_) => "neither the rates nor the device's counts are a disk's",
+    };
+    format!("stores on {}: {counts}; quote none", ram.what())
+}
 
 fn cmd_ab(a: Args) -> i32 {
     // The engine this binary links, its features first, at the head of
@@ -555,8 +641,8 @@ fn cmd_ab(a: Args) -> i32 {
         None => run::Passes::paired(),
     };
     // The bound first, before the machine capture and the plan's threads:
-    // a cgroup v1 move takes the whole thread group, and the pairing's
-    // every allocation is to be the group's.
+    // under cgroup v2 every process of the group is moved into a leaf of it,
+    // and a bound the kernel refuses is refused before anything is measured.
     let bound = match bound_arg(&a).and_then(|b| b.map(enter_bound).transpose()) {
         Ok(b) => b,
         Err(e) => {
@@ -671,9 +757,9 @@ fn cmd_ab(a: Args) -> i32 {
             String::new()
         }
     );
-    let ram = env::ram_backed_device(&std::env::temp_dir());
-    if let Some(dev) = &ram {
-        eprintln!("bench ab: stores on {dev}, {RAM_BACKED_LINE}");
+    let ram = env::ram_backed(&std::env::temp_dir());
+    if let Some(ram) = &ram {
+        eprintln!("bench ab: {}", ram_backed_line(ram));
     }
     let mut log = std::io::stderr();
     let (got, killed) = match run::ab((a0, b0), size, reps, &plan, &mut log) {
@@ -683,8 +769,8 @@ fn cmd_ab(a: Args) -> i32 {
             return 1;
         }
     };
-    if let Some(dev) = &ram {
-        println!("\nstores on {dev}, {RAM_BACKED_LINE}");
+    if let Some(ram) = &ram {
+        println!("\n{}", ram_backed_line(ram));
     }
     println!(
         "\n{:<34} {:>13} {:>13} {:>8} {:>9} {:>8}",
@@ -734,8 +820,8 @@ fn cmd_ab(a: Args) -> i32 {
             }
         }
     }
-    if let Some(dev) = &ram {
-        println!("\nstores on {dev}, {RAM_BACKED_LINE}");
+    if let Some(ram) = &ram {
+        println!("\n{}", ram_backed_line(ram));
     }
     if !killed.is_empty() {
         eprintln!(
@@ -898,7 +984,11 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
     };
     let mut machine = env::capture();
     machine.mem_limit_bytes = bound.as_ref().map(Bound::limit);
-    if let Some(why) = ledger::refusal(&head, run::sha(), run::rustc(), run::build(), &machine) {
+    let refused = match run::build_of(&head.plan.arms) {
+        Ok(build) => ledger::refusal(&head, run::sha(), run::rustc(), &build, &machine),
+        Err(e) => Some(e),
+    };
+    if let Some(why) = refused {
         eprintln!("bench run: refused: {why}");
         let _ = std::fs::remove_dir_all(&root);
         return 1;
@@ -1086,9 +1176,7 @@ fn cmd_run(a: Args) -> i32 {
     // sized from the machine, read here once and again under the bound
     // below, where the row's capture is.
     let top = a.num("--top").unwrap_or(match scale {
-        // Measured once, then fixed: 160 s with every arm, the YCSB mixes,
-        // the floors and five reps on a 4-core VM; about three minutes on a
-        // GitHub runner.
+        // Fixed, so that every quick row is of one ladder.
         Scale::Quick => 300_000,
         Scale::Full => run::full_top(env::capture().mem_total_kb, keys.key_len() + value_size),
         // The two rungs either side of a bound of a gigabyte or two at

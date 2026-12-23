@@ -94,12 +94,28 @@ fn pretty(arm: &str) -> &'static str {
     }
 }
 
+/// The cell that asks today what a banked row's cell asked, by its name
+/// now: a cell renamed when what it holds changed is read under either name
+/// where one figure is drawn of one row, and is a series of its own
+/// everywhere else.
+fn asked_today<'a>(workload: &'a str, quantity: &'a str) -> (&'a str, &'a str) {
+    match (workload, quantity) {
+        ("read", "reads_per_s") => ("read", "reads_per_s_1t"),
+        same => same,
+    }
+}
+
 fn workload_noun(w: &str) -> &'static str {
     match w {
         "load" => "Ordered load",
         "load-shuffled" => "Shuffled load",
         "load-put" => "Ordered load, each key put",
         "read" => "Point reads",
+        crate::run::READ_LATENCY => "Point reads, each timed",
+        "multi" => "Reads of keys of eight values",
+        "multi-latency" => "Reads of keys of eight values, each timed",
+        "heldout" => "Reads of the held-out keys",
+        "heldout-latency" => "Reads of the held-out keys, each timed",
         "read-cold" => "Point reads, cold: every core's caches walked over before each 256 gets, each key read once",
         "scan" => "Ordered scans",
         "scan-mixed" => "Ordered scans on the store the mixes leave",
@@ -108,19 +124,25 @@ fn workload_noun(w: &str) -> &'static str {
         "snapshot-hold" => "A snapshot held across a rewrite of the store",
         "recover" => "Recovery after a crash at the end of an ordered load",
         "recover-shuffled" => "Recovery after a crash at the end of a shuffled load",
-        "beside" => "Point reads and commits while the store rewrites itself",
-        "ycsb-A" => "Mix A, 50/50 read/update, key-space zipfian, not YCSB's keys",
-        "ycsb-B" => "Mix B, 95/5 read/update, key-space zipfian, not YCSB's keys",
-        "ycsb-C" => "Mix C, reads, key-space zipfian, not YCSB's keys, on the store read through",
-        "ycsb-D" => "Mix D, 95/5 read/insert, uniform reads, not YCSB's keys",
-        "ycsb-E" => "Mix E, 95/5 scan/insert, key-space zipfian, not YCSB's keys",
-        "ycsb-F" => "Mix F, 50/50 read/read-modify-write, key-space zipfian, not YCSB's keys",
-        "ycsbs-A" => "YCSB-A, update-heavy (50/50 read/update, scrambled zipfian)",
-        "ycsbs-B" => "YCSB-B, read-mostly (95/5 read/update, scrambled zipfian)",
-        "ycsbs-C" => "YCSB-C, read-only (scrambled zipfian), warm: on the store read through",
-        "ycsbs-D" => "YCSB-D, read-latest (95/5 read/insert, latest)",
-        "ycsbs-E" => "YCSB-E, short ranges (95/5 scan/insert, scrambled zipfian)",
-        "ycsbs-F" => "YCSB-F, read-modify-write (50/50, scrambled zipfian)",
+        "beside" | "beside-rewrite" => "Point reads and commits while the store rewrites itself",
+        "mix100-A" => "Mix A, 50/50 read/update, 100 writes a commit, key-space zipfian",
+        "mix100-B" => "Mix B, 95/5 read/update, 100 writes a commit, key-space zipfian",
+        "mix100-C" => "Mix C, reads, key-space zipfian, on the store read through",
+        "mix100-D" => "Mix D, 95/5 read/insert, 100 writes a commit, uniform reads",
+        "mix100-E" => "Mix E, 95/5 scan/insert, 100 writes a commit, key-space zipfian",
+        "mix100-F" => "Mix F, 50/50 read/read-modify-write, 100 writes a commit, key-space zipfian",
+        "mix100s-A" => "Mix A, 50/50 read/update, 100 writes a commit, scrambled zipfian",
+        "mix100s-B" => "Mix B, 95/5 read/update, 100 writes a commit, scrambled zipfian",
+        "mix100s-C" => "Mix C, reads, scrambled zipfian, on the store read through",
+        "mix100s-D" => "Mix D, 95/5 read latest/insert, 100 writes a commit",
+        "mix100s-E" => "Mix E, 95/5 scan/insert, 100 writes a commit, scrambled zipfian",
+        "mix100s-F" => "Mix F, 50/50 read/read-modify-write, 100 writes a commit, scrambled zipfian",
+        "ycsb1-A" => "YCSB A, 50/50 read/update, a commit an operation",
+        "ycsb1-B" => "YCSB B, 95/5 read/update, a commit an operation",
+        "ycsb1-C" => "YCSB C, reads",
+        "ycsb1-D" => "YCSB D, 95/5 read latest/insert, a commit an operation",
+        "ycsb1-E" => "YCSB E, 95/5 scan/insert, a commit an operation",
+        "ycsb1-F" => "YCSB F, 50/50 read/read-modify-write, a commit an operation",
         "threads-A" => "Reads and updates from several threads (50/50, scrambled zipfian)",
         "threads-A-uniform" => "Reads and updates from several threads (50/50, uniform)",
         "threads-RMW" => "Read-modify-writes from several threads (scrambled zipfian)",
@@ -129,8 +151,9 @@ fn workload_noun(w: &str) -> &'static str {
     }
 }
 
-/// The floors a run recorded, as medians: records per second for one
-/// durable framed append, bytes per second for one mapped sequential walk.
+/// The floors a run recorded, as medians: records per second written with a
+/// barrier a batch, beside the rungs or, in a row without those, at the
+/// sitting's start; bytes per second for one mapped sequential walk.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Floors {
     wal_ops_s: Option<f64>,
@@ -138,7 +161,8 @@ pub(crate) struct Floors {
 }
 
 /// Which floor a figure is read against, in the figure's own unit, and
-/// its label. The one-barrier floor bounds a durable load; the mmap floor
+/// its label. A durable load is drawn beside the log's, a
+/// reference and not a bound (`run::rung_wal_floor`); the mmap floor
 /// bounds a scan, converted from bytes to entries of the row's `record`
 /// bytes, key and value.
 fn floor_for(
@@ -150,7 +174,7 @@ fn floor_for(
 ) -> Option<(f64, &'static str)> {
     match (workload, quantity, guarantee) {
         ("load" | "load-shuffled" | "load-put", "ops_per_s", Guarantee::Durable) => {
-            floors.wal_ops_s.map(|f| (f, "one-barrier floor"))
+            floors.wal_ops_s.map(|f| (f, "one barrier a batch"))
         }
         ("scan", "entries_per_s", _) => floors
             .scan_bytes_s
@@ -421,21 +445,52 @@ pub const OVERVIEW_FIGURE: &str = "overview";
 /// The overview's arms, in the order its key names them.
 const OVERVIEW_ARMS: [&str; 3] = ["supdb", "lmdb", "rocksdb-tuned"];
 
-/// The overview's panels: workload, quantity and the panel's words.
-const OVERVIEW: [(&str, &str, &str); 8] = [
+/// The overview's panels but its mixes: workload, quantity and words. The
+/// mixes stand before the last.
+const OVERVIEW: [(&str, &str, &str); 5] = [
     ("load", "ops_per_s", "Load in key order, keys/s"),
     ("load-shuffled", "ops_per_s", "Load shuffled, keys/s"),
-    ("read", "reads_per_s", "Point reads, reads/s"),
+    ("read", "reads_per_s_1t", "Point reads, reads/s"),
     ("scan", "entries_per_s", "Ordered scans, entries/s"),
-    ("ycsb-A", "ops_per_s", "YCSB A, half updates, ops/s"),
-    ("ycsb-B", "ops_per_s", "YCSB B, 5% updates, ops/s"),
-    ("ycsb-F", "ops_per_s", "YCSB F, half RMW, ops/s"),
     (
         "recover-shuffled",
         "open_ms",
         "Open after a crash, ms (less is better)",
     ),
 ];
+
+/// The mixes the overview draws, by letter, with their words.
+const OVERVIEW_MIXES: [(char, &str); 3] = [
+    ('A', "half updates"),
+    ('B', "5% updates"),
+    ('F', "half RMW"),
+];
+
+/// The families the overview draws its mixes from, the first the row holds
+/// whole: YCSB's own workloads, and the mixes that draw as YCSB does and
+/// commit a hundred writes at a time, each with the name its panels call it
+/// by.
+const OVERVIEW_FAMILIES: [(&str, &str); 2] = [(crate::ycsb::FAMILY, "YCSB"), ("mix100s", "Mix")];
+
+/// The overview's panels in their order, its mixes of one family.
+fn overview_panels((family, name): (&str, &str)) -> Vec<(String, String, String)> {
+    let own = |(w, q, words): (&str, &str, &str)| (w.into(), q.into(), words.into());
+    let mixes = OVERVIEW_MIXES.map(|(letter, words)| {
+        (
+            format!("{family}-{letter}"),
+            "ops_per_s".into(),
+            format!("{name} {letter}, {words}, ops/s"),
+        )
+    });
+    let (before, after) = OVERVIEW.split_at(4);
+    before
+        .iter()
+        .copied()
+        .map(own)
+        .chain(mixes)
+        .chain(after.iter().copied().map(own))
+        .collect()
+}
 
 /// Small multiples of the durable engines over the ladder, from the newest
 /// row of the suite's shape that holds every panel for every arm over the
@@ -475,11 +530,20 @@ fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rend
 /// The overview of one row, or `None` where a panel lacks an arm or a rung
 /// of the row's ladder.
 fn overview(row: &Row) -> Option<String> {
+    OVERVIEW_FAMILIES
+        .into_iter()
+        .find_map(|family| overview_of(row, family))
+}
+
+/// The overview with its mixes of one family.
+fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
+    let of = overview_panels(family);
     let (comparisons, _) = comparisons(row, &[]);
     let mut panels: Vec<Vec<&Curve>> = Vec::new();
-    for (workload, quantity, _) in OVERVIEW {
+    for (workload, quantity, _) in &of {
         let c = comparisons.iter().find(|c| {
-            c.workload == workload && c.quantity == quantity && c.guarantee == Guarantee::Durable
+            asked_today(&c.workload, &c.quantity) == (workload.as_str(), quantity.as_str())
+                && c.guarantee == Guarantee::Durable
         })?;
         panels.push(
             OVERVIEW_ARMS
@@ -535,8 +599,14 @@ fn overview(row: &Row) -> Option<String> {
         r#"<text x="12" y="46" font-size="11" fill="{MUTED}">{}</text>
 <text x="12" y="61" font-size="11" fill="{MUTED}">{}</text>"#,
         esc(&format!(
-            "One thread, {}-byte values, every commit durable. Across: keys in the store. Median of {reps} rounds; the band is its interval.",
-            row.value_size
+            "One thread, {}-byte values. Commits are durable: {} each in the loads, {}. Across: keys in the store. Median of {reps} rounds, and its interval.",
+            row.value_size,
+            of_a_commit(row.commits.load, "put"),
+            if family.0 == crate::ycsb::FAMILY {
+                format!("{} in YCSB", of_a_commit(row.commits.ycsb, "write"))
+            } else {
+                format!("{} in the mixes", of_a_commit(row.commits.mix, "update"))
+            }
         )),
         esc(&format!(
             "{} · {} · {}-{}-{}",
@@ -548,7 +618,7 @@ fn overview(row: &Row) -> Option<String> {
         ))
     );
     let (lx0, lx1) = ((smin as f64).log10(), (smax as f64).log10());
-    for (i, (curves, (_, _, words))) in panels.iter().zip(OVERVIEW).enumerate() {
+    for (i, (curves, (_, _, words))) in panels.iter().zip(&of).enumerate() {
         let ox = 12.0 + (i % COLS) as f64 * PW + PL;
         let oy = TOP_AT + (i / COLS) as f64 * PH + PT;
         let ymax = curves
@@ -623,6 +693,12 @@ fn overview(row: &Row) -> Option<String> {
     Some(s)
 }
 
+/// What a commit holds, in words: `1,000 puts`, `1 update`.
+pub(crate) fn of_a_commit(n: u64, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{} {what}{s}", crate::readme::count(n as usize))
+}
+
 /// A stroke's dash as an attribute, or nothing for a whole line.
 fn dash_attr(dash: &str) -> String {
     if dash.is_empty() {
@@ -688,8 +764,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
                 }
             }
             for m in r.measurements.iter().filter(|m| {
-                m.workload == "read"
-                    && m.quantity == "reads_per_s"
+                asked_today(&m.workload, &m.quantity) == ("read", "reads_per_s_1t")
                     && m.guarantee == Guarantee::Durable
                     && !prices_a_mechanism(&m.arm)
             }) {
@@ -1105,7 +1180,7 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
     };
     let count = if m.quantity.starts_with("commit_") {
         "commits"
-    } else if m.workload == crate::run::BESIDE_WORKLOAD {
+    } else if [crate::run::BESIDE_WORKLOAD, "beside"].contains(&m.workload.as_str()) {
         "reads"
     } else {
         "ops"
@@ -1128,15 +1203,23 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
     type Part<'a> = Option<(&'a Vec<f64>, &'a String)>;
     let mut parts: BTreeMap<(&str, &str, Guarantee, &str, u64), [Part; 2]> = BTreeMap::new();
     let mut floors = Floors::default();
+    let mut rungs: Vec<f64> = Vec::new();
     for m in row.measurements.iter().filter(|m| {
         !crate::gate::is_audit(&m.workload)
             && !crate::run::is_ops(&m.quantity)
             && !crate::run::is_secs(&m.quantity)
+            && !crate::run::is_cpu(&m.quantity)
             && !crate::run::is_tail_count(&m.quantity)
             && tail_holds(row, m)
     }) {
         // Before its interval is drawn: an older row is read for the
         // guarantees no newer one drew, which is most often none of its.
+        if m.arm == FLOOR_ARM && m.size.is_some() {
+            if m.workload == crate::run::WAL_FLOOR_RUNG {
+                rungs.push(Samples::new(m.samples.clone()).median());
+            }
+            continue;
+        }
         if m.size.is_some() && drawn.contains(&m.guarantee) {
             continue;
         }
@@ -1231,6 +1314,11 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
             guarantee,
             curves,
         });
+    }
+    // Beside the rungs where the row has it there, over them all: the
+    // figure's line is one.
+    if !rungs.is_empty() {
+        floors.wal_ops_s = Some(Samples::new(rungs).median());
     }
     (out, floors)
 }
@@ -1599,8 +1687,10 @@ fn message(
         "handed_bytes_per_byte" => "bytes handed the kernel per byte".to_string(),
         "fs_bytes_per_byte" => "filesystem's own bytes per byte".to_string(),
         "bytes_on_disk_per_byte" => "bytes on disk per byte".to_string(),
-        "held_disk_bytes_per_byte" => "bytes on disk kept per byte".to_string(),
-        "held_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
+        "kept_disk_bytes_per_byte" => "bytes on disk kept per byte".to_string(),
+        "kept_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
+        "held_disk_bytes_per_byte" => "file growth under the hold per byte".to_string(),
+        "held_memory_bytes_per_byte" => "anonymous growth under the hold per byte".to_string(),
         q => match (
             q.strip_prefix(READ_AMPLIFICATION),
             crate::run::threads_of(q),
@@ -1610,6 +1700,7 @@ fn message(
                 "device bytes read per operation, every thread's ({})",
                 suffix.trim_start_matches('_')
             ),
+            (None, Some(1)) => "throughput on one thread".to_string(),
             (None, Some(t)) => format!("aggregate throughput on {t} threads"),
             (None, None) => q.to_string(),
         },
@@ -1978,6 +2069,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
         };
@@ -2150,6 +2243,8 @@ mod tests {
                 compress,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
             }
         };
@@ -2304,6 +2399,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements,
             }
         };
@@ -2383,17 +2480,18 @@ mod tests {
                 m("read", "ops", size, 100.0 - n),
                 m("load", "commit_p99_us", size, 9.0),
                 m("load", "commits", size, 100.0 - n),
-                m("beside", "p99_us", size, 7.0),
-                m("beside", "p999_us", size, 8.0),
-                m(
-                    "beside",
-                    "reads",
-                    size,
-                    if n == 0.0 { 1000.0 } else { 99.0 },
-                ),
-                m("beside", "commit_p999_us", size, 9.0),
-                m("beside", "commits", size, 1000.0 - n),
             ]);
+            // By its name today and by a banked row's.
+            for beside in ["beside-rewrite", "beside"] {
+                let reads = if n == 0.0 { 1000.0 } else { 99.0 };
+                ms.extend([
+                    m(beside, "p99_us", size, 7.0),
+                    m(beside, "p999_us", size, 8.0),
+                    m(beside, "reads", size, reads),
+                    m(beside, "commit_p999_us", size, 9.0),
+                    m(beside, "commits", size, 1000.0 - n),
+                ]);
+            }
         }
         let mut machine = crate::env::capture();
         machine.mem_limit_bytes = None;
@@ -2413,6 +2511,8 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: ms,
         };
         for q in &row.measurements {
@@ -2460,12 +2560,16 @@ mod tests {
     /// every rung, and an arm that prices one mechanism is on no figure.
     #[test]
     fn the_overview_is_of_a_whole_row_and_no_figure_draws_a_mechanisms_arm() {
-        let whole = |leave: Option<(&str, &str, u64)>| {
+        let [ycsb, mixes] = OVERVIEW_FAMILIES;
+        let whole_of = |families: &[(&str, &str)], leave: Option<(&str, &str, u64)>| {
             let mut ms = Vec::new();
-            for (workload, quantity, _) in OVERVIEW {
+            let mut of: Vec<_> = families.iter().flat_map(|f| overview_panels(*f)).collect();
+            of.sort();
+            of.dedup();
+            for (workload, quantity, _) in &of {
                 for (i, arm) in OVERVIEW_ARMS.iter().enumerate() {
                     for size in [10_000, 30_000, 100_000] {
-                        if leave == Some((workload, *arm, size)) {
+                        if leave == Some((workload.as_str(), *arm, size)) {
                             continue;
                         }
                         let v = 1.0e6 / (i + 1) as f64;
@@ -2497,21 +2601,41 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: ms,
             }
         };
+        let whole = |leave: Option<(&str, &str, u64)>| whole_of(&[mixes], leave);
         let svg = overview(&whole(None)).expect("a whole row has its overview");
-        for (_, _, words) in OVERVIEW {
-            assert!(svg.contains(&esc(words)), "a panel says {words:?}");
+        for (_, _, words) in overview_panels(mixes) {
+            assert!(svg.contains(&esc(&words)), "a panel says {words:?}");
         }
+        // YCSB's name is its own workloads', and no mix's that commits a
+        // hundred writes at a time.
+        assert!(!svg.contains("YCSB"));
+        // And what a commit holds is said, as the row was run.
+        assert!(svg.contains(": 1,000 puts each in the loads, 100 updates in the mixes."));
+        let mut one = whole(None);
+        one.commits.mix = 1;
+        assert!(overview(&one)
+            .unwrap()
+            .contains(": 1,000 puts each in the loads, 1 update in the mixes."));
         // A band and a curve an engine a panel.
-        assert_eq!(svg.matches("<path").count(), 2 * 3 * OVERVIEW.len());
-        for (workload, _, _) in OVERVIEW {
+        assert_eq!(svg.matches("<path").count(), 2 * 3 * 8);
+        for (workload, _, _) in overview_panels(mixes) {
             assert!(
-                overview(&whole(Some((workload, "lmdb", 30_000)))).is_none(),
+                overview(&whole(Some((&workload, "lmdb", 30_000)))).is_none(),
                 "{workload} without a rung of one engine"
             );
         }
+        // A row that holds YCSB's own draws those, and one that holds them
+        // in part the mixes.
+        let both = overview(&whole_of(&[ycsb, mixes], None)).unwrap();
+        assert!(both.contains("YCSB A, half updates, ops/s") && !both.contains("Mix A"));
+        assert!(both.contains(": 1,000 puts each in the loads, 1 write in YCSB."));
+        let part = whole_of(&[ycsb, mixes], Some(("ycsb1-B", "lmdb", 30_000)));
+        assert_eq!(overview(&part).unwrap(), svg);
         // One curve of the engine's a guarantee.
         let drawn: Vec<&str> = crate::engines::ARMS_EVERYWHERE
             .into_iter()
@@ -2555,6 +2679,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements,
             }
         };
@@ -2562,8 +2688,8 @@ mod tests {
         let both = row(vec![
             m("read", "reads_per_s", "supdb-held", mem, 3.0e6),
             m("read", "reads_per_s", "faster", mem, 2.0e6),
-            m("ycsb-F", "ops_per_s", "supdb-held", mem, 1.0e6),
-            m("ycsb-F", "ops_per_s", "faster", mem, 2.0e6),
+            m("mix100-F", "ops_per_s", "supdb-held", mem, 1.0e6),
+            m("mix100-F", "ops_per_s", "faster", mem, 2.0e6),
             m("scan", "entries_per_s", "supdb-held", mem, 5.0e7),
             m("read", "reads_per_s", "supdb", Guarantee::Durable, 2.0e6),
             m("read", "reads_per_s", "lmdb", Guarantee::Durable, 1.0e6),
@@ -2583,7 +2709,7 @@ mod tests {
             "{drawn:?}"
         );
         assert_eq!(
-            title("quick-ycsb-F-ops_per_s-memory.svg").as_deref(),
+            title("quick-mix100-F-ops_per_s-memory.svg").as_deref(),
             Some("At 10⁴ keys supdb is 2.0× behind FASTER"),
             "{drawn:?}"
         );
@@ -2601,6 +2727,29 @@ mod tests {
         ] {
             assert!(svg.contains(text), "the pair's figure says {text:?}");
         }
+        // A floor taken at a rung is no engine's curve and no figure of its
+        // own: over the rungs it is the durable load's reference, before the
+        // one of the sitting's start.
+        let d = Guarantee::Durable;
+        let mut start = m("wal-floor", "ops_per_s", FLOOR_ARM, d, 9.0e6);
+        start.size = None;
+        let mut far = m("wal-floor-rung", "ops_per_s", FLOOR_ARM, d, 3.0e6);
+        far.size = Some(30_000);
+        let mut loads = vec![
+            m("load", "ops_per_s", "supdb", d, 2.0e6),
+            m("load", "ops_per_s", "lmdb", d, 1.0e6),
+            start,
+        ];
+        let line = |ms: &[crate::row::Measurement]| {
+            let (cs, floors) = comparisons(&row(ms.to_vec()), &[]);
+            assert_eq!(cs.len(), 1, "the load's figure alone");
+            assert_eq!(cs[0].curves.len(), 2);
+            floor_for("load", "ops_per_s", d, floors, 116).unwrap().0
+        };
+        assert_eq!(line(&loads), 9.0e6, "a row without the rungs' own");
+        loads.push(m("wal-floor-rung", "ops_per_s", FLOOR_ARM, d, 1.0e6));
+        loads.push(far);
+        assert_eq!(line(&loads), 2.0e6);
         // FASTER alone, as every row before the held arm has it.
         let alone = row(vec![
             m("read", "reads_per_s", "faster", mem, 2.0e6),
