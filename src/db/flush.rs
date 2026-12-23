@@ -2744,3 +2744,20 @@ impl Db {
             .load(AtomicOrdering::Relaxed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::piece_room;
+
+    /// A piece's room is a quarter over it and its keys' index, and past
+    /// that as much as the piece again, two pages at the least and sixteen
+    /// at the most.
+    #[test]
+    fn a_piece_asks_for_room_of_its_own_size() {
+        const KIB: u64 = 1 << 10;
+        assert_eq!(piece_room(0, 0), 8 * KIB);
+        assert_eq!(piece_room(4 * KIB, 10), (4 + 1 + 8) * KIB + 160);
+        assert_eq!(piece_room(16 * KIB, 100), (16 + 4 + 16) * KIB + 1600);
+        assert_eq!(piece_room(1024 * KIB, 0), (1024 + 256 + 64) * KIB);
+    }
+}
