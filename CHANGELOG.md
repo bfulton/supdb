@@ -43,6 +43,10 @@ the open, and refuses a newer one by its version.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store opened under
   `KeyCheck::AtFirstRead`, where it read as absent.
+- A write the device refused while an ordered index was being written was
+  told to nobody, and most range scans then left keys out, with no error,
+  until the store was opened again; point reads were right. The store now
+  answers the failure and takes no further commit until it is reopened.
 
 ## 0.1.0 (2026-12-03)
 
