@@ -149,13 +149,14 @@ supdb::db::zlz4::
 # and the bound holds three. The loads and `land`, where it does not wait,
 # hold it at their slacks.
 ~merge: supdb::db::Db::land_seal 1.3
-# The seal's wait in `land` lasts as long as the seal's thread takes, so its
-# turns, and the park and the clock of each, follow the box and are held to
-# nothing: a listing has a function's instructions and not its calls, so what
-# a turn costs is not held either. What stands around the wait is.
-@land: std::thread::functions::park_timeout
-@land: std::sys::pal::unix::time::Timespec::now
-@land: supdb::db::Maint::seal_phase_wait
+# The seal's wait in `land` and `land_many` lasts as long as the seal's thread
+# takes, so its turns, and the park and the clock of each, follow the box and
+# are held to nothing: a listing has a function's instructions and not its
+# calls, so what a turn costs is not held either. What stands around the wait
+# is.
+@land,land_many: std::thread::functions::park_timeout
+@land,land_many: std::sys::pal::unix::time::Timespec::now
+@land,land_many: supdb::db::Maint::seal_phase_wait
 # A landing's readable step as a call or not: which of the run's landings
 # reaches `land_front_readable_as` as a step of its own is the seal's thread
 # against the segment work's loop. 159 instructions a landing, and 46 in
