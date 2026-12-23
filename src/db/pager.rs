@@ -89,7 +89,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 #[cfg(feature = "cipher")]
-use crate::bytes::Paging;
+use crate::bytes::{pages_inside, pages_of, Paging};
 use crate::crypt::Aead;
 #[cfg(feature = "cipher")]
 use crate::crypt::{self, Header, TAG};
@@ -1409,6 +1409,15 @@ pub(crate) struct Back {
 
 #[cfg(feature = "cipher")]
 impl Back {
+    /// Where the mapping holds the stored bytes of the chunks `a` to `b`,
+    /// the last of `last` bytes, by address.
+    fn stored_at(&self, a: usize, b: usize, last: usize) -> std::ops::Range<usize> {
+        let base = self.map.as_ptr() as usize;
+        let end = self.hdr.stored_off(b as u64) as usize + last + TAG;
+        let end = end.min(self.map.len());
+        base + (self.hdr.stored_off(a as u64) as usize).min(end)..base + end
+    }
+
     /// The envelope at `path`, under `aead`, bound to `context`
     /// (`crypt::encrypt_for`): its header checked as an open of an envelope
     /// checks it, and nothing decrypted.
@@ -2415,26 +2424,20 @@ impl Paging for Paged {
         }
         let a = (off / CHUNK as u64) as usize;
         let b = (((off + len as u64).min(self.len) - 1) / CHUNK as u64) as usize;
+        let page = crate::bytes::os_page_size();
         let cached = self.back.get().map(|back| {
-            let ps = page_size();
-            let from = back.hdr.stored_off(a as u64) as usize / ps * ps;
-            let to = (back.hdr.stored_off(b as u64) as usize + self.chunk_len(b) + TAG)
-                .min(back.map.len());
-            let mut vec = vec![0u8; to.saturating_sub(from).div_ceil(ps)];
+            let at = pages_of(back.stored_at(a, b, self.chunk_len(b)));
+            let mut vec = vec![0u8; at.len() / page];
             // SAFETY: whole pages of the envelope's mapping, which lives
             // as long as this view, and a byte of `vec` for each.
-            let rc = if to > from {
-                unsafe {
-                    libc::mincore(
-                        back.map.as_ptr().add(from).cast_mut().cast(),
-                        to - from,
-                        vec.as_mut_ptr().cast(),
-                    )
-                }
-            } else {
-                -1
+            let rc = unsafe {
+                libc::mincore(
+                    at.start as *mut libc::c_void,
+                    at.len(),
+                    vec.as_mut_ptr().cast(),
+                )
             };
-            (rc == 0, from, vec)
+            (rc == 0, at.start, vec)
         });
         let mut have = 0usize;
         for c in a..=b {
@@ -2444,12 +2447,10 @@ impl Paging for Paged {
                 continue;
             }
             if let (Some((true, from, vec)), Some(back)) = (&cached, self.back.get()) {
-                let ps = page_size();
-                let at = back.hdr.stored_off(c as u64) as usize;
-                let end = at + self.chunk_len(c) + TAG;
-                let pages = (at / ps * ps..end).step_by(ps);
+                let pages = pages_of(back.stored_at(c, c, self.chunk_len(c)));
                 if pages
-                    .map(|p| (p - from) / ps)
+                    .step_by(page)
+                    .map(|p| (p - from) / page)
                     .all(|i| vec.get(i).is_some_and(|b| b & 1 != 0))
                 {
                     have += 1;
@@ -2466,28 +2467,28 @@ impl Paging for Paged {
     /// whole pages inside the range's ciphertext alone.
     fn forget(&self, off: u64, len: usize) {
         self.drop_units(off, len);
-        let Some((back, mut from, mut to)) = self.stored_pages(off, len, true) else {
+        let Some((back, mut at)) = self.stored_pages(off, len, true) else {
             return;
         };
+        let base = back.map.as_ptr() as usize;
+        let mut file = at.clone();
         // The whole file is dropped whole, its header's page with it: the
         // page cache holds a file in folios the size of the writes that
         // made them, a megabyte for an envelope, and a drop takes only the
         // folios wholly inside its range, so a range a page short of the
         // file left the first megabyte of it.
         if off == 0 && len as u64 >= self.len {
-            (from, to) = (0, back.map.len());
+            file = base..base + back.map.len();
+            at = pages_of(file.clone());
         }
         // SAFETY: an advice over whole pages of a read-only shared mapping
         // of a file this view holds: no byte changes, and a chunk read
         // after it is read from the file again.
         unsafe {
-            libc::madvise(
-                back.map.as_ptr().add(from).cast_mut().cast(),
-                to - from,
-                libc::MADV_DONTNEED,
-            );
+            libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
         }
-        drop_cached(&back.path, back.at as usize + from, to - from);
+        let from = back.at as usize + (file.start - base);
+        drop_cached(&back.path, from, file.len());
     }
 
     /// The envelope's bytes for the range asked of the kernel, in the
@@ -2496,7 +2497,7 @@ impl Paging for Paged {
     /// gets there. The envelope is mapped for far-apart reads, so nothing
     /// reads ahead of a walk but this.
     fn willneed(&self, off: u64, len: usize) -> usize {
-        let Some((back, from, to)) = self.stored_pages(off, len, false) else {
+        let Some((_, pages)) = self.stored_pages(off, len, false) else {
             return 0;
         };
         // Nothing for a range every chunk of which is here already.
@@ -2505,20 +2506,16 @@ impl Paging for Paged {
         if (a..=b).all(|c| matches!(self.state[c].load(Ordering::Relaxed), HOT | COLD)) {
             return 0;
         }
-        let mut at = from;
-        while at < to {
-            let n = (to - at).min(crate::bytes::WILLNEED_PIECE);
+        let mut at = pages.start;
+        while at < pages.end {
+            let n = (pages.end - at).min(crate::bytes::WILLNEED_PIECE);
             // SAFETY: an advice over pages of the envelope's mapping.
             unsafe {
-                libc::madvise(
-                    back.map.as_ptr().add(at).cast_mut().cast(),
-                    n,
-                    libc::MADV_WILLNEED,
-                );
+                libc::madvise(at as *mut libc::c_void, n, libc::MADV_WILLNEED);
             }
             at += n;
         }
-        to - from
+        pages.len()
     }
 
     /// The envelope's pages for the chunks of the range that are not
@@ -2535,7 +2532,6 @@ impl Paging for Paged {
         if len == 0 || off >= self.len {
             return false;
         }
-        let ps = page_size();
         let here = |c: usize| matches!(self.state[c].load(Ordering::Relaxed), HOT | COLD);
         let a = (off / CHUNK as u64) as usize;
         let b = (((off + len as u64).min(self.len) - 1) / CHUNK as u64) as usize;
@@ -2549,14 +2545,10 @@ impl Paging for Paged {
             while c <= b && !here(c) {
                 c += 1;
             }
-            let lo = back.hdr.stored_off(first as u64) as usize / ps * ps;
-            let hi = (back.hdr.stored_off(c as u64 - 1) as usize + self.chunk_len(c - 1) + TAG)
-                .min(back.map.len());
-            if lo < hi {
-                // SAFETY: pages of the envelope's read-only mapping, which
-                // lives as long as this view.
-                any |= unsafe { populate_read(back.map.as_ptr().add(lo), hi - lo) };
-            }
+            let at = pages_of(back.stored_at(first, c - 1, self.chunk_len(c - 1)));
+            // SAFETY: pages of the envelope's read-only mapping, which
+            // lives as long as this view.
+            any |= unsafe { populate_read(at.start as *const u8, at.len()) };
         }
         any
     }
@@ -2569,16 +2561,13 @@ impl Paging for Paged {
         if len == 0 || off >= self.len {
             return None;
         }
-        let ps = page_size();
+        let page = crate::bytes::os_page_size();
         let a = (off / CHUNK as u64) as usize;
         let b = (((off + len as u64).min(self.len) - 1) / CHUNK as u64) as usize;
         let back = self.back.get();
         let behind = back.and_then(|back| {
-            let from = back.hdr.stored_off(a as u64) as usize / ps * ps;
-            let to = (back.hdr.stored_off(b as u64) as usize + self.chunk_len(b) + TAG)
-                .min(back.map.len());
-            let base = back.map.as_ptr() as usize;
-            crate::bytes::pagemap_present(base + from, base + to).map(|bits| (from, bits))
+            let at = pages_of(back.stored_at(a, b, self.chunk_len(b)));
+            crate::bytes::pagemap_present(at.start, at.end).map(|bits| (at.start, bits))
         });
         let mut have = 0usize;
         for c in a..=b {
@@ -2589,11 +2578,9 @@ impl Paging for Paged {
             let (Some(back), Some((from, bits))) = (back, &behind) else {
                 return None;
             };
-            let at = back.hdr.stored_off(c as u64) as usize;
-            let end = (at + self.chunk_len(c) + TAG).min(back.map.len());
-            if (at / ps * ps..end)
-                .step_by(ps)
-                .all(|p| bits.get((p - from) / ps).is_some_and(|&b| b))
+            if pages_of(back.stored_at(c, c, self.chunk_len(c)))
+                .step_by(page)
+                .all(|p| bits.get((p - from) / page).is_some_and(|&b| b))
             {
                 have += 1;
             }
@@ -3054,38 +3041,30 @@ impl Paging for Stream {
     }
 
     fn forget(&self, off: u64, len: usize) {
-        let Some((from, to)) = self.stored_span(off, len) else {
+        let Some(at) = self.stored_span(off, len) else {
             return;
         };
         // SAFETY: an advice over whole pages of a read-only shared mapping
         // of a file this view holds: no byte changes.
         unsafe {
-            libc::madvise(
-                self.back.map.as_ptr().add(from).cast_mut().cast(),
-                to - from,
-                libc::MADV_DONTNEED,
-            );
+            libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
         }
     }
 
     fn willneed(&self, off: u64, len: usize) -> usize {
-        let Some((from, to)) = self.stored_span(off, len) else {
+        let Some(pages) = self.stored_span(off, len) else {
             return 0;
         };
-        let mut at = from;
-        while at < to {
-            let n = (to - at).min(crate::bytes::WILLNEED_PIECE);
+        let mut at = pages.start;
+        while at < pages.end {
+            let n = (pages.end - at).min(crate::bytes::WILLNEED_PIECE);
             // SAFETY: an advice over pages of the envelope's mapping.
             unsafe {
-                libc::madvise(
-                    self.back.map.as_ptr().add(at).cast_mut().cast(),
-                    n,
-                    libc::MADV_WILLNEED,
-                );
+                libc::madvise(at as *mut libc::c_void, n, libc::MADV_WILLNEED);
             }
             at += n;
         }
-        to - from
+        pages.len()
     }
 
     fn populate(&self, _: u64, _: usize) -> bool {
@@ -3099,44 +3078,46 @@ impl Paging for Stream {
 
 #[cfg(feature = "cipher")]
 impl Stream {
-    /// The envelope's whole pages for the chunks of `len` bytes at `off`.
-    fn stored_span(&self, off: u64, len: usize) -> Option<(usize, usize)> {
+    /// The envelope's pages for the chunks of `len` bytes at `off`, whole
+    /// and by address.
+    fn stored_span(&self, off: u64, len: usize) -> Option<std::ops::Range<usize>> {
         if len == 0 || off >= self.len {
             return None;
         }
-        let ps = page_size();
         let a = off / CHUNK as u64;
         let b = ((off + len as u64).min(self.len) - 1) / CHUNK as u64;
-        let from = self.back.hdr.stored_off(a) as usize / ps * ps;
-        let to = (self.back.hdr.stored_off(b) as usize + self.chunk_len(b) + TAG)
-            .min(self.back.map.len());
-        (from < to).then_some((from, to))
+        let at = self
+            .back
+            .stored_at(a as usize, b as usize, self.chunk_len(b));
+        Some(pages_of(at))
     }
 }
 
 #[cfg(feature = "cipher")]
 impl Paged {
     /// The envelope and the pages of it that hold the chunks of `len`
-    /// bytes at `off`: the pages wholly inside those chunks' stored bytes
-    /// (`inside`), which is what may be dropped, or every page a byte of
-    /// them lies in, which is what a read of them touches.
-    fn stored_pages(&self, off: u64, len: usize, inside: bool) -> Option<(&Back, usize, usize)> {
+    /// bytes at `off`, by address: the pages wholly inside those chunks'
+    /// stored bytes (`inside`), which is what may be dropped, or every page
+    /// a byte of them lies in, which is what a read of them touches.
+    fn stored_pages(
+        &self,
+        off: u64,
+        len: usize,
+        inside: bool,
+    ) -> Option<(&Back, std::ops::Range<usize>)> {
         let back = self.back.get()?;
         if len == 0 || off >= self.len {
             return None;
         }
-        let ps = page_size();
         let a = (off / CHUNK as u64) as usize;
         let b = (((off + len as u64).min(self.len) - 1) / CHUNK as u64) as usize;
-        let lo = back.hdr.stored_off(a as u64) as usize;
-        let hi =
-            (back.hdr.stored_off(b as u64) as usize + self.chunk_len(b) + TAG).min(back.map.len());
-        let (from, to) = if inside {
-            (lo.next_multiple_of(ps), hi / ps * ps)
+        let at = back.stored_at(a, b, self.chunk_len(b));
+        let at = if inside {
+            pages_inside(at)
         } else {
-            (lo / ps * ps, hi.next_multiple_of(ps).min(back.map.len()))
+            pages_of(at)
         };
-        (from < to).then_some((back, from, to))
+        (!at.is_empty()).then_some((back, at))
     }
 }
 
@@ -4419,6 +4400,71 @@ mod tests {
         m.advise_dontneed();
         assert_eq!(m.resident_at(100_000), Some(false), "the whole file");
         assert_eq!(m.resident_at(1_000_000), Some(true), "but the chunk here");
+    }
+
+    /// An envelope whose mapping begins inside a system page, as one that
+    /// lies in a store's data file does where a page is larger than what the
+    /// file lays a segment on, answers and takes every ask as one that
+    /// begins with a page: its pages are found by address, which is what
+    /// the kernel refuses an ask over. Not under qemu-user, as the test
+    /// above.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn an_envelope_that_begins_inside_a_page_is_asked_about_by_its_pages() {
+        let dir = scratch("inside-a-page");
+        let bytes = plain(4 * 1024 * 1024, 3);
+        let path = dir.join("e");
+        envelope(&path, &bytes, 9);
+        // The envelope at byte 512 of a file, written a page at a time so
+        // that a drop of a range takes the range.
+        let alone = std::fs::read(&path).unwrap();
+        let whole = [&[0u8; 512][..], &alone].concat();
+        let mut f = File::create(&path).unwrap();
+        whole.chunks(4096).for_each(|c| f.write_all(c).unwrap());
+        f.sync_all().unwrap();
+        let back = || {
+            let mut o = memmap2::MmapOptions::new();
+            // SAFETY: the test's own file, written once above.
+            let map = unsafe { o.offset(512).map(&File::open(&path).unwrap()) }.unwrap();
+            assert_ne!(map.as_ptr() as usize % page_size(), 0, "the premise");
+            let aead = secret_aead(|| Toy(9)).unwrap();
+            Back::over(map, &path, 512, None, aead, &[]).unwrap()
+        };
+        let pager = Pager::new(u64::MAX);
+        let p = Paged::sparse(&pager, back(), "test").unwrap();
+        let len = bytes.len();
+        assert_eq!(p.resident(0, len), 1.0, "a file just written");
+        assert!(p.populate(1_000_000, 1_000_000), "the kernel took it");
+        assert_eq!(p.mapped(1_000_000, 1_000_000), Some(1.0));
+        p.forget(1_000_000, 1_000_000);
+        assert!(p.resident(1_100_000, 800_000) < 0.05, "the range dropped");
+        assert_eq!(p.mapped(1_100_000, 800_000), Some(0.0), "and unmapped");
+        assert_eq!(p.resident(2_100_000, 1_000_000), 1.0, "and none after it");
+        assert!(p.willneed(1_000_000, 1_000_000) >= 1_000_000);
+        crate::bytes::wait_for("the range back in the kernel's cache", || {
+            p.resident(1_000_000, 1_000_000) == 1.0
+        });
+        // And as a merge reads it: what a stream maps and asks for.
+        assert!(p.populate(1_000_000, 1_000_000));
+        let hold = pager.hold();
+        let s = hold.stream(back(), None, "test").unwrap();
+        assert!(s.back.map.len() > len, "the premise");
+        let at = s.stored_span(1_100_000, 800_000).unwrap();
+        // SAFETY: pages of the stream's own mapping.
+        assert!(unsafe { populate_read(at.start as *const u8, at.len()) });
+        let mapped = || {
+            let pages = crate::bytes::pagemap_present(at.start, at.end).unwrap();
+            pages.iter().filter(|&&p| p).count()
+        };
+        assert!(mapped() > 100, "the premise");
+        s.forget(1_100_000, 800_000);
+        assert_eq!(mapped(), 0, "a stream's pages given up");
+        p.forget(1_000_000, 1_000_000);
+        assert!(p.resident(1_100_000, 800_000) < 0.05, "the premise");
+        assert!(s.willneed(1_000_000, 1_000_000) >= 1_000_000);
+        crate::bytes::wait_for("what a stream asked for", || {
+            p.resident(1_000_000, 1_000_000) == 1.0
+        });
     }
 
     /// A drop of a range gives back the units wholly inside it, whatever
