@@ -63,7 +63,7 @@ On today's suite at 10K to 300K keys, the first version wins 8% of cells, and to
 
 <!-- first-version: bench/runs/first-version/quick/20261219T145815Z-f0e2f38.json -->
 
-Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands). It ensures that a change improves the cells it targets and hurts no other. The only things a change may spend are stored bytes and recovery time.
+Every change to the engine goes through [one loop](CONTRIBUTING.md#how-a-change-lands): it is [timed against the engine it changes](bench/DESIGN.md#the-duet) before it merges, and one that measures slower is refused unless it declares the loss and what it buys. What the design has chosen to give up is [listed](bench/DESIGN.md#acceptable-losses).
 
 ## How it is tested
 

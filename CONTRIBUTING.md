@@ -59,6 +59,24 @@ One pull request, every commit in it signed (GitHub shows each as
 commit.gpgsign true` signs each as it is made, and GitHub's documentation
 covers setting up a key.
 
+A change to the engine is timed before it lands:
+
+1. Its pull request names the cells it is for and the command that reads
+   them better (`bench/scripts/pair.sh`, which runs two arms in one process).
+2. `ci` runs the engine with the change beside the engine without it, for
+   twenty minutes, the tests that failed most recently first
+   ([the duet](bench/DESIGN.md#the-duet)). A rate that reads slower in two
+   sittings fails the change. `main` runs every test after the merge, and
+   while it is red nothing else merges.
+3. A loss that is meant is a line of `bench/scripts/slower.txt`: the rate,
+   how much slower, and what it buys. The repository's owner chooses it. One
+   that stays is listed with the
+   [acceptable losses](bench/DESIGN.md#acceptable-losses).
+
+What the duet cannot time (contending threads, readers beside a writer, a
+cold read, the comparators) is read from the rows `main` takes, and fails
+nothing.
+
 If it changes the engine and the suite together, say what
 moved and why in the description; the row's `sha` names the commit that
 produced it, so a suite change that moves a number draws a new band from
@@ -84,9 +102,10 @@ a line in `bench/runs/left-out.txt`.
 
 Code, tests and the design notes (`docs/design.md`, `docs/measurements.md`)
 here; the suite, its rows and its figures under `bench/`. Keep `README.md`
-and the crate docs to what is true now and likely to stay so: no standing
-figures, a figure attached to a change goes in the pull request that made
-it, rounded. The rules go in `CLAUDE.md` on each side; the measurement or
+and the crate docs to what is true now and likely to stay so. No figure
+stands in the README but those `bench readme` holds to named rows, and none
+in the crate docs; a figure attached to a change goes in the pull request
+that made it, rounded. The rules go in `CLAUDE.md` on each side; the measurement or
 incident behind a new rule goes in the pull request that adds it.
 
 What a caller of the crate meets goes in `CHANGELOG.md`, under

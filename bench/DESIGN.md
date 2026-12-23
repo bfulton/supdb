@@ -493,6 +493,22 @@ comparator wins is an open target in `ROADMAP.md`.
   than one table's share (`Db::pieces_over`). It buys the pass, which the
   bound kills without it.
 
+- **The bursts and the update mix that keep scans ready.** Near scans, a
+  commit files its writes into the block cache and builds the blocks they
+  fell in (`Options::forms_settle_builds`), and in memory a syncing commit
+  waits for the upkeep thread to come close behind
+  (`Options::upkeep_pace_syncs_bp`). The scrambled A mix and the update
+  bursts run slower for it. It buys the scans after them
+  ([measured](../docs/measurements.md#a-syncing-commit-paced-in-core)).
+- **The ordered load's builds ahead.** Past half the store's memory budget,
+  a load also builds compact form files (`Options::zpages_land_pct`), about a
+  tenth of its time, and a store that then stays in memory has no use for
+  them. It buys the reads straight after a load that does outgrow memory.
+- **The scrambled E mix past memory.** A writer whose scans rarely return to
+  a block keeps no block forms (`Options::scan_forms_off_unreused`), and that
+  mix is about a twentieth slower. It buys the scans after bursts
+  ([measured](../docs/measurements.md#scan-forms-given-up-where-blocks-are-not-reused)).
+
 ## The minimum pass
 
 Every timed pass lasts at least a tenth of a second (`run::MIN_PASS_SECS`). A
