@@ -9,7 +9,7 @@
 
 use std::error::Error as _;
 use std::path::PathBuf;
-use supdb::{Db, ErrorKind, Options};
+use supdb::{Db, ErrorKind, Options, SyncPolicy};
 
 mod common;
 use common::{kv, scratch, vf};
@@ -367,8 +367,15 @@ fn a_misuse_is_not_damage() {
     // A number out of its bounds is one of them, whichever it is.
     let mut piece = plain();
     piece.segment.write_piece = 1 << 60;
-    let bad: [(&str, Options); 6] = [
+    let bad: [(&str, Options); 7] = [
         ("segment.write_piece is 1152921504606846976", piece),
+        (
+            "EveryN(0)",
+            Options {
+                sync: SyncPolicy::EveryN(0),
+                ..plain()
+            },
+        ),
         (
             "inline_bytes",
             Options {

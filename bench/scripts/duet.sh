@@ -85,6 +85,17 @@ head=0
 after || head=2
 wait "$pid" || head=2
 [ "$head" = 0 ] || exit 2
+if [ "$suite" = base ]; then
+  # Its passes, its arms and what it calls their rates are its own.
+  mkdir -p "$bin/suite"
+  for f in scripts/duet.py src/engines.rs; do
+    git show "$base:./$f" > "$bin/suite/${f#*/}" || {
+      echo "perf: the base has no $f to say what its suite times" >&2
+      exit 2
+    }
+  done
+  length="$length --suite $bin/suite"
+fi
 echo "perf: both builds in $(($(date +%s) - at)) s, under the $suite's suite; the base is $base"
 # The lines the base has: an ask git refuses is no empty file.
 had=$(git ls-tree "$base" -- scripts/slower.txt)
