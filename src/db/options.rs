@@ -189,7 +189,8 @@ pub struct Options {
     /// Memtable bytes that seal it at the next commit, 32 MiB by default.
     /// It is the floor: the seal grows with the store, to the store's size over
     /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
-    /// rewrites and level 0 stays a few pieces a range. Under a bound the
+    /// rewrites and level 0 stays a few pieces a range, and to one gigabyte
+    /// at most, what one table's records are held to. Under a bound the
     /// seal, this floor among it, yields to the bound: a table is sealed
     /// once its blocks reach the top its room gives it
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or

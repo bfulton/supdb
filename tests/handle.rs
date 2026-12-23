@@ -1205,20 +1205,19 @@ fn a_dirty_read_of_a_run_ends_where_the_run_stood() {
                 },
             )
             .expect("create");
-            for i in 0..50 {
+            for i in 0..3_000 {
                 db.append(&key(i), b"committed");
             }
             db.commit().expect("commit");
-            for i in 50..60 {
+            for i in 3_000..3_010 {
                 db.append(&key(i), b"staged");
             }
             let r = db.reader().expect("a handle");
             r.set_isolation(Isolation::Dirty);
             let want = outer.expect(&r);
-            let at = places(&want);
-            let at = [at[at.len() / 2]];
-            let got = outer.run(&r, Some(&at), &mut || {
-                for i in 60..200 {
+            // At the first value, pages short of the run's end.
+            let got = outer.run(&r, Some(&[0]), &mut || {
+                for i in 3_010..3_200 {
                     db.append(&key(i), b"after");
                 }
                 if commits {
