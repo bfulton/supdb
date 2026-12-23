@@ -1398,13 +1398,14 @@ impl Db {
         // write -- so a refusal leaves the directory as found. Nothing in
         // the walk reads what the sweeps take: the log's files, the runs'
         // and the ranges' are none of theirs.
+        let named = Among::of(&live);
         let acts = had_pending
             || upgrade
             || MANIFEST_SLOTS
                 .iter()
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
-            || on_disk.iter().any(|n| !live.contains(n))
+            || on_disk.iter().any(|n| !named.has(n))
             || listed.iter().any(|n| {
                 (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
             })
@@ -1485,7 +1486,7 @@ impl Db {
         // manifest never landed. The manifest says what is live, so
         // anything else is unreachable and is removed rather than kept.
         for name in &on_disk {
-            if !live.contains(name) {
+            if !named.has(name) {
                 let _ = vault::remove_file(dir.join(name));
             }
         }

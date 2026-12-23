@@ -224,11 +224,7 @@ impl Maint {
                     // Everything the output fences will cover: the
                     // partitions being rewritten, and any level-0 segment
                     // whose own range overlaps one of them.
-                    fs.iter().any(|(lo, hi)| {
-                        let below = hi.as_ref().is_some_and(|h| &s.lo >= h);
-                        let above = s.hi.as_ref().is_some_and(|h| h <= lo);
-                        !below && !above
-                    })
+                    !fences_met(fs, &s.lo, &s.hi).is_empty()
                 })
                 .map(|s| s.name.clone())
                 .collect(),
@@ -317,10 +313,11 @@ impl Maint {
             );
         }
         let began = self.merge_trace.then(std::time::Instant::now);
+        let among = Among::of(&inputs);
         let live_keys: usize = self
             .segs()
             .iter()
-            .filter(|s| inputs.contains(&s.name))
+            .filter(|s| among.has(&s.name))
             .map(|s| s.blob.keys())
             .sum();
         let per_key = (bytes as f64 / live_keys.max(1) as f64).max(1.0);
@@ -347,7 +344,7 @@ impl Maint {
             let (most_keys, part_keys, recs_bytes) = self
                 .segs()
                 .iter()
-                .filter(|s| inputs.contains(&s.name))
+                .filter(|s| among.has(&s.name))
                 .fold((0usize, 0usize, 0usize), |(k, p, r), s| {
                     let part = if s.level > 0 { s.blob.keys() } else { 0 };
                     (
@@ -638,10 +635,11 @@ impl Maint {
                 why.1
             );
         }
+        let among = Among::of(&inputs);
         let kept: Vec<std::sync::Arc<Seg>> = self
             .segs()
             .iter()
-            .filter(|seg| !inputs.contains(&seg.name))
+            .filter(|seg| !among.has(&seg.name))
             .cloned()
             .collect();
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());
@@ -674,13 +672,10 @@ impl Maint {
             // fences is the one it rewrote, the partitions tiling the keys;
             // a piece cut at the same fences is not a partition.
             if self.opts.identity_by_keys && kept_keys.contains(name) {
-                let rewrote = self.segs().iter().find(|a| {
-                    a.level > 0
-                        && a.lo == out.lo
-                        && a.hi == out.hi
-                        && a.blob.keys() == out.blob.keys()
-                });
-                if let Some(a) = rewrote {
+                let segs = self.segs();
+                let parts = &segs[..segs.partition_point(|s| s.level > 0)];
+                let rewrote = part_at(parts, &out.lo, &out.hi).map(|i| &parts[i]);
+                if let Some(a) = rewrote.filter(|a| a.blob.keys() == out.blob.keys()) {
                     out.keyseq = a.keyseq;
                     kept_seqs += 1;
                 }
@@ -700,9 +695,7 @@ impl Maint {
         // (`Options::zpages_build_at_finish`) may cover the keys the attach
         // needs: the reading that refused it is dropped where they do.
         self.z_prebuilt_landed();
-        for name in &inputs {
-            self.retire_seg(name);
-        }
+        self.retire_segs(&inputs);
         SealCounts::add(&self.shared.seal_counts.merges, 1);
         self.shared
             .seal_counts

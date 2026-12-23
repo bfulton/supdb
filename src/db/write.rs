@@ -415,7 +415,8 @@ impl Db {
         on_disk: &[String],
         listed: &[String],
     ) -> Result<()> {
-        let unnamed: Vec<&String> = on_disk.iter().filter(|n| !live.contains(n)).collect();
+        let named = Among::of(live);
+        let unnamed: Vec<&String> = on_disk.iter().filter(|n| !named.has(n)).collect();
         if unnamed.is_empty() {
             return Ok(());
         }
