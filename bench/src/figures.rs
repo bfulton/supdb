@@ -1621,8 +1621,10 @@ fn message(
         "handed_bytes_per_byte" => "bytes handed the kernel per byte".to_string(),
         "fs_bytes_per_byte" => "filesystem's own bytes per byte".to_string(),
         "bytes_on_disk_per_byte" => "bytes on disk per byte".to_string(),
-        "held_disk_bytes_per_byte" => "bytes on disk kept per byte".to_string(),
-        "held_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
+        "kept_disk_bytes_per_byte" => "bytes on disk kept per byte".to_string(),
+        "kept_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
+        "held_disk_bytes_per_byte" => "file growth under the hold per byte".to_string(),
+        "held_memory_bytes_per_byte" => "anonymous growth under the hold per byte".to_string(),
         q => match (
             q.strip_prefix(READ_AMPLIFICATION),
             crate::run::threads_of(q),

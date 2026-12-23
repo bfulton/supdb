@@ -2221,10 +2221,9 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         s.push(&w, sz, arm, g, (q.as_str(), "ops/s"), *v);
     }
     if let Some(h) = one.snapshot_held {
-        let q = ("held_disk_bytes_per_byte", "B/B");
-        s.push(SNAPSHOT_HOLD, sz, arm, g, q, h.disk_bpb);
-        let q = ("held_memory_bytes_per_byte", "B/B");
-        s.push(SNAPSHOT_HOLD, sz, arm, g, q, h.memory_bpb);
+        for (q, x) in h.quantities() {
+            s.push(SNAPSHOT_HOLD, sz, arm, g, (q, "B/B"), x);
+        }
     }
     for (workload, r) in one.recoveries() {
         s.push(workload, sz, arm, g, ("open_ms", "ms"), r.open_ms);
@@ -3175,8 +3174,23 @@ impl Beside {
 /// The `snapshot-hold` cell's two quantities (`snapshot_hold`).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct SnapshotHeld {
-    disk_bpb: f64,
-    memory_bpb: f64,
+    #[serde(default)]
+    disk_bpb: Option<f64>,
+    #[serde(default)]
+    memory_bpb: Option<f64>,
+}
+
+impl SnapshotHeld {
+    /// The quantities as the row names them, under `SNAPSHOT_HOLD`, those
+    /// the pass could say.
+    fn quantities(&self) -> impl Iterator<Item = (&'static str, f64)> {
+        [
+            ("kept_disk_bytes_per_byte", self.disk_bpb),
+            ("kept_memory_bytes_per_byte", self.memory_bpb),
+        ]
+        .into_iter()
+        .filter_map(|(q, v)| Some((q, v?)))
+    }
 }
 
 /// What one recovery read (`recover_store`): the open of a store its
@@ -3428,14 +3442,9 @@ impl OnePass {
             v.push((format!("{}-{c} ops_per_s", ycsb::FAMILY), *x));
         }
         if let Some(h) = self.snapshot_held {
-            v.push((
-                format!("{SNAPSHOT_HOLD} held_disk_bytes_per_byte"),
-                h.disk_bpb,
-            ));
-            v.push((
-                format!("{SNAPSHOT_HOLD} held_memory_bytes_per_byte"),
-                h.memory_bpb,
-            ));
+            for (q, x) in h.quantities() {
+                v.push((format!("{SNAPSHOT_HOLD} {q}"), x));
+            }
         }
         for (workload, r) in self.recoveries() {
             v.push((format!("{workload} open_ms"), r.open_ms));
@@ -6198,21 +6207,27 @@ fn recover_store_w<const N: usize>(
 /// The workload of `snapshot_hold`'s cell.
 pub const SNAPSHOT_HOLD: &str = "snapshot-hold";
 
+/// The most rewrites `snapshot_hold` makes with nothing held.
+const HOLD_CONTROLS: usize = 4;
+
+/// How far apart two growths of `snapshot_hold` may be and agree, in bytes a
+/// byte stored; and so how far under nothing a snapshot may read as keeping.
+const HOLD_SLACK: f64 = 0.05;
+
 /// What a snapshot held across a rewrite of the store keeps, on the store
-/// the lag sweep leaves: the store rewritten twice, every key updated once
-/// in key order in the plan's batches, the first time with nothing held
-/// (the control) and the second with a snapshot held from its start
-/// (`Engine::hold_snapshot`), and the footprint read before and after each
-/// with the store synced, settled and compacted (`Engine::compact`): the
-/// bytes of its files on disk with the files it removed and still holds
-/// open or mapped (`held_deleted_bytes`), and the process's anonymous
-/// bytes, each after the allocator's free pages are given back. The cell
-/// is what the held rewrite grew the footprint by less what the control's
-/// did, per byte stored: read against the store before it alone, it took
-/// the growth a rewrite leaves with nothing held for the snapshot's, 1.5
-/// bytes a byte of the engine's 6.8 at a hundred thousand keys. The
-/// snapshot is dropped before the pass goes on. None for an arm with no
-/// snapshot to hold, and nothing rewritten for it.
+/// the lag sweep leaves: the store rewritten, every key updated once in key
+/// order in the plan's batches, with nothing held (the control) until two
+/// rewrites in a row grow it by the same, and once more with a snapshot held
+/// from its start (`Engine::hold_snapshot`). The footprint is read around
+/// each with the store synced, settled and compacted (`Engine::compact`): the
+/// bytes of its files on disk, with the files it removed and still holds open
+/// or mapped (`held_deleted_bytes`) and less what it may write again
+/// (`Engine::reusable_bytes`), and the process's anonymous bytes after the
+/// allocator's free pages are given back. The cell is what the held rewrite
+/// grew the footprint by less what the last control did, per byte stored. A
+/// quantity whose control never settled, or which reads under nothing, has no
+/// value and is named. The snapshot is dropped before the pass goes on. None
+/// for an arm with no snapshot to hold, and nothing rewritten for it.
 #[allow(clippy::too_many_arguments)]
 fn snapshot_hold(
     e: &mut dyn Engine,
@@ -6250,8 +6265,8 @@ fn snapshot_hold_w<const N: usize>(
         e.settle()?;
         e.compact()?;
         release_freed_memory();
-        let disk = e.size_bytes() + held_deleted_bytes(dir);
-        Ok([disk as i64, anon_resident_bytes().unwrap_or(0) as i64])
+        let disk = (e.size_bytes() + held_deleted_bytes(dir)) as i64 - e.reusable_bytes()? as i64;
+        Ok([disk, anon_resident_bytes().unwrap_or(0) as i64])
     };
     let mut vrng = Rng::new(0x5A9);
     let mut rewrite = |e: &mut dyn Engine| -> Result<(), String> {
@@ -6269,25 +6284,47 @@ fn snapshot_hold_w<const N: usize>(
         }
         Ok(())
     };
-    let f0 = settled(e)?;
-    rewrite(e)?;
-    let fc = settled(e)?;
+    let stored = size as f64 * (N + plan.value_size) as f64;
+    let mut at = vec![settled(e)?];
+    let grew = |at: &[[i64; 2]], n: usize, i: usize| (at[n][i] - at[n - 1][i]) as f64 / stored;
+    // Whether the last two controls grew quantity `i` alike.
+    let steady = |at: &[[i64; 2]], i: usize| {
+        let n = at.len() - 1;
+        n >= 2 && (grew(at, n, i) - grew(at, n - 1, i)).abs() <= HOLD_SLACK
+    };
+    while at.len() <= HOLD_CONTROLS && !(steady(&at, 0) && steady(&at, 1)) {
+        rewrite(e)?;
+        at.push(settled(e)?);
+    }
+    let settled_at = [steady(&at, 0), steady(&at, 1)];
     let hold = e
         .hold_snapshot()?
         .ok_or("a snapshot the arm held a moment ago")?;
     rewrite(e)?;
-    let f1 = settled(e)?;
+    at.push(settled(e)?);
     drop(hold);
-    let stored = size as f64 * (N + plan.value_size) as f64;
-    let kept = |i: usize| ((f1[i] - fc[i]) - (fc[i] - f0[i])) as f64 / stored;
+    let kept = |i: usize| -> Option<f64> {
+        let n = at.len() - 1;
+        let kept = grew(&at, n, i) - grew(&at, n - 1, i);
+        (settled_at[i] && kept >= -HOLD_SLACK).then_some(kept.max(0.0))
+    };
     let held = SnapshotHeld {
         disk_bpb: kept(0),
         memory_bpb: kept(1),
     };
+    let line = |i: usize, kept: Option<f64>| {
+        let at: Vec<String> = at.iter().map(|f| f[i].to_string()).collect();
+        let kept = match kept {
+            Some(x) => format!("{x:.3} bytes a byte stored"),
+            None if settled_at[i] => "left out, the snapshot kept less than nothing".into(),
+            None => "left out, the rewrites with nothing held never grew it alike".into(),
+        };
+        format!("{} ({kept})", at.join(" -> "))
+    };
     eprintln!(
-        "snapshothold {arm} {size}: disk {} -> {} -> {}, anon {} -> {} -> {}, \
-         {:.3} and {:.3} bytes a byte stored",
-        f0[0], fc[0], f1[0], f0[1], fc[1], f1[1], held.disk_bpb, held.memory_bpb
+        "snapshothold {arm} {size}: disk {}; anon {}",
+        line(0, held.disk_bpb),
+        line(1, held.memory_bpb)
     );
     Ok(Some(held))
 }
@@ -12668,15 +12705,14 @@ mod tests {
             let held = one
                 .snapshot_held
                 .unwrap_or_else(|| panic!("{arm}: no cell"));
-            // LMDB's rewrite under the snapshot draws on the pages the
-            // sweep's rewrites freed before it, so at this size its file
-            // grows by little; the engine's keeps the replaced files.
-            if arm == "supdb" {
-                assert!(held.disk_bpb > 0.5, "{arm}: the snapshot kept {held:?}");
-            }
+            // Every key was written again under the hold, so the store as it
+            // stood is what it keeps, whether the engine replaced its files
+            // or took the rewrite's pages from its file's free ones.
+            let kept = held.disk_bpb.expect("a control that settles");
+            assert!(kept > 0.9, "{arm}: the snapshot kept {held:?}");
             let g = engines::guarantee(arm).unwrap();
             let ms = pass_measurements(2_000, arm, g, &one);
-            for q in ["held_disk_bytes_per_byte", "held_memory_bytes_per_byte"] {
+            for (q, _) in held.quantities() {
                 assert!(
                     ms.iter()
                         .any(|m| m.workload == SNAPSHOT_HOLD && m.quantity == q),
@@ -12701,19 +12737,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An engine whose footprint grows by a known amount at each rewrite,
-    /// and by a known amount more while a snapshot is held: the cell
-    /// (`snapshot_hold`) asked of one whose answer is known, since no real
-    /// engine's growth with nothing held is.
+    /// An engine whose footprint moves by a known amount at each rewrite: the
+    /// cell (`snapshot_hold`) asked of one whose answer is known, since no
+    /// real engine's growth with nothing held is.
     struct Growing {
-        bytes: std::rc::Rc<std::cell::Cell<u64>>,
+        file: i64,
+        free: i64,
+        records: u64,
         held: std::sync::Arc<std::sync::atomic::AtomicBool>,
         snapshots: bool,
+        /// What a record written moves the file and its free pages by, from
+        /// the rewrite it is of, the first zero, and whether a snapshot is
+        /// held.
+        moves: fn(u64, bool) -> (i64, i64),
     }
 
-    /// Each record written grows a `Growing` by this, and by as much again
-    /// while a snapshot is held.
-    const GROWING_RECORD: u64 = 64;
+    fn growing(moves: fn(u64, bool) -> (i64, i64)) -> Growing {
+        Growing {
+            file: 1 << 30,
+            free: 1 << 29,
+            records: 0,
+            held: Default::default(),
+            snapshots: true,
+            moves,
+        }
+    }
+
+    const GROWING_KEYS: u64 = 1_000;
 
     impl Engine for Growing {
         fn name(&self) -> &'static str {
@@ -12733,8 +12783,12 @@ mod tests {
         }
         fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
             let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
-            let each = GROWING_RECORD * if held { 2 } else { 1 };
-            self.bytes.set(self.bytes.get() + each * items.len() as u64);
+            for _ in items {
+                let (file, free) = (self.moves)(self.records / GROWING_KEYS, held);
+                self.file += file;
+                self.free += free;
+                self.records += 1;
+            }
             Ok(())
         }
         fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
@@ -12747,7 +12801,10 @@ mod tests {
             Ok(())
         }
         fn size_bytes(&self) -> u64 {
-            self.bytes.get()
+            self.file as u64
+        }
+        fn reusable_bytes(&self) -> engines::Res<u64> {
+            Ok(self.free as u64)
         }
         fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
             Err("no reader".into())
@@ -12767,43 +12824,60 @@ mod tests {
         }
     }
 
-    /// The cell is what the held rewrite grew the store by less what the
-    /// rewrite with nothing held did: of a store that grows by a record's
-    /// size at every rewrite and by as much again under a snapshot, exactly
-    /// a record's size a record, the growth with nothing held not counted;
-    /// and an engine with no snapshot has no cell and is not rewritten.
+    /// The cell is what the held rewrite grew the store by less what a
+    /// rewrite with nothing held does, once two of those agree: a growth made
+    /// once is not taken for what every rewrite does, pages the rewrite takes
+    /// from the file's free ones count as the file's growth would, and a
+    /// store whose growth never settles, or that shrinks under the hold, has
+    /// no value rather than a wrong one. An engine with no snapshot has no
+    /// cell and is not rewritten.
     #[test]
     fn the_snapshot_cell_is_the_held_rewrites_growth_past_the_controls() {
         let root = std::env::temp_dir().join(format!("supdb-bench-growing-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE3);
-        let size = 1_000;
+        let size = GROWING_KEYS;
         let km = plan.keymap(size);
-        let bytes = std::rc::Rc::new(std::cell::Cell::new(1 << 20));
-        let mut e = Growing {
-            bytes: bytes.clone(),
-            held: Default::default(),
-            snapshots: true,
-        };
-        let got = snapshot_hold(&mut e, "growing", &root, size, &km, &plan, &payload)
-            .unwrap()
-            .expect("a cell");
         let stored = (KEY_SIZE + plan.value_size) as f64;
-        assert_eq!(got.disk_bpb, GROWING_RECORD as f64 / stored);
-        assert_eq!(bytes.get(), (1 << 20) + 3 * GROWING_RECORD * size);
-        let mut none = Growing {
-            bytes: bytes.clone(),
-            held: Default::default(),
-            snapshots: false,
+        let cell = |e: &mut Growing| {
+            snapshot_hold(e, "growing", &root, size, &km, &plan, &payload).unwrap()
         };
-        let before = bytes.get();
-        assert!(
-            snapshot_hold(&mut none, "growing", &root, size, &km, &plan, &payload)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(bytes.get(), before, "nothing rewritten");
+        let disk = |moves| {
+            let mut e = growing(moves);
+            let got = cell(&mut e).expect("a cell");
+            (got.disk_bpb, e.records / size)
+        };
+        let kept = Some(64.0 / stored);
+        let (got, rewrites) = disk(|_, held| (if held { 128 } else { 64 }, 0));
+        assert_eq!(got, kept);
+        assert!((3..=5).contains(&rewrites), "{rewrites} rewrites");
+        let (got, rewrites) = disk(|n, held| match (n, held) {
+            (0, _) => (900, 0),
+            (_, held) => (if held { 128 } else { 64 }, 0),
+        });
+        assert_eq!(got, kept, "the first rewrite's growth is not every one's");
+        assert!(rewrites >= 4, "{rewrites} rewrites");
+        let (got, _) = disk(|_, held| (0, if held { -64 } else { 0 }));
+        assert_eq!(got, kept, "a file that grew by nothing kept what it reused");
+        let (got, rewrites) = disk(|n, _| (64 << n, 0));
+        assert_eq!(got, None, "a control that never settles");
+        assert_eq!(rewrites, HOLD_CONTROLS as u64 + 1);
+        let (got, _) = disk(|_, held| (if held { -64 } else { 0 }, 0));
+        assert_eq!(got, None, "less than nothing");
+        let (got, _) = disk(|_, held| (if held { -1 } else { 0 }, 0));
+        assert_eq!(got, Some(0.0), "nothing, within what the controls agree to");
+        // A quantity with no value is in no row, and the other stays.
+        let one = SnapshotHeld {
+            disk_bpb: None,
+            memory_bpb: Some(1.0),
+        };
+        let named: Vec<_> = one.quantities().collect();
+        assert_eq!(named, [("kept_memory_bytes_per_byte", 1.0)]);
+        let mut none = growing(|_, _| (64, 0));
+        none.snapshots = false;
+        assert!(cell(&mut none).is_none());
+        assert_eq!(none.records, 0, "nothing rewritten");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -93,7 +93,7 @@ UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_pe
 COUNTS = re.compile(
     r"^load (handed_bytes_per_byte|bytes_on_disk_per_byte)$"
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
-    r"|^snapshot-hold held_disk_bytes_per_byte$"
+    r"|^snapshot-hold kept_disk_bytes_per_byte$"
 )
 
 

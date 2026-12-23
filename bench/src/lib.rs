@@ -30,6 +30,8 @@ pub mod figures;
 pub mod gate;
 pub mod hist;
 pub mod ledger;
+#[cfg(feature = "lmdb")]
+pub mod lmdb_free;
 pub mod machine;
 pub mod multi;
 pub mod proto;

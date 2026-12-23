@@ -128,9 +128,11 @@ fn read_amplification(quantity: &str) -> Option<&str> {
 /// The amplifications a row records under their own names: write, the
 /// load's device bytes written a byte stored; space, the store's files a
 /// byte stored; and space under a held snapshot.
-pub const AMPLIFICATIONS: [&str; 3] = [
+pub const AMPLIFICATIONS: [&str; 4] = [
     "device_bytes_per_byte",
     "bytes_on_disk_per_byte",
+    "kept_disk_bytes_per_byte",
+    // A banked row's, which read the file's growth alone: a cell of its own.
     "held_disk_bytes_per_byte",
 ];
 
@@ -955,6 +957,7 @@ mod tests {
             "handed_bytes_per_byte",
             "fs_bytes_per_byte",
             "held_memory_bytes_per_byte",
+            "kept_memory_bytes_per_byte",
             "unrecovered_batches",
             "cold_open_read_bytes",
             "cold_open_noverify_read_bytes",
@@ -980,10 +983,11 @@ mod tests {
             "cold_open_ms",
             "cold_open_noverify_first_read_us",
             "held_disk_bytes_per_byte",
+            "kept_disk_bytes_per_byte",
         ] {
             assert!(!diagnostic(q), "{q}");
         }
-        assert!(!up("held_disk_bytes_per_byte"));
+        assert!(!up("held_disk_bytes_per_byte") && !up("kept_disk_bytes_per_byte"));
         // An amplification is a cost, read amplification by its parts'
         // direction under its suffix.
         for q in [

@@ -268,7 +268,11 @@ those are cells of their own.
 
 `snapshot-hold` runs in core, on Linux, for the arms that have a snapshot. It
 is what the held rewrite grew the store and the process by, less what the
-same rewrite did with nothing held.
+same rewrite did with nothing held. That control is made until two in a row
+grow alike. Pages of its file an engine may write again are not counted as
+its store's: LMDB takes a rewrite's pages from its free list, and its file can
+keep its length while the snapshot keeps the whole store it replaced. A
+quantity whose control does not settle is left out of the row's rep.
 
 `beside-rewrite` reads the last commit at every read. Both of its loops are closed: a
 stall shows as the one operation it held up, not as the queue an open system
@@ -964,7 +968,7 @@ size: a bar hides the knee, and the knee is the finding.
   (`device_read_bytes_per_op`). Write amplification is the device's
   bytes written a byte stored over the load (`device_bytes_per_byte`),
   and space amplification the store's files a byte stored
-  (`bytes_on_disk_per_byte`, and `held_disk_bytes_per_byte` under a held
+  (`bytes_on_disk_per_byte`, and `kept_disk_bytes_per_byte` under a held
   snapshot). Stored bytes are a cell like any other: the design may
   spend them for its rates, an acceptable loss, and the cell still reads
   lost. The list is of the cells (`cells::diagnostic`): a quantity is a

@@ -399,6 +399,12 @@ pub trait Engine {
     fn compact(&mut self) -> Res<()> {
         Ok(())
     }
+    /// The bytes of the store's files that its next commit may write again,
+    /// which `size_bytes` counts: LMDB's free pages that no reader holds.
+    /// None, for an engine that gives a file back whole.
+    fn reusable_bytes(&self) -> Res<u64> {
+        Ok(0)
+    }
     /// A snapshot of the store as it stands, held on a thread of its own
     /// until the hold is dropped: supdb's `Reader::snapshot`, LMDB's read
     /// transaction, RocksDB's `GetSnapshot`. What it keeps beside a rewrite
@@ -5315,6 +5321,9 @@ impl Engine for SupdbCursor {
     fn hold_snapshot(&mut self) -> Res<Option<SnapshotHold>> {
         self.inner.hold_snapshot()
     }
+    fn reusable_bytes(&self) -> Res<u64> {
+        self.inner.reusable_bytes()
+    }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
         self.inner.thread_writers(n)
     }
@@ -8365,6 +8374,9 @@ pub struct Lmdb {
     /// answer to each: the count that says the verb fired, read where the
     /// load ends (`Engine::appended`).
     appended: u64,
+    /// The last snapshot held (`Engine::hold_snapshot`): the transaction it
+    /// is of, and whether its hold still stands.
+    held: Option<(u64, std::sync::Weak<()>)>,
 }
 
 #[cfg(feature = "lmdb")]
@@ -8428,6 +8440,7 @@ impl Lmdb {
             writemap: flags.contains(heed::EnvFlags::WRITE_MAP),
             ordered: false,
             appended: 0,
+            held: None,
         })
     }
 
@@ -8695,13 +8708,25 @@ impl Engine for Lmdb {
         // Begun on the hold's thread, as a thread reader's is, since the
         // arm's own thread may hold a read transaction of its own.
         let env = self.env.clone();
+        let standing = std::sync::Arc::new(());
+        self.held = Some((
+            env.info().last_txn_id as u64,
+            std::sync::Arc::downgrade(&standing),
+        ));
         SnapshotHold::on_thread(move |holding| {
             let txn = env.static_read_txn().map_err(|e| e.to_string())?;
             holding.until_dropped();
             drop(txn);
+            drop(standing);
             Ok(())
         })
         .map(Some)
+    }
+    fn reusable_bytes(&self) -> Res<u64> {
+        let list = crate::lmdb_free::FreeList::read(&self.path).map_err(|e| e.to_string())?;
+        let held = self.held.as_ref();
+        let oldest = held.and_then(|(txn, standing)| standing.upgrade().map(|_| *txn));
+        Ok(list.reusable(oldest.unwrap_or(list.last_txn)))
     }
     fn thread_writers(&mut self, n: usize) -> Res<Vec<WriterOpener<'_>>> {
         // The arm's own held read transaction goes first: it would pin the
