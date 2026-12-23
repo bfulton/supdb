@@ -24840,6 +24840,69 @@ fn forge_superblock(path: &std::path::Path, word: usize, to: u64) {
     std::fs::write(path, &b).unwrap();
 }
 
+/// A segment says how many bytes its writer took in, which sizes the store's
+/// work and answers no read. Two that say the most a word holds, their
+/// checksums right, overflow no sum over them: the store opens, reads as
+/// written, and folds them.
+#[test]
+fn a_payload_word_of_the_most_there_is_overflows_no_sum() {
+    for check in [
+        supdb::KeyCheck::AtOpen,
+        supdb::KeyCheck::AtFirstRead,
+        supdb::KeyCheck::Never,
+    ] {
+        let d = scratch("payload-most");
+        let opts = Options {
+            key_check: check,
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(16 << 10),
+            // The test forges segments by their names.
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut m = ScanModel::default();
+        for k in (0..2000u32).rev() {
+            m.append(&mut db, &format!("key-{k:05}"), "a value of some length");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        let segs = common::seg_names(&d);
+        assert!(segs.len() > 2, "premise: segments to sum: {segs:?}");
+        for seg in &segs {
+            let path = d.join(seg);
+            let mut b = std::fs::read(&path).unwrap();
+            let at = 1024 + 18 * 8;
+            assert_ne!(b[at..at + 8], [0; 8], "premise: {seg} says its payload");
+            b[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            let h = b[1024..1376]
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+                    (h ^ u64::from(x)).wrapping_mul(0x1000_0000_01b3)
+                });
+            b[1376..1384].copy_from_slice(&h.to_le_bytes());
+            std::fs::write(&path, &b).unwrap();
+        }
+        let mut db = Db::open(&d, opts).unwrap();
+        m.check(&db, "opened");
+        for round in 0..6 {
+            for k in (0..400u32).rev() {
+                m.append(
+                    &mut db,
+                    &format!("key-{:05}", k * 5),
+                    &format!("more {round}"),
+                );
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        db.settle().unwrap();
+        m.check(&db, "folded");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Every file of a directory and its bytes, for a refusal that is to leave
 /// it as it found it.
 fn dir_files(d: &std::path::Path) -> Vec<(String, Vec<u8>)> {

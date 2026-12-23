@@ -458,7 +458,8 @@ impl Seg {
         }
         let data = blob
             .payload_bytes()
-            .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
+            .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0)
+            .min(DATA_MOST);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
         let first = blob.key_at(0);
         let last = blob
