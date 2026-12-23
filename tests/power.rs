@@ -5280,10 +5280,10 @@ fn a_checkpoint_whose_parents_sync_failed_says_so_and_leaves_a_whole_store() {
     assert!(e.to_string().contains("does not exist"), "{e}");
     db.append(&key(60), &val(60));
     db.commit().unwrap();
-    db.checkpoint(root.join("again")).unwrap();
+    db.checkpoint(&root.join("again")).unwrap();
     drop(db);
     for (at, n) in [("ckpt", 60), ("again", 61)] {
-        let ck = Db::open(root.join(at), common::files(base())).unwrap();
+        let ck = Db::open(&root.join(at), common::files(base())).unwrap();
         let held = (0..61).filter(|&i| read_vec(&ck, &key(i)).contains(&val(i)));
         assert_eq!(held.count(), n, "{at}");
     }
