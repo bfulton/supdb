@@ -277,3 +277,13 @@ scan_at_probe::scans
 # base's list has as well is spent and allows nothing more: the gain is in the
 # base's count by then. Any later change may remove it. A line is written once
 # the gain has been chosen, with what it buys, never for one nobody asked for.
+# The sync of a run whose file is its log counts the commits it covered itself,
+# one instruction, so that a batch the run refused leaves the commits before it
+# counted as unsynced (`SyncPolicy::EveryN`).
++commit_durable: supdb::db::Db::commit_direct 0.0011
+# Four refusals once a segment: a write that failed part way, a value given with
+# no key open, a setting changed after the first key, a file short of its bytes.
++seal: supdb::db::SegmentWriter::finish 0.0012
+# Out of line, once a landed piece: what hands the helper thread the writer's
+# row stands in it, and so not in the write of a piece.
++seal: supdb::db::AlignedWriter::landed 0.0038
