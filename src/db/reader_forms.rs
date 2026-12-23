@@ -1745,9 +1745,17 @@ impl Reader {
     /// are current to the whole log, and every dirty block published at
     /// the log's length. Only when nothing is staged -- the writer's own
     /// scans settle staged writes into its tables, and a handle must not
-    /// find those -- and otherwise at the next commit.
+    /// find those -- and otherwise at the next commit. At the next commit
+    /// too where the claim is made inside the callback of a scan of the
+    /// writer's: the scan walks by the snapshot and the tables this would
+    /// move, and holds the first as borrowed, by which this one knows it;
+    /// and it was counted before it walked, which makes that commit's
+    /// maintenance due (`settle_due`).
     pub(super) fn publish_for_handle(&self) {
         if self.slot.is_some() || !self.cache_on() {
+            return;
+        }
+        if self.fs().scan_keys.try_borrow_mut().is_err() {
             return;
         }
         let st = self.state();
@@ -1912,15 +1920,18 @@ impl Reader {
     /// Where a key's block stands: its partition, its block,
     /// whether the block is held as a copy too, the entries reads have
     /// taken from it since it was written, and the cheap form's shape.
+    /// `None` where this handle holds no table for the partition, and for
+    /// the partition a scan is walking, asked from inside its callback.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
         let _e = self.entered();
+        self.zcensus_begin(false);
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
         let seg = self.segs()[..np].get(at)?;
         let (b, _) = self.cache_owner_of(seg, key, 0);
         let tables = self.fs().tables.borrow();
-        let held = tables.get(at)?.borrow();
+        let held = tables.get(at)?.try_borrow().ok()?;
         let t = held.as_ref()?;
         if b >= t.slots.len() {
             return None;

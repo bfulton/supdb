@@ -306,6 +306,30 @@ fn a_freeze_forgets_the_blocks_that_were_marked() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A claim that panics before there is a handle gives back its slot and its
+/// count: kept, every commit after published for a handle nobody has.
+#[test]
+fn a_claim_that_panics_gives_its_slot_and_its_count_back() {
+    let (d, mut db, h) = whole_tables("claim-panics");
+    db.put(b"k00600", b"new");
+    db.commit().unwrap();
+    let live = || db.shared.live_handles.load(AtomicOrdering::Relaxed);
+    let next = db.reader().unwrap().slot;
+    assert_eq!(live(), 1, "the premise: one handle");
+    {
+        // A word every claim's look at the log moves.
+        let _tables = db.r.fs().tables.borrow_mut();
+        let _pending = db.r.fs().pending.borrow_mut();
+        db.r.fs().log_gen.set(u64::MAX);
+        let claim = std::panic::AssertUnwindSafe(|| drop(db.reader()));
+        std::panic::catch_unwind(claim).unwrap_err();
+    }
+    assert_eq!(live(), 1, "the count");
+    assert_eq!(db.reader().unwrap().slot, next, "the slot");
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The checks on an empty slot fire on what they are for: a block whose keys
 /// a complete table's state publishes nothing for (`check_empty_slots`), and
 /// a block called clean by a table without its bounds

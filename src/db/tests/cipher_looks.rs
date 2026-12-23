@@ -1031,3 +1031,37 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A block's state asked while a cursor of the handle is at rest is a read
+/// like any other: it reads the partition's keys with the slot saying from
+/// where it may be lent them, and leaves the rest as it found it.
+#[test]
+fn a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest() {
+    let d = std::env::temp_dir().join(format!("supdb-next-state-rest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(13)),
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..4000u32 {
+        db.put(format!("k{k:05}").as_bytes(), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    let mut c = h.cursor(b"", usize::MAX);
+    c.next_value().unwrap();
+    let resting = || h.shared.readers.page_is_idle_at(h.own());
+    assert!(resting(), "the premise: the cursor rests");
+    // What a break of the rest leaves behind is the room its note took.
+    let broken = || h.rests_broken.borrow().capacity() > 0;
+    assert!(!broken(), "the premise: no rest broken yet");
+    h.block_state(b"k00001");
+    assert!(broken(), "read with the slot saying it holds nothing");
+    assert!(resting(), "the rest, once it has answered");
+    drop(c);
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
