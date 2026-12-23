@@ -3,7 +3,8 @@
 // There is no binding generator here. The wasm module exports C functions
 // that pass integers and byte ranges, and this file is the whole glue for
 // them, without the descriptor sections, shims and reflection a generator
-// would add to something the size budget is explicitly about. `web/build.sh` measures what ships.
+// would add to something the size budget is explicitly about. `web/build.sh`
+// measures what ships.
 //
 // Three byte sources, one API:
 //

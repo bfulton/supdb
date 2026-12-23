@@ -488,6 +488,71 @@ fn forge_ext_word(b: &mut [u8], i: usize, v: u64) {
     b[at + n - 8..at + n].copy_from_slice(&h.to_le_bytes());
 }
 
+/// A redo log's place and a block table's length that a forger wrote under
+/// checksums that hold: one past the object is refused as damage by every
+/// open and every plan of one, before a byte of either is asked for.
+#[test]
+fn a_forged_log_or_table_past_the_object_is_refused_by_plan_and_open() {
+    let (good, _) = shapes().remove(1);
+    let kinds = |b: &[u8]| {
+        let (head, n) = (&b[..4096], b.len() as u64);
+        [
+            Blob::open(SliceBytes(b)).err().map(|e| e.kind()),
+            supdb::blob::open_ranges(head, n).err().map(|e| e.kind()),
+            SparseBlob::open(SliceBytes(b)).err().map(|e| e.kind()),
+            supdb::blob::open_sparse_ranges_opts(head, n, false)
+                .err()
+                .map(|e| e.kind()),
+        ]
+    };
+    let n = good.len() as u64;
+    let damaged = Some(ErrorKind::Damaged);
+    for (off, kind) in [
+        (n - 3, damaged),
+        (n, damaged),
+        ((1 << 32) + 8, damaged),
+        (u64::MAX - 1, damaged),
+        (n - 4, None),
+    ] {
+        let mut b = good.clone();
+        b[n as usize - 4..].fill(0);
+        for slot in [0usize, 512] {
+            b[slot + 104..slot + 112].copy_from_slice(&off.to_le_bytes());
+            b[slot + 112..slot + 120].copy_from_slice(&4u64.to_le_bytes());
+        }
+        forge_super(&mut b);
+        // The object's last word may be a sum the open checks; the plan reads
+        // none.
+        match kind {
+            Some(_) => assert_eq!(kinds(&b), [kind; 4], "a log at {off}"),
+            None => assert_eq!(kinds(&b)[1], None, "a log in the last word"),
+        }
+    }
+
+    // The extension names the table where the superblock does, as if that
+    // were the copy a head reserve holds.
+    let slot = if good[24..32] == [0u8; 8] { 512 } else { 0 };
+    let word = |i: usize| {
+        let at = slot + i * 8;
+        u64::from_le_bytes(good[at..at + 8].try_into().unwrap())
+    };
+    let (off, len) = (word(6), word(7));
+    let mut good = good.clone();
+    forge_ext_word(&mut good, 10, off);
+    forge_ext_word(&mut good, 11, len);
+    assert_eq!(kinds(&good), [None; 4], "the premise, a table by the copy");
+    for (i, v) in [
+        (11, len + (1 << 32)),
+        (11, u64::MAX),
+        (10, off + (1 << 32)),
+        (10, n - len + 1),
+    ] {
+        let mut b = good.clone();
+        forge_ext_word(&mut b, i, v);
+        assert_eq!(kinds(&b)[2..], [damaged; 2], "word {i} as {v}");
+    }
+}
+
 /// A slot that holds under supdb's magic of another version is a file of
 /// another release, said as one: it is not damaged. Under its old checksum
 /// it is damage, and so is a magic that is not supdb's.

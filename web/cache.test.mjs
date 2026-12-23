@@ -46,6 +46,9 @@ class Storage {
     // of its bytes and answers how many, as a full disk leaves it.
     this.refuse = null;
     this.short = null;
+    // Once, for the file named: a flush fails, and what was written since the
+    // last one never reaches the device, which no later flush says.
+    this.failFlush = null;
   }
   // The ways call `k` (from 1) of a session like this one can be cut short.
   cuts(k) {
@@ -179,8 +182,23 @@ class Handle {
   }
   flush() {
     this.st.step();
-    this.f.flushed = this.f.now.slice();
+    const ops = this.f.since;
     this.f.since = [];
+    if (this.st.failFlush === this.name) {
+      this.st.failFlush = null;
+      throw named(new Error("the device refused it"), "UnknownError");
+    }
+    // The changes since the last flush and no others: what one that failed
+    // lost is not on the device, though a read answers it.
+    let b = this.f.flushed.slice();
+    for (const { truncate, at, bytes } of ops) {
+      const n = truncate ?? Math.max(b.length, at + bytes.length);
+      const t = new Uint8Array(n);
+      t.set(b.subarray(0, Math.min(n, b.length)));
+      if (bytes) t.set(bytes, at);
+      b = t;
+    }
+    this.f.flushed = b;
   }
   close() {
     this.st.locked.delete(this.name);
@@ -592,6 +610,59 @@ powered.push(await poweredAnywhere(1001, 9 * 1001 + 1, 16));
     }
   }
   assert.ok(states > 8, `${states} states`);
+}
+
+// ---- a flush that failed ----------------------------------------------------
+
+// The pages a failed flush of the data file may have lost are held no more:
+// asked for again they are fetched again, and no map names them over the
+// bytes the device has in their place. The flush of the plan's end, and the
+// one before an eviction's map, where the page is evicted itself and where
+// another is.
+for (const at of ["the end", "an eviction", "its own eviction"]) {
+  const ps = 256;
+  const o = new Obj(0, 40 * ps, ps);
+  const st = new Storage();
+  (await (async () => {
+    const c = await o.open(st, [], 4);
+    await c.ensure([[0, 4 * ps]]);
+    return c;
+  })()).close();
+  const log = [];
+  const c = await o.open(st, log, 4);
+  assert.equal(unasked(c, o, "resumed"), 4);
+  const asked = [[10 * ps, ps]];
+  if (at !== "the end") {
+    // A plan whose second fetch fails leaves its first page written and not
+    // flushed; the next one evicts.
+    const fetcher = c.fetcher;
+    c.fetcher = async (off, n) => {
+      if (off === 20 * ps) throw new Error("offline");
+      return fetcher(off, n);
+    };
+    await assert.rejects(c.ensure([asked[0], [20 * ps, ps]]), /offline/);
+    c.fetcher = fetcher;
+    assert.equal(c.unflushed.length, 1, "the premise, a page not flushed");
+    st.failFlush = "obj.pages";
+    await rejects(c.ensure([[30 * ps, (at === "an eviction" ? 1 : 4) * ps]]), "UnknownError");
+  } else {
+    st.failFlush = "obj.pages";
+    await rejects(c.ensure(asked), "UnknownError");
+  }
+  assert.equal(st.failFlush, null, "the premise, the flush that failed");
+  throwsNamed(() => c.readInto(10 * ps, new Uint8Array(1)), "SupdbCacheMiss");
+  assert.equal(new Set(c.free).size, c.free.length, `${at}: a slot free twice`);
+  assert.equal(c.free.length + c.slotOf.size, 4, `${at}: every slot free or held`);
+  log.length = 0;
+  await c.ensure(asked);
+  assert.deepEqual(log, asked, `${at}: the page fetched again`);
+  unasked(c, o, at);
+  c.close();
+  for (let seed = 0; seed < 8; seed++) {
+    const next = await o.open(st.afterPower(seed), [], 4);
+    unasked(next, o, `${at}, the machine failed`);
+    next.close();
+  }
 }
 
 // ---- a session that ended whole -------------------------------------------
@@ -1162,7 +1233,7 @@ for (const how of ["short", "offline", "refused", "full"]) {
       map[word] = 0;
       etag = '"a"';
       const c = await open(st2);
-      await c.ensure([[1000, 100]]);
+      await rejects(c.ensure([[1000, 100]]), "SupdbCacheStale");
       c.close();
       // A hash that differs in the one word is another version's.
       const st3 = st.after();
@@ -1214,6 +1285,31 @@ for (const how of ["short", "offline", "refused", "full"]) {
     assert.equal(unasked(c3, now, "opened again"), 4);
     c3.close();
   }
+  // A resumed cache whose pages were answered with no version named does not
+  // take the first one an answer names for theirs.
+  {
+    const [was, now] = [new Obj(0, 9 * 256, 256), new Obj(1, 9 * 256, 256)];
+    let [from, version] = [was, undefined];
+    const open = (st) => {
+      mount(st);
+      const fetcher = async (off, n) => ({ ...(await from.fetcher(st)(off, n)), version });
+      return CachedBytes.open({ name: "obj", fetcher, budgetBytes: 6 * 256, pageSize: 256 });
+    };
+    const st = new Storage();
+    let c = await open(st);
+    await c.ensure([[0, 3 * 256]]);
+    c.close();
+    c = await open(st);
+    [from, version] = [now, "b"];
+    assert.equal(unasked(c, was, "resumed"), 3);
+    await rejects(c.ensure([[4 * 256, 1]]), "SupdbCacheStale");
+    c.close();
+    c = await open(st);
+    await c.ensure([[0, 5 * 256]]);
+    assert.equal(unasked(c, now, "opened again"), 5);
+    c.close();
+  }
+
   // Two servers of the same bytes, each with a tag of its own.
   const s3 = { region: "r", bucket: "b", key: "k", accessKeyId: "i", secretAccessKey: "s", versions: false };
   for (const stored of [httpRangeFetcher("h", {}, { versions: false }), s3RangeFetcher(s3)]) {

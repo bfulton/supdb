@@ -1264,6 +1264,9 @@ struct Kept {
     asked: AtomicU64,
     #[cfg(test)]
     no_look: std::sync::atomic::AtomicBool,
+    /// The turns of a wait that left the core.
+    #[cfg(test)]
+    naps: AtomicU64,
 }
 
 /// The memory a bounded reader's kept chunks take, by the page.
@@ -1358,6 +1361,21 @@ impl Bound {
 
 #[cfg(not(target_family = "wasm"))]
 impl Kept {
+    /// A turn of the wait for a chunk another thread fills, the `turn`th. A
+    /// fill of a source at hand takes about as long as the first turns, which
+    /// keep the core; one that reads a slow source takes as long as that
+    /// does, and the turns past them leave the core to others.
+    #[cold]
+    #[inline(never)]
+    fn wait(&self, turn: u32) {
+        if turn < 256 {
+            return std::hint::spin_loop();
+        }
+        #[cfg(test)]
+        self.naps.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+
     fn new(hdr: &Header, opts: &ReadOptions) -> Option<Kept> {
         #[cfg(test)]
         KEPT_MADE.with(|m| m.set(m.get() + 1));
@@ -1397,6 +1415,8 @@ impl Kept {
             asked: AtomicU64::new(0),
             #[cfg(test)]
             no_look: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            naps: AtomicU64::new(0),
         })
     }
 
@@ -1707,6 +1727,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         let n = self.hdr.chunk_plain_len(c);
         let from = self.hdr.plain_off(c);
         let to = from + n as u64;
+        let mut looks_at = 0u32;
         loop {
             match state.load(Ordering::Acquire) {
                 READY => return Ok(true),
@@ -1754,8 +1775,13 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
                     }
                     return Ok(true);
                 }
-                // Another thread is decrypting it: microseconds.
-                _ => std::thread::yield_now(),
+                // Another thread is filling it, and its `Filling` ends the
+                // wait however the fill ends: with the chunk, or with its
+                // place given back for this thread to fill.
+                _ => {
+                    k.wait(looks_at);
+                    looks_at = looks_at.saturating_add(1);
+                }
             }
         }
     }
@@ -2938,6 +2964,78 @@ mod tests {
             let b = e.kept.as_ref().unwrap().bound.as_ref().unwrap();
             assert_eq!(b.held.load(Ordering::Relaxed), keep_bytes);
             assert_eq!(resident(&e), keep_bytes);
+        }
+    }
+
+    /// A reader that waits for a chunk another thread is filling from a slow
+    /// source leaves the core, and its wait ends with the fill: with the
+    /// chunk where that succeeds, and where it fails with the chunk filled by
+    /// the reader that waited.
+    #[test]
+    fn a_wait_for_a_slow_fill_leaves_the_core_and_ends_with_it() {
+        /// Holds the second chunk's first read until it is let go, and fails
+        /// it then where it is told to.
+        struct Slow {
+            data: Vec<u8>,
+            fails: bool,
+            asked: std::sync::atomic::AtomicBool,
+            go: std::sync::atomic::AtomicBool,
+        }
+        impl Bytes for Slow {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
+                if off == (D + S) as u64 && !self.asked.swap(true, Ordering::AcqRel) {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !self.go.load(Ordering::Acquire) {
+                        assert!(std::time::Instant::now() < end, "never let go");
+                        std::hint::spin_loop();
+                    }
+                    if self.fails {
+                        return Err(std::io::Error::other("the source failed"));
+                    }
+                }
+                SliceBytes(&self.data).read_at(off, dst)
+            }
+        }
+        let p = plain(4 * C);
+        let at = |c: usize| (c * C + 3) as u64;
+        for fails in [false, true] {
+            let slow = Slow {
+                data: envelope(&p, 9, 5, 11),
+                fails,
+                asked: Default::default(),
+                go: Default::default(),
+            };
+            let e = open(slow, 11, u64::MAX).unwrap();
+            let naps = || e.kept.as_ref().unwrap().naps.load(Ordering::Relaxed);
+            let until = |what: &str, f: &dyn Fn() -> bool| {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !f() {
+                    if std::time::Instant::now() > end {
+                        // Both threads end before this one says so.
+                        e.source().go.store(true, Ordering::Release);
+                        panic!("never: {what}");
+                    }
+                    std::hint::spin_loop();
+                }
+            };
+            std::thread::scope(|s| {
+                let first = s.spawn(|| e.slice_at(at(1), 9).map(<[u8]>::to_vec));
+                until("the fill at its source", &|| {
+                    e.source().asked.load(Ordering::Acquire)
+                });
+                assert_eq!(naps(), 0, "nobody waits yet");
+                let second = s.spawn(|| e.slice_at(at(1), 9).map(<[u8]>::to_vec));
+                until("a wait that leaves the core", &|| naps() >= 3);
+                e.source().go.store(true, Ordering::Release);
+                let want = p[C + 3..C + 12].to_vec();
+                assert_eq!(first.join().unwrap(), (!fails).then(|| want.clone()));
+                assert_eq!(second.join().unwrap(), Some(want));
+            });
+            // The first chunk at the open and the second, once each.
+            assert_eq!(e.aead.decrypts.load(Ordering::Relaxed), 2, "{fails}");
         }
     }
 

@@ -1680,7 +1680,7 @@ fn compact_ext(h: [u8; 4], run: &[u8]) -> Option<Ext> {
     } else {
         let mut p = 0usize;
         for _ in 0..records - 1 {
-            let l = crate::index::get_uvarint(run, &mut p) as usize;
+            let l = crate::index::get_uvarint_len(run, &mut p);
             p = p.checked_add(l)?;
             if p >= len {
                 return None;
