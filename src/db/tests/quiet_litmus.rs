@@ -6,6 +6,10 @@ use std::sync::atomic::{
 };
 use std::sync::Arc;
 
+/// The rounds of the fenced pairs here, twice the others': their bare copies
+/// show the outcome once in some hundred thousand rounds on x86-64.
+const ROUNDS: u64 = 2 * litmus::ROUNDS;
+
 struct Round {
     rd: Readers,
     list: RetireList<u64>,
@@ -208,11 +212,8 @@ fn a_fenced_reads_pin_and_the_quiet_sweeps_look_never_miss_each_other() {
         println!("no membarrier on this kernel: the pins fence themselves");
         return;
     }
-    let missed = rounds(litmus::ROUNDS, Pair::Asym);
-    litmus::line(&format!(
-        "quiet asym: {} rounds, {missed} missed",
-        litmus::ROUNDS
-    ));
+    let missed = rounds(ROUNDS, Pair::Asym);
+    litmus::line(&format!("quiet asym: {ROUNDS} rounds, {missed} missed"));
     assert_eq!(missed, 0, "a fenced pin and a look that missed each other");
 }
 
@@ -262,10 +263,7 @@ fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
 #[test]
 fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
     let _alone = litmus::alone();
-    let missed = rounds(litmus::ROUNDS, Pair::Release);
-    litmus::line(&format!(
-        "quiet release: {} rounds, {missed} missed",
-        litmus::ROUNDS
-    ));
+    let missed = rounds(ROUNDS, Pair::Release);
+    litmus::line(&format!("quiet release: {ROUNDS} rounds, {missed} missed"));
     assert_eq!(missed, 0, "a release and a look that missed each other");
 }
