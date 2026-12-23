@@ -778,8 +778,8 @@ impl One {
     /// The table's claim on the data file below `to`, for a later open that
     /// finds it standing (`ranged`): a shared lock of those bytes, of the
     /// description its `flock` is of, and given up with it. A filesystem
-    /// with no such lock, or a process not let ask for one, has none for any open of the store, which then
-    /// keeps the whole file.
+    /// with no such lock, or a process not let ask for one, has none for any
+    /// open of the store, which then keeps the whole file.
     #[cfg(target_os = "linux")]
     fn range(&self, to: u64) -> Result<()> {
         let mut l = byte_range(libc::F_RDLCK, 0, to);
