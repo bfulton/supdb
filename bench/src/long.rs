@@ -913,6 +913,65 @@ pub(crate) mod tests {
         assert!(held(&other, 100).unwrap_err().contains("0 gets of 100"));
     }
 
+    /// An engine that does nothing but take five milliseconds a commit.
+    struct Slow;
+
+    impl Engine for Slow {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn features(&self) -> engines::Features {
+            unreachable!("nothing here asks")
+        }
+        fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        }
+        fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            unreachable!("updates alone")
+        }
+        fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
+            unreachable!("updates alone")
+        }
+        fn sync(&mut self) -> engines::Res<()> {
+            Ok(())
+        }
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+            Err("no threads".into())
+        }
+    }
+
+    /// A mix ends at its seconds with its count far from made. In a process
+    /// of its own, since the end is one for the whole of a process.
+    #[test]
+    fn a_mix_ends_by_the_clock_and_not_by_its_count() {
+        const CHILD: &str = "SUPDB_TEST_MIX_END";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "long::tests::a_mix_ends_by_the_clock_and_not_by_its_count";
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && said.contains("1 passed"), "{o:?}");
+            return;
+        }
+        // Its count is a thousand commits, five seconds of them.
+        let mut spec = spec_of(&run_of("slow", UPDATES, 1, &[1]), 1.0);
+        spec.size = 600_000;
+        let km = spec.plan.keymap(spec.size);
+        let payload = Payload::new(spec.plan.value_size, spec.plan.compress, 0xE1);
+        let t = Instant::now();
+        let made = mix(&mut Slow, &spec, &km, &payload).unwrap();
+        assert!(t.elapsed().as_secs_f64() >= 1.0);
+        let count = run::mix_ops_of(spec.size);
+        assert!(0 < made && made < count / 2, "{made} of {count}");
+    }
+
     /// Each workload is held to its kinds' shares and to the size of its
     /// commits, as far as a draw of its length can be.
     #[test]

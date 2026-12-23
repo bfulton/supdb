@@ -2170,6 +2170,12 @@ mod tests {
                 .count(),
             1
         );
+        // A kill at a smaller store is not the largest one's, which stood.
+        let mut smaller = limited.clone();
+        smaller.memory_killed[0].size = 100_000;
+        let said = held_in_memory(&[smaller]).unwrap();
+        let line = "| Under a memory limit, 1M keys, across mix A, anonymous | 3.0x | not run |";
+        assert!(said.contains(line), "{said}");
         // And where the kill is all there is of its rung.
         limited.memory_killed[0].size = 3 * LARGE;
         let said = held_in_memory(&[limited]).unwrap();

@@ -721,6 +721,23 @@ fn a_kill_in_the_memory_pass_is_kept_across_a_cut() {
     }
 }
 
+/// `bench ab` of supdb and lmdb, two reps in fresh processes with no limit.
+fn pairing(passes: &str, kill: &str, tmp: &Path) -> Output {
+    let mut c = bench();
+    c.args([
+        "ab",
+        "--arms",
+        "supdb,lmdb",
+        "--size",
+        "10000",
+        "--reps",
+        "2",
+    ]);
+    c.args(["--fresh-process", "--passes", passes]);
+    c.env("TMPDIR", tmp).env("SUPDB_BENCH_KILL_AFTER", kill);
+    c.output().unwrap()
+}
+
 /// A pairing under fresh processes loses a killed rep's pair and goes
 /// on, and says so with the kill's status.
 #[test]
@@ -729,23 +746,7 @@ fn a_pairing_loses_a_killed_reps_pair_and_goes_on() {
     let base = scratch("ab");
     let tmp = base.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    let o = bench()
-        .args([
-            "ab",
-            "--arms",
-            "supdb,lmdb",
-            "--size",
-            "10000",
-            "--reps",
-            "2",
-            "--passes",
-            "load,read",
-            "--fresh-process",
-        ])
-        .env("TMPDIR", &tmp)
-        .env("SUPDB_BENCH_KILL_AFTER", "supdb:load:1")
-        .output()
-        .unwrap();
+    let o = pairing("load,read", "supdb:load:1", &tmp);
     let (stdout, err) = text(&o);
     assert_eq!(o.status.code(), Some(137), "{err}");
     assert!(
@@ -760,6 +761,23 @@ fn a_pairing_loses_a_killed_reps_pair_and_goes_on() {
         stdout.contains("read reads_per_s_1t"),
         "the table is the pairs that ran: {stdout}"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// With no limit a kill in a pairing's memory pass is the machine's or
+/// somebody's, and has the kill's status as a row's does.
+#[test]
+fn a_pairing_fails_on_a_kill_in_the_memory_pass_with_no_limit() {
+    let _alone = alone();
+    let base = scratch("ab-memory");
+    let tmp = base.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let o = pairing("load,read,memory", "supdb:memory_read:1", &tmp);
+    let (_, err) = text(&o);
+    assert_eq!(o.status.code(), Some(137), "{err}");
+    let said = "1 of 2 reps killed under the bound: rep 1 supdb";
+    assert!(err.contains(said), "{err}");
+    assert!(!err.contains("its own pass stands"), "{err}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
