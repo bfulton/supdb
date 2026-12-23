@@ -2320,12 +2320,15 @@ fn a_walk_over_a_source_that_copies_fetches_a_block_once() {
             assert_eq!(get(&other, &theirs[i].0).unwrap(), [theirs[i].1.clone()]);
         }
         // A read that spoils the buffer and fails, and the same again.
-        get(&blob, &want[599].0).expect("the last block");
-        src.fail.store(true, Relaxed);
-        assert!(get(&blob, &want[0].0).is_err());
-        assert!(!src.fail.load(Relaxed), "the read asked, and failed");
-        for i in [599usize, 0] {
-            assert_eq!(get(&blob, &want[i].0).unwrap(), [want[i].1.clone()]);
+        // Keys enough that some lie in one chunk and some across two.
+        for i in 580..600usize {
+            get(&blob, &want[i].0).expect("a key of the last block");
+            src.fail.store(true, Relaxed);
+            assert!(get(&blob, &want[i - 580].0).is_err());
+            assert!(!src.fail.load(Relaxed), "the read asked, and failed");
+            for i in [i, i - 580] {
+                assert_eq!(get(&blob, &want[i].0).unwrap(), [want[i].1.clone()]);
+            }
         }
     }
 }
