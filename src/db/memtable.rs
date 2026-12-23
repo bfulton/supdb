@@ -4602,13 +4602,15 @@ impl MemTable {
     /// operation began, which stops below the first entry not yet written,
     /// and the handle's own writes may stand above it.
     pub(super) fn log_end(&self, bound: usize) -> usize {
-        if self.log_range || self.shared.is_some() {
-            return match self.shared.as_deref() {
-                Some(st) => self.len_claimed(st),
-                None => self.len().min(bound),
-            };
+        // An ordered table is answered first, as `len` answers it: it is
+        // never shared, and it is the table a load of keys in order reads.
+        if self.log_range {
+            return self.len().min(bound);
         }
-        self.log.len().min(bound)
+        match self.shared.as_deref() {
+            Some(st) => self.len_claimed(st),
+            None => self.log.len().min(bound),
+        }
     }
 
     /// The `i`th write: the entry it wrote and whether it made it.
@@ -4673,9 +4675,13 @@ impl MemTable {
     /// few stores between its claim and its entry's head, where nothing can
     /// fail and no caller's code runs.
     pub(super) fn len_written(&self) -> usize {
+        // An ordered table first, as in `log_end`.
+        if self.slim_entries {
+            return self.slim.len();
+        }
         match self.shared.as_deref() {
             Some(st) => self.len_claimed(st),
-            None => self.len(),
+            None => self.entries.len(),
         }
     }
 
