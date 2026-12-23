@@ -365,6 +365,10 @@ pub(super) fn replayed_into_several(
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 4 << 20,
+        // The tables below freeze under a hold on every landing, so none
+        // may wait for the room the machine's memory leaves.
+        seal_room: false,
+        frozen_bytes: usize::MAX,
         ..of
     };
     let wals = || {
