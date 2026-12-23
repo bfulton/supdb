@@ -4535,10 +4535,12 @@ fn a_creation_in_a_directory_that_cannot_be_synced_is_made_where_its_name_can_be
 /// A store's first log file is named durably before a second is made, since
 /// an open reads the second with the first gone as the first retired
 /// (`Manifest::needs_log`): over a checkpoint, whose first open makes the
-/// file and leaves its name owed, a cut after a rotation no sync came
-/// before opens, whichever names the device kept.
+/// file and leaves its name owed, the first rotation syncs the directory
+/// under a policy that had synced nothing. Held to the call and not to a
+/// cut: the layer keeps a directory's names in the order they were made, and
+/// a filesystem need not.
 #[test]
-fn a_cut_after_the_first_rotation_of_a_checkpoint_opens() {
+fn the_first_rotation_of_a_checkpoints_log_syncs_its_directory() {
     let opts = no_runs(Options {
         run_spare: false,
         seal_rotates_wal: false,
@@ -4546,37 +4548,38 @@ fn a_cut_after_the_first_rotation_of_a_checkpoint_opens() {
         l0_trigger: 1000,
         ..common::files(every(u32::MAX))
     });
-    for seed in 0..16 {
-        let root = scratch(&format!("cut-first-rotation-{seed}"));
-        let (d, c) = (root.join("store"), root.join("checkpoint"));
-        let mut db = Db::create(&d, opts.clone()).unwrap();
-        db.put(b"k", b"v");
+    let root = scratch("cut-first-rotation");
+    let (d, c) = (root.join("store"), root.join("checkpoint"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    db.checkpoint(&c).unwrap();
+    drop(db);
+    let s = cutfs::watch(&[&c]);
+    let mut db = Db::open(&c, opts.clone()).unwrap();
+    // The seals held short of their syncs, the directory's among them.
+    db.hold_seal_durable(true);
+    let from = s.trail().len();
+    let synced = || log_and_dir_syncs(&s.trail().split_off(from), &c).1;
+    let logs = || names(&c).iter().filter(|n| n.starts_with("wal-")).count();
+    let mut i = 400;
+    while logs() < 2 {
+        assert_eq!(synced(), 0, "premise: nothing syncs it before");
+        i -= 1;
+        db.put(&key(i), &[b'v'; 100]);
         db.commit().unwrap();
-        db.checkpoint(&c).unwrap();
-        drop(db);
-        let s = cutfs::watch(&[&c]);
-        let mut db = Db::open(&c, opts.clone()).unwrap();
-        // The seals held short of their syncs, the directory's among them.
-        db.hold_seal_durable(true);
-        let logs = || names(&c).iter().filter(|n| n.starts_with("wal-")).count();
-        for i in (0..400).rev() {
-            db.put(&key(i), &[b'v'; 100]);
-            db.commit().unwrap();
-            if logs() > 1 {
-                break;
-            }
-        }
-        assert_eq!(logs(), 2, "premise: the log rotated");
-        s.cut_now();
-        db.hold_seal_durable(false);
-        drop(db);
-        s.restore(Mode::Tear(seed * 2 + 1));
-        drop(s);
-        let db = Db::open(&c, opts.clone()).unwrap();
-        assert_eq!(read_vec(&db, b"k"), [b"v".to_vec()]);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&root);
     }
+    assert_eq!(synced(), 1, "the first file's name");
+    while logs() < 3 {
+        i -= 1;
+        db.put(&key(i), &[b'v'; 100]);
+        db.commit().unwrap();
+    }
+    assert_eq!(synced(), 1, "a later rotation owes it to the policy");
+    db.hold_seal_durable(false);
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A log file an open makes, or finds with nothing in it, has a name no
