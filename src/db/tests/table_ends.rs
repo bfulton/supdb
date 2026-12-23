@@ -219,5 +219,16 @@ fn a_shared_table_is_full_at_the_end_of_what_it_addresses() {
             assert!(!put(&m, &mut l, b"k", b"v"), "and again, promptly");
             assert_eq!(st.claimed.load(AtomicOrdering::Relaxed), 0);
         }
+        // A write that finds every number given.
+        let m = made(records);
+        let st = m.shared.as_deref().unwrap();
+        let mut l = TableLocal::default();
+        st.claimed
+            .store(SLAB_BLOCKS << SLAB_SHIFT, AtomicOrdering::Relaxed);
+        if !records {
+            assert!(!put(&m, &mut l, b"k", b"v"), "an entry with no number");
+            assert!(m.full() && m.shared_refusal().is_none());
+        }
+        st.claimed.store(0, AtomicOrdering::Relaxed);
     }
 }

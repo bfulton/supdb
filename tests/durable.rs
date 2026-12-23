@@ -20696,8 +20696,9 @@ fn merge_refused(opts: Options, name: &str) {
 }
 
 /// A batch acknowledged whole whose records pass the key section's limit
-/// is one table, and its seal writes it in pieces under the limit: over an
-/// empty store and over a partition, by the records laid a batch at a time
+/// is one table, and its seal writes it in pieces under the limit, each of
+/// a number no other segment has: over an empty store, just past the limit
+/// and far past it, and over a partition, by the records laid a batch at a time
 /// and one by one, with keys of many values and of none, with the segment
 /// work on a thread, in one file, and as the log an open replays. The store
 /// takes commits after it, and reads the same through a reopen.
@@ -20707,6 +20708,8 @@ fn a_batch_past_the_key_sections_limit_seals_in_pieces_under_it() {
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Shape {
         Empty,
+        /// Just past the limit: two pieces.
+        Barely,
         OverAPartition,
         Chains,
         NoCopy,
@@ -20721,6 +20724,7 @@ fn a_batch_past_the_key_sections_limit_seals_in_pieces_under_it() {
     };
     let mut cases = vec![
         ("laid", Shape::Empty, base(false, true)),
+        ("barely", Shape::Barely, base(false, true)),
         ("one-by-one", Shape::Empty, base(false, false)),
         ("bg", Shape::Empty, base(true, true)),
         ("partition", Shape::OverAPartition, base(false, true)),
@@ -20767,7 +20771,12 @@ fn a_batch_past_the_key_sections_limit_seals_in_pieces_under_it() {
         if shape != Shape::NoCopy {
             assert!(dump(&db).len() == want.len(), "{name}: before");
         }
-        for i in (0..4000u32).rev() {
+        let n = if shape == Shape::Barely {
+            1400
+        } else {
+            4000u32
+        };
+        for i in (0..n).rev() {
             let k = key(i);
             let vals: &mut Vec<Vec<u8>> = want.entry(k.clone()).or_default();
             if chains && i % 7 == 0 {
@@ -20787,9 +20796,23 @@ fn a_batch_past_the_key_sections_limit_seals_in_pieces_under_it() {
             drop(db);
             db = Db::open(&d, o.clone()).unwrap();
         }
+        // A segment's number is its own over the store's life: with it goes
+        // the one sequence it ends at, which a promotion keeps and a later
+        // seal's is past.
+        let mut numbers = std::collections::BTreeMap::new();
+        let mut numbered = |db: &Db| {
+            for n in common::seg_names(&d).into_iter().chain(db.piece_names()) {
+                let mut parts = n.trim_end_matches(".sup").split('-').skip(1);
+                let (id, end) = (parts.next().unwrap(), parts.next().unwrap());
+                let of = numbers.entry(id.to_string()).or_insert(end.to_string());
+                assert_eq!(of, end, "{name}: the number of {n}, a second time");
+            }
+        };
         db.flush().unwrap_or_else(|e| panic!("{name}: flush: {e}"));
+        numbered(&db);
         db.settle()
             .unwrap_or_else(|e| panic!("{name}: settle: {e}"));
+        numbered(&db);
         let copies = db.stats().seal_table_snapshots;
         assert_eq!(copies == 0, shape == Shape::NoCopy, "{name}: the premise");
         let mut flat: Vec<(Vec<u8>, Vec<u8>)> = want
@@ -20802,7 +20825,9 @@ fn a_batch_past_the_key_sections_limit_seals_in_pieces_under_it() {
             db.append(&key(9000 + round), b"after");
             flat.push((key(9000 + round), b"after".to_vec()));
             db.flush().unwrap_or_else(|e| panic!("{name}: after: {e}"));
+            numbered(&db);
             db.settle().unwrap_or_else(|e| panic!("{name}: after: {e}"));
+            numbered(&db);
             assert!(dump(&db) == flat, "{name}: and what came after");
             drop(db);
             db = Db::open(&d, o.clone()).unwrap();
