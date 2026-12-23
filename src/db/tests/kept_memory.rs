@@ -630,11 +630,13 @@ fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
     // By a count, whose end is the other one an operation has.
     assert_eq!(rd.count(&key(2_999)).unwrap(), 1);
     assert!(listed(), "a count inside it over a later state");
-    while let Some((k, v)) = c.next_value().unwrap() {
+    while n < 2_990 {
+        let (k, v) = c.next_value().unwrap().expect("a key");
         assert_eq!((k, v), (&key(n)[..], &key(n)[..]), "of the cursor's state");
         n += 1;
     }
-    assert_eq!(n, 3_000);
+    // Dropped with keys to come, next after a count.
+    assert_eq!(rd.count(&key(2_999)).unwrap(), 1);
     drop(c);
     assert_eq!(values(&rd, &key(2_999)), [&b"later"[..]]);
     assert!(!listed(), "the list of a sealed table");
