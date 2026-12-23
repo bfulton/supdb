@@ -782,6 +782,10 @@ mod a_last_key_that_does_not_read {
             "premise: a failure kept"
         );
         flip(&at);
+        assert!(
+            db.cursor(&key(0), 1).next_value().is_err(),
+            "a cursor's page after a failure kept"
+        );
         db.with_maint(|m| {
             let _op = m.op();
             let due = m.merge_due(1, false).unwrap();
@@ -804,10 +808,17 @@ mod a_last_key_that_does_not_read {
         let append: Write = |db, k| db.append(k, b"past");
         let put: Write = |db, k| db.put(k, b"past");
         let batch: Write = |db, k| db.put_batch(&[(k, b"past")]);
-        for (shared, write) in [(true, put), (true, batch), (false, append), (true, append)] {
+        for (shared, direct_puts, write) in [
+            (true, true, put),
+            (true, true, batch),
+            (true, false, put),
+            (false, true, append),
+            (true, true, append),
+        ] {
             let (d, o) = store_over("unread-greatest", 1, &between());
             let o = Options {
                 direct_ingest: shared,
+                direct_puts,
                 ..o
             };
             let mut db = Db::open(&d, o).unwrap();

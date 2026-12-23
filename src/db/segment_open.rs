@@ -1942,10 +1942,11 @@ mod taken_over_tests {
         let o = Options {
             zpages_hold_build: false,
             zpages_drop_raw: true,
+            partition_bytes: Some(4 << 20),
             ..building(opts())
         };
         let mut db = Db::create(&d, o.clone()).unwrap();
-        load(&mut db, 0..3000);
+        load(&mut db, 0..20_000);
         db.zpages_settle().unwrap();
         drop(db);
         let mut db = Db::open(&d, o).unwrap();
@@ -1957,6 +1958,12 @@ mod taken_over_tests {
         };
         let (z, lazy, name) = serving(&db);
         assert!(lazy, "premise: on its checks, its form file attached");
+        {
+            let seg = at(&db, &first);
+            let checks = seg.lazy.as_ref().and_then(|l| l.keys.clone()).unwrap();
+            let (done, of) = (checks.verified(), checks.pieces() as u64);
+            assert!(done * 4 < of, "premise: left to the check: {done} of {of}");
+        }
         db.with_maint(|m| {
             while m.key_check_step(std::time::Duration::from_secs(1)) {}
             Ok(())
@@ -1978,7 +1985,7 @@ mod taken_over_tests {
             .z_drop_noted
             .store(false, AtomicOrdering::Release);
         let before = db.promotions().0;
-        load(&mut db, 3000..6000);
+        load(&mut db, 20_000..23_000);
         assert!(db.promotions().0 > before, "premise: the piece promoted");
         let (now, _, closed) = serving(&db);
         assert_ne!(closed, name, "premise: closed under another name");
