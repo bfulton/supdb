@@ -1590,6 +1590,26 @@ fn a_writers_ranges_for_reuse_follow_the_lengths_it_writes() {
             "a queue of nothing stands"
         );
     }
+    // A length that came past the first ones keeps to one queue once one of
+    // theirs is spent, and a new length takes the spent one's place.
+    let mut l = TableLocal::default();
+    let late = RECYCLE_LENGTHS + 1;
+    for len in 1..=late {
+        retire(&mut l, len, RECYCLE_BATCH);
+    }
+    assert_eq!(l.more.len(), 1, "the premise");
+    while l.reuse(1).is_some() {}
+    retire(&mut l, late, RECYCLE_BATCH);
+    retire(&mut l, late + 1, RECYCLE_BATCH);
+    assert_eq!(l.more.len(), 1);
+    for (len, n) in [(late, 2 * RECYCLE_BATCH), (late + 1, RECYCLE_BATCH)] {
+        assert_eq!(
+            std::iter::from_fn(|| l.reuse(len)).count(),
+            n,
+            "length {len}"
+        );
+    }
+    let mut l = TableLocal::default();
     // Lengths of few ranges each, past the bound: the queues stay of those
     // the last batches gave.
     for len in 1..=5 * RECYCLE_KEEP {

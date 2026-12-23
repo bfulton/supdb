@@ -20822,8 +20822,13 @@ fn a_batch_past_the_key_sections_limit_seals_in_pieces_under_it() {
         assert!(dump(&db) == flat, "{name}: the batch reads");
         assert!(db.segments() > 1, "{name}: the premise, a seal cut");
         for round in 0..2 {
-            db.append(&key(9000 + round), b"after");
-            flat.push((key(9000 + round), b"after".to_vec()));
+            // Of the first range and the last.
+            let first = format!("a{round}").into_bytes();
+            db.append(&first, b"after");
+            flat.insert(round, (first, b"after".to_vec()));
+            let last = key(9000 + round as u32);
+            db.append(&last, b"after");
+            flat.push((last, b"after".to_vec()));
             db.flush().unwrap_or_else(|e| panic!("{name}: after: {e}"));
             numbered(&db);
             db.settle().unwrap_or_else(|e| panic!("{name}: after: {e}"));
