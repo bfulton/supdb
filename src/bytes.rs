@@ -973,6 +973,17 @@ pub fn os_page_size() -> usize {
     usize::try_from(n).unwrap_or(4096).max(1)
 }
 
+/// The whole pages of `page` bytes between the addresses `start` and `end`,
+/// by address: the kernel refuses an advice that starts anywhere else, and
+/// a mapping of a part of a larger file (`db::onefile`) begins at a
+/// multiple of 4096 of it, which is inside a page where pages are longer.
+/// `None` where there is none.
+#[cfg(target_os = "linux")]
+fn pages_inside(start: usize, end: usize, page: usize) -> Option<(usize, usize)> {
+    let (a, b) = (start.checked_next_multiple_of(page)?, end / page * page);
+    (a < b).then_some((a, b))
+}
+
 /// Whether this process's page tables map each page from the one holding
 /// address `start` to the one holding `end - 1`, by the present bit of
 /// `/proc/self/pagemap`: a flag a page, in order. `None` for an empty
@@ -1094,21 +1105,15 @@ impl Bytes for MmapBytes {
             return;
         };
         let end = off.saturating_add(len).min(self.lend as usize);
-        // SAFETY: the page size is a constant of the process; the range is
-        // whole pages of this read-only shared mapping, aligned in, and the
-        // advice drops the page-table entries for them and nothing else.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let Some(page) = usize::try_from(page).ok().filter(|p| p.is_power_of_two()) else {
+        let base = self.ptr as usize;
+        let Some((a, b)) = pages_inside(base + off.min(end), base + end, os_page_size()) else {
             return;
         };
-        let a = off.next_multiple_of(page);
-        let b = end & !(page - 1);
-        if a >= b {
-            return;
-        }
-        let base = self.ptr as usize;
+        // SAFETY: `a..b` are whole pages of this read-only shared mapping,
+        // and the advice drops the page-table entries for them and nothing
+        // else.
         unsafe {
-            libc::madvise((base + a) as *mut libc::c_void, b - a, libc::MADV_DONTNEED);
+            libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED);
         }
     }
     #[cfg(target_os = "linux")]
@@ -1152,16 +1157,10 @@ impl Bytes for MmapBytes {
                 return false;
             };
             let end = off.saturating_add(len).min(self.lend as usize);
-            if end <= off {
-                return false;
-            }
-            let page = os_page_size();
             let base = self.ptr as usize;
-            let a = (base + off).next_multiple_of(page);
-            let b = (base + end) / page * page;
-            if a >= b {
+            let Some((a, b)) = pages_inside(base + off.min(end), base + end, os_page_size()) else {
                 return false;
-            }
+            };
             // SAFETY: `a..b` are whole pages inside this read-only shared
             // file mapping, which lives for the call; the advice maps them
             // and changes no byte.
@@ -1190,12 +1189,15 @@ impl Bytes for MmapBytes {
             // mapping this value owns: it drops this process's page-table
             // entries for the range and changes no byte, and a later touch
             // faults the page back from the file, so a borrow into the
-            // mapping reads the same bytes after it as before. A paged
-            // mapping lends nothing here and is not advised.
+            // mapping reads the same bytes after it as before. From the
+            // start of the page the bytes begin in, which the mapping holds
+            // (`pages_inside`). A paged mapping lends nothing here and is
+            // not advised.
             unsafe {
+                let into = self.ptr as usize % os_page_size();
                 libc::madvise(
-                    self.ptr as *mut libc::c_void,
-                    self.lend as usize,
+                    self.ptr.sub(into) as *mut libc::c_void,
+                    self.lend as usize + into,
                     libc::MADV_DONTNEED,
                 );
             }
@@ -1295,6 +1297,28 @@ pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pages an advice covers begin and end at pages of the address
+    /// space, whatever the mapping's bytes begin at: with pages of 64 KiB,
+    /// a part of a file that begins 4096 bytes into one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pages_an_advice_covers_are_the_addresses_own() {
+        const P: usize = 64 << 10;
+        let base = 0x7f00_0000_0000 + 4096;
+        for (off, len, want) in [
+            (0, 3 * P, Some((1, 3))),
+            (P - 4096, P, Some((1, 2))),
+            (P - 4095, P, None),
+            (0, P, None),
+            (P, 0, None),
+        ] {
+            let want = want.map(|(a, b)| (base - 4096 + a * P, base - 4096 + b * P));
+            let got = pages_inside(base + off, base + off + len, P);
+            assert_eq!(got, want, "{len} bytes at {off}");
+        }
+        assert_eq!(pages_inside(usize::MAX - 5, usize::MAX, P), None);
+    }
 
     /// Every page a byte of the range lies in counts, from the first one's
     /// start, and nothing past the mapping does: a file of three pages and a
