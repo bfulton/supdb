@@ -4495,6 +4495,13 @@ impl Vault {
         lock(&self.places).heads.insert(head.id, head);
     }
 
+    /// The log file `id` synced by this process, for every place in it and
+    /// its head, noted before or after: a slot written from here says so
+    /// (`Place::synced`).
+    pub(crate) fn note_log_synced(&self, id: u64) {
+        lock(&self.places).synced.insert(id);
+    }
+
     /// A test's: the place a slot that covers up to `covered` and needs the
     /// log from the file `needs_log` on would say. Its one caller is a Linux
     /// test's.
@@ -4729,8 +4736,9 @@ pub(crate) struct Place {
     /// was taken for or one above it. A log that held commits below it in
     /// the process then (`Wal::spill`) may write them behind the place.
     pub(crate) exact: bool,
-    /// Whether a sync of the file had returned when the place was taken: a
-    /// power cut after that does not take the file's header.
+    /// Whether a sync of the file had returned when the slot was written, of
+    /// a place a slot says, or when the place was taken: a power cut after
+    /// that does not take the file's header.
     pub(crate) synced: bool,
 }
 
@@ -4805,6 +4813,9 @@ struct Places {
     /// The head of each log file a slot may come to need, by its id
     /// (`Vault::note_head`).
     heads: std::collections::BTreeMap<u64, Place>,
+    /// The log files a sync of this process's has covered
+    /// (`Vault::note_log_synced`), of those a slot may come to need.
+    synced: std::collections::BTreeSet<u64>,
 }
 
 #[cfg(feature = "cipher")]
@@ -4838,9 +4849,10 @@ impl Places {
             self.said = s;
         }
         self.heads.retain(|&id, _| id >= needs_log);
+        self.synced.retain(|&id| id >= needs_log);
         let place = self.of(covered)?;
         if place.id >= needs_log {
-            return Some(place);
+            return Some(self.with_sync(place));
         }
         let head = self.heads.range(needs_log..).next().map(|(_, h)| h);
         debug_assert!(
@@ -4848,13 +4860,21 @@ impl Places {
             "{head:?} is the first head noted from file {needs_log} on, and does not follow \
              {place:?}, which a slot covers to {covered}"
         );
-        Some(
-            head.filter(|h| h.tag == place.tag)
-                .map_or(place, |&head| Place {
-                    exact: place.exact,
-                    ..head
-                }),
-        )
+        Some(head.filter(|h| h.tag == place.tag).map_or(place, |&head| {
+            self.with_sync(Place {
+                exact: place.exact,
+                ..head
+            })
+        }))
+    }
+
+    /// `p`, on the device where a sync of its file since it was noted says
+    /// so.
+    fn with_sync(&self, p: Place) -> Place {
+        Place {
+            synced: p.synced || self.synced.contains(&p.id),
+            ..p
+        }
     }
 }
 

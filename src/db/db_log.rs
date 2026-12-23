@@ -509,6 +509,9 @@ impl Db {
                 return Err(self.keep_lost(e));
             }
             SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
+            if self.wal.enc.is_some() {
+                Wal::note_synced(&l.path);
+            }
             self.loose_wals.remove(0);
         }
         self.wal.chain(&mut self.wal_trace)?;

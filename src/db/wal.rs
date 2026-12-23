@@ -2576,7 +2576,7 @@ impl Wal {
     }
 
     /// Under a cipher, this file's own head noted, where the store begins it
-    /// or an open goes on in it (`note_taken`), and again once a sync has covered it.
+    /// or an open goes on in it (`note_taken`).
     #[inline]
     pub(super) fn note_begun(&self) {
         #[cfg(feature = "cipher")]
@@ -2591,6 +2591,25 @@ impl Wal {
     pub(super) fn note_taken(&mut self, synced: bool) {
         self.head_synced = synced && self.written > self.head;
         self.note_begun();
+        if self.head_synced {
+            Wal::note_synced(&self.path);
+        }
+    }
+
+    /// Under a cipher, the log file at `path` synced, noted for the slots
+    /// (`vault::Vault::note_log_synced`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_synced(path: &Path) {
+        #[cfg(feature = "cipher")]
+        {
+            let id = path.file_name().and_then(|n| Db::log_id(n.to_str()?));
+            if let (Some(v), Some(id)) = (path.parent().and_then(vault::under), id) {
+                v.note_log_synced(id);
+            }
+        }
+        #[cfg(not(feature = "cipher"))]
+        let _ = path;
     }
 
     #[cfg(feature = "cipher")]
@@ -2616,11 +2635,11 @@ impl Wal {
         );
         self.file.plain().sync_data_at(&self.path, self.written)?;
         self.synced = self.written;
-        // Said again to the slots that may come to say this file's head: a
-        // header lost past here is no power cut's (`Db::log_refusal`).
+        // Said to the slots that come to say a place in this file: a header
+        // lost past here is no power cut's (`Db::log_refusal`).
         #[cfg(feature = "cipher")]
         if !std::mem::replace(&mut self.head_synced, true) {
-            self.note_begun();
+            Wal::note_synced(&self.path);
         }
         // What a page begun from here names: every commit handed to this
         // file is on the device, and its only caller syncs every file
