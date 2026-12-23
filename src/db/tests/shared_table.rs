@@ -1436,7 +1436,7 @@ fn a_kept_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
         assert!(db.lost.is_some(), "{what}: premise: kept");
         let got = db.share_look_failed(e);
         assert_eq!(got.is_err(), staged, "{what}");
-        assert!(got.map_or(true, |over| over), "{what}: the commit is over");
+        assert!(got.unwrap_or(true), "{what}: the commit is over");
         if staged && !run {
             // As a drop refused its fresh table leaves it.
             let mem = db.r.mem();
