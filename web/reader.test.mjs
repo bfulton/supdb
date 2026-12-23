@@ -452,12 +452,15 @@ function forged(change) {
   });
   let object = segment;
   let gate = null;
+  let etag = () => null;
+  let refusals = 0;
   // The module comes through the platform's own fetch, which holds it to an
   // `integrity`.
   const platform = globalThis.fetch;
   const module = `data:application/wasm;base64,${Buffer.from(wasm).toString("base64")}`;
   globalThis.fetch = async (url, init) => {
     if (url === "wasm") return platform(module, init);
+    if (url === "page") refusals += 1;
     if (url === "page") return new Response("<html>no such object</html>", { status: 404 });
     if (url === "gone") {
       const e = new Error("gone");
@@ -474,7 +477,10 @@ function forged(change) {
     const part = object.subarray(a, b + 1);
     return new Response(part, {
       status: 206,
-      headers: { "content-range": `bytes ${a}-${a + part.length - 1}/${object.length}` },
+      headers: {
+        "content-range": `bytes ${a}-${a + part.length - 1}/${object.length}`,
+        ...(etag() && { etag: etag() }),
+      },
     });
   };
   await import("./worker.mjs");
@@ -495,6 +501,7 @@ function forged(change) {
 
   // A server's refusal is that, and no damaged object or module.
   assert.match((await open("page", "memory")).message, /page answered 404/);
+  assert.equal(refusals, 1, "asked again");
   assert.match((await open("object", "memory", "page")).message, /page answered 404/);
 
   // A module is compiled where it hashes to the `integrity` given, and not
@@ -544,6 +551,56 @@ function forged(change) {
     assert.equal((await opening).ok?.keys, memory.keys, source);
     assert.equal((await closing).ok, true);
     assert.equal(locked.size, 0, `${source}: a close passed by an open left ${[...locked]}`);
+  }
+
+  // An object republished under its name between two sessions, met by an open
+  // that asks for a page the cache does not hold: the open answers with the
+  // new object. Republished at every request, it is told, and nothing is held.
+  {
+    const other = readdirSync(store)
+      .filter((f) => f.endsWith(".sup"))
+      .map((f) => new Uint8Array(readFileSync(join(store, f))))
+      .find((b) => b.length !== segment.length);
+    const opened = await openMemory(wasm, other);
+    const { keys } = opened;
+    opened.close();
+    assert.notEqual(keys, memory.keys, "the premise, another object");
+    const sparse = () =>
+      ask("open", {
+        wasmUrl: "wasm",
+        indexUrl: "object",
+        source: "sparse",
+        name: "day",
+        budgetBytes: 1 << 20,
+        pageSize: 256,
+      });
+    for (const republished of ["between", "always"]) {
+      assert.equal((await ask("close")).ok, true);
+      files.clear();
+      object = segment;
+      etag = () => '"a"';
+      assert.equal((await sparse()).ok?.keys, memory.keys);
+      assert.equal((await ask("close")).ok, true);
+      // The page of the superblock's second slot, as if it was evicted.
+      const map = new Int32Array(files.get("day.meta").buffer).subarray(7);
+      const slot = map.indexOf(2 + 1);
+      assert.notEqual(slot, -1, "the premise, the page held");
+      map[slot] = 0;
+      object = other;
+      let n = 0;
+      etag = republished === "always" ? () => `"${n++}"` : () => '"b"';
+      const r = await sparse();
+      if (republished === "between") {
+        assert.equal(r.ok?.keys, keys, r.error);
+        assert.equal(locked.size, 2);
+      } else {
+        assert.equal(r.name, "SupdbCacheStale", r.error ?? "opened");
+        assert.equal(locked.size, 0, `a refused open holds ${[...locked]}`);
+      }
+    }
+    assert.equal((await ask("close")).ok, true);
+    object = segment;
+    etag = () => null;
   }
 
   // Any string names a file of its own, none of them a cache's.
