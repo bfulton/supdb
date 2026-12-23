@@ -5071,7 +5071,8 @@ impl Reader {
             .fetch_add(run.len() as u64, AtomicOrdering::Relaxed);
         let (ents, held) = table.slots[b].as_deref().map_or((0, 0), Cached::copied);
         let grown = held + key.len() + run.len();
-        if grown > 2 * FORM_BYTES_MIN && grown > self.most_grown(ents) {
+        // One compare for a form of a block's own few keys that is small.
+        if (grown > 2 * FORM_BYTES_MIN || ents > WIDE) && grown > self.most_grown(table, b, ents) {
             self.unlist(at, b, table);
             return Ok(());
         }
@@ -5574,13 +5575,18 @@ impl Reader {
         Ok(())
     }
 
-    /// The most bytes of keys and values patches grow a form of `entries`
-    /// keys to, asked of one past twice the least room a form is given:
-    /// twice what it is built to hold (`form_room`), and no more than a
-    /// block's part of the budget (`copy_part`).
+    /// The most bytes of keys and values patches grow block `b`'s form of
+    /// `entries` keys to: twice what it is built to hold (`form_room`), and
+    /// no more than a block's part of the budget (`copy_part`), which one
+    /// that is no wide block's copy passes to twice the least room a form is
+    /// given.
     #[cold]
     #[inline(never)]
-    fn most_grown(&self, entries: usize) -> usize {
-        (2 * form_room(entries)).min(self.copy_part())
+    fn most_grown(&self, table: &BlockTable, b: usize, entries: usize) -> usize {
+        let most = (2 * form_room(entries)).min(self.copy_part());
+        match table.slots[b].as_deref() {
+            Some(Cached::Block(blk)) if blk.wide => most,
+            _ => most.max(2 * FORM_BYTES_MIN),
+        }
     }
 }

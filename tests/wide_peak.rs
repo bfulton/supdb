@@ -250,11 +250,15 @@ fn a_copy_of_long_values_stops_at_its_part_of_the_budget() {
 }
 
 /// A copy bought while the tail was short is patched with the inserts after
-/// it until it comes to what a block may take, and walked past that; under
-/// a budget it is a small part of, it stands.
+/// it until it comes to what a block may take, however little that is, and
+/// walked past that; under a budget it is a small part of, it stands.
 #[test]
 fn a_copy_grown_by_its_tail_is_given_up_at_its_part_of_the_budget() {
-    for (budget, stands) in [(4 * BUDGET, false), (32 * BUDGET, true)] {
+    for (budget, stands) in [
+        (2 * BUDGET, false),
+        (4 * BUDGET, false),
+        (32 * BUDGET, true),
+    ] {
         let (d, mut db) = store(&format!("wide-grown-{budget}"), budget);
         put_tail(&mut db, (0, 600), 100);
         for i in 0..20 {
@@ -271,7 +275,7 @@ fn a_copy_grown_by_its_tail_is_given_up_at_its_part_of_the_budget() {
             put_tail(&mut db, (from, from + 100), 1500);
             assert_eq!(scan(&db, from, 50, 1500), 50);
             most = most.max(db.block_cache_bytes());
-            if r == 9 {
+            if r == 5 {
                 assert_eq!(db.block_cache_wide(), 0, "patched and not walked");
             }
         }
@@ -280,7 +284,10 @@ fn a_copy_grown_by_its_tail_is_given_up_at_its_part_of_the_budget() {
             usize::from(!stands),
             "{budget}: walked past its part"
         );
-        assert!(most < budget / 2, "{most} of {budget} in one block");
+        // The part, and what the blocks and an entry's place take beside
+        // the keys and values it bounds.
+        let bound = budget / 8 + (256 << 10);
+        assert!(most < bound, "{most} of {bound} in one block");
         assert!(
             !stands || most > 5 << 20,
             "the premise: {most} is past any floor"
