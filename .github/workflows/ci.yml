@@ -9,9 +9,15 @@ name: ci
 # its `timeout-minutes` is a minute more, for a set-up that hangs.
 #
 # Only main's runs save a build cache, and every request restores it.
+#
+# `edited` is a request given another base, which the lists and the duets are
+# read against: a verdict earned against the old one says nothing of it, and
+# GitHub moves a request to a merged branch's base by itself. An edit of the
+# title or the description is the same event, and runs the tier again.
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 permissions:
