@@ -129,7 +129,7 @@ mod format;
 mod sync;
 
 /// What the litmus tests on both sides of the wall share.
-#[cfg(all(test, not(loom), not(target_family = "wasm")))]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod litmus;
 
 /// Blocks: the unit a segment's values are packed and checksummed in. On

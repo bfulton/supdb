@@ -446,13 +446,15 @@ A segment (`seg-`, `par-` and `pcs-` files, and a finished run) is one file:
 | Region | Start | Length |
 |---|---|---|
 | Superblock page | 0 | 4096 |
-| Key section, its checksum row last | `key_off` = 4096 | superblock field 4 |
-| Data blocks, in table order, unpadded | right after the key section | each block's stored length |
+| Data blocks 0 to `m` − 1, in table order, unpadded | 4096 | each block's stored length |
+| Zero padding | | to a multiple of 8 |
+| Key section, its checksum row last | `key_off` | superblock field 4 |
+| Data blocks `m` to the last, in table order, unpadded | right after the key section | each block's stored length |
 | Zero padding | | to a multiple of 8 |
 | Block table | `blk_off` | `16 + 96·nblocks` |
 | End of file | superblock field 12 | |
 
-Every segment a store writes has this order, called *records first*. Section 6.13 gives the other shapes a reader accepts.
+Every segment a store writes has this order. `m` is 0, and `key_off` 4096, in a run and in a segment whose blocks, as it was written, never came to more than both its records and sixteen times the block size: this order is called *records first*. No field names `m`: a reader takes each region from its offset. Section 6.13 gives the other shapes a reader accepts.
 
 ### 6.1 Superblock page
 
@@ -480,7 +482,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 0 | 8 | u64 | 0 `generation` | 1 in a store's segments | Picks the slot. |
 | 8 | 8 | u64 | 1 `history_from` | = generation | Ignored. |
 | 16 | 8 | u64 | 2 `timestamp` | Unix time in seconds | Bound into the form file (section 9.1). |
-| 24 | 8 | u64 | 3 `key_off` | 4096 | Used. |
+| 24 | 8 | u64 | 3 `key_off` | 4096, or past the blocks ahead of the section | Used. |
 | 32 | 8 | u64 | 4 `key_stored` | Key section length, checksum row included | Used. |
 | 40 | 8 | u64 | 5 `key_uncompressed` | = field 4 | Must equal field 4. |
 | 48 | 8 | u64 | 6 `blk_off` | Block table offset, a multiple of 8 | Used. |

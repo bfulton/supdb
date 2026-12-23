@@ -84,6 +84,12 @@ impl Reader {
     /// (`std::mem::forget`), beside which it holds what it reads as beside
     /// one that stands (`enter_marked`).
     pub(super) fn enter_writer(&self) -> Entered<'_> {
+        debug_assert!(
+            self.depth_plain() + 1 + WRITER_OP < RESTED,
+            "the writer's operations nested into the marks"
+        );
+        #[cfg(all(test, target_os = "linux", feature = "cipher"))]
+        super::cipher_looks::nested(self.depth_plain() / WRITER_OP + 1);
         self.enter_by(1 + WRITER_OP, false)
     }
 
@@ -1101,9 +1107,8 @@ impl Reader {
     /// progress leaves the cursors that stand, which hold nothing, and the
     /// slot says so; and the end of the last cursor leaves the slot holding
     /// from its pin, for the operation that begins next.
-    /// Under `MOVED`, a nested operation's end gives back what it put
-    /// aside at its start, and the outermost one's makes the move the
-    /// handle's.
+    /// Under `MOVED`, an operation's end gives back what it put aside at
+    /// its start, and the outermost one's makes the move the handle's.
     ///
     /// The outermost: the handle is put where a caller who had made the
     /// same calls outside any operation would have left it, through the
@@ -1136,6 +1141,10 @@ impl Reader {
             }
         }
         if depth & MOVED == 0 {
+            debug_assert!(
+                self.moved_under.borrow().is_empty(),
+                "a view put aside on a handle nothing has moved"
+            );
             if plain == 0 {
                 // The outermost operation's end, with the bit that hid it
                 // gone.
@@ -1152,7 +1161,19 @@ impl Reader {
             }
             return;
         }
-        debug_assert!(self.moved_under.borrow().is_empty());
+        // What a call that began beside nothing but cursors put aside, its
+        // end the handle's last where they were ended inside it: given back
+        // first, so that the move is made from what the handle's operations
+        // began under. No other is left, since calls end in their order and
+        // a cursor gives back at its making (`cursor_made_marked`).
+        let left = self.moved_under.take();
+        debug_assert!(
+            left.len() <= 1 && left.iter().all(|&(at, _)| at == 0),
+            "a call's end left what it put aside"
+        );
+        if let Some(&(_, was)) = left.first() {
+            self.set_view(was);
+        }
         // As it stood before this end, less the bit.
         self.depth.set(by);
         let Some(to) = self.moved.take() else {
@@ -1372,6 +1393,17 @@ impl Reader {
         if snap {
             self.shared.readers.page_set_at(self.own(), 0);
         }
+    }
+
+    /// Asserted in a checked build where a state is read off the store's
+    /// pointer and not off an operation's (`state`): the caller is inside
+    /// an operation, without which the state may be freed as it is read.
+    #[inline(always)]
+    pub(super) fn reads_pinned(&self) {
+        debug_assert!(
+            self.depth.get() > 0,
+            "the store's state is read outside an operation"
+        );
     }
 
     pub(super) fn segs(&self) -> &[std::sync::Arc<Seg>] {
@@ -2033,18 +2065,42 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// piece that meets two partitions is counted in each, and keys two
 /// inputs share are counted twice: the most, never less. Read with the
 /// room, once a table (`Options::room_top`).
+///
+/// And what the merges' writers hold of their outputs, `MERGE_PARALLEL` of
+/// them at once: the smaller of an output's blocks and its records
+/// (`SegmentWriter::hold_records`), so of a range's the smaller of what its
+/// inputs have, and half an output, `limit` bytes, at the most.
+///
+/// It leaves out inputs with no block whose runs join into runs a block
+/// takes: the output's records are held then, with every run still inline
+/// among them. Where all join that is a key and an extent each, about three
+/// megabytes of a full partition of eight hundred bytes a key; where some
+/// join and the others stay inline, half an output at the most. Nothing
+/// known before the merge tells such inputs from those of any shuffled
+/// load, whose merges hold nothing. What a writer holds is counted from
+/// then on all the same: a reading of the platform taken while it stands
+/// has it among the others' anonymous bytes (`Options::room_top`), and
+/// what it grew by between two readings in the step (`Room::stepped`).
 #[cold]
 #[inline(never)]
-pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>]) -> u64 {
+pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize) -> u64 {
     let np = segs.partition_point(|s| s.level > 0);
     let (parts, pieces) = segs.split_at(np);
-    let keys = if parts.is_empty() {
-        pieces.iter().map(|q| q.blob.keys() as u64).sum()
+    let of = |q: &std::sync::Arc<Seg>| {
+        let blocks = q.blob.block_region_most();
+        let recs = if blocks > 0 { q.blob.index_bytes() } else { 0 };
+        (q.blob.keys() as u64, blocks, recs as u64)
+    };
+    let sum = |a: (u64, u64, u64), b: (u64, u64, u64)| (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+    let held = |(_, blocks, recs): (u64, u64, u64)| blocks.min(recs).min(limit as u64 / 2);
+    let (keys, held) = if parts.is_empty() {
+        let all = pieces.iter().map(of).fold((0, 0, 0), sum);
+        (all.0, held(all))
     } else {
         parts
             .iter()
             .map(|p| {
-                let met: u64 = pieces
+                let all = pieces
                     .iter()
                     .filter(|q| {
                         !(!p.lo.is_empty()
@@ -2055,14 +2111,14 @@ pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>]) -> u64 {
                                 !q.lo.is_empty() && q.lo.as_slice() >= h.as_slice()
                             })
                     })
-                    .map(|q| q.blob.keys() as u64)
-                    .sum();
-                p.blob.keys() as u64 + met
+                    .map(of)
+                    .fold(of(p), sum);
+                (all.0, held(all))
             })
-            .max()
-            .unwrap_or(0)
+            .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
     };
     keys.saturating_mul((FENCE_MAX + std::mem::size_of::<usize>()) as u64)
+        .saturating_add(held * MERGE_PARALLEL as u64)
 }
 
 /// The writer's tables that stand whatever the bounds on them

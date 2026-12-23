@@ -608,7 +608,7 @@ fn a_writers_syncs_are_spread_in_either_layout() {
 /// The blocks a records-first writer holds until its finish are held to a
 /// bound: past it they go to a file with no name, and the segment is byte
 /// for byte what a writer that held them all in memory makes. A store's own
-/// writer (`PieceWriter`) is the one that holds them all.
+/// writer (`PieceWriter`) has no such file.
 #[test]
 fn a_records_first_writers_blocks_are_held_to_a_bound() {
     let dir = fresh("held-blocks");
@@ -629,7 +629,7 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
         let mut w = SegmentWriter::create(&path, &sopts).unwrap();
         w.set_inline_max(256);
         if !bound {
-            w.pending_blocks.beside = None;
+            w.pending_blocks.holds = Holds::All;
         }
         let mut most = 0;
         for i in 0..40u32 {
@@ -648,6 +648,7 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
             );
         }
         let spilled = w.pending_blocks.spilled;
+        assert_eq!(w.turns, 0, "a caller's writer holds its blocks");
         w.finish(1).unwrap();
         (path, most, spilled)
     };
@@ -674,7 +675,7 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
     // finish says so whatever is written after it.
     let mut w = SegmentWriter::create(&dir.join("short.sup"), &sopts).unwrap();
     w.set_inline_max(256);
-    w.pending_blocks.beside = None;
+    w.pending_blocks.holds = Holds::All;
     w.pending_blocks.file = Some(vault::open(&a).unwrap());
     let failed = (0..40u32)
         .filter(|&i| {
@@ -694,7 +695,7 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
         let mut w = SegmentWriter::create(&path, &sopts).unwrap();
         w.set_inline_max(256);
         if on_file == 0 {
-            w.pending_blocks.beside = Some(dir.join("none/seg.sup").into());
+            w.pending_blocks.holds = Holds::Beside(dir.join("none/seg.sup").into());
         }
         for i in 0..n {
             w.put_one(format!("key-{i:08}").as_bytes(), &value(i))
@@ -715,7 +716,7 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
     }
     let own = PieceWriter::create(&dir.join("own.sup"), &sopts, 0, 256).unwrap();
     assert!(
-        own.0.pending_blocks.beside.is_none(),
+        own.0.pending_blocks.holds == Holds::Smaller,
         "a store's writer spills"
     );
     let _ = std::fs::remove_dir_all(&dir);
