@@ -20,7 +20,8 @@ pub enum Isolation {
     /// Each read sees the writer's staged batch too: what the store's own
     /// reads see, the read-your-writes contract `Db::read_all` set. Each
     /// read and each scan sees the batch as far as it had come when the
-    /// read began, however long it is and whatever is staged meanwhile. A
+    /// read began, however long it is and whatever is staged meanwhile; one
+    /// that began before a rollback keeps the batch that it dropped. A
     /// read made inside another's callback is of what that one is of, as
     /// under any isolation.
     Dirty,
@@ -3074,7 +3075,12 @@ impl Reader {
     /// before the call: a scan holds the writes that returned before it
     /// began.
     pub(super) fn mem_len(&self) -> usize {
-        self.mem().len_written().min(self.len_bound.get())
+        // Its bound and not the length, which a cut may have brought below
+        // it since (`MemTable::truncate_entries`).
+        match self.len_bound.get() {
+            MemTable::ALL => self.mem().len_written(),
+            n => n,
+        }
     }
 
     /// The commit this handle's upkeep is at -- log length, entries and

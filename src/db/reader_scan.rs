@@ -2197,7 +2197,7 @@ impl Reader {
         self.zcensus_begin(false);
         let st = self.state();
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = mem.is_empty();
+        let mem_empty = mem.holds_none();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
         let kw = Reader::table_word(st, mem_empty, key);

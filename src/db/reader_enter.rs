@@ -1122,6 +1122,8 @@ impl Reader {
             // so the state is not freed under it.
             let mem = &unsafe { &*p }.mem;
             if let Some(at) = unless_leaving(&mem.leaving, || mem.written_at()) {
+                #[cfg(test)]
+                super::dirty::look(super::dirty::At::Positioned);
                 return (p, at);
             }
             #[cfg(test)]

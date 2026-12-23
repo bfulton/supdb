@@ -3305,6 +3305,12 @@ impl<T> Slab<T> {
         unsafe { &*p.add(id & (SLAB_BLOCK - 1)) }
     }
 
+    /// Whether the slab has made no block, and so holds no entry.
+    #[inline(always)]
+    pub(super) fn is_unmade(&self) -> bool {
+        self.blocks[0].load(AtomicOrdering::Acquire).is_null()
+    }
+
     /// Writer: forget the entries from `n` on. Only for a table that will
     /// never be pushed to again -- the ordered table leaving a direct run,
     /// frozen right after -- since a reader handed a number past `n`
@@ -4826,12 +4832,34 @@ impl MemTable {
         // An ordered table is answered first, as `len` answers it: it is
         // never shared, and it is the table a load of keys in order reads.
         if self.slim_entries {
-            return self.slim.len().min(bound);
+            return self.held_to(bound);
         }
         match self.shared.as_deref() {
             Some(st) => self.len_claimed(st),
             None => self.entries.len().min(bound),
         }
+    }
+
+    /// Ordered: the entries a read held to `bound` reads, which are those of
+    /// its bound where it has one, and never the length, since a cut may
+    /// have brought that below the bound (`truncate_entries`).
+    #[inline(always)]
+    fn held_to(&self, bound: usize) -> usize {
+        debug_assert!(self.slim_entries, "an ordered table's entries");
+        match bound {
+            MemTable::ALL => self.slim.len(),
+            n => n,
+        }
+    }
+
+    /// Whether the table never held an entry, for a read: `is_empty` but for
+    /// a run cut to no entry, which a read from before the cut reads on.
+    #[inline(always)]
+    pub(super) fn holds_none(&self) -> bool {
+        if self.slim_entries {
+            return self.slim.is_unmade();
+        }
+        self.is_empty()
     }
 
     /// The `i`th write: the entry it wrote and whether it made it.
@@ -5083,7 +5111,12 @@ impl MemTable {
         e.head
     }
 
-    /// Writer: the entries from `n` on forgotten; see `Slab::truncate`.
+    /// Writer: the entries from `n` on forgotten, by whoever reads the table
+    /// from here on; see `Slab::truncate`. A read under `Isolation::Dirty`
+    /// that began before is held to a count above `n` and reads them still
+    /// (`Reader::len_bound`), so they and their records stay as they lie:
+    /// nothing is written in the table after this (`uncut`), and its memory
+    /// goes with the table, past the pin such a read has.
     pub(super) fn truncate_entries(&self, mut w: Writing<'_>, n: usize) {
         if self.stream {
             // The uncommitted records go with their entries: the stream
@@ -5108,6 +5141,19 @@ impl MemTable {
             return;
         }
         self.entries.truncate(w, n);
+    }
+
+    /// Writer, a checked build's: an ordered table nothing was cut from
+    /// (`truncate_entries`), before anything is laid in its stream. A cut
+    /// takes the stream's tail back, so what was laid next would go over
+    /// records a read may be at.
+    #[cfg(debug_assertions)]
+    pub(super) fn uncut(&self) {
+        assert_eq!(
+            self.slim.len(),
+            self.slim.pushed.load(AtomicOrdering::Relaxed),
+            "memtable: a write into a run that was cut"
+        );
     }
 
     /// Writer: what is written is committed. The quantities go into the
@@ -5641,6 +5687,8 @@ impl MemTable {
         value: &[u8],
     ) -> std::io::Result<()> {
         debug_assert!(self.ordered, "an ordered table's append");
+        #[cfg(debug_assertions)]
+        self.uncut();
         debug_assert!(
             self.stream && self.slim_entries && self.keys_in_stream && self.log_range,
             "an ordered table is a stream of slim entries"
@@ -6535,7 +6583,7 @@ impl MemTable {
     /// past it is a key that commit does not hold -- staged by the writer
     /// or committed after -- and a direct run's exit truncates its
     /// uncommitted tail below the length a reader may have loaded
-    /// (`Slab::truncate`).
+    /// (`truncate_entries`).
     pub(super) fn get(&self, key: &[u8], upto: usize) -> Option<Entry<'_>> {
         self.slot_of(key, upto).map(|i| self.entry(i))
     }
@@ -6561,7 +6609,7 @@ impl MemTable {
     /// every read of the partition's keys fourteen steps to find nothing.
     pub(super) fn slot_of(&self, key: &[u8], upto: usize) -> Option<usize> {
         if self.ordered {
-            let n = self.len().min(upto);
+            let n = self.held_to(upto);
             if n == 0 {
                 return None;
             }

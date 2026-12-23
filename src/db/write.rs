@@ -3152,6 +3152,8 @@ impl Db {
             }
             let to = mem.stream_tail(wk.writing());
             d.w.stream_out(d.stream_from, to)?;
+            #[cfg(debug_assertions)]
+            mem.uncut();
             d.w.mark_stream(wk.writing(), mem.stream_arena())?;
             d.stream_from = mem.stream_tail(wk.writing());
             mem.set_stream_committed(d.stream_from);
