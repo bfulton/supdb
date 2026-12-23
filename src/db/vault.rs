@@ -362,13 +362,17 @@ pub struct StoreCipher {
     expect: Option<Arc<CipherMark>>,
     beside: bool,
     drops_keep: bool,
-    room: Option<Arc<RoomFn>>,
+    room: Option<StoreRoom>,
 }
 
 /// A room handed to a store in place of the platform's
 /// (`StoreCipher::cache_room`): what its plaintext may hold, given what it
 /// holds.
 type RoomFn = dyn Fn(u64) -> Option<u64> + Send + Sync;
+
+/// A store's own room, after the least its cache is given of it whatever is
+/// coming and whatever it lately held past its budget.
+type StoreRoom = (u64, Arc<RoomFn>);
 
 impl StoreCipher {
     /// A store's cipher from what wraps its key under the caller's -- a
@@ -449,21 +453,22 @@ impl StoreCipher {
         mut self,
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
-        self.room = Some(Arc::new(room));
+        self.room = Some((0, Arc::new(room)));
         self
     }
 
     /// The cipher of a store whose caller states its memory
-    /// (`Options::memory_budget`), `room` what the statement leaves a
-    /// cache that holds so many bytes as the store stands: the cache's room where neither a size
-    /// nor a room is set, and the platform is not read for it.
+    /// (`Options::memory_budget`), `room` the least of it the cache is given
+    /// and what the statement leaves a cache that holds so many bytes as
+    /// the store stands: the cache's room where neither a size nor a room
+    /// is set, and the platform is not read for it.
     #[cfg(feature = "cipher")]
     pub(crate) fn within(
         mut self,
-        room: Option<impl Fn(u64) -> u64 + Send + Sync + 'static>,
+        room: Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)>,
     ) -> StoreCipher {
-        if let (Some(room), None, None) = (room, self.cache, &self.room) {
-            self.room = Some(Arc::new(move |held| Some(room(held))));
+        if let (Some((least, room)), None, None) = (room, self.cache, &self.room) {
+            self.room = Some((least, Arc::new(move |held| Some(room(held)))));
         }
         self
     }
@@ -1841,13 +1846,13 @@ impl Coming {
 /// (`StoreCipher::within`) or a test handed it (`StoreCipher::cache_room`),
 /// less what the store's writers have said is coming (`Coming`).
 #[cfg(feature = "cipher")]
-struct PlatformRoom(Option<Arc<RoomFn>>, Arc<Coming>);
+struct PlatformRoom(Option<StoreRoom>, Arc<Coming>);
 
 #[cfg(feature = "cipher")]
 impl super::pager::Room for PlatformRoom {
     fn read(&self, held: u64) -> Option<u64> {
         let room = match &self.0 {
-            Some(room) => room(held)?,
+            Some((_, room)) => room(held)?,
             None => PlatformRoom::platform(held)?,
         };
         // Less what this store's own writers have said is coming: each
@@ -1855,8 +1860,8 @@ impl super::pager::Room for PlatformRoom {
         Some(room.saturating_sub(self.1.bytes()))
     }
     fn floor(&self) -> u64 {
-        match self.0 {
-            Some(_) => 0,
+        match &self.0 {
+            Some((least, _)) => *least,
             None => ROOM_FLOOR,
         }
     }
@@ -8372,6 +8377,25 @@ pub(crate) mod tests {
         assert_eq!(forms(&real), 0);
     }
 
+    /// A stated memory's room carries the least of it the cache is given,
+    /// which stands whatever is coming; a size or a room of the caller's
+    /// own is left as it was.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_stated_room_keeps_its_least() {
+        use super::super::pager::Room;
+        let stated = || Some((3 << 20, |held: u64| held + 1));
+        let coming = Arc::new(Coming::default());
+        let mem = Arc::new(Descriptor::new(memfile().unwrap()));
+        coming.expect(&mem, 1 << 30);
+        let own = cipher(7).within(stated()).room;
+        let room = PlatformRoom(own, coming);
+        assert_eq!((room.read(8), room.floor()), (Some(0), 3 << 20));
+        assert!(cipher(7).cache_bytes(1).within(stated()).room.is_none());
+        let given = cipher(7).cache_room(|_| None).within(stated()).room;
+        assert_eq!(given.map(|(least, _)| least), Some(0));
+    }
+
     /// A room gives way at once to what its store announces: the bytes
     /// said, every one ever, are what the cache's budget is lowered by
     /// between two readings (`Room::claimed`), a test's room carrying its
@@ -8383,8 +8407,9 @@ pub(crate) mod tests {
         use super::super::pager::Room;
         let coming = Arc::new(Coming::default());
         let mem = Arc::new(Descriptor::new(memfile().unwrap()));
-        let fixed: Arc<RoomFn> = Arc::new(|_| Some(1 << 30));
+        let fixed: StoreRoom = (7 << 20, Arc::new(|_| Some(1 << 30)));
         let room = PlatformRoom(Some(fixed), coming.clone());
+        assert_eq!(room.floor(), 7 << 20, "the room's own least");
         assert_eq!(room.claimed(), 0);
         assert_eq!(room.read(0), Some(1 << 30));
         coming.expect(&mem, 5 << 20);

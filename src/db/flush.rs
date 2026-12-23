@@ -2054,14 +2054,17 @@ impl Db {
     }
 
     /// What a stated memory leaves a store's plaintext beside what it holds
-    /// (`StoreBytes::plaintext_room`); none where none is stated.
+    /// (`StoreBytes::plaintext_room`), after the least it leaves it
+    /// (`zselect::stated_least`); none where none is stated.
     #[cfg(feature = "cipher")]
     pub(super) fn stated_room(
         opts: &Options,
         own: &std::sync::Arc<StoreBytes>,
-    ) -> Option<impl Fn(u64) -> u64 + Send + Sync + 'static> {
+    ) -> Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)> {
         let (memory, own) = (opts.memory_budget?, own.clone());
-        Some(move |held| own.plaintext_room(memory, held))
+        Some((zselect::stated_least(memory), move |held| {
+            own.plaintext_room(memory, held)
+        }))
     }
 
     /// The memory limit of a reading of the platform, the seam's where a

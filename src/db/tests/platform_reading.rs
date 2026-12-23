@@ -130,11 +130,11 @@ fn every_owner_is_out_of_the_memory_stated() {
     let _ = own.floored(&opts, 10 * MB);
 
     // The tables' room: a third of what the others and the floors leave,
-    // less the step, which a first reading takes for what the others hold.
+    // and no step: what they hold has nothing unseen in it.
     let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
     let top = |own: &StoreBytes| opts.room_top(&pool, 0, 0, 0, Platform::Unread(own));
     let others = STATED / 20 + ((254 + 14 + 122) << 20);
-    assert_eq!(top(&own) as u64, (STATED - 2 * others) / 3);
+    assert_eq!(top(&own) as u64, (STATED - others) / 3);
 
     // The plaintext past its eighth, five hundred megabytes, is no part of
     // what the tables' room is short by.

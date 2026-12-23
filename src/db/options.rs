@@ -299,16 +299,17 @@ pub struct Options {
     ///
     /// Three things may pass it. What no owner counts, which a twentieth is
     /// left for: the segments' own structures, the kernel's part, and the
-    /// arrays of a merge and of a build while they run, which go with the
-    /// keys of the partition they write whatever is stated, and pass a
-    /// small statement's twentieth. The least a store runs
-    /// with, for as long as a smaller memory is stated: three fresh
-    /// memtables, and one more for each that lands while a pass of the
-    /// upkeep thread or a read is still in the state before it, for as
-    /// long as it is; an eighth for the writer's block cache and one for the
-    /// handles' together, and under a cipher an eighth for the plaintext.
-    /// And under a cipher the plaintext, which gives way to the others at
-    /// its cache's next look, a fraction of a second behind them.
+    /// arrays of a merge and of a build while they run, some tens of bytes
+    /// for each key of the partitions they write, whatever is stated; the
+    /// merge that first partitions a store takes them for every key
+    /// written so far. The least a store runs with, for as long as a
+    /// smaller memory is stated: three fresh memtables, and one more for
+    /// each that lands while a pass of the upkeep thread or a read is
+    /// still in the state before it, for as long as it is; an eighth for
+    /// the writer's block cache and one for the handles' together, and
+    /// under a cipher an eighth for the plaintext. And under a cipher the
+    /// plaintext, which gives way to the others at its cache's next look, a
+    /// fraction of a second behind them.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
@@ -3507,7 +3508,8 @@ impl Options {
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
     /// and none of the three, with the next seal's ahead of it. And, in the reserve's place where it is the
     /// larger, the step: the most the others and the kernel have grown
-    /// between two readings of this store (`Room`).
+    /// between two readings of this store (`Room`); under a memory stated,
+    /// whose owners are counted and not read, the reserve alone.
     #[cold]
     #[inline(never)]
     pub(super) fn room_top(
@@ -3582,10 +3584,14 @@ impl Options {
         // No step measured yet: the others are supposed able to grow by
         // what they hold, so a store whose tables are a small part of its
         // room asks nothing until they are not.
-        let back = if step == 0 {
-            reserve.max(held)
-        } else {
-            reserve.max(step)
+        let back = match (self.memory_budget, step) {
+            // A memory stated counts its owners by their own bytes and by
+            // what each was promised (`StoreBytes::lack`), so nothing grows
+            // unseen between two readings: the step there was the promise
+            // itself, made after the first reading and taken out twice.
+            (Some(_), _) => reserve,
+            (None, 0) => reserve.max(held),
+            (None, step) => reserve.max(step),
         };
         let room = limit
             .saturating_sub(held)
