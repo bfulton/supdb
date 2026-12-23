@@ -69,7 +69,7 @@ bytes unless a row says otherwise.
 | `scan-lag` | a burst of updates until 0, 1, 10 and 100% of the keys have been written again, none twice, then scans at each, with no sync between | entries/s of each point's scans; updates/s of its burst |
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
-| `beside` | one thread reads while the writer updates the whole store | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
+| `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
 | `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
@@ -270,9 +270,10 @@ those are cells of their own.
 is what the held rewrite grew the store and the process by, less what the
 same rewrite did with nothing held.
 
-`beside` reads the last commit at every read. Both of its loops are closed: a
+`beside-rewrite` reads the last commit at every read. Both of its loops are closed: a
 stall shows as the one operation it held up, not as the queue an open system
-would have formed behind it. The row records whether the engine rewrote
+would have formed behind it. A rewrite that ends inside the minimum pass goes
+through the keys again. The row records whether the engine rewrote
 itself inside the window (`rewrites`).
 
 A tail is drawn only over enough samples in every rep, a hundred for a p99
@@ -327,12 +328,14 @@ threads, `bg_read_bytes_per_op` of everything else in the process, and
 `refaults_per_op`, the file pages reclaimed under the bound and read back.
 `read_us_per_io` is the device's time for one read. None is a sum of any two,
 so the engine's reads, the kernel's readahead and a comparator's compaction
-can be told apart. They are costs, and move with the machine.
+can be told apart. An operation of `beside-rewrite` is a read or an update,
+and its reader and its writer are both operating threads. They are costs, and move with the machine.
 
 Its read passes run a divided count of operations, never under a thousand.
 The divisor is ten times the store's size over the bound, the same for every
 arm of a rung and recorded in the row (`Plan::at_rung`, `ops_div`). Loads and
-bursts are whole. A divided pass is a different pass in three ways, and a
+bursts are whole, and `beside-rewrite` updates the divided count of keys, a
+thousand commits at least. A divided pass is a different pass in three ways, and a
 bounded row is read with them in mind:
 
 - An engine that builds a structure at first use, or chooses one by its

@@ -87,7 +87,7 @@ RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
 # A burst of a few hundred updates, over before the two sides have shared it;
 # and readers beside writers on one CPU, whose rate is the kernel's division of
 # it between them.
-UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s(_1t)?$")
+UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$")
 # Read off the store and the calls it made: the same at every run of one
 # build, so one that moved is the change's.
 COUNTS = re.compile(
@@ -496,7 +496,7 @@ def self_test():
     assert verdict("load handed_bytes_per_byte", [0.0] * 8) == "clear"
     assert verdict("load handed_bytes_per_byte", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
     assert judged("scan-lag entries_per_s_upd1pct") and not judged("scan-lag updates_per_s_upd1pct")
-    assert judged("beside updates_per_s") and not judged("beside reads_per_s")
+    assert judged("beside-rewrite updates_per_s") and not judged("beside-rewrite reads_per_s")
     # A total over as many loads as the run made, and the device's own.
     assert not judged("load secs") and not judged("load commits")
     assert not judged("load device_bytes_per_byte")

@@ -124,7 +124,7 @@ fn workload_noun(w: &str) -> &'static str {
         "snapshot-hold" => "A snapshot held across a rewrite of the store",
         "recover" => "Recovery after a crash at the end of an ordered load",
         "recover-shuffled" => "Recovery after a crash at the end of a shuffled load",
-        "beside" => "Point reads and commits while the store rewrites itself",
+        "beside" | "beside-rewrite" => "Point reads and commits while the store rewrites itself",
         "mix100-A" => "Mix A, 50/50 read/update, 100 writes a commit, key-space zipfian",
         "mix100-B" => "Mix B, 95/5 read/update, 100 writes a commit, key-space zipfian",
         "mix100-C" => "Mix C, reads, key-space zipfian, on the store read through",

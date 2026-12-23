@@ -2216,9 +2216,9 @@ mod tests {
             cell("multi-append", "secs", vec![min; 5]),
             cell("multi", "reads_per_s_1t", vec![1.0; 5]),
             cell("multi", "secs_1t", vec![min; 5]),
-            cell("beside", "reads_per_s", vec![1.0; 5]),
-            cell("beside", "updates_per_s", vec![1.0; 5]),
-            cell("beside", "secs", vec![min; 5]),
+            cell("beside-rewrite", "reads_per_s", vec![1.0; 5]),
+            cell("beside-rewrite", "updates_per_s", vec![1.0; 5]),
+            cell("beside-rewrite", "secs", vec![min; 5]),
             cell("read-cold", "reads_per_s", vec![1.0; 5]),
             cell("read-cold", "secs", vec![min / 50.0; 5]),
             cell("read-latency", "p99_us", vec![1.0; 5]),
@@ -2309,8 +2309,8 @@ mod tests {
             Some("heldout secs_1t")
         );
         assert_eq!(
-            cell("beside", "updates_per_s").as_deref(),
-            Some("beside secs")
+            cell("beside-rewrite", "updates_per_s").as_deref(),
+            Some("beside-rewrite secs")
         );
         assert_eq!(
             cell("mix100s-E", "ops_per_s").as_deref(),

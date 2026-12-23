@@ -3149,6 +3149,10 @@ pub struct Beside {
     /// minimum is held to (`stretch`). Absent from a pass made before it.
     #[serde(default)]
     secs: f64,
+    /// The device bytes and major faults of the pass's own two threads,
+    /// where the kernel counts a thread's.
+    #[serde(default)]
+    own: Option<(u64, u64)>,
 }
 
 impl Beside {
@@ -3813,6 +3817,29 @@ fn dev_read_stat(path: &Path) -> Option<(u64, u64)> {
     Some((ios, ticks))
 }
 
+/// This thread's own device reads in bytes and major faults, or none where
+/// the kernel does not say.
+fn own_counts() -> Option<(u64, u64)> {
+    let counts = (thread_read_bytes()?, majflt_self()?);
+    #[cfg(test)]
+    let counts = OWN_COUNTS.with(|c| (counts.0 + c.get().0, counts.1 + c.get().1));
+    Some(counts)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test's engine says a thread read of the device beyond what the
+    /// kernel counted, in bytes and faults.
+    static OWN_COUNTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// `own_counts` since `begun`, on the thread that took it.
+fn counts_since(begun: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let (read, faults) = begun?;
+    let (r, f) = own_counts()?;
+    Some((r.saturating_sub(read), f.saturating_sub(faults)))
+}
+
 /// This thread's own bytes read from the device so far, from
 /// `/proc/thread-self/io`; `None` where the file or the field is
 /// missing, never a zero that reads as a count.
@@ -4379,34 +4406,41 @@ struct LoadPut {
 }
 
 /// The workload of the tails beside the segment work (`beside_rewrite`).
-pub const BESIDE_WORKLOAD: &str = "beside";
+pub const BESIDE_WORKLOAD: &str = "beside-rewrite";
 const BESIDE_READ_SEED: u64 = 0xBE51;
 const BESIDE_WRITE_SEED: u64 = 0xBE52;
 const BESIDE_VALUE_SEED: u64 = 0xBE53;
 
 /// The tails of a read and of a commit while the store rewrites itself:
-/// the arm's own handle updates the divided count of keys drawn uniformly
-/// over the store (`Plan::divided`), a store's worth in core, in batches
-/// of the plan's size with each commit timed, while one thread of its own
-/// reads keys drawn uniformly over the store and times each read, from
-/// its open to the last commit, one read at the least. What runs beside
-/// them is whatever the writes set off: supdb's seals and merges, RocksDB's
-/// flushes and compactions, LMDB's page reuse. The reader asks for the
-/// last commit before each read that follows one (`ThreadReader::fresh`),
-/// inside that read's time, so a read sees what a read through the arm's
-/// own handle would. Every key was loaded with a value of the plan's size
-/// and every update writes one, so a read that hands back anything else is
-/// an error, not a sample.
+/// the arm's own handle updates every key once in a random order, or as
+/// many of them as the count is divided to (`Plan::divided`, a thousand
+/// commits at least), in batches of the plan's size with each commit timed,
+/// and starts the order again where that is under the minimum pass; while
+/// one thread of its own reads keys drawn uniformly over the store and times
+/// each read, from its open to the last commit, one read at the least. What
+/// runs beside them is whatever the writes set off: supdb's seals and
+/// merges, RocksDB's flushes and compactions, LMDB's page reuse. The reader
+/// asks for the last commit before each read that follows one
+/// (`ThreadReader::fresh`), inside that read's time, so a read sees what a
+/// read through the arm's own handle would. Every key was loaded with a
+/// value of the plan's size and every update writes one, so a read that
+/// hands back anything else is an error, not a sample.
+///
+/// An operation of the phase's counts is a read or an update, and what the
+/// two threads read of the device is the operating threads' own: a rewrite
+/// is made of both, and the reads made beside it are as many as its length
+/// leaves time for.
 fn beside_rewrite(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
     plan: &Plan,
     payload: &Payload,
+    counting: &mut Counting<'_>,
 ) -> Result<Beside, String> {
     by_width!(
         plan.keys.key_len(),
-        beside_rewrite_w::<N>(e, arm, size, plan, payload)
+        beside_rewrite_w::<N>(e, arm, size, plan, payload, counting)
     )
 }
 
@@ -4417,6 +4451,7 @@ fn beside_rewrite_w<const N: usize>(
     size: u64,
     plan: &Plan,
     payload: &Payload,
+    counting: &mut Counting<'_>,
 ) -> Result<Beside, String> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -4429,49 +4464,55 @@ fn beside_rewrite_w<const N: usize>(
         let (stop, commits, km) = (stop.clone(), commits.clone(), km.clone());
         std::thread::Builder::new()
             .name("beside-reader".into())
-            .spawn(move || -> Result<(Hist, u64, f64), String> {
-                let mut r = opener()?;
-                let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_READ_SEED);
-                let mut kb = [0u8; N];
-                let mut h = Hist::new();
-                let (mut seen, mut n) = (0u64, 0u64);
-                let t = Instant::now();
-                // A read before the first look at the stop, so a rewrite
-                // shorter than the reader's open still has one.
-                loop {
-                    km.key_into(g.next(), &mut kb);
-                    let t0 = Instant::now();
-                    let c = commits.load(Ordering::Acquire);
-                    if c != seen {
-                        r.fresh()?;
-                        seen = c;
-                    }
-                    let got = r.get(&kb)?;
-                    h.record(t0.elapsed().as_nanos() as u64);
-                    if got != want {
-                        return Err(format!(
-                            "a read beside the rewrite handed back {got} bytes of a key \
+            .spawn(
+                move || -> Result<(Hist, u64, f64, Option<(u64, u64)>), String> {
+                    let mut r = opener()?;
+                    let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_READ_SEED);
+                    let mut kb = [0u8; N];
+                    let mut h = Hist::new();
+                    let (mut seen, mut n) = (0u64, 0u64);
+                    let own0 = own_counts();
+                    let t = Instant::now();
+                    // A read before the first look at the stop, so a rewrite
+                    // shorter than the reader's open still has one.
+                    loop {
+                        km.key_into(g.next(), &mut kb);
+                        let t0 = Instant::now();
+                        let c = commits.load(Ordering::Acquire);
+                        if c != seen {
+                            r.fresh()?;
+                            seen = c;
+                        }
+                        let got = r.get(&kb)?;
+                        h.record(t0.elapsed().as_nanos() as u64);
+                        if got != want {
+                            return Err(format!(
+                                "a read beside the rewrite handed back {got} bytes of a key \
                              loaded with {want}"
-                        ));
+                            ));
+                        }
+                        n += 1;
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                     }
-                    n += 1;
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-                Ok((h, n, t.elapsed().as_secs_f64()))
-            })
+                    let secs = t.elapsed().as_secs_f64();
+                    Ok((h, n, secs, counts_since(own0)))
+                },
+            )
             .map_err(|e| e.to_string())?
     };
     let updates = plan
         .divided(size)
         .max((BESIDE_COMMITS * plan.batch as u64).min(size));
-    let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_WRITE_SEED);
+    let order = Permutation::new(size, BESIDE_WRITE_SEED);
     let mut vrng = Rng::new(BESIDE_VALUE_SEED);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
     let mut kb = [0u8; N];
     let mut ch = Hist::new();
     let rewrites0 = e.rewrites();
+    let c0 = counting.begin();
+    let own0 = own_counts();
     phase_mark(arm, BESIDE_WORKLOAD, "start");
     let t = Instant::now();
     // The rewrite's count and on to the minimum (`stretch`): every update
@@ -4485,9 +4526,9 @@ fn beside_rewrite_w<const N: usize>(
             commits.fetch_add(1, Ordering::Release);
             Ok(())
         };
-        let made = stretch(t, updates, plan.min_pass_secs, |_, more| {
-            for _ in 0..more {
-                km.key_into(g.next(), &mut kb);
+        let made = stretch(t, updates, plan.min_pass_secs, |from, more| {
+            for i in from..from + more {
+                km.key_into(order.at(i % size), &mut kb);
                 buf.push(&kb, payload.get(&mut vrng));
                 if buf.len() == plan.batch {
                     commit(&mut buf, &mut *e)?;
@@ -4503,11 +4544,16 @@ fn beside_rewrite_w<const N: usize>(
     let secs = t.elapsed().as_secs_f64();
     stop.store(true, Ordering::Release);
     phase_mark(arm, BESIDE_WORKLOAD, "end");
+    let wrote_own = counts_since(own0);
     let read = reader
         .join()
         .map_err(|_| format!("{arm} at {size}: the reader beside the rewrite panicked"))?;
     let updates = wrote?;
-    let (h, reads, read_secs) = read.map_err(|e| format!("{arm} at {size}: {e}"))?;
+    let (h, reads, read_secs, read_own) = read.map_err(|e| format!("{arm} at {size}: {e}"))?;
+    let own = wrote_own.zip(read_own).map(|(w, r)| (w.0 + r.0, w.1 + r.1));
+    // Uncounted where a thread's counters could not be read, as `begin` is.
+    let c0 = c0.filter(|_| own.is_some());
+    counting.end(c0, BESIDE_WORKLOAD, "", own, reads + updates, secs);
     let rewrites = rewrites0
         .zip(e.rewrites())
         .map(|(a, b)| b.saturating_sub(a));
@@ -4524,6 +4570,7 @@ fn beside_rewrite_w<const N: usize>(
         commit_p999_us: us(&ch, 99.9),
         updates_s: updates as f64 / secs,
         secs,
+        own,
     })
 }
 
@@ -5414,9 +5461,7 @@ fn one_pass(
         // The tails beside the segment work, last on this store, so that
         // no cell before it is of a store it rewrote.
         if passes.beside && !engines::write_once(arm) {
-            let c0 = counting.begin();
-            let got = beside_rewrite(e.as_mut(), arm, size, plan, payload)?;
-            counting.end(c0, BESIDE_WORKLOAD, "", None, got.reads, got.secs);
+            let got = beside_rewrite(e.as_mut(), arm, size, plan, payload, &mut counting)?;
             beside = Some(got);
         }
         for (name, v) in e.counters() {
@@ -10651,6 +10696,7 @@ mod tests {
             commit_p999_us: 1.0,
             updates_s: 1.0,
             secs: 1.0,
+            own: None,
         };
         for (q, _) in b.quantities() {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
@@ -11678,10 +11724,16 @@ mod tests {
     /// and counts the times it is asked for the last commit.
     struct Rewriting {
         batches: u64,
+        keys: Vec<u64>,
         got: usize,
         open_fails: bool,
         freshened: std::sync::Arc<std::sync::atomic::AtomicU64>,
     }
+
+    /// What a read and a batch of a `Rewriting` read of the device, far
+    /// apart and far past anything a test's threads read.
+    const READER_BYTES: u64 = 1 << 30;
+    const WRITER_BYTES: u64 = 1 << 50;
 
     struct RewritingReader {
         got: usize,
@@ -11690,6 +11742,8 @@ mod tests {
 
     impl engines::ThreadReader for RewritingReader {
         fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            let (bytes, faults) = OWN_COUNTS.with(|c| c.get());
+            OWN_COUNTS.with(|c| c.set((bytes + READER_BYTES, faults + 1_000)));
             Ok(self.got)
         }
         fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
@@ -11717,8 +11771,11 @@ mod tests {
                 write_calls: true,
             }
         }
-        fn write_batch(&mut self, _: &[(&[u8], &[u8])]) -> engines::Res<()> {
+        fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
             self.batches += 1;
+            self.keys.extend(items.iter().map(|(k, _)| key_number(k)));
+            let (bytes, faults) = OWN_COUNTS.with(|c| c.get());
+            OWN_COUNTS.with(|c| c.set((bytes + WRITER_BYTES, faults)));
             // Every commit 2 ms, and the second 12: a tail and a median
             // that differ, so a p99 taken as the median is told.
             let ms = if self.batches == 2 { 12 } else { 2 };
@@ -11751,6 +11808,7 @@ mod tests {
     fn rewriting(got: usize, open_fails: bool) -> Rewriting {
         Rewriting {
             batches: 0,
+            keys: Vec::new(),
             got,
             open_fails,
             freshened: Default::default(),
@@ -11768,7 +11826,8 @@ mod tests {
         plan.min_pass_secs = 0.0;
         let payload = Payload::new(100, 0.5, 0xE1);
         let mut e = rewriting(100, false);
-        let b = beside_rewrite(&mut e, "rewriting", 5_500, &plan, &payload).unwrap();
+        let mut counting = Counting::new(None, Path::new("."), None).unwrap();
+        let b = beside_rewrite(&mut e, "rewriting", 5_500, &plan, &payload, &mut counting).unwrap();
         assert_eq!(
             e.batches, 6,
             "a store's worth in batches of a thousand, the last short"
@@ -11788,6 +11847,42 @@ mod tests {
         );
         assert!(b.commit_p99_us <= b.commit_p999_us);
         assert!(b.updates_s > 0.0);
+        // The updates are of every key, once.
+        e.keys.sort_unstable();
+        assert_eq!(e.keys, (0..5_500).collect::<Vec<_>>());
+        // An operation is a read or an update, and both threads' own reads
+        // of the device are the operating threads'.
+        let (workload, suffix, ops) = &counting.ops[0];
+        assert_eq!((workload.as_str(), suffix.as_str()), (BESIDE_WORKLOAD, ""));
+        assert_eq!(*ops, b.reads + 5_500);
+        #[cfg(target_os = "linux")]
+        {
+            let (bytes, faults) = b.own.expect("counters");
+            assert_eq!(bytes / WRITER_BYTES, 6, "the writer's: {bytes}");
+            assert_eq!(bytes % WRITER_BYTES / READER_BYTES, b.reads);
+            assert_eq!(faults / 1_000, b.reads);
+        }
+    }
+
+    /// A rewrite shorter than the minimum starts its order again, so that no
+    /// key is written twice before every key is written once.
+    #[test]
+    fn a_rewrite_past_its_count_writes_the_keys_in_turn() {
+        let mut plan = Plan::new(Scale::Quick, vec![], 1_500, 4);
+        plan.min_pass_secs = 0.03;
+        let payload = Payload::new(100, 0.5, 0xE1);
+        let mut e = rewriting(100, false);
+        let mut counting = Counting::new(None, Path::new("."), None).unwrap();
+        beside_rewrite(&mut e, "rewriting", 1_500, &plan, &payload, &mut counting).unwrap();
+        let whole = e.keys.len() / 1_500;
+        assert!(whole >= 2, "{} updates", e.keys.len());
+        for (i, round) in e.keys.chunks(1_500).enumerate() {
+            let mut round = round.to_vec();
+            let n = round.len();
+            round.sort_unstable();
+            round.dedup();
+            assert_eq!(round.len(), n, "round {i} writes a key twice");
+        }
     }
 
     /// The liar build reports an engine arm's rates a tenth slower and its
@@ -11884,12 +11979,14 @@ mod tests {
     fn a_reader_beside_the_rewrite_that_lies_or_fails_fails_the_pass() {
         let plan = Plan::new(Scale::Quick, vec![], 2_000, 4);
         let payload = Payload::new(100, 0.5, 0xE1);
-        let why =
-            beside_rewrite(&mut rewriting(99, false), "liar", 2_000, &plan, &payload).unwrap_err();
+        let mut c = Counting::new(None, Path::new("."), None).unwrap();
+        let mut pass = |mut e: Rewriting, arm: &str| {
+            beside_rewrite(&mut e, arm, 2_000, &plan, &payload, &mut c).unwrap_err()
+        };
+        let why = pass(rewriting(99, false), "liar");
         assert!(why.contains("handed back 99 bytes"), "{why}");
         assert!(why.contains("liar at 2000"), "{why}");
-        let why =
-            beside_rewrite(&mut rewriting(100, true), "shut", 2_000, &plan, &payload).unwrap_err();
+        let why = pass(rewriting(100, true), "shut");
         assert!(why.contains("would not open"), "{why}");
     }
 
