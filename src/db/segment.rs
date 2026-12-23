@@ -610,7 +610,7 @@ impl ZFinish {
             shared: shared.clone(),
             name: label.clone(),
         };
-        let builder = std::thread::Builder::new().name("supdb-zbuild".into());
+        let builder = thread_named("supdb-zbuild");
         // A test's: a stack no address space holds, so that the kernel
         // refuses the thread and the spawn fails as it would out of memory.
         #[cfg(test)]
@@ -626,7 +626,7 @@ impl ZFinish {
             spent(move || {
                 #[cfg(test)]
                 if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
-                    panic!("a build at a merge's finish made to panic");
+                    panic!("a test's panic of a build at a merge's finish");
                 }
                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&shared.life)) {
                     Ok(zfile::Outcome::Cancelled)

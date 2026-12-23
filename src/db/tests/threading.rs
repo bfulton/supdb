@@ -173,13 +173,13 @@ fn a_thread_gives_its_count_up_after_all_it_held() {
         let (dropping, at_drop) = channel();
         let (go, gone) = channel();
         let held = Held(dropping, gone);
-        let builder = std::thread::Builder::new().name("supdb-held".into());
+        let builder = super::thread_named("supdb-held");
         let h = life
             .thread(builder, move || {
                 // Captured, and not a local: used by reference alone.
                 let _seen = &held;
                 if panics {
-                    std::panic::panic_any("the thread's");
+                    std::panic::panic_any("a test's panic of a thread that holds");
                 }
             })
             .unwrap();

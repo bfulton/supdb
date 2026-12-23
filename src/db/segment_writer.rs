@@ -1085,7 +1085,7 @@ impl WriterHelper {
             shared.set_section(at);
         }
         let s = shared.clone();
-        let mut builder = std::thread::Builder::new().name("supdb-helper".into());
+        let mut builder = thread_named("supdb-helper");
         if SEAMED {
             if let Some(f) = seams.as_ref().and_then(|m| m.fault.as_ref()) {
                 builder = f.thread(builder);

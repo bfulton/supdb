@@ -1794,7 +1794,7 @@ impl Maint {
         // One of the store's threads a crash waits for (`Life`): it maps
         // the store's form files by their paths and asks for their pages,
         // which a test may cut once the crash returns.
-        let builder = std::thread::Builder::new().name("supdb-zrewarm".into());
+        let builder = thread_named("supdb-zrewarm");
         self.z_rewarm = self
             .shared
             .life
@@ -2541,7 +2541,7 @@ impl Maint {
         zfile::ZEvents::add(&self.shared.z.samples, 1);
         let dir = self.dir.clone();
         let shared = self.shared.clone();
-        let builder = std::thread::Builder::new().name("supdb-zsample".into());
+        let builder = thread_named("supdb-zsample");
         let spawned = self.shared.life.thread(builder, move || {
             // A test's hold before the sample reads anything; in a
             // store that was crashed the sample ends there, unmade,
@@ -5014,7 +5014,7 @@ impl Maint {
         zfile::ZEvents::add(&ev.build_starts, 1);
         let io_ev = shared.clone();
         let low_io = self.opts.zpages_build_low_io();
-        let builder = std::thread::Builder::new().name("supdb-zbuild".into());
+        let builder = thread_named("supdb-zbuild");
         let spawned = shared.life.clone().thread(builder, move || {
             // Derived data, built when the store is short of memory
             // and the readers are faulting: the device's queue after
@@ -5450,7 +5450,7 @@ impl Maint {
         zfile::ZEvents::add(&self.shared.z.warm_starts, 1);
         let shared = self.shared.clone();
         let hold = self.shared.zbuild_hold.clone();
-        let builder = std::thread::Builder::new().name("supdb-zwarm".into());
+        let builder = thread_named("supdb-zwarm");
         let low_io = self.opts.zpages_build_low_io();
         let spawned = self.shared.life.thread(builder, move || {
             // As the builder's: the lowest best-effort level, in the

@@ -8720,3 +8720,129 @@ fn a_thread_made_past_its_count_is_found() {
         assert!(e.contains("planted makes a thread"), "{line}: {e}");
     }
 }
+
+/// The library's named threads whose name does not begin as the store's do
+/// (`common::panics::STORES`): a panic on one fails no run.
+fn names_check(src: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut errs = Vec::new();
+    let mut named = 0;
+    let lib = |f: &str| f.ends_with(".rs") && f != "src/db/loom_models.rs";
+    for (f, text) in src.iter().filter(|(f, _)| lib(f)) {
+        let raw: Vec<&str> = text.lines().collect();
+        for (i, l) in regions(text).iter().enumerate().filter(|(_, l)| !l.test) {
+            let made = l.code.contains("thread::Builder::new()");
+            let asked = l.code.contains(".store_thread(") || l.code.contains("thread_named(");
+            // The builders of the callers' names, and a scope's threads,
+            // whose panic is the panic of the thread that made them.
+            let apart = ["Shared::store_thread", "thread_named", "on_threads"].contains(&&*l.scope);
+            if !(made || asked) || apart {
+                continue;
+            }
+            named += 1;
+            // The name is on the line that makes the builder or, as rustfmt
+            // breaks a chain or a call, on the next.
+            let near = raw[i..raw.len().min(i + 2)].join(" ");
+            let prefix = format!("\"{}", common::panics::STORES);
+            if !near.contains(&prefix) {
+                errs.push(format!(
+                    "{f}:{}: {} makes a thread not named {}*",
+                    i + 1,
+                    l.scope,
+                    common::panics::STORES
+                ));
+            }
+        }
+    }
+    if named == 0 {
+        errs.push("no thread the library names is found".into());
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// Every thread the library names is named as the store's are, which is how
+/// a panic on one is known for a store's (`src/db/tests/panics.rs`).
+#[test]
+fn every_thread_the_library_names_is_named_as_the_stores() {
+    names_check(&sources(&root())).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A thread by another name is found, made or asked for.
+#[test]
+fn a_thread_by_another_name_is_found() {
+    for body in [
+        "    let b = std::thread::Builder::new().name(\"other\".into());",
+        "    let b = std::thread::Builder::new();",
+        "    let b = shared.store_thread(\"other\", 1);",
+        "    let b = thread_named(\"other\");",
+    ] {
+        let src = edited("src/db/zselect.rs", |t| {
+            format!("{t}\nfn planted_name() {{\n{body}\n}}\n")
+        });
+        let e = names_check(&src).expect_err(body);
+        assert!(
+            e.contains("planted_name makes a thread not named"),
+            "{body}: {e}"
+        );
+    }
+}
+
+/// Every test binary has the watch for panics on the store's threads,
+/// which comes with `tests/common`.
+#[test]
+fn every_test_binary_watches_the_stores_threads() {
+    let mut n = 0;
+    for e in std::fs::read_dir(root().join("tests")).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "rs") {
+            n += 1;
+            let text = std::fs::read_to_string(&p).unwrap();
+            assert!(
+                text.lines().any(|l| l.trim() == "mod common;"),
+                "{} has no `mod common;`",
+                p.display()
+            );
+        }
+    }
+    assert!(n > 0, "the test binaries are found");
+}
+
+/// Which panic the child of `a_panic_on_a_stores_thread_fails_the_run`
+/// raises; without it the child does nothing.
+const RED: &str = "SUPDB_TEST_RED_PANIC";
+
+/// The child of the test below: a thread that panics and is not heard.
+#[test]
+fn a_thread_that_panics_unheard() {
+    let Ok(red) = std::env::var(RED) else { return };
+    let (name, words) = red.split_once('/').unwrap();
+    let words = words.to_string();
+    let t = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || panic!("{words}"))
+        .unwrap();
+    assert!(t.join().is_err(), "the thread panicked");
+}
+
+/// A run whose every test passes ends with 101 where a thread of a store
+/// panicked in it, and with 0 where the panic was one a test asked for or a
+/// thread of the test's own.
+#[test]
+fn a_panic_on_a_stores_thread_fails_the_run() {
+    let ran = |red: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_thread_that_panics_unheard", "--exact"])
+            .env(RED, red)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(said.contains("1 passed"), "{red}: {said}");
+        out.status.code()
+    };
+    assert_eq!(ran("supdb-red/a check of the store's"), Some(101));
+    assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
+    assert_eq!(ran("red/a check of the test's"), Some(0));
+}

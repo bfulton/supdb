@@ -3671,6 +3671,7 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
     let (cfg0, _) = seed_draws(seed, want_cache);
     STEP.set(-1);
     LOG.with_borrow_mut(|l| *l = Log::default());
+    let heard = common::panics::seen();
     let run = std::panic::catch_unwind(|| run_seed_inner(seed, want_cache, verbose));
     power_end();
     let at = format!(
@@ -3691,6 +3692,9 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
         }
     }
     match run {
+        Ok(Ok(_)) if common::panics::seen() != heard => Err(format!(
+            "a thread of the store's panicked, and no step answered it {at}"
+        )),
         Ok(Ok(st)) => Ok(st),
         Ok(Err(e)) => Err(format!("{e} {at}")),
         Err(p) => Err(format!("PANIC {} {at}", panic_text(p.as_ref()))),
@@ -5534,7 +5538,11 @@ fn concurrent_range() {
     // As the sequential range's: a run whose stride files answered nothing
     // passed over the block form alone and tested nothing it was asked to.
     if stride_on() && stride_reads == 0 && to > from {
+        let heard = common::panics::seen();
         bad.push(format!(
+            Ok(Ok(_)) if common::panics::seen() != heard => {
+                bad.push(format!("seed {seed}: a thread of the store's panicked"))
+            }
             "the stride form served no read in seeds {from}..{to}"
         ));
     }

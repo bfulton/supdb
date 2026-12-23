@@ -1373,7 +1373,7 @@ impl Db {
         let mut r = self.understudy();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let flag = stop.clone();
-        let builder = std::thread::Builder::new().name("supdb-upkeep".into());
+        let builder = thread_named("supdb-upkeep");
         let spawned = self.shared.life.thread(builder, move || {
             #[cfg(feature = "testing")]
             ON_UPKEEP.with(|t| t.set(true));

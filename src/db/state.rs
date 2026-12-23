@@ -1443,7 +1443,7 @@ pub(super) fn raw_rewarm_ask(
             Some(d) => {
                 let p = p.clone();
                 let life = shared.life.clone();
-                let builder = std::thread::Builder::new().name("supdb-zask-late".into());
+                let builder = thread_named("supdb-zask-late");
                 let spawned = shared.life.thread(builder, move || {
                     std::thread::sleep(d);
                     if life.dead() {
@@ -1687,9 +1687,7 @@ pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
     let stride = opts.forms_trim_bytes;
-    let spawned = std::thread::Builder::new()
-        .name("supdb-trim".into())
-        .spawn(move || trim_loop(&held, &flag, stride));
+    let spawned = thread_named("supdb-trim").spawn(move || trim_loop(&held, &flag, stride));
     if let Ok(handle) = spawned {
         let _ = shared.trim_thread.set(handle.thread().clone());
         slot.trimmer = Some(Trimmer {
@@ -2176,14 +2174,6 @@ impl Drop for Shared {
 pub(super) const REFUSE_SEAL: u8 = 1;
 pub(super) const REFUSE_MERGE: u8 = 2;
 pub(super) const REFUSE_AHEAD: u8 = 4;
-
-/// Where a test has a thread of the store's panic (`Shared::panics`): the
-/// upkeep's pass as it starts, and at the settle of the live table's
-/// writes it has read, and the builder ahead as it starts.
-#[cfg(test)]
-pub(super) const PANIC_PASS: u8 = 1;
-#[cfg(test)]
-pub(super) const PANIC_SETTLE: u8 = 2;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
@@ -2193,6 +2183,14 @@ thread_local! {
     /// The threads refused to the stores this thread makes from here on.
     pub(super) static REFUSE_AT_MAKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
+
+/// Where a test has a thread of the store's panic (`Shared::panics`): the
+/// upkeep's pass as it starts, and at the settle of the live table's
+/// writes it has read, and the builder ahead as it starts.
+#[cfg(test)]
+pub(super) const PANIC_PASS: u8 = 1;
+#[cfg(test)]
+pub(super) const PANIC_SETTLE: u8 = 2;
 #[cfg(test)]
 pub(super) const PANIC_AHEAD: u8 = 4;
 
@@ -2410,7 +2408,7 @@ impl Shared {
     /// address space holds, so that the kernel refuses it as it does past a
     /// limit on threads or out of memory.
     pub(super) fn store_thread(&self, name: &str, bit: u8) -> std::thread::Builder {
-        let builder = std::thread::Builder::new().name(name.into());
+        let builder = thread_named(name);
         #[cfg(test)]
         if self.refuse_threads.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {
             return builder.stack_size(1 << 50);

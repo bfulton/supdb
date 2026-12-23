@@ -3133,17 +3133,17 @@ impl Db {
         between: &mut dyn FnMut(&mut Db, ZRound),
     ) -> crate::Result<()> {
         if self.opts.zpages != ZPages::Always {
-            return Ok(());
-        }
-        // Where the segment work has a thread of its own, the builds are
-        // its (`Maint::z_step`): this waits for every partition to have
-        // its form file or its reason, and the seams below are the inline
             // Nothing is forced, and a failure the store keeps, one the
             // writer has not heard yet too, is this call's answer as it is
             // `settle`'s.
             if self.lost.is_some() || self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                 return self.settle();
             }
+            return Ok(());
+        }
+        // Where the segment work has a thread of its own, the builds are
+        // its (`Maint::z_step`): this waits for every partition to have
+        // its form file or its reason, and the seams below are the inline
         // home's alone.
         if matches!(self.maint, MaintHome::Away(_)) {
             self.settle()?;

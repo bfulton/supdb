@@ -244,12 +244,7 @@ pub(super) fn in_order<J: Default + Send, T: Send>(
             turn.take(jobs, &f)
         };
         let helpers: Vec<_> = (1..threads)
-            .map_while(|_| {
-                std::thread::Builder::new()
-                    .name("supdb-open".into())
-                    .spawn_scoped(s, help)
-                    .ok()
-            })
+            .map_while(|_| thread_named("supdb-open").spawn_scoped(s, help).ok())
             .collect();
         let mut done = turn.take(jobs, &f);
         for h in helpers {

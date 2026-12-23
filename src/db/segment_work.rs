@@ -296,6 +296,14 @@ impl LifeJob {
     }
 }
 
+/// A thread of the store's to be made, under its name: `supdb-` and what it
+/// does, by which the door (`vault::counted`) and a test run that watches
+/// for panics (`src/db/tests/panics.rs`) know it for a store's.
+pub(super) fn thread_named(name: &str) -> std::thread::Builder {
+    debug_assert!(name.starts_with("supdb-"), "a store's thread named {name}");
+    std::thread::Builder::new().name(name.into())
+}
+
 impl Life {
     pub(super) fn new() -> std::sync::Arc<Life> {
         std::sync::Arc::new(Life {
@@ -1073,27 +1081,25 @@ impl SyncHelper {
     pub(super) fn spawn(mut dir: vault::HeldDir) -> std::io::Result<SyncHelper> {
         let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
         let (tx, done) = std::sync::mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("supdb-manifest".into())
-            .spawn(move || {
-                // Counted for as long as it holds a slot's sync, by the
-                // count its job brings: a sync handed over was still
-                // running here when a crash returned. Parked between
-                // jobs it holds nothing of the store's, and is counted by
-                // nothing: a crash does not drop the sender it parks on.
-                while let Ok((slot, fail, live)) = rx.recv() {
-                    let r = live.run(|| {
-                        if fail {
-                            Err(err("a test failed this manifest slot's fdatasync"))
-                        } else {
-                            slot.sync_data().and_then(|()| dir.sync())
-                        }
-                    });
-                    if tx.send(r).is_err() {
-                        break;
+        let thread = thread_named("supdb-manifest").spawn(move || {
+            // Counted for as long as it holds a slot's sync, by the
+            // count its job brings: a sync handed over was still
+            // running here when a crash returned. Parked between
+            // jobs it holds nothing of the store's, and is counted by
+            // nothing: a crash does not drop the sender it parks on.
+            while let Ok((slot, fail, live)) = rx.recv() {
+                let r = live.run(|| {
+                    if fail {
+                        Err(err("a test failed this manifest slot's fdatasync"))
+                    } else {
+                        slot.sync_data().and_then(|()| dir.sync())
                     }
+                });
+                if tx.send(r).is_err() {
+                    break;
                 }
-            })?;
+            }
+        })?;
         Ok(SyncHelper {
             jobs: Some(jobs),
             done,

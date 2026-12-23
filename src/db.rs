@@ -475,6 +475,10 @@ fn get_uvarint(buf: &[u8], p: &mut usize) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[path = "db/tests/panics.rs"]
+mod panics;
+
+#[cfg(test)]
 #[path = "db/tests/streaming_writes.rs"]
 mod streaming_writes;
 
@@ -556,16 +560,16 @@ mod quiet_litmus;
 mod lockfree;
 
 #[cfg(test)]
+#[path = "db/tests/owed_slot.rs"]
+mod owed_slot;
+
+#[cfg(test)]
 #[path = "db/tests/merge_runs.rs"]
 mod merge_runs;
 
 #[cfg(test)]
 #[path = "db/tests/trim_stride.rs"]
 mod trim_stride;
-#[cfg(test)]
-#[path = "db/tests/owed_slot.rs"]
-mod owed_slot;
-
 
 #[cfg(test)]
 #[path = "db/tests/sweep_gate.rs"]
