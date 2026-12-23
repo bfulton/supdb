@@ -88,11 +88,12 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
 
 /// The first rank of the piece `p` at or past `from` whose key is not below
 /// `bound`, or `end` where every key before it is, in a store under a cipher:
-/// a bounds walk's step over it (`OrdIndex::advance_below_to`). Past `end` it
-/// answers the stride the bound's heads begin in. The heads between are passed by the top
-/// level, which is in memory from the first seek on, so that a step reads a
-/// stride of them and the keys that tie however far it goes, with a rest
-/// before each key (`Reader::bounds_rest`).
+/// a bounds walk's step over it (`OrdIndex::advance_below_to`). Where the
+/// bound's heads begin in a stride past `end`, it answers that stride's
+/// first rank. The heads between are passed by the top level, which is in
+/// memory from the first seek on, so that a step reads a stride of them and
+/// the keys that tie however far it goes, with a rest before each key
+/// (`Reader::bounds_rest`).
 pub(super) fn advance_piece(p: &Seg, from: usize, end: usize, bound: &[u8], rd: &Reader) -> usize {
     let from = p.ord.stride_window(bound).map_or(from, |w| from.max(w.0));
     p.ord.advance_below_to(from, end, bound, |r| {
