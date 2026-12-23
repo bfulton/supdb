@@ -4,7 +4,8 @@ name: fuzz
 # of its switches (scripts/check.sh fuzz: scripts/fuzz.sh, which defines the
 # sets and is asked for them here, so that no list of them is kept twice).
 # After every merge to main (main.yml) and by hand. The gate's groups run
-# seeds 0..24 of the main sets on every change; this is where the seeds after them are run at all.
+# seeds 0..24 of the main sets on every change; this is where the seeds after
+# them are run at all.
 #
 # A run starts at its id times a million unless a person names the first
 # seed, so successive runs cover new seeds and a run's seeds are named by its
