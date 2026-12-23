@@ -634,6 +634,11 @@ pub(super) struct Shared {
     /// epoch it was replaced at, freed once no pin older than that epoch
     /// follows a word replaced in place (`Reader::reach`).
     pub(super) retired_forms: RetireList<RetiredForm>,
+    /// The bytes of the published forms the writer's table has replaced
+    /// with copies of its own and no publish has retired yet: what a pass
+    /// has made beside what stands, counted with the retired ones against
+    /// the bound on both (`Reader::held_forms_past`).
+    pub(super) forms_over: AtomicUsize,
     /// Snapshots a publish replaced, freed as the forms beside them are.
     /// Any handle may push here.
     pub(super) retired_snaps: RetireList<RetiredSnap>,
@@ -2305,7 +2310,7 @@ impl RetireList<Box<State>> {
 
 impl RetireList<RetiredForm> {
     /// The replaced forms' list, which counts their bytes for the writer to
-    /// hold them to (`Reader::retired_forms_past`).
+    /// hold them to (`Reader::held_forms_past`).
     pub(super) fn of_forms() -> RetireList<RetiredForm> {
         let mut l: RetireList<RetiredForm> = RetireList::new();
         // SAFETY: the list's own until it drops it.

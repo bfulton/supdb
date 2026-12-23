@@ -1400,3 +1400,82 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The bytes of forms allocated, each once: the writer's table's, the
+/// state's and the replaced ones that wait.
+fn forms_allocated(db: &Db) -> usize {
+    db.memory_census()
+        .iter()
+        .filter(|(k, _)| {
+            k.ends_with("_len")
+                && ["tab_", "tabshared_", "pub_", "retf_"]
+                    .iter()
+                    .any(|pre| k.starts_with(pre))
+        })
+        .map(|(_, v)| *v as usize)
+        .sum()
+}
+
+/// Under a cursor at rest a pass that files writes to every block copies
+/// no more of the forms the pin holds than a share of the cache's budget:
+/// past it a block is walked from its sources, by the writer and by every
+/// handle, until the pin goes.
+#[test]
+fn a_pass_beside_a_standing_cursor_copies_a_share_of_the_forms() {
+    let budget = 800 << 10;
+    let (dir, mut db) = published(
+        "snapshot-ends-pass",
+        Options {
+            scan_cache_bytes: budget,
+            ..inline()
+        },
+    );
+    let sh = db.shared.clone();
+    let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
+    // The forms copies of what the table holds, and published.
+    let filed = |db: &mut Db, round: u8| {
+        fill(db, round);
+        sees(db, round);
+        db.put(&5u32.to_be_bytes(), &[round; 100]);
+        db.commit().unwrap();
+    };
+    filed(&mut db, 2);
+    let before = forms_allocated(&db);
+    assert!(before > budget / 2, "premise: {before} bytes of forms");
+    let mut c = r.cursor(b"", usize::MAX);
+    assert!(c.next_value().unwrap().is_some());
+    let mut most = 0;
+    for round in 3..9 {
+        filed(&mut db, round);
+        most = most.max(forms_allocated(&db));
+        sees(&db, round);
+        most = most.max(forms_allocated(&db));
+        sees(&o, round);
+    }
+    // A copy may pass the share by its own block.
+    assert!(
+        most <= before + budget / 4 + (32 << 10),
+        "{before} bytes of forms before the cursor and {most} beside it"
+    );
+    let mut n = 1;
+    while let Some((_, v)) = c.next_value().unwrap() {
+        assert_eq!(v, [2; 100]);
+        n += 1;
+    }
+    assert_eq!(n, 4000);
+    drop(c);
+    assert_eq!(waits(&sh), [0; 5]);
+    // With the pin gone the writes are filed and published as before it.
+    filed(&mut db, 9);
+    let after = forms_allocated(&db);
+    assert!(after > before / 2, "filed again: {after} of {before}");
+    let published = {
+        let _op = db.op();
+        db.state().forms_bytes.load(AtomicOrdering::Relaxed)
+    };
+    assert!(published > before / 2, "published again: {published}");
+    sees(&o, 9);
+    drop((r, o));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

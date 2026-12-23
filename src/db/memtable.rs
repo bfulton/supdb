@@ -4168,6 +4168,17 @@ impl Readers {
         let _ = self.epoch.load(AtomicOrdering::SeqCst);
     }
 
+    /// Whether a caller's handle is pinned with no end, inside an operation
+    /// or with a cursor at rest: what is replaced now in what the state
+    /// holds would wait for it. Relaxed: what it is asked for frees nothing.
+    #[cold]
+    pub(super) fn a_caller_stands(&self) -> bool {
+        self.slots.iter().skip(ENGINE_SLOTS).any(|s| {
+            !matches!(s.epoch.load(AtomicOrdering::Relaxed), 0 | u64::MAX)
+                && s.upto.load(AtomicOrdering::Relaxed) == u64::MAX
+        })
+    }
+
     /// The epoch a state about to be loaded is to be pinned at
     /// (`move_up_at`): read before the load, so that whatever retires the
     /// state is tagged past it.

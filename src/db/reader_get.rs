@@ -1649,7 +1649,8 @@ impl Reader {
     /// cut and whether the record there is its key, in key order, each
     /// seek from the rank before it (`Options::rebase_recuts_sparse`).
     /// False where a key resolves outside the block, which the same
-    /// boundaries rule out and a form is dropped for all the same; the
+    /// boundaries rule out and a form is dropped for all the same, or where
+    /// a published one may not be copied (`copy_refused`); the
     /// form is this table's own afterwards, a published one copied first.
     pub(super) fn recut_sparse(
         &self,
@@ -1657,6 +1658,9 @@ impl Reader {
         b: usize,
         form: &mut std::sync::Arc<Cached>,
     ) -> bool {
+        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(self.fbytes(form)) {
+            return false;
+        }
         let Cached::Sparse(sb) = std::sync::Arc::make_mut(form) else {
             return false;
         };
