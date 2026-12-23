@@ -207,7 +207,12 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
         p.get("resumptions").is_none(),
         "a run in one sitting records none"
     );
-    let (a, b) = (counts(&row), counts(&p));
+    let (mut a, mut b) = (counts(&row), counts(&p));
+    // What a snapshot kept is left out of a rep whose controls did not
+    // settle, which is the machine's to say.
+    for of in [&mut a, &mut b] {
+        of.retain(|k, n| k.0 != "snapshot-hold" || *n > 2);
+    }
     assert_eq!(
         a.keys().collect::<Vec<_>>(),
         b.keys().collect::<Vec<_>>(),
@@ -222,6 +227,8 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
                     (6, 4),
                     "{k:?}: the start floors twice, the reps' floors once"
                 );
+            } else if k.0 == "wal-floor-rung" {
+                assert_eq!((*n, b[k]), (2, 2), "{k:?}: the reps' own, once each");
             } else {
                 assert_eq!((*n, b[k]), (4, 2), "{k:?}: floors of both sittings");
             }

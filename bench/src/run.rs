@@ -2709,7 +2709,7 @@ pub fn run(
                 false => {
                     let (page, held) = page_floor()?;
                     hold_floor(plan, &mut fresh, held);
-                    Some((page, rung_wal_floor(&root, plan, size, &payload)?))
+                    Some((page, rung_wal_floor(root, plan, size, &payload)?))
                 }
             };
             if let Some((page, wal)) = floors.filter(|_| rep > 0) {
@@ -3828,9 +3828,12 @@ fn dev_read_stat(path: &Path) -> Option<(u64, u64)> {
     Some((ios, ticks))
 }
 
-/// This thread's own device reads in bytes and major faults, or none where
-/// the kernel does not say.
-fn own_counts() -> Option<(u64, u64)> {
+/// A thread's own device reads in bytes and major faults, or none where the
+/// kernel does not say.
+type OwnCounts = Option<(u64, u64)>;
+
+/// This thread's (`OwnCounts`).
+fn own_counts() -> OwnCounts {
     let counts = (thread_read_bytes()?, majflt_self()?);
     #[cfg(test)]
     let counts = OWN_COUNTS.with(|c| (counts.0 + c.get().0, counts.1 + c.get().1));
@@ -3845,7 +3848,7 @@ thread_local! {
 }
 
 /// `own_counts` since `begun`, on the thread that took it.
-fn counts_since(begun: Option<(u64, u64)>) -> Option<(u64, u64)> {
+fn counts_since(begun: OwnCounts) -> OwnCounts {
     let (read, faults) = begun?;
     let (r, f) = own_counts()?;
     Some((r.saturating_sub(read), f.saturating_sub(faults)))
@@ -4475,42 +4478,40 @@ fn beside_rewrite_w<const N: usize>(
         let (stop, commits, km) = (stop.clone(), commits.clone(), km.clone());
         std::thread::Builder::new()
             .name("beside-reader".into())
-            .spawn(
-                move || -> Result<(Hist, u64, f64, Option<(u64, u64)>), String> {
-                    let mut r = opener()?;
-                    let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_READ_SEED);
-                    let mut kb = [0u8; N];
-                    let mut h = Hist::new();
-                    let (mut seen, mut n) = (0u64, 0u64);
-                    let own0 = own_counts();
-                    let t = Instant::now();
-                    // A read before the first look at the stop, so a rewrite
-                    // shorter than the reader's open still has one.
-                    loop {
-                        km.key_into(g.next(), &mut kb);
-                        let t0 = Instant::now();
-                        let c = commits.load(Ordering::Acquire);
-                        if c != seen {
-                            r.fresh()?;
-                            seen = c;
-                        }
-                        let got = r.get(&kb)?;
-                        h.record(t0.elapsed().as_nanos() as u64);
-                        if got != want {
-                            return Err(format!(
-                                "a read beside the rewrite handed back {got} bytes of a key \
-                             loaded with {want}"
-                            ));
-                        }
-                        n += 1;
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
+            .spawn(move || -> Result<(Hist, u64, f64, OwnCounts), String> {
+                let mut r = opener()?;
+                let mut g = KeyGen::new(KeyDist::Uniform, size, BESIDE_READ_SEED);
+                let mut kb = [0u8; N];
+                let mut h = Hist::new();
+                let (mut seen, mut n) = (0u64, 0u64);
+                let own0 = own_counts();
+                let t = Instant::now();
+                // A read before the first look at the stop, so a rewrite
+                // shorter than the reader's open still has one.
+                loop {
+                    km.key_into(g.next(), &mut kb);
+                    let t0 = Instant::now();
+                    let c = commits.load(Ordering::Acquire);
+                    if c != seen {
+                        r.fresh()?;
+                        seen = c;
                     }
-                    let secs = t.elapsed().as_secs_f64();
-                    Ok((h, n, secs, counts_since(own0)))
-                },
-            )
+                    let got = r.get(&kb)?;
+                    h.record(t0.elapsed().as_nanos() as u64);
+                    if got != want {
+                        return Err(format!(
+                            "a read beside the rewrite handed back {got} bytes of a key \
+                             loaded with {want}"
+                        ));
+                    }
+                    n += 1;
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                let secs = t.elapsed().as_secs_f64();
+                Ok((h, n, secs, counts_since(own0)))
+            })
             .map_err(|e| e.to_string())?
     };
     let updates = plan
