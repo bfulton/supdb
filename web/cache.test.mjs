@@ -982,7 +982,7 @@ for (const how of ["short", "offline", "refused", "full"]) {
   const st = new Storage();
   mount(st);
   globalThis.fetch = async () => new Response(o.bytes(0, o.len));
-  st.short = "day";
+  st.short = "day.object";
   const e = await rejects(fetchIntoOpfs("https://h/day", "day"), "Error");
   assert.match(e.message, /made 2500 of them/);
   const h = await fetchIntoOpfs("https://h/day", "day");

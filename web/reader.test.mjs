@@ -215,7 +215,7 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
         getDirectory: async () => ({
           getFileHandle: async (name) => ({
             createSyncAccessHandle: async () => {
-              assert.match(name, /^[^/]+$/, "a name OPFS refuses");
+              assert.match(name, /^(?!\.\.?$)[^/]+$/, "a name OPFS refuses");
               if (locked.has(name)) throw new Error(`${name} is open`);
               locked.add(name);
               const now = () => files.get(name) ?? new Uint8Array(0);
@@ -320,6 +320,17 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
     assert.equal((await closing).ok, true);
     assert.equal(locked.size, 0, `${source}: a close passed by an open left ${[...locked]}`);
   }
+
+  // Any string names a file of its own, none of them a cache's.
+  files.clear();
+  const names = ["", ".", "..", "a", "a.object", "a.pages", "a.meta", "a/b", "a%2Fb"];
+  for (const name of names) {
+    const r = await ask("open", { wasmUrl: "wasm", indexUrl: "object", source: "opfs", name });
+    assert.equal(r.ok?.keys, memory.keys, `${name}: ${r.error}`);
+    assert.equal((await ask("close")).ok, true);
+  }
+  assert.equal(files.size, names.length);
+  assert.deepEqual([...files.keys()].filter((f) => /\.(pages|meta)$/.test(f)), []);
 }
 
 console.log("reader: ok");
