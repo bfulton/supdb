@@ -599,7 +599,9 @@ def self_test():
         assert code == 1 and "SLOWER supdb:scan:10000 scan entries_per_s -10.0% of -5.0% declared" in said, said
         assert "supdb:scan:10000\tscan entries_per_s\t-5.3%\tWHY" in said, said
         code, said = go(a, slow, "supdb:scan:10000", declared=off("*", "-5.0%") + off("*", "-5.3%"))
-        assert code == 0 and said.count("why: -10.0% at the most, over 1 rates") == 2, said
+        # By the line, since on GitHub each is said again as an annotation.
+        lines = re.findall(r"^perf: declared .* why: -10\.0% at the most, over 1 rates$", said, re.M)
+        assert code == 0 and len(lines) == 2, said
         code, said = go(a, b, declared=off("77", "-5.0%"))
         assert code == 2 and "names no test" in said, said
         clock = [0.0]

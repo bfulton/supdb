@@ -7594,7 +7594,7 @@ fn threaded_mix_in<const N: usize, const CUT: bool>(
                     let before = counting.then(thread_usage);
                     let mut w = opened?;
                     let (mut reads, mut bytes) = (0u64, 0u64);
-                    let deadline = crate::cut::Deadline::from(start);
+                    let deadline = crate::cut::Deadline::of(start, share);
                     let mut tick = crate::cut::CHECK_EVERY;
                     let mut cut_at: Option<u64> = None;
                     // Its share and on to the minimum from its own release
@@ -7634,8 +7634,9 @@ fn threaded_mix_in<const N: usize, const CUT: bool>(
                                 tick -= 1;
                                 if tick == 0 {
                                     tick = crate::cut::CHECK_EVERY;
-                                    if deadline.passed() {
-                                        cut_at = Some(from + j + 1);
+                                    let done = from + j + 1;
+                                    if deadline.cuts(done) {
+                                        cut_at = Some(done);
                                         return Ok(());
                                     }
                                 }
@@ -8119,7 +8120,7 @@ fn ycsb_in<const N: usize, const CUT: bool>(
     let first_insert = *inserted;
     let mut again = 0u64;
     let t = Instant::now();
-    let deadline = crate::cut::Deadline::from(t);
+    let deadline = crate::cut::Deadline::of(t, ops);
     let mut tick = crate::cut::CHECK_EVERY;
     let mut cut_at: Option<u64> = None;
     let made = stretch(t, ops, min, |from, more| {
@@ -8193,7 +8194,7 @@ fn ycsb_in<const N: usize, const CUT: bool>(
                 tick -= 1;
                 if tick == 0 {
                     tick = crate::cut::CHECK_EVERY;
-                    if deadline.passed() {
+                    if deadline.cuts(i + 1) {
                         cut_at = Some(i + 1);
                         return Ok(());
                     }
