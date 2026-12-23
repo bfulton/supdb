@@ -1927,7 +1927,7 @@ impl Maint {
             }
             let ask = out_of_core(&self.opts, self.shared.zgate.load()).then_some(&*self.shared);
             let by_heads = (self.opts.bounds_by_heads, &self.shared.asks);
-            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds)?;
+            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds, &self.r)?;
         }
         Ok(())
     }

@@ -1572,6 +1572,94 @@ fn a_scan_into_wider_records_keeps_the_cache_to_its_budget() {
     }
 }
 
+/// The first short scan of a partition makes the block cache's table over it,
+/// whose bounds are a key of the partition for each of its blocks and the
+/// keys of whatever stands above it that tie: the scan holds its budget's
+/// bytes through that too, whether pieces or the unsealed keys stand above.
+#[test]
+fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
+    let _quiet = one_at_a_time();
+    let cache: u64 = 4 << 20;
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        seal_bytes: 256 << 20,
+        partition_bytes: Some(256 << 20),
+        l0_trigger: 100,
+        // Unsealed keys the block cache serves, which it does no shared
+        // table's.
+        share_on_write: false,
+        ..small()
+    };
+    const KEYS: u32 = 400_000;
+    let key = |i: u32| format!("{i:07}{:.>100}", "").into_bytes();
+    let mut past = Vec::new();
+    for over in ["pieces", "unsealed"] {
+        for by in ["scan", "cursor", "handle"] {
+            let dir = common::scratch_name("table-in-budget");
+            let mut db = Db::create(&dir, o.clone()).unwrap();
+            for i in 0..KEYS {
+                db.put(&key(i), &noise(i, 200));
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+            // Opened again, so that no table stands before the scan.
+            drop(db);
+            let mut db = Db::open(&dir, o.clone()).unwrap();
+            for i in 0..KEYS {
+                db.put(&key(i), &[1; 8]);
+                if i % 100_000 == 99_999 && over == "pieces" {
+                    db.commit().unwrap();
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                }
+            }
+            db.commit().unwrap();
+            assert_eq!(
+                (db.levels().1 > 0, db.unsealed_keys() > 0),
+                (over == "pieces", over == "unsealed"),
+                "the premise: where the second values are"
+            );
+            let built = db.blocks_built();
+            db.restart_cipher_peak();
+            let from = key(KEYS / 2);
+            let mut got = Vec::new();
+            let mut see = |k: &[u8], v: &[u8]| {
+                if v.len() == 8 {
+                    got.push(k.to_vec());
+                }
+            };
+            match by {
+                "scan" => {
+                    db.scan(&from, 15, kv(&mut see)).unwrap();
+                }
+                "cursor" => {
+                    let mut c = db.cursor(&from, 15);
+                    while let Some((k, v)) = c.next_value().unwrap() {
+                        see(k, v);
+                    }
+                }
+                _ => {
+                    let r = db.reader().unwrap();
+                    r.scan(&from, 15, kv(&mut see)).unwrap();
+                }
+            }
+            assert!(
+                db.blocks_built() != built,
+                "the premise: {over} {by}: a block was built"
+            );
+            let want: Vec<_> = (KEYS / 2..KEYS / 2 + 15).map(key).collect();
+            assert!(got == want, "{over} {by}");
+            let peak = db.cipher_counts().unwrap().cache.peak;
+            if peak >= 16 << 20 {
+                past.push(format!("{over} {by}: {peak} bytes"));
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    assert!(past.is_empty(), "past a budget of {cache}: {past:?}");
+}
+
 /// A read in a child the process forked is refused, and leaves what the
 /// parent reads as it was: the two share the memory the plaintext is in.
 #[test]

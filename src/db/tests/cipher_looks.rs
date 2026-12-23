@@ -1326,7 +1326,8 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
 /// would let the cache give their page back. A rest is the slot's
 /// `page` moved to the epoch as it stands (`Readers::page_pin`), which
 /// is what the cache's evictor reads; the epoch is moved between the
-/// pin and each look so that a rest shows.
+/// pin and each look so that a rest shows. A bounds walk's rest is held
+/// to the same.
 #[test]
 fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     let dir = std::env::temp_dir().join(format!(
@@ -1343,9 +1344,14 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     assert_eq!(h.looks, LOOKS_READER_RESTS);
     assert_eq!(h.fs().abandoned.get(), REST_HERE);
     let readers = &db.shared.readers;
-    for (r, slot, who) in [
-        (&h, h.slot.unwrap(), "a handle"),
-        (&db.r, db.r.pin_slot.unwrap(), "the writer in a read"),
+    let look = |r: &Reader| assert!(!r.abandon_asked(), "a look gives nothing up");
+    let bound = |r: &Reader| r.bounds_rest();
+    let (own, theirs) = (db.r.pin_slot.unwrap(), h.slot.unwrap());
+    for (r, slot, who, rest) in [
+        (&h, theirs, "a handle", &look as &dyn Fn(&Reader)),
+        (&db.r, own, "the writer in a read", &look),
+        (&h, theirs, "a handle's bounds", &bound),
+        (&db.r, own, "the writer's bounds in a read", &bound),
     ] {
         let page = || readers.slots[slot].page.load(AtomicOrdering::SeqCst);
         let outer = r.entered();
@@ -1353,17 +1359,125 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
         assert!(page() < epoch, "{who}: nothing has rested yet");
         {
             let inner = r.entered();
-            assert!(!r.abandon_asked(), "{who}: a look gives nothing up");
+            rest(r);
             assert!(page() < epoch, "{who}: a look inside a nested read rested");
             drop(inner);
         }
-        assert!(!r.abandon_asked());
+        rest(r);
         assert_eq!(page(), epoch, "{who}: a look in the outermost read rests");
         drop(outer);
     }
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The walk of a table's bounds holds a rest's worth of the store and no
+/// more, whatever it passes, under the pin of the writer's operation as a
+/// landing makes it: the keys of the partition at its blocks' starts, the
+/// keys of a piece that tie with one, and of the heads between two starts a
+/// stride. What it answers is where each block's first key falls in the piece.
+#[test]
+fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
+    const KEYS: u32 = 400_000;
+    // Every key told from its neighbours by its head, and a run of keys as
+    // long as an eighth of the store sharing one, with keys of two lengths,
+    // so that each that ties is read.
+    type KeyOf = fn(u32) -> Vec<u8>;
+    let shapes: [(&str, KeyOf); 2] = [
+        ("apart", |i| format!("{i:07}{:.>100}", "").into_bytes()),
+        ("tied", |i| {
+            let pad = 90 + i as usize % 2;
+            format!("{}{:->10}{i:07}{:.>pad$}", i / 50_000, "", "").into_bytes()
+        }),
+    ];
+    for (what, key) in shapes {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-bounds-{what}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let o = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(7).cache_bytes(4 << 20)),
+            seal_bytes: 256 << 20,
+            partition_bytes: Some(256 << 20),
+            l0_trigger: 100,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, o.clone()).unwrap();
+        for i in 0..KEYS {
+            db.put(&key(i), &[7; 100]);
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        for i in (0..KEYS).step_by(2) {
+            db.put(&key(i), b"again");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        drop(db);
+        let db = Db::open(&dir, o).unwrap();
+        let _op = db.op();
+        let segs = db.segs();
+        assert_eq!(
+            segs.iter().map(|s| s.level > 0).collect::<Vec<_>>(),
+            [true, false],
+            "{what}: premise: a piece over a partition"
+        );
+        let (seg, p) = (&segs[0], &segs[1]);
+        let pager = db.shared.pager.as_ref().unwrap();
+        let _ = db.r.build_rest();
+        let before = pager.held();
+        let last = key(KEYS - 2);
+        assert_eq!(
+            advance_piece(p, 0, &last, &db.r),
+            p.blob.keys() - 1,
+            "{what}"
+        );
+        if what == "apart" {
+            let took = pager.held().saturating_sub(before);
+            assert!(took < 1 << 20, "a step over every key read {took} bytes");
+        }
+        pager.restart_peak();
+        let walks = AtomicU64::new(0);
+        bound_pieces_of(segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
+        assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "{what}");
+        let at = p.bounds.get(seg.blob.id()).unwrap();
+        for (b, &i) in at.iter().enumerate().skip(1).take(seg.blocks() - 1) {
+            let first = (b * CACHE_BLOCK).div_ceil(2);
+            assert_eq!(i as usize, first, "{what}: block {b}");
+        }
+        let peak = pager.counts().peak;
+        assert!(peak < 16 << 20, "{what}: the walk held {peak} bytes");
+        drop(_op);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The bounds a scan walks for a build rest, so the scan's cursor over the
+/// partition is put down first, in a store under a cipher, and stays where it
+/// stands once they are walked.
+#[test]
+fn a_scans_cursor_is_put_down_before_the_bounds_its_build_walks() {
+    let mut db = store_of_keys("put-down", 5_000);
+    db.put(&rest_key(9), b"over");
+    db.commit().unwrap();
+    db.scan(&rest_key(0), 1, |_, _| {}).unwrap();
+    let _op = db.op();
+    let seg = &db.segs()[0];
+    let keys = db.r.fs().scan_keys.borrow();
+    let unsealed = &keys.as_ref().expect("the scan's snapshot").1;
+    let table = db.r.make_table(seg, &[], unsealed).unwrap();
+    let mut pr = PartReader::new(&db.r, seg);
+    pr.at = 7;
+    db.r.snap_ahead(&mut pr, &table, seg, unsealed).unwrap();
+    assert_eq!(pr.at, usize::MAX, "put down");
+    assert!(table.snap_at.get().is_some(), "and the bounds walked");
+    pr.at = 7;
+    db.r.snap_ahead(&mut pr, &table, seg, unsealed).unwrap();
+    assert_eq!(pr.at, 7, "nothing walked, and it stands");
 }
 
 /// A settled store of `n` keys under a cipher.

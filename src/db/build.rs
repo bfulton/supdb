@@ -86,17 +86,37 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
     }
 }
 
+/// The first rank of the piece `p` at or past `from` whose key is not below
+/// `bound`: a bounds walk's step over it (`OrdIndex::advance_below`). In a
+/// store under a cipher the heads between are passed by the top level, which
+/// is in memory, so that a step reads a stride of them and the keys that tie
+/// however far it goes, with a rest before each key (`Reader::bounds_rest`).
+#[inline(always)]
+pub(super) fn advance_piece(p: &Seg, from: usize, bound: &[u8], rd: &Reader) -> usize {
+    let from = match &rd.shared.pager {
+        Some(_) => p.ord.stride_window(bound).map_or(from, |w| from.max(w.0)),
+        None => from,
+    };
+    p.ord.advance_below(from, bound, |r| {
+        rd.bounds_rest();
+        p.raw().key_at(r)
+    })
+}
+
 /// The bounds of every level-0 piece in `segs` against every partition
 /// whose range it meets, where the piece has none against that partition
 /// yet: the same walk `BuildCtx::table_bounds` makes when a table is made,
 /// and the same cache. With `ask`, out of core, each walk's heads are
 /// asked for first (`ask_bounds_heads`); `by_heads` is the walk's
-/// (`block_bounds_of`), and `walks` counts the walks made.
+/// (`block_bounds_of`), and `walks` counts the walks made. `rd` is the
+/// handle whose pin the walks read under, which rests as they go
+/// (`Reader::bounds_rest`).
 pub(super) fn bound_pieces_of(
     segs: &[std::sync::Arc<Seg>],
     ask: Option<&Shared>,
     by_heads: (bool, &AskCounts),
     walks: &AtomicU64,
+    rd: &Reader,
 ) -> Result<()> {
     for seg in segs.iter().filter(|s| s.level > 0) {
         let nblocks = seg.blocks();
@@ -129,8 +149,11 @@ pub(super) fn bound_pieces_of(
                 p.blob.keys(),
                 by_heads,
                 |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
-                |r, out| raw_key_into(seg, r, out),
+                |i, bound| advance_piece(p, i, bound, rd),
+                |r, out| {
+                    rd.bounds_rest();
+                    raw_key_into(seg, r, out)
+                },
             )?;
             p.bounds.put(against, std::sync::Arc::new(at));
         }
@@ -237,8 +260,11 @@ impl<'s> BuildCtx<'s> {
                         p.blob.keys(),
                         self.rd.bounds_by_heads(),
                         |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                        |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
-                        |r, out| self.rd.cache_key_at(seg, r, out),
+                        |i, bound| advance_piece(p, i, bound, self.rd),
+                        |r, out| {
+                            self.rd.bounds_rest();
+                            self.rd.cache_key_at(seg, r, out)
+                        },
                     )?);
                     p.bounds.put(against, at.clone());
                     at
@@ -280,7 +306,9 @@ impl<'s> BuildCtx<'s> {
         }
     }
     /// PROTOTYPE: where the snapshot's keys fall against the partition's
-    /// block boundaries.
+    /// block boundaries. A rest as it goes (`Reader::bounds_rest`): a caller
+    /// with a cursor over the partition puts it down first
+    /// (`Reader::snap_ahead`).
     pub(super) fn snap_bounds(
         rd: &Reader,
         seg: &Seg,
@@ -298,7 +326,10 @@ impl<'s> BuildCtx<'s> {
             rd.bounds_by_heads(),
             |k| unsealed.seek(k),
             |i, bound| unsealed.advance_below(i, bound),
-            |r, out| rd.cache_key_at(seg, r, out),
+            |r, out| {
+                rd.bounds_rest();
+                rd.cache_key_at(seg, r, out)
+            },
         )?;
         let cuts = (0..unsealed.len())
             .map(|_| AtomicU32::new(u32::MAX))

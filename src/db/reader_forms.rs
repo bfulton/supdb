@@ -652,6 +652,32 @@ impl Reader {
         }
     }
 
+    /// A rest before a key a bounds walk reads (`block_bounds_of`), in a
+    /// store under a cipher. The walk reads a key a block of the partition,
+    /// and any number of a source's, and is done with each before the next:
+    /// under one hold it held a table's making whole, the store's keys over
+    /// a partition. Its callers hold nothing lent across it.
+    #[inline]
+    pub(super) fn bounds_rest(&self) {
+        if self.shared.pager.is_some() {
+            self.bounds_rest_paged();
+        }
+    }
+
+    /// `bounds_rest` in a store under a cipher: a builder's rest for the
+    /// upkeep thread's pass and the writer's operation, a caller's read's
+    /// for a handle's outermost, and none inside a read's callback, which
+    /// is lent what that read is.
+    #[cold]
+    #[inline(never)]
+    fn bounds_rest_paged(&self) {
+        if self.understudy || self.depth_plain() >= WRITER_OP {
+            let _ = self.build_rest();
+        } else if self.depth_plain() == 1 && self.slot.or(self.pin_slot).is_some() {
+            self.read_rest();
+        }
+    }
+
     /// A caller's read rested, at a point where it holds nothing it was
     /// lent: `slot` holds from here (`Readers::page_pin`), and where the
     /// read has taken the cache well past its budget it waits for it
@@ -5040,6 +5066,25 @@ impl Reader {
             keyseq: seg.keyseq,
             _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
         })
+    }
+
+    /// The snapshot's bounds walked for `table` where it has none and the
+    /// store is under a cipher, ahead of the build that would walk them: the
+    /// walk rests (`bounds_rest`), so the scan's cursor over the partition,
+    /// `pr`, is put down across it and placed afresh by its next run.
+    #[inline]
+    pub(super) fn snap_ahead(
+        &self,
+        pr: &mut PartReader<'_>,
+        table: &BlockTable,
+        seg: &Seg,
+        unsealed: &Snapshot,
+    ) -> Result<()> {
+        if self.shared.pager.is_some() && table.snap_at.get().is_none() {
+            pr.close();
+            table.snap_at(self, seg, unsealed)?;
+        }
+        Ok(())
     }
 
     /// A block with no form in this handle's table built and filed into it,
