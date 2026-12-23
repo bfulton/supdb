@@ -118,10 +118,6 @@ pub(super) struct HelperRow {
     pub(super) crcs: Vec<u32>,
 }
 
-/// The most a writer's piece may be (`SegmentOptions::write_piece`): each
-/// file being written holds a buffer of a piece.
-pub(super) const WRITE_PIECE_MOST: usize = 64 << 20;
-
 impl AlignedWriter {
     pub(super) fn new(
         file: vault::File,
@@ -130,7 +126,9 @@ impl AlignedWriter {
         maps: blocks::PieceMaps,
     ) -> Result<AlignedWriter> {
         let forks = forked::forks()?;
-        let piece = piece.clamp(4096, WRITE_PIECE_MOST);
+        // A store's is checked where it opens; a writer made alone has its
+        // options from its caller unasked.
+        let piece = piece.clamp(4096, bounds::WRITE_PIECE_MOST);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
         // own writes to the device where the writer would have after each
@@ -4567,11 +4565,8 @@ impl std::fmt::Debug for JobBuffers {
 
 /// How a segment file is written.
 ///
-/// Three settings, which is what is left of a struct that once carried
-/// twenty-four: the rest described a writer that no longer exists -- its
-/// buffer, its shards, its redo log, its freelist, its checkpoint policy --
-/// and nothing read them. `Options::segment` carries one of these to the
-/// writer for every piece the engine seals or merges.
+/// `Options::segment` carries one of these to the writer for every piece the
+/// engine seals or merges.
 ///
 /// Compression is deliberately not here. It is a property of one file rather
 /// than of the engine's configuration, so `SegmentWriter::set_compress` takes
@@ -4581,7 +4576,9 @@ impl std::fmt::Debug for JobBuffers {
 #[derive(Clone, Debug)]
 pub struct SegmentOptions {
     /// Target size of a compression block. Bigger compresses better and costs
-    /// more to decompress on a point read; this is the size/read dial.
+    /// more to decompress on a point read; this is the size/read dial. From
+    /// zero, which gives each key's run of values a block of its own, to a
+    /// gibibyte; an open refuses more.
     pub block_size: usize,
     /// Compute and verify block checksums.
     ///
@@ -4623,8 +4620,8 @@ pub struct SegmentOptions {
     /// 2 MB folio takes a whole free 2 MB block, which a guest whose
     /// balloon reports free memory has handed back to its host, and the
     /// write pays the host's fault for every page of it. `supdb-pmd` and
-    /// `supdb-ingestpmd` price 2 MB. Taken as 4 KiB where it is less, and
-    /// as 64 MiB where it is more.
+    /// `supdb-ingestpmd` price 2 MB. From 4 KiB to 64 MiB; an open refuses
+    /// any other.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the
