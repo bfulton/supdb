@@ -823,7 +823,8 @@ fn a_dropped_batchs_keys_are_counted_among_no_unsealed_keys() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A table a refused block kept from being made again is counted as none.
+/// A table a refused block kept from being made again is counted as none, and
+/// its batch as one dropped.
 #[test]
 fn a_table_refused_is_not_counted_as_made_again() {
     let (dir, mut db) = hashed("refused", 1, 1);
@@ -831,10 +832,11 @@ fn a_table_refused_is_not_counted_as_made_again() {
         db.append(format!("new-{i}").as_bytes(), &[b'x'; 100]);
     }
     db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
-    assert!(db.rollback().is_err(), "premise: the block refused");
+    db.rollback().unwrap();
+    assert_eq!(db.blocks_refused(), 1, "premise");
     db.refuse_blocks(BlockSite::Any, 0, 0);
     let w = db.seal_waits();
-    assert_eq!((w.tables_remade, w.batches_dropped), (0, 0));
+    assert_eq!((w.tables_remade, w.batches_dropped), (0, 1));
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
