@@ -436,12 +436,38 @@ fn a_turn_hears_the_helper_and_starts_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The page at 96 KiB of the file `w` is writing zeroed where `lost`, once
+/// its piece is hashed: what a writeback that failed leaves when the page
+/// is dropped.
+fn lose_a_page(w: &PieceWriter, path: &Path, lost: bool, what: &str) {
+    use std::os::unix::fs::FileExt;
+    let at = 96 << 10;
+    assert!(
+        w.0.out.file_written() > 2 * at,
+        "{what}: premise: the records are on the file"
+    );
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Some(h) = &w.0.out.helper {
+        if h.shared.hashed_to.load(AtomicOrdering::Acquire) > 2 * at {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "{what}: premise: the helper hashed the page"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if lost {
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.write_all_at(&[0; 4096], at).unwrap();
+    }
+}
+
 /// The records a turn reads back are held to what was hashed as they were
 /// written, by the writer or by its helper: a page of them that the file
 /// lost since is refused, and not hashed anew as it is.
 #[test]
 fn a_turn_refuses_records_the_file_no_longer_holds() {
-    use std::os::unix::fs::FileExt;
     let dir = fresh("held-part-lost");
     let rows = rows(6000, |i| vec![if i < 4000 { 100 } else { 1000 }]);
     for (ahead, lost) in [(0, false), (0, true), (32 << 10, false), (32 << 10, true)] {
@@ -453,27 +479,8 @@ fn a_turn_refuses_records_the_file_no_longer_holds() {
         };
         let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
         write(&mut w, &rows[..4000].to_vec()).unwrap();
-        let at = 96 << 10;
-        assert!(
-            w.0.turns == 0 && w.0.out.file_written() > 2 * at,
-            "{what}: premise: the records are on the file"
-        );
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while let Some(h) = &w.0.out.helper {
-            if h.shared.hashed_to.load(AtomicOrdering::Acquire) > 2 * at {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < end,
-                "{what}: premise: the helper hashed the page"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        if lost {
-            // What a writeback that failed leaves once the page is dropped.
-            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            f.write_all_at(&[0; 4096], at).unwrap();
-        }
+        assert_eq!(w.0.turns, 0, "{what}: premise: no turn yet");
+        lose_a_page(&w, &path, lost, &what);
         let mut turned = Ok(());
         for r in rows[4000..].chunks(1) {
             turned = write(&mut w, &r.to_vec());
@@ -485,6 +492,33 @@ fn a_turn_refuses_records_the_file_no_longer_holds() {
         assert_eq!(turned.is_err(), lost, "{what}: {turned:?}");
         if lost {
             assert!(w.finish().is_err(), "{what}: the file finished");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A finish that finds a piece of its records lost since it was hashed
+/// answers an error where the build reads the pieces back, and asserts
+/// nothing: a device that loses a page is no fault of the writer's.
+#[cfg(debug_assertions)]
+#[test]
+fn a_finish_refuses_a_piece_the_file_no_longer_holds() {
+    let dir = fresh("held-part-finish");
+    let rows = rows(4000, |_| vec![100]);
+    for (ahead, lost) in [(0, false), (0, true), (32 << 10, false), (32 << 10, true)] {
+        let what = format!("a sync ahead of {ahead}, a page lost: {lost}");
+        let path = dir.join("seg.sup");
+        let o = SegmentOptions {
+            sync_ahead: ahead,
+            ..small()
+        };
+        let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
+        write(&mut w, &rows).unwrap();
+        lose_a_page(&w, &path, lost, &what);
+        let ended = w.finish();
+        assert_eq!(ended.is_err(), lost, "{what}: {:?}", ended.err());
+        if let Err(e) = ended {
+            assert!(e.to_string().contains("no longer holds"), "{what}: {e}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

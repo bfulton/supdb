@@ -149,13 +149,14 @@ supdb::db::zlz4::
 # and the bound holds three. The loads and `land`, where it does not wait,
 # hold it at their slacks.
 ~merge: supdb::db::Db::land_seal 1.3
-# The seal's wait in `land` lasts as long as the seal's thread takes, so its
-# turns, and the park and the clock of each, follow the box and are held to
-# nothing: a listing has a function's instructions and not its calls, so what
-# a turn costs is not held either. What stands around the wait is.
-@land: std::thread::functions::park_timeout
-@land: std::sys::pal::unix::time::Timespec::now
-@land: supdb::db::Maint::seal_phase_wait
+# The seal's wait in `land` and `land_many` lasts as long as the seal's thread
+# takes, so its turns, and the park and the clock of each, follow the box and
+# are held to nothing: a listing has a function's instructions and not its
+# calls, so what a turn costs is not held either. What stands around the wait
+# is.
+@land,land_many: std::thread::functions::park_timeout
+@land,land_many: std::sys::pal::unix::time::Timespec::now
+@land,land_many: supdb::db::Maint::seal_phase_wait
 # A landing's readable step as a call or not: which of the run's landings
 # reaches `land_front_readable_as` as a step of its own is the seal's thread
 # against the segment work's loop. 159 instructions a landing, and 46 in
@@ -349,8 +350,6 @@ scan_at_probe::scans
 # flushed in small batches keeps few, and its plan's for pieces whose deletes
 # make their range due.
 +land: supdb::db::Maint::join_ranges 0.0119
-+land: supdb::db::Maint::start_compact 0.0007
-+land: supdb::db::Reader::merge_due_in 0.0045
 # A merge's start, two in the run: its options and its three boxes, which the
 # compiler leaves out of line of it.
 +land: supdb::db::Maint::merge_opts 0.0016
@@ -365,6 +364,36 @@ scan_at_probe::scans
 # A key's values asked against an extent's count ahead of its bytes, so that a
 # key of 2^30 values or more is cut into several extents and not refused.
 +merge: supdb::db::SegmentWriter::end_with 4.09
+# A landing's questions of every segment about every partition, but one
+# (`bound_pieces_of`) each a search (`part_at`, `fences_met`, `Among`, the sorted
+# names of `retire_segs`) where it was a walk: the searches and the sorts gain what the walks around them lose
+# many times over once the partitions are many (land_many, a seventh of what it
+# was), and the landing over few of them is no dearer (land).
++land: alloc::vec::Vec::retain::{closure#0} (over the engine) 0.0019
++land: core::iter::adapters::cloned::Cloned::next (over the engine) 0.01
++land: core::slice::sort::shared::smallsort::insertion_sort_shift_left 0.005
++land: supdb::db::Among::of 0.005
++land: supdb::db::Maint::maybe_compact_at 0.004
++land: supdb::db::Maint::promote_ranges 0.0029
++land: supdb::db::Maint::retire_segs 0.014
++land: supdb::db::Maint::start_compact 0.0078
++land: supdb::db::Reader::merge_due_in 0.0064
++land: supdb::db::State::aligned_run 0.004
++land: supdb::db::State::carry_published 0.0019
++land: supdb::db::fences_met 0.0092
++land: supdb::db::part_at 0.025
++land_many: core::slice::sort::shared::pivot::median3_rec 1.4
++land_many: core::slice::sort::shared::smallsort::bidirectional_merge 11.0
++land_many: core::slice::sort::shared::smallsort::sort4_stable 3.8
++land_many: core::slice::sort::shared::smallsort::sort8_stable 0.49
++land_many: core::slice::sort::unstable::ipnsort 1.0
++land_many: core::slice::sort::unstable::quicksort::quicksort 26.0
++land_many: supdb::db::Among::of 0.58
++land_many: supdb::db::Maint::retire_segs 27.0
++land_many: supdb::db::State::aligned_run 21.0
++land_many: supdb::db::fences_met 110.0
++land_many: supdb::db::part_at 170.0
++merge: supdb::db::part_at 0.013
 # A landing's walk of a segment lent by the piece asks for each record by the
 # record's own length, so that one longer than any window reads whole, and
 # answers a rank whose record does not read as damage and not as a key with no

@@ -121,10 +121,6 @@ pub(super) struct HelperRow {
     pub(super) crcs: Vec<u32>,
 }
 
-/// The most a writer's piece may be (`SegmentOptions::write_piece`): each
-/// file being written holds a buffer of a piece.
-pub(super) const WRITE_PIECE_MOST: usize = 64 << 20;
-
 impl AlignedWriter {
     pub(super) fn new(
         file: vault::File,
@@ -133,7 +129,9 @@ impl AlignedWriter {
         maps: blocks::PieceMaps,
     ) -> Result<AlignedWriter> {
         let forks = forked::forks()?;
-        let piece = piece.clamp(4096, WRITE_PIECE_MOST);
+        // A store's is checked where it opens; a writer made alone has its
+        // options from its caller unasked.
+        let piece = piece.clamp(4096, bounds::WRITE_PIECE_MOST);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
         // own writes to the device where the writer would have after each
@@ -739,12 +737,13 @@ impl AlignedWriter {
 
     /// The output taken back to `at`, where the next byte is written:
     /// the bytes from `at` that were still in the buffer, where the file
-    /// ended, and the section's pieces hashed so far. What the file holds from `at` to there stays readable
-    /// until a write reaches it (`SegmentWriter::hold_records`). The section
-    /// started is forgotten, and the helper is joined, its failure the
-    /// answer; one is started again where the file calls for it
-    /// (`landed`), as it does at once where there was one, more bytes
-    /// taking the place of those taken back.
+    /// ended, and the section's pieces hashed so far. What the file holds
+    /// from `at` to there stays readable until a write reaches it
+    /// (`SegmentWriter::hold_records`). The section started is forgotten,
+    /// and the helper is joined, its failure the answer; one is started
+    /// again where the file calls for it (`landed`), as it does at once
+    /// where there was one, more bytes taking the place of those taken
+    /// back.
     pub(super) fn take_back(
         &mut self,
         at: u64,
@@ -1934,6 +1933,10 @@ pub struct SegmentWriter {
     /// large.
     pub(super) buffers_mapped: blocks::Maps,
 }
+
+/// What a writer says of a piece that its file reads back otherwise than
+/// it was hashed.
+const LOST_PIECE: &str = "segment writer: the file no longer holds the records written to it";
 
 /// What a writer that bounds what it holds (`Holds::Smaller`) lets
 /// stand before it asks which of the two to hold, in blocks of its block
@@ -3424,9 +3427,7 @@ impl SegmentWriter {
                 };
                 let was = self.held_recs.get(a as usize..(a + piece) as usize);
                 if was.is_none_or(|b| crc32(b) != *crc) {
-                    return Err(err(
-                        "segment writer: the file no longer holds the records written to it",
-                    ));
+                    return Err(err(LOST_PIECE));
                 }
             }
         }
@@ -4076,7 +4077,14 @@ impl SegmentWriter {
             });
             let crc = match hashed {
                 Some(c) => {
-                    debug_assert_eq!(c, read_back(at, end)?, "the helper's piece is the file's");
+                    // A file that lost a page since its piece was hashed
+                    // reads otherwise with nothing of the writer's wrong:
+                    // refused, and asserted of nothing. A build without the
+                    // checks reads nothing back, and its row, the sums of
+                    // what was written, says so to the first open.
+                    if cfg!(debug_assertions) && c != read_back(at, end)? {
+                        return Err(err(LOST_PIECE));
+                    }
                     c
                 }
                 None => read_back(at, end)?,
@@ -4704,11 +4712,8 @@ impl std::fmt::Debug for JobBuffers {
 
 /// How a segment file is written.
 ///
-/// Three settings, which is what is left of a struct that once carried
-/// twenty-four: the rest described a writer that no longer exists -- its
-/// buffer, its shards, its redo log, its freelist, its checkpoint policy --
-/// and nothing read them. `Options::segment` carries one of these to the
-/// writer for every piece the engine seals or merges.
+/// `Options::segment` carries one of these to the writer for every piece the
+/// engine seals or merges.
 ///
 /// Compression is deliberately not here. It is a property of one file rather
 /// than of the engine's configuration, so `SegmentWriter::set_compress` takes
@@ -4718,7 +4723,9 @@ impl std::fmt::Debug for JobBuffers {
 #[derive(Clone, Debug)]
 pub struct SegmentOptions {
     /// Target size of a compression block. Bigger compresses better and costs
-    /// more to decompress on a point read; this is the size/read dial.
+    /// more to decompress on a point read; this is the size/read dial. From
+    /// zero, which gives each key's run of values a block of its own, to a
+    /// gibibyte; an open refuses more.
     pub block_size: usize,
     /// Compute and verify block checksums.
     ///
@@ -4760,8 +4767,8 @@ pub struct SegmentOptions {
     /// 2 MB folio takes a whole free 2 MB block, which a guest whose
     /// balloon reports free memory has handed back to its host, and the
     /// write pays the host's fault for every page of it. `supdb-pmd` and
-    /// `supdb-ingestpmd` price 2 MB. Taken as 4 KiB where it is less, and
-    /// as 64 MiB where it is more.
+    /// `supdb-ingestpmd` price 2 MB. From 4 KiB to 64 MiB; an open refuses
+    /// any other.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the
