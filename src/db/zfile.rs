@@ -4567,7 +4567,8 @@ impl ZFile {
     /// first keys; `None` where the page's values do not parse, the page
     /// out of service. A directory a flipped byte changed is the first
     /// decode's to refuse: the group chosen is then opened and the page's
-    /// CRC read before anything is answered from it.
+    /// CRC read before anything is answered from it. What opens no group
+    /// asks for a verified page first (`ZFile::owner_span_from`).
     fn group_of_key(&self, p: usize, key: &[u8]) -> Option<usize> {
         debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
         let j = self
@@ -5564,8 +5565,10 @@ impl ZFile {
     /// or the group's first key names. A key below the first key is owned
     /// by rank zero. `None` where the form file cannot say without a decode,
     /// or at all: out of service, an entry of several records no page
-    /// holds, a page whose view does not check (taken out of service, as
-    /// `group_of_key` takes it).
+    /// holds, a page no first decode in this process has verified, since a
+    /// key damaged in its directory would name another group with nothing
+    /// raised, and a page whose view does not check (taken out of service,
+    /// as `group_of_key` takes it).
     #[cfg(test)]
     pub(super) fn owner_span(&self, key: &[u8]) -> Option<(usize, usize)> {
         let mut none = usize::MAX;
@@ -5636,6 +5639,11 @@ impl ZFile {
                 };
                 ZSeek::Served { rank, at, decoded }
             }
+        // The caller's exact seek opens the group, and the page is verified
+        // by it.
+        if p < self.n_pages && !bit(&self.verified, p) {
+            return None;
+        }
             other => other,
         }
     }
@@ -13028,6 +13036,112 @@ mod tests {
             agree(&memo, &zfile, &fx.blob, &fx.recs);
             if suite {
                 let (_, misses) = memo.take_counts();
+    /// The owner's span is named by a page's directory only once the page is
+    /// verified: a key of the directory damaged so that the page still
+    /// parses would name the group before the key's own, and nothing is
+    /// opened after it to say so. The seek the caller makes instead finds
+    /// the damage, or verifies the page.
+    #[test]
+    fn an_owners_span_is_named_by_a_verified_page_alone() {
+        let fx = Fixture::new("owner-span-damaged", suite(4500, 11), 1 << 20);
+        let Outcome::Built(b) = fx.build() else {
+            panic!("the fixture builds")
+        };
+        let key_of = |rank: usize| fx.recs[rank].0.as_slice();
+        // A group past the first of a page the attach does not sample, with
+        // records after its own first in another block than the group
+        // before it is in.
+        let bytes = std::fs::read(&fx.out).unwrap();
+        let sampled = sample_pages(b.fill.pages as usize);
+        let fence = &fx.attach().unwrap().fence;
+        let (off, len, rank, before) = (0..b.fill.pages as usize)
+            .filter(|p| !sampled.contains(p))
+            .find_map(|p| {
+                let page = &bytes[p * ZPAGE..][..ZPAGE];
+                let v = page_view(page).unwrap();
+                let first = (0..fence.len())
+                    .find(|&e| fence.page(e) == Some(p as u32))
+                    .and_then(|e| fence.first_rank(e))
+                    .unwrap() as usize;
+                (1..v.groups()).find_map(|j| {
+                    let at = |j: usize| first + usize::from(v.group(j).unwrap().first);
+                    let last = at(j) + usize::from(v.group(j).unwrap().count) - 1;
+                    let (lo, hi) = (at(j - 1), at(j));
+                    let rank = last - 1;
+                    let one = lo / crate::db::CACHE_BLOCK == (hi - 1) / crate::db::CACHE_BLOCK;
+                    if !one || rank / crate::db::CACHE_BLOCK == lo / crate::db::CACHE_BLOCK {
+                        return None;
+                    }
+                    let key = v.key(j).unwrap();
+                    assert_eq!(key, key_of(hi));
+                    let off = key.as_ptr() as usize - bytes.as_ptr() as usize;
+                    Some((off, key.len(), rank, (lo, hi)))
+                })
+            })
+            .expect("a group whose neighbour is in another block");
+        let key = key_of(rank);
+        // Undamaged: nothing named until the seek has verified the page.
+        let whole = fx.attach().unwrap();
+        let span = |z: &ZFile| z.owner_span_from(key, &mut { usize::MAX });
+        assert_eq!(span(&whole), None);
+        assert!(matches!(whole.seek(&fx.memo, key), ZSeek::Served { rank: r, .. } if r == rank));
+        assert!(span(&whole).is_some_and(|(lo, hi)| lo <= rank && rank < hi));
+        // The group's key now the next record's after `rank`: ascending
+        // still, and above `rank`'s.
+        let mut f = OpenOptions::new().write(true).open(&fx.out).unwrap();
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(off as u64)).unwrap();
+        std::io::Write::write_all(&mut f, &key_of(rank + 1)[..len]).unwrap();
+        drop(f);
+        let z = fx.attach().expect("the page is not one the attach reads");
+        let damaged = std::fs::read(&fx.out).unwrap();
+        let v = page_view(&damaged[off / ZPAGE * ZPAGE..][..ZPAGE]).expect("the page parses");
+        let j = v.group_of_key(key);
+        assert_eq!(
+            usize::from(v.group(j).unwrap().count),
+            before.1 - before.0,
+            "premise: the directory names the group before"
+        );
+        assert_eq!(span(&z), None);
+        assert_eq!(z.seek(&fx.memo, key), ZSeek::Fallback);
+        assert!(z.damaged());
+        assert_eq!(span(&z), None);
+    }
+
+    /// The footprint keeps the files the state has and drops the rest, the
+    /// list with them and its pages out of the count; a look at the same
+    /// state asks for no files again until one is touched for the first
+    /// time.
+    #[test]
+    fn the_footprint_is_held_to_the_files_the_state_has() {
+        let m = ZMemo::new();
+        m.track(true);
+        let listed = |m: &ZMemo| m.memo.borrow().touched.len();
+        for id in 1..=1000 {
+            m.touch(id, 0, 64);
+            m.touch(id, 63, 64);
+        }
+        assert_eq!((listed(&m), m.footprint_pages()), (1000, 2000));
+        m.footprint_of(7, || vec![999, 1000, 1001]);
+        assert_eq!((listed(&m), m.footprint_pages()), (2, 4));
+        m.footprint_of(7, || panic!("the same state, no file new to it"));
+        // The file touched last is found by its identity, its page counted
+        // once.
+        m.touch(1000, 63, 64);
+        m.touch(999, 1, 64);
+        assert_eq!((listed(&m), m.footprint_pages()), (2, 5));
+        m.touch(1001, 0, 64);
+        m.footprint_of(7, || vec![1000, 1001]);
+        assert_eq!((listed(&m), m.footprint_pages()), (2, 3));
+        m.footprint_of(8, || vec![1001]);
+        assert_eq!((listed(&m), m.footprint_pages()), (1, 1));
+        // Begun again, nothing stands for the state looked at before.
+        m.track(false);
+        m.track(true);
+        m.touch(5, 0, 64);
+        m.footprint_of(8, Vec::new);
+        assert_eq!((listed(&m), m.footprint_pages()), (0, 0));
+    }
+
                 let parts = memo.take_point().parts;
                 assert!(
                     misses + parts <= blocks / 10,
