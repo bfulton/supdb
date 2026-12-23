@@ -440,10 +440,16 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
         .map(|e| format!("{} of {} to {e}", count(of(e).0), count(of(e).1)))
         .collect();
     let mut s = format!(
-        "Of every cell, in memory and under a limit, Supdb loses {} of {}: {}. It loses more than half of these kinds:\n",
+        "Of every cell, in memory and under a limit, Supdb loses {} of {}: {}. Another {} are mixed \
+         losses. It loses more than half of these kinds:\n",
         count(lost),
         count(all),
-        listed(&each)
+        listed(&each),
+        count(
+            counted(cells)
+                .filter(|(_, c)| c.standing.verdict == Verdict::MixedLoss)
+                .count()
+        )
     );
     let mut covered = 0;
     for e in held {
@@ -593,6 +599,23 @@ fn place_of(workload: &str) -> Result<String, String> {
     })
 }
 
+/// Whether a row's stores at a rung stayed in memory under its limit: its
+/// point reads and its scans say what they read from the device, and none of
+/// any arm's read a byte an operation.
+fn stayed_in_memory(r: &Row, size: u64) -> bool {
+    let mut read = r
+        .measurements
+        .iter()
+        .filter(|m| {
+            m.size == Some(size)
+                && ["read", "scan"].contains(&m.workload.as_str())
+                && m.quantity.contains("read_bytes_per_op")
+        })
+        .flat_map(|m| &m.samples)
+        .peekable();
+    read.peek().is_some() && read.all(|b| *b < 1.0)
+}
+
 /// Where the default stands under a memory limit: the cells lost there of
 /// all there, and every rate or latency lost, outright or on mixed rounds,
 /// with the farthest behind it is. Two passages of one count: the README's
@@ -656,9 +679,30 @@ fn limited(rows: &[Row], band: &Band) -> Result<(String, String), String> {
     let (lost, all) = counted(&cells).fold((0, 0), |(l, n), (_, c)| {
         (l + usize::from(c.standing.verdict == Verdict::Lost), n + 1)
     });
+    let mut stayed: BTreeSet<u64> = BTreeSet::new();
+    let mut within = 0;
+    for r in &bounded {
+        for (_, c) in counted(&cells::of_row(&r.class(), r, &[]).0) {
+            if stayed_in_memory(r, c.size) {
+                stayed.insert(c.size);
+                within += 1;
+            }
+        }
+    }
+    let stayed: Vec<String> = stayed.into_iter().map(keys).collect();
+    let stayed = if stayed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Of those cells {} are at {} keys, where the store fits under the limit and no point read \
+             or scan reads the device. ",
+            count(within),
+            listed(&stayed)
+        )
+    };
     let mut short = format!(
         "Under a memory limit of {}, with {} keys, {} GiB of records, Supdb loses {} of {} cells. \
-         These are its rates and latencies lost there, how many \
+         {stayed}These are the rates and latencies it loses under the limit, how many \
          more on mixed rounds, and how far behind the farthest would still be on \
          [another machine](#checking-a-claim):\n\n| Under a memory limit | {} |\n|---|{}",
         limits(&bounded),
@@ -1827,6 +1871,37 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
     }))
 }
 
+/// What the rows leave out that a reader would ask for: the workloads one
+/// comparator alone runs, how that one is driven, and the held-out workload;
+/// none where they leave out none of it.
+fn gaps(rows: &[Row]) -> Option<String> {
+    let arms = |of: &dyn Fn(&str) -> bool| -> BTreeSet<&str> {
+        rows.iter()
+            .flat_map(|r| &r.measurements)
+            .filter(|m| of(&m.workload))
+            .filter(|m| cells::COMPARATORS.contains(&m.arm.as_str()))
+            .filter_map(|m| engine_of(&m.arm))
+            .collect()
+    };
+    let mut out = Vec::new();
+    if arms(&|w| w.starts_with("threads-")) == BTreeSet::from(["FASTER"]) {
+        out.push("Several threads that write one store are measured against FASTER alone.");
+    }
+    if arms(&|_| true).contains("FASTER") {
+        out.push(
+            "A read of FASTER's that has to wait for the device is completed before its thread \
+             begins the next, where FASTER can have many under way.",
+        );
+    }
+    if arms(&|w| w.starts_with("heldout")).is_empty() {
+        out.push(
+            "The suite has a held-out workload, of random ids with one to sixteen values a key, \
+             which no default was chosen on, and no row here holds it.",
+        );
+    }
+    (!out.is_empty()).then(|| out.join(" "))
+}
+
 /// The default's cells against one arm of its own with a choice taken away,
 /// each beside its row.
 fn beside_twin<'a>(rows: &'a [Row], arm: &str) -> Vec<(&'a Row, Cell)> {
@@ -2003,6 +2078,9 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
     ];
     if let Some(text) = absent(rows)? {
         said.push(method("the comparators no row holds", text));
+    }
+    if let Some(text) = gaps(rows) {
+        said.push(method("what the rows leave out", text));
     }
     said.extend([
         method("the cells lost", losses(&cells)?),
@@ -2791,7 +2869,7 @@ mod tests {
                 .filter(|(_, c)| c.is_ascii_digit())
                 .map(|(i, _)| i)
                 .collect();
-            let wordy = ["the comparators no row holds"];
+            let wordy = ["the comparators no row holds", "what the rows leave out"];
             assert!(!digits.is_empty() || wordy.contains(&s.what), "{}", s.what);
             // The first, the last and one between.
             for at in [0, digits.len() / 2, digits.len().saturating_sub(1)] {
@@ -2925,12 +3003,16 @@ mod tests {
         assert_eq!(
             said(&ms).unwrap(),
             "Of every cell, in memory and under a limit, Supdb loses 4 of 7: 0 of 1 to RocksDB, 3 of 5 to LMDB and 1 of 1 to FASTER. \
-             It loses more than half of these kinds:\n\n\
+             Another 0 are mixed losses. It loses more than half of these kinds:\n\n\
              - To RocksDB: none.\n\
              - To LMDB: in the ordered load, stored bytes (2 of 3).\n\
              - To FASTER: in mix F, rate (1 of 1).\n\n\
              The other 1 lost cells are of kinds it loses half of or fewer."
         );
+        let mut cells = cells_of(&[row(&ms)]);
+        cells[0].standing.verdict = Verdict::MixedLoss;
+        let text = losses(&cells).unwrap();
+        assert!(text.contains(" Another 1 are mixed losses."), "{text}");
         ms.push(("supdb", Durable, "a-new-one", rate, 10_000, 1.0));
         ms.push(("lmdb", Durable, "a-new-one", rate, 10_000, 1.0));
         assert!(said(&ms).unwrap_err().contains("the workload a-new-one"));
@@ -3482,6 +3564,28 @@ mod tests {
         assert!(how.contains("four write buffers of 128 MiB"), "{how}");
     }
 
+    /// What the rows leave out is said until a row holds it.
+    #[test]
+    fn what_the_rows_leave_out_is_said_until_a_row_holds_it() {
+        let at = |arm, w| (arm, Durable, w, "ops_per_s", 10_000, 1.0);
+        let of = |ms: &[_]| gaps(&[row(ms)]);
+        let (several, waits, held) = ("Several threads", "completed before", "held-out");
+        let faster = [at("faster", "threads-A"), at("supdb", "heldout")];
+        let text = of(&faster).unwrap();
+        for want in [several, waits, held] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        let both = [
+            &faster[..],
+            &[at("lmdb", "threads-A"), at("lmdb", "heldout")],
+        ]
+        .concat();
+        let text = of(&both).unwrap();
+        assert!(!text.contains(several) && !text.contains(held), "{text}");
+        assert!(text.contains(waits), "{text}");
+        assert_eq!(of(&both[2..]), None);
+    }
+
     /// A comparator of the roster that no row holds is said to be missing,
     /// until one does.
     #[test]
@@ -3608,7 +3712,7 @@ mod tests {
         assert_eq!(
             short,
             "Under a memory limit of 1 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb \
-             loses 3 of 7 cells. These are its rates and latencies lost there, how many \
+             loses 3 of 7 cells. These are the rates and latencies it loses under the limit, how many \
              more on mixed rounds, and how far behind the farthest would still be on \
              [another machine](#checking-a-claim):\n\n\
              | Under a memory limit | RocksDB | LMDB |\n|---|---|---|\n\
@@ -3624,6 +3728,34 @@ mod tests {
              | In mix A, rate | LMDB | 1 | 0 | 1 | 0.50x at 10M |\n\
              | In YCSB B, rate | LMDB | 0 | 1 | 1 | 0.89x at 10M |"
         );
+    }
+
+    /// A store that fits under its limit is said to: by what every arm's
+    /// reads and scans took from the device there, and not where none says.
+    #[test]
+    fn a_store_that_fits_under_its_limit_is_said_to() {
+        let bytes = "read_bytes_per_op_3t";
+        let of = |small: f64, scan: f64| {
+            let mut ms = Vec::new();
+            for size in [3_000_000, 10_000_000] {
+                ms.push(("supdb", Durable, "read", "reads_per_s", size, 1.0));
+                ms.push(("lmdb", Durable, "read", "reads_per_s", size, 9.0));
+                ms.push(("supdb", Durable, "read", bytes, size, 0.0));
+            }
+            ms.push(("lmdb", Durable, "read", bytes, 3_000_000, small));
+            ms.push(("lmdb", Durable, "scan", bytes, 3_000_000, scan));
+            ms.push(("lmdb", Durable, "read", bytes, 10_000_000, 400.0));
+            // No read's or scan's: a mix writes, and its reads are its own.
+            ms.push(("lmdb", Durable, "mix100s-A", bytes, 3_000_000, 90.0));
+            let mut r = row(&ms);
+            r.machine.mem_limit_bytes = Some(1 << 30);
+            limited(&[r], &band_of(&BAND).unwrap()).unwrap().0
+        };
+        let fits = " cells. Of those cells 1 are at 3M keys, where the store fits under the limit";
+        assert!(of(0.0, 0.0).contains(fits), "{}", of(0.0, 0.0));
+        for out in [of(2.0, 0.0), of(0.0, 2.0)] {
+            assert!(!out.contains("fits under"), "{out}");
+        }
     }
 
     /// One cell under two memory limits is two of the count and one of the

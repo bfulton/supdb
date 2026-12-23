@@ -132,11 +132,17 @@ The suite also runs LMDB with a writable map and RocksDB's PlainTable, which the
 
 <!-- /printed -->
 
+<!-- printed: what the rows leave out -->
+
+Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it.
+
+<!-- /printed -->
+
 ## What Supdb loses
 
 <!-- printed: the cells lost -->
 
-Of every cell, in memory and under a limit, Supdb loses 398 of 2,614: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. It loses more than half of these kinds:
+Of every cell, in memory and under a limit, Supdb loses 398 of 2,614: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. Another 102 are mixed losses. It loses more than half of these kinds:
 
 - To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, growth of its files (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
 - To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, growth of its files (12 of 12).
@@ -148,7 +154,7 @@ The other 169 lost cells are of kinds it loses half of or fewer.
 
 <!-- printed: the cells lost under a memory limit -->
 
-Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. These are its rates and latencies lost there, how many more on mixed rounds, and how far behind the farthest would still be on [another machine](#checking-a-claim):
+Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. Of those cells 554 are at 3M keys, where the store fits under the limit and no point read or scan reads the device. These are the rates and latencies it loses under the limit, how many more on mixed rounds, and how far behind the farthest would still be on [another machine](#checking-a-claim):
 
 | Under a memory limit | RocksDB | LMDB | FASTER |
 |---|---|---|---|
