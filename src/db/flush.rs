@@ -1529,6 +1529,8 @@ impl Db {
                  checkpoint would write it out as it is read",
             )));
         }
+        // Made on the segment work's thread: a relative one resolved here.
+        let dest = &std::path::absolute(dest)?;
         if dest.symlink_metadata().is_ok() {
             return Err(crate::Error::from(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1552,7 +1554,7 @@ impl Db {
             ))));
         }
         let _op = self.op();
-        self.maint_request(MaintAsk::Checkpoint(dest.to_path_buf()))
+        self.maint_request(MaintAsk::Checkpoint(dest.clone()))
             .map_err(crate::Error::from)
     }
 

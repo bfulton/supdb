@@ -132,6 +132,10 @@ its descriptors.
 
 ### A store's files
 
+A relative path is resolved when the store is created or opened, so the
+process may change its working directory after. The store's directory is not
+to be renamed or moved while the store is open.
+
 A store's files are the store's alone while it is open. Its segments are
 read through mappings, so a page a read reaches that the file no longer
 holds ends the process with `SIGBUS`, as it does any reader of a mapped

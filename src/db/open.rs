@@ -205,6 +205,11 @@ impl Db {
     /// store, whole or damaged, or files of another -- is refused with
     /// `ErrorKind::Exists` and left as found.
     ///
+    /// Every file of the store is reached by `dir` for the store's life, so
+    /// a relative one is resolved here, against the process's working
+    /// directory at the call, which may change after. The empty path is
+    /// refused.
+    ///
     /// Never inlined: once a store, and inlined into a caller that also
     /// runs a loop an operation, the store's making -- the door, the lock,
     /// the log, the reader table and the run's spare -- took registers from
@@ -212,6 +217,7 @@ impl Db {
     #[inline(never)]
     pub fn create(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&opts)?;
+        let dir = &std::path::absolute(dir)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
         // Whether the creation makes the directory itself, which a refusal
@@ -959,7 +965,8 @@ impl Db {
     /// Opens the store in `dir`, and never makes one: a directory that
     /// holds no store, and a directory that is not there, are answered with
     /// `ErrorKind::NoStore`, and nothing is written (`Db::create` makes a
-    /// store).
+    /// store). A relative `dir` is resolved at the call, as `Db::create`'s
+    /// is.
     ///
     /// Open from the directory alone. A segment the manifest names is
     /// complete: the manifest is written after the segment's fsync, and a
@@ -1020,6 +1027,7 @@ impl Db {
     /// before the open removes anything.
     pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&opts)?;
+        let dir = &std::path::absolute(dir)?;
         // No directory: no store, said as an open says it of an empty one,
         // the system's answer under it, before anything asks the directory
         // anything else.
