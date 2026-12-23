@@ -2000,9 +2000,15 @@ impl Db {
     }
 
     /// `owe` for a commit's own tail: the failure kept, and the commit's
-    /// answer, which is `Ok`.
+    /// answer, which is `Ok`. A freeze refused inside a read-modify-write's
+    /// closure is this commit's own to answer: a shared table stages
+    /// nothing, so nothing of a batch is told as failed, one who commits
+    /// until a write lands ends here, and the next commit has no part in it.
     #[inline(never)]
     pub(super) fn owed(&mut self, e: std::io::Error) -> Result<()> {
+        if MemTable::is_freeze_held(&e) {
+            return Err(e);
+        }
         self.owe(e);
         Ok(())
     }
@@ -2018,7 +2024,9 @@ impl Db {
     /// answer what is kept.
     #[inline(never)]
     pub(super) fn share_look_failed(&mut self, e: std::io::Error) -> Result<bool> {
-        if std::mem::take(&mut self.look_dropped) {
+        // Or a freeze refused inside a read-modify-write's closure, as at
+        // the commit's tail (`owed`).
+        if std::mem::take(&mut self.look_dropped) || MemTable::is_freeze_held(&e) {
             return Err(e);
         }
         if self.lost.is_some() {

@@ -7230,12 +7230,11 @@ impl MemTable {
             return LeanWrite::Other;
         }
         if let Some(f) = f {
-            let back = Unwound(lock, v);
-            stripe_mark(lock);
+            let back = Unwound(lock, v, stripe_mark(lock));
             // SAFETY: the value's bytes, which no writer of the key can
             // change while this one holds its lock.
             f(unsafe { std::slice::from_raw_parts(old, len) });
-            stripe_unmark();
+            stripe_unmark(back.2);
             std::mem::forget(back);
         }
         stripe_writes(lock);
@@ -7646,14 +7645,19 @@ impl MemTable {
     /// read-modify-write's closure that holds a key of it (`STRIPE_MARK`),
     /// a write in flight that only the closure's return ends.
     pub(super) fn freeze_goes(&self) -> Result<()> {
-        let mark = STRIPE_MARK.with(|m| m.get());
-        if mark == 0 || !self.holds_word(mark) {
+        if !stripes_held(|word| self.holds_word(word)) {
             return Ok(());
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::Deadlock,
             FREEZE_HELD,
         ))
+    }
+
+    /// Whether `e` is `freeze_goes`' refusal, of the call that asked inside
+    /// the closure and of no other.
+    pub(super) fn is_freeze_held(e: &std::io::Error) -> bool {
+        e.kind() == std::io::ErrorKind::Deadlock && e.to_string() == FREEZE_HELD
     }
 
     /// Shared: whether the lock word at `addr` is one of this table's: a
@@ -7750,17 +7754,18 @@ thread_local! {
     pub(super) static ADVANCE_BARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A stripe held across a caller's closure (`shared_lock`'s word and the
-/// even word it took): dropped by an unwind out of the closure, it gives
+/// A stripe held across a caller's closure (`shared_lock`'s word, the
+/// even word it took and the mark that stood before, `stripe_mark`):
+/// dropped by an unwind out of the closure, it gives
 /// the stripe back as taken, so that a closure that panics leaves its key
 /// unwritten and free, and not held for good against every writer and
 /// reader of it. Forgotten where the closure returns, it is no instruction.
-pub(super) struct Unwound<'a>(pub(super) &'a AtomicU32, pub(super) u32);
+pub(super) struct Unwound<'a>(pub(super) &'a AtomicU32, pub(super) u32, pub(super) usize);
 
 impl Drop for Unwound<'_> {
     #[cold]
     fn drop(&mut self) {
-        stripe_unmark();
+        stripe_unmark(self.2);
         shared_unlock(self.0, self.1);
     }
 }
@@ -7773,6 +7778,11 @@ thread_local! {
     /// the hold, so that while it names a word the chain under it is the
     /// one the closure is given, whole.
     pub(super) static STRIPE_MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The marks `STRIPE_MARK` stands over: the words of the
+    /// read-modify-writes this thread's one runs inside the closures of,
+    /// the outermost first, each held until its own closure returns.
+    pub(super) static STRIPE_OUTER: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// A write this thread asked under its own hold, refused by
     /// `shared_lock` and not yet answered (`stripe_refusal`).
     pub(super) static STRIPE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -7789,29 +7799,61 @@ pub(crate) const STRIPE_HELD: &str = "the closure wrote a key whose stripe it ho
 pub(crate) const RMW_HANDLE_HELD: &str =
     "the closure wrote through the handle whose read-modify-write it runs in";
 
-/// This thread holds `lock` across a closure from here (`STRIPE_MARK`).
+/// This thread holds `lock` across a closure from here (`STRIPE_MARK`): the
+/// mark that stood before, of the closure this hold is taken inside, for
+/// `stripe_unmark`.
 #[inline(always)]
-pub(super) fn stripe_mark(lock: &AtomicU32) {
-    STRIPE_MARK.with(|m| m.set(word_addr(lock)));
+pub(super) fn stripe_mark(lock: &AtomicU32) -> usize {
+    let outer = STRIPE_MARK.with(|m| m.replace(word_addr(lock)));
+    if outer != 0 {
+        stripe_nests(outer);
+    }
+    outer
 }
 
-/// The closure has returned: nothing is marked held.
+/// `stripe_mark` inside another hold's closure, whose word `outer` stays
+/// held beside this one's.
+#[cold]
+#[inline(never)]
+fn stripe_nests(outer: usize) {
+    STRIPE_OUTER.with(|o| o.borrow_mut().push(outer));
+}
+
+/// `stripe_unmark` of a hold inside another's closure.
+#[cold]
+#[inline(never)]
+fn stripe_unnests() {
+    STRIPE_OUTER.with(|o| o.borrow_mut().pop());
+}
+
+/// The closure has returned: the mark is `outer` again, as `stripe_mark`
+/// found it.
 #[inline(always)]
-pub(super) fn stripe_unmark() {
+pub(super) fn stripe_unmark(outer: usize) {
     #[cfg(test)]
     if shared_table::clear_late() {
         return;
     }
-    STRIPE_MARK.with(|m| m.set(0));
+    STRIPE_MARK.with(|m| m.set(outer));
+    if outer != 0 {
+        stripe_unnests();
+    }
 }
 
-/// Whether `lock` is the word this thread holds across a closure: asked
+/// Whether `lock` is a word this thread holds across a closure: asked
 /// only where the word reads odd, which nothing but a held word does, so
 /// that no read or write that finds its word free pays for the question.
 #[cold]
 #[inline(never)]
 pub(super) fn stripe_marked<W>(lock: &W) -> bool {
-    STRIPE_MARK.with(|m| m.get() == word_addr(lock))
+    stripes_held(|word| word == word_addr(lock))
+}
+
+/// Whether `is` answers for a word this thread holds across a closure, the
+/// one marked or one it stands over (`STRIPE_OUTER`).
+pub(super) fn stripes_held(is: impl Fn(usize) -> bool) -> bool {
+    let mark = STRIPE_MARK.with(|m| m.get());
+    mark != 0 && (is(mark) || STRIPE_OUTER.with(|o| o.borrow().iter().any(|&w| is(w))))
 }
 
 /// A stripe word's address, as `STRIPE_MARK` names it.
@@ -7887,8 +7929,7 @@ pub(super) unsafe fn give_held(
     f: &mut dyn FnMut(&[u8]),
 ) {
     const EACH: usize = std::mem::size_of::<std::mem::MaybeUninit<&[u8]>>();
-    let back = Unwound(lock, v);
-    stripe_mark(lock);
+    let back = Unwound(lock, v, stripe_mark(lock));
     let first = live.as_ptr();
     let mut left = std::mem::size_of_val(live);
     if left != 0 {
@@ -7902,7 +7943,7 @@ pub(super) unsafe fn give_held(
             }
         }
     }
-    stripe_unmark();
+    stripe_unmark(back.2);
     std::mem::forget(back);
 }
 

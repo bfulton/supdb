@@ -278,7 +278,9 @@ impl Db {
             return Ok(());
         }
         self.share_rent = self.share_rent.saturating_add(work);
-        if self.share_rent >= self.mem().len() as u64 {
+        // Not from inside a read-modify-write's closure that holds a key of
+        // the table: its handle writes, and the freeze would be refused.
+        if self.share_rent >= self.mem().len() as u64 && self.mem().freeze_goes().is_ok() {
             self.unshare()?;
         }
         Ok(())
