@@ -6162,10 +6162,43 @@ fn cold_copy(dir: &Path) -> Result<PathBuf, String> {
         if let Some(parent) = at.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        std::fs::copy(&from, &at)
+        copy_sparse(&from, &at)
             .map_err(|e| format!("{} to {}: {e}", from.display(), at.display()))?;
     }
     Ok(to)
+}
+
+/// `from` copied to `at`, its holes left holes. A store LMDB writes
+/// through its map is a file as long as the map and all but its pages a
+/// hole: with the hole written out, the copy is gigabytes of zeros on the
+/// device ahead of the open it is made for, and not the store it is of.
+#[cfg(target_os = "linux")]
+fn copy_sparse(from: &Path, at: &Path) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut src = std::fs::File::open(from)?;
+    let mut dst = std::fs::File::create(at)?;
+    let len = src.metadata()?.len();
+    dst.set_len(len)?;
+    // SAFETY: a seek of a file this function holds open, which reads and
+    // writes no memory of ours.
+    let seek = |f: &std::fs::File, to: u64, what: libc::c_int| match unsafe {
+        libc::lseek(f.as_raw_fd(), to as libc::off_t, what)
+    } {
+        n if n >= 0 => Ok(Some(n as u64)),
+        _ => match std::io::Error::last_os_error() {
+            // Nothing but a hole from `to` to the file's end.
+            e if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+            e => Err(e),
+        },
+    };
+    let mut done = 0;
+    while let Some(data) = seek(&src, done, libc::SEEK_DATA)? {
+        done = seek(&src, data, libc::SEEK_HOLE)?.unwrap_or(len);
+        src.seek(SeekFrom::Start(data))?;
+        dst.seek(SeekFrom::Start(data))?;
+        std::io::copy(&mut (&src).take(done - data), &mut dst)?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -11062,6 +11095,50 @@ mod tests {
         for f in &files {
             assert_eq!(resident(f), 0, "{} kept pages past the drop", f.display());
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A cold open's copy is the store it is of, holes included: a file as
+    /// long as LMDB's map holds the same bytes at the same length in the
+    /// copy and takes no more of the device, whether it ends in a hole or
+    /// in data, and a file of nothing stays one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cold_opens_copy_keeps_the_holes_of_the_store() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = std::env::temp_dir().join(format!("supdb-next-coldcopy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let len = 64u64 << 20;
+        let write = |name: &str, at: &[u64]| {
+            let f = std::fs::File::create(root.join(name)).unwrap();
+            f.set_len(len).unwrap();
+            for &at in at {
+                f.write_all_at(&[7u8; 5_000], at).unwrap();
+            }
+            f.sync_all().unwrap();
+        };
+        write("ends-in-a-hole", &[0, 20_000_000]);
+        write("ends-in-data", &[1 << 20, len - 5_000]);
+        write("sub/all-hole", &[]);
+        std::fs::write(root.join("empty"), b"").unwrap();
+        let copy = cold_copy(&root).unwrap();
+        for name in ["ends-in-a-hole", "ends-in-data", "sub/all-hole", "empty"] {
+            let (from, to) = (root.join(name), copy.join(name));
+            assert!(
+                std::fs::read(&from).unwrap() == std::fs::read(&to).unwrap(),
+                "{name}: the copy holds other bytes"
+            );
+            std::fs::File::open(&to).unwrap().sync_all().unwrap();
+            let took = |f: &Path| std::fs::metadata(f).unwrap().blocks() * 512;
+            assert!(
+                took(&to) <= took(&from),
+                "{name}: the copy takes {} bytes of the device and the file {}",
+                took(&to),
+                took(&from)
+            );
+        }
+        std::fs::remove_dir_all(&copy).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
