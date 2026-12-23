@@ -62,7 +62,8 @@
 #            and bounded seed ranges of the differential fuzz and of its
 #            readers on threads with the form forced on the store
 #            (ZFUZZ_STRIDE), each failing a range no stride read reached,
-#            and the same two with the store's partitions asked to change
+#            the first again with the block cache on and the options
+#            varied, and the first two with the store's partitions asked to change
 #            form as they run (ZFUZZ_CONVERT), each failing a range in
 #            which none left the stride form.
 #            The test group's binaries, so it builds nothing of its own. Its
@@ -293,7 +294,8 @@
 #            mechanism fired; a failing range's seeds, switches, commit, log
 #            and stores are kept under target/fuzz and the group is red. Not
 #            in the default set: it runs for as long as it is given.
-#            .github/workflows/fuzz.yml runs it on a schedule, a job a set
+#            .github/workflows/fuzz.yml runs it after every merge to main,
+#            a job a set
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -533,6 +535,11 @@ for g in $groups; do
         cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
         cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
+      # A copy's block forms beside the stride files, and the point read's
+      # and the cursor's steps through the form's options drawn either way.
+      ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
