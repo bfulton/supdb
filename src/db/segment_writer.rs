@@ -953,6 +953,12 @@ pub(super) fn run_write_fault(
     if seam < RUN_FAULT_WRITE {
         return pwritev_at(file, at, parts);
     }
+    #[cfg(all(test, feature = "testing"))]
+    if seam == RUN_FAULT_TAIL
+        && (at == 0 || parts.iter().map(|p| p.len()).sum::<usize>() % 4096 == 0)
+    {
+        return pwritev_at(file, at, parts);
+    }
     if seam == RUN_FAULT_SHORT {
         *fault &= !RUN_FAULT_SEAM;
         let mut short = true;
@@ -1148,20 +1154,18 @@ impl WriterHelper {
             shared.set_section(at);
         }
         let s = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("supdb-helper".into())
-            .spawn(move || {
-                if SEAMED {
-                    if let Some(m) = &seams {
-                        m.start(&s);
-                    }
+        let thread = thread_named("supdb-helper").spawn(move || {
+            if SEAMED {
+                if let Some(m) = &seams {
+                    m.start(&s);
                 }
-                // Covered, not counted: its writer's finish joins it, and
-                // its writer is on a seal's or a merge's thread, which a
-                // crash waits for.
-                let _covered = vault::counted("joined by its writer's finish, on a counted thread");
-                WriterHelper::run::<SEAMED>(&s, &dup, ahead, seams.as_ref())
-            })?;
+            }
+            // Covered, not counted: its writer's finish joins it, and
+            // its writer is on a seal's or a merge's thread, which a
+            // crash waits for.
+            let _covered = vault::counted("joined by its writer's finish, on a counted thread");
+            WriterHelper::run::<SEAMED>(&s, &dup, ahead, seams.as_ref())
+        })?;
         Ok(WriterHelper {
             shared,
             thread: Some(thread),
@@ -1334,6 +1338,21 @@ impl AlignedWriter {
     /// Bytes the file holds; the buffer's are not among them.
     pub(super) fn file_written(&self) -> u64 {
         self.written
+    }
+
+    /// Bytes of the file a returned fdatasync covered, the writer's own or
+    /// its helper's. The helper moves its extent past a sync that failed as
+    /// well, its error stored first, so the extent is read before the error
+    /// is asked for, and counts for nothing behind one.
+    pub(super) fn file_synced(&self) -> u64 {
+        let ahead = self.helper.as_ref().map_or(0, |h| {
+            let to = h.shared.synced.load(AtomicOrdering::Acquire);
+            match h.shared.error.load(AtomicOrdering::Acquire) {
+                0 => to,
+                _ => 0,
+            }
+        });
+        self.synced.max(ahead)
     }
 
     /// `flush`, with no writeback hint over what it writes.
@@ -1718,9 +1737,6 @@ pub struct SegmentWriter {
     pub(super) raw: Vec<u8>,
     pub(super) lens: Vec<u32>,
     pub(super) parallel_index: bool,
-    /// A block could not be held inside `end` (`flush_block`), whose key is
-    /// in no record.
-    pub(super) short: bool,
     /// Runs up to this many bytes go into the record's tail instead of a
     /// block (`Ext::INLINE`); zero keeps every run in blocks.
     pub(super) inline_max: usize,
@@ -2141,7 +2157,6 @@ impl SegmentWriter {
             raw: Vec::new(),
             lens: Vec::new(),
             parallel_index: opts.parallel_index,
-            short: false,
             inline_max: 0,
             max_extent: u32::MAX as usize,
             #[cfg(feature = "testing")]
@@ -2231,6 +2246,8 @@ impl SegmentWriter {
     /// A commit marker after the records so far, in the records-first
     /// layout: what `recover_direct` cuts at. A batch of a direct segment
     /// ends with one, before its sync, so a crash leaves whole batches.
+    /// Refused, as `sync` and the finish are, once a write failed in the
+    /// middle of a batch.
     pub fn mark(&mut self) -> crate::Result<()> {
         if self.open_key.is_some() {
             return Err(crate::Error::from(misuse(
@@ -2247,14 +2264,33 @@ impl SegmentWriter {
                 "segment writer: mark on a writer not set to mark",
             )));
         }
-        // The batch's records, hashed and written as one; the CRC of the
-        // concatenation is the CRC the records chained one by one gave.
-        let c = self.out.write_hashed(&self.batch_buf)?;
+        if self.out.fault & RUN_ATTN_SHORT != 0 {
+            return Err(crate::Error::from(cut_short()));
+        }
+        self.write_batch()?;
+        let m = self.marker_bytes();
+        if let Err(e) = self.out.write_all(&m) {
+            self.out.fault |= RUN_ATTN_SHORT;
+            return Err(crate::Error::from(e));
+        }
+        self.marked();
+        Ok(())
+    }
+
+    /// The batch's records, hashed and written as one; the CRC of the
+    /// concatenation is the CRC the records chained one by one gave. A write
+    /// that fails has taken part of the batch, which no second one makes
+    /// whole.
+    pub(super) fn write_batch(&mut self) -> Result<()> {
+        let c = match self.out.write_hashed(&self.batch_buf) {
+            Ok(c) => c,
+            Err(e) => {
+                self.out.fault |= RUN_ATTN_SHORT;
+                return Err(e);
+            }
+        };
         self.mark_crc = block::crc32_combine(self.mark_crc, c, self.batch_buf.len() as u64);
         self.batch_buf.clear();
-        let m = self.marker_bytes();
-        self.out.write_all(&m)?;
-        self.marked();
         Ok(())
     }
 
@@ -2494,8 +2530,10 @@ impl SegmentWriter {
 
     /// Write everything given so far to the file and fdatasync it: what a
     /// caller spreads a large file's syncs with. The bytes are durable and
-    /// the file is no segment before `finish`. A failed fdatasync is every
-    /// later `sync`'s answer and the finish's.
+    /// the file is no segment before `finish`; of a writer set to mark, a
+    /// recovery reads what stands before the last marker. A failed
+    /// fdatasync is every later `sync`'s answer and the finish's, and a
+    /// write that failed in the middle of a batch or a block refuses them.
     pub fn sync(&mut self) -> crate::Result<()> {
         // One compare for everything a sync may have to answer first
         // (`AlignedWriter::fault`): a test's seam, a sync that failed.
@@ -2506,7 +2544,8 @@ impl SegmentWriter {
     }
 
     /// A sync whose writer has something to answer (`AlignedWriter::fault`):
-    /// a sync that failed is every sync's answer (`RUN_ATTN_LOST`); a
+    /// a sync that failed is every sync's answer (`RUN_ATTN_LOST`), one
+    /// after a write that failed part way is refused (`RUN_ATTN_SHORT`); a
     /// test's armed failure of the fdatasync stands in for it.
     #[cold]
     #[inline(never)]
@@ -2514,6 +2553,9 @@ impl SegmentWriter {
         if self.out.fault & RUN_ATTN_LOST != 0 {
             let e = self.out.held_err.as_ref().expect("a lost sync is kept");
             return Err(vault::reworded(e, e.to_string()));
+        }
+        if self.out.fault & RUN_ATTN_SHORT != 0 {
+            return Err(cut_short());
         }
         let mut fail = self.out.fault & RUN_FAULT_SEAM == RUN_FAULT_SYNC;
         if fail {
@@ -2575,9 +2617,7 @@ impl SegmentWriter {
             // walk's CRC spans every record since the last marker, these
             // among them, so a sync that writes them ahead of their marker
             // must not leave them out of its CRC.
-            let c = self.out.write_hashed(&self.batch_buf)?;
-            self.mark_crc = block::crc32_combine(self.mark_crc, c, self.batch_buf.len() as u64);
-            self.batch_buf.clear();
+            self.write_batch()?;
         }
         // A streamed writer's tail, held for a whole piece: a sync covers
         // only what is on the file.
@@ -3681,7 +3721,10 @@ impl SegmentWriter {
             // Held until the section is complete; `off` is set when it is
             // written, and nothing reads the row before then.
             let held = self.pending_blocks.hold(bytes);
-            self.short |= held.is_err();
+            // The caller's key is in no record, and the finish says so.
+            if held.is_err() {
+                self.out.fault |= RUN_ATTN_SHORT;
+            }
             return held;
         }
         self.out.write_all(&bytes)?;
@@ -3956,12 +3999,10 @@ impl SegmentWriter {
         // Every byte the keys were counted by is on its way to the file and
         // no other: a write that failed part way through a record or a block
         // leaves the two apart, and every offset past it wrong.
-        if self.short
+        if self.out.fault & RUN_ATTN_SHORT != 0
             || self.out.pos() + (self.out.buf.len() + self.batch_buf.len()) as u64 != self.pos
         {
-            return Err(misuse(
-                "segment writer: finish after a call that failed in the middle of a write",
-            ));
+            return Err(cut_short());
         }
         // The limit a test lowered (`SegmentOptions::max_recs`), held here
         // once: each record holds the section to the flat index's own,
@@ -3987,9 +4028,7 @@ impl SegmentWriter {
         // space and a later seal would route keys into a neighbour's range.
         self.flush_block()?;
         if !self.batch_buf.is_empty() {
-            let c = self.out.write_hashed(&self.batch_buf)?;
-            self.mark_crc = block::crc32_combine(self.mark_crc, c, self.batch_buf.len() as u64);
-            self.batch_buf.clear();
+            self.write_batch()?;
         }
 
         // The CRC-32C of the key section's checksum row, as a reader takes
@@ -5043,6 +5082,10 @@ impl PieceWriter {
 
     pub(super) fn file_written(&self) -> u64 {
         self.0.file_written()
+    }
+
+    pub(super) fn file_synced(&self) -> u64 {
+        self.0.out.file_synced()
     }
 
     pub(super) fn end_with(&mut self, tombstone: bool) -> Result<()> {
