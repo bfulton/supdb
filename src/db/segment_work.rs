@@ -1528,6 +1528,9 @@ pub(super) struct Maint {
     /// The pages of forms given up whose room the page cache has yet to
     /// fill (`Maint::z_refilling`).
     pub(super) z_refill: u64,
+    /// Whether the misfit was those forms' own bytes when they were given
+    /// up (`z_misfit_caches`; `zselect::Input::cures`).
+    pub(super) z_refill_cures: bool,
     /// The step that last had a page of them come, none until the next one.
     pub(super) z_refill_came: Option<std::time::Duration>,
     /// The upkeep's passes and the first step that read the count there,

@@ -1879,6 +1879,9 @@ impl Maint {
     ) -> bool {
         let given = self.shared.room_given.swap(0, AtomicOrdering::Relaxed);
         self.z_refill = self.z_refill.max(given.div_ceil(zselect::PAGE));
+        if given > 0 {
+            self.z_refill_cures = self.z_misfit_caches;
+        }
         let filling = self.z_refill > 0;
         // In FITS the census takes no reading: the counter is read here
         // while a refill is on, from where it stands as one begins.
@@ -2457,6 +2460,7 @@ impl Maint {
             rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
             displaced: self.z_faults_are_the_caches(now),
             refilling: self.z_refilling(&census, now),
+            cures: self.z_refill_cures,
         };
         let d = self.zsel.step(&input);
         // The buy before the crossing: the crossing made now, ahead of the

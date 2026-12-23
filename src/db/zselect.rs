@@ -1116,11 +1116,15 @@ pub struct Input {
     /// faults ([`Input::refilling`]); kept, the rent stands.
     pub displaced: bool,
     /// The interval's refaults are records coming back into the room of
-    /// forms given up. No evidence is taken of the interval, the rent paid
-    /// up to it is forgiven, and its refaults are no pressure; and a model
-    /// that reads the store to fit in that room is believed at its first
-    /// reading, since the readings that suspected were of the forms' room.
+    /// forms given up: no evidence is taken of it, its refaults are no
+    /// pressure, and the rent paid does not age over it.
     pub refilling: bool,
+    /// That room is what the store lacked: the misfit read before it was the
+    /// forms' own bytes. The rent paid up to it was for a misfit that is
+    /// over, and is forgiven; and a model that reads the store to fit in
+    /// that room is believed at its first reading, since the readings that
+    /// suspected were of the forms' room. Elsewhere both stand.
+    pub cures: bool,
 }
 
 // ---- what comes back ----------------------------------------------------
@@ -1824,9 +1828,11 @@ impl ZSelect {
                 >= MIN_EVIDENCE_OPS;
         if input.refilling {
             self.refilled = Some(now);
-            self.excess = 0.0;
+            if input.cures {
+                self.excess = 0.0;
+            }
         }
-        self.regained |= input.refilling;
+        self.regained |= input.refilling && input.cures;
         let tick = self.absorb(input, now);
         if tick {
             self.read_s1(now);
@@ -2145,6 +2151,11 @@ impl ZSelect {
                 }
             }
             self.excess = (self.excess + delta).max(0.0);
+            self.excess_anchor = now;
+            return;
+        }
+        // A refill's interval is one nobody asked: the rent stands as it is.
+        if self.refilled == Some(now) {
             self.excess_anchor = now;
             return;
         }
@@ -7400,6 +7411,7 @@ mod tests {
                     rewriting: rng.below(4) == 0,
                     displaced: rng.below(16) == 0,
                     refilling: rng.below(16) == 0,
+                    cures: rng.below(2) == 0,
                 };
                 let d = sel.step(&input);
                 let r = Rec {
@@ -7766,13 +7778,14 @@ mod tests {
     }
 
     /// One step of reads that fault on 40% of them and refault, under a
-    /// model that reads the store to fit and a group past the pressure line,
-    /// the sampler's price a tenth of a second.
-    fn pressed(sel: &mut ZSelect, step: u64, refilling: bool) -> Decision {
+    /// model that reads the store to fit where the room given up `cures` it,
+    /// and a group past the pressure line, the sampler's price a tenth of a
+    /// second.
+    fn pressed(sel: &mut ZSelect, step: u64, refilling: bool, cures: bool) -> Decision {
         sel.step(&Input {
             now: DT * step as u32,
             model: step.is_multiple_of(10).then_some(Model {
-                phi_raw: 0.0,
+                phi_raw: if cures { 0.0 } else { 0.5 },
                 phi_z: Some(0.0),
                 phi_z_scan: Some(0.0),
                 refault_rate: 100.0 * PRESSURE_REFAULTS_PER_S,
@@ -7788,6 +7801,7 @@ mod tests {
             },
             sampler: Some(reading(0.1, false, 0)),
             refilling,
+            cures,
             ..Input::default()
         })
     }
@@ -7799,7 +7813,7 @@ mod tests {
             let mut sel = ZSelect::new();
             (1..=200).find(|&step| {
                 let paid = sel.excess();
-                let d = pressed(&mut sel, step, refill.contains(&step));
+                let d = pressed(&mut sel, step, refill.contains(&step), true);
                 if refill.start == step && step > 1 {
                     assert!(paid > 0.0, "rent was paid by step {step}");
                 }
@@ -7819,6 +7833,34 @@ mod tests {
         let after = bought(alone..alone + 20).expect("a loss that goes on buys");
         assert!(after >= alone + 20 + 10, "{alone} {after}");
         assert!(after <= alone + 20 + 40, "{alone} {after}");
+    }
+
+    #[test]
+    fn a_refill_that_cures_nothing_leaves_the_rent_paid() {
+        // Forms given up and taken back again and again, the reads faulting
+        // throughout: the room is no more than a pause where the store did
+        // not fit without them either, and a buy where the rent comes to it.
+        let bought = |cures: bool| {
+            let mut sel = ZSelect::new();
+            (1..=2_000).find(|&step| {
+                let refilling = step > 20 && step % 10 < 5;
+                let paid = sel.excess();
+                let d = pressed(&mut sel, step, refilling, cures);
+                if refilling && !cures {
+                    assert_eq!(sel.excess(), paid, "step {step}");
+                    assert!(!sel.pressure(), "step {step}");
+                }
+                d.event == Some(Event::BuildStart)
+            })
+        };
+        let alone = {
+            let mut sel = ZSelect::new();
+            (1..=200)
+                .find(|&s| pressed(&mut sel, s, false, false).event == Some(Event::BuildStart))
+                .expect("the pressure buys")
+        };
+        let paused = bought(false).expect("so do the reads between the pauses");
+        assert!(paused <= 3 * alone, "{alone} {paused}");
     }
 
     #[test]
@@ -7850,6 +7892,7 @@ mod tests {
                         }),
                         displaced: marked && displaced,
                         refilling: marked && refilling,
+                        cures: !displaced,
                         ..Input::default()
                     });
                     d.event == Some(Event::Relax)
@@ -7858,6 +7901,7 @@ mod tests {
         };
         let slow = steps(false, false, false);
         assert_eq!(steps(true, false, false), slow, "the forms still stand");
+        assert_eq!(steps(true, true, false), slow, "and were not the misfit");
         // The mark is for the one reading after the refill and no later.
         assert_eq!(steps(false, true, true), steps(false, false, true));
         assert_eq!(

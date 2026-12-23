@@ -203,3 +203,27 @@ fn a_store_that_owes_a_refill_does_not_sleep() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+/// The room of forms given up forgives the compact form's rent only where
+/// the misfit was their bytes.
+#[test]
+fn only_the_caches_own_misfit_is_cured_by_its_room() {
+    let (d, mut db) = store("cured");
+    db.with_maint(|m| {
+        let now = std::time::Duration::from_secs(100);
+        for caches in [false, true] {
+            m.z_misfit_caches = caches;
+            let given = &m.shared.room_given;
+            given.store(zselect::PAGE, AtomicOrdering::Relaxed);
+            assert!(m.z_refilling(&zselect::Census::default(), now));
+            assert_eq!(m.z_refill_cures, caches);
+            // For as long as that room fills.
+            m.z_misfit_caches = !caches;
+            assert!(m.z_refilling(&zselect::Census::default(), now));
+            assert_eq!(m.z_refill_cures, caches);
+        }
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
