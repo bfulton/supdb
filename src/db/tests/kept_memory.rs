@@ -627,6 +627,9 @@ fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
     rd.snapshot();
     assert_eq!(values(&rd, &key(2_999)), [&b"later"[..]], "premise: moved");
     assert!(listed(), "a read inside it over a later state");
+    // By a count, whose end is the other one an operation has.
+    assert_eq!(rd.count(&key(2_999)).unwrap(), 1);
+    assert!(listed(), "a count inside it over a later state");
     while let Some((k, v)) = c.next_value().unwrap() {
         assert_eq!((k, v), (&key(n)[..], &key(n)[..]), "of the cursor's state");
         n += 1;
