@@ -478,7 +478,10 @@ impl Db {
             // whole; the directory's fsync after it, which the second slot's
             // making issues, covers the rename and every name made before it.
             {
-                let out = manifest_image(dir, 0, 0, 0, true, &[], &[])?;
+                // The slot says a log stands (`MANIFEST_HAS_LOG`), whose name
+                // was made before the rename that makes this a slot.
+                let says = MANIFEST_CLEAN | MANIFEST_HAS_LOG;
+                let out = manifest_image(dir, 0, 0, 0, says, &[], &[])?;
                 let tmp = dir.join(CREATE_TEMP);
                 let f = vault::open_slot(&tmp)?;
                 f.plain().write_all_at(&out, 0)?;
@@ -908,7 +911,7 @@ impl Db {
                 Vec::new(),
                 0,
                 SlotChoice { durable: 0 },
-                0,
+                (0, true),
             )?));
             // SAFETY: the one key of the store this create makes, moved into
             // the `Db` it returns.
@@ -1281,9 +1284,8 @@ impl Db {
         // check -- the write a power cut tore, which is the newer, since a
         // publish writes the slot an open did not take and the open syncs
         // both before it writes anything. So the sequence the walk of the
-        // log takes as covered never falls below what an earlier open took
-        // but by damage to a synced slot, and a look past a hole the
-        // earlier open's walk took, below that sequence, is taken again.
+        // log takes as covered, and the place it begins at, never fall
+        // behind what an earlier open took but by damage to a synced slot.
         // A fall back past the other slot is counted (`Db::slot_fell_back`).
         debug_assert!(
             passed_over.is_none_or(|s| s >= manifest.seq)
@@ -1491,11 +1493,12 @@ impl Db {
         // Whether zero there says that no log file had retired
         // (`Manifest::needs_log`).
         let told = matches!(manifest.format, STORE_FORMAT | STORE_FORMAT_ONE);
-        // Whether the slot taken says no partition it names holds a record
-        // with no value (`MANIFEST_CLEAN`): every slot this open writes
-        // says what that one did, since it names those partitions before
-        // they are walked below.
-        let clean = manifest.clean;
+        // What the slot taken says of the store: that no partition it names
+        // holds a record with no value (`MANIFEST_CLEAN`), and that a log
+        // stands (`MANIFEST_HAS_LOG`). Every slot this open writes says what
+        // that one did, since it is written before those partitions are
+        // walked and the log is opened below.
+        let says = manifest.says();
         let (sealed, mut live) = (manifest.covered, manifest.names);
         // What the slot taken names held to the directory before anything
         // is removed or written: an open that refuses leaves every file as
@@ -1509,12 +1512,13 @@ impl Db {
             one.as_ref().map(|o| &**o.one()),
         )?;
         Db::number_refusal(&live, &listed)?;
-        Db::log_refusal(dir, taken, told, needs_log, place, &listed)?;
+        let said = (told, manifest.has_log);
+        Db::log_refusal(dir, taken, said, needs_log, place, &listed)?;
         if !told && needs_log == 0 {
             // The slots this open writes in the taken one's place need the
             // oldest log file there is, which is removed only behind a slot
             // that covers it.
-            needs_log = Db::log_ids(&listed).min().unwrap_or(0);
+            needs_log = Db::log_ids(&listed).first().copied().unwrap_or(0);
         }
         // And what it does not name, before the log is replayed, which an
         // open that refuses here would have done for nothing.
@@ -1594,9 +1598,7 @@ impl Db {
         // mark goes.
         if held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK) {
             for n in &listed {
-                let ours = (n.starts_with("wal-") && !n.ends_with(".aside"))
-                    || (n.starts_with("direct-") && n.ends_with(".tmp"));
-                if ours {
+                if Db::log_id(n).is_some() || Db::run_id(n).is_some() {
                     let file = dir.join(n);
                     match vault::guard(&file)? {
                         vault::Linked::Made => {}
@@ -1670,14 +1672,8 @@ impl Db {
                 open_synced.push(".".into());
             }
             mseq += 1;
-            let to = slot.write_shape(
-                dir,
-                mseq,
-                sealed,
-                (needs_log, clean),
-                &live,
-                take(&mut tear),
-            )?;
+            let to =
+                slot.write_shape(dir, mseq, sealed, (needs_log, says), &live, take(&mut tear))?;
             open_synced.push(MANIFEST_SLOTS[to].into());
             synced[to] = mseq;
             if upgrade {
@@ -1688,7 +1684,7 @@ impl Db {
                     mseq - 1,
                     sealed,
                     needs_log,
-                    clean,
+                    says,
                     &live,
                     &[],
                     take(&mut tear),
@@ -1730,11 +1726,7 @@ impl Db {
         let mut stale_deletes = 0u64;
         for name in &listed {
             let name = name.clone();
-            if let Some(id) = name
-                .strip_prefix("direct-")
-                .and_then(|r| r.strip_suffix(".tmp"))
-                .and_then(|r| r.parse::<u64>().ok())
-            {
+            if let Some(id) = Db::run_id(&name) {
                 direct_tmps.push((id, dir.join(&name)));
             } else if Db::cov_range(&name).is_some_and(|(_, b)| b <= sealed) {
                 let _ = vault::remove_file(dir.join(&name));
@@ -1760,7 +1752,7 @@ impl Db {
             synced,
             tear,
             needs_log,
-            clean,
+            says,
         };
         // Empty temp names: the file a store makes ahead of its next run
         // (`Options::run_spare`), which no run began in. Removed once the
@@ -1842,13 +1834,7 @@ impl Db {
             }
         }
         if !runs.is_empty() {
-            let mut chain: Vec<u64> = Vec::new();
-            for name in &listed {
-                if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
-                    chain.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
-                }
-            }
-            chain.sort_unstable();
+            let chain = Db::log_ids(&listed);
             // What the log holds before a run is made durable before the
             // run's piece is: a piece is synced and named in the manifest,
             // and frames that a killed process left in the page cache
@@ -1954,16 +1940,14 @@ impl Db {
             vault::sync_dir(dir)?;
         }
         (slot, synced) = (slots.slot, slots.synced);
-        let mut wal_ids: Vec<u64> = Vec::new();
+        let mut wal_ids = Db::log_ids(&listed);
         // Every spare the open finds, and log files after the one the log
         // ended at: removed once the open has decided the store is what
         // it reads, with everything else it removes.
         let mut spare_extra: Vec<PathBuf> = Vec::new();
         let mut wal_later: Vec<u64> = Vec::new();
         for name in &listed {
-            if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
-                wal_ids.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
-            } else if name.starts_with("spare-") {
+            if Db::spare_id(name).is_some() {
                 // A retired log kept for recycling, by a life before this
                 // one: never this life's pool. Once an open has decided
                 // where history ends, nothing on the device that can later
@@ -1982,7 +1966,6 @@ impl Db {
                 spare_extra.push(dir.join(name));
             }
         }
-        wal_ids.sort_unstable();
         // The platform's one reading for the whole open (`Platform`).
         let reading = Platform::read(&opts);
         let platform = Platform::Read(&reading);
@@ -2353,7 +2336,7 @@ impl Db {
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
             // after it (`MANIFEST_CLEAN`): its records walked once, here.
-            let bare = if !clean && seg.level > 0 {
+            let bare = if says & MANIFEST_CLEAN == 0 && seg.level > 0 {
                 Some(seg.walk_bare(starts_random)?)
             } else {
                 None
@@ -2388,7 +2371,14 @@ impl Db {
         // the next open walks none (`MANIFEST_CLEAN`).
         if bare_walked > 0 && bare_found == 0 {
             mseq += 1;
-            let to = slot.write_shape(dir, mseq, sealed, (needs_log, true), &live, false)?;
+            let to = slot.write_shape(
+                dir,
+                mseq,
+                sealed,
+                (needs_log, says | MANIFEST_CLEAN),
+                &live,
+                false,
+            )?;
             synced[to] = mseq;
         }
         // A piece laid below the fence its name gives, by a writer before
@@ -2489,8 +2479,9 @@ impl Db {
         // The live file ends where its walk did, and a cut that put its end
         // there returned from its sync: this life appends from the walk's
         // end, behind every record the walk took: over none a cut took
-        // back, and, where the walk looks past a hole
-        // (`vault::LogCipher::by_nonce`), behind what the look took.
+        // back, and, in a file whose records say no link and whose slot
+        // says no place, behind what the look past a hole took
+        // (`vault::LogCipher::by_nonce`).
         debug_assert!(
             keep_tail > 1
                 || vault::len(&wal_path).map_or(true, |n| n <= valid_len)
@@ -2526,15 +2517,19 @@ impl Db {
         // under the link it had, the commits this life synced in it were
         // refused at the open after as another history's.
         let after = links.get(live_wal).copied().flatten();
+        // What the life's first page header names: every commit replayed,
+        // where a sync this open issued covers each file they were read
+        // from, and otherwise what the headers and the slot say already.
+        // Left at those where the open had synced the rest, a store of
+        // one commit a life never named one, and a record lost before its
+        // last read as the log's end.
+        let known = if loose_wals.is_empty() && settled {
+            from
+        } else {
+            named.max(sealed)
+        };
         let mut wal = Wal::open_append(
-            &wal_path,
-            wal_id,
-            from,
-            kind,
-            settled,
-            named.max(sealed),
-            after,
-            valid_len,
+            &wal_path, wal_id, from, kind, settled, known, after, valid_len,
         )?;
         // So does a live file that holds a header alone: one just made, as
         // in a checkpoint, which holds no log, or one a killed process had
@@ -2962,7 +2957,7 @@ impl Db {
             retiring,
             mseq,
             slot,
-            needs_log,
+            (needs_log, manifest.has_log),
         )?));
         let direct_inline = Db::direct_inline_of(&r.opts);
         let mut db = Db {

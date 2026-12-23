@@ -1319,6 +1319,95 @@ fn a_creation_names_its_temp_behind_a_barrier_and_its_first_slot_whole_at_every_
     }
 }
 
+/// A checkpoint holds no log and its slot says so. The first slot its own
+/// life writes says a log stands, which the open began under a name no
+/// barrier had covered: at every cut of that life the store opens and
+/// holds what the checkpoint did, never refused for a log the cut took.
+#[test]
+fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
+    let opts = Options {
+        sync: SyncPolicy::EveryN(1 << 30),
+        ..base()
+    };
+    let commits = |db: &mut Db, from: usize, to: usize| {
+        for i in from * 3..to * 3 {
+            db.append(&key(i), &val(i));
+            if i % 3 == 2 {
+                db.commit().unwrap();
+            }
+        }
+    };
+    let (d, c) = (scratch("cp-life"), scratch("cp-life-of"));
+    let _ = std::fs::remove_dir_all(&c);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    commits(&mut db, 0, 2);
+    db.checkpoint(&c).unwrap();
+    drop(db);
+    let found = files_of(&c);
+    assert!(!found.iter().any(|(n, _)| n.starts_with("wal-")));
+    let life = |s: &cutfs::Session, opts: &Options| {
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        commits(&mut db, 2, 4);
+        db.seal().unwrap();
+        db.settle().unwrap();
+        s.cut_now();
+        drop(db);
+    };
+    // A slot written before its segments are synced (`manifest_pending`)
+    // comes before the directory's sync for their names: one for the
+    // log's comes first.
+    {
+        lay(&d, &found);
+        let s = cutfs::watch(&[&d]);
+        let pending = Options {
+            manifest_pending: true,
+            direct_puts: false,
+            run_spare: false,
+            ..opts.clone()
+        };
+        life(&s, &pending);
+        let root = std::fs::canonicalize(&d).unwrap();
+        let trail = s.trail();
+        let at = |what: &str, p: &Path| {
+            let end = format!(" {what} {}", p.display());
+            trail
+                .iter()
+                .position(|l| l.starts_with('s') && l.ends_with(&end))
+                .unwrap_or_else(|| panic!("no {end}: {trail:#?}"))
+        };
+        let made = at("create", &root.join("wal-00000000"));
+        let slot = at("pwrite", &root.join("manifest.alt"));
+        let barrier = format!(" fsync {}", root.display());
+        assert!(
+            made < slot && trail[made..slot].iter().any(|l| l.ends_with(&barrier)),
+            "the slot says a log stands whose name is behind no barrier: {trail:#?}"
+        );
+    }
+    lay(&d, &found);
+    let s = cutfs::watch(&[&d]);
+    life(&s, &opts);
+    let total = s.steps();
+    let mut slots = 0;
+    for at in 1..=total {
+        for mode in std::iter::once(Mode::Drop).chain((0..12).map(|t| Mode::Tear(at * 131 + t))) {
+            s.restore(Mode::Drop);
+            lay(&d, &found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            life(&s, &opts);
+            s.restore(mode);
+            slots += usize::from(files_of(&d) != found);
+            holds_a_prefix(&d, &opts, 2, 4)
+                .unwrap_or_else(|e| panic!("cut before step {at}, {mode:?}: {e}"));
+        }
+    }
+    assert!(slots > 0, "no cut left the life anything");
+    drop(s);
+    for p in [&d, &c] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
 /// A form file in a store of files is named only once its bytes are
 /// synced: on the layer's trail every rename of a form file's temp name
 /// comes after a sync of that temp name since it was made, on its build's
@@ -3945,7 +4034,6 @@ fn files_of(d: &Path) -> Vec<(String, Vec<u8>)> {
 
 /// `d` made to hold exactly `files`, each synced and the names with them:
 /// what the layer takes as on the device.
-#[cfg(feature = "cipher")]
 fn lay(d: &Path, files: &[(String, Vec<u8>)]) {
     use std::io::Write;
     for e in std::fs::read_dir(d).unwrap().flatten() {
@@ -4322,8 +4410,8 @@ fn a_life_after(
     files
 }
 
-/// `found` laid and opened outside the layer: it holds `n` commits, and
-/// its open took one record past the hole.
+/// `found` laid and opened outside the layer: it holds `n` commits, those
+/// behind the hole among them.
 #[cfg(feature = "cipher")]
 fn holds_past_the_hole(name: &str, opts: &Options, found: &[(String, Vec<u8>)], n: usize) {
     let p = scratch(&format!("{name}-premise"));
@@ -4354,8 +4442,9 @@ fn cut_counts(cuts: &[String]) -> [usize; 4] {
 }
 
 /// A store under a cipher whose live log holds a hole in the middle of
-/// the commits the manifest covers is opened: the open looks past the hole
-/// and appends behind the records it took there. A power cut before any
+/// the commits the manifest covers is opened: the walk begins at the place
+/// the slot says, behind the hole, and the open appends after the last
+/// record it reads there. A power cut before any
 /// step of that open, or of the commits after it -- the life's records
 /// past the hole among them, synced and not -- leaves a store that opens
 /// with what it held and every commit promised since. Held to a count:
@@ -4381,17 +4470,11 @@ fn a_reopen_past_a_hole_in_a_sealed_log_holds_the_store_at_every_cut() {
 }
 
 /// The store a life past a hole in its sealed log appended behind it and
-/// synced, opened again: the look past the hole finds the record the first
-/// life's walk took, ahead of every record the life appended -- one of
-/// which bears the count the hole's nonce names as its next -- and goes on
-/// into them. A power cut before any step of that open or of the commits
-/// after it, which tears this life's records past the hole as well, leaves
-/// a store that opens -- a second time past the hole, and a third -- with
-/// what it held and every commit promised since. Scanned whole under the
-/// hole's nonce first, the look found the life's record ahead of the
-/// first life's, refused it as a batch above the floor, and the open cut
-/// the file back to the hole with every commit the life had synced (seed
-/// 1000790 of the fuzz's `cipher-rollback`).
+/// synced, opened again: the walk begins at the place the slot says and
+/// goes on into the records that life appended. A power cut before any step
+/// of that open or of the commits after it, which tears this life's records
+/// past the hole as well, leaves a store that opens with what it held and
+/// every commit promised since.
 #[cfg(feature = "cipher")]
 #[test]
 fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut() {
@@ -4417,9 +4500,8 @@ fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut
 /// again, and a seal and its publish in that life: a power cut before
 /// any step of it -- the manifest slot's write, cut and torn, and its
 /// fdatasync among them -- leaves a store that opens with what it held
-/// and every commit promised since. The slot the open after takes is the
-/// newest that checks, and the floor the look past the hole is taken
-/// against never falls below what the open before took. Held to a count:
+/// and every commit promised since: the slot the open after takes is the
+/// newest that checks, and its place is behind the hole. Held to a count:
 /// cuts were taken before the slot's writes and its fdatasync.
 #[cfg(feature = "cipher")]
 #[test]
@@ -4443,14 +4525,12 @@ fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
 }
 
 /// A store whose live log holds a hole under what its manifest covers,
-/// which a life opened past -- its look taking the record behind the hole
-/// against the manifest's floor -- and appended behind and synced, with its
-/// manifest's slots then put back, on the device, to an earlier publish
-/// whose floor is below the hole: what only damage to a synced slot
-/// leaves, the one way the floor the look is taken against falls. Against
-/// the lower floor the look past the hole refuses the record behind it,
-/// and the walk ends at the hole; the commits behind it -- the ones the
-/// later publish covered and the ones the life synced -- are not cut
+/// which a life opened past, from the place its slot says, and appended
+/// behind and synced, with its manifest's slots then put back, on the
+/// device, to an earlier publish whose place is ahead of the hole: what
+/// only damage to a synced slot leaves. From that place the walk ends at
+/// the hole; the commits behind it -- the ones the later publish covered
+/// and the ones the life synced -- are not cut
 /// silently: the open is refused, in words that say a durable record is
 /// missing, and the directory is left as it was found. And with one slot
 /// damaged the open takes the other, the newest that checks, counted as a

@@ -1515,8 +1515,13 @@ impl Reader {
     /// live partition does. A partition that does is one an open found
     /// (`Seg::bare`), and goes only by a merge, so the live set holds every
     /// one a slot written now could name.
-    pub(super) fn parts_clean(&self) -> bool {
-        !self.state().segs_bare && !self.shared.as_older.load(AtomicOrdering::Relaxed)
+    pub(super) fn parts_say(&self) -> u32 {
+        let clean = !self.state().segs_bare && !self.shared.as_older.load(AtomicOrdering::Relaxed);
+        if clean {
+            MANIFEST_CLEAN
+        } else {
+            0
+        }
     }
 
     /// Whether a live partition is due a merge with nothing over it

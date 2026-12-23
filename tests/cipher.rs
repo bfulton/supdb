@@ -2601,6 +2601,62 @@ fn a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused() {
     }
 }
 
+/// The same where the slot fallen back to is from before any log file had
+/// retired, and needs none by its number: the commits of the first log
+/// file, synced and then sealed by a life after, are in the damaged slot's
+/// segments and in no log. In the clear and under a cipher the open refuses
+/// or reads them all, whichever slot is damaged.
+#[test]
+fn a_fall_back_to_a_slot_from_before_any_log_retired_loses_no_synced_commit() {
+    for clear in [true, false] {
+        let dir = common::scratch_name(&format!("fallback-first-{clear}"));
+        let opts = || Options {
+            encryption: if clear {
+                Encryption::None
+            } else {
+                under(9).encryption
+            },
+            seal_rotates_wal: true,
+            recycle_wal: false,
+            direct_ingest: false,
+            ..common::files(small())
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for i in 0..50 {
+            db.put(&k(i), &v(i, 0));
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        db.crash();
+        let mut db = Db::open(&dir, opts()).unwrap();
+        db.put(&k(50), &v(50, 0));
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        db.crash();
+        assert!(!dir.join("wal-00000000").exists(), "premise: retired");
+        let good = snapshot(&dir);
+        let mut refused = 0;
+        for slot in ["manifest", "manifest.alt"] {
+            let mut bad = good.clone();
+            let b = &mut bad.iter_mut().find(|(n, _)| n == slot).unwrap().1;
+            if b.len() < 30 {
+                continue;
+            }
+            b[27] ^= 0x5a;
+            restore(&dir, &bad);
+            match Db::open(&dir, opts()) {
+                Ok(db) => (0..51).for_each(|i| {
+                    assert_eq!(db.count(&k(i)).unwrap(), 1, "clear {clear}, {slot}: {i}")
+                }),
+                Err(_) => refused += 1,
+            }
+        }
+        assert_eq!(refused, 1, "clear {clear}: the newer slot damaged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A store dropped without its close, its memory gone with it, opens from
 /// its directory as everything it had committed; and a copy of the
 /// directory taken while the store is open opens beside it, under the same
@@ -2765,6 +2821,63 @@ fn a_sealed_log_of_the_old_form_cut_inside_its_headers_is_begun_again() {
     let db = Db::open(&dir, opts()).unwrap();
     assert_eq!(db.count(b"after").unwrap(), 1);
     drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store v0.1.0 left with commits in its live log, opened and gone on
+/// in: the file stays of v0.1.0's form, whatever its open appends there,
+/// and a cut of it at any byte past what was found opens to the commits
+/// before the cut, goes on, and opens again.
+#[test]
+fn a_live_log_of_the_old_form_is_gone_on_in_and_cut_at_any_byte() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v0.1.0/files-cipher/store");
+    let dir = common::scratch_name("old-live-log");
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(&fixture).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+    }
+    let opts = || Options {
+        encryption: Encryption::Cipher(StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7)),
+        direct_ingest: false,
+        // Nothing synced past what was found, so that a cut is a power
+        // loss's and not damage.
+        sync: supdb::SyncPolicy::EveryN(u32::MAX),
+        ..Options::default()
+    };
+    let live = dir.join("wal-00000002");
+    let mut db = Db::open(&dir, opts()).unwrap();
+    let mut ends = vec![db.wal_durable().2 as usize];
+    assert_eq!(db.wal_durable().0, live, "premise: the file found is live");
+    for i in 0..4 {
+        db.append(format!("on{i}").as_bytes(), b"x");
+        db.commit().unwrap();
+        ends.push(db.wal_durable().2 as usize);
+    }
+    db.crash();
+    let whole = snapshot(&dir);
+    let log = std::fs::read(&live).unwrap();
+    assert!(log.starts_with(b"SUPDBWE"), "the file changed its form");
+    assert!(log.len() == ends[4] && ends[0] > 92, "premise: {ends:?}");
+    for cut in (ends[0]..=ends[4]).step_by(7).chain(ends.iter().copied()) {
+        restore(&dir, &whole);
+        std::fs::write(&live, &log[..cut]).unwrap();
+        let kept = ends[1..].iter().filter(|&&e| e <= cut).count();
+        for life in 0..2 {
+            let mut db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+            for i in 0..4 {
+                let n = db.count(format!("on{i}").as_bytes()).unwrap();
+                assert_eq!(n, u64::from(i < kept), "cut {cut}, life {life}: {i}");
+            }
+            let after = db.count(b"after").unwrap();
+            assert_eq!(after, life, "cut {cut}, life {life}");
+            db.append(b"after", b"x");
+            db.commit().unwrap();
+            db.crash();
+        }
+        assert!(std::fs::read(&live).unwrap().starts_with(b"SUPDBWE"));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6688,6 +6801,135 @@ fn a_mark_stands_over_a_reopen_and_a_sync_after_it() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Lives of one commit and of several, each left without a close: damage to
+/// any commit but the store's last is refused at the open,
+/// under a cipher as in the clear.
+/// The first page header a life writes names every commit its open replayed
+/// and synced; it named what the headers before it did, so a store of one
+/// commit a life had no commit named, and one bit in the first record
+/// opened it empty.
+#[test]
+fn a_sealed_commit_of_a_life_with_no_close_is_named_by_the_life_after() {
+    use common::MidLife::*;
+    let opts = |recycle_wal: bool, one_file: bool| Options {
+        sync: supdb::SyncPolicy::Always,
+        direct_ingest: false,
+        seal_rotates_wal: true,
+        recycle_wal,
+        one_file,
+        ..under(56)
+    };
+    let files = || opts(false, false);
+    let one = || opts(false, true);
+    let recycled = || opts(true, false);
+    common::lives_in_a_log("sealed-lives-drop", &files, (30, 1), false, Commits);
+    common::lives_in_a_log("sealed-lives-kill", &files, (30, 1), true, Commits);
+    common::lives_in_a_log("sealed-lives-one", &one, (10, 1), true, Commits);
+    common::lives_in_a_log("sealed-lives-rotated", &files, (10, 1), true, Rotates);
+    common::lives_in_a_log("sealed-lives-recycled", &recycled, (10, 1), true, Recycles);
+    common::lives_in_a_log("sealed-lives-longer", &files, (4, 4), false, Commits);
+}
+
+/// What a mark refuses of a copy, and what it does not. The store commits
+/// past a mark with no sync, a copy is taken, and a cut of the log takes
+/// those commits; the store opens under the mark, goes on, syncs, and a
+/// newer mark is taken. Under the newer mark: a copy from before it is
+/// refused, whole or with its unsynced tail cut away, by what it lacks; the
+/// copy whose unsynced tail reaches past the mark is another history the
+/// mark cannot tell from its own, and opens as what it was. Its log put
+/// under the store's own files is no copy but a splice, and is refused.
+#[test]
+fn a_newer_mark_refuses_the_copies_that_end_before_it_and_no_other() {
+    let dir = common::scratch_name("mark-copies");
+    let opts = |c: StoreCipher| Options {
+        encryption: Encryption::Cipher(c),
+        sync: supdb::SyncPolicy::EveryN(1000),
+        seal_rotates_wal: false,
+        direct_ingest: false,
+        ..common::files(small())
+    };
+    let commit = |db: &mut Db, from: u32, to: u32, r: u32| {
+        for i in from..to {
+            db.put(&k(i), &v(i, r));
+            db.commit().unwrap();
+        }
+    };
+    let last = |db: &Db, i: u32| {
+        let mut got = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        got.pop()
+    };
+    let mut db = Db::create(&dir, opts(cipher(55))).unwrap();
+    commit(&mut db, 0, 10, 0);
+    db.sync().unwrap();
+    let first = db.cipher_mark().unwrap();
+    commit(&mut db, 10, 50, 1);
+    assert_eq!(db.cipher_mark().unwrap(), first, "premise: none synced");
+    let cut = power_cut_copy(&db, &dir);
+    db.crash();
+    let long = snapshot(&dir);
+    let log = |s: &[(String, Vec<u8>)]| {
+        s.iter()
+            .find(|(n, _)| n == "wal-00000000")
+            .expect("premise: one log file")
+            .1
+            .clone()
+    };
+    assert!(log(&long).len() > log(&cut).len(), "premise: a tail");
+    // The cut took the tail; the store goes on under the newest mark.
+    restore(&dir, &cut);
+    let mut db = Db::open(&dir, opts(cipher(55).expect(first))).unwrap();
+    assert_eq!(last(&db, 10), None, "premise: the tail is gone");
+    commit(&mut db, 10, 16, 2);
+    db.sync().unwrap();
+    let mark = db.cipher_mark().unwrap();
+    assert!(mark.seq() > first.seq());
+    db.crash();
+    let own = snapshot(&dir);
+    let under = |files: &[(String, Vec<u8>)]| {
+        restore(&dir, files);
+        Db::open(&dir, opts(cipher(55).expect(mark)))
+    };
+    // From before the mark: the older copy, which is the other's with its
+    // tail cut.
+    let e = under(&cut).err().expect("a copy behind the mark");
+    let behind = "the mark the caller holds says every commit below";
+    assert!(e.to_string().contains(behind), "{e}");
+    assert!(
+        snapshot(&dir)
+            .iter()
+            .filter(|(n, _)| n != "LOCK")
+            .eq(cut.iter().filter(|(n, _)| n != "LOCK")),
+        "the refusal changed the directory"
+    );
+    // Its tail reaching past the mark: open, as what it was.
+    let db = under(&long).unwrap();
+    assert_eq!(last(&db, 10), Some(v(10, 1)), "the copy's own value");
+    db.crash();
+    // Its files after a slot of the store's own that covers the newer
+    // commits: the log is not what the slot's place follows.
+    restore(&dir, &own);
+    let mut db = Db::open(&dir, opts(cipher(55).expect(mark))).unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(
+        std::fs::metadata(dir.join("manifest.alt")).unwrap().len() > 0,
+        "premise: a slot of the store's own past the creation's"
+    );
+    db.crash();
+    let mut spliced = snapshot(&dir);
+
+    for (n, b) in &mut spliced {
+        if n == "wal-00000000" {
+            *b = log(&long);
+        }
+    }
+    let e = under(&spliced).err().expect("a splice").to_string();
+    assert!(e.contains("was not written after the history"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Options under `c`, as `under` gives them for a cipher of its own.

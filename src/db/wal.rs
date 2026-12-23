@@ -2891,6 +2891,13 @@ impl Wal {
             // A paged file walked where it lies, around its page headers,
             // and the length answered in the file's own bytes either way.
             let paged = buf.len() >= WAL_MAGIC.len() && wal_paged(buf);
+            // Every log file a release wrote is laid in pages. A header
+            // whose kind lacks the bit is a changed byte: read as a plain
+            // stream, its first page header fails as a frame, and the file
+            // would be cut as one that holds nothing.
+            if !paged && buf.len() >= WAL_MAGIC.len() && wal_kind(buf).is_some() {
+                return Err(wal_kind_unread(id, buf));
+            }
             return Wal::replay_frames(buf, paged, id, from, floor, first, apply, fill);
         };
         #[cfg(not(feature = "cipher"))]

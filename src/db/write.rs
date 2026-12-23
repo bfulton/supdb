@@ -261,25 +261,15 @@ impl Db {
         Ok(())
     }
 
-    /// The ids of the log files among a directory's names.
-    pub(super) fn log_ids(listed: &[String]) -> impl Iterator<Item = u64> + '_ {
-        listed
-            .iter()
-            .filter_map(|n| n.strip_prefix("wal-")?.parse().ok())
-    }
-
     /// The names of a store held to the numbers one counts to
     /// (`NUMBER_END`), those the slot taken gives (`names`) and those of the
     /// log files and runs in the directory (`listed`): the next of each
     /// takes the number after the greatest there is.
     pub(super) fn number_refusal(names: &[String], listed: &[String]) -> Result<()> {
         let past = |n: &&String| {
-            let id = Db::name_id(n).or_else(|| {
-                let run = n
-                    .strip_prefix("direct-")
-                    .and_then(|r| r.strip_suffix(".tmp"));
-                run.or_else(|| n.strip_prefix("wal-"))?.parse().ok()
-            });
+            let id = Db::name_id(n)
+                .or_else(|| Db::run_id(n))
+                .or_else(|| Db::log_id(n));
             let ends = [id, Db::name_end_seq(n), Db::cov_range(n).map(|r| r.1)];
             ends.into_iter().flatten().any(|i| i >= NUMBER_END)
         };
@@ -304,8 +294,8 @@ impl Db {
     /// store's first log file once there is a second: the first is named
     /// durably before a second is made, by the creation or by the
     /// rotation (`Db::rotate_wal_as`), so a later one listed (`listed`)
-    /// with the first gone says a newer slot retired the first.
-    ///
+    /// with the first gone says a newer slot retired the first. And where the slot needs no file by its id but says a log stands
+    /// (`has_log`, `MANIFEST_HAS_LOG`), a directory with no log file at all.
     /// Under a cipher, where the slot says a `place`, the same of the file
     /// that is in and every file after it: with none of them there the log
     /// from the place on is gone. And where that file is the last, with
@@ -315,12 +305,12 @@ impl Db {
     pub(super) fn log_refusal(
         dir: &Path,
         slot: &str,
-        told: bool,
+        (told, has_log): (bool, bool),
         needs_log: u64,
         place: Option<vault::Place>,
         listed: &[String],
     ) -> Result<()> {
-        let last = Db::log_ids(listed).max();
+        let last = Db::log_ids(listed).last().copied();
         let needs_log = match place {
             Some(p) if last < Some(p.id) => p.id,
             _ => needs_log,
@@ -330,8 +320,16 @@ impl Db {
                 return Err(Wal::header_gone(slot, p.id));
             }
         }
-        let first_gone = told && Db::log_ids(listed).any(|i| i > 0);
+        let first_gone = told && last > Some(0);
         if needs_log == 0 && place.is_none() && !first_gone {
+            if has_log && last.is_none() {
+                return Err(err(&format!(
+                    "refused: the manifest slot {slot} says the store keeps a log, and the \
+                     directory holds no log file: the commits it held past what the slot \
+                     covers are lost with it, and the file is to be restored from a copy; \
+                     nothing was removed"
+                )));
+            }
             return Ok(());
         }
         let name = format!("wal-{needs_log:08}");
@@ -494,14 +492,8 @@ impl Db {
             .map(|i| i + 1)
             .max()
             .unwrap_or(0);
-        let runs: std::collections::HashSet<u64> = listed
-            .iter()
-            .filter_map(|n| {
-                n.strip_prefix("direct-")
-                    .and_then(|r| r.strip_suffix(".tmp"))
-                    .and_then(|r| r.parse::<u64>().ok())
-            })
-            .collect();
+        let runs: std::collections::HashSet<u64> =
+            listed.iter().filter_map(|n| Db::run_id(n)).collect();
         let whole =
             |n: &str| -> Option<Blob<MmapBytes>> { Blob::open(vault::map(dir.join(n)).ok()?).ok() };
         let refused = |what: String| {
@@ -734,7 +726,7 @@ impl Db {
     pub(super) fn cov_range(name: &str) -> Option<(u64, u64)> {
         let (a, b) = name.strip_prefix("cov-")?.split_once('-')?;
         let (a, b) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
-        (a < b).then_some((a, b))
+        (a < b && name == Db::cov_name(a, b)).then_some((a, b))
     }
 
     /// The range `[a, b)` a run this open took holds noted (`cov_name`),
@@ -916,7 +908,7 @@ impl Db {
             dir,
             *mseq,
             sealed,
-            (slots.needs_log, slots.clean),
+            (slots.needs_log, slots.says),
             live,
             std::mem::take(&mut slots.tear),
         )?;
@@ -993,13 +985,10 @@ impl Db {
         // Each numbered run's start and its records, and the damaged runs
         // by their starts, for the history's reach below.
         let mut starts: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut names: std::collections::BTreeMap<u64, &String> = std::collections::BTreeMap::new();
         let mut damaged: Vec<(u64, std::io::Error)> = Vec::new();
         for name in listed {
-            let Some(id) = name
-                .strip_prefix("direct-")
-                .and_then(|r| r.strip_suffix(".tmp"))
-                .and_then(|r| r.parse::<u64>().ok())
-            else {
+            let Some(id) = Db::run_id(name) else {
                 continue;
             };
             let tmp = dir.join(name);
@@ -1028,6 +1017,13 @@ impl Db {
             }
             if let Some((start, _)) = SegmentWriter::run_start_of(&tmp)? {
                 starts.insert(start, run.len() as u64);
+                if let Some(other) = names.insert(start, name) {
+                    return Err(err(&format!(
+                        "refused: {other} and {name} are runs of ordered ingest that start at \
+                         one sequence, {start}, and a store writes one: take the copy away; \
+                         nothing was removed"
+                    )));
+                }
             }
             // In a store whose runs take numbers, a run with no note to
             // read had none written to the device: the note is the file's
@@ -1079,13 +1075,7 @@ impl Db {
             }
             Ok(next)
         };
-        let mut chain: Vec<u64> = Vec::new();
-        for name in listed {
-            if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
-                chain.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
-            }
-        }
-        chain.sort_unstable();
+        let chain = Db::log_ids(listed);
         let mut at = sealed;
         for (i, &id) in chain.iter().enumerate() {
             let (next, _, ended) = Wal::replay(
@@ -1174,17 +1164,12 @@ impl Db {
         let acted = acts
             || listed.iter().any(|n| {
                 Db::cov_range(n).is_some()
-                    || (n.starts_with("direct-") && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
+                    || (Db::run_id(n).is_some() && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
             });
         if !acted {
             return Ok(false);
         }
-        let mut chain: Vec<u64> = listed
-            .iter()
-            .filter_map(|n| n.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")))
-            .filter_map(|r| r.parse().ok())
-            .collect();
-        chain.sort_unstable();
+        let chain = Db::log_ids(listed);
         let mut named = 0u64;
         for &id in &chain {
             named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
@@ -1203,11 +1188,7 @@ impl Db {
         let mut covs: Vec<(u64, u64)> = covs.iter().map(|&(a, b, _)| (a, b)).collect();
         let mut runs: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         for name in listed {
-            let Some(id) = name
-                .strip_prefix("direct-")
-                .and_then(|r| r.strip_suffix(".tmp"))
-                .and_then(|r| r.parse::<u64>().ok())
-            else {
+            let Some(id) = Db::run_id(name) else {
                 continue;
             };
             let tmp = dir.join(name);
@@ -2662,14 +2643,8 @@ impl Db {
     #[inline(never)]
     pub(super) fn remake_live(&mut self, fresh: &MemTable) -> Result<usize> {
         let from = fresh.from.load(AtomicOrdering::Relaxed);
-        let mut ids: Vec<u64> = vault::names(&self.dir)?
-            .iter()
-            .filter_map(|n| n.strip_prefix("wal-"))
-            .filter(|r| !r.ends_with(".aside"))
-            .filter_map(|r| r.parse().ok())
-            .filter(|&id| id <= self.wal_id)
-            .collect();
-        ids.sort_unstable();
+        let mut ids = Db::log_ids(&vault::names(&self.dir)?);
+        ids.retain(|&id| id <= self.wal_id);
         let held = &self.wal.pending[self.wal.held_from..self.wal.batch_at];
         let rd = &self.r.shared.readers;
         let mut w = self.wkey.writing();

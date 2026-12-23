@@ -1327,6 +1327,9 @@ pub(super) struct Maint {
     /// taken leave as another file's: the open refused a store the engine
     /// wrote (seed 20010071 under a cipher).
     pub(super) needs_log: u64,
+    /// Whether the store's slots say a log stands (`MANIFEST_HAS_LOG`): the
+    /// live file's name is behind a directory barrier.
+    pub(super) has_log: bool,
     /// The WAL sequence every live segment covers between them: the live
     /// set's bound, raised when a seal's segments are published to readers
     /// and persisted by the manifest once they are durable, so for the

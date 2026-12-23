@@ -1170,7 +1170,7 @@ impl Maint {
         retiring_wals: Vec<RetiringWal>,
         manifest_seq: u64,
         slot: SlotChoice,
-        needs_log: u64,
+        (needs_log, has_log): (u64, bool),
     ) -> Result<Maint> {
         let dir_held = vault::hold_dir(dir)?;
         let helper_dir = if r.opts.manifest_pending {
@@ -1215,6 +1215,7 @@ impl Maint {
             slot_unsynced: false,
             retiring_wals,
             needs_log,
+            has_log,
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             compacting: Vec::new(),
@@ -2080,12 +2081,7 @@ impl Maint {
                     .load(AtomicOrdering::Acquire)
                     .is_null()
             {
-                let id = old
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_prefix("wal-"))
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .unwrap_or(0);
+                let id = Db::wal_id_of(&old).unwrap_or(0);
                 let spare = Db::spare_path(&self.dir, id);
                 if vault::rename(&old, &spare).is_ok() {
                     self.shared.offer_spare(spare);
@@ -3581,13 +3577,21 @@ impl Maint {
             );
         }
         let needs_log = self.slot_needs_log(&[], covered);
+        // The slot says a log stands (`MANIFEST_HAS_LOG`). Where the slot
+        // this life took did not, the live file's name may be behind no
+        // barrier yet, so one comes first, once.
+        if !self.has_log {
+            vault::sync_dir(&self.dir).map_err(|e| self.slot_failed(e))?;
+            self.has_log = true;
+        }
+        let says = self.parts_say() | MANIFEST_HAS_LOG;
         let f = manifest_write_slot_unsynced(
             &self.dir,
             to,
             self.manifest_seq,
             covered,
             needs_log,
-            self.parts_clean(),
+            says,
             names,
             pending,
             tear,
@@ -3778,7 +3782,7 @@ impl Maint {
             1,
             self.covered_seq,
             0,
-            self.parts_clean(),
+            self.parts_say(),
             &names,
             &[],
             false,
