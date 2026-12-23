@@ -164,4 +164,4 @@ mod rust_guide {}
 /// The encryption guide's, the same.
 #[cfg(all(feature = "cipher", target_os = "linux"))]
 #[doc = include_str!("../docs/encryption.md")]
-mod encryption_guide {}
+mod keys_guide {}
