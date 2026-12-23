@@ -15,7 +15,8 @@
 //! In memory the group has the machine's memory for its limit, which
 //! bounds nothing. A run on a host that lets it make no group has no cell of
 //! the page cache, nor has one whose passes share the group it is in, which
-//! is charged with every file the run read.
+//! is charged with every file the run read. One on a platform that does not
+//! say a process's anonymous bytes has no cell of them either.
 
 use crate::bound::{Bound, Mode, PassGroup, Want};
 use crate::engines::{self, Batch, Engine};
@@ -40,7 +41,8 @@ pub struct Memory(pub Vec<Held>);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Held {
     pub point: String,
-    pub anon_peak: u64,
+    /// None where the platform does not say it (`run::anon_resident_bytes`).
+    pub anon_peak: Option<u64>,
     /// The operations of the phase the point ends: none is no phase.
     pub ops: u64,
     pub cache: Option<u64>,
@@ -51,7 +53,9 @@ impl Memory {
     pub fn quantities(&self) -> Vec<(String, f64)> {
         let mut out = Vec::new();
         for h in &self.0 {
-            out.push((format!("anon_peak_bytes_{}", h.point), h.anon_peak as f64));
+            if let Some(a) = h.anon_peak {
+                out.push((format!("anon_peak_bytes_{}", h.point), a as f64));
+            }
             if let Some(c) = h.cache {
                 out.push((format!("cache_bytes_{}", h.point), c as f64));
             }
@@ -195,11 +199,12 @@ impl Watch<'_> {
     }
 
     /// The peaks since the last take, the present among them.
-    fn take(&self) -> (u64, Option<u64>) {
+    fn take(&self) -> (Option<u64>, Option<u64>) {
         self.look();
         let cache = self.cache.swap(0, Ordering::Relaxed);
         let anon = self.anon.swap(0, Ordering::Relaxed);
-        (anon, self.group.map(|_| cache))
+        // A process that runs has some: none is a platform that says none.
+        ((anon > 0).then_some(anon), self.group.map(|_| cache))
     }
 }
 
@@ -252,11 +257,13 @@ fn complete(arm: &str, size: u64, m: &Memory) -> Result<(), String> {
     let told = cfg!(target_os = "linux");
     let bad =
         m.0.iter()
-            .find(|h| h.ops == 0 || (told && h.anon_peak == 0));
+            .find(|h| h.ops == 0 || (told && h.anon_peak.is_none()));
     match bad {
         Some(h) => Err(format!(
             "{arm} at {size}: {WORKLOAD} has {} bytes after {} operations of {}",
-            h.anon_peak, h.ops, h.point
+            h.anon_peak.unwrap_or(0),
+            h.ops,
+            h.point
         )),
         None if m.0.is_empty() => Err(format!("{arm} at {size}: {WORKLOAD} has no point")),
         None => Ok(()),
@@ -342,7 +349,7 @@ mod tests {
     fn held(point: &str, anon_peak: u64, ops: u64) -> Held {
         Held {
             point: point.into(),
-            anon_peak,
+            anon_peak: (anon_peak > 0).then_some(anon_peak),
             ops,
             cache: (point == "load").then_some(7),
         }
@@ -357,6 +364,9 @@ mod tests {
             ("anon_peak_bytes_mix", 9.0),
         ];
         assert_eq!(m.quantities(), want.map(|(q, x)| (q.to_string(), x)));
+        // Where the platform says nothing of it there is no cell, never none held.
+        let m = Memory(vec![held("load", 0, 1), held("mix", 0, 1)]);
+        assert_eq!(m.quantities(), [("cache_bytes_load".to_string(), 7.0)]);
     }
 
     /// A group the run is in too is charged with every file the run read,
@@ -396,14 +406,15 @@ mod tests {
             anon: AtomicU64::new(0),
             cache: AtomicU64::new(0),
         };
-        let before = w.take().0;
+        let before = w.take().0.unwrap();
         let held = vec![1u8; BLOCK];
         w.look();
         assert_eq!(held[BLOCK / 2], 1);
         drop(held);
         let (peak, cache) = w.take();
+        let peak = peak.unwrap();
         assert!(peak > before + BLOCK as u64 / 2, "{before} then {peak}");
-        assert!(w.take().0 < peak - BLOCK as u64 / 2);
+        assert!(w.take().0.unwrap() < peak - BLOCK as u64 / 2);
         assert_eq!(cache, None);
     }
 }

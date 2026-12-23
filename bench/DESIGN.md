@@ -486,11 +486,21 @@ A run is refused where its engine was not asked for what the workload's name
 says: the kinds of operation in their shares, the records of a commit, and an
 end by the clock (`long::did_its_work`). A phase of `moves` is held to its
 kinds, to the whole of its writes, to no commit handed over before its time,
-and to its length (`moves::did`).
+and to its length (`moves::did`). A layout held from the start is held to
+having been read (`moves::served`): each partition of its first store has its
+form file, or is under the size the engine makes one for, and in each phase
+that only reads, by the engine's own counts, that form answered more than the
+raw form was read for want of a file and the other form's files answered
+together. A scan's count does not tell the two second forms apart. The raw form
+held is to have had no answer from a form file. A form file out of service when
+the clock stops refuses the run of any arm.
 
 What an engine owes at the end is measured one way: the bytes the device took
 from the stop until the engine has nothing left to do by its own rules, and
-the time that took. For supdb that is its `sync` and `settle`, for RocksDB
+the time that took. For supdb that is its `sync` and `settle`, and then the
+form files its controller has begun or goes on to begin, waited for until the
+engine's own counts have stood still for three seconds, which are not in the
+time (`Engine::rest`); for RocksDB it is
 `WaitForCompact` after a flush, for LMDB its `sync` alone. FASTER has a
 checkpoint, which the suite asks for and its arm's promise does not: what it
 writes is what a user who asked would wait for. The engine's own word of what
@@ -519,10 +529,12 @@ Beside each second are the engine's own counts, as marks:
 |---|---|---|
 | flush | seals joined (`Db::seal_waits`) | the `Comp(cnt)` of level 0 in `cfstats` |
 | merge | merges joined (`Db::seal_waits`) | the `Comp(cnt)` of the levels below |
-| stall | the writer's waits on a seal and on frozen bytes | the stall micros of `dbstats` |
+| stall | the writer's waits on a seal, those the frozen tables' bytes make among them, and its commits' holds for the upkeep thread (`Db::upkeep_counts`) | the stall micros of `dbstats` |
 | layout switch | the controller's installs and exits (`Db::zpage_counts`) | none |
 
-LMDB and FASTER start no work in the background, so they have no mark.
+LMDB and FASTER start no work in the background, so they have no mark. The
+writer's waits to take its upkeep back from the thread are in no mark: the
+engine counts a commit's with a scan's.
 
 Each run is a process of its own, in a group of its own where it is under a
 limit. The runs are drawn apart and never averaged, each with its own marks,
@@ -534,25 +546,29 @@ figure, each with why. That is FASTER's alone: where a workload scans, where
 the values are not of a hundred bytes, where the limit has no room for it, and
 where the build is without it (`long::cannot`).
 
-`moves` prices the choice of layout. One store grows past the limit, turns
-from point reads to scans and back, and shrinks by deletes, in phases kept to
-the clock, so that every arm's store holds the same keys at the same second.
-It runs under the default and under each layout held from the start
-([`ARMS.md`](ARMS.md)). A held layout's sum is the time it would need for the
-operations the default made in each phase, over the time the default took:
-under one it was the better choice in advance, and over one the worse. The
-default is ahead in a run where every held layout's sum is over one or its run
-was killed, and the figure counts such runs, of those every held layout has a
-run beside. A phase begins where the arm has
-finished its writes, inside a second as a rule, so its rate is of its own
-operations over its own time.
+`moves` prices the choice of layout. One store grows past the limit, turns from
+point reads to scans and back, and shrinks by deletes, in phases kept to the
+clock, so that every arm's store holds the same keys at the same second. The
+first store is a twelfth of the keys, whose records are a third of the limited
+sitting's limit: a layout that keeps a second form beside the raw one takes
+about twice its records on the disk, and the process has the rest. A run whose
+first store is larger on the disk than its limit is refused, whatever the
+layout (`moves::load`). It runs under the default and under each layout held
+from the start ([`ARMS.md`](ARMS.md)). A held layout's sum is the time it would
+need for the operations the default made in each phase, over the time the
+default took: under one it was the better choice in advance, and over one the
+worse. The default is ahead in a run where every held layout's sum is over one
+or its run was killed, and the figure counts such runs, of those every held
+layout has a run beside. A phase begins where the arm has finished its writes,
+inside a second as a rule, so its rate is of its own operations over its own
+time.
 
 What each phase is expected to favour, written before its first run under a
 limit was read:
 
 | phase | expected | because |
 |---|---|---|
-| `small-reads` | the stride form | the fifth fits in memory in every form, and the stride form finds a value by arithmetic with the fewest bytes touched |
+| `small-reads` | the stride form | the first store fits in memory in every form, and the stride form finds a value by arithmetic with the fewest bytes touched |
 | `grow` | the raw form | it builds nothing beside the segments the inserts already write |
 | `reads`, `reads-again` | a compact form | the store is past the limit, a read is a fault or it is not, and the smallest form keeps the most of it resident |
 | `scans` | the compact form | a page read from the device holds the most entries |

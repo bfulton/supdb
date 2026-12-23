@@ -37,8 +37,8 @@ const PLOT: f64 = W - LEFT - RIGHT;
 const TALL: f64 = 2.0;
 
 /// An engine's counts a mark stands for, with what the figure calls each.
-/// supdb's are `Db::seal_waits` and `Db::zpage_counts`, RocksDB's its
-/// `cfstats` and `dbstats`; LMDB and FASTER start no work of their own and
+/// supdb's are `Db::seal_waits`, `Db::upkeep_counts` and `Db::zpage_counts`,
+/// RocksDB's its `cfstats` and `dbstats`; LMDB and FASTER start no work of their own and
 /// have none.
 const MARKS: [(&str, &str); 5] = [
     ("flushes", "flush"),

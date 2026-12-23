@@ -73,6 +73,9 @@ pub struct Phase {
     /// held to no pace (`Timed::paced`).
     #[serde(default)]
     pub ahead: Option<u64>,
+    /// The engine's own counts (`Engine::marks`) by then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub counts: BTreeMap<String, u64>,
 }
 
 /// A stretch of a pass: a phase, or the whole of a pass of none.
@@ -124,6 +127,9 @@ pub struct Line {
     /// The phases, in order, where the pass has some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<Phase>,
+    /// The engine's own counts as the last phase ended.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub counts: BTreeMap<String, u64>,
     /// The pass's seconds, and those of them the reading of the counts took.
     pub secs: f64,
     pub sampling_secs: f64,
@@ -154,6 +160,17 @@ impl Line {
             }
         };
         self.phases.iter().zip(ends).map(of).collect()
+    }
+
+    /// How far the engine's own count `name` moved over each phase, or none
+    /// where it keeps no such count.
+    pub fn moved(&self, name: &str) -> Option<Vec<u64>> {
+        let ends = self.phases.iter().skip(1).map(|p| &p.counts);
+        let moved = |(p, end): (&Phase, &BTreeMap<String, u64>)| {
+            Some(end.get(name)?.saturating_sub(*p.counts.get(name)?))
+        };
+        let ends = ends.chain([&self.counts]);
+        self.phases.iter().zip(ends).map(moved).collect()
     }
 }
 
@@ -245,11 +262,13 @@ impl<'a> Timed<'a> {
     pub fn phase(&mut self, name: &str) -> f64 {
         let at = self.elapsed();
         self.pace = None;
+        let counts = self.counts();
         self.line.phases.push(Phase {
             name: name.into(),
             at,
             before: self.line.asked,
             ahead: None,
+            counts,
         });
         at
     }
@@ -267,8 +286,20 @@ impl<'a> Timed<'a> {
     pub fn finish(mut self) -> Line {
         let secs = self.elapsed();
         self.close(secs as usize);
+        if !self.line.phases.is_empty() {
+            self.line.counts = self.counts();
+        }
         self.line.secs = secs;
         self.line
+    }
+
+    /// The engine's own counts as they stand.
+    fn counts(&mut self) -> BTreeMap<String, u64> {
+        let t = Instant::now();
+        let named = self.e.marks().into_iter();
+        let counts = named.map(|(name, n)| (name.to_string(), n)).collect();
+        self.line.sampling_secs += t.elapsed().as_secs_f64();
+        counts
     }
 
     /// The counts as they stand, one more element of each.

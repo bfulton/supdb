@@ -5,28 +5,29 @@
 //!
 //! Seven phases of the same length on one store:
 //!
-//! 1. `small-reads`: point reads of a fifth of the keys, which the memory
-//!    limit is to hold;
-//! 2. `grow`: the other four fifths inserted over the phase's length, a
+//! 1. `small-reads`: point reads of a twelfth of the keys, which the memory
+//!    limit holds in every layout, or the run is refused (`load`);
+//! 2. `grow`: the other eleven twelfths inserted over the phase's length, a
 //!    thousand a commit, with point reads between the commits;
 //! 3. `reads`: point reads, the store past its limit;
 //! 4. `scans`: scans of a hundred entries;
 //! 5. `reads-again`: point reads;
-//! 6. `shrink`: the oldest four fifths deleted as they were inserted;
-//! 7. `small-again`: point reads of the fifth that is left.
+//! 6. `shrink`: the oldest eleven twelfths deleted as they were inserted;
+//! 7. `small-again`: point reads of the twelfth that is left.
 //!
 //! Every phase ends by the clock, and the inserts and deletes keep to it, so
 //! the arms' stores hold the same keys at the same second and a second of
 //! one line is a second of the others. An arm that cannot keep to it
 //! finishes its writes late, and its later phases begin where the line says
 //! they did. A pass whose engine was asked for other than its phases' names
-//! say, or at another time, is refused (`did`). Reads are uniform over the keys there are, and every one hands
-//! back a value or the run fails.
+//! say, or at another time, is refused (`did`), and so is one of a layout
+//! that did not answer the reads (`served`). Reads are uniform over the keys
+//! there are, and every one hands back a value or the run fails.
 
 use crate::engines::{Batch, Engine};
 use crate::line::{Line, Timed};
 use crate::long::{self, LongRow, LongRun};
-use crate::run::Plan;
+use crate::run::{self, Plan, ZStage};
 use crate::workload::{KeyMap, Payload, Rng};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,9 +71,15 @@ pub(crate) const PHASES: [(&str, Does); 7] = [
     ("small-again", Does::Reads),
 ];
 
+/// The parts of the store the first is one of. A limited sitting's limit is
+/// a quarter of the whole store's records, and the first store's are a third
+/// of that: a layout that keeps a second form beside the raw one takes about
+/// twice its records on the disk, and the process has the rest.
+const PARTS: u64 = 4 * 3;
+
 /// The keys the store begins and ends with.
 fn small(size: u64) -> u64 {
-    (size / 5).max(SCAN)
+    (size / PARTS).max(SCAN)
 }
 
 /// A key of those the workload leaves, for any `k`.
@@ -80,14 +87,25 @@ pub fn left(size: u64, k: u64) -> u64 {
     size - small(size) + k % small(size)
 }
 
-/// The store the workload begins on.
+/// The store the workload begins on, in the layout the arm is named for and
+/// within the limit where there is one, or the run is refused.
 pub(crate) fn load(
     e: &mut dyn Engine,
+    arm: &str,
     size: u64,
     plan: &Plan,
     payload: &Payload,
 ) -> Result<(), String> {
-    long::load(e, small(size), plan, payload)
+    long::load(e, small(size), plan, payload)?;
+    run::zpages_refusal(arm, small(size), ZStage::Loaded, e.zpages_state())?;
+    match (e.size_bytes(), plan.bound_bytes()) {
+        (held, Some(limit)) if held > limit => Err(format!(
+            "{arm}: the store of {} keys is {held} bytes after its load and the limit is \
+             {limit}, so its first phase is not of a store in memory",
+            small(size)
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The phases over a store `load` made, each told to `t` as it begins: the
@@ -176,7 +194,7 @@ pub(crate) fn run(
 
 /// Refuses a pass whose phases were not what they are named: each asks the
 /// engine for the kinds of operation its name says and no other, writes the
-/// whole of its four fifths where it writes and no record before a commit
+/// whole of its eleven twelfths where it writes and no record before a commit
 /// ahead of its time, and lasts its seconds. Read from what the engine was
 /// handed (`line::Asked`), and from the clock as each commit was.
 pub(crate) fn did(l: &Line, size: u64, secs: f64) -> Result<(), String> {
@@ -211,6 +229,67 @@ pub(crate) fn did(l: &Line, size: u64, secs: f64) -> Result<(), String> {
         }
         if s.secs() < secs {
             return Err(format!("{name} lasted {:.3} s of {secs}", s.secs()));
+        }
+    }
+    Ok(())
+}
+
+/// What a layout held from the start answers from.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Raw,
+    Compact,
+    Stride,
+}
+
+/// The layout each arm of `ARMS` holds, the default having none to hold.
+fn layout(arm: &str) -> Option<Layout> {
+    Some(match arm {
+        "supdb-nozpages" => Layout::Raw,
+        "supdb-zpages" | "supdb-zpagesrecordraw" => Layout::Compact,
+        "supdb-zstrideforced" => Layout::Stride,
+        _ => return None,
+    })
+}
+
+/// Refuses a pass of a held layout that another answered for, by the
+/// engine's own counts. In each phase that only reads, a second form held is
+/// to have answered more than the raw form was read for want of a form file
+/// and files of the other form answered together. The raw form held is to
+/// have had no answer from a form file in any phase.
+pub(crate) fn served(l: &Line, arm: &str) -> Result<(), String> {
+    let Some(held) = layout(arm) else {
+        return Ok(());
+    };
+    let moved = |name: &str| {
+        l.moved(name)
+            .ok_or_else(|| format!("its engine keeps no count of {name}"))
+    };
+    let (reads, stride) = (moved("form_reads")?, moved("stride_reads")?);
+    let (scans, raw_scans) = (moved("form_scans")?, moved("formless_scans")?);
+    let raw = moved("formless_reads")?;
+    for (i, (name, does)) in PHASES.into_iter().enumerate() {
+        let compact = reads[i].saturating_sub(stride[i]);
+        let (form, own, other) = match (held, does) {
+            (Layout::Raw, _) => match reads[i] + scans[i] {
+                0 => continue,
+                n => {
+                    return Err(format!(
+                        "{name}: {n} answers came from a form file, and the raw form is held"
+                    ))
+                }
+            },
+            (_, Does::Grows | Does::Shrinks) => continue,
+            // A scan's count is of a second form, whichever it is.
+            (_, Does::Scans) => ("second", scans[i], raw_scans[i]),
+            (Layout::Compact, Does::Reads) => ("compact", compact, stride[i] + raw[i]),
+            (Layout::Stride, Does::Reads) => ("stride", stride[i], compact + raw[i]),
+        };
+        if own <= other {
+            return Err(format!(
+                "{name}: the {form} form is held and answered {own} where another answered \
+                 {other}, so this is not a measurement of it"
+            ));
         }
     }
     Ok(())
@@ -343,7 +422,7 @@ pub fn standing(row: &LongRow) -> Option<Standing> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::line::{Asked, Phase};
     use crate::long::tests::{phased, row_of, run_of};
@@ -457,38 +536,144 @@ mod tests {
         assert_eq!(of_row(&row), ((1, 0, 1), one), "the raw form has no second");
     }
 
-    /// Each phase is held to the kinds its name says, to its four fifths, to
-    /// their times and to its length.
+    /// The line of a pass of two seconds a phase over a thousand keys, of
+    /// which 900 come and go, whose engine counts what `form` says of each
+    /// phase: the reads of a form file, those of them of a stride file, the
+    /// scans of either, and the reads and the scans there was no file for.
+    pub fn good(form: impl Fn(&str) -> [u64; 5]) -> Line {
+        let names = [
+            "form_reads",
+            "stride_reads",
+            "form_scans",
+            "formless_reads",
+            "formless_scans",
+        ];
+        let mut counts: BTreeMap<String, u64> = names.map(|n| (n.to_string(), 7)).into();
+        let mut l = Line::default();
+        for (i, (name, does)) in PHASES.into_iter().enumerate() {
+            l.phases.push(Phase {
+                name: name.into(),
+                at: 2.0 * i as f64,
+                before: l.asked,
+                ahead: matches!(does, Does::Grows | Does::Shrinks).then_some(990),
+                counts: counts.clone(),
+            });
+            let a = &mut l.asked;
+            match does {
+                Does::Scans => a.scans += 9,
+                _ => a.gets += 9,
+            }
+            match does {
+                Does::Grows => a.puts += 900,
+                Does::Shrinks => a.deletes += 900,
+                _ => {}
+            }
+            for (name, n) in names.into_iter().zip(form(name)) {
+                *counts.get_mut(name).unwrap() += n;
+            }
+        }
+        l.counts = counts;
+        l.ops = vec![1; 14];
+        l.secs = 14.0;
+        l
+    }
+
+    /// A held layout answers more of each phase that reads than any other
+    /// does, or the pass is refused by the phase and the form: where it
+    /// answered nothing, where the other form's files did or the raw form
+    /// did, and where the raw form held was not what was read. The phases
+    /// that write are not asked, and the default holds nothing.
+    #[test]
+    fn a_held_layout_that_did_not_answer_is_refused() {
+        let by = |arm: &str, form: &dyn Fn(&str) -> [u64; 5]| served(&good(form), arm);
+        let (compact, stride) = ([9, 0, 9, 0, 0], [9, 9, 9, 0, 0]);
+        let (none, raw) = ([0; 5], [0, 0, 0, 9, 9]);
+        let writes = |n: &str| ["grow", "shrink"].contains(&n);
+        for (arm, own, most, half) in [
+            ("supdb-zpages", compact, [5, 0, 5, 4, 4], [8, 4, 4, 0, 4]),
+            (
+                "supdb-zpagesrecordraw",
+                compact,
+                [9, 4, 5, 0, 4],
+                [4, 0, 4, 4, 4],
+            ),
+            (
+                "supdb-zstrideforced",
+                stride,
+                [7, 5, 5, 2, 4],
+                [6, 4, 4, 2, 4],
+            ),
+        ] {
+            assert_eq!(by(arm, &|_| own), Ok(()), "{arm}");
+            let quiet = |n: &str| if writes(n) { raw } else { own };
+            assert_eq!(by(arm, &quiet), Ok(()), "{arm}");
+            for (phase, _) in PHASES.iter().filter(|p| !writes(p.0)) {
+                let but = |by| move |n: &str| if n == *phase { by } else { own };
+                for other in [none, raw, half] {
+                    let why = by(arm, &but(other)).expect_err(phase);
+                    let said = format!("{phase}: the ");
+                    assert!(why.starts_with(&said) && why.contains("held"), "{why}");
+                }
+                assert_eq!(by(arm, &but(most)), Ok(()), "{arm} {phase}");
+            }
+        }
+        // Each form's reads are not the other's.
+        by("supdb-zpages", &|_| stride).unwrap_err();
+        by("supdb-zstrideforced", &|_| compact).unwrap_err();
+        assert_eq!(by("supdb-nozpages", &|_| raw), Ok(()));
+        for one in [[1, 0, 0, 0, 0], [0, 0, 1, 0, 0]] {
+            let why = by("supdb-nozpages", &|n| if n == "grow" { one } else { none });
+            assert!(why.unwrap_err().contains("the raw form is held"));
+        }
+        assert_eq!(by("supdb", &|_| none), Ok(()));
+        // An engine that keeps no such count cannot say.
+        let mut mute = good(|_| compact);
+        mute.phases[3].counts.clear();
+        let why = served(&mute, "supdb-zpages").unwrap_err();
+        assert!(why.contains("no count of form_reads"), "{why}");
+        // Every held arm of the workload has a layout to be held to.
+        assert!(ARMS[1..].iter().all(|a| layout(a).is_some()) && layout(ARMS[0]).is_none());
+    }
+
+    /// The first store of every layout, as its files are on the disk, is
+    /// under a quarter of the whole store's records, which is the limit of a
+    /// limited sitting; and one that is not under its limit is refused.
+    #[test]
+    fn the_first_store_is_within_the_limit_in_every_layout() {
+        const SIZE: u64 = 400_000;
+        let root = std::env::temp_dir().join(format!("supdb-moves-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut plan = Plan::new(crate::Scale::Full, Vec::new(), SIZE, 1);
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+        let quarter = SIZE * (16 + plan.value_size as u64) / 4;
+        let held = |arm: &str, n: u32, plan: &Plan| {
+            let dir = root.join(format!("{arm}-{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut e = crate::engines::open(arm, &dir, 1).unwrap();
+            load(&mut *e, arm, SIZE, plan, &payload).map(|()| e.size_bytes())
+        };
+        for arm in ARMS {
+            let bytes = held(arm, 0, &plan).unwrap();
+            assert!(bytes < quarter, "{arm}: {bytes} bytes of {quarter}");
+        }
+        // Under the first store's records alone, which no layout is.
+        let under = small(SIZE) * plan.value_size as u64 / 4;
+        let bound = serde_json::json!({ "group": root, "parent": root, "limit": under });
+        plan.bound = Some(serde_json::from_value(bound).unwrap());
+        let why = held(ARMS[1], 1, &plan).expect_err("a store over its limit");
+        assert!(why.contains(&format!("the limit is {under}")), "{why}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each phase is held to the kinds its name says, to its eleven twelfths,
+    /// to their times and to its length.
     #[test]
     fn a_phase_that_did_another_thing_is_refused() {
-        // A thousand keys, of which eight hundred come and go.
-        let good = || {
-            let mut l = Line::default();
-            for (i, (name, does)) in PHASES.into_iter().enumerate() {
-                l.phases.push(Phase {
-                    name: name.into(),
-                    at: 2.0 * i as f64,
-                    before: l.asked,
-                    ahead: matches!(does, Does::Grows | Does::Shrinks).then_some(990),
-                });
-                let a = &mut l.asked;
-                match does {
-                    Does::Scans => a.scans += 9,
-                    _ => a.gets += 9,
-                }
-                match does {
-                    Does::Grows => a.puts += 800,
-                    Does::Shrinks => a.deletes += 800,
-                    _ => {}
-                }
-            }
-            l.secs = 14.0;
-            l
-        };
+        let fine = || good(|_| [0; 5]);
         let held = |l: &Line| did(l, 1_000, 2.0);
-        assert_eq!(held(&good()), Ok(()));
+        assert_eq!(held(&fine()), Ok(()));
         let refused = |change: &dyn Fn(&mut Line), said: &str| {
-            let mut l = good();
+            let mut l = fine();
             change(&mut l);
             let why = held(&l).expect_err(said);
             assert!(why.contains(said), "{why}");
@@ -514,7 +699,7 @@ mod tests {
         refused(&asks(1, &|a| a.gets -= 9), "grow asked for");
         let ahead = |by| move |l: &mut Line| l.phases[1].ahead = Some(by);
         refused(&ahead(1_001), "grow wrote 1001 records before their time");
-        let mut level = good();
+        let mut level = fine();
         ahead(1_000)(&mut level);
         assert_eq!(held(&level), Ok(()));
         refused(
@@ -527,8 +712,10 @@ mod tests {
     }
 
     #[test]
-    fn what_is_left_is_the_newest_fifth() {
-        assert_eq!((left(1_000, 0), left(1_000, 199)), (800, 999));
-        assert_eq!(left(1_000, 200), 800);
+    fn what_is_left_is_the_newest_twelfth() {
+        assert_eq!((left(12_000, 0), left(12_000, 999)), (11_000, 11_999));
+        assert_eq!(left(12_000, 1_000), 11_000);
+        // Never fewer than a scan's entries.
+        assert_eq!(left(1_000, 100), 900);
     }
 }

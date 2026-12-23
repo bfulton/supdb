@@ -72,7 +72,10 @@ fn a_row_says_what_an_arm_holds_and_reads_what_is_not_there() {
     };
     for arm in ["supdb", "lmdb"] {
         for point in ["load", "read", "scan", "mix"] {
-            let got = of(arm, "memory", &format!("anon_peak_bytes_{point}")).unwrap();
+            let got = of(arm, "memory", &format!("anon_peak_bytes_{point}"));
+            // Linux alone says a process's anonymous bytes.
+            assert_eq!(got.is_some(), cfg!(target_os = "linux"), "{arm} {point}");
+            let Some(got) = got else { continue };
             assert_eq!(got.len(), 2, "{arm} {point}: a sample a rep");
             // A process that runs holds a megabyte, and none of these holds
             // a hundred times its store.

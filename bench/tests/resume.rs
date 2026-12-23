@@ -594,8 +594,10 @@ fn holds_a_memory_kill(row: &serde_json::Value, reps: usize) {
         assert_eq!(of("read", arm, "reads_per_s_1t"), Some(reps), "{arm}");
     }
     let held = "anon_peak_bytes_load";
-    assert_eq!(of("memory", "lmdb", held), Some(reps));
-    assert_eq!(of("memory", "supdb", held).unwrap_or(0), reps - 1);
+    // Linux alone says a process's anonymous bytes.
+    let told = |n: usize| if cfg!(target_os = "linux") { n } else { 0 };
+    assert_eq!(of("memory", "lmdb", held).unwrap_or(0), told(reps));
+    assert_eq!(of("memory", "supdb", held).unwrap_or(0), told(reps - 1));
 }
 
 /// The arguments of a row under a limit, or none where this host has no

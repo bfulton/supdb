@@ -20,8 +20,9 @@
 //!
 //! What the engine still owes when the clock stops is read off the device:
 //! the filesystem is synced, the engine then finishes by its own calls
-//! (`Engine::sync`, `Engine::settle`), and what the device wrote for that
-//! is the bytes owed.
+//! (`Engine::sync`, `Engine::settle`) and goes on until it starts nothing
+//! more (`Engine::rest`), and what the device wrote for that is the bytes
+//! owed.
 
 use crate::bound::Bound;
 use crate::engines::{self, Batch, Engine};
@@ -155,6 +156,8 @@ pub struct End {
     #[serde(default)]
     pub stop_sync_secs: f64,
     pub device_settled: Option<u64>,
+    /// The seconds until the engine's last work was done, without the wait
+    /// that found it was the last.
     pub settle_secs: f64,
     /// The engine's own word of what stood over it, at the stop and settled.
     pub standing_stop: Vec<(String, u64)>,
@@ -494,9 +497,10 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         ran.ops
     } else {
         if spec.workload == moves::MOVES {
-            moves::load(e, size, &spec.plan, &payload)?;
+            moves::load(e, arm, size, &spec.plan, &payload)?;
         } else {
             load(e, size, &spec.plan, &payload)?;
+            run::zpages_refusal(arm, size, run::ZStage::Loaded, e.zpages_state())?;
             done.rewarms = run::rewarm(e, arm, size, &km, &spec.plan)?;
         }
         env::sync_filesystem(&spec.dir)?;
@@ -517,6 +521,7 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
             made
         }
     };
+    in_service(e)?;
     end(e, &spec.dir, &written, &mut done.end)?;
     did_its_work(&done, made, spec)?;
     read_back(e, &done.workload, size, &km, spec.plan.value_size)?;
@@ -590,8 +595,22 @@ fn mix(
     Ok(got)
 }
 
+/// Refuses a run that read from a store with a form file out of service: the
+/// partition was read raw from then on, whatever the arm's name says.
+fn in_service(e: &dyn Engine) -> Result<(), String> {
+    match e.zpages_state() {
+        Some(z) if z.damaged > 0 => Err(format!(
+            "{}: {} of {} form files are out of service at the pass's end",
+            e.name(),
+            z.damaged,
+            z.form_files
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The engine left to finish, and what the device wrote for it.
-fn end(
+pub(crate) fn end(
     e: &mut dyn Engine,
     dir: &Path,
     written: &dyn Fn() -> Option<u64>,
@@ -609,7 +628,8 @@ fn end(
     let t = Instant::now();
     e.sync()?;
     e.settle()?;
-    end.settle_secs = t.elapsed().as_secs_f64();
+    let watched = e.rest()?;
+    end.settle_secs = t.elapsed().saturating_sub(watched).as_secs_f64();
     env::sync_filesystem(dir)?;
     end.device_settled = written();
     end.standing_settled = standing(e);
@@ -665,8 +685,9 @@ fn asked_for(l: &Line, workload: &str) -> Result<(), String> {
 
 /// Holds a run to having been one: every operation the workload's loop
 /// counted is in the line, of the kinds the workload's name says and, where
-/// it writes by the clock, when it says (`asked_for`, `moves::did`); a store
-/// a mix runs over was read through first; the line has a second for each
+/// it writes by the clock, when it says (`asked_for`, `moves::did`); a layout
+/// held in `moves` is what answered (`moves::served`); a store a mix runs
+/// over was read through first; the line has a second for each
 /// the pass lasted; and where a commit is durable the device wrote at least
 /// half of what was committed (half, since a value here compresses by half).
 fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
@@ -701,7 +722,7 @@ fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
         ));
     }
     let asked = if moving {
-        moves::did(l, spec.size, spec.secs)
+        moves::did(l, spec.size, spec.secs).and_then(|()| moves::served(l, &r.arm))
     } else {
         asked_for(l, &r.workload)
     };
@@ -801,6 +822,7 @@ pub(crate) mod tests {
                 ..Asked::default()
             },
             ahead: None,
+            ..Phase::default()
         };
         r.line.phases = phases.iter().map(of).collect();
         r.line.secs = r.line.ops.len() as f64;
@@ -941,10 +963,20 @@ pub(crate) mod tests {
         let mut other = good();
         other.workload = MIX_A.into();
         assert!(held(&other, 100).unwrap_err().contains("0 gets of 100"));
+        // A layout held in `moves` that answered nothing.
+        let mut still = run_of("supdb-zpages", moves::MOVES, 1, &[]);
+        still.line = moves::tests::good(|_| [9, 0, 9, 0, 0]);
+        let made = still.line.asked.ops();
+        let held = |r: &LongRun| did_its_work(r, made, &spec_of(r, 2.0));
+        assert_eq!(held(&still), Ok(()));
+        still.line = moves::tests::good(|_| [0; 5]);
+        let why = held(&still).unwrap_err();
+        assert!(why.contains("small-reads: the compact form"), "{why}");
     }
 
-    /// An engine that does nothing but take five milliseconds a commit.
-    struct Slow;
+    /// An engine that does nothing but take five milliseconds a commit, and
+    /// says so many of its form files are out of service.
+    struct Slow(u64);
 
     impl Engine for Slow {
         fn name(&self) -> &'static str {
@@ -972,6 +1004,20 @@ pub(crate) mod tests {
         fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
             Err("no threads".into())
         }
+        fn zpages_state(&self) -> Option<engines::ZState> {
+            Some(engines::ZState {
+                damaged: self.0,
+                form_files: 9,
+                ..engines::ZState::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_run_that_read_past_a_damaged_form_file_is_refused() {
+        assert_eq!(in_service(&Slow(0)), Ok(()));
+        let why = in_service(&Slow(1)).unwrap_err();
+        assert!(why.contains("1 of 9 form files"), "{why}");
     }
 
     /// A mix ends at its seconds with its count far from made. In a process
@@ -996,7 +1042,7 @@ pub(crate) mod tests {
         let km = spec.plan.keymap(spec.size);
         let payload = Payload::new(spec.plan.value_size, spec.plan.compress, 0xE1);
         let t = Instant::now();
-        let (made, _) = mix(&mut Slow, &spec, &km, &payload).unwrap();
+        let (made, _) = mix(&mut Slow(0), &spec, &km, &payload).unwrap();
         assert!(t.elapsed().as_secs_f64() >= 1.0);
         let count = run::mix_ops_of(spec.size);
         assert!(0 < made && made < count / 2, "{made} of {count}");
@@ -1007,7 +1053,7 @@ pub(crate) mod tests {
     #[test]
     fn a_line_lasts_as_long_as_its_loop() {
         let line = |ran: f64| {
-            let mut slow = Slow;
+            let mut slow = Slow(0);
             let dir = std::env::temp_dir();
             let mut t = Timed::begin(&mut slow, &dir, 0, 1.0, 1);
             t.write_batch(&[(b"a", b"1")]).unwrap();

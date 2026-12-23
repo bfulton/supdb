@@ -25,6 +25,7 @@
 //!     handles write a key at a time.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[path = "dense.rs"]
 mod dense;
@@ -344,6 +345,15 @@ pub trait Engine {
     fn settle(&mut self) -> Res<()> {
         Ok(())
     }
+    /// Wait, once settled, until the engine starts nothing more of its own:
+    /// for supdb the form files its controller has begun or goes on to
+    /// begin, which `settle` leaves to it. Answers the last part of the
+    /// wait, in which nothing was going: what it took to know. Refused where
+    /// a job neither ends nor is followed by another. Nothing, for an engine
+    /// whose `settle` leaves nothing to come.
+    fn rest(&mut self) -> Res<Duration> {
+        Ok(Duration::ZERO)
+    }
     /// A probe's step and never the suite's (`SUPDB_MIX_FOLD`): what the
     /// writes since the load left over the store folded into it -- for
     /// supdb the memtable sealed, the merges joined and the compact form
@@ -534,8 +544,9 @@ pub trait Engine {
     /// What the engine has done on its own since its store opened, by name,
     /// each a count that only grows: what a line of `line` is marked with
     /// where one moved. supdb's seals joined, partition merges landed, the
-    /// nanoseconds its writer waited and its controller's switches of
-    /// layout (`Db::seal_waits`, `Db::zpage_counts`); RocksDB's flushes,
+    /// microseconds its writer waited and its controller's switches of
+    /// layout (`Db::seal_waits`, `Db::upkeep_counts`, `Db::zpage_counts`);
+    /// RocksDB's flushes,
     /// compactions and stalled microseconds (its `cfstats` and `dbstats`).
     /// Read once a second beside a timed pass, so it takes nothing from the
     /// writer. Empty for an engine that starts no work of its own (LMDB,
@@ -7394,6 +7405,12 @@ impl Engine for Supdb {
     /// `formless_reads` and `formless_scans` are what the gate sent to the
     /// form files and a partition had none for. What the gate serves raw the
     /// engine counts nowhere: it is the operations less the forms' own.
+    ///
+    /// The stall is the writer's: its waits on a seal, those the frozen
+    /// tables' bytes made it wait among them (`SealWaits::frozen_byte_wait_ns`
+    /// is a part of `join_wait_ns`), and its commits' holds for the upkeep
+    /// thread. The waits to take the upkeep back are in neither, since a
+    /// scan makes them too and they are counted together.
     fn marks(&self) -> Vec<(&'static str, u64)> {
         let Some(db) = self.db.as_ref() else {
             return Vec::new();
@@ -7403,7 +7420,7 @@ impl Engine for Supdb {
         vec![
             ("flushes", w.joins),
             ("merges", w.merges),
-            ("stall_us", (w.join_wait_ns + w.frozen_byte_wait_ns) / 1000),
+            ("stall_us", w.join_wait_ns / 1000 + db.upkeep_counts()[5]),
             ("to_compact", z.sel_installs),
             ("to_raw", z.sel_exit_e1 + z.sel_exit_e2 + z.sel_exit_e3),
             ("form_reads", z.reads),
@@ -7540,6 +7557,44 @@ impl Engine for Supdb {
         }
         Ok(())
     }
+    /// The counts say what is going and what was begun: a build's job, a
+    /// warm, a sample, a merge's own builds, a seal, a merge. The controller
+    /// is at rest once none is going and none of them has moved for
+    /// `RESTS_AFTER`. A layout held from the start has no controller, and its
+    /// form files are made by `sync`.
+    fn rest(&mut self) -> Res<Duration> {
+        let Some(db) = self.db.as_ref() else {
+            return Ok(Duration::ZERO);
+        };
+        if db.options().zpages != supdb::ZPages::Auto || db.zpage_counts().auto_inert != 0 {
+            return Ok(Duration::ZERO);
+        }
+        let mut seen = None;
+        let mut since = Instant::now();
+        loop {
+            let (z, w, going) = (db.zpage_counts(), db.seal_waits(), db.in_flight());
+            let begun = [z.build_starts, z.warm_starts, z.samples, z.finish_starts];
+            let taken = [z.build_collected, z.warm_collected, z.samples_collected];
+            let forms = [u64::from(z.phase), z.partitions, z.form_files];
+            let at = (begun, taken, forms, z.finish_live, w.joins, w.merges, going);
+            if seen != Some(at) {
+                seen = Some(at);
+                since = Instant::now();
+            }
+            let ended = begun[..3] == taken && z.finish_live == 0 && going == (false, false);
+            let still = since.elapsed();
+            if ended && still >= RESTS_AFTER {
+                return Ok(still);
+            }
+            if still >= STUCK_AFTER {
+                return Err(format!(
+                    "the store's own work has stood still for {} s: {at:?}",
+                    still.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     fn compact(&mut self) -> Res<()> {
         if let Some(db) = self.db.as_mut() {
             db.flush().map_err(|e| e.to_string())?;
@@ -7571,6 +7626,17 @@ impl Engine for Supdb {
         dir_size(&self.path)
     }
 }
+
+/// How long a store's own work stands still before it is at rest
+/// (`Supdb::rest`): past the two looks, a second apart, that the controller
+/// takes before it leaves the raw form in memory
+/// (`zselect::FITS_TO_SUSPECT_TICKS`), the most it waits for between two of
+/// its steps toward a build with no reads coming.
+const RESTS_AFTER: Duration = Duration::from_secs(3);
+
+/// How long one job of a store's stands before a run is refused for it: a
+/// form file is seconds of a builder's time.
+const STUCK_AFTER: Duration = Duration::from_secs(300);
 
 // ---------------------------------------------------------------- rocksdb --
 
@@ -13106,6 +13172,127 @@ mod tests {
             ]
         );
         drop(r);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `Supdb` on the default's options but for what `change` makes of
+    /// them, over an empty store.
+    fn supdb_with(dir: &Path, change: impl FnOnce(&mut supdb::Options)) -> Supdb {
+        let _ = std::fs::remove_dir_all(dir);
+        let mut e = Supdb::create(dir).unwrap();
+        let mut o = e.db.take().unwrap().options().clone();
+        std::fs::remove_dir_all(dir).unwrap();
+        change(&mut o);
+        e.db = Some(supdb::Db::create(dir, o).unwrap());
+        e
+    }
+
+    /// The stall mark is the writer's waits, each counted once: a wait on a
+    /// seal that the frozen tables' bytes made, which the engine books under
+    /// both names, and a commit's hold for the upkeep thread.
+    #[test]
+    fn the_stall_mark_is_each_wait_of_the_writer_once() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-stall-{}", std::process::id()));
+        let stall = |e: &Supdb| e.marks().iter().find(|m| m.0 == "stall_us").unwrap().1;
+        let val = [7u8; 400];
+        let write = |e: &mut Supdb, from: u64, n: u64| {
+            let keys: Vec<Vec<u8>> = (from..from + n)
+                .map(|i| format!("{:016}", i.wrapping_mul(7919) % 1_000_003).into_bytes())
+                .collect();
+            let items: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        };
+        // One table frozen at a time, its seal's landing held for a while.
+        let mut e = supdb_with(&root.join("frozen"), |o| {
+            o.seal_bytes = 1 << 20;
+            o.seal_max_pct = 0;
+            o.frozen_bytes = 1;
+        });
+        let hold = Instant::now() + Duration::from_millis(300);
+        e.db.as_ref().unwrap().hold_seal_landing_until(hold);
+        let waits = |e: &Supdb| e.db.as_ref().unwrap().seal_waits();
+        for i in 0.. {
+            assert!(i < 1_000, "no commit waited on the frozen bytes");
+            write(&mut e, i * 100, 100);
+            if waits(&e).frozen_byte_waits > 0 {
+                break;
+            }
+        }
+        let w = waits(&e);
+        assert!(w.frozen_byte_wait_ns > 1_000_000, "{w:?}");
+        assert_eq!(e.db.as_ref().unwrap().upkeep_counts()[5], 0, "none held");
+        assert_eq!(stall(&e), w.join_wait_ns / 1_000);
+        // Commits beside scans, which hold for the thread that files them.
+        let mut e = supdb_with(&root.join("held"), |_| {});
+        for i in 0..20 {
+            write(&mut e, i * 1_000, 1_000);
+        }
+        e.sync().unwrap();
+        let held = |e: &Supdb| e.db.as_ref().unwrap().upkeep_counts()[5];
+        for i in 0.. {
+            assert!(i < 1_000, "no commit held for the upkeep thread");
+            e.range(b"0", 20_000).unwrap();
+            for j in 0..3 {
+                write(&mut e, (i * 3 + j) * 1_000, 1_000);
+            }
+            if held(&e) > 0 {
+                break;
+            }
+        }
+        assert_eq!(stall(&e), waits(&e).join_wait_ns / 1_000 + held(&e));
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The end of a long run is after the form files the controller builds
+    /// by itself: those it begins on once the store has settled are waited
+    /// for, however long one takes, and the wait that finds it at rest is
+    /// not in the seconds the settle took.
+    #[test]
+    fn a_run_ends_once_the_controller_has_built_what_it_wants() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-rest-{}", std::process::id()));
+        // Loaded far within its budget, the store wants no form file.
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        inject.set_budget(8 << 30);
+        let mut e = supdb_with(&root, |o| {
+            o.zpages_inject = Some(inject.clone());
+            o.partition_bytes = Some(4 << 20);
+        });
+        let plan = crate::run::Plan::new(crate::Scale::Full, Vec::new(), 250_000, 1);
+        let payload = crate::workload::Payload::new(plan.value_size, plan.compress, 0xE1);
+        crate::long::load(&mut e, 250_000, &plan, &payload).unwrap();
+        let counts = |e: &Supdb| e.db.as_ref().unwrap().zpage_counts();
+        let at = counts(&e);
+        assert!(at.build_starts == 0 && at.partitions > 2, "{at:?}");
+        // Near its budget, its partitions' files are built ahead of any
+        // need, the first of them held for longer than a store at rest is
+        // looked at.
+        e.db.as_ref().unwrap().hold_zpage_build(true);
+        inject.set_budget(48 << 20);
+        let lifted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (h, lift) = (e.db.as_ref().unwrap().reader().unwrap(), lifted.clone());
+        let lifter = std::thread::spawn(move || {
+            std::thread::sleep(RESTS_AFTER + Duration::from_secs(1));
+            lift.store(true, std::sync::atomic::Ordering::SeqCst);
+            h.hold_zpage_build(false);
+        });
+        let mut end = crate::long::End::default();
+        let t = Instant::now();
+        crate::long::end(&mut e, &root, &|| None, &mut end).unwrap();
+        let took = t.elapsed().as_secs_f64();
+        assert!(
+            lifted.load(std::sync::atomic::Ordering::SeqCst),
+            "it ended over a build"
+        );
+        lifter.join().unwrap();
+        let z = counts(&e);
+        assert_eq!(z.build_starts, z.build_collected, "{z:?}");
+        assert_eq!(z.prebuilt, z.partitions, "every partition's, ahead: {z:?}");
+        assert!(
+            end.settle_secs + RESTS_AFTER.as_secs_f64() <= took,
+            "{end:?} {took}"
+        );
+        drop(e);
         let _ = std::fs::remove_dir_all(&root);
     }
 
