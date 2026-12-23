@@ -22024,9 +22024,16 @@ fn the_reading_from_files_prices_a_stride_file_as_on_disk() {
             (1, 0),
             "{what}: the reading from the files: {c:?}"
         );
-        assert_eq!(
-            c.sample_w_z_bytes, on_disk,
-            "{what}: the reading's form bytes the files' own: {c:?}"
+        // And, for the block files, the heap their attach makes over the
+        // fence, a word a page and what the tree rounds up.
+        let heap = c.sample_w_z_bytes.checked_sub(on_disk);
+        assert!(
+            heap.is_some_and(|h| if all {
+                h == 0
+            } else {
+                h > 0 && h < on_disk / 100
+            }),
+            "{what}: the reading's form bytes the files' own, {on_disk}: {c:?}"
         );
         let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
         let some: Vec<Vec<u8>> = keys.iter().step_by(97).cloned().collect();

@@ -40,6 +40,7 @@ use super::zpages::{
     PART_STEP, STRIDE_KEY_MAX, STRIDE_MAGIC, STRIDE_W_MAX, ZCODING_BLOCK, ZCODING_RECORD,
     ZGROUP_BYTES, ZMAX_GROUPS, ZNOPAGE, ZPAGE, ZTRAILER,
 };
+use super::zpages::{fence_tree_bytes, trailer_crc, trailer_magic};
 use super::zpages::{
     stride_eps, stride_line, stride_page_crc, stride_row_crc, StrideSparse, KEY_KINDS,
     STRIDE_SAMPLE,
@@ -10737,8 +10738,8 @@ pub(super) struct Sample {
     /// entry a page and the filter.
     pub pages_est: u64,
     pub w_z: u64,
-    /// The form's resident part, estimated: the fence entries and the
-    /// filter.
+    /// The form's resident part, estimated: the fence entries with the word
+    /// tree an attach makes over them, and the filter.
     pub resident_est: u64,
     /// The fills' thread CPU, nanoseconds, over `records`: the build's CPU
     /// a record.
@@ -10960,7 +10961,7 @@ fn sample_of<I: Images>(
 /// What a form file on disk says of itself, for the controller's reading
 /// at the crossing (`Maint::z_reading_from_files`): its length, its pages,
 /// its resident part -- region B with the trailer, what an attach maps and
-/// keeps; for a stride file its value pages, and its row with the trailer.
+/// keeps, and the heap an attach makes beside them; for a stride file its value pages, and its row with the trailer.
 /// Read from the trailer alone, one page of the file, advised random
 /// first where `advise` says, as the attach advises its mapping; `None` where the file is
 /// missing, does not open, is not a form file of this segment (another
@@ -10990,6 +10991,7 @@ pub(super) fn file_facts(
     end_seq: u64,
     advise: bool,
     stride: &StrideAttach,
+        .saturating_add(fence_tree_bytes(s.pages_est as usize))
 ) -> Option<FileFacts> {
     let map = super::vault::map_clear(path).ok()?;
     // The advice before the first read, as the attach's: under the kernel's
@@ -11019,6 +11021,9 @@ pub(super) fn file_facts(
     }
     let t = Trailer::decode(last).ok()?;
     if t.expected_file_len() != Some(len) {
+    /// Of the resident part, what is in no file: the word tree over the
+    /// fence (`zpages::fence_tree_bytes`), none for a stride file.
+    pub heap: u64,
         return None;
     }
     let facts = blob.z_source_facts()?;
@@ -11026,7 +11031,8 @@ pub(super) fn file_facts(
     Some(FileFacts {
         bytes: len,
         pages: t.n_pages,
-        resident: len.saturating_sub(t.res_off),
+        resident: len.saturating_sub(t.res_off).saturating_add(heap),
+        heap,
         stride: false,
     })
 }
@@ -11055,6 +11061,7 @@ pub(super) fn time_file_decodes(
     blob: &Blob<MmapBytes>,
     id: u64,
     end_seq: u64,
+            heap: 0,
     pages: usize,
     own_decode: bool,
     advise: bool,
@@ -11064,6 +11071,7 @@ pub(super) fn time_file_decodes(
         map.advise_random();
     }
     let len = map.len();
+    let heap = fence_tree_bytes(t.n_entries as usize);
     if len < ZTRAILER as u64 || !len.is_multiple_of(ZPAGE as u64) {
         return None;
     }
@@ -11948,6 +11956,18 @@ mod tests {
     /// refuses the file; none for another segment. Read as a block trailer,
     /// the file was missing to the controller's reading while the files'
     /// cover counted it on disk. It holds no group, and a decode timing of it
+        // The word tree the attach makes over the fence is in both, and in
+        // no file.
+        let entries = fx.zfile().fence.len();
+        assert!(entries > 80, "a tree of levels: {entries}");
+        assert_eq!(f.heap, fence_tree_bytes(entries));
+        assert!(f.resident - f.heap < ZPAGE as u64 * 20 && f.resident > f.heap);
+        let est = s.pages_est;
+        assert_eq!(
+            s.resident_est,
+            (8 + 16) * est + fence_tree_bytes(est as usize) + filter_bytes(20_000) as u64,
+            "{s:?}"
+        );
     /// is none, the block trailer's decode refusing its magic.
     #[test]
     fn a_stride_files_facts_are_its_trailers() {

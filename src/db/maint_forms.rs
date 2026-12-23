@@ -2946,7 +2946,7 @@ impl Maint {
             };
             on_disk += 1;
             on_recs = on_recs.saturating_add(facts.recs_len);
-            sums.w_z = sums.w_z.saturating_add(f.bytes);
+            sums.w_z = sums.w_z.saturating_add(f.bytes).saturating_add(f.heap);
             sums.resident = sums.resident.saturating_add(f.resident);
             sums.pages = sums.pages.saturating_add(f.pages);
             // A stride file holds no group to time: a read of it decodes
