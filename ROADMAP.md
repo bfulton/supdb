@@ -378,11 +378,10 @@ commit named with it, which `git fetch origin
   level and the read counts no more, with ThreadSanitizer green.
 - **A large value in a shared table made whole at its install.** A value over
   half a block is laid past the blocks made ahead
-  (`ByteArena::reserve_shared_large`), which cover the table's cap, so one such
-  value ends the table with the rest of its blocks unused. In a table of 64 MiB
-  made ahead, one value of 3 MiB left room for none of 20,000 puts of 1,000
-  bytes; a table not made ahead took them all. Done when a large value costs a
-  table made ahead no more than its own bytes.
+  (`ByteArena::reserve_shared_large`), which cover the table's cap, and the
+  table's one tail moves there. The blocks behind it are never used, and one
+  such value can end the table. Done when large ranges have a tail of their own
+  and a large value costs a table made ahead no more than its own bytes.
 - **The bytes an overwrite in place keeps for a rollback.** Under
   `put_in_place` with no frames, `Undo` keeps a key's old bytes at each
   overwrite of a batch, where the first is all a rollback needs, and the
