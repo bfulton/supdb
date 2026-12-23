@@ -2008,9 +2008,12 @@ impl Db {
 
     /// Start a transaction: appends, puts and deletes staged until `Txn::commit`
     /// applies them as one batch. It borrows the store mutably, so no other
-    /// write can interleave with it and no read can observe it half-applied.
+    /// write can interleave with it. A read under `Isolation::Latest` or
+    /// `Isolation::Snapshot` sees all of it or none. One under
+    /// `Isolation::Dirty`, on another thread, sees what is staged when it
+    /// begins, which may be some of the transaction's writes and not others.
     ///
-    /// Neither holds in a store whose handles write its live table
+    /// None of this holds in a store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand), which
     /// stages nothing (`Db::commit`): the transaction's writes land one by
     /// one, among the handles', and a crash may keep some of them.
