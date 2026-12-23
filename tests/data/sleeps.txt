@@ -16,6 +16,7 @@
 #
 # The waits' own pace: each reads its count once a millisecond.
 src/bytes.rs	wait_for_with	1	the unit tests' wait: it paces the reads of the count the test waits for, and decides nothing
+tests/cipher.rs	a_copy_beside_a_store_that_goes_on_is_of_one_moment	1	paces a directory's steps against copies made beside it in real time, so that a copy is overtaken in its middle; the copies wait for nothing of it, and what makes one end is a stand held to a count
 tests/common/mod.rs	wait_for_with	1	the tests' wait: it paces the reads of the count the test waits for, and decides nothing
 tests/db.rs	a_scanned_stores_cache_takes_the_raw_records_place	1	the cache reads its budget at most once a SETTLE_ROOM_PERIOD of wall clock; no count of those reads is exposed
 tests/db.rs	a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed	1	an absence (the arms that must not trim): a shed's ask is a flag (trim_wanted) the thread clears and no count of asks made is exposed, so the time a request would take to be taken up is waited out; the trimming arm waits on forms_trims

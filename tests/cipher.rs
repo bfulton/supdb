@@ -500,8 +500,10 @@ fn a_copy_beside_a_store_that_goes_on_is_of_one_moment() {
                 names.reverse();
                 std::thread::sleep(std::time::Duration::from_micros(200));
                 let stood = taken.load(SeqCst);
-                while step % 16 == 0 && taken.load(SeqCst) == stood && !done.load(SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
+                if step % 16 == 0 {
+                    common::wait_for("a copy of the standing directory", || {
+                        taken.load(SeqCst) != stood || done.load(SeqCst)
+                    });
                 }
             }
         });
