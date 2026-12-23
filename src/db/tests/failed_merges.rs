@@ -1045,7 +1045,11 @@ fn a_damaged_partition_a_join_meets_fails_no_flush() {
     let refused = db
         .with_maint(|m| Ok(m.refused.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()))
         .unwrap();
-    assert_eq!(refused, [cold.clone()], "premise: a join met the damage");
+    assert_eq!(
+        refused,
+        std::slice::from_ref(&cold),
+        "premise: a join met the damage"
+    );
     assert!(live(&db).contains(&cold));
     assert!(db.levels().0 <= 4, "{:?}", db.levels());
     assert_eq!(strays(&db), Vec::<String>::new());

@@ -330,8 +330,8 @@ impl Maint {
         // plans, since merges chained through a burst ran beside its
         // writes -- until a range is behind (`Reader::range_behind`): each
         // seal leaves a piece in every range and its plan starts one merge,
-        // of a range or two, so with nothing chained the ranges of a store
-        // of many held about as many pieces each as there were ranges. A
+        // of a range or two, so that with nothing chained the ranges of a
+        // store of many hold about as many pieces each as there are ranges. A
         // settle joins the merge in flight itself and plans nothing.
         if merged && done.is_ok() && !between {
             let life = self.scan_life();

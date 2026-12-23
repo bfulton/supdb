@@ -825,9 +825,8 @@ fn pieces_of(d: &std::path::Path, fences: &Fences, r: usize) -> usize {
 
 /// A store that nobody scans holds its ranges to a bounded depth. A seal
 /// leaves a piece in every range and its landing starts one merge, here of
-/// one range, so with a merge's landing planning nothing in a store in
-/// memory that is only written, twenty ranges came to hold about twenty
-/// pieces each. The landing plans the next merge while a range holds twice
+/// one range, so that twenty ranges would come to about twenty pieces each
+/// if a merge's landing planned nothing. The landing plans the next merge while a range holds twice
 /// the trigger's, scans or none.
 #[test]
 fn a_store_only_written_holds_every_range_to_a_bounded_depth() {
@@ -900,9 +899,7 @@ fn seg_bytes(db: &Db) -> u64 {
 
 /// A range whose keys were deleted is merged without a flush, though its
 /// deletes came in one seal and leave it one piece: a range is due once the
-/// deletes over it are a quarter of its keys. By the count of pieces alone
-/// a bulk delete's space was never given back while the writes went on
-/// above it. A lone delete in a range rewrites nothing.
+/// deletes over it are a quarter of its keys. A lone delete in a range rewrites nothing.
 #[test]
 fn a_range_of_deleted_keys_is_merged_without_a_flush() {
     let d = scratch("dead-ranges");
@@ -2047,9 +2044,9 @@ fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
 
 /// A partition of large values is split by its bytes. The cut has a floor
 /// in keys, so that small partitions are not cut to slivers, and the floor
-/// is itself held to 4 MiB: at a thousand keys whatever they held, a range
-/// of 64 KiB values stood at 64 MiB under a target of 4, and the merge
-/// that wrote it held those values in memory until its output's finish.
+/// is itself held to 4 MiB: a thousand keys of 64 KiB values are 64 MiB,
+/// which the merge that writes them holds in memory until its output's
+/// finish.
 /// The store is partitioned on a few keys first, since the first
 /// partitioning is cut by bytes alone.
 #[test]

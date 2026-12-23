@@ -94,27 +94,32 @@ impl Maint {
         let held: u64 = segs[..np].iter().map(|p| p.data).sum();
         let least = most.min(SEAL_CAP_FLOOR as u64);
         let small = (held / JOIN_PARTS).clamp(least / JOIN_SMALL, most / JOIN_SMALL);
-        // Each partition's file's bytes where it may be joined, none for one
-        // of no key: what a merge's cut goes by, and not its keys and
-        // values, of which a file of short ones is many times the bytes.
+        // Whether each may be joined, by what is in memory.
+        let may: Vec<bool> = segs[..np]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                (i + 1 < np || last)
+                    && (p.blob.keys() == 0 || p.data < small)
+                    && !out.contains(&p.name)
+                    && !segs[np..]
+                        .iter()
+                        .any(|s| fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
+            })
+            .collect();
+        // Each partition's file's bytes where it and a neighbour may be,
+        // none for one of no key: what a merge's cut goes by, and not its
+        // keys and values, of which a file of short ones is many times the
+        // bytes.
         let sizes: Vec<Option<u64>> = segs[..np]
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let free = || {
-                    !segs[np..]
-                        .iter()
-                        .any(|s| fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
-                };
-                let empty = p.blob.keys() == 0;
-                if (i + 1 == np && !last)
-                    || (!empty && p.data >= small)
-                    || out.contains(&p.name)
-                    || !free()
-                {
+                let beside = (i > 0 && may[i - 1]) || may.get(i + 1) == Some(&true);
+                if !(may[i] && beside) {
                     return None;
                 }
-                if empty {
+                if p.blob.keys() == 0 {
                     return Some(0);
                 }
                 let bytes = vault::len(self.dir.join(&p.name)).ok()?;
@@ -987,6 +992,7 @@ impl Maint {
         let t = std::time::Instant::now();
         let ran = self.r.unlent(|| handle.join());
         let panicked = ran.is_err();
+        let ran = ran.unwrap_or_else(|_| Err(std::io::Error::other("compaction thread panicked")));
         let merged = match self.merged_set(ran, &inputs, began, why) {
             Ok(merged) => merged,
             Err(e) => {
@@ -1025,16 +1031,15 @@ impl Maint {
     #[inline(always)]
     pub(super) fn merged_set(
         &mut self,
-        ran: std::thread::Result<Result<MergeOut>>,
+        ran: Result<MergeOut>,
         inputs: &[String],
         began: Option<std::time::Instant>,
         why: (usize, bool),
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
-        let joined = ran.map_err(|_| std::io::Error::other("compaction thread panicked"))?;
         let MergeOut {
             names: outputs,
             kept_keys,
-        } = joined?;
+        } = ran?;
         if self.merge_trace {
             let bytes: u64 = outputs
                 .iter()
