@@ -313,6 +313,10 @@ fn a_range_whose_promotion_fails_waits_alone() {
             let ids = |db: &Db| db.shared.next_seg.load(AtomicOrdering::Acquire);
             let begun = ids(&db);
             let mut told = Vec::new();
+            // The wait before the range is tried again stopped: a try made
+            // between a scan and its commit answers that commit.
+            let stays = |db: &Db, on| db.shared.failing_stays.store(on, AtomicOrdering::Release);
+            stays(&db, true);
             for r in 3..20 {
                 told.extend(round(&mut db, &mut model, &keys(r), "later"));
                 scans_and_commits(&mut db, &what);
@@ -341,9 +345,9 @@ fn a_range_whose_promotion_fails_waits_alone() {
             );
             assert!(!told.is_empty(), "{what}: never answered");
             if fails == Fails::Link {
-                // Once a try, and a try a second at the soonest.
-                assert!(told.len() <= 4, "{what}: {told:?}");
+                assert_eq!(told.len(), 1, "{what}: once a try: {told:?}");
             }
+            stays(&db, false);
             // The flush merges what is beside, and answers.
             let e = db.flush().expect_err("the range that waits").to_string();
             assert!(!e.contains("drained nothing"), "{what}: the cause: {e}");

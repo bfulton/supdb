@@ -655,6 +655,11 @@ impl Maint {
         self.failing
             .retain(|f| f.inputs.iter().all(|n| live.contains(n)));
         let now = std::time::Instant::now();
+        #[cfg(test)]
+        let now = match self.shared.failing_stays.load(AtomicOrdering::Acquire) {
+            true => self.failing.iter().map(|f| f.until).min().unwrap_or(now) - MERGE_RETRY_FIRST,
+            false => now,
+        };
         self.failing
             .iter()
             .filter(|f| f.until > now)
