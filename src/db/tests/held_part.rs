@@ -375,13 +375,10 @@ fn a_turn_hears_the_helper_and_starts_another() {
             ahead > 0,
             "{what}: premise: the helper"
         );
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while fails && failed.load(AtomicOrdering::Acquire) == 0 {
-            assert!(
-                std::time::Instant::now() < end,
-                "{what}: premise: a sync failed"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        if fails {
+            crate::bytes::wait_for("a sync of the helper's failed", || {
+                failed.load(AtomicOrdering::Acquire) > 0
+            });
         }
         let mut turned = Ok(());
         for r in blocks.chunks(1) {
@@ -420,16 +417,10 @@ fn lose_a_page(w: &PieceWriter, path: &Path, lost: bool, what: &str) {
         w.0.out.file_written() > 2 * at,
         "{what}: premise: the records are on the file"
     );
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while let Some(h) = &w.0.out.helper {
-        if h.shared.hashed_to.load(AtomicOrdering::Acquire) > 2 * at {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < end,
-            "{what}: premise: the helper hashed the page"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    if let Some(h) = &w.0.out.helper {
+        crate::bytes::wait_for("the page's piece hashed by the helper", || {
+            h.shared.hashed_to.load(AtomicOrdering::Acquire) > 2 * at
+        });
     }
     if lost {
         let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
