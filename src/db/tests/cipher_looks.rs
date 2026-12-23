@@ -327,7 +327,6 @@ fn a_close_that_joins_a_merge_holds_nothing_of_the_cache() {
             partition_bytes: Some(256 << 10),
             l0_trigger: 2,
             publish_in_background: away,
-            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let n = 200_000u32;
@@ -903,7 +902,6 @@ fn a_merge_writing_an_envelope_holds_nothing_of_the_cache() {
         seal_bytes: 256 << 10,
         partition_bytes: Some(256 << 10),
         l0_trigger: 2,
-        memory_budget: Some(table_ends::ROOM),
         zpages: ZPages::Off,
         ..Options::default()
     };
