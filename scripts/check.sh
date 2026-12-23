@@ -1010,6 +1010,7 @@ for g in $groups; do
         a_store_under_a_key_is_ciphertext_on_the_device_and_reads_as_itself \
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
         a_directory_under_one_key_refuses_a_store_under_another \
+        a_wrong_key_refused_leaves_the_store_open_under_it_alone \
         a_store_kept_one_way_is_refused_the_other \
         a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit \
         a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing; do

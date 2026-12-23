@@ -1384,6 +1384,533 @@ fn builders_build_through_a_small_cache(
     assert_eq!(seen, n);
 }
 
+/// `n` bytes nothing compresses, of key `i`.
+fn noise(i: u32, n: usize) -> Vec<u8> {
+    let mut s = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u8
+        })
+        .collect()
+}
+
+/// A scan of wide values rests by their bytes and not at a count of keys,
+/// which here are sixty megabytes: the cache is held to its budget and what
+/// the scan reads between two rests, whether the scan ends at the store's
+/// end, at a count of keys, at a prefix's or a range's, or is a cursor.
+#[test]
+fn a_scan_of_wide_values_keeps_the_cache_to_its_budget() {
+    let _quiet = one_at_a_time();
+    let cache: u64 = 4 << 20;
+    let dir = common::scratch_name("scan-wide");
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        ..small()
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    for i in 0..1500 {
+        db.put(&k(i), &noise(i, 64 << 10));
+        if i % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    for (what, want) in [
+        ("whole", 1500),
+        ("counted", 1000),
+        ("prefix", 1500),
+        ("range", 1200),
+        ("cursor", 1500),
+    ] {
+        // Opened again, so that what the cache holds is what the scan read.
+        let db = Db::open(&dir, o.clone()).unwrap();
+        let mut n = 0;
+        let mut see = |key: &[u8], val: &[u8]| {
+            assert_eq!(key, k(n).as_slice());
+            assert_eq!(val, noise(n, 64 << 10));
+            n += 1;
+        };
+        match what {
+            "whole" => db.scan(b"", usize::MAX, kv(&mut see)).map(drop),
+            "counted" => db.scan(b"", 1000, kv(&mut see)).map(drop),
+            "prefix" => db
+                .scan_prefix(&k(0)[..1], usize::MAX, kv(&mut see))
+                .map(drop),
+            "range" => db
+                .scan_range(b"", &k(1200), usize::MAX, kv(&mut see))
+                .map(drop),
+            _ => {
+                let mut c = db.cursor(b"", usize::MAX);
+                while let Some((key, val)) = c.next_value().unwrap() {
+                    see(key, val);
+                }
+                Ok(())
+            }
+        }
+        .unwrap();
+        assert_eq!(n, want, "{what}");
+        let c = db.cipher_counts().unwrap().cache;
+        assert!(c.evicted_units > 0, "{what}: nothing was given back: {c:?}");
+        assert!(
+            c.peak < 32 << 20,
+            "{what}: the scan held what it read past its budget: {c:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Narrow records and then wide ones, deleted ones among them: what a scan
+/// under a cipher holds between two rests is bounded by the bytes it passes,
+/// wherever the width changes and whatever it passes without handing it
+/// over, in each shape a scan has.
+#[test]
+fn a_scan_into_wider_records_keeps_the_cache_to_its_budget() {
+    let _quiet = one_at_a_time();
+    let cache: u64 = 4 << 20;
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        ..small()
+    };
+    const NARROW: u32 = 400_000;
+    const WIDE: u32 = 1_000;
+    let wide = |i: u32| noise(i, 64 << 10);
+    // Whether most of the narrow ones are deleted, by the unsealed table or
+    // by pieces no merge has taken in, and then the keys alone, which is all
+    // a walk reads of a record a piece deletes, outrun the bound.
+    for dead in ["none", "table", "piece"] {
+        let narrow = |i: u32| match dead {
+            "none" => u64::from(i).to_le_bytes().to_vec(),
+            _ => noise(i, 200),
+        };
+        let pad = if dead == "none" { 0 } else { 100 };
+        let key = |i: u32| format!("{i:07}{:.>pad$}", "").into_bytes();
+        let dir = common::scratch_name("scan-into-wide");
+        let mut db = Db::create(&dir, o.clone()).unwrap();
+        for i in 0..NARROW {
+            db.put(&key(i), &narrow(i));
+        }
+        for i in 0..WIDE {
+            db.put(&key(NARROW + i), &wide(i));
+            if i % 100 == 99 {
+                db.commit().unwrap();
+            }
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        // One table for all the deletes, or a few pieces left as they are,
+        // since an open reads each piece's keys whole and rests after it.
+        drop(db);
+        let o = Options {
+            seal_bytes: 256 << 20,
+            l0_trigger: 100,
+            ..o.clone()
+        };
+        let mut db = Db::open(&dir, o.clone()).unwrap();
+        let gone = 1000..if dead == "none" { 1000 } else { NARROW - 1000 };
+        for i in gone.clone() {
+            db.delete(&key(i));
+            if dead == "piece" && (i % 50_000 == 0 || i + 1 == gone.end) {
+                db.commit().unwrap();
+                db.seal().unwrap();
+                db.settle().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        drop(db);
+        for what in ["scan", "range", "prefix", "cursor"] {
+            // Opened again, so that what the cache holds is what the scan read.
+            let db = Db::open(&dir, o.clone()).unwrap();
+            assert_eq!(
+                (db.levels().1 > 0, db.unsealed_keys() > 0),
+                (dead == "piece", dead == "table"),
+                "the premise: where the deletes are"
+            );
+            let before = db.cipher_counts().unwrap().cache.peak;
+            assert!(before < 32 << 20, "the premise: the open's own {before}");
+            let mut at = 0u32;
+            let mut see = |k: &[u8], v: &[u8]| {
+                if gone.contains(&at) {
+                    at = gone.end;
+                }
+                assert_eq!(k, key(at), "{what} dead {dead}");
+                if at < NARROW {
+                    assert_eq!(v, narrow(at));
+                } else {
+                    assert!(v == wide(at - NARROW), "{what} dead {dead}");
+                }
+                at += 1;
+            };
+            match what {
+                "scan" => db.scan(b"", usize::MAX, kv(&mut see)).map(drop),
+                "range" => db.scan_range(b"", b"9", usize::MAX, kv(&mut see)).map(drop),
+                "prefix" => db.scan_prefix(b"0", usize::MAX, kv(&mut see)).map(drop),
+                _ => {
+                    let mut c = db.cursor(b"", usize::MAX);
+                    while let Some((k, v)) = c.next_value().unwrap() {
+                        see(k, v);
+                    }
+                    Ok(())
+                }
+            }
+            .unwrap();
+            assert_eq!(at, NARROW + WIDE, "{what} dead {dead}");
+            let c = db.cipher_counts().unwrap().cache;
+            // Its budget, a rest's bytes, and the chunks and the megabyte
+            // units they lie in.
+            assert!(
+                c.peak < 24 << 20,
+                "{what} dead {dead}: the scan held {} bytes: {c:?}",
+                c.peak
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A read in a child the process forked is refused, and leaves what the
+/// parent reads as it was: the two share the memory the plaintext is in.
+#[test]
+fn a_read_in_a_forked_child_is_refused_and_its_parents_reads_stand() {
+    let _quiet = one_at_a_time();
+    let dir = common::scratch_name("forked-read");
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(1 << 30)),
+        ..small()
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    for i in 0..2000 {
+        db.put(&k(i), &noise(i, 4 << 10));
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let mut db = Db::open(&dir, o.clone()).unwrap();
+    let r = db.reader().unwrap();
+    let whole = |r: &supdb::Reader| {
+        let mut n = 0;
+        for i in 0..2000 {
+            r.read_all(
+                &k(i),
+                common::vf(&mut |v| {
+                    assert!(v == noise(i, 4 << 10), "key {i}");
+                    n += 1;
+                }),
+            )
+            .unwrap();
+        }
+        assert_eq!(n, 2000);
+    };
+    // Some of it lent before the fork, so that the child has chunks it holds
+    // to be there.
+    r.read_all(&k(0), common::vf(&mut |_| {})).unwrap();
+    // SAFETY: the child reads through copies of the handles and leaves by
+    // `_exit`, or by the alarm's signal.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        // SAFETY: as above.
+        unsafe { libc::alarm(30) };
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let refused = |e: supdb::Error| {
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+                assert!(e.to_string().contains("forked"), "{e}");
+            };
+            let mut n = 0;
+            for i in 0..2000 {
+                refused(r.read_all(&k(i), common::vf(&mut |_| n += 1)).unwrap_err());
+                refused(r.count(&k(i)).unwrap_err());
+            }
+            refused(r.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap_err());
+            refused(
+                r.scan_prefix(b"", usize::MAX, kv(&mut |_, _| n += 1))
+                    .unwrap_err(),
+            );
+            refused(db.read_all(&k(1), common::vf(&mut |_| n += 1)).unwrap_err());
+            let mut c = r.cursor(b"", usize::MAX);
+            refused(loop {
+                match c.next_value() {
+                    Ok(Some(_)) => n += 1,
+                    Ok(None) => panic!("a cursor that ended"),
+                    Err(e) => break e,
+                }
+            });
+            assert_eq!(n, 0, "a value of the store's files handed over");
+        }))
+        .is_ok();
+        // SAFETY: as above.
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    assert!(child > 0, "no child");
+    whole(&r);
+    let mut status = 0;
+    // SAFETY: a wait for the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    whole(&r);
+    assert_eq!(status, 0, "the child read, or never ended");
+    // The parent merges what it holds, and an open after it finds it.
+    for i in 0..2000 {
+        db.put(&k(i), &noise(i, 4 << 10));
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    whole(&r);
+    drop(r);
+    db.close().unwrap();
+    let db = Db::open(&dir, o).unwrap();
+    whole(&db);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the callback of a read under `Isolation::Dirty` has the writer put
+/// is in no walk of the read after the one it was put in, over keys the live
+/// table holds: that walk, of `SCAN_REST` keys at the most, may hand it over.
+#[test]
+fn a_dirty_reads_later_walks_read_none_of_what_was_put_in_the_first() {
+    let _quiet = one_at_a_time();
+    const N: u32 = 3000;
+    // `SCAN_REST`.
+    const WALK: u32 = 1024;
+    let sides = [(true, "scan"), (true, "range"), (true, "cursor")];
+    for (sealed, what) in sides
+        .into_iter()
+        .chain([(false, "range"), (false, "cursor")])
+    {
+        let dir = common::scratch_name("walks-dirty");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: match sealed {
+                    true => Encryption::Cipher(cipher(12)),
+                    false => Encryption::None,
+                },
+                seal_bytes: 256 << 20,
+                ..small()
+            },
+        )
+        .unwrap();
+        // Not in order, which would have the callback's puts begin a table of
+        // their own.
+        for i in (0..N).rev() {
+            db.put(&k(i), b"old");
+        }
+        db.commit().unwrap();
+        assert_eq!(db.unsealed_keys(), N as usize, "the premise: in the table");
+        let r = db.reader().unwrap();
+        r.set_isolation(supdb::Isolation::Dirty);
+        let mut n = 0;
+        let mut see = |key: &[u8], v: &[u8]| {
+            assert_eq!(key, k(n).as_slice(), "{what} sealed {sealed}");
+            assert!(
+                v == b"old" || v == b"new" && n < WALK,
+                "{what} sealed {sealed}: key {n} reads what was put after"
+            );
+            if n == 0 {
+                for i in 0..N {
+                    db.put(&k(i), b"new");
+                }
+            }
+            n += 1;
+        };
+        match what {
+            "scan" => r.scan(b"", usize::MAX, kv(&mut see)).map(drop),
+            "range" => r
+                .scan_range(b"", b"\xff", usize::MAX, kv(&mut see))
+                .map(drop),
+            _ => {
+                let mut c = r.cursor(b"", usize::MAX);
+                while let Some((key, v)) = c.next_value().unwrap() {
+                    see(key, v);
+                }
+                Ok(())
+            }
+        }
+        .unwrap();
+        assert_eq!(n, N, "{what} sealed {sealed}");
+        assert_eq!(db.unsealed_keys(), N as usize, "the premise: put over them");
+        drop(r);
+        db.commit().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A scan under `Isolation::Dirty` is made of the keys the store held as it
+/// began: what its callback has the writer put, over keys the live table
+/// did not hold, is in no walk of it, in the clear and under a cipher, and
+/// is in what the callback itself reads.
+#[test]
+fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
+    let _quiet = one_at_a_time();
+    const N: u32 = 1500;
+    let old = |i| noise(i, 6 << 10);
+    let sides = [false, true].iter().flat_map(|&s| [(s, false), (s, true)]);
+    for (sealed, above) in sides {
+        for what in ["scan", "range", "cursor"] {
+            let dir = common::scratch_name("scan-dirty");
+            let mut db = Db::create(
+                &dir,
+                Options {
+                    encryption: match sealed {
+                        true => Encryption::Cipher(cipher(12)),
+                        false => Encryption::None,
+                    },
+                    seal_bytes: 256 << 20,
+                    ..small()
+                },
+            )
+            .unwrap();
+            for i in 0..N {
+                db.put(&k(i), &old(i));
+            }
+            db.flush().unwrap();
+            // Staged before the scan begins, over a key the store has or
+            // above them all: a reader under `Dirty` has it.
+            let last = if above { b"~".to_vec() } else { k(N - 1) };
+            let all = N + u32::from(above);
+            db.put(&last, b"staged");
+            let r = db.reader().unwrap();
+            r.set_isolation(supdb::Isolation::Dirty);
+            let tag = format!("{what} sealed {sealed} above {above}");
+            // One walk in the clear, which reads a staged key it comes to
+            // where its value lies by then.
+            let one = !sealed && what == "scan";
+            let mut n = 0;
+            let mut see = |key: &[u8], v: &[u8]| {
+                assert!(n < all, "{tag}: a key put after: {key:?}");
+                if n + 1 < all {
+                    assert_eq!(key, k(n).as_slice(), "{tag}");
+                    assert!(v == old(n), "{tag}: key {n} reads what was put after");
+                } else {
+                    assert_eq!(key, last, "{tag}");
+                    assert!(v == b"staged" || one && v == b"later", "{tag}");
+                }
+                if n == 0 {
+                    for i in 0..N {
+                        if above {
+                            db.put(format!("~{i:05}").as_bytes(), b"later");
+                        } else {
+                            db.put(&k(i), b"later");
+                            db.put(&[&k(i)[..], b"+"].concat(), b"later");
+                        }
+                    }
+                }
+                let mut got = Vec::new();
+                r.read_all(
+                    if above { b"~00007" } else { key },
+                    common::vf(&mut |v| got.push(v.to_vec())),
+                )
+                .unwrap();
+                assert_eq!(got, [b"later"], "{tag}: the callback's own read");
+                n += 1;
+            };
+            match what {
+                "scan" => r.scan(b"", usize::MAX, kv(&mut see)).map(drop),
+                "range" => r
+                    .scan_range(b"", b"\xff", usize::MAX, kv(&mut see))
+                    .map(drop),
+                _ => {
+                    let mut c = r.cursor(b"", usize::MAX);
+                    while let Some((key, v)) = c.next_value().unwrap() {
+                        see(key, v);
+                    }
+                    Ok(())
+                }
+            }
+            .unwrap();
+            assert_eq!(n, all, "{tag}");
+            drop(r);
+            db.commit().unwrap();
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// The last handle dropped in a child the process forked: the cache's thread
+/// is the parent's, so there is none to stop there, and the drop ends.
+#[test]
+fn the_last_handle_dropped_in_a_forked_child_ends() {
+    let _quiet = one_at_a_time();
+    let dir = common::scratch_name("forked-handle");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(cipher(12)),
+            ..small()
+        },
+    )
+    .unwrap();
+    db.put(&k(0), b"v");
+    db.flush().unwrap();
+    let r = db.reader().unwrap();
+    drop(db);
+    // SAFETY: the child drops one value and leaves by `_exit`, or by the
+    // alarm's signal where the drop does not end.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        // SAFETY: as above.
+        unsafe { libc::alarm(20) };
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(r))).is_ok();
+        // SAFETY: as above.
+        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    }
+    assert!(child > 0, "no child");
+    let mut status = 0;
+    // SAFETY: a wait for the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0, "the child's drop panicked or never ended");
+    let mut got = 0;
+    r.read_all(&k(0), common::vf(&mut |_| got += 1)).unwrap();
+    assert_eq!(got, 1);
+    drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A build of a form over records no page holds rests at each of them, as
+/// it does at each page.
+#[test]
+fn a_build_over_records_no_page_holds_keeps_the_cache_to_its_budget() {
+    let _quiet = one_at_a_time();
+    let cache: u64 = 4 << 20;
+    let dir = common::scratch_name("nopage-wide");
+    let o = |zpages| Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        inline_bytes: 8192,
+        zpages,
+        seal_bytes: 64 << 20,
+        partition_bytes: Some(48 << 20),
+        ..base()
+    };
+    let mut db = Db::create(&dir, o(supdb::ZPages::Off)).unwrap();
+    for i in 0..5000 {
+        db.put(&k(i), &noise(i, 6 << 10));
+    }
+    for i in 5000..6000 {
+        db.put(&k(i), &[b'c'; 100]);
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Opened again, so that what the cache holds is what the build read.
+    drop(db);
+    let mut db = Db::open(&dir, o(supdb::ZPages::Always)).unwrap();
+    db.zpages_settle().unwrap();
+    let c = db.cipher_counts().unwrap().cache;
+    assert_eq!(db.zpage_form_files().len(), 1, "the premise: a form built");
+    assert!(
+        c.fills * 4000 > 28 << 20,
+        "the premise: the build read the records: {c:?}"
+    );
+    assert!(
+        c.peak < 16 << 20,
+        "the build held what it read past its budget: {c:?}"
+    );
+}
+
 /// Whether an open's failure is the store's refusal of what its files
 /// hold -- a changed byte's -- and not the process's or the device's: the
 /// kinds the engine refuses a file's bytes by, and none of the system's

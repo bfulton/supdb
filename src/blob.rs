@@ -1315,6 +1315,13 @@ macro_rules! emit_record {
     };
 }
 
+#[cfg(all(test, feature = "cipher"))]
+thread_local! {
+    /// The records this thread read to size a run of values
+    /// (`Blob::apart_bytes`).
+    pub(crate) static APART_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `$body` over the key index as this reader holds it, `$sec` the section
 /// and `$idx` its parsed form: the section whole where the reader holds it
 /// so (`Blob::flat`), by the piece where the source lends by the piece
@@ -1852,6 +1859,56 @@ impl<B: Bytes> Blob<B> {
     /// its walk, and their bytes (`BlobOptions::read_ahead`).
     pub fn open_ahead(&self) -> (u64, u64) {
         self.open_ahead
+    }
+
+    /// The bytes the values out of line of the records `rank` to `end` take,
+    /// no fewer, by the first of them, the last and the blocks between: a
+    /// writer lays the values it is given in key order down in order. No
+    /// more than `looks` records are read from either end for the two.
+    /// `None` where that finds no value and leaves a record unread, and
+    /// where the two are not in order; past `most` a count short of the
+    /// whole.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn apart_bytes(
+        &self,
+        rank: usize,
+        end: usize,
+        looks: usize,
+        most: u64,
+    ) -> Option<u64> {
+        let apart = |r: usize, last: bool| {
+            #[cfg(test)]
+            APART_LOOKS.with(|n| n.set(n.get() + 1));
+            let (_, exts) = self.exts_at(r)?;
+            let mut of = exts.iter().filter(|e| !e.is_inline() && e.len > 0);
+            if last {
+                of.next_back().copied()
+            } else {
+                of.next().copied()
+            }
+        };
+        let Some(first) = (rank..end).take(looks).find_map(|r| apart(r, false)) else {
+            return (end - rank <= looks).then_some(0);
+        };
+        let last = (rank..end).rev().take(looks).find_map(|r| apart(r, true))?;
+        // What the blocks between hold is no less than what they take in the
+        // file, but for what aligns them: where they are many and that is
+        // past `most`, they are not asked one by one.
+        if last.block.saturating_sub(first.block) > 8 {
+            let place = |e: &Ext| self.loc_of(e.block).ok().map(|loc| loc.off);
+            let stored = place(&last)?.saturating_sub(place(&first)?);
+            if stored > most {
+                return Some(stored);
+            }
+        }
+        let mut bytes = 0u64;
+        for b in first.block..last.block {
+            if bytes > most {
+                return Some(bytes);
+            }
+            bytes += u64::from(self.loc_of(b).ok()?.uncompressed);
+        }
+        (bytes + u64::from(last.off) + u64::from(last.len)).checked_sub(u64::from(first.off))
     }
 
     /// Where the record at `rank` begins in the file, by the directory,

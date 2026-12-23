@@ -923,7 +923,9 @@ impl Maint {
 /// `SyncPolicy::Explicit` what the log holds goes to its file, unsynced.
 /// The store's threads, the seal's and the segment work's among them, are
 /// joined before the drop returns, so nothing of the store writes the
-/// directory under whoever opens it next. A store left as a crash leaves
+/// directory under whoever opens it next. The one that gives a cipher's
+/// cache back writes nothing, and runs on where a handle outlives the
+/// store, until the last goes (`Pager::leave`). A store left as a crash leaves
 /// it is `Db::crash`'s.
 impl Drop for Db {
     fn drop(&mut self) {

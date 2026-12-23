@@ -24,7 +24,8 @@ pub enum Encryption {
     /// `Db::create` encrypts the directory before it writes anything, and
     /// refuses where the directory cannot be encrypted; `Db::open` holds
     /// the directory to the key, and refuses a directory that is not
-    /// encrypted under it.
+    /// encrypted under it. The kernel holds the key from then until
+    /// `dirkey::lock` gives it up, past the store's close.
     Kernel(dirkey::DirKey),
     /// Everything the store writes to its directory sealed under a cipher
     /// of the caller's (`vault`): the segments, the log, the manifest, and
@@ -184,7 +185,9 @@ pub struct Options {
     /// the kernel's encryption of its directory, or under a cipher the
     /// caller supplies (`Encryption`). One of the three, and the choice is
     /// the store's for its life: `Db::open` refuses a store that is not
-    /// kept the way it is asked to open it.
+    /// kept the way it is asked to open it. The one exception is a store
+    /// under the kernel's encryption opened with `Encryption::None`, which
+    /// opens for as long as the kernel holds its key (`dirkey`).
     pub encryption: Encryption,
     /// Memtable bytes that seal it at the next commit, 32 MiB by default.
     /// It is the floor: the seal grows with the store, to the store's size over

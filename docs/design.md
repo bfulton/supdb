@@ -628,7 +628,7 @@ There are three ways to keep data under a key:
   (`crypt::KeyWrap`), and file names are sealed too. The store decrypts a
   chunk into its own cache where it is first read. A caller that keeps the
   store's mark (`CipherMark`) and hands it back to the open has a store
-  taken back to an earlier copy refused.
+  taken back to before the mark refused.
 
 Two rules keep the third apart from the rest. The **door**: every file,
 mapping, advice, sync and `/proc` read in the library goes through seven
