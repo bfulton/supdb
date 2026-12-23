@@ -1637,9 +1637,10 @@ impl Db {
         } else {
             self.upkeep_since_scan += batch as u64;
         }
-        let reads_around = reads_around(life, self.upkeep_since_scan, keys)
-            && !self.shared.outran()
-            && !self.unscanned_look(keys);
+        // Forms the writes have gone far past stand all the same, and what
+        // they cost the reads is owed still: the look is asked of them too.
+        let stands_down = self.shared.outran() || (life > 0 && self.unscanned_look(keys));
+        let reads_around = reads_around(life, self.upkeep_since_scan, keys) && !stands_down;
         if batch > 0 {
             self.pace_runs.note(scanned, reads_around);
         }

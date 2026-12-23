@@ -1362,6 +1362,9 @@ impl Reader {
         // work, gone quiet with only snapshots' pins holding what waits,
         // sleeps on this (`sweep_quiet_lists`).
         release_and_sweep(&self.shared.readers, self.own(), &self.shared.quiet_lists());
+        // Forms given up under the snapshot are free now, and nobody else
+        // may look: the store's threads sleep on this release.
+        self.shared.trim_swept();
         // After the unpin: the slot's pin says it all again.
         if snap {
             self.shared.readers.page_set_at(self.own(), 0);

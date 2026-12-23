@@ -15369,6 +15369,9 @@ enum Beside {
     Writes,
     /// A commit inside each window.
     WritesInside,
+    /// A commit before each window, the store written over more than twice
+    /// since its last scan.
+    WritesFar,
     /// Nothing.
     Alone,
     /// A commit and a scan of one entry a window.
@@ -15390,7 +15393,7 @@ enum Beside {
 #[test]
 fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
     use Beside::*;
-    for beside in [Writes, WritesInside, ScansLittle, Alone, Misfit] {
+    for beside in [Writes, WritesInside, WritesFar, ScansLittle, Alone, Misfit] {
         let what = format!("{beside:?}");
         let (dir, mut db, model, inject) = auto_store_with(
             &format!("auto-cache-faults-{beside:?}"),
@@ -15403,6 +15406,15 @@ fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
         let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
         let r = db.reader().unwrap();
         let cache = forms_over(&mut db, &keys);
+        if beside == WritesFar {
+            for i in 0..75_000usize {
+                db.put(&keys[i % 64], &i.to_be_bytes());
+                if i % 1_000 == 999 {
+                    db.commit().unwrap();
+                }
+            }
+            assert!(db.block_cache_bytes() > 0, "{what}: the forms stand");
+        }
         let c = db.zpage_counts();
         let raw = c.model_hash_bytes + c.model_record_bytes;
         assert!(cache > 0 && raw > cache, "{what}: {cache} beside {raw}");
@@ -15448,7 +15460,7 @@ fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
             turn(&mut db, turns, true);
         }
         let c = db.zpage_counts();
-        if matches!(beside, Writes | WritesInside | ScansLittle) {
+        if matches!(beside, Writes | WritesInside | WritesFar | ScansLittle) {
             // The rent of faults the forms made goes with them, at the step
             // that finds their room filling.
             assert!(c.sel_excess_ns > 0, "{what}: rent was paid: {c:?}");

@@ -10348,7 +10348,7 @@ fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
 /// Forms given up while a read may be walking their published copies are
 /// free only once that read has ended, and the trim is asked for then: with
 /// a snapshot held across the giving up nothing is asked, the bytes counted
-/// as waiting, and the sweep after its release asks. Asked at the giving up,
+/// as waiting, and its release asks. Asked at the giving up,
 /// the trim looks at memory not free yet, and nothing asks again.
 #[test]
 fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
@@ -10397,10 +10397,15 @@ fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
         db.forms_waiting_trim() > 0,
         "the snapshot's pin holds the published copies"
     );
+    // The store at rest, its threads asleep on the snapshot: the release
+    // asks itself, or nobody does.
+    let c = idle(&held);
+    wait_for("the store asleep on the snapshot", || {
+        let n = idle(&held);
+        n.sleeps + n.clock_sleeps > c.sleeps + c.clock_sleeps
+    });
     held.release();
-    db.put(&key(3), b"d");
-    db.commit().unwrap();
-    db.settle().unwrap();
+    assert_eq!(db.forms_waiting_trim(), 0, "the release asked");
     wait_past("the trim the freed forms asked for", begun, || {
         db.forms_trims_begun()
     });
