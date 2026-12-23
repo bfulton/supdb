@@ -1205,7 +1205,11 @@ impl Db {
     pub(super) fn leave_direct(&mut self) -> bool {
         // The hashed table the batch moves to, made before anything of the
         // run is taken: a block refused refuses the write that ended the
-        // run, the run open and its batch staged as they stand.
+        // run, the run open and its batch staged as they stand. The one
+        // writer's, which the batch is written as: a look that asked for a
+        // shared one and could not close the run (`share`) left the ask
+        // standing, and a handle that still writes makes it again.
+        self.share_next = false;
         let fresh = match self.fresh_table() {
             Ok(t) => std::sync::Arc::new(t),
             Err(e) => {
