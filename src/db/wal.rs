@@ -1491,7 +1491,7 @@ impl Wal {
         kind: u8,
         settled: bool,
         durable: u64,
-        after: Option<vault::Link>,
+        after: Option<After>,
     ) -> Result<Wal> {
         // Positioned and not opened to append, so that a pad's seek back
         // to the tail and a pre-write past it land where they are put
@@ -1507,7 +1507,10 @@ impl Wal {
         // at -- its header over nothing, after a power loss took the
         // unsynced tail of the file before it -- is begun again after that
         // history, so that what this open writes in it is held to the
-        // history it follows (`Wal::replay_view`).
+        // history it follows (`Wal::replay_view`). So is one of the old
+        // form, which holds no link, where the history says that one is
+        // due: gone on in, what this open synced in it was refused at the
+        // next as another history's.
         #[cfg(not(feature = "cipher"))]
         let sealed = None;
         #[cfg(feature = "cipher")]
@@ -1526,7 +1529,11 @@ impl Wal {
             let paged = kind & WAL_PAGED != 0;
             let head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
             let bare = written <= head;
-            if bare && matches!((after, e.link()), (Some(w), Some(l)) if l != w) {
+            let other = after.is_some_and(|w| match e.link() {
+                Some(l) => l != w.link,
+                None => w.linked,
+            });
+            if bare && other {
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 written = 0;
@@ -1540,7 +1547,10 @@ impl Wal {
         let mut enc = None;
         let paged;
         if written == 0 {
-            let (e, h) = Wal::begin(path, id, kind, durable, after.unwrap_or_default())?;
+            let (e, h) = {
+                let link = after.map(|a| a.link).unwrap_or_default();
+                Wal::begin(path, id, kind, durable, link)?
+            };
             file.write_all(&h)?;
             written = h.len() as u64;
             head = written;
@@ -1561,7 +1571,7 @@ impl Wal {
             // what its own link says, which is that history where it was
             // not begun again above.
             if let (Some(t), Some(e)) = (after, enc.as_mut()) {
-                e.resume_after(t);
+                e.resume_after(t.link);
             }
         } else {
             // The kind replay accepted, kept so a sync by policy knows

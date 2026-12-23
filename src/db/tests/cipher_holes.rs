@@ -457,6 +457,68 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         );
         (r.map(|(next, _, _)| next), applied)
     };
+    // After a file of this layout, by the walk of one.
+    let path = held.dir().join("wal-00000003");
+    let mut w = Wal::open_append(&path, 3, 10, WAL_CHAINED, false, 0, None).unwrap();
+    w.append(b"k", b"v");
+    w.mark_commit();
+    w.write().unwrap();
+    drop(w);
+    let bytes = std::fs::read(v.real_dir().join("wal-00000003")).unwrap();
+    let (mut link, mut applied) = (None, 0);
+    let (next, _, _) = Wal::replay_view(
+        &path,
+        &bytes,
+        3,
+        10,
+        10,
+        false,
+        &mut link,
+        |_, _, _, _| applied += 1,
+        |next, _| Ok(next),
+    )
+    .unwrap();
+    assert_eq!(applied, 1);
+    assert!(link.is_some_and(|l| l.linked), "a file that holds a link");
+    let e = walk(4, next, &mut link).0.unwrap_err();
+    assert!(
+        e.to_string().contains("was not written after the history"),
+        "{e}"
+    );
+    // One of the old form with a header and nothing after it, where a link
+    // is due, is begun again to be appended to: what is written in it is
+    // walked after the history before it. Where none is due it is gone on in.
+    for due in [true, false] {
+        let path = held.dir().join("wal-00000006");
+        let real = v.real_dir().join("wal-00000006");
+        std::fs::write(&real, &old(6, 10)[..WAL_SEALED_LEN_V2]).unwrap();
+        let after = After {
+            link: [7; vault::TAG_LEN],
+            linked: due,
+        };
+        let mut w = Wal::open_append(&path, 6, 10, WAL_CHAINED, false, 0, Some(after)).unwrap();
+        w.append(b"k", b"v");
+        w.mark_commit();
+        w.write().unwrap();
+        drop(w);
+        let bytes = std::fs::read(&real).unwrap();
+        assert_eq!(bytes.starts_with(WAL_HEAD_SEALED_V2), !due, "due {due}");
+        let (mut link, mut applied) = (Some(after), 0);
+        Wal::replay_view(
+            &path,
+            &bytes,
+            6,
+            10,
+            10,
+            false,
+            &mut link,
+            |_, _, _, _| applied += 1,
+            |next, _| Ok(next),
+        )
+        .unwrap();
+        assert_eq!(applied, 1, "due {due}");
+        std::fs::remove_file(&real).unwrap();
+    }
     // As the slot leaves it for the file it hands on to.
     let mut link = None;
     Wal::link_from_slot(Some((4, [7; vault::TAG_LEN])), None, 4, &mut link).unwrap();

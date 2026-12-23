@@ -1927,7 +1927,7 @@ impl Db {
         // the walk leaves the history after each file: the live file's,
         // where the writer goes on after it.
         let mut link = None;
-        let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
+        let mut links: Vec<Option<After>> = Vec::with_capacity(wal_ids.len());
         for (i, &id) in wal_ids.iter().enumerate() {
             Wal::link_from_slot(
                 slot_link,
@@ -1989,7 +1989,7 @@ impl Db {
                 },
                 &mut run_held,
             )?;
-            links.push(link.map(|l| l.link));
+            links.push(link);
             if let Some(e) = refused.take() {
                 return Err(crate::Error::from(e));
             }
