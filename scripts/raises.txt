@@ -576,3 +576,4 @@ tests/data/cost-entries.txt	Reader::seals_at_landing_hold	0	1	a test seam (testi
 tests/data/sleeps.txt	tests/cipher.rs a_copy_beside_a_store_that_goes_on_is_of_one_moment	0	1	paces a directory's steps against copies made beside it in real time, so that a copy is overtaken in its middle
 tests/data/couplings.txt	src/db.rs cipher code	30	32	the row of merge_read_ahead_cipher among the bounds of the numbers (src/db/bounds.rs): its name and its field
 tests/data/cost-entries.txt	Reader::writer_turns	0	1	a counter of the times a segment's writer went from holding its blocks to holding its records or back, read by the fuzz, which holds its ranges to it, at no key, entry, block or step of an operation
+tests/data/couplings.txt	src/db.rs vault::create_rw_new code	0	1	the file of a caller's held blocks, made only where none stands under its name (HeldBlocks::file_made)

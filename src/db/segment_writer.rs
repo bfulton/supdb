@@ -2052,7 +2052,7 @@ impl HeldBlocks {
         self.mem.push(block);
         if self.bytes > HOLD_BLOCKS && (self.file.is_some() || self.holds != Holds::All) {
             if forks != forked::forks_now() {
-                return Err(forked::refusal().into());
+                return Err(forked::refusal());
             }
             if self.file_made() {
                 self.spill()?;
