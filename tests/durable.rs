@@ -4205,10 +4205,10 @@ fn a_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
     db.append(key(4).as_bytes(), b"v");
     db.fail_next_run_write();
     db.commit().expect_err("the fourth, whose write is refused");
-    assert_eq!(db.commits_unsynced(), 4, "the refused one counted too");
+    assert!(db.wal_unsynced(), "premise: the run is behind no sync");
     db.append(key(5).as_bytes(), b"v");
     db.commit().unwrap();
-    assert_eq!(db.commits_unsynced(), 0, "the next commit is due");
+    assert!(!db.wal_unsynced(), "the next commit is due");
     db.hold_seal_landing(false);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

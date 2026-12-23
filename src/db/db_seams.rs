@@ -2432,14 +2432,6 @@ impl Db {
         self.wal.frames_unsynced() || !self.loose_wals.is_empty() || self.wal_dir_unsynced
     }
 
-    /// A test's: the commits `SyncPolicy::EveryN` counts since the last
-    /// sync that covered them all.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn commits_unsynced(&self) -> u32 {
-        self.unsynced
-    }
-
     /// A test's: `wal_unsynced` by its parts -- the live file's frames
     /// unsynced, the files rotations left loose, the directory entry a new
     /// file is owed -- and whether the live file holds nothing past its

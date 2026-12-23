@@ -536,13 +536,13 @@ failed is a sync, after which it is not known what the device holds. A
 failure of that kind is kept, never retried. Linux reports a writeback error
 once and marks the pages clean, so a second sync would answer `Ok` over
 bytes the device never took. A failed sync, a seal that fails, a write that
-cannot be put back, and a log that cannot be made to say an ordered run closed
-unsynced before it are all kept (`Db::lost`): no manifest is written
+cannot be put back, and a log that cannot say an ordered run closed unsynced
+before it are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
 first failure until the store is reopened. Reads go on.
 
-The tests hold the store to this by cutting its history. A file layer under
-the whole test binary (`tests/cutfs`) keeps only what a sync covered, drops
+The tests hold the store to this by cutting its history. A file layer
+(`tests/cutfs`) keeps only what a sync covered, drops
 or tears the rest by 512-byte sector, and fails a sync as Linux does.
 `tests/power.rs` cuts a store at every step under each sync policy and holds
 each reopen to a prefix of what was committed that holds every promised
@@ -551,8 +551,7 @@ every acknowledged batch.
 
 One case is given up for speed: damage among the commits of the last sync
 before a crash reads as a torn tail, since nothing durable names them yet.
-Naming them would cost a second sync a commit. `bench/DESIGN.md` states it
-as an acceptable loss.
+Naming them would cost a second sync a commit (`bench/DESIGN.md`).
 
 ## Memory
 

@@ -4710,7 +4710,6 @@ fn a_logged_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
         db.commit().unwrap();
     }
     assert!(db.run_attends().is_some(), "premise: a run is open");
-    assert_eq!(db.commits_unsynced(), 3, "premise");
     db.append(b"l", b"v");
     db.fail_next_wal_write(0);
     db.commit().expect_err("the fourth, whose write is refused");
@@ -4718,7 +4717,9 @@ fn a_logged_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
     db.append(b"m", b"v");
     db.commit().unwrap();
     assert!(!db.wal_unsynced(), "the next commit is due");
-    assert_eq!(db.commits_unsynced(), 0);
+    db.append(b"n", b"v");
+    db.commit().unwrap();
+    assert!(db.wal_unsynced(), "and the count starts again behind it");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
