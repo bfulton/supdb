@@ -602,12 +602,8 @@ src/db.rs	type Lists	vault::Registered	code	1	stays	the lists a fork is held acr
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault::TAG_LEN	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_log_that_ends_before_the_slots_place_is_refused_by_the_places_file	vault::TAG_LEN	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault::Vault	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db.rs	Db::from_device	vault::from_device	code	1	stays	what an open is to believe is taken from the device before it is read (vault::from_device): the page cache may hold bytes a failed sync dropped
-src/db.rs	Db::pending_whole	vault::from_device	code	1	stays	what an open is to believe is taken from the device before it is read (vault::from_device): the page cache may hold bytes a failed sync dropped
 src/db.rs	before	vault::hold_registered	code	1	stays	the lists a fork is held across, the vaults' register among them (forked)
-src/db.rs	Db::create	vault::sync_made	code	1	stays	the directories a creation makes are asked after and made durable by the door's calls, which say what the filesystem lacks
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault::tests	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db.rs	Db::create	vault::try_exists	code	1	stays	the directories a creation makes are asked after and made durable by the door's calls, which say what the filesystem lacks
 src/db/pager.rs	Pager::is_forked	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/pager.rs	Pager::make	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/pager.rs	a_forked_child_is_lent_nothing	path out of the encryption modules	test	1	stays	the process's one count of its forks (db::forked), started by the test
@@ -623,4 +619,3 @@ src/db.rs	Emitter::rest_output	vault::persist_one	code	1	S6	vault::persist_one
 src/db.rs	Entered::look	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) at a read's end
 src/db.rs	manifest_parse_with	vault::plain_name	code	1	stays	a name the manifest hands back is held to the door's plain-name test before it is joined to the store's directory (db::open, Seg::open_full, the orphan sweep, retire_seg), so a slot written by anyone who can write the directory cannot name a file above or beside the store
 src/db/vault.rs	Vault::sweep_as	kind of form file	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
-src/db.rs	unmake	vault::MARKER	code	1	stays	a creation's names removed so that every step reads as unfinished: under a cipher its marker says so
