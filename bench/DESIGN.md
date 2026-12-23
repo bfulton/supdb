@@ -268,18 +268,19 @@ repeats, and its last point left more than a third of the keys as they were:
 those are cells of their own.
 
 `snapshot-hold` runs in core, on Linux, for the arms that have a snapshot. It
-is what the held rewrite grew the store and the process by, less what the
-same rewrite did with nothing held. That control is made until two in a row
-grow alike. Pages of its file an engine may write again are not counted as
-its store's: LMDB takes a rewrite's pages from its free list, and its file can
-keep its length while the snapshot keeps the whole store it replaced. A
-quantity whose control does not settle is left out of the row's rep.
+is what the held rewrite grew the store and the process by, less what the same
+rewrite did with nothing held. That control is made until the store's files
+stop growing, six times at most. Pages of its file an engine may write again
+are not counted as its store's: LMDB takes a rewrite's pages from its free
+list, and its file can keep its length while the snapshot keeps the whole
+store it replaced. A quantity whose control does not settle is left out of the
+row's rep.
 
-`beside-rewrite` reads the last commit at every read. Both of its loops are closed: a
-stall shows as the one operation it held up, not as the queue an open system
-would have formed behind it. A rewrite that ends inside the minimum pass goes
-through the keys again. The row records whether the engine rewrote
-itself inside the window (`rewrites`).
+`beside-rewrite` reads the last commit at every read. Both of its loops are
+closed: a stall shows as the one operation it held up, not as the queue an
+open system would have formed behind it. A rewrite that ends inside the
+minimum pass goes through the keys again. The row records whether the engine
+rewrote itself inside the window (`rewrites`).
 
 A tail is drawn only over enough samples in every rep, a hundred for a p99
 and a thousand for a p99.9, and the row records the count of each.

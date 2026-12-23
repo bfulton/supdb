@@ -6234,25 +6234,32 @@ fn recover_store_w<const N: usize>(
 pub const SNAPSHOT_HOLD: &str = "snapshot-hold";
 
 /// The most rewrites `snapshot_hold` makes with nothing held.
-const HOLD_CONTROLS: usize = 4;
+const HOLD_CONTROLS: usize = 6;
 
-/// How far apart two growths of `snapshot_hold` may be and agree, in bytes a
-/// byte stored; and so how far under nothing a snapshot may read as keeping.
+/// How far apart two growths of the store's files may be and agree
+/// (`snapshot_hold`), in bytes a byte stored; and so how far under nothing a
+/// snapshot may read as keeping.
 pub(crate) const HOLD_SLACK: f64 = 0.05;
+
+/// The same of the process's memory, which an allocator moves by megabytes
+/// between two rewrites of one store.
+const HOLD_SLACK_MEMORY: f64 = 0.5;
 
 /// What a snapshot held across a rewrite of the store keeps, on the store
 /// the lag sweep leaves: the store rewritten, every key updated once in key
 /// order in the plan's batches, with nothing held (the control) until two
-/// rewrites in a row grow it by the same, and once more with a snapshot held
-/// from its start (`Engine::hold_snapshot`). The footprint is read around
+/// rewrites in a row grow its files by nothing, or `HOLD_CONTROLS` of them,
+/// and once more with a snapshot held from its start (`Engine::hold_snapshot`). The footprint is read around
 /// each with the store synced, settled and compacted (`Engine::compact`): the
 /// bytes of its files on disk, with the files it removed and still holds open
 /// or mapped (`held_deleted_bytes`) and less what it may write again
 /// (`Engine::reusable_bytes`), and the process's anonymous bytes after the
 /// allocator's free pages are given back. The cell is what the held rewrite
-/// grew the footprint by less what the last control did, per byte stored. A
-/// quantity whose control never settled, or which reads under nothing, has no
-/// value and is named. The snapshot is dropped before the pass goes on. None
+/// grew the footprint by less what the last control did, per byte stored. An
+/// engine fills what it keeps to write into again before its files stop
+/// growing, so two growths alike are a control only where no more are made. A
+/// quantity whose last two controls differ, or which reads under nothing, has
+/// no value and is named. The snapshot is dropped before the pass goes on. None
 /// for an arm with no snapshot to hold, and nothing rewritten for it.
 #[allow(clippy::too_many_arguments)]
 fn snapshot_hold(
@@ -6313,16 +6320,24 @@ fn snapshot_hold_w<const N: usize>(
     let stored = size as f64 * (N + plan.value_size) as f64;
     let mut at = vec![settled(e)?];
     let grew = |at: &[[i64; 2]], n: usize, i: usize| (at[n][i] - at[n - 1][i]) as f64 / stored;
-    // Whether the last two controls grew quantity `i` alike.
-    let steady = |at: &[[i64; 2]], i: usize| {
+    let slack = [HOLD_SLACK, HOLD_SLACK_MEMORY];
+    // The files' last two growths both nothing.
+    let level = |at: &[[i64; 2]]| {
         let n = at.len() - 1;
-        n >= 2 && (grew(at, n, i) - grew(at, n - 1, i)).abs() <= HOLD_SLACK
+        n >= 2
+            && [n - 1, n]
+                .iter()
+                .all(|&n| grew(at, n, 0).abs() <= HOLD_SLACK)
     };
-    while at.len() <= HOLD_CONTROLS && !(steady(&at, 0) && steady(&at, 1)) {
+    while at.len() <= HOLD_CONTROLS && !level(&at) {
         rewrite(e)?;
         at.push(settled(e)?);
     }
-    let settled_at = [steady(&at, 0), steady(&at, 1)];
+    // Whether the last two controls grew quantity `i` alike.
+    let settled_at = [0, 1].map(|i| {
+        let n = at.len() - 1;
+        (grew(&at, n, i) - grew(&at, n - 1, i)).abs() <= slack[i]
+    });
     let hold = e
         .hold_snapshot()?
         .ok_or("a snapshot the arm held a moment ago")?;
@@ -6332,7 +6347,7 @@ fn snapshot_hold_w<const N: usize>(
     let kept = |i: usize| -> Option<f64> {
         let n = at.len() - 1;
         let kept = grew(&at, n, i) - grew(&at, n - 1, i);
-        (settled_at[i] && kept >= -HOLD_SLACK).then_some(kept.max(0.0))
+        (settled_at[i] && kept >= -slack[i]).then_some(kept.max(0.0))
     };
     let held = SnapshotHeld {
         disk_bpb: kept(0),
@@ -6343,7 +6358,7 @@ fn snapshot_hold_w<const N: usize>(
         let kept = match kept {
             Some(x) => format!("{x:.3} bytes a byte stored"),
             None if settled_at[i] => "left out, the snapshot kept less than nothing".into(),
-            None => "left out, the rewrites with nothing held never grew it alike".into(),
+            None => "left out, the last two rewrites with nothing held grew it apart".into(),
         };
         format!("{} ({kept})", at.join(" -> "))
     };
@@ -13165,8 +13180,9 @@ mod tests {
     }
 
     /// The cell is what the held rewrite grew the store by less what a
-    /// rewrite with nothing held does, once two of those agree: a growth made
-    /// once is not taken for what every rewrite does, pages the rewrite takes
+    /// rewrite with nothing held does, once the store grows no more or the
+    /// last two agree: growths that end are not taken for what every rewrite
+    /// does, however alike they were, pages the rewrite takes
     /// from the file's free ones count as the file's growth would, and a
     /// store whose growth never settles, or that shrinks under the hold, has
     /// no value rather than a wrong one. An engine with no snapshot has no
@@ -13191,13 +13207,22 @@ mod tests {
         let kept = Some(64.0 / stored);
         let (got, rewrites) = disk(|_, held| (if held { 128 } else { 64 }, 0));
         assert_eq!(got, kept);
-        assert!((3..=5).contains(&rewrites), "{rewrites} rewrites");
+        assert_eq!(rewrites, HOLD_CONTROLS as u64 + 1, "it grew at every one");
         let (got, rewrites) = disk(|n, held| match (n, held) {
             (0, _) => (900, 0),
             (_, held) => (if held { 128 } else { 64 }, 0),
         });
         assert_eq!(got, kept, "the first rewrite's growth is not every one's");
         assert!(rewrites >= 4, "{rewrites} rewrites");
+        // Files that fill what the engine writes into again, by the same at
+        // two rewrites, and then stand.
+        let (got, rewrites) = disk(|n, held| match (n, held) {
+            (0 | 1, _) => (170, 0),
+            (2, _) => (30, 0),
+            (_, held) => (if held { 64 } else { 0 }, 0),
+        });
+        assert_eq!(got, kept, "growths alike and then none");
+        assert_eq!(rewrites, 6, "two that grew it by nothing, and the held one");
         let (got, _) = disk(|_, held| (0, if held { -64 } else { 0 }));
         assert_eq!(got, kept, "a file that grew by nothing kept what it reused");
         let (got, rewrites) = disk(|n, _| (64 << n, 0));
