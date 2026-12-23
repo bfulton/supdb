@@ -176,7 +176,6 @@ python3 scripts/sanbins.py tsan "WARNING: ThreadSanitizer: " "$work/logs" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
-  "alloc_peaks=its one test is run by name alone" \
   "power=$cuts" "everysync=$cuts" "zpages=$long" \
   "durable::every_honest_power_cut*=$cuts" \
   "durable::damage_to_a_paged_log*=$cuts" \
