@@ -828,8 +828,9 @@ for g in $groups; do
       python3 scripts/named.py --red || exit 1
       python3 scripts/named.py || exit 1
       # The second reader, written from docs/layout.md alone, reads every
-      # store of tests/data/v4 to what its expected.txt says, its red input
-      # (a byte of a key section flipped) first (scripts/layout.py).
+      # store of tests/data/v4 to what its expected.txt says, its red inputs
+      # (a segment's key section, or its extension, damaged) first
+      # (scripts/layout.py).
       for f in files-clean files-crashed onefile-clean onefile-crashed; do
         python3 scripts/layout.py --red "tests/data/v4/$f" || exit 1
         python3 scripts/layout.py "tests/data/v4/$f" || exit 1
