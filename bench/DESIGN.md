@@ -487,7 +487,8 @@ It runs under the default and under each layout held from the start
 operations the default made in each phase, over the time the default took:
 under one it was the better choice in advance, and over one the worse. The
 default is ahead in a run where every held layout's sum is over one or its run
-was killed, and the figure counts such runs. A phase begins where the arm has
+was killed, and the figure counts such runs, of those every held layout has a
+run beside. A phase begins where the arm has
 finished its writes, inside a second as a rule, so its rate is of its own
 operations over its own time.
 
@@ -603,7 +604,8 @@ ladder cannot pass.
 - **A kill in the `memory` pass is that pass's alone.** The arm's own pass has
   stood by then, so the row is the series' with every cell of it, the kill is
   named (`Row::memory_killed`), and the table of memory says "killed" for the
-  arm at that size, whatever its other reps held.
+  arm at that size, whatever its other reps held. With no limit on the row it
+  is the machine's kill, and fails the row as any other does.
 
 The roster is the default, the options whose difference is what a read past
 the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
@@ -854,7 +856,7 @@ A row with a pass killed under its bound fails whatever its cells read,
 and the gate names each kill: its roster did not fit the bound, which is
 the number to move. That holds a kill in a rep the run cut and took
 again, which the row keeps beside the retake's cells. A kill in the `memory`
-pass is named and fails nothing: what an arm holds is judged by nothing.
+pass of a row under a limit is named and fails nothing: what an arm holds is judged by nothing.
 
 ### The machine is judged first
 

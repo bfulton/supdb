@@ -2954,6 +2954,10 @@ fn row_of(
     left: &[(String, String)],
     resumptions: &[Resumption],
 ) -> Row {
+    // With no limit on the row a memory pass that was killed is the machine's
+    // or somebody's, and fails the row as the arm's own pass would.
+    let limited = machine.mem_limit_bytes.is_some();
+    let (memory_killed, killed) = killed.iter().cloned().partition(|k| k.memory && limited);
     Row {
         utc: utc.to_string(),
         sha: sha.to_string(),
@@ -2961,8 +2965,8 @@ fn row_of(
         scale: plan.scale,
         machine: machine.clone(),
         measurements: s.measurements(),
-        killed: killed.iter().filter(|k| !k.memory).cloned().collect(),
-        memory_killed: killed.iter().filter(|k| k.memory).cloned().collect(),
+        killed,
+        memory_killed,
         cold_refused: cold_refused.to_vec(),
         cut: cuts.to_vec(),
         pass_limit_secs: plan.pass_limit_secs,

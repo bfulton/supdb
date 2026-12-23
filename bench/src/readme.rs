@@ -723,9 +723,17 @@ fn held_in_memory(rows: &[Row]) -> Option<String> {
             }
         }
     }
+    // What the word means, where the table has it.
+    let word = match lines.contains(" killed |") {
+        true => {
+            "\n\nKilled is an engine whose store and program together passed the limit in the pass \
+             that reads what is held."
+        }
+        false => "",
+    };
     (!lines.is_empty()).then(|| {
         format!(
-            "| Most memory held per byte stored | {} |\n|---|{}{lines}",
+            "| Most memory held per byte stored | {} |\n|---|{}{lines}{word}",
             engines.join(" | "),
             "---|".repeat(engines.len())
         )
@@ -2158,6 +2166,11 @@ mod tests {
         ] {
             assert!(said.contains(line), "{said}");
         }
+        assert_eq!(
+            said.matches("Killed is an engine whose store and program")
+                .count(),
+            1
+        );
         // And where the kill is all there is of its rung.
         limited.memory_killed[0].size = 3 * LARGE;
         let said = held_in_memory(&[limited]).unwrap();

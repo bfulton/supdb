@@ -28,7 +28,7 @@ use crate::line::{Line, Timed};
 use crate::long::{self, LongRow, LongRun};
 use crate::run::Plan;
 use crate::workload::{KeyMap, Payload, Rng};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MOVES: &str = "moves";
 
@@ -263,15 +263,17 @@ pub fn against_default(row: &LongRow) -> BTreeMap<(String, u32), f64> {
 /// How the default stood to the layouts held, over the runs of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Standing {
-    /// The runs of the default, those of them a limit killed, and those it
-    /// was ahead of every layout in: of each held layout's run of the same
-    /// number, a killed one among them.
+    /// The runs of the default, and those of them a limit killed.
     pub runs: usize,
     pub killed: usize,
+    /// The runs every held layout of the row has one of the same number of,
+    /// killed or not, which are all that is said of `ahead` and `best`; and
+    /// those of them the default was ahead of every layout in.
+    pub whole: usize,
     pub ahead: usize,
     /// The held layout nearest it, or furthest ahead: the least median of its
     /// runs' times over the default's, a killed run's time without end. None
-    /// where the default was killed in every run.
+    /// where the default finished no run beside them all.
     pub best: Option<Best>,
 }
 
@@ -295,16 +297,27 @@ pub fn standing(row: &LongRow) -> Option<Standing> {
     }
     let finished = against_default(row);
     let mut times: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
-    let mut ahead = 0;
-    for d in defaults.iter().filter(|d| !d.killed) {
+    let layouts: BTreeSet<&str> = runs()
+        .map(|r| r.arm.as_str())
+        .filter(|a| *a != ARMS[0])
+        .collect();
+    let (mut whole, mut ahead) = (0, 0);
+    for d in &defaults {
+        let beside = |arm: &&str| runs().any(|r| r.arm == **arm && r.run == d.run);
+        if layouts.is_empty() || !layouts.iter().all(beside) {
+            continue;
+        }
+        whole += 1;
+        if d.killed {
+            continue;
+        }
         let mut all = true;
-        for held in runs().filter(|r| r.arm != ARMS[0] && r.run == d.run) {
-            let time = match finished.get(&(held.arm.clone(), held.run)) {
-                Some(t) => *t,
-                None => f64::INFINITY,
-            };
+        for arm in &layouts {
+            // A killed run has no time.
+            let time = finished.get(&(arm.to_string(), d.run));
+            let time = time.copied().unwrap_or(f64::INFINITY);
             all &= time > 1.0;
-            times.entry(&held.arm).or_default().push(time);
+            times.entry(arm).or_default().push(time);
         }
         ahead += usize::from(all);
     }
@@ -323,6 +336,7 @@ pub fn standing(row: &LongRow) -> Option<Standing> {
     Some(Standing {
         runs: defaults.len(),
         killed: defaults.iter().filter(|d| d.killed).count(),
+        whole,
         ahead,
         best: best.min_by(|a, b| a.median.total_cmp(&b.median)),
     })
@@ -410,7 +424,7 @@ mod tests {
         };
         let of_row = |row: &LongRow| {
             let s = standing(row).unwrap();
-            ((s.runs, s.killed, s.ahead), s.best)
+            ((s.whole, s.killed, s.ahead), s.best)
         };
         let zpages = || best("supdb-zpages", 0.5, 0.5, 4.5, 0);
         assert_eq!(of_row(&row), ((3, 0, 1), zpages()));
@@ -431,6 +445,16 @@ mod tests {
         assert_eq!(of_row(&row), ((3, 3, 0), None));
         row.runs.retain(|r| r.arm != "supdb");
         assert_eq!(standing(&row), None);
+        // Three runs of the default and one of each layout is one run that
+        // says how they stand.
+        let mut row = row_of((1..=3).map(|run| of("supdb", run, 900)).collect());
+        assert_eq!(of_row(&row), ((0, 0, 0), None));
+        row.runs.push(of("supdb-zpages", 1, 300));
+        row.runs.push(of("supdb-nozpages", 1, 100));
+        let one = best("supdb-zpages", 3.0, 3.0, 3.0, 0);
+        assert_eq!(of_row(&row), ((1, 0, 1), one.clone()));
+        row.runs.push(of("supdb-zpages", 2, 9_000));
+        assert_eq!(of_row(&row), ((1, 0, 1), one), "the raw form has no second");
     }
 
     /// Each phase is held to the kinds its name says, to its four fifths, to

@@ -598,16 +598,47 @@ fn holds_a_memory_kill(row: &serde_json::Value, reps: usize) {
     assert_eq!(of("memory", "supdb", held).unwrap_or(0), reps - 1);
 }
 
-/// A kill in the memory pass is no kill of the arm, whose own pass stood:
-/// the row is written beside the series with every cell of it, the command
-/// ends well, and both it and the gate say whose kill it was.
+/// The arguments of a row under a limit, or none where this host has no
+/// cgroup v1 memory controller to make one with, as `bound_isolation.rs`
+/// says.
+fn limited() -> Option<Vec<&'static str>> {
+    let of = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let v1 = |l: &str| (l.split(':').nth(1)).is_some_and(|c| c.split(',').any(|c| c == "memory"));
+    if !of.lines().any(v1) {
+        eprintln!("no cgroup v1 memory controller here; no row is under a limit");
+        return None;
+    }
+    let mut args = vec!["run", "--scale", "ooc", "--bound", "536870912"];
+    args.extend([
+        "--bottom",
+        "10000",
+        "--top",
+        "10000",
+        "--arms",
+        "supdb,lmdb",
+    ]);
+    Some(args)
+}
+
+/// `bench run` with `args`, its rows under `out`.
+fn bounded(args: &[&str], out: &Path, tmp: &Path, env: &[(&str, &str)]) -> Output {
+    let mut c = bench();
+    c.args(args).arg("--out").arg(out).env("TMPDIR", tmp);
+    c.envs(env.iter().copied()).output().unwrap()
+}
+
+/// Under a limit, a kill in the memory pass is no kill of the arm, whose own
+/// pass stood: the row is written beside the series with every cell of it,
+/// the command ends well, and both it and the gate say whose kill it was.
 #[test]
 fn a_kill_in_the_memory_pass_is_the_memory_passes_alone() {
     let _alone = alone();
+    let Some(args) = limited() else { return };
     let base = scratch("memory-killed");
     let (out, tmp) = (base.join("out"), base.join("tmp"));
     std::fs::create_dir_all(&tmp).unwrap();
-    let o = run(&out, &tmp, "supdb,lmdb", "1", &[IN_MEMORY], MEMORY);
+    let args = [&args[..], &["--reps", "1"], MEMORY].concat();
+    let o = bounded(&args, &out, &tmp, &[IN_MEMORY]);
     let (stdout, err) = text(&o);
     assert_eq!(o.status.code(), Some(0), "{err}");
     let said = "supdb in its memory pass at rep 1 of 10000 keys after its reads";
@@ -632,11 +663,32 @@ fn a_kill_in_the_memory_pass_is_the_memory_passes_alone() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// With no limit on the row the same kill is the machine's or somebody's, and
+/// fails the row as one of the arm's own pass does.
+#[test]
+fn a_kill_in_the_memory_pass_with_no_limit_fails_the_row() {
+    let _alone = alone();
+    let base = scratch("memory-unlimited");
+    let (out, tmp) = (base.join("out"), base.join("tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let o = run(&out, &tmp, "supdb,lmdb", "1", &[IN_MEMORY], MEMORY);
+    let (stdout, err) = text(&o);
+    assert_eq!(o.status.code(), Some(137), "{err}");
+    let path = stdout.lines().last().unwrap();
+    assert!(path.contains("/killed/"), "{stdout}");
+    let row: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(row.get("memory_killed").is_none(), "{row}");
+    assert_eq!(row["killed"][0]["after_phase"], "memory_read");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The memory pass's kill outlives a cut: after its rep, whole in the
 /// ledger, and inside it, where the rep is taken again.
 #[test]
 fn a_kill_in_the_memory_pass_is_kept_across_a_cut() {
     let _alone = alone();
+    let Some(args) = limited() else { return };
     for (name, stop, reps, retaken) in [
         ("whole", "10000-1", 2, false),
         ("inside", "10000-1-supdb", 1, true),
@@ -646,11 +698,12 @@ fn a_kill_in_the_memory_pass_is_kept_across_a_cut() {
         std::fs::create_dir_all(&tmp).unwrap();
         let env = [IN_MEMORY, ("SUPDB_BENCH_STOP_AFTER", stop)];
         let n = reps.to_string();
-        let cut = run(&out, &tmp, "supdb,lmdb", &n, &env, &[]);
+        let args = [&args[..], &["--reps", &n]].concat();
+        let cut = bounded(&args, &out, &tmp, &env);
         assert_eq!(cut.status.code(), Some(1), "{name}: {}", text(&cut).1);
         let taken = resume(&ledger_in(&out), &tmp, &[]);
         assert_eq!(taken.status.code(), Some(0), "{name}: {}", text(&taken).1);
-        let row = row_in(&out.join("quick"));
+        let row = row_in(&out.join("ooc"));
         let k = &row["memory_killed"][0];
         assert_eq!(k["retaken"].as_bool().unwrap_or(false), retaken, "{name}");
         if retaken {

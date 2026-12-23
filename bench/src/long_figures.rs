@@ -371,22 +371,20 @@ fn wrapped(what: &str, wide: usize) -> Vec<String> {
 /// the limit killed the default in, how many it was ahead of every layout in,
 /// and the best layout's times over the default's, run by run.
 fn stands(standing: &moves::Standing) -> (String, String) {
-    let runs = |n: usize| match standing.runs {
+    let of = |n: usize, all: usize| match all {
         1 if n == 1 => "its run".to_string(),
         all if n == all => format!("all {all} runs"),
         all => format!("{n} of {all} runs"),
     };
-    let ahead = match standing.ahead {
-        0 => "ahead of every layout held in no run".to_string(),
-        n => format!("ahead of every layout held in {}", runs(n)),
+    let ahead = match (standing.whole, standing.ahead) {
+        (0, _) => "with no run beside a run of every layout held".to_string(),
+        (all, n) => format!("ahead of every layout held in {}", of(n, all)),
     };
+    let killed = of(standing.killed, standing.runs);
     let title = match standing.killed {
         0 => format!("The default ends {ahead}"),
-        n if n == standing.runs => format!("The limit killed the default in {}", runs(n)),
-        n => format!(
-            "The limit killed the default in {}; it ends {ahead}",
-            runs(n)
-        ),
+        n if n == standing.runs => format!("The limit killed the default in {killed}"),
+        _ => format!("The limit killed the default in {killed}; it ends {ahead}"),
     };
     let Some(best) = &standing.best else {
         return (title, "The layouts held, as far as they went".into());
@@ -415,7 +413,8 @@ fn stands(standing: &moves::Standing) -> (String, String) {
 /// Without the default where the limit killed it, and none only where it was
 /// never run.
 pub fn moving(row: &LongRow) -> Option<String> {
-    let (title, under) = stands(&moves::standing(row)?);
+    let standing = moves::standing(row)?;
+    let (title, under) = stands(&standing);
     let arms = arms_of(row, moves::MOVES);
     let base = moves::ARMS[0];
     let mut panels: Vec<&str> = arms.iter().copied().filter(|a| *a != base).collect();
@@ -439,6 +438,13 @@ pub fn moving(row: &LongRow) -> Option<String> {
             ""
         };
         notes.push(format!("\u{25b2} the default changed its layout{each}"));
+    }
+    let alone = standing.runs - standing.whole;
+    if alone > 0 {
+        let runs = if alone == 1 { "run" } else { "runs" };
+        notes.push(format!(
+            "{alone} {runs} of the default have no run of every layout beside them"
+        ));
     }
     for r in (row.runs.iter()).filter(|r| r.workload == moves::MOVES && r.killed) {
         notes.push(format!("{}, run {}: {}", layout(&r.arm), r.run, death(r)));
@@ -834,11 +840,17 @@ mod tests {
         assert!(svg.contains(">The default ends ahead of every layout held in all 2 runs<"));
         assert!(svg.contains("takes 3.00x its time in the median run, 2.00x at the least"));
         let svg = moving(&row(&[zpages(1, &[2_000, 80])])).unwrap();
-        assert!(svg.contains(">The default ends ahead of every layout held in no run<"));
+        assert!(svg.contains(">The default ends ahead of every layout held in 0 of 1 runs<"));
         assert!(
             svg.contains(">0.50x the default&#39;s time<")
                 || svg.contains(">0.50x the default's time<")
         );
+        // Runs with no layout beside them are not said to be won.
+        let mut more = row(&[zpages(1, &[500, 20])]);
+        more.runs.extend([base(2), base(3)]);
+        let svg = moving(&more).unwrap();
+        assert!(svg.contains(">The default ends ahead of every layout held in its run<"));
+        assert!(svg.contains(">2 runs of the default have no run of every layout beside them<"));
         // A layout the limit killed is one the default ended ahead of.
         let svg = moving(&row(&[killed("supdb-zpages", 1)])).unwrap();
         assert!(svg.contains(">The default ends ahead of every layout held in its run<"));
@@ -861,7 +873,7 @@ mod tests {
         let svg = moving(&row).unwrap();
         assert!(svg.contains(
             ">The limit killed the default in 1 of 2 runs; it ends ahead of every layout held in \
-             no run<"
+             0 of 2 runs<"
         ));
         assert_eq!((lines(&svg, GREY).len(), lines(&svg, BLUE).len()), (2, 1));
         row.runs.retain(|r| r.killed);

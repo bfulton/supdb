@@ -1037,8 +1037,10 @@ fn cmd_ab(a: Args) -> i32 {
     if let Some(ram) = &ram {
         println!("\n{}", ram_backed_line(ram));
     }
-    // A memory pass's kill loses the pairs of what is held and no others.
-    let (of_memory, killed): (Vec<_>, Vec<_>) = killed.iter().partition(|k| k.memory);
+    // Under a limit a memory pass's kill loses the pairs of what is held and
+    // no others; with none it is the machine's (`run::row_of`).
+    let limited = plan.bound.is_some();
+    let (of_memory, killed): (Vec<_>, Vec<_>) = killed.iter().partition(|k| k.memory && limited);
     for k in of_memory {
         eprintln!("bench ab: killed: {}; its own pass stands", k.describe());
     }

@@ -231,8 +231,8 @@ pub struct Kill {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retaken: bool,
     /// The kill fell in the arm's memory pass (`memory`), a store and a
-    /// process of its own after the arm's pass had stood: it is among
-    /// `Row::memory_killed` and never `Row::killed`.
+    /// process of its own after the arm's pass had stood: in a row under a
+    /// limit it is among `Row::memory_killed` and not `Row::killed`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub memory: bool,
 }
@@ -302,7 +302,8 @@ pub struct Row {
     /// the file, for a row every pass of which ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub killed: Vec<Kill>,
-    /// The memory passes the bound's kill took (`Kill::memory`). The arm's
+    /// The memory passes the row's limit killed (`Kill::memory`); with no
+    /// limit such a kill is the machine's, and is in `killed`. The arm's
     /// own pass stood beside each, so the row is where it would be without
     /// it, and what the reps that lived held is not said: it is of the least
     /// the arm needed.
