@@ -376,7 +376,11 @@ fn a_handle_past_its_store_reads_what_it_held_in(small: fn(bool) -> Options, tag
 /// for that handle what it can read and no more: what the opens between made
 /// the file longer by is used again, on Linux: elsewhere no lock says which
 /// bytes the handle may read, the whole file is kept for it, and what each
-/// open writes goes past the end.
+/// open writes goes past the end. Not from the first open on: the room an
+/// open gives back is split among the files of the next, and the file grows
+/// by a step now and then until the pieces fit, which a form with more files
+/// takes more opens for. So the last hundred opens are held to no growth, of
+/// the file and of what is kept for the handle.
 #[test]
 fn a_store_reopened_beside_a_handle_does_not_grow_at_each_open() {
     let d = scratch("beside");
@@ -390,8 +394,8 @@ fn a_store_reopened_beside_a_handle_does_not_grow_at_each_open() {
     let old = model.clone();
     let first = db.stats().one.unwrap().end;
     drop(db);
-    let mut ends = Vec::new();
-    for round in 0..30 {
+    let (mut ends, mut kept) = (Vec::new(), Vec::new());
+    for round in 0..200 {
         let mut db = Db::open(&d, small(true)).unwrap();
         let (key, v) = (b"one".to_vec(), format!("{round}").into_bytes());
         db.put(&key, &v);
@@ -405,6 +409,7 @@ fn a_store_reopened_beside_a_handle_does_not_grow_at_each_open() {
             "the premise: room kept for the handle: {c:?}"
         );
         ends.push(c.end);
+        kept.push(c.waiting);
     }
     // Beside it a step is reserved ahead, and no share of the file.
     assert!(
@@ -415,8 +420,8 @@ fn a_store_reopened_beside_a_handle_does_not_grow_at_each_open() {
     // and the opens after it into that.
     #[cfg(target_os = "linux")]
     assert!(
-        ends[29] <= ends[2],
-        "the file goes on growing from {first}: {ends:?}"
+        ends[199] <= ends[99] && kept[199] <= kept[99],
+        "the file goes on growing from {first}: {ends:?}, or what is kept: {kept:?}"
     );
     let mut seen = BTreeMap::new();
     held.scan(
