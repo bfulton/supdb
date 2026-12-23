@@ -5776,17 +5776,23 @@ impl File {
             for i in 0..n {
                 path[14 + i] = digits[n - 1 - i];
             }
-            // SAFETY: `path` is a NUL-terminated string on the stack; the
-            // descriptor returned is ours alone.
-            let fd = unsafe {
-                libc::open(
-                    path.as_ptr() as *const libc::c_char,
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
+            let fd = loop {
+                // SAFETY: `path` is a NUL-terminated string on the stack; the
+                // descriptor returned is ours alone.
+                let fd = unsafe {
+                    libc::open(
+                        path.as_ptr() as *const libc::c_char,
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    break fd;
+                }
+                let e = Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
             };
-            if fd < 0 {
-                return Err(Error::last_os_error());
-            }
             // SAFETY: a descriptor just opened, owned by nothing else.
             Ok(File::os(unsafe { OsFile::from_raw_fd(fd) }))
         }

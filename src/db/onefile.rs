@@ -521,10 +521,11 @@ pub(crate) struct One {
     /// outgrows its room at its second.
     #[cfg(test)]
     tight: AtomicBool,
-    /// A test's: the device has no room for the step ahead of what is
-    /// asked for (`room`), as a nearly full one has not.
+    /// A test's: what the next asks for the data file's room answer, the
+    /// first ask the first, each once the room it asked for is the file's,
+    /// as ext4 leaves a file it refuses.
     #[cfg(test)]
-    no_room_ahead: AtomicBool,
+    refused_asks: Mutex<std::collections::VecDeque<libc::c_int>>,
     /// A test's: run inside a file's sync, after the sync has read how
     /// many writes the file has had and before it returns, which is where
     /// a write beside the sync falls. Taken out of its lock before it runs,
@@ -642,7 +643,7 @@ impl One {
             #[cfg(test)]
             tight: AtomicBool::new(false),
             #[cfg(test)]
-            no_room_ahead: AtomicBool::new(false),
+            refused_asks: Default::default(),
             #[cfg(test)]
             mid_sync: Mutex::new(None),
         })
@@ -706,17 +707,9 @@ impl One {
         let at = up(s.end, align);
         let more = ahead(s.end);
         let mut end = up(at + len + more, if more < BIG { STEP } else { BIG });
-        #[cfg(test)]
-        let ahead = if self.no_room_ahead.load(Ordering::Relaxed) {
-            Err(Error::from_raw_os_error(libc::ENOSPC))
-        } else {
-            self.reserve(s.end, end)
-        };
-        #[cfg(not(test))]
-        let ahead = self.reserve(s.end, end);
-        if let Err(e) = ahead {
+        if let Err(e) = self.reserve(s.end, end) {
             // No room for the step ahead is not no room for the file.
-            if e.raw_os_error() != Some(libc::ENOSPC) {
+            if !matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
                 return Err(e);
             }
             end = up(at + len, GRAIN);
@@ -734,7 +727,8 @@ impl One {
 
     /// The data file's blocks from `from` to `to` reserved and its length
     /// `to`: `fallocate` on Linux, which reserves and writes nothing, so a
-    /// device with no room refuses here and not at a page's writeback; the
+    /// device with no room refuses here and not at a page's writeback, the
+    /// file then as long as it was; the
     /// length alone elsewhere, and where the call is refused for any reason
     /// but room or a device's failure: a filesystem or a filter of the
     /// process's that has no such call says so in one of many ways, and a
@@ -746,26 +740,41 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: a reservation over a descriptor this owns, which
-            // stands while it runs; no memory of ours is read or written.
-            let rc = self.file.with(|f| {
-                Ok(unsafe {
-                    libc::fallocate(
-                        f.as_raw_fd(),
-                        0,
-                        from as libc::off_t,
-                        (to - from) as libc::off_t,
-                    )
-                })
-            })?;
-            if rc == 0 {
-                return Ok(());
-            }
-            let e = Error::last_os_error();
+            let e = loop {
+                let rc = self.file.with(|f| {
+                    #[cfg(test)]
+                    if let Some(code) = self.refused_asks.lock().unwrap().pop_front() {
+                        f.set_len(to)?;
+                        set_errno(&Error::from_raw_os_error(code));
+                        return Ok(-1);
+                    }
+                    // SAFETY: a reservation over a descriptor this owns, which
+                    // stands while it runs; no memory of ours is read or written.
+                    Ok(unsafe {
+                        libc::fallocate(
+                            f.as_raw_fd(),
+                            0,
+                            from as libc::off_t,
+                            (to - from) as libc::off_t,
+                        )
+                    })
+                })?;
+                if rc == 0 {
+                    return Ok(());
+                }
+                let e = Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    break e;
+                }
+            };
             if matches!(
                 e.raw_os_error(),
-                Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EIO | libc::EINTR)
+                Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EIO)
             ) {
+                // ext4 keeps what it took before it refused, which is every
+                // free block of the device; nothing lives past `from`. The
+                // refusal is the answer whether or not the cut is made.
+                let _ = self.file.with(|f| f.set_len(from));
                 return Err(e);
             }
         }
@@ -2361,28 +2370,94 @@ mod tests {
         assert_eq!(one.counts().growths, c.growths);
     }
 
+    /// The data file's length on the filesystem.
+    fn on_disk(d: &Path) -> u64 {
+        std::fs::metadata(d.join(NAME)).unwrap().len()
+    }
+
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_device_with_no_room_for_the_step_ahead_gives_what_is_asked_for() {
-        let d = scratch("ahead-none");
+        for code in [libc::ENOSPC, libc::EDQUOT] {
+            let d = scratch("ahead-none");
+            let one = One::create(&d).unwrap();
+            put(&one, "seal-1.tmp", &bytes(4 << 20, 1));
+            let before = one.counts();
+            one.refused_asks.lock().unwrap().push_back(code);
+            let a = bytes(2 << 20, 2);
+            let f = one.make("seal-2.tmp").unwrap();
+            one.expect("seal-2.tmp", a.len() as u64);
+            f.write_all_at(&a, 0).unwrap();
+            f.sync().unwrap();
+            drop(f);
+            assert!(
+                one.refused_asks.lock().unwrap().is_empty(),
+                "the ask was made"
+            );
+            let c = one.counts();
+            assert_eq!(c.growths, before.growths + 1, "{c:?}");
+            assert_eq!(
+                c.end,
+                up(before.end, BIG) + a.len() as u64,
+                "longer by the file and nothing ahead of it: {c:?}"
+            );
+            assert_eq!(on_disk(&d), c.end, "nothing the refused ask took is kept");
+            assert_eq!(read(&one, "seal-2.tmp"), a);
+            assert_eq!(read(&one, "seal-1.tmp"), bytes(4 << 20, 1));
+        }
+    }
+
+    /// Room refused outright, to a file being placed and to one that grows:
+    /// what the filesystem took before it refused is given back, and the
+    /// room asked for again once there is some is had.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_refused_ask_for_room_leaves_the_data_file_as_long_as_it_was() {
+        for code in [libc::ENOSPC, libc::EDQUOT, libc::EFBIG, libc::EIO] {
+            let d = scratch("ahead-refused");
+            let one = One::create(&d).unwrap();
+            put(&one, "seal-1.tmp", &bytes(1 << 20, 1));
+            let end = one.counts().end;
+            let f = one.make("seal-2.tmp").unwrap();
+            one.expect("seal-2.tmp", 32 << 20);
+            one.refused_asks.lock().unwrap().extend([code, code]);
+            let e = f.write_all_at(&bytes(4096, 2), 0).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(code), "{e}");
+            assert_eq!(
+                (one.counts().end, on_disk(&d)),
+                (end, end),
+                "placed, {code}"
+            );
+            one.refused_asks.lock().unwrap().clear();
+            f.write_all_at(&bytes(4096, 2), 0).unwrap();
+            let end = one.counts().end;
+            one.refused_asks.lock().unwrap().extend([code, code]);
+            let e = f.write_all_at(&bytes(64 << 20, 3), 4096).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(code), "{e}");
+            assert_eq!((one.counts().end, on_disk(&d)), (end, end), "grown, {code}");
+            one.refused_asks.lock().unwrap().clear();
+            f.write_all_at(&bytes(64 << 20, 3), 4096).unwrap();
+            assert_eq!(read(&one, "seal-1.tmp"), bytes(1 << 20, 1));
+        }
+    }
+
+    /// An ask for room a signal interrupts is asked again.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_interrupted_ask_for_room_is_asked_again() {
+        let d = scratch("ahead-interrupted");
         let one = One::create(&d).unwrap();
-        put(&one, "seal-1.tmp", &bytes(4 << 20, 1));
-        let before = one.counts();
-        one.no_room_ahead.store(true, Ordering::Relaxed);
-        let a = bytes(2 << 20, 2);
-        let f = one.make("seal-2.tmp").unwrap();
-        one.expect("seal-2.tmp", a.len() as u64);
-        f.write_all_at(&a, 0).unwrap();
-        f.sync().unwrap();
-        drop(f);
-        let c = one.counts();
-        assert_eq!(c.growths, before.growths + 1, "{c:?}");
-        assert_eq!(
-            c.end,
-            up(before.end, BIG) + a.len() as u64,
-            "longer by the file and nothing ahead of it: {c:?}"
+        one.refused_asks
+            .lock()
+            .unwrap()
+            .extend([libc::EINTR, libc::EINTR]);
+        put(&one, "seal-1.tmp", &bytes(1 << 20, 1));
+        assert!(
+            one.refused_asks.lock().unwrap().is_empty(),
+            "both interrupted"
         );
-        assert_eq!(read(&one, "seal-2.tmp"), a);
-        assert_eq!(read(&one, "seal-1.tmp"), bytes(4 << 20, 1));
+        assert_eq!(on_disk(&d), one.counts().end);
+        assert_eq!(read(&one, "seal-1.tmp"), bytes(1 << 20, 1));
     }
 
     #[test]
