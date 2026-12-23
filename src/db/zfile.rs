@@ -10798,37 +10798,32 @@ impl ZInject {
 /// fails. `RUSAGE_THREAD` is Linux's 1, named here because the libc
 /// crate this tree builds with does not name it for this target.
 pub(super) fn thread_major_faults() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        const RUSAGE_THREAD: libc::c_int = 1;
-        return major_faults_of(RUSAGE_THREAD);
-    }
-    #[cfg(not(target_os = "linux"))]
-    None
+    const RUSAGE_THREAD: libc::c_int = 1;
+    major_faults_of(RUSAGE_THREAD)
 }
 
 /// The process's major faults, cumulative, every thread's
 /// (`getrusage(RUSAGE_SELF)`): whether anything it read lately came from
 /// the device. `None` off Linux and where the call fails.
 pub(super) fn process_major_faults() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    return major_faults_of(libc::RUSAGE_SELF);
-    #[cfg(not(target_os = "linux"))]
-    None
+    major_faults_of(libc::RUSAGE_SELF)
 }
 
 // The door (tests/data/door.txt): getrusage (G3: Memory).
 #[allow(clippy::disallowed_methods)]
 #[cfg(target_os = "linux")]
 fn major_faults_of(who: libc::c_int) -> Option<u64> {
-    {
-        // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
-        // write.
-        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(who, &mut ru) } == 0 {
-            return Some(ru.ru_majflt as u64);
-        }
+    // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
+    // write.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(who, &mut ru) } == 0 {
+        return Some(ru.ru_majflt as u64);
     }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn major_faults_of(_who: libc::c_int) -> Option<u64> {
     None
 }
 
