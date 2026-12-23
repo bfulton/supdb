@@ -464,7 +464,7 @@ fn a_form_read_past_its_line_over_a_damaged_block_is_converted_once() {
 #[test]
 fn a_settle_over_a_damaged_block_leaves_the_form_it_would_copy() {
     const WALK: usize = 12;
-    assert!(WALK < CACHE_DENSE && WALK + 4 >= CACHE_DENSE);
+    const { assert!(WALK < CACHE_DENSE && WALK + 4 >= CACHE_DENSE) };
     let d = scratch("form-settle");
     let o = || Options {
         l0_trigger: 100,
