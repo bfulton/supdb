@@ -330,21 +330,22 @@ class Lengths:
         self.took[key] = min(self.took.get(key, seconds), seconds)
 
     def fits(self, test, had=0):
-        """Whether the first look, `had` of its runs made, may come in time.
+        """Whether the next look, `had` of its runs made, may come in time.
 
         A run begun before the clock ends is finished, so its last one need
         only begin.
         """
         name, size = test.rsplit(":", 1)
         known = [s for (p, n), s in self.took.items() if p == name and n <= int(size)]
-        return not known or max(known) * (min(LOOKS) - had - 1) < self.left()
+        look = next(n for n in LOOKS if n > had)
+        return not known or max(known) * (look - had - 1) < self.left()
 
 
 def settle(sample, over, cpu=False, hopeless=lambda made: False):
     """Runs `sample(i)` until every quantity has its verdict or `over()`.
 
     ({quantity: (verdict, mean, runs)}, whether the clock cut it, or None where
-    it was `hopeless` after that many runs, before the first look). The CPU's
+    it was `hopeless` after that many runs, before its next look). The CPU's
     verdict is `read` where `cpu` does not ask for one: it ends nothing, holds
     up nothing and fails nothing.
     """
@@ -354,8 +355,6 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
             return said, True
         for q, pairs in sample(i).items():
             got.setdefault(q, []).append(statistics.fmean(pairs))
-        if i + 1 < min(LOOKS) and hopeless(i + 1):
-            return said, None
         if i + 1 in LOOKS:
             for q, runs in got.items():
                 if CPU.search(q) and not cpu:
@@ -365,6 +364,8 @@ def settle(sample, over, cpu=False, hopeless=lambda made: False):
             # One rate slower is the test's verdict; not slower takes them all.
             if all(v[0] for v in said.values()) or any(v[0] == "slower" for v in said.values()):
                 break
+        if i + 1 < max(LOOKS) and hopeless(i + 1):
+            return said, None
     return said, False
 
 
@@ -1026,6 +1027,30 @@ def self_test():
         # Where nothing that waits may fit, the one begun is run on.
         code, said, over, ran = timed([longest, wide], 300, lasts)
         assert code == 2 and not over and ran == {longest: 6} and "judged nothing" in said, (said, ran)
+        # One a look left unsettled is passed over where its next cannot come:
+        # after 27 runs of 8 s, 13 more do not fit in the 84 s left. Where it
+        # can, it is made, and where nothing else waits the clock cuts it.
+        def unsettled(seconds, *tests):
+            began.clear()
+
+            def sample(bins, test, cpu, i):
+                began.append(test)
+                clock[0] += 8 if ":ycsb:" in test else 1
+                # Level at the median of each look, and too wide to settle.
+                return {"scan ops_per_s": [0.5 * (-1) ** i]} if ":ycsb:" in test else level()
+
+            with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+                code, said = go(a, b, *tests, seconds=seconds, sample=sample)
+            return code, said, dict(collections.Counter(began))
+
+        wide_one = "supdb:ycsb:300000"
+        code, said, ran = unsettled(300, wide_one, short)
+        assert code == 0 and ran == {wide_one: 27, short: first}, (said, ran)
+        assert f"have no verdict: {wide_one}" in said and "green: 1 of 2 tests" in said, said
+        code, said, ran = unsettled(39 * 8 + 1, wide_one, short)
+        assert ran[wide_one] == max(LOOKS) and "not ruled out" in said, (said, ran)
+        code, said, ran = unsettled(300, wide_one)
+        assert code == 2 and f"the clock cut {wide_one}" in said and ran[wide_one] > 27, (said, ran)
         # Nor is the last test turned away by a smaller size's length: it may be
         # quicker, and nothing else waits for the clock.
         lasts = lambda arm, name, size: 50 if size == "100000" else 1
