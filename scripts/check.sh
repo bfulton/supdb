@@ -851,6 +851,7 @@ for g in $groups; do
       say "lists"
       # What holds a tier to its limit, and a merge to main's verdict.
       python3 scripts/tier.py --self-test || exit 1
+      python3 scripts/said.py --self-test || exit 1
       sh scripts/main-green.sh --self-test || exit 1
       # The red input first, as the cost group's: a check that has not
       # failed where it must has earned no verdict on the tree.

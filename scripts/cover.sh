@@ -270,7 +270,7 @@ run() {
   echo "cover: $*"
   LLVM_PROFILE_FILE="$profile" "$@" >"$target/run.log" 2>&1 || {
     failed "$target/run.log"
-    tail -n 20 "$target/run.log"
+    python3 scripts/said.py "$target/run.log"
     echo "cover: did not run: a test failed (above; $target/run.log)"
     exit 1
   }

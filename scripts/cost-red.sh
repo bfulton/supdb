@@ -893,7 +893,7 @@ RS
 }
 mk() { # out [link flag]: built by the repository's toolchain
     (cd "$ROOT" && rustc -O ${2:+-C "link-arg=$2"} -o "$r/$1" "$r/p.rs") >"$r/$1.log" 2>&1 ||
-        fail "R: the program did not build; see $r/$1.log"
+        { python3 "$ROOT/scripts/said.py" "$r/$1.log"; fail "R: the program did not build; see $r/$1.log"; }
 }
 # The writable segments as (vaddr, file offset end) and RELRO's end.
 layout() { # binary -> `relro_file_end%page data_vaddr%page writable_loads`
@@ -910,7 +910,8 @@ print("none" if relro is None else relro, rw[-1] % 4096 if rw else "none", len(r
 }
 read_syms() { # binary -> 1 where valgrind read its symbols and the toggle counted
     valgrind -v --tool=callgrind --callgrind-out-file="$r/cg.out" --collect-atstart=no \
-        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" || fail "R: valgrind failed; see $r/vg.log"
+        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" ||
+        { python3 "$ROOT/scripts/said.py" "$r/vg.log"; fail "R: valgrind failed; see $r/vg.log"; }
     if grep -q "Reading syms from $1\$" "$r/vg.log" &&
         callgrind_annotate --auto=no --inclusive=no "$r/cg.out" | grep -q 'p::work'; then
         echo 1

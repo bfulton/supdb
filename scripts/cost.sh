@@ -236,8 +236,13 @@ cleanup() {
 # among them.
 cleanup
 trap cleanup EXIT
+# What a log says of its failure, since a hosted machine's files go with it.
+said() {
+    python3 "$ROOT/scripts/said.py" "$1"
+}
 if ! git -C "$ROOT" worktree add -f --detach "$SRC" "$BASE" >"$W/out/worktree.log" 2>&1; then
     echo "cost: the worktree of BASE '$BASE' could not be made; see $W/out/worktree.log"
+    said "$W/out/worktree.log"
     exit 2
 fi
 # The suite's code a toggle counts through, the same text on both sides: a
@@ -338,7 +343,7 @@ faster_for() { # tree
 # files are the ones git lists in it, tracked and untracked but not ignored,
 # or, where it is no git work tree, every file but .git and the targets.
 sync_head() { # head-tree build-directory
-    python3 - "$1" "$2" >"$W/out/sync.log" <<'PY' || { echo "cost: the head's tree could not be synced into $2; see $W/out/sync.log"; exit 2; }
+    python3 - "$1" "$2" >"$W/out/sync.log" <<'PY' || { echo "cost: the head's tree could not be synced into $2; see $W/out/sync.log"; said "$W/out/sync.log"; exit 2; }
 import filecmp, os, shutil, subprocess, sys
 
 head, dest = sys.argv[1:3]
@@ -412,6 +417,7 @@ build() { # side [cargo option ...]: the build directory built into the one targ
         if ! (cd "$SRC/bench" && CARGO_TARGET_DIR="$T" cargo rustc --release --example "$e" "$@" -- -C "link-arg=$PROBE_LINK") \
             >>"$W/out/build-$side.log" 2>&1; then
             echo "cost: the $side build failed; see $W/out/build-$side.log"
+            said "$W/out/build-$side.log"
             exit 2
         fi
     done
@@ -449,6 +455,7 @@ run() { # side name
     if ! TMPDIR="$t" SUPDB_IDLE_SLEEP=off SUPDB_HASH_SEED=1,2 valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
         "$BIN/$side/$bin" $args >"$W/out/$side.$name.stdout" 2>"$W/out/$side.$name.vg"; then
         echo "cost: $side $name exited non-zero; see $W/out/$side.$name.vg"
+        said "$W/out/$side.$name.vg"
         exit 2
     fi
     rm -rf "$t"
@@ -474,6 +481,7 @@ run() { # side name
     # toggle never fires and a listing names nothing of it. Said so, and red.
     if ! grep -q "Reading syms from .*/bin/$side/$bin\$" "$W/out/$side.$name.vg"; then
         echo "cost: valgrind read no symbols from $BIN/$side/$bin ($side $name), so it can name none of its functions; see $W/out/$side.$name.vg"
+        said "$W/out/$side.$name.vg"
         echo "$side" >>"$W/out/$name.nosyms"
     fi
     # From the build directory: callgrind_annotate names a source under the

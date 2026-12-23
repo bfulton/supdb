@@ -162,20 +162,32 @@ run() {
     -- --test-threads=1 > "$log" 2>&1)
 }
 
+# show LOG [REPORT]: what a log says of its failure (scripts/said.py), since a
+# hosted machine's files go with it.
+show() {
+  python3 "$root/scripts/said.py" "$@" >&2
+}
+
 # 1. The tree: every model, by name.
 log="$work/tree.log"
 run "$root" "$root/target/loom" "$log" loom_models::
 tree=$?
 for m in $MODELS; do
   grep -q "^test $m \.\.\. ok$" "$log" || {
-    tail -n 60 "$log" >&2
+    show "$log"
     fail "$m did not pass on the tree ($log)"
   }
 done
-[ "$tree" = 0 ] || fail "the models' run failed ($log)"
+[ "$tree" = 0 ] || {
+  show "$log"
+  fail "the models' run failed ($log)"
+}
 n=$(printf '%s\n' $MODELS | grep -c .)
 ran=$(grep -c '^test db::\(pager::\)\{0,1\}loom_models::.* \.\.\. ok$' "$log")
-[ "$ran" = "$n" ] || fail "$ran models passed and the list names $n: a model not listed here ($log)"
+[ "$ran" = "$n" ] || {
+  show "$log"
+  fail "$ran models passed and the list names $n: a model not listed here ($log)"
+}
 
 # 2. The red inputs: NAME FILE MODEL WORDS, then the text and its mutant on
 # stdin, read by red() below.
@@ -197,9 +209,15 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
   run "$copy" "$work/target-red" "$rlog" "$model" -- --exact
   [ $? != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
   grep -q "^test $model \.\.\. FAILED$" "$rlog" ||
-    fail "the red input $name: $model did not run ($rlog)"
+    {
+      show "$rlog"
+      fail "the red input $name: $model did not run ($rlog)"
+    }
   grep -qF "$words" "$rlog" ||
-    fail "the red input $name: $model failed, but not with \"$words\" ($rlog)"
+    {
+      show "$rlog"
+      fail "the red input $name: $model failed, but not with \"$words\" ($rlog)"
+    }
   rm -rf "$copy"
   copy=""
   echo "loom: the red input $name fails $model"

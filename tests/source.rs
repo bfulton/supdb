@@ -6146,6 +6146,133 @@ fn a_duet_of_an_engine_that_did_not_move_is_green_on_any_machine() {
     std::fs::remove_dir_all(&at).expect("removed");
 }
 
+/// The lines of a script whose verdict names a log on the machine and that
+/// print nothing of it: none on the line or the two before it calls
+/// scripts/said.py. A red input that passed has nothing to say.
+fn logs_not_said(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let names = |l: &str| {
+        let said = ["fail \"", "echo \"", "failed: "]
+            .iter()
+            .any(|v| l.contains(v));
+        let log = ["log)\"", ".log\"", ".vg\"", ".err\" >&2", "log\")"];
+        said && log.iter().any(|end| l.contains(end))
+            && ["see $", "($", "; $"].iter().any(|at| l.contains(at))
+            && !l.contains("passed over its mutant")
+    };
+    let says = |l: &&str| {
+        let l = l.trim_start();
+        !l.starts_with('#')
+            && ["said.py\"", "said.py ", "show \"$", "said \"$"]
+                .iter()
+                .any(|c| l.contains(c))
+    };
+    (0..lines.len())
+        .filter(|&i| !lines[i].trim_start().starts_with('#') && names(lines[i]))
+        .filter(|&i| {
+            !lines[i.saturating_sub(2)..(i + 3).min(lines.len())]
+                .iter()
+                .any(says)
+        })
+        .map(|i| format!("{}: {}", i + 1, lines[i].trim()))
+        .collect()
+}
+
+/// A hosted machine's files go with it: a script whose verdict names a log
+/// prints what the log says of the failure.
+#[test]
+fn a_verdict_that_names_a_log_prints_what_it_says() {
+    let (mut errs, mut callers) = (Vec::new(), 0);
+    for dir in ["scripts", "bench/scripts"] {
+        for f in std::fs::read_dir(root().join(dir)).expect("a directory") {
+            let f = f.expect("an entry").path();
+            if f.extension().is_none_or(|e| e != "sh") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).expect("a script");
+            callers += usize::from(text.contains("said.py"));
+            errs.extend(
+                logs_not_said(&text)
+                    .iter()
+                    .map(|e| format!("{}:{e}", f.display())),
+            );
+        }
+    }
+    assert!(
+        errs.is_empty(),
+        "a log named and not printed:\n{}",
+        errs.join("\n")
+    );
+    assert!(callers >= 8, "{callers} scripts call scripts/said.py");
+    for lost in [
+        "a || fail \"it failed ($log)\"",
+        "a || fail \"it failed ($res; $log)\"",
+        "echo \"cost: it failed; see $W/out/a.vg\"",
+        "# show \"$log\"\nfail \"it failed ($log)\"",
+    ] {
+        assert_eq!(logs_not_said(lost).len(), 1, "{lost}");
+    }
+    for said in [
+        "show \"$log\"\nfail \"it failed ($log)\"",
+        "# fail \"it failed ($log)\"",
+        "fail \"it failed ($res)\"",
+    ] {
+        assert!(logs_not_said(said).is_empty(), "{said}");
+    }
+}
+
+/// What a sanitizer's run says of a binary that failed: the first report
+/// whole and the others' summaries, or its failed tests and their panics.
+#[test]
+fn a_sanitizers_report_is_in_the_runs_own_output() {
+    let at = common::scratch("sanbins");
+    std::fs::create_dir_all(&at).expect("made");
+    let bins = [
+        ("lib", "echo 'test result: ok. 3 passed; 0 failed'"),
+        (
+            "fences",
+            "echo '==7==ERROR: Sanitizer: use'; echo '  #0 the_reader'; echo 'SUMMARY: first'
+echo '==7==ERROR: Sanitizer: use'; echo '  #0 not_said'; echo 'SUMMARY: second'
+echo 'test result: ok. 1 passed; 0 failed'",
+        ),
+        (
+            "pins",
+            "echo 'test held ... FAILED'; echo \"thread 'held' panicked at src/a.rs:1:2:\"
+echo 'the pin let go'; echo; echo 'test result: FAILED. 1 passed; 1 failed'; exit 101",
+        ),
+    ];
+    let mut build = String::new();
+    for (name, body) in bins {
+        let bin = at.join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).expect("written");
+        let kind = if name == "lib" { "lib" } else { "test" };
+        build += &format!(
+            "{{\"reason\":\"compiler-artifact\",\"executable\":\"{}\",\"profile\":{{\"test\":true}},\"target\":{{\"kind\":[\"{kind}\"],\"name\":\"{name}\"}}}}\n",
+            bin.display()
+        );
+    }
+    build += "{\"reason\":\"build-finished\",\"success\":true}\n";
+    std::fs::write(at.join("build.json"), build).expect("written");
+    let out = std::process::Command::new("sh")
+        .args(["-c", "chmod +x \"$1\"/lib \"$1\"/fences \"$1\"/pins && python3 scripts/sanbins.py san 'ERROR: Sanitizer' \"$1/logs\" < \"$1/build.json\"", "sh"])
+        .arg(&at)
+        .current_dir(root())
+        .output()
+        .expect("a shell");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("san: lib: 3 passed"), "{said}");
+    for block in [
+        "san: fences: 2 reports (",
+        "\n  | ==7==ERROR: Sanitizer: use\n  |   #0 the_reader\n  | SUMMARY: first\n  | 1 further reports:\n  | SUMMARY: second\n",
+        "\n  | test held ... FAILED\n  | thread 'held' panicked at src/a.rs:1:2:\n  | the pin let go\n",
+    ] {
+        assert!(said.contains(block), "{block}\nnot in:\n{said}");
+    }
+    assert!(!said.contains("not_said"), "{said}");
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
 /// The edit loop on a machine perf cannot time on runs the rest of its tier
 /// and names what it left out; asked for by name, perf is run and says so.
 #[test]

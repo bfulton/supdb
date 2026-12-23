@@ -75,6 +75,12 @@ export RUSTDOCFLAGS="-Zsanitizer=thread"
 export TSAN_OPTIONS="halt_on_error=0 report_signal_unsafe=0 second_deadlock_stack=1 report_thread_leaks=0 allocator_may_return_null=1"
 unset RUSTUP_TOOLCHAIN
 
+# show LOG [REPORT]: what a log says of its failure (scripts/said.py), since a
+# hosted machine's files go with it.
+show() {
+  python3 "$root/scripts/said.py" "$@" >&2
+}
+
 # run NAME SELECT [FILTER...]: one target's tests under the sanitizer in the
 # copy, the log to $work/NAME.log, and `REPORTS PASSED` on stdout; a
 # failure where the target printed no result, ran no test or failed one, or
@@ -87,14 +93,23 @@ run() {
   (cd "$copy" && CARGO_TARGET_DIR="$work/target-red" cargo +"$NIGHTLY" test -Zbuild-std --target $host --profile checked "$@" \
     --test-threads=2 > "$log" 2>&1)
   st=$?
-  res=$(grep -m1 '^test result' "$log") || fail "$name: did not run (no test result; $log)"
+  res=$(grep -m1 '^test result' "$log") || {
+    show "$log"
+    fail "$name: did not run (no test result; $log)"
+  }
   case "$res" in
     "test result: ok. 0 passed;"*) fail "$name: ran no test ($res)" ;;
     "test result: ok."*) ;;
-    *) fail "$name: its tests failed ($res; $log)" ;;
+    *)
+      show "$log"
+      fail "$name: its tests failed ($res; $log)"
+      ;;
   esac
   reports=$(grep -c '^WARNING: ThreadSanitizer: ' "$log")
-  [ "$reports" -gt 0 ] || [ "$st" = 0 ] || fail "$name: cargo exited $st and the log holds no report ($log)"
+  [ "$reports" -gt 0 ] || [ "$st" = 0 ] || {
+    show "$log"
+    fail "$name: cargo exited $st and the log holds no report ($log)"
+  }
   passed=$(printf '%s\n' "$res" | sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p')
   echo "$reports $passed"
 }
@@ -148,8 +163,10 @@ out=$(run red-freed --test shared -- --exact a_box_is_read_after_another_thread_
 # shellcheck disable=SC2086
 set -- $out
 [ "$1" -gt 0 ] || fail "the red input: a read of a freed box was not reported"
-grep -q '^WARNING: ThreadSanitizer: heap-use-after-free' "$work/red-freed.log" ||
+grep -q '^WARNING: ThreadSanitizer: heap-use-after-free' "$work/red-freed.log" || {
+  show "$work/red-freed.log" "WARNING: ThreadSanitizer: "
   fail "the red input's report is not of a use after free ($work/red-freed.log)"
+}
 echo "tsan: the red input reports a read of a freed box"
 
 # 2. The tree. A target directory of its own: with one for both, cargo took
