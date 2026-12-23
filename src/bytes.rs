@@ -706,15 +706,6 @@ impl MmapBytes {
     /// the one path a segment, an index or a form file is mapped through
     /// (`vault::map`).
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
-        MmapBytes::open_store_or(path, |e| e)
-    }
-
-    /// `open_store`, a refusal of the mapping itself, and of nothing before
-    /// it, answered as `refused` words it.
-    pub(crate) fn open_store_or<F>(path: &std::path::Path, refused: F) -> Result<MmapBytes>
-    where
-        F: FnOnce(std::io::Error) -> std::io::Error,
-    {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -726,8 +717,10 @@ impl MmapBytes {
         #[cfg(not(unix))]
         let file = std::fs::File::open(path)?;
         // SAFETY: the store's contract, above.
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(refused)?;
-        Ok(MmapBytes::from_map(map))
+        match unsafe { memmap2::Mmap::map(&file) } {
+            Ok(map) => Ok(MmapBytes::from_map(map)),
+            Err(e) => Err(crate::db::vault::unmapped(&file, e)),
+        }
     }
 
     /// A mapping already made, under the contract `open` takes.
