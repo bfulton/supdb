@@ -2003,7 +2003,7 @@ impl Wal {
             while left > 0 {
                 if f.is_multiple_of(WAL_PAGE) {
                     self.heads
-                        .push(wal_page_header(self.id, f / WAL_PAGE, self.durable));
+                        .push(self.page_header(f / WAL_PAGE, self.durable));
                     f += WAL_PAGE_HEAD as u64;
                 }
                 let n = left.min(WAL_PAGE - f % WAL_PAGE);
@@ -2530,7 +2530,21 @@ impl Wal {
             at - from,
             "the page kept is the file's"
         );
-        Some((from, wal_page_header(self.id, at / WAL_PAGE, self.durable)))
+        Some((from, self.page_header(at / WAL_PAGE, self.durable)))
+    }
+
+    /// The header of page `page` of this file, naming `names`. Every header
+    /// laid in a file after its first is made here, and none names less
+    /// than one before it did: page 0's is written again while the file
+    /// ends in it, and one that named less would take back the only word
+    /// that what was named had been on the device.
+    #[inline]
+    fn page_header(&self, page: u64, names: u64) -> [u8; WAL_PAGE_HEAD] {
+        debug_assert!(
+            names >= self.named.1,
+            "a header never names less than it did"
+        );
+        wal_page_header(self.id, page, names)
     }
 
     /// The page of the file's end read from the file, after a failed write
@@ -2628,6 +2642,9 @@ impl Wal {
         }
         let mut head = [0u8; WAL_SEALED_LEN - WAL_HEAD.len()];
         head[0] = WAL_CHAINED | if self.paged { WAL_PAGED } else { 0 };
+        // What this process knows durable, once the write below names a run's
+        // end: the run is, and so is everything before it.
+        let known = self.durable.max(self.run_end);
         let n = match &self.enc {
             // Every file and run before this one is on the device as this is
             // called, so a file begun behind a run says so by number in its
@@ -2635,11 +2652,7 @@ impl Wal {
             // run holds no frame for a page of the log to name, and lost
             // with nothing after it would read as one no sync covered.
             None if self.run_end > 0 && self.paged => {
-                head[1..1 + WAL_PAGE_HEAD].copy_from_slice(&wal_page_header(
-                    self.id,
-                    0,
-                    self.run_end,
-                ));
+                head[1..1 + WAL_PAGE_HEAD].copy_from_slice(&self.page_header(0, known));
                 1 + WAL_PAGE_HEAD
             }
             None => 1,
@@ -2658,6 +2671,15 @@ impl Wal {
         let mut f = vault::open_write(&self.path)?;
         f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
         f.write_all(&head[..n])?;
+        // The next write into page 0 names no less (`ride`).
+        if self.enc.is_none() && self.run_end > 0 && self.paged {
+            self.durable = known;
+            self.named.1 = known;
+            if self.written < WAL_PAGE {
+                self.named.0 = 0;
+                self.tail[..WAL_PAGE_HEAD].copy_from_slice(&head[1..1 + WAL_PAGE_HEAD]);
+            }
+        }
         self.loose = false;
         self.after_run = false;
         self.run_end = 0;
