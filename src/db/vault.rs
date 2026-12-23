@@ -1482,11 +1482,14 @@ pub(crate) fn plain_name(name: &str) -> bool {
 /// Whether `name` is a file whose bytes the engine seals itself, record by
 /// record or slot by slot, and which therefore lives in the directory as
 /// it is: the log, a retired log file kept to be the next one
-/// (`Options::recycle_wal`), and the manifest. Every other name is kept
-/// in memory and reaches the directory as an envelope, a name nobody
-/// thought of included.
+/// (`Options::recycle_wal`), and the manifest; and the mark of a lost
+/// directory sync, which has none. Every other name is kept in memory and
+/// reaches the directory as an envelope, a name nobody thought of included.
 fn passes(name: &str) -> bool {
-    name.starts_with("wal-") || name.starts_with("spare-") || name.starts_with("manifest")
+    name.starts_with("wal-")
+        || name.starts_with("spare-")
+        || name.starts_with("manifest")
+        || name == DIR_LOST_MARK
 }
 
 /// What a store under a cipher counts of its own work.
@@ -7061,6 +7064,11 @@ pub(crate) fn guard_path(path: &Path) -> PathBuf {
 /// The suffix a guard's name carries.
 pub(crate) const GUARD_SUFFIX: &str = ".guard";
 
+/// The empty file a store leaves where it kept a directory failure it could
+/// not guard (`Db::guard_names`): the next open makes an entry anew for every
+/// log file and run temp name it lists, syncs the directory and removes it.
+pub(crate) const DIR_LOST_MARK: &str = "dir-lost";
+
 /// A second directory entry made for the file at `path`, a hard link
 /// under its guard's name, after a directory fsync that was to make
 /// `path`'s own entry durable failed (`Db::dir_barrier`): Linux may drop
@@ -7089,7 +7097,10 @@ pub(crate) fn guard(path: &Path) -> Result<Linked> {
 /// two operations on the directory that the caller's next fsync of it
 /// covers, as it covers a guard's link. The file has one of the two names
 /// at every instant, and a crash between them leaves the guard's, which an
-/// open gives the file its own back from. For an open alone, which nothing
+/// open gives the file its own back from. And of a guard itself
+/// (`guard_path`), which a link does not make anew where it stands: a crash
+/// between the two leaves it with the suffix twice, which an open reads as
+/// the guard it is. For an open alone, which nothing
 /// else of the store runs beside: in the store's life another thread
 /// removes or opens the file by its name.
 #[cold]

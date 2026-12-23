@@ -328,13 +328,25 @@ fn stands(root: &Path, d: &Path) {
     std::fs::File::open(root).unwrap().sync_all().unwrap();
 }
 
-/// One failed sync of the directory on a filesystem that takes no link: no
-/// guard can be made, so the failure is kept until the store is opened
-/// again, and that open makes each name anew, so that a power cut after it
-/// takes none of what it holds.
+/// A failed sync of the directory that no guard makes good, since the
+/// filesystem takes no link, or since the guards' own sync failed too: the
+/// failure is kept until the store is opened again, and that open makes an
+/// entry of each name anew before it syncs the directory, so that a power cut
+/// after it takes none of what it holds. A guard that stands is an entry the
+/// second failure was for, and is no new one.
 #[test]
-fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open() {
-    let (mut kept, mut renewed) = (0, 0);
+fn a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open() {
+    for (form, one_file, cipher) in FORMS {
+        for links in [false, true] {
+            kept_and_made(form, one_file, cipher, links);
+        }
+    }
+}
+
+fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
+    let (mut kept, mut renewed, mut guards) = (0, 0, 0);
+    let form = format!("{form}, links {links}");
+    let refused = move |w: &str| (!links && w == "link").then_some(libc::EPERM);
     for at in 1..60 {
         let root = scratch("refused-guard");
         let d = root.join("store");
@@ -342,7 +354,7 @@ fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open
         let mk = || Options {
             direct_ingest: false,
             publish_in_background: false,
-            ..opts(false, false)
+            ..opts(one_file, cipher)
         };
         stands(&root, &d);
         let mut db = Db::create(&d, mk()).unwrap();
@@ -350,15 +362,14 @@ fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open
         let fired = Arc::new(AtomicU64::new(0));
         let mark = fired.clone();
         s.fault(Box::new(move |w, p| match w {
-            "link" => Some(libc::EPERM),
             "fsync" if p.is_dir() => {
                 syncs += 1;
-                (syncs == at).then(|| {
+                (syncs == at || links && syncs == at + 1).then(|| {
                     mark.store(1, SeqCst);
                     libc::EIO
                 })
             }
-            _ => None,
+            w => refused(w),
         }));
         let (mut model, mut maybe) = (Model::new(), Model::new());
         let mut failed = false;
@@ -368,7 +379,7 @@ fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open
                 Ok(()) => {
                     assert!(
                         !failed,
-                        "sync {at}: a commit answered Ok after a kept failure"
+                        "{form}: sync {at}: a commit answered Ok after a kept failure"
                     );
                     model.extend(one);
                 }
@@ -383,9 +394,11 @@ fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open
             break;
         }
         kept += u32::from(failed);
+        // A second failure nothing of the store met is not the open's.
+        s.fault(Box::new(move |w, _| refused(w)));
         let had = s.trail().len();
         let owed: Vec<String> = names(&d);
-        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("sync {at}: open: {e}"));
+        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("{form}: sync {at}: open: {e}"));
         // Every log file and run's file the failure may have lost has had
         // its entry made anew, and the directory synced after.
         if owed.iter().any(|n| n == "dir-lost") {
@@ -395,17 +408,27 @@ fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open
             for n in owed
                 .iter()
                 .filter(|n| n.starts_with("wal-") || n.starts_with("direct-"))
+                .filter(|n| !n.ends_with(".guard"))
             {
-                let anew = last(&format!("rename {}", d.join(n).display()));
-                assert!(anew.is_some_and(|r| r < synced), "sync {at}: {n}: {did:#?}");
+                let file = d.join(n).display().to_string();
+                // A link to a guard that stands is refused, and makes nothing.
+                let stood = owed.contains(&format!("{n}.guard"));
+                guards += u32::from(stood);
+                let anew = did.iter().rposition(|l| {
+                    (l.contains(" rename ") || !stood && l.contains(" link ")) && l.contains(&file)
+                });
+                assert!(
+                    anew.is_some_and(|r| r < synced),
+                    "{form}: sync {at}: {n}: {did:#?}"
+                );
                 renewed += 1;
             }
         }
         s.cut_now();
         db.crash();
         let done = s.restore(cutfs::Mode::Drop);
-        s.fault(Box::new(|w, _| (w == "link").then_some(libc::EPERM)));
-        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("sync {at}: {e}; {done:?}"));
+        s.fault(Box::new(move |w, _| refused(w)));
+        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("{form}: sync {at}: {e}; {done:?}"));
         let mut got = Model::new();
         db.scan(
             b"",
@@ -416,15 +439,64 @@ fn a_directory_sync_that_failed_where_links_are_refused_is_made_by_the_next_open
         )
         .unwrap();
         got.retain(|k, _| !maybe.contains_key(k) || model.contains_key(k));
-        assert!(got == model, "sync {at}: {} of {}", got.len(), model.len());
+        assert!(
+            got == model,
+            "{form}: sync {at}: {} of {}",
+            got.len(),
+            model.len()
+        );
         drop(db);
         drop(s);
         let _ = std::fs::remove_dir_all(&root);
     }
     assert!(
-        kept > 0 && renewed > 0,
-        "premise: a failure was kept, its names made anew"
+        kept > 0 && renewed > 0 && (guards > 0) == links,
+        "{form}: premise: a failure was kept, its names made anew: {kept}, {renewed}, {guards}"
     );
+}
+
+/// A guard whose entry an open was making anew when it died stands under its
+/// suffix twice: the next open reads it as the guard it is, beside its file
+/// or in the place of one whose own name was lost.
+#[test]
+fn a_guard_caught_between_its_two_names_is_the_guard_it_was() {
+    for (form, one_file, cipher) in FORMS {
+        for lost in [false, true] {
+            let root = scratch("refused-twice");
+            let d = root.join("store");
+            let mut db = Db::create(&d, opts(one_file, cipher)).unwrap();
+            let mut model = Model::new();
+            batch(&mut db, &mut model, 7).unwrap();
+            db.crash();
+            let logs: Vec<String> = names(&d)
+                .into_iter()
+                .filter(|n| n.starts_with("wal-"))
+                .collect();
+            assert!(!logs.is_empty(), "{form}: premise: a log");
+            for n in &logs {
+                let twice = d.join(format!("{n}.guard.guard"));
+                std::fs::hard_link(d.join(n), twice).unwrap();
+                if lost {
+                    std::fs::remove_file(d.join(n)).unwrap();
+                }
+            }
+            let db = Db::open(&d, opts(one_file, cipher))
+                .unwrap_or_else(|e| panic!("{form}, lost {lost}: {e}"));
+            holds(&db, &model, &format!("{form}, lost {lost}"));
+            let left = names(&d);
+            assert!(
+                !left.iter().any(|n| n.ends_with(".guard.guard")),
+                "{form}, lost {lost}: {left:?}"
+            );
+            let live = logs.iter().filter(|n| left.contains(n));
+            for n in live {
+                let guard = left.contains(&format!("{n}.guard"));
+                assert_eq!(guard, !lost, "{form}: {left:?}");
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 }
 
 /// A power cut at every step of a store whose links are refused, as its

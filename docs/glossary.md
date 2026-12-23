@@ -251,7 +251,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   `<name>.guard`, and the directory is synced again; an open gives a guarded
   file its name back. Where that fails too the failure is kept, and the
   empty file `dir-lost` tells the next open (`Db::guard_names`,
-  `DIR_LOST_MARK`).
+  `vault::DIR_LOST_MARK`).
 
 ## The manifest and the open
 

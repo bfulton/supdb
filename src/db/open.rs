@@ -1439,6 +1439,8 @@ impl Db {
         // checked its slot: the directory it checks against is the one the
         // store had, with the name the failure might have taken, and the
         // files are as they were.
+        // The files whose guard stands beside them.
+        let mut guarded: Vec<String> = Vec::new();
         if listed.iter().any(|n| n.ends_with(vault::GUARD_SUFFIX)) {
             let guards: Vec<String> = listed
                 .iter()
@@ -1447,14 +1449,21 @@ impl Db {
                 .collect();
             let mut restored = false;
             for g in &guards {
-                let name = &g[..g.len() - vault::GUARD_SUFFIX.len()];
+                // The suffix twice is a guard's own entry being made anew.
+                let name = g.trim_end_matches(vault::GUARD_SUFFIX);
                 let file = dir.join(name);
                 if listed.binary_search_by(|n| n.as_str().cmp(name)).is_err() {
                     vault::rename(dir.join(g), &file)?;
                     listed.push(name.to_string());
                     restored = true;
                 } else {
+                    let own = vault::guard_path(&file);
+                    if dir.join(g) != own {
+                        vault::rename(dir.join(g), own)?;
+                        restored = true;
+                    }
                     vault::adopt_guard(&file);
+                    guarded.push(name.to_string());
                 }
             }
             listed.retain(|n| !n.ends_with(vault::GUARD_SUFFIX));
@@ -1559,7 +1568,7 @@ impl Db {
             || MANIFEST_SLOTS
                 .iter()
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
-            || (held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK))
+            || listed.iter().any(|n| n == vault::DIR_LOST_MARK)
             || on_disk.iter().any(|n| !live.contains(n))
             || listed.iter().any(|n| {
                 (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
@@ -1633,16 +1642,21 @@ impl Db {
             &mut wal_opened,
         )?;
         // The last life kept a directory failure it could not guard
-        // (`DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
+        // (`vault::DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
         // be ones the failed fsync dropped, which an fsync through this
         // open's descriptor says nothing of. Each log file and run temp
         // name gets a guard, a new entry the sync after it covers -- or,
-        // where links are refused, its own entry made anew -- before the
-        // mark goes.
-        if held.is_none() && listed.iter().any(|n| n == DIR_LOST_MARK) {
+        // where links are refused, its own entry made anew, and where a
+        // guard stands, which may be another name a failed sync dropped, the
+        // guard's -- before the mark goes.
+        if listed.iter().any(|n| n == vault::DIR_LOST_MARK) {
             for n in &listed {
                 if Db::log_id(n).is_some() || Db::run_id(n).is_some() {
                     let file = dir.join(n);
+                    if guarded.contains(n) {
+                        vault::renew_entry(&vault::guard_path(&file))?;
+                        continue;
+                    }
                     match vault::guard(&file)? {
                         vault::Linked::Made => {}
                         vault::Linked::NoLinks(_) => vault::renew_entry(&file)?,
@@ -1650,8 +1664,8 @@ impl Db {
                 }
             }
             vault::sync_dir(dir)?;
-            vault::remove_file(dir.join(DIR_LOST_MARK))?;
-            listed.retain(|n| n != DIR_LOST_MARK);
+            vault::remove_file(dir.join(vault::DIR_LOST_MARK))?;
+            listed.retain(|n| n != vault::DIR_LOST_MARK);
         }
         // The store is what the slot taken names: from here the open
         // removes what nothing names and writes what it owes.

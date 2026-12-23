@@ -965,11 +965,6 @@ pub(super) fn not_this_log() -> std::io::Error {
 /// Frame kinds. A batch is the frames between commit frames, and replay
 /// applies a batch only once its commit frame has been read intact.
 pub(super) const WAL_PUT: u8 = 0;
-/// The empty file a store leaves where it kept a directory failure it could
-/// not guard (`Db::guard_names`): the next open guards every log file and
-/// run temp name it lists, syncs the directory and removes it. Not under
-/// a cipher, where a name the vault does not class is held in memory.
-pub(super) const DIR_LOST_MARK: &str = "dir-lost";
 
 /// `Db::fail_guard`'s values, a test's: the guard's link fails, or the
 /// directory's fsync after the guards.

@@ -634,11 +634,10 @@ impl Db {
         let names = vault::names(dir)?;
         let mut kept = Vec::new();
         for on_disk in &names {
-            let name = on_disk.strip_suffix(vault::GUARD_SUFFIX);
-            if name.is_some_and(|n| names.iter().any(|m| m == n)) {
+            let name = on_disk.trim_end_matches(vault::GUARD_SUFFIX);
+            if name != on_disk && names.iter().any(|m| m == name) {
                 continue;
             }
-            let name = name.unwrap_or(on_disk);
             let ours = name.starts_with("wal-") && !name.ends_with(".aside")
                 || name.starts_with("direct-") && name.ends_with(".tmp")
                 || MANIFEST_SLOTS.contains(&name)

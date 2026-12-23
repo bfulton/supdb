@@ -219,6 +219,8 @@ const DOOR: &[&str] = &[
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
+    "guard_path",
+    "DIR_LOST_MARK",
     "note",
     "note_file",
     "trace_io",
