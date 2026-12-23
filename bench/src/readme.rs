@@ -208,8 +208,8 @@ pub fn counts(cells: &[Cell]) -> BTreeMap<&'static str, Counts> {
 /// A kind of cell in words: where it is measured, and what of it.
 type Kind = (String, &'static str);
 
-/// The kinds one place loses: the cells lost and all of them, and the words.
-type LostAt<'a> = Vec<(usize, usize, &'a str)>;
+/// The kinds one place loses: how many of each, and the words.
+type LostAt<'a> = Vec<(Tally, &'a str)>;
 
 /// Where a kind of cell is measured, in words, and what of it, by its
 /// workload and its quantity: what a loss is named by. An error for one
@@ -354,12 +354,14 @@ fn table(cells: &[Cell]) -> String {
 /// How many times behind a rate or a latency is named by itself.
 const FAR: f64 = 10.0;
 
-/// One kind of cell to one engine: how many are lost, how many there are,
+/// One kind of cell to one engine: how many are lost, how many more on mixed
+/// rounds, how many there are,
 /// and how many times behind the farthest of those lost, or on mixed rounds,
 /// is as it was measured; zero for a kind that is no rate or latency.
 #[derive(Clone, Copy, Default)]
 struct Tally {
     lost: usize,
+    mixed: usize,
     of: usize,
     far: f64,
 }
@@ -379,6 +381,7 @@ fn tallies(cells: &[Cell]) -> Result<BTreeMap<&'static str, BTreeMap<Kind, Tally
         let n = by.entry(e).or_default().entry(kind).or_default();
         n.of += 1;
         n.lost += usize::from(c.standing.verdict == Verdict::Lost);
+        n.mixed += usize::from(c.standing.verdict == Verdict::MixedLoss);
         let behind = matches!(c.standing.verdict, Verdict::Lost | Verdict::MixedLoss);
         if behind && cells::is_time(&c.quantity) {
             n.far = n.far.max(1.0 / rounds_mean(c));
@@ -464,7 +467,8 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
     let mut s = format!(
         "Of every cell, in memory and under a limit, Supdb loses {} of {}: {}. Another {} are mixed \
          losses. These are the kinds it loses more than half of, or is behind in by over \
-         {FAR:.0}x in any cell, with how many it loses of how many:\n",
+         {FAR:.0}x in any cell, with how many it loses of how many, \
+         and how many more on mixed rounds:\n",
         count(lost),
         count(all),
         listed(&each),
@@ -479,7 +483,7 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
         // Where: what is lost there, the most lost first in each.
         let mut at: BTreeMap<&str, LostAt> = BTreeMap::new();
         for ((place, what), n) in by[e].iter().filter(|(_, n)| n.named()) {
-            at.entry(place).or_default().push((n.lost, n.of, what));
+            at.entry(place).or_default().push((*n, what));
             covered += n.lost;
         }
         if at.is_empty() {
@@ -488,16 +492,22 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
         }
         let mut places: Vec<(&str, LostAt)> = at.into_iter().collect();
         for (_, k) in &mut places {
-            k.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(b.2)));
+            k.sort_by(|a, b| b.0.lost.cmp(&a.0.lost).then(a.1.cmp(b.1)));
         }
-        let sum = |k: &[(usize, usize, &str)]| k.iter().map(|n| n.0).sum::<usize>();
+        let sum = |k: &LostAt| k.iter().map(|n| n.0.lost).sum::<usize>();
         places.sort_by(|a, b| sum(&b.1).cmp(&sum(&a.1)).then(a.0.cmp(b.0)));
         let said: Vec<String> = places
             .iter()
             .map(|(place, k)| {
                 let k: Vec<String> = k
                     .iter()
-                    .map(|(l, n, what)| format!("{what} ({l} of {n})"))
+                    .map(|(n, what)| {
+                        let mixed = match n.mixed {
+                            0 => String::new(),
+                            m => format!(" and {m} mixed"),
+                        };
+                        format!("{what} ({} of {}{mixed})", n.lost, n.of)
+                    })
                     .collect();
                 format!("{place}, {}", listed(&k))
             })
@@ -3071,7 +3081,7 @@ mod tests {
         assert_eq!(
             said(&ms).unwrap(),
             "Of every cell, in memory and under a limit, Supdb loses 4 of 7: 0 of 1 to RocksDB, 3 of 5 to LMDB and 1 of 1 to FASTER. \
-             Another 0 are mixed losses. These are the kinds it loses more than half of, or is behind in by over 10x in any cell, with how many it loses of how many:\n\n\
+             Another 0 are mixed losses. These are the kinds it loses more than half of, or is behind in by over 10x in any cell, with how many it loses of how many, and how many more on mixed rounds:\n\n\
              - To RocksDB: none.\n\
              - To LMDB: in the ordered load, stored bytes (2 of 3).\n\
              - To FASTER: in mix F, rate (1 of 1).\n\n\
@@ -3333,6 +3343,11 @@ mod tests {
         let not = said(9.9, Verdict::Lost);
         assert!(not.ends_with("- To RocksDB, 2 of 5 cells."), "{not}");
         assert!(!said(13.8, Verdict::Won).contains("p99"));
+        // One lost in most of its cells by less is named with no figure.
+        let mut most = behind(3.0, Verdict::Lost);
+        most.retain(|c| c.size < 300_000);
+        let most = loses(&most).unwrap();
+        assert!(most.ends_with("updates, p99 read latency."), "{most}");
         // The method's page says how many of it are lost.
         let cells = behind(13.8, Verdict::Lost);
         let counts = losses(&cells).unwrap();
@@ -3341,6 +3356,12 @@ mod tests {
             "{counts}"
         );
         assert!(counts.contains("The other 0 lost cells"), "{counts}");
+        // And how many are behind on mixed rounds, which are not lost.
+        let counts = losses(&behind(13.8, Verdict::MixedLoss)).unwrap();
+        assert!(
+            counts.contains("p99 read latency (1 of 5 and 1 mixed)."),
+            "{counts}"
+        );
     }
 
     /// The family whose hot keys lie side by side draws its D uniformly, and
