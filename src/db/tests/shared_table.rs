@@ -1,6 +1,6 @@
 use super::{
     slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite,
-    TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, SLOT_TENTATIVE,
+    TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, RECYCLE_KEEP, SLOT_TENTATIVE,
 };
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
@@ -1547,6 +1547,90 @@ fn a_writers_state_of_a_freed_table_is_not_taken_for_one_at_its_address() {
         // SAFETY: written above, and nothing borrows it past here.
         unsafe { room.assume_init_drop() };
     });
+}
+
+/// What a writer keeps for reuse follows the lengths it writes: past the
+/// ranges it keeps the older go, so a length it comes to later is reused
+/// however full of others the queues were, and a length with nothing left
+/// is one no put looks past.
+#[test]
+fn a_writers_ranges_for_reuse_follow_the_lengths_it_writes() {
+    let rd = Readers::new(false);
+    let mut l = TableLocal::default();
+    let mut off = 0;
+    let mut retire = |l: &mut TableLocal, len: usize, n: usize| {
+        for _ in 0..n {
+            l.retire(off, len, &rd);
+            off += len;
+        }
+    };
+    retire(&mut l, 124, RECYCLE_KEEP + 3 * RECYCLE_BATCH);
+    assert!(l.kept <= RECYCLE_KEEP);
+    retire(&mut l, 224, RECYCLE_BATCH);
+    retire(&mut l, 224, RECYCLE_BATCH);
+    assert!(l.reuse(224).is_some(), "the length the writer writes now");
+    // The oldest went, and the newest stand.
+    assert!(l.kept >= RECYCLE_KEEP / 2 - RECYCLE_BATCH);
+    let first = l.reuse(124).unwrap() / 124;
+    assert!(
+        first >= RECYCLE_KEEP / 2,
+        "range {first} is of the old half"
+    );
+    let mut l = TableLocal::default();
+    for len in 1..=5000 {
+        retire(&mut l, len, RECYCLE_BATCH);
+        let mut n = 0;
+        while l.reuse(len).is_some() {
+            n += 1;
+        }
+        assert_eq!(n, RECYCLE_BATCH, "length {len}");
+        assert!(
+            l.ready.is_empty() && l.kept == 0,
+            "a queue of nothing stands"
+        );
+    }
+    // Lengths of few ranges each, past the bound: the queues stay of those
+    // the last batches gave.
+    for len in 1..=5 * RECYCLE_KEEP {
+        retire(&mut l, len, 1);
+        assert!(l.kept <= RECYCLE_KEEP && l.ready.len() <= l.kept);
+    }
+    let held: usize = l.ready.iter().map(|(_, q)| q.len()).sum();
+    assert_eq!(held, l.kept);
+}
+
+/// A table whose writer's values change length goes on reusing: it stops
+/// growing at the new length as it had at the old.
+#[test]
+fn a_table_whose_values_change_length_stops_growing_again() {
+    let m = rewriting(64 << 20);
+    let rd = Readers::new(false);
+    let mut l = TableLocal::default();
+    let mut round = |keys: u32, len: usize| {
+        for i in 0..keys {
+            let (k, v) = (i.to_be_bytes(), vec![b'v'; len]);
+            assert!(m
+                .write_shared(&mut l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v))
+                .unwrap());
+        }
+        m.vals.shared_used()
+    };
+    // More keys than the writer keeps ranges, each value's length unlike
+    // the one it replaces, so that no put rewrites in place.
+    for _ in 0..2 {
+        round(RECYCLE_KEEP as u32 + 1000, 100);
+        round(RECYCLE_KEEP as u32 + 1000, 101);
+    }
+    for _ in 0..4 {
+        round(500, 200);
+        round(500, 201);
+    }
+    let used = round(500, 200);
+    for _ in 0..8 {
+        round(500, 201);
+        round(500, 200);
+    }
+    assert_eq!(m.vals.shared_used(), used, "the new lengths reuse nothing");
 }
 
 /// A writer's puts over one key reuse the bytes of the puts they

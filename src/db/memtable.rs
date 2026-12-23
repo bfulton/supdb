@@ -852,10 +852,16 @@ pub(crate) struct TableLocal {
     /// range of one length at the front of a shared queue held back every
     /// reuse of another: a delete's tombstone, every ninety-seventh write
     /// of the writers' test, stood in front of the puts' pairs until the
-    /// next delete took it, and the table grew 24 MB over 64 keys.
-    pub(super) ready: Vec<(usize, std::collections::VecDeque<(usize, u64)>)>,
+    /// next delete took it, and the table grew 24 MB over 64 keys. A length
+    /// with no range left has no queue: a put finds its own among those
+    /// that have, with its key's lock held.
+    pub(super) ready: std::collections::BTreeMap<usize, std::collections::VecDeque<(usize, u64)>>,
     /// The ready ranges kept, over every length.
     pub(super) kept: usize,
+    /// The epochs this writer's last bumps made, oldest first, at most half
+    /// of what `RECYCLE_KEEP` holds in batches: where the queues are cut at
+    /// it (`forget_old`).
+    pub(super) tags: std::collections::VecDeque<u64>,
     /// The oldest pin when the writer last read the pins, `u64::MAX` where
     /// none was pinned.
     pub(super) oldest: u64,
@@ -871,9 +877,10 @@ pub(crate) struct TableLocal {
 pub(super) const RECYCLE_BATCH: usize = 128;
 /// The next shared table's number (`SharedTable::uid`); zero is no table's.
 pub(super) static SHARED_UID: AtomicU64 = AtomicU64::new(1);
-/// The ready ranges a writer keeps; past this the oldest is left where it
-/// lies, garbage until the table is sealed, so a writer whose replaced
-/// lengths never come back holds no unbounded list.
+/// The ready ranges a writer keeps; past this the older half is left where
+/// it lies, garbage until the table is sealed (`TableLocal::forget_old`), so
+/// a writer whose replaced lengths never come back holds no unbounded list,
+/// and reuses the lengths it goes on to write.
 pub(super) const RECYCLE_KEEP: usize = 1 << 14;
 
 impl TableLocal {
@@ -900,22 +907,32 @@ impl TableLocal {
             // after it, reused a pinned reader's bytes on the strength of a
             // reading from before its pin.
             self.oldest = rd.oldest_pinned();
-            for (o, l) in std::mem::take(&mut self.retired) {
-                if self.kept >= RECYCLE_KEEP {
-                    // Left where it lies, garbage until the table is sealed.
-                    continue;
-                }
-                let q = match self.ready.iter().position(|(n, _)| *n == l) {
-                    Some(i) => &mut self.ready[i].1,
-                    None => {
-                        self.ready.push((l, std::collections::VecDeque::new()));
-                        &mut self.ready.last_mut().expect("just pushed").1
-                    }
-                };
-                q.push_back((o, tag));
-                self.kept += 1;
+            self.tags.push_back(tag);
+            if self.tags.len() > RECYCLE_KEEP / RECYCLE_BATCH / 2 {
+                self.tags.pop_front();
+            }
+            if self.kept + self.retired.len() > RECYCLE_KEEP {
+                self.forget_old();
+            }
+            self.kept += self.retired.len();
+            for (o, l) in self.retired.drain(..) {
+                self.ready.entry(l).or_default().push_back((o, tag));
             }
         }
+    }
+
+    /// The ready ranges older than the last batches' (`tags`), which are at
+    /// least half of those kept, left where they lie: a pass over them once
+    /// in as many batches as it leaves room for.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn forget_old(&mut self) {
+        let from = self.tags.front().copied().unwrap_or(0);
+        self.ready.retain(|_, q| {
+            q.drain(..q.partition_point(|&(_, tag)| tag < from));
+            !q.is_empty()
+        });
+        self.kept = self.ready.values().map(|q| q.len()).sum();
     }
 
     /// A range of `len` bytes a reader can no longer be reading, where the
@@ -924,12 +941,15 @@ impl TableLocal {
     /// The last reading of the pins, taken where the ranges were made ready
     /// (`retire`), answers for every range the queues hold.
     pub(super) fn reuse(&mut self, len: usize) -> Option<usize> {
-        let q = &mut self.ready.iter_mut().find(|(n, _)| *n == len)?.1;
+        let q = self.ready.get_mut(&len)?;
         let &(off, tag) = q.front()?;
         if tag > self.oldest {
             return None;
         }
         q.pop_front();
+        if q.is_empty() {
+            self.ready.remove(&len);
+        }
         self.kept -= 1;
         Some(off)
     }
