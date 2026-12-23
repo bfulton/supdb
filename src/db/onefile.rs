@@ -522,6 +522,9 @@ struct Behind {
     end: u64,
     /// The ranges below `end` that are free but for that.
     kept: Space,
+    /// The places the slot not taken names, which no look is made at
+    /// (`One::adopt`).
+    named: Vec<(u64, u64)>,
 }
 
 impl Inner {
@@ -950,10 +953,11 @@ impl One {
         }
         if s.behind.is_some() && self.alone() {
             // Not looked at while a handle might read it (`adopt`).
-            let kept = s.behind.take().map(|b| b.kept).unwrap_or_default();
-            let look: Vec<_> = kept.free.iter().map(|(&at, &n)| (at, n)).collect();
-            self.free_but_held(s, kept, &look);
-            self.zero(s);
+            if let Some(b) = s.behind.take() {
+                let look = unnamed(&b.kept, b.named);
+                self.free_but_held(s, b.kept, &look);
+                self.zero(s);
+            }
             if let Some(at) = s.space.take(len, align) {
                 return Ok(at);
             }
@@ -1810,6 +1814,8 @@ impl One {
         s.behind = None;
         s.space = Space::default();
         s.held.clear();
+        let named = other.iter().filter(|r| within(r.1, r.2, end));
+        let named: Vec<_> = named.map(|r| (r.1, up(r.2, GRAIN))).collect();
         // What a handle of an earlier open may read is not looked at, nor
         // zeroed, before the handle has gone (`room`): its pages are that
         // handle's to have in the cache.
@@ -1821,10 +1827,13 @@ impl One {
                 kept.give(at, below);
                 space.give(at + below, n - below);
             }
-            s.behind = Some(Behind { end: to, kept });
+            s.behind = Some(Behind {
+                end: to,
+                kept,
+                named: named.clone(),
+            });
         }
-        let named = other.iter().filter(|r| within(r.1, r.2, end));
-        let look = unnamed(&space, named.map(|r| (r.1, up(r.2, GRAIN))).collect());
+        let look = unnamed(&space, named);
         self.free_but_held(&mut s, space, &look);
         s.waiting.clear();
         s.durable = seq;
@@ -3494,7 +3503,8 @@ mod tests {
 
     /// Room an earlier open's handle may read is not zeroed under it, though
     /// its pages stay in the cache: the handle gone, what something still
-    /// maps of it is zeroed before a file is given it.
+    /// maps of it is zeroed before a file is given it, but for what the slot
+    /// not taken names, which stands until a file is written there.
     #[cfg(target_os = "linux")]
     #[test]
     fn room_an_earlier_opens_handle_reads_is_zeroed_once_it_has_gone() {
@@ -3503,6 +3513,10 @@ mod tests {
         let one = One::create(&d).unwrap();
         put(&one, "pcs-gone.sup", &gone);
         let (at, len) = one.place("pcs-gone.sup").unwrap();
+        let other = bytes(1 << 20, 22);
+        put(&one, "pcs-other.sup", &other);
+        let (from, long) = one.place("pcs-other.sup").unwrap();
+        assert!(at < from, "premise: a file is given the first's room first");
         let read = one.map("pcs-gone.sup").unwrap().unwrap();
         drop(one);
         let f = OsFile::open(d.join(NAME)).unwrap();
@@ -3510,7 +3524,8 @@ mod tests {
         let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
         let was = m.to_vec();
         let next = One::open(&d).unwrap();
-        next.adopt(7, &[], &[]).unwrap();
+        let row = ("pcs-other.sup".to_string(), from, long, 0);
+        next.adopt(7, &[], &[row]).unwrap();
         assert_eq!(next.s().held, [], "looked at beside the handle");
         next.zero_held();
         put(&next, "seal-1.tmp", &bytes(100_000, 1));
@@ -3533,6 +3548,12 @@ mod tests {
         let rest = (new + used - at) as usize..len as usize;
         let now = &m[at as usize..][..len as usize];
         assert!(now[rest].iter().all(|b| *b == 0), "given unzeroed");
+        assert!(resident(&next, from, long) != 0, "premise: held as well");
+        assert_eq!(
+            m[from as usize..][..long as usize],
+            other[..],
+            "the other's"
+        );
     }
 
     /// The table's lock ends with the table, whoever holds a copy of its
