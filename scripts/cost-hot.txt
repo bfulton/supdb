@@ -338,3 +338,18 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
+# A run's commit gives its blocks up below what a returned sync covered, once the
+# batch is committed: a commit with no sync of its own asks how far the helper
+# thread synced and whether it failed, and a batch is held to the section's limit
+# with its marker. 16 instructions a commit of 1,000 keys synced, 41 not.
++load_durable,commit_durable: supdb::db::Db::commit_direct 0.0160
++load_buffered,commit_buffered: supdb::db::Db::commit_direct 0.0407
+# A write that failed part way is told to the run's writer, which then refuses
+# every later sync, mark and finish: 7 a sync.
++commit_durable: supdb::db::SegmentWriter::sync 0.0070
+# The blocks a run holds until a sync covers them, taken from the pool where they
+# were used again at once.
++commit_buffered: supdb::db::ByteArena::block_at 0.0008
++commit_buffered: supdb::db::blocks::Refusal::ask 0.0021
++commit_buffered: supdb::db::blocks::Source::alloc 0.0074
++commit_buffered: supdb::db::blocks::alloc 0.0043
