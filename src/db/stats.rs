@@ -496,7 +496,8 @@ pub struct ZCounts {
     pub fill_ends: u64,
     /// Segment mappings given an advice after their open, one a segment
     /// each time: by a long scan as it enters them, by the point read that
-    /// ends a phase of long scans, and by a fill.
+    /// ends a phase of long scans, by a fill, and by a stretch of commits
+    /// with nobody reading.
     pub seg_advices: u64,
     /// Segments left the kernel's advice for a stretch of commits with no
     /// read between.

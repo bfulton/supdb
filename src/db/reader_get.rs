@@ -333,7 +333,8 @@ impl Reader {
     /// Which phase the store advises its segment mappings by: `true` is
     /// reads far apart, which are advised `MADV_RANDOM` but while the page
     /// cache has room standing unused for what they bring in
-    /// (`Maint::fill_look`).
+    /// (`Maint::fill_look`) or the writer commits with nobody reading
+    /// (`Maint::quiet_look`).
     ///
     /// The store's own record of what it last asked for, which is what a
     /// check needs to compare against the mappings themselves -- the

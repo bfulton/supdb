@@ -3671,7 +3671,8 @@ pub(super) struct ZFile {
     /// advises its mappings at all (`ReadAdvice` other than `Normal`), and
     /// left so whatever mode the store is in then or later, but while the
     /// page cache has room for what is read around a fault
-    /// (`Maint::fill_look`): only point reads and counts read a form file --
+    /// (`Maint::fill_look`) or the writer commits with nobody reading
+    /// (`Maint::quiet_look`): only point reads and counts read a form file --
     /// the scans of a covered partition are walked raw -- and a point read is
     /// random in every phase of the store, so `Reader::advise`, which follows
     /// the workload over the segments, does not walk this. The stage that
@@ -6676,7 +6677,9 @@ pub(super) struct ZEvents {
     pub fill_ends: AtomicU64,
     /// Segment mappings given an advice by a change of the store's phase
     /// or a fill, one a segment each time (`Reader::scan_enters`,
-    /// `Reader::far_again`, `Reader::advise_fill`).
+    /// `Reader::far_again`, `Reader::advise_fill`), or by a stretch of
+    /// commits with nobody reading (`Reader::quiet_begins`,
+    /// `Reader::quiet_ends`).
     pub seg_advices: AtomicU64,
     /// Segments left the kernel's advice for a stretch of commits with no
     /// read between (`Maint::quiet_look`).

@@ -388,8 +388,12 @@ pub enum ReadAdvice {
     /// read puts them back. Under a memory limit whose page cache
     /// has room standing unused, point reads keep the kernel's default too,
     /// until the room is gone: what is read around one then costs a later
-    /// read no device round trip and pushes nothing out. The compact form's
-    /// files, which only point reads use, are advised by the room alone.
+    /// read no device round trip and pushes nothing out. And under such a
+    /// limit, while the writer commits and nobody reads, whatever the room:
+    /// the kernel then knows the pages the last reads used from those they
+    /// did not, as it gives up some for what the writer brings in. The
+    /// compact form's files, which only point reads use, are advised by
+    /// the room and by such a stretch.
     ///
     /// The store does not have to infer which it is doing -- `read_all` and
     /// `scan` are different calls -- so the phase signal is free and exact.

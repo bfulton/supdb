@@ -621,7 +621,9 @@ pub(super) struct Shared {
     /// the page cache has room standing unused for the files such reads
     /// bring in (`ADVICE_FILL`, `Maint::fill_look`). The mappings are
     /// `MADV_RANDOM` in the first without the second (`advice_maps_random`),
-    /// and but for those a long scan walked (`near`) while neither stands.
+    /// and but for those left the kernel's advice (`Seg::near`): by a long scan
+    /// that walked them, or in a stretch of commits with nobody reading
+    /// (`Maint::quiet_look`).
     /// One word for the whole store rather than one per segment, because
     /// the phase is a property of what the caller is doing and not of
     /// which file answers, and a read in the phase asks one word; and one
