@@ -193,7 +193,12 @@ request by CORS: `Access-Control-Allow-Origin` for the page,
 `authorization` and the `x-amz-*` headers, and
 `Access-Control-Expose-Headers: Content-Range`, without which the page cannot
 read the object's length and the first fetch throws. With `ETag` exposed too,
-a cache sees an object replaced by one of the same length. For a bucket these are
+a cache sees an object replaced by one of the same length, and throws
+`SupdbCacheStale`. Servers that give the same bytes several `ETag`s, as nginx
+does for copies written at several times, need the fetcher's `versions: false`
+(`httpRangeFetcher(url, init, { versions: false })`): the bytes are then held
+to the object's own checksums alone, and one whole object replaced by another
+of its length between two reads is not told as replaced. For a bucket these are
 its CORS rule's `AllowedOrigins`, `AllowedHeaders` and `ExposeHeaders`.
 
 A segment read over ranged HTTP, from a Web Worker:

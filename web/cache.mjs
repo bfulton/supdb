@@ -109,14 +109,14 @@ export function writeWhole(handle, bytes, at) {
 
 /// What a range request for `len` bytes at `off` was answered, as the
 /// fetcher's `{ bytes, total, version }`; `what` names the object in an
-/// error. `version` is the answer's `ETag`, and null where the server sends
-/// none or, of another origin, does not name it in
-/// Access-Control-Expose-Headers. A 416
+/// error. `version` is the answer's `ETag`, a weak one's word aside, and null
+/// where the server sends none, where one of another origin does not name it
+/// in Access-Control-Expose-Headers, and where `versions` is false. A 416
 /// that says the object's length is an answer of no bytes: the object ends
 /// before `off`, and it is the cache that knows whether it should.
-export async function rangeAnswer(res, off, len, what) {
+export async function rangeAnswer(res, off, len, what, versions = true) {
   const range = res.headers.get("content-range");
-  const version = res.headers.get("etag");
+  const version = (versions && res.headers.get("etag")?.replace(/^W\//, "")) || null;
   if (res.status === 416) {
     const end = /^bytes \*\/(\d+)$/.exec(range ?? "");
     if (end) return { bytes: new Uint8Array(0), total: Number(end[1]), version };
@@ -150,12 +150,17 @@ export async function rangeAnswer(res, off, len, what) {
 /// holds the answers that have one to one. A fetch that never settles
 /// holds every later `ensure` of its cache, so a caller that wants a timeout
 /// has it in the fetcher.
-export function httpRangeFetcher(url, init = {}) {
+///
+/// `versions: false` leaves the version out, for an object whose servers
+/// give the same bytes several `ETag`s, as nginx does for copies written at
+/// several times. One replaced by another of its length between two reads is
+/// then met as damage where a checksum fails, and not told as replaced.
+export function httpRangeFetcher(url, init = {}, { versions = true } = {}) {
   return async (off, len) => {
     const headers = new Headers(init.headers);
     headers.set("range", `bytes=${off}-${off + len - 1}`);
     const res = await fetch(url, { ...init, headers });
-    return rangeAnswer(res, off, len, `supdb cache: ${url}`);
+    return rangeAnswer(res, off, len, `supdb cache: ${url}`, versions);
   };
 }
 
@@ -341,7 +346,10 @@ export class CachedBytes {
     if (r.version != null) {
       this.version ??= r.version;
       if (r.version !== this.version) {
-        throw this.drop(`its fetcher now answers for version ${r.version}, not ${this.version}`);
+        throw this.drop(
+          `its fetcher now answers for version ${r.version}, not ${this.version} (servers that ` +
+            `give one object several ETags need a fetcher with versions: false)`,
+        );
       }
     }
     return r;

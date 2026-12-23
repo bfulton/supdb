@@ -4201,10 +4201,11 @@ impl<B: Bytes> SparseBlob<B> {
         // The fence: from the head reserve's copy when the writer left one,
         // checked against the CRC the extension carries; else from the
         // section, verified through its pieces below.
-        let mut fence = crate::bytes::zeroes(flen)?;
+        let mut fence = Vec::new();
         let mut fence_from_section = flen > 0;
         if let Some((o, l, crc)) = ext.and_then(|x| x.fence_copy) {
             if l as usize == flen && flen > 0 {
+                fence = crate::bytes::zeroes(flen)?;
                 src.read_at(o, &mut fence)?;
                 if block::crc32(&fence) != crc {
                     return Err(crate::Error::from(corrupt(
@@ -4213,9 +4214,6 @@ impl<B: Bytes> SparseBlob<B> {
                 }
                 fence_from_section = false;
             }
-        }
-        if fence_from_section {
-            src.read_at(at(sb.key_off, foff)?, &mut fence)?;
         }
         named_row(hdr.crc_off)?;
         let mut crcs = Vec::new();
@@ -4240,25 +4238,19 @@ impl<B: Bytes> SparseBlob<B> {
         // The directory whole, when asked: four bytes a key, and every
         // later lookup plans its records with no dependent read.
         let mut dir_from_section = opts.resident_directory;
-        let dir = if opts.resident_directory {
+        let mut dir = None;
+        if let (true, Some((o, crc))) = (opts.resident_directory, ext.and_then(|x| x.dir_copy)) {
             let mut raw = crate::bytes::zeroes(hdr.nkeys * 4)?;
-            match ext.and_then(|x| x.dir_copy) {
-                Some((o, crc)) => {
-                    src.read_at(o, &mut raw)?;
-                    if block::crc32(&raw) != crc {
-                        return Err(crate::Error::from(corrupt(
-                            "the directory copy in the head reserve does not match its checksum",
-                        )));
-                    }
-                    dir_from_section = false;
-                }
-                None => src.read_at(at(sb.key_off, hdr.dir_off)?, &mut raw)?,
+            src.read_at(o, &mut raw)?;
+            if block::crc32(&raw) != crc {
+                return Err(crate::Error::from(corrupt(
+                    "the directory copy in the head reserve does not match its checksum",
+                )));
             }
-            Some(words_of(&raw)?)
-        } else {
-            None
-        };
-        let sp = SparseBlob {
+            dir = Some(words_of(&raw)?);
+            dir_from_section = false;
+        }
+        let mut sp = SparseBlob {
             blob: Blob {
                 src,
                 generation: hdr.generation,
@@ -4288,59 +4280,83 @@ impl<B: Bytes> SparseBlob<B> {
                 advised_random: std::sync::atomic::AtomicBool::new(false),
             },
         };
-        // What was read out of the section is verified before it is trusted:
-        // the header's piece unless the extension supplied the header, the
-        // fence's pieces unless the copy did, the directory's if resident.
-        if ext.is_none() {
-            sp.verify_span(0, flatindex::HEADER_BYTES)?;
+        // What the section alone holds is taken out of it verified: the
+        // header, which said where everything is and is held to the verified
+        // one, unless the extension supplied it; the fence unless a copy
+        // did; and the directory if it is to be resident and no copy was.
+        let mut room = flatindex::Aligned::zeroed(0)?;
+        if ext.is_none() && sp.checked(0, flatindex::HEADER_BYTES, &mut room)? != hb {
+            return Err(crate::Error::from(corrupt(
+                "the key index header is not the one its checksum covers",
+            )));
         }
+        let mut fence = Vec::new();
         if fence_from_section {
-            sp.verify_span(foff, flen)?;
+            fence = crate::bytes::zeroes(flen)?;
+            fence.copy_from_slice(sp.checked(foff, flen, &mut room)?);
         }
+        let mut dir = None;
         if dir_from_section {
-            sp.verify_span(hdr.dir_off, hdr.nkeys * 4)?;
+            dir = Some(words_of(sp.checked(
+                hdr.dir_off,
+                hdr.nkeys * 4,
+                &mut room,
+            )?)?);
+        }
+        if let Index::Sparse(s) = &mut sp.blob.index {
+            if fence_from_section {
+                s.fence = fence;
+            }
+            if dir_from_section {
+                s.dir = dir;
+            }
         }
         Ok(sp)
     }
 
-    /// Verify the pieces covering `[rel, rel + len)` of the section, each
-    /// whole piece read through the source -- which holds it, because every
-    /// plan is rounded to pieces. A piece the source lends is verified once.
-    /// One it is read for is verified at every walk over it: a source that
-    /// fetches may have let it go since and answer for it again, and not
-    /// with the same bytes.
-    fn verify_span(&self, rel: usize, len: usize) -> Result<()> {
+    /// The section's bytes `[rel, rel + len)`, held to the row: as the source
+    /// lends them, each piece under them verified once, or else out of
+    /// `room`, into which the pieces under them are read whole -- the source
+    /// holds them, because every plan is rounded to pieces -- and verified
+    /// there at every call. A source that fetches need not answer twice with
+    /// the same bytes, so the bytes verified are the ones handed out.
+    fn checked<'a>(
+        &'a self,
+        rel: usize,
+        len: usize,
+        room: &'a mut flatindex::Aligned,
+    ) -> Result<&'a [u8]> {
         let s = self.sp();
-        if s.crcs.is_empty() || len == 0 || rel >= s.hdr.crc_off {
-            return Ok(());
+        let src = &self.blob.src;
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let at = s.off + rel as u64;
+        let lent = src
+            .slice_at(at, len)
+            .filter(|sl| flatindex::placed_as_in_file(sl, at));
+        if s.crcs.is_empty() {
+            return match lent {
+                Some(sl) => Ok(sl),
+                None => {
+                    *room = flatindex::Aligned::zeroed(len)?;
+                    src.read_at(at, room)?;
+                    Ok(room)
+                }
+            };
+        }
+        if rel.checked_add(len).is_none_or(|end| end > s.hdr.crc_off) {
+            return Err(corrupt("the key index names bytes its checksums miss"));
         }
         // Pieces are object pages: piece p of this section is page
         // (first_page + p) intersected with the section's content.
         let piece = 1u64 << s.hdr.piece_shift;
         let first_page = s.off / piece;
         let end = s.off + s.hdr.crc_off as u64;
-        let a = s.off + rel as u64;
-        let b = (a + len as u64).min(end);
-        let p0 = (a / piece - first_page) as usize;
-        let p1 = (b.div_ceil(piece) - first_page) as usize;
-        let mut buf: Vec<u8> = Vec::new();
-        for p in p0..p1 {
-            let start = ((first_page + p as u64) * piece).max(s.off);
-            let stop = ((first_page + p as u64 + 1) * piece).min(end);
-            let n = (stop - start) as usize;
-            let lent = self.blob.src.slice_at(start, n);
-            if lent.is_some()
-                && s.verified[p / 64].load(AtomicOrdering::Relaxed) & (1u64 << (p % 64)) != 0
-            {
-                continue;
-            }
-            let held = match lent {
-                Some(lent) => lent,
-                None => {
-                    crate::bytes::copy_out(&self.blob.src, start, n, &mut buf)?;
-                    &buf
-                }
-            };
+        let p0 = (at / piece - first_page) as usize;
+        let p1 = ((at + len as u64).div_ceil(piece) - first_page) as usize;
+        let start = |p: usize| ((first_page + p as u64) * piece).clamp(s.off, end);
+        let holds = |p: usize, held: &[u8]| -> Result<()> {
             let want = flatindex::piece_crc(&s.crcs, p)
                 .ok_or_else(|| corrupt("the key index checksum row is short"))?;
             if block::crc32(held) != want {
@@ -4348,9 +4364,34 @@ impl<B: Bytes> SparseBlob<B> {
                     "key index checksum mismatch in piece {p}"
                 )));
             }
-            s.verified[p / 64].fetch_or(1u64 << (p % 64), AtomicOrdering::Relaxed);
+            Ok(())
+        };
+        if let Some(sl) = lent {
+            for p in p0..p1 {
+                let (word, bit) = (&s.verified[p / 64], 1u64 << (p % 64));
+                if word.load(AtomicOrdering::Relaxed) & bit != 0 {
+                    continue;
+                }
+                let (from, n) = (start(p), (start(p + 1) - start(p)) as usize);
+                let held = src
+                    .slice_at(from, n)
+                    .ok_or_else(|| short(from, n, src.len()))?;
+                holds(p, held)?;
+                word.fetch_or(bit, AtomicOrdering::Relaxed);
+            }
+            return Ok(sl);
         }
-        Ok(())
+        let from = start(p0);
+        *room = flatindex::Aligned::zeroed((start(p1) - from) as usize)?;
+        src.read_at(from, room)?;
+        for p in p0..p1 {
+            holds(
+                p,
+                &room[(start(p) - from) as usize..(start(p + 1) - from) as usize],
+            )?;
+        }
+        let skip = (at - from) as usize;
+        Ok(&room[skip..skip + len])
     }
 
     fn sp(&self) -> &SparseIndex {
@@ -4440,12 +4481,8 @@ impl<B: Bytes> SparseBlob<B> {
             words.copy_from_slice(&d[r0..r0 + entries]);
             return Ok(words);
         }
-        let mut raw = crate::bytes::zeroes(entries * 4)?;
-        self.verify_span(s.hdr.dir_off + r0 * 4, entries * 4)?;
-        self.blob
-            .src
-            .read_at(s.off + s.hdr.dir_off as u64 + r0 as u64 * 4, &mut raw)?;
-        words_of(&raw)
+        let mut room = flatindex::Aligned::zeroed(0)?;
+        words_of(self.checked(s.hdr.dir_off + r0 * 4, entries * 4, &mut room)?)
     }
 
     /// The record bytes ranks `[r0, r1)` occupy, from their directory
@@ -4512,20 +4549,11 @@ impl<B: Bytes> SparseBlob<B> {
         let (r0, r1) = self.rank_window(lo, hi);
         let d = self.dir_slice(r0, r1)?;
         let (abs, len, base) = self.record_span(r0, r1, &d)?;
-        self.verify_span((abs - self.sp().off) as usize, len)?;
         // The records: lent when the source lends them as the file lays
-        // them out, else copied into bytes aligned by their type, because
-        // extents are borrowed in place (`Sec`). The copy starts at a
-        // record, which the file aligns for its extents.
-        let mut copy: flatindex::Aligned;
-        let buf: &[u8] = match self.blob.src.slice_at(abs, len) {
-            Some(sl) if flatindex::placed_as_in_file(sl, abs) => sl,
-            _ => {
-                copy = flatindex::Aligned::zeroed(len)?;
-                self.blob.src.read_at(abs, &mut copy)?;
-                &copy
-            }
-        };
+        // them out, else in bytes aligned by their type, because extents are
+        // borrowed in place (`Sec`).
+        let mut room = flatindex::Aligned::zeroed(0)?;
+        let buf = self.checked((abs - self.sp().off) as usize, len, &mut room)?;
         let mut out = 0usize;
         let mut prev: Option<&[u8]> = None;
         for r in r0..r1 {

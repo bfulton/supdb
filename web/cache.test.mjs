@@ -1092,7 +1092,9 @@ for (const how of ["short", "offline", "refused", "full"]) {
   ]) {
     for (const [first, then, stale] of [
       ['"a"', '"b"', true],
-      ['"a"', 'W/"a"', true],
+      ['"a"', 'W/"b"', true],
+      ['"a"', 'W/"a"', false],
+      ['W/"a"', '"a"', false],
       ['"a"', '"a"', false],
       ['"a"', undefined, false],
       [undefined, '"b"', false],
@@ -1105,11 +1107,22 @@ for (const how of ["short", "offline", "refused", "full"]) {
       etag = then;
       if (stale) {
         const e = await rejects(c.ensure([[1000, 100]]), "SupdbCacheStale");
-        assert.match(e.message, /version .*b"|version W/, what);
+        assert.match(e.message, /version "b", not "a" \(servers .*versions: false/, what);
         assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
       } else {
         await c.ensure([[1000, 100]]);
       }
+    }
+  }
+  // Two servers of the same bytes, each with a tag of its own.
+  const s3 = { region: "r", bucket: "b", key: "k", accessKeyId: "i", secretAccessKey: "s", versions: false };
+  for (const stored of [httpRangeFetcher("h", {}, { versions: false }), s3RangeFetcher(s3)]) {
+    for (const fetcher of [stored, decryptingFetcher(stored, key, { context: "supdb record v2" })]) {
+      mount(new Storage());
+      etag = '"a"';
+      const c = await CachedBytes.open({ name: "obj", fetcher, budgetBytes: 1024, pageSize: 256 });
+      etag = '"b"';
+      await c.ensure([[1000, 100]]);
     }
   }
   // The fetcher then opens the new object, and says its version.

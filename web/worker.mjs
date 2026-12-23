@@ -55,13 +55,13 @@ function inTurn(f) {
 // as a CryptoKey, which crosses a `postMessage` whole. Every source then
 // reads the object's plaintext, decrypted where it is fetched. `context`, a
 // string or bytes, is the name the writer bound the object to, where it
-// bound one (`encrypt_for`).
-async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, probeBytes, directory, key, context }) {
+// bound one (`encrypt_for`). `versions` is `httpRangeFetcher`'s.
+async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, probeBytes, directory, key, context, versions }) {
   const wasmBytes = await fetchWhole(wasmUrl);
   const k = key == null ? null : key instanceof CryptoKey ? key : await importKey(key);
   const sealed = { context };
   const ranged = () => {
-    const stored = httpRangeFetcher(indexUrl);
+    const stored = httpRangeFetcher(indexUrl, {}, { versions });
     return k ? decryptingFetcher(stored, k, sealed) : stored;
   };
   if (source === "memory") {

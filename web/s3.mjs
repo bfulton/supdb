@@ -52,6 +52,7 @@ function encodePath(segments) {
 ///     sessionToken,          // optional, for STS credentials
 ///     endpoint,              // optional, e.g. a LocalStack or R2 URL;
 ///                            // defaults to virtual-hosted-style AWS
+///     versions,              // optional, false as `httpRangeFetcher`'s is
 ///   })
 ///
 /// The object must be publicly consistent for the life of the cache -- which
@@ -68,6 +69,7 @@ export function s3RangeFetcher({
   secretAccessKey,
   sessionToken,
   endpoint,
+  versions = true,
 }) {
   const base = new URL(endpoint ?? `https://${bucket}.s3.${region}.amazonaws.com`);
   const host = base.host;
@@ -129,6 +131,6 @@ export function s3RangeFetcher({
     if (sessionToken) req.headers["x-amz-security-token"] = sessionToken;
 
     const res = await fetch(url, req);
-    return rangeAnswer(res, off, len, `supdb s3: ${bucket}/${key}`);
+    return rangeAnswer(res, off, len, `supdb s3: ${bucket}/${key}`, versions);
   };
 }

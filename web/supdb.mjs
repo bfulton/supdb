@@ -110,7 +110,9 @@ export class Module {
   failure() {
     const err = new Error(this.lastError());
     err.kind = this.lastErrorKind();
+    // Its own failure's and no later one's.
     const host = this.readError;
+    this.readError = null;
     if (host && err.kind === "Io") {
       err.message += ` (${host})`;
       err.name = host.name;

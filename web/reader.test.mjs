@@ -295,6 +295,7 @@ function forged(change) {
   const full = (f, over) =>
     assert.throws(f, (e) => {
       assert.equal(e.kind, "Io", String(e));
+      assert.deepEqual([e.name, e.cause], ["Error", undefined]);
       const n = Number(/no memory for (\d+) bytes/.exec(e.message)?.[1]);
       assert.ok(n >= over, String(e));
       return true;
@@ -302,6 +303,13 @@ function forged(change) {
   const total = want.reduce((n, v) => n + v.length / 2, 0);
   assert.ok(total > 2 * least);
   const cached = await openCached(wasm, lastPlanOnly(segment));
+  // A read of a key that is not resident, before the module is full: what
+  // failed it is no word on the failures after it, which a caller that
+  // ensures and reads again would go round on.
+  assert.throws(
+    () => cached.lookup(LONG),
+    (e) => e.name === "SupdbCacheMiss",
+  );
   await cached.ensure([LONG]);
   const sparse = await openSparse(wasm, lastPlanOnly(segment));
   await sparse.ensureDict("", null);

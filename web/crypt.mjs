@@ -231,7 +231,10 @@ export function decryptingFetcher(fetcher, key, { context } = {}) {
       const other = r.version != null && o.version != null && r.version !== o.version;
       if (r.total !== h.storedLen || other) {
         opened = null;
-        const now = other ? `version ${r.version}, not ${o.version}` : `one of ${r.total}`;
+        const now = other
+          ? `version ${r.version}, not ${o.version} (servers that give one object several ETags ` +
+            `need a fetcher with versions: false)`
+          : `one of ${r.total}`;
         const e = new Error(
           `supdb: an encrypted object of ${h.storedLen} stored bytes now answers as ${now}`,
         );
