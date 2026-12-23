@@ -12305,6 +12305,74 @@ fn what_a_sync_promised_of_a_held_log_is_not_lost_when_the_newest_slot_is_damage
     }
 }
 
+/// What a handle wrote into a shared table is in no log, and is durable by
+/// the `flush` or the `sync` that seals it alone: with the slot that seal
+/// wrote damaged, the open holds every key or refuses, with every file as
+/// found, over a store of nothing else and over a load.
+#[test]
+fn what_a_handle_wrote_is_not_lost_when_the_newest_slot_is_damaged() {
+    for (tag, loaded, sync) in [
+        ("handle-flush-new", false, false),
+        ("handle-flush", true, false),
+        ("handle-sync-new", false, true),
+        ("handle-sync", true, true),
+    ] {
+        let d = scratch(&format!("oo-{tag}"));
+        let c = scratch(&format!("oo-{tag}-kill"));
+        let opts = Options {
+            sync: SyncPolicy::Explicit,
+            direct_ingest: false,
+            held_frames: false,
+            shared_writers: true,
+            scan_block_cache: false,
+            upkeep: supdb::Upkeep::Inline,
+            promote: false,
+            flush_schedules: false,
+            ..common::files(base())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut model = BTreeMap::new();
+        if loaded {
+            for i in 0..500u32 {
+                db.put(key(i).as_bytes(), b"load");
+                model.insert(key(i).into_bytes(), vec![b"load".to_vec()]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        let h = db.reader().unwrap();
+        for i in (0..500u32).step_by(3) {
+            assert!(h.put(key(i).as_bytes(), b"handle").unwrap(), "{tag}: room");
+            model.insert(key(i).into_bytes(), vec![b"handle".to_vec()]);
+        }
+        if sync {
+            db.sync().unwrap();
+        } else {
+            db.flush().unwrap();
+        }
+        drop(h);
+        copy_live(&db, &d, &c);
+        drop(db);
+        let whole = scratch(&format!("oo-{tag}-whole"));
+        copy_closed(&c, &whole);
+        let db = Db::open(&whole, opts.clone()).unwrap();
+        oo_holds(&db, &model, tag);
+        drop(db);
+        oo_damage(&oo_by_age(&c)[0]);
+        let found = files_of(&c);
+        match Db::open(&c, opts) {
+            Ok(db) => oo_holds(&db, &model, tag),
+            Err(e) => {
+                eprintln!("{tag}: {e}");
+                assert!(files_of(&c) == found, "{tag}: a refusal leaves the files");
+            }
+        }
+        for d in [&d, &c, &whole] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
 /// A fall back whose log has a gap where the newer slot covered it is
 /// refused before the open removes the segment that fills the gap, under
 /// the policies that sync nothing at an open too: the first log file

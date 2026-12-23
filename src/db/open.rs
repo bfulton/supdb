@@ -2095,9 +2095,10 @@ impl Db {
             )?;
         }
         // The open has decided the store is what it reads: a marker of
-        // v0.1.0's layout is written anew as of this one's, before anything
-        // is removed and before the store writes a file of this layout's
-        // that the old marker would leave a build of that release to read.
+        // v0.1.0's layout is written anew as of this one's, before a log
+        // file is cut, removed or written. A slot of
+        // this layout may be written before it, which a build of that
+        // release passes over or refuses.
         if let Some(v) = vault::under(dir) {
             v.finish_open()?;
         }

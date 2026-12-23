@@ -188,6 +188,8 @@ directory made without the key does, each held by the test named
   slot, as after a torn write, and opens as the state it names, or is
   refused where the log no longer reaches back to it
   (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
+  in the byte that says the slot's version it may read as a newer
+  release's store, and the `open` is refused for that;
 - a byte changed in a log record: the `open` is refused where a page's
   header names the commit, and otherwise -- the last commit synced -- the
   log ends before that record, as at a torn write, and the store opens as

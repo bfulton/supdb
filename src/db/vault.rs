@@ -2887,7 +2887,7 @@ impl Vault {
 
     /// The marker of this layout owed a store of v0.1.0's written, once the
     /// open has decided the store is what it reads and before it writes
-    /// anything of this layout's (`Db::open`). From then on a build of
+    /// a log file or a segment of this layout's (`Db::open`). From then on a build of
     /// v0.1.0 refuses the store by the marker's version.
     ///
     /// Written only over the marker the open read, under the exclusion the
