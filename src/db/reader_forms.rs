@@ -1302,7 +1302,7 @@ impl Reader {
     #[inline(never)]
     pub(super) fn sweep_at_leave(&self) {
         let sh = &self.shared;
-        let waiting = sh.retired_snaps.len() + sh.retired_forms.len() + sh.retired_z.len();
+        let waiting = sh.fit_waiting();
         if waiting == 0 {
             // The count a later sweep compares with is of this list, not
             // of one that has emptied since.
@@ -1317,10 +1317,8 @@ impl Reader {
             return;
         }
         self.sweep_retired_forms();
-        sh.fit_swept.store(
-            sh.retired_snaps.len() + sh.retired_forms.len(),
-            AtomicOrdering::Relaxed,
-        );
+        sh.fit_swept
+            .store(sh.fit_waiting(), AtomicOrdering::Relaxed);
         sh.fit_skips.store(0, AtomicOrdering::Relaxed);
     }
 
@@ -3597,6 +3595,11 @@ impl Reader {
         let mut pending = std::mem::take(&mut *self.fs().pending.borrow_mut());
         if pending.is_empty() {
             return Ok(());
+        }
+        // The writes off the log and in no form yet.
+        #[cfg(test)]
+        if self.understudy {
+            self.shared.panics_here(PANIC_SETTLE);
         }
         // Grouped by key with the write that created it first: that one
         // files the key into its block's list and the rest are skipped as

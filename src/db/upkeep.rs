@@ -742,6 +742,10 @@ mod pace_runs_tests {
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
 pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
 
+/// What a thread of the store's that panicked unwound with, kept by
+/// whoever joins it until everything else is joined.
+pub(super) type ThreadPanic = Box<dyn std::any::Any + Send>;
+
 impl Lend {
     /// `fs` handed over, to be brought to `to`.
     pub(super) fn lend(&self, fs: FormsState, to: UpkeepTo) {
@@ -808,7 +812,7 @@ impl Lend {
         (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
     }
 
-    pub(super) fn take_panic(&self) -> Option<Box<dyn std::any::Any + Send>> {
+    pub(super) fn take_panic(&self) -> Option<ThreadPanic> {
         let p = self
             .panic
             .swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
@@ -817,8 +821,10 @@ impl Lend {
     }
 
     /// The upkeep back from the thread, after the pass in flight if one
-    /// is. Called only while it is lent.
-    pub(super) fn take_back(&self) -> FormsState {
+    /// is, with the panic of a pass that unwound, whose upkeep is as the
+    /// pass left it (`Reader::upkeep_unwound`). Called only while it is
+    /// lent.
+    pub(super) fn take_back(&self) -> (FormsState, Option<ThreadPanic>) {
         self.takes.fetch_add(1, AtomicOrdering::Relaxed);
         let mut waited: Option<std::time::Instant> = None;
         loop {
@@ -844,9 +850,6 @@ impl Lend {
                 {
                     continue;
                 }
-                if let Some(p) = self.take_panic() {
-                    std::panic::resume_unwind(p);
-                }
                 drop(self.take_waiter());
                 // SAFETY: the word is clear, so the cell is the writer's.
                 let fs = unsafe { (*self.cell.get()).take() }.expect("the writer's upkeep is lent");
@@ -855,7 +858,7 @@ impl Lend {
                     self.wait_ns
                         .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
                 }
-                return fs;
+                return (fs, self.take_panic());
             }
             // A pass in flight: the thread begins nothing after it, and
             // wakes whoever waits when it puts the upkeep back. The waiter
@@ -1182,9 +1185,15 @@ impl Reader {
                     }
                     lend.put_back(Some(fs), done.err(), None)
                 }
-                // The upkeep is whatever the pass left in the cell; the
-                // writer raises the panic before it could use it.
-                Err(p) => lend.put_back(self.lend_fs(), None, Some(p)),
+                // The upkeep is whatever the pass left in the cell, which
+                // the writer drops before it raises the panic
+                // (`Reader::upkeep_unwound`), and the thread's last: a pass
+                // after it would file into what this one left half done. The
+                // commits after file their own (`hand_over_upkeep`).
+                Err(p) => {
+                    lend.put_back(self.lend_fs(), None, Some(p));
+                    return;
+                }
             }
             idle = UPKEEP_POLL_MIN;
         }
@@ -1204,6 +1213,8 @@ impl Reader {
         // landing retires from here on is this pass's to hold.
         std::mem::forget(self.entered());
         let op = Op(self);
+        #[cfg(test)]
+        self.shared.panics_here(PANIC_PASS);
         self.fs()
             .pass_landed
             .set(self.shared.tables_landed.load(AtomicOrdering::Acquire));
@@ -1821,8 +1832,15 @@ impl Db {
         }
     }
 
-    pub(super) fn stop_upkeep(&mut self) {
-        self.take_back_upkeep();
+    /// The upkeep home and its thread stopped and joined, for the store's
+    /// drop: a pass's panic is answered and not raised, since what the
+    /// drop has yet to join would run on past it.
+    pub(super) fn stop_upkeep(&mut self) -> Option<ThreadPanic> {
+        let unwound = if self.fs_home() {
+            None
+        } else {
+            self.bring_fs_home()
+        };
         if let Some(mut u) = self.upkeeper.take() {
             u.stop.store(UPKEEP_STOP, AtomicOrdering::SeqCst);
             self.shared.upkeep.wake();
@@ -1830,6 +1848,7 @@ impl Db {
                 let _ = h.join();
             }
         }
+        unwound
     }
 
     /// What the store has counted of its own work, the writer's handle's

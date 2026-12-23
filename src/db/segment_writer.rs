@@ -527,6 +527,45 @@ impl AlignedWriter {
                 self.helper_done = true;
                 return Ok(());
             };
+            let section = if self.helper_hashes {
+                self.section
+            } else {
+                None
+            };
+            let (flushes, hashed) = (self.flushes.clone(), self.hashed.clone());
+            // A test's seams choose the thread's body, so a writer with none
+            // spawns the thread it always did.
+            let spawned = if self.fail_helper.is_some() || self.helper_fault.is_some() {
+                WriterHelper::spawn::<true>(
+                    desc,
+                    self.ahead,
+                    self.synced,
+                    section,
+                    flushes,
+                    hashed,
+                    Some(HelperSeams {
+                        fail: self.fail_helper.clone(),
+                        fault: self.helper_fault.clone(),
+                    }),
+                )
+            } else {
+                WriterHelper::spawn::<false>(
+                    desc,
+                    self.ahead,
+                    self.synced,
+                    section,
+                    flushes,
+                    hashed,
+                    None,
+                )
+            };
+            // Nor where the system refuses the thread, the writer's own row
+            // still its own to hash.
+            let Ok(helper) = spawned else {
+                self.helper_done = true;
+                return Ok(());
+            };
+            self.helper = Some(helper);
             let hands_over = self.helper_hashes && self.own_on;
             let own = if hands_over {
                 self.own_row_so_far()
@@ -536,40 +575,6 @@ impl AlignedWriter {
             if self.helper_hashes {
                 self.own_on = false;
             }
-            let section = if self.helper_hashes {
-                self.section
-            } else {
-                None
-            };
-            let (flushes, hashed) = (self.flushes.clone(), self.hashed.clone());
-            // A test's seams choose the thread's body, so a writer with none
-            // spawns the thread it always did.
-            self.helper = Some(
-                if self.fail_helper.is_some() || self.helper_fault.is_some() {
-                    WriterHelper::spawn::<true>(
-                        desc,
-                        self.ahead,
-                        self.synced,
-                        section,
-                        flushes,
-                        hashed,
-                        Some(HelperSeams {
-                            fail: self.fail_helper.clone(),
-                            fault: self.helper_fault.clone(),
-                        }),
-                    )
-                } else {
-                    WriterHelper::spawn::<false>(
-                        desc,
-                        self.ahead,
-                        self.synced,
-                        section,
-                        flushes,
-                        hashed,
-                        None,
-                    )
-                }?,
-            );
             // The pieces the writer hashed before the helper ran are the
             // helper's row's prefix, and the helper hashes on from there.
             if let Some(own) = own {
@@ -1080,20 +1085,24 @@ impl WriterHelper {
             shared.set_section(at);
         }
         let s = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("supdb-helper".into())
-            .spawn(move || {
-                if SEAMED {
-                    if let Some(m) = &seams {
-                        m.start(&s);
-                    }
+        let mut builder = std::thread::Builder::new().name("supdb-helper".into());
+        if SEAMED {
+            if let Some(f) = seams.as_ref().and_then(|m| m.fault.as_ref()) {
+                builder = f.thread(builder);
+            }
+        }
+        let thread = builder.spawn(move || {
+            if SEAMED {
+                if let Some(m) = &seams {
+                    m.start(&s);
                 }
-                // Covered, not counted: its writer's finish joins it, and
-                // its writer is on a seal's or a merge's thread, which a
-                // crash waits for.
-                let _covered = vault::counted("joined by its writer's finish, on a counted thread");
-                WriterHelper::run(&s, &dup, ahead, seams.as_ref())
-            })?;
+            }
+            // Covered, not counted: its writer's finish joins it, and
+            // its writer is on a seal's or a merge's thread, which a
+            // crash waits for.
+            let _covered = vault::counted("joined by its writer's finish, on a counted thread");
+            WriterHelper::run(&s, &dup, ahead, seams.as_ref())
+        })?;
         Ok(WriterHelper {
             shared,
             thread: Some(thread),
@@ -4235,6 +4244,7 @@ pub struct HelperFault {
     pub(super) in_window: std::sync::atomic::AtomicBool,
     pub(super) refuse: std::sync::atomic::AtomicBool,
     pub(super) refused: AtomicU64,
+    pub(super) refuse_thread: std::sync::atomic::AtomicBool,
     pub(super) failed: AtomicU64,
     pub(super) after_stop: std::sync::atomic::AtomicBool,
     /// A duplicate of the description the error was reported to, the
@@ -4254,6 +4264,9 @@ impl HelperFault {
         match *self {}
     }
     pub(super) fn refuses(&self) -> bool {
+        match *self {}
+    }
+    pub(super) fn thread(&self, _: std::thread::Builder) -> std::thread::Builder {
         match *self {}
     }
     pub(super) fn helper_sync(&self, _: &vault::File) -> std::io::Result<()> {
@@ -4277,6 +4290,20 @@ impl HelperFault {
     /// failure is met whatever the thread's timing.
     pub fn arm(&self, on: bool) {
         self.armed.store(on, AtomicOrdering::Release);
+    }
+
+    /// The helper's thread is refused by the system while `on`, as one past
+    /// a limit on threads is: it asks for a stack no address space holds.
+    pub fn refuse_thread(&self, on: bool) {
+        self.refuse_thread.store(on, AtomicOrdering::Release);
+    }
+
+    pub(super) fn thread(&self, builder: std::thread::Builder) -> std::thread::Builder {
+        if self.refuse_thread.load(AtomicOrdering::Acquire) {
+            self.refused.fetch_add(1, AtomicOrdering::AcqRel);
+            return builder.stack_size(1 << 50);
+        }
+        builder
     }
 
     /// The helper waits, after its failed fdatasync returns and before it
