@@ -168,12 +168,13 @@ def strip_generics(s):
 
 
 def parts():
-    """The files `src/db.rs` hands all of back (`pub use part::*;`): a
-    function is the engine's, `supdb::db::f`, whichever of them it is in, so
-    that one moved between files is one function on both sides."""
+    """The files `src/db.rs` takes all of into itself (`use part::*;`, at any
+    visibility): a function is the engine's, `supdb::db::f`, whichever of
+    them it is in, so that one moved between files is one function on both
+    sides."""
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "..", "src", "db.rs")) as f:
-        return re.findall(r"^pub use (\w+)::\*;$", f.read(), re.M)
+        return re.findall(r"^(?:pub(?:\(\w+\))? )?use (\w+)::\*;$", f.read(), re.M)
 
 
 PART = re.compile(r"\bdb::(?:" + "|".join(parts()) + r")::")

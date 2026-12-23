@@ -207,6 +207,19 @@ printf '%s\n' 'supdb::db::Reader::read_all' 'supdb::db::copy_out' >"$hot"
     fail "A: a gain in a function moved into a part of the engine was not red"
 [ "$(diffs a39 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::zfile::copy_out' "$R/fx/a39.out" ||
     fail "A: a function of a module that is no part was read as the engine's own"
+# A part is one whatever visibility `src/db.rs` takes it in at: the crate's
+# (`segment`) and its own (`wal`) as the public one above.
+for t in 'pub(crate) use segment::*;' 'use wal::*;'; do
+    grep -qxF "$t" "$ROOT/src/db.rs" || fail "A: src/db.rs has no line \`$t\` for this step to read"
+done
+printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
+{ row 4,000,000 '<supdb::db::Reader>::read_all'; row 3,800,000 '<supdb::db::Seg>::word'
+  row 700,000 '<supdb::db::Wal>::put_out'; } >"$R/fx/base"
+{ row 4,000,000 '<supdb::db::handle::Reader>::read_all' src/db/reader_get.rs
+  row 3,800,000 '<supdb::db::segment::Seg>::word' src/db/segment.rs
+  row 700,000 '<supdb::db::wal::Wal>::put_out' src/db/wal.rs; } >"$R/fx/a40"
+[ "$(diffs a40 toggle "$OWN")" = 0 ] && grep -q '^  0 functions moved' "$R/fx/a40.out" ||
+    fail "A: a function moved into a part src/db.rs takes in privately was not the function it was: $(cat "$R/fx/a40.out")"
 # A line ending in `::` takes in its module, and a `!` line takes a
 # function back out of it.
 printf '%s\n' 'supdb::db::zfile::' '!supdb::db::zfile::read_budget' >"$hot"
