@@ -177,13 +177,12 @@ impl Db {
     /// which a C library answers in a child as it likes; and their memory
     /// goes back through locks another thread may have held at the fork, as
     /// the shared state's would, which the segment work holds a share of.
-    /// The trim of a store that closes is not made, whose look takes one of
-    /// those locks (`TrimAtClose`).
+    /// The trim of a store that closes, whose look takes one of those locks,
+    /// finds nothing counted for it here (`TrimAtClose::own`).
     #[cold]
     #[inline(never)]
     pub(super) fn drop_in_child(&mut self) {
         self.wal.stray = true;
-        self._trim_at_close.0 = 0;
         std::mem::forget(self.direct.take());
         #[cfg(feature = "cipher")]
         std::mem::forget(self.vault.take());

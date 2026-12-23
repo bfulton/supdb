@@ -4526,6 +4526,7 @@ impl Maint {
         // Taken before the look, so that a handle that goes meanwhile is
         // counted toward the next.
         let left = self.shared.handles_freed.swap(0, AtomicOrdering::SeqCst);
+        self.shared.own_bytes(left);
         let Some(anon) = heap::resident_anon() else {
             return;
         };

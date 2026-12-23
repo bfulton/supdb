@@ -1416,6 +1416,18 @@ fn a_sweep_under_a_snapshot_alone_fences_before_it_frees() {
     );
 }
 
+/// A cursor over the whole store whose handle's pin has no end: made inside
+/// a scan of the handle's and kept past it (`Reader::cursor_ends`).
+fn endless(r: &Reader) -> Cursor<'_> {
+    let mut made = None;
+    let mut f = |_: &[u8], _: &[u8]| {
+        made.get_or_insert_with(|| r.cursor(b"", usize::MAX));
+    };
+    r.scan(b"", 1, &mut f).unwrap();
+    assert_eq!(r.upto.get(), u64::MAX, "premise: no end");
+    made.unwrap()
+}
+
 /// A cursor made inside a scan of its handle's and kept past it, whose pin
 /// has no end (`Reader::cursor_ends`), stands beside commits and scans that would publish every block anew each time:
 /// the replaced forms it holds keep a quarter of the cache's budget and
@@ -1443,13 +1455,7 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
         let _op = db.op();
         db.state().forms_bytes.load(AtomicOrdering::Relaxed)
     };
-    let mut made = None;
-    let mut f = |_: &[u8], _: &[u8]| {
-        made.get_or_insert_with(|| r.cursor(b"", usize::MAX));
-    };
-    r.scan(b"", 1, &mut f).unwrap();
-    let mut c = made.unwrap();
-    assert_eq!(r.upto.get(), u64::MAX, "premise: no end");
+    let mut c = endless(&r);
     assert!(c.next_value().unwrap().is_some());
     let (mut most, mut stood) = (0, standing(&db));
     for round in 2..12u8 {
@@ -1513,6 +1519,119 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
     drop(last);
     sees(&o, 11);
     drop((r, o, s));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bytes of forms allocated, each once: the writer's table's, the
+/// state's and the replaced ones that wait.
+fn forms_allocated(db: &Db) -> usize {
+    db.memory_census()
+        .iter()
+        .filter(|(k, _)| {
+            k.ends_with("_len")
+                && ["tab_", "tabshared_", "pub_", "retf_"]
+                    .iter()
+                    .any(|pre| k.starts_with(pre))
+        })
+        .map(|(_, v)| *v as usize)
+        .sum()
+}
+
+/// Under a cursor at rest whose pin has no end a pass that files writes to every block copies
+/// no more of the forms the pin holds than a share of the cache's budget:
+/// past it a block is walked from its sources, by the writer and by every
+/// handle, until the pin goes.
+#[test]
+fn a_pass_beside_a_standing_cursor_copies_a_share_of_the_forms() {
+    let budget = 800 << 10;
+    copies_a_share(
+        "snapshot-ends-pass",
+        budget,
+        Options {
+            scan_cache_bytes: budget,
+            ..inline()
+        },
+    );
+}
+
+/// The share is of the store's own budget as it opened, and not of what
+/// that has grown to since from room that may have gone
+/// (`Reader::grow_auto_budget`).
+#[test]
+fn a_grown_budget_lets_a_standing_cursor_hold_no_more() {
+    let budget = 400 << 10;
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_budget(64 << 20);
+    copies_a_share(
+        "snapshot-ends-grown",
+        budget,
+        Options {
+            scan_cache_auto_bytes: budget,
+            scan_cache_auto_room: true,
+            zpages_inject: Some(inject),
+            ..inline()
+        },
+    );
+}
+
+fn copies_a_share(name: &str, budget: usize, opts: Options) {
+    let (dir, mut db) = published(name, opts);
+    let sh = db.shared.clone();
+    let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
+    // The forms copies of what the table holds, and published.
+    let filed = |db: &mut Db, round: u8| {
+        fill(db, round);
+        sees(db, round);
+        db.put(&5u32.to_be_bytes(), &[round; 100]);
+        db.commit().unwrap();
+        let _op = db.op();
+        db.state().forms_bytes.load(AtomicOrdering::Relaxed)
+    };
+    // With no pin in the way every form is copied and published again.
+    filed(&mut db, 1);
+    let stood = filed(&mut db, 2);
+    assert_eq!(filed(&mut db, 2), stood);
+    let before = forms_allocated(&db);
+    assert!(
+        before > budget / 2 && stood == before,
+        "premise: {before} bytes of forms, {stood} published"
+    );
+    let grown = budget < before;
+    assert_eq!(
+        db.stats().reader.cache_growths > 0,
+        grown,
+        "premise: the budget grew"
+    );
+    let mut c = endless(&r);
+    assert!(c.next_value().unwrap().is_some());
+    let mut most = 0;
+    for round in 3..9 {
+        filed(&mut db, round);
+        most = most.max(forms_allocated(&db));
+        sees(&db, round);
+        most = most.max(forms_allocated(&db));
+        sees(&o, round);
+    }
+    // A copy may pass the share by its own block.
+    assert!(
+        most <= before + budget / 4 + (32 << 10),
+        "{before} bytes of forms before the cursor and {most} beside it"
+    );
+    let mut n = 1;
+    while let Some((_, v)) = c.next_value().unwrap() {
+        assert_eq!(v, [2; 100]);
+        n += 1;
+    }
+    assert_eq!(n, 4000);
+    drop(c);
+    assert_eq!(waits(&sh), [0; 5]);
+    // With the pin gone the writes are filed and published as before it.
+    filed(&mut db, 9);
+    assert_eq!(filed(&mut db, 10), stood, "published again");
+    assert_eq!(forms_allocated(&db), before, "filed again");
+    sees(&o, 10);
+    drop((r, o));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

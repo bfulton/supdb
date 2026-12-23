@@ -1622,6 +1622,11 @@ impl Reader {
         put(&mut out, "pub_n", pub_n);
         put(&mut out, "pub_shared_n", pub_shared);
         put(&mut out, "retf_n", retf_n);
+        put(
+            &mut out,
+            "forms_over",
+            self.shared.forms_over.load(AtomicOrdering::Relaxed) as u64,
+        );
         put(&mut out, "retf_shared_n", retf_shared);
         put(&mut out, "rets_n", rets_n);
         let mut cap_total = tab.cap_total()

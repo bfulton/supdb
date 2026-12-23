@@ -1,4 +1,4 @@
-use super::{Resident, Trim, TrimFor, TRIM_LOOK_AGAIN};
+use super::*;
 
 /// A process the tests free, trim and take again by hand: the bytes the
 /// allocator has in use, and the pages resident beyond them, which a trim
@@ -277,4 +277,43 @@ fn a_look_is_worth_it_only_where_something_moved() {
     t.rest = 400;
     assert!(!worth(&t, 1030, 500, TrimFor::Stride, now));
     assert!(worth(&t, 1030, 500, TrimFor::Quiet, now));
+}
+
+/// A store's own count for its close (`Shared::own_bytes`) is the most it
+/// held since its last trim, what its handles freed among it.
+#[test]
+fn a_stores_own_bytes_are_the_most_since_its_last_trim() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("supdb-next-own-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::create(
+        &dir,
+        Options {
+            upkeep: Upkeep::Inline,
+            publish_in_background: false,
+            // No look but the test's.
+            forms_trim_bytes: 0,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let sh = db.shared.clone();
+    sh.retired_forms
+        .bytes
+        .fetch_add(300, AtomicOrdering::Relaxed);
+    assert_eq!(sh.own_bytes(200), 500);
+    sh.retired_forms
+        .bytes
+        .fetch_sub(200, AtomicOrdering::Relaxed);
+    assert_eq!(sh.own_bytes(0), 500, "the most, with 100 held now");
+    trim_free_memory(&sh, 1, TrimFor::Quiet);
+    assert_eq!(sh.trims.load(AtomicOrdering::Relaxed), 1, "premise");
+    assert_eq!(sh.own_bytes(0), 100, "after a trim");
+    sh.retired_forms
+        .bytes
+        .fetch_sub(100, AtomicOrdering::Relaxed);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
