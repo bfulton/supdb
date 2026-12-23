@@ -313,11 +313,10 @@ fn a_standing_cursors_pin_ends_until_the_last_cursor_goes() {
                 assert_eq!((r.upto.get(), slot(&r)), (end, end), "{what}, {gone} gone");
                 sees(&r, round);
                 let mut c = stand[i].take().unwrap();
-                while read_out {
-                    let Some((_, v)) = c.next_value().unwrap() else {
-                        break;
-                    };
-                    assert_eq!(v[0], round, "{what}");
+                if read_out {
+                    while let Some((_, v)) = c.next_value().unwrap() {
+                        assert_eq!(v[0], round, "{what}");
+                    }
                 }
             }
             assert_eq!((r.upto.get(), slot(&r)), (u64::MAX, u64::MAX), "{what}");

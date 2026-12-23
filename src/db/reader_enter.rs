@@ -3,6 +3,19 @@
 
 use super::*;
 
+/// One of the cursors whose handle's pin has an end counted out, `left`
+/// still standing (`Reader::cursor_gone`): whether the pin has no end from
+/// here, so that what a publish replaces in place in the state it holds may
+/// be followed under it. The last one's going takes the end out of the slot
+/// first; one before it leaves the end to those that stand.
+pub(super) fn cursor_end_gone(rd: &Readers, s: &Slot, left: u32) -> bool {
+    if left > 0 {
+        return false;
+    }
+    rd.reopen_at(s);
+    true
+}
+
 impl Reader {
     /// Whether this handle still ends its reads through the checks of the
     /// pieces its store's open left to its reads (`ATTN_LAZY`); false once
@@ -1300,9 +1313,9 @@ impl Reader {
     pub(super) fn cursor_gone(&self) {
         let left = self.cursors.get() - 1;
         self.cursors.set(left);
-        if left == 0 && self.cursor_upto.replace(false) {
+        if self.cursor_upto.get() && cursor_end_gone(&self.shared.readers, self.own(), left) {
+            self.cursor_upto.set(false);
             self.upto.set(u64::MAX);
-            self.shared.readers.reopen_at(self.own());
         }
     }
 

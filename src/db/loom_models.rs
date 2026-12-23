@@ -24,11 +24,11 @@
 //! memory.
 
 use super::{
-    asleep_seen, close_to_writes, look_lives, look_stands, move_and_sweep, publish_over,
-    put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin,
-    seq_kept, seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists,
-    take_waiting, write_begins, write_is_out, write_nests, write_reads_closed, CommitMarks,
-    QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
+    asleep_seen, close_to_writes, cursor_end_gone, look_lives, look_stands, move_and_sweep,
+    publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in,
+    seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, stop_over,
+    sweep_quiet_lists, take_waiting, write_begins, write_is_out, write_nests, write_reads_closed,
+    CommitMarks, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -267,6 +267,25 @@ impl World {
         read(taken);
     }
 
+    /// Two cursors dropped inside a read of their handle's that goes on
+    /// (`Reader::cursor_gone`), and that read's looks, one after each, at a
+    /// word replaced in place in the state all three hold: under a pin of
+    /// the slot `look` while the handle's own has its end, and under the
+    /// handle's own from there. Then the read's end.
+    fn cursors_gone(&self, slot: usize, look: usize) {
+        let (rd, s) = (&self.readers, &self.readers.slots[slot]);
+        rd.pin(slot);
+        rd.close_at(s);
+        for left in [1, 0] {
+            if cursor_end_gone(rd, s, left) {
+                read(self.state.load(Acquire));
+            } else {
+                self.handle_read(look);
+            }
+        }
+        rd.unpin(slot);
+    }
+
     fn release(&self, slot: usize) {
         self.snapshots[slot].store(false, SeqCst);
         let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
@@ -455,6 +474,25 @@ fn a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load() {
         reader.join().unwrap();
         w.settled(1);
         w.release(rs);
+    });
+}
+
+/// A form replaced beside two cursors of one handle that go inside its
+/// read: each look of the read's at the form's word holds what it loads,
+/// under a pin of its own while either cursor stands and under the handle's
+/// once both are gone.
+#[test]
+fn a_look_past_a_cursors_going_holds_what_it_loads() {
+    model(3, || {
+        let w = World::new(3);
+        let (cursors, look, writer) = (w.claim(), w.claim(), w.claim());
+        let w2 = w.clone();
+        let t = loom::thread::spawn(move || w2.cursors_gone(cursors, look));
+        w.publish_form(writer);
+        w.quiet();
+        t.join().unwrap();
+        w.quiet();
+        w.settled(1);
     });
 }
 

@@ -44,6 +44,11 @@
 #   a look's pin      its store a release (`Readers::pin_at`): the quiet
 #                     sweep reads past a snapshot's look, whose end sweeps
 #                     nothing, and sleeps on what it holds;
+#   a cursor's going  the end said gone with the first of two cursors, and
+#                     with the last but not taken out of the slot
+#                     (`cursor_end_gone`): a look under the handle's own
+#                     pin at a word replaced past its end reads what the
+#                     sweep, which found the end, freed;
 #   a stripe's hold   the reader's second reading of the lock gone
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
@@ -166,6 +171,7 @@ db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_end_is_gone_before_the_next_ones_pin
 db::loom_models::a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load
+db::loom_models::a_look_past_a_cursors_going_holds_what_it_loads
 db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
@@ -372,6 +378,31 @@ red look-pin src/db.rs db::loom_models::a_snapshots_looks_at_what_is_replaced_in
         loop {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
             s.epoch.store(e, AtomicOrdering::Release);
+EOF
+
+red cursor-first src/db.rs db::loom_models::a_look_past_a_cursors_going_holds_what_it_loads \
+  "Causality violation" <<'EOF'
+    if left > 0 {
+        return false;
+    }
+    rd.reopen_at(s);
+    true
+=>
+    if left == 0 {
+        rd.reopen_at(s);
+    }
+    true
+EOF
+
+red cursor-last src/db.rs db::loom_models::a_look_past_a_cursors_going_holds_what_it_loads \
+  "Causality violation" <<'EOF'
+    rd.reopen_at(s);
+    true
+}
+=>
+    let _ = (rd, s);
+    true
+}
 EOF
 
 red relook src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \
