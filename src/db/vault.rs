@@ -9645,7 +9645,10 @@ pub(crate) mod tests {
             let p = path.clone();
             std::thread::Builder::new()
                 .name(name.into())
-                .spawn(move || body(&p))
+                .spawn(move || {
+                    crate::db::panics::ask();
+                    body(&p)
+                })
                 .unwrap()
                 .join()
                 .map_err(|e| {
