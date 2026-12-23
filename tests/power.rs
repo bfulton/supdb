@@ -1794,6 +1794,47 @@ fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
     }
 }
 
+/// The layer's own litmus: a call that changes names and is failed is not
+/// made, whichever of its steps the fault is for, and answers the errno.
+#[test]
+fn a_faulted_link_or_rename_makes_no_name() {
+    let d = scratch("litmus-names");
+    std::fs::create_dir_all(&d).unwrap();
+    let s = cutfs::watch(&[&d]);
+    let (a, b) = (d.join("a"), d.join("b"));
+    std::fs::write(&a, b"a").unwrap();
+    // A link is a step of its new name, and a rename one of each of its two.
+    for (what, path) in [
+        ("link", "b"),
+        ("rename", "a"),
+        ("rename", "b"),
+        ("unlink", "a"),
+    ] {
+        let mut armed = true;
+        s.fault(Box::new(move |w, p| {
+            if armed && w.contains(what) && named(p, path) {
+                armed = false;
+                return Some(libc::EMLINK);
+            }
+            None
+        }));
+        let before = s.faults();
+        let call = || match what {
+            "link" => std::fs::hard_link(&a, &b),
+            "rename" => std::fs::rename(&a, &b),
+            _ => std::fs::remove_file(&a),
+        };
+        let e = call().expect_err(what);
+        assert_eq!(s.faults(), before + 1, "premise: {what} of {path} failed");
+        assert_eq!(e.raw_os_error(), Some(libc::EMLINK), "{what}: {e}");
+        assert!(a.exists() && !b.exists(), "{what} of {path} was made");
+    }
+    std::fs::hard_link(&a, &b).unwrap();
+    assert!(b.exists(), "the call after it is made");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The layer's own litmus: a sync of one description beside a failed sync
 /// of another description of the same file is before the failure on both
 /// counts or after it on both. Parked at its ticket while the other fails,
