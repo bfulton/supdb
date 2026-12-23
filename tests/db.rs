@@ -12849,8 +12849,11 @@ fn a_resumed_scan_takes_back_what_its_walk_counted_and_no_more() {
     );
     // Each walk, the ones resumed among them, went over a block, said to
     // the store 32 at a time, and the rest when the handle goes.
-    let walks = scans + (r.window_resumes() - resumes0) as u64;
-    assert!(walks % 32 > 0, "premise: some not said yet: {walks}");
+    let walks = scans + r.window_resumes() - resumes0;
+    assert!(
+        !walks.is_multiple_of(32),
+        "premise: some not said yet: {walks}"
+    );
     assert_eq!(db.blocks_walked(), walks - walks % 32);
     drop(r);
     assert_eq!(db.blocks_walked(), walks, "a block a walk");

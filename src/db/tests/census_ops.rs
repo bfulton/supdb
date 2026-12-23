@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// Under a cipher too, where one is built.
+const PAGED: &[bool] = if cfg!(all(target_os = "linux", feature = "cipher")) {
+    &[false, true]
+} else {
+    &[false]
+};
+
 /// A store of 4,000 keys, `Auto`, its gate moved to the census's.
 fn counted(name: &str, paged: bool) -> (PathBuf, Db) {
     let d = std::env::temp_dir().join(format!(
@@ -14,10 +21,10 @@ fn counted(name: &str, paged: bool) -> (PathBuf, Db) {
     let mut db = Db::create(
         &d,
         Options {
-            encryption: if paged {
-                Encryption::Cipher(vault::tests::cipher(12))
-            } else {
-                Encryption::None
+            encryption: match paged {
+                #[cfg(all(target_os = "linux", feature = "cipher"))]
+                true => Encryption::Cipher(vault::tests::cipher(12)),
+                _ => Encryption::None,
             },
             zpages: ZPages::Auto,
             zpages_under_cipher: true,
@@ -56,7 +63,7 @@ fn key(i: u32) -> Vec<u8> {
 /// cipher between two of its pages.
 #[test]
 fn a_read_inside_another_is_counted_by_no_window_whatever_marks_the_depth() {
-    for paged in [false, true] {
+    for &paged in PAGED {
         let (d, db) = counted("marks", paged);
         let h = reader(&db);
         let begun = |h: &Reader| {
