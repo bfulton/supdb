@@ -6637,6 +6637,10 @@ pub(super) struct ZEvents {
     pub fill_looks: AtomicU64,
     pub fills: AtomicU64,
     pub fill_ends: AtomicU64,
+    /// Segment mappings given an advice by a change of the store's phase
+    /// or a fill, one a segment each time (`Reader::scan_enters`,
+    /// `Reader::far_again`, `Reader::advise_fill`).
+    pub seg_advices: AtomicU64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files left for want of room.
     pub raw_rewarms: AtomicU64,
@@ -10380,9 +10384,6 @@ pub struct ZInject {
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
     pub drop_skips: AtomicU64,
-    /// Opens of the segment work's after each of which the store's phase is
-    /// switched, counted down by the opens (`ZInject::switch_at_open`).
-    pub open_switches: AtomicU64,
     /// Looks of a settle's wait for the raw files that read a count going
     /// up and down, counted down by the looks (`ZInject::swing_raw`).
     pub raw_swings: AtomicU64,
@@ -10428,7 +10429,6 @@ impl Default for ZInject {
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
-            open_switches: AtomicU64::new(0),
             raw_swings: AtomicU64::new(0),
             redrop_busies: AtomicU64::new(0),
             room_limit: AtomicU64::new(0),
@@ -10516,19 +10516,6 @@ impl ZInject {
     /// nothing leaves it.
     pub fn skip_drops(&self, drops: u64) {
         self.drop_skips.store(drops, Ordering::Release);
-    }
-
-    /// The next `opens` opens of a segment by the segment work are each
-    /// given the advice of the store's phase, and the phase then switched
-    /// before the segment is published, as a read of the other kind between
-    /// the two does.
-    pub fn switch_at_open(&self, opens: u64) {
-        self.open_switches.store(opens, Ordering::Release);
-    }
-
-    /// Whether this open is one of them (`switch_at_open`).
-    pub(super) fn switches_at_open(&self) -> bool {
-        take_one(&self.open_switches)
     }
 
     /// The next `drops` second drops of an ordered index
@@ -10783,9 +10770,6 @@ impl ZInject {
         match *self {}
     }
     pub(super) fn late_ask(&self) -> Option<Duration> {
-        match *self {}
-    }
-    pub(super) fn switches_at_open(&self) -> bool {
         match *self {}
     }
     pub(super) fn take_raw_swing(&self) -> Option<u64> {

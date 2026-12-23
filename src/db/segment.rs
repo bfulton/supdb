@@ -1081,6 +1081,9 @@ pub(super) struct Seg {
     #[cfg(feature = "testing")]
     pub(super) raw_touches: AtomicU64,
     pub(super) name: String,
+    /// Whether a long scan left this mapping the kernel's advice and listed
+    /// it (`Reader::scan_enters`): written under the list's lock.
+    pub(super) near: std::sync::atomic::AtomicBool,
     /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
     /// keys' rank in that partition, shifted left one, with the low bit
     /// set when the partition holds the key: where the key cuts a block's

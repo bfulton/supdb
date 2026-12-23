@@ -1269,7 +1269,6 @@ impl Maint {
             fill_bounded: false,
             fill_wait: 0,
             fill_faults: 0,
-            opened_by: 0,
             z_loading: false,
             z_log_mark: 0,
             z_misfit_caches: false,
@@ -1735,7 +1734,7 @@ impl Maint {
             // time over an ordered load, inside the sync the load ends in.
             // Counted through the `Arc` it is published in: counted before
             // it, the segment was moved once more on its way into it.
-            let random = self.open_random();
+            let random = self.opens_random();
             let seg = std::sync::Arc::new(Seg::open_landed(
                 &self.dir,
                 name,
@@ -2588,39 +2587,7 @@ impl Maint {
             retire_state(&self.shared, cur_p);
             break;
         }
-        self.advise_opened();
         self.sweep_retired_forms();
-    }
-
-    /// The advice a segment opened now is given, kept until its publish
-    /// (`advise_opened`).
-    pub(super) fn open_random(&mut self) -> bool {
-        let random = self.maps_random();
-        self.opened_by |= 1 << u8::from(random);
-        // A test's: a read of the other phase between the open and the
-        // publish.
-        if self.opts.inject().is_some_and(|i| i.switches_at_open()) {
-            let _op = self.op();
-            self.advise_set(ADVICE_FAR, !random);
-        }
-        random
-    }
-
-    /// After a publish, the segments opened for it held to the advice the
-    /// store gives now: a change between an open and the publish walked a
-    /// state without the segment (`Reader::advise_set`). The word is read by
-    /// a read-modify-write after the state is swapped in, so a change this
-    /// does not see walks the state just published.
-    fn advise_opened(&mut self) {
-        let opened = std::mem::take(&mut self.opened_by);
-        if opened == 0 {
-            return;
-        }
-        let word = self.shared.advice.fetch_or(0, AtomicOrdering::AcqRel);
-        let random = advice_maps_random(word);
-        if opened != 1 << u8::from(random) {
-            self.advise_segs(random);
-        }
     }
 
     /// Unlink a retired segment, and the ordered index named after it when
@@ -3355,7 +3322,7 @@ impl Maint {
             // it verified is not hashed again and a piece that failed under
             // it stays failed; and unchecked where it had none, the open
             // having verified it or its writer handed it.
-            let random = self.open_random();
+            let random = self.opens_random();
             let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
                 Some(checks) if !checks.all() => Seg::open_first_read(
                     &self.dir,

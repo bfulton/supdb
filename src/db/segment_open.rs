@@ -268,11 +268,10 @@ impl Seg {
         Ok(())
     }
 
-    /// `random` is the mode the *store* is in right now, not the option: a
-    /// segment from a seal or a merge has to join the mode its store is
-    /// already in. Passing the option here instead is silent -- reads stay
-    /// correct and only the advice goes stale -- which is why `advice_random`
-    /// is there to be checked against the mappings rather than trusted.
+    /// `random` is what the *store* gives a segment opened now
+    /// (`Reader::opens_random`), not the option alone: one from a seal or a
+    /// merge is left the kernel's advice while a fill stands, as the rest
+    /// of the store is.
     /// `verify` is the store's own checksum option; a file written without
     /// block checksums says so and is read unverified whatever it says
     /// (`Blob::block_checksums`).
@@ -409,17 +408,13 @@ impl Seg {
             },
         )
         .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
-        // A plain segment opened outside a phase of point reads keeps
-        // the kernel's default advice, which reads around a fault; a
+        // A plain segment opened while a fill stands, or by a store that
+        // gives no advice, keeps the kernel's default, which reads around a fault; a
         // paged mapping's envelope is opened advised for reads far
         // apart (`pager::Back::open`), so it is given the default here
-        // (`Bytes::advise_default`, nothing for a mapped file), as
-        // `Db::advise` gives it every segment at a switch, and kept for
-        // the envelope where a seal's segment lands readable before it
-        // has one (`pager::Paged::advise`). Left random, a segment
-        // landed in a phase of long scans was read a page a fault where
-        // the plain store's was read a window a fault, until the next
-        // switch. The open's own walks of the key section -- an ordered
+        // (`Bytes::advise_default`, nothing for a mapped file), and kept
+        // for the envelope where a seal's segment lands readable before it
+        // has one (`pager::Paged::advise`). The open's own walks of the key section -- an ordered
         // index's rebuild, a level-0 piece's walk for its facts -- read it
         // in order, and are read around a fault whatever the advice
         // (`Seg::read_around`).
@@ -487,6 +482,7 @@ impl Seg {
                 blob: SegBlob(blob),
                 #[cfg(feature = "testing")]
                 raw_touches: AtomicU64::new(0),
+                near: std::sync::atomic::AtomicBool::new(false),
                 name: name.to_string(),
                 ranks: IdCache::default(),
                 bounds: IdCache::default(),
@@ -541,6 +537,7 @@ impl Seg {
                 blob: SegBlob(blob),
                 #[cfg(feature = "testing")]
                 raw_touches: AtomicU64::new(0),
+                near: std::sync::atomic::AtomicBool::new(false),
                 name: name.to_string(),
                 ranks: IdCache::default(),
                 bounds: IdCache::default(),
@@ -588,6 +585,7 @@ impl Seg {
             blob: SegBlob(blob),
             #[cfg(feature = "testing")]
             raw_touches: AtomicU64::new(0),
+            near: std::sync::atomic::AtomicBool::new(false),
             name: name.to_string(),
             ranks: IdCache::default(),
             bounds: IdCache::default(),

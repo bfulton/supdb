@@ -494,6 +494,10 @@ pub struct ZCounts {
     pub fill_looks: u64,
     pub fills: u64,
     pub fill_ends: u64,
+    /// Segment mappings given an advice after their open, one a segment
+    /// each time: by a long scan as it enters them, by the point read that
+    /// ends a phase of long scans, and by a fill.
+    pub seg_advices: u64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files short of the line left
     /// for want of room.

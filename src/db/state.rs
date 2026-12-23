@@ -590,13 +590,18 @@ pub(super) struct Shared {
     /// store is in a phase of reads far apart (`ADVICE_FAR`), and whether
     /// the page cache has room standing unused for the files such reads
     /// bring in (`ADVICE_FILL`, `Maint::fill_look`). The mappings are
-    /// `MADV_RANDOM` in the first without the second (`advice_maps_random`).
+    /// `MADV_RANDOM` in the first without the second (`advice_maps_random`),
+    /// and but for those a long scan walked (`near`) while neither stands.
     /// One word for the whole store rather than one per segment, because
     /// the phase is a property of what the caller is doing and not of
-    /// which file answers; and one word for the two bits, so that a thread
-    /// that changes either has one order of the changes to apply by
-    /// (`Reader::advise_set`).
+    /// which file answers, and a read in the phase asks one word; and one
+    /// word for the two bits, since what a scan leaves a segment rests on
+    /// both.
     pub(super) advice: std::sync::atomic::AtomicU8,
+    /// The segments long scans have left the kernel's advice, for the point
+    /// read that ends the phase to put back (`Reader::scan_enters`). Not
+    /// owned: one a merge retires goes when its states do.
+    pub(super) near: std::sync::Mutex<Vec<std::sync::Weak<Seg>>>,
     /// Canonical forms the writer replaced, each with the
     /// epoch it was replaced at, freed once no reader is pinned at or
     /// before that epoch.
@@ -1450,6 +1455,14 @@ pub(super) const ADVICE_FAR: u8 = 1;
 /// The page cache has room standing unused for what those reads bring in
 /// (`Shared::advice`).
 pub(super) const ADVICE_FILL: u8 = 2;
+
+impl Shared {
+    /// The list of the segments long scans walked (`Shared::near`), under
+    /// its lock.
+    pub(super) fn near(&self) -> std::sync::MutexGuard<'_, Vec<std::sync::Weak<Seg>>> {
+        self.near.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Whether the segment mappings are `MADV_RANDOM` under `word`
 /// (`Shared::advice`).

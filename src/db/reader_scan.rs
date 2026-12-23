@@ -225,6 +225,9 @@ impl Reader {
             if seen >= limit {
                 break;
             }
+            if pi > first {
+                self.scan_enters(np, pi, false);
+            }
             let src = Sources { seg, l0 };
             // One cursor for the blocks this scan walks in the partition
             // (`Options::zpages_scan_cursor`); under the seam's off each
@@ -1632,9 +1635,12 @@ impl Reader {
         // Every segment is a partition here, and the first that may reach
         // the start is found by binary search; see `first_reaching`.
         let first = self.first_reaching(self.segs().len(), from);
-        for seg in &self.segs()[first..] {
+        for (pi, seg) in self.segs().iter().enumerate().skip(first) {
             if seen >= limit {
                 break;
+            }
+            if pi > first {
+                self.scan_enters(self.segs().len(), pi, false);
             }
             cursor = seg.cursor_from(cursor);
             // A covered partition walks through a cursor that keeps its
@@ -1978,6 +1984,7 @@ impl Reader {
             }
             self.pwalk_close(pw.take());
             pi += 1;
+            self.scan_enters(np, pi, false);
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
         let tombs = self.has_tombstones();
@@ -1992,6 +1999,7 @@ impl Reader {
                 }
                 while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
                     pi += 1;
+                    self.scan_enters(np, pi, false);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                 }
@@ -2002,6 +2010,7 @@ impl Reader {
                     && pi + 1 < np
                 {
                     pi += 1;
+                    self.scan_enters(np, pi, false);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                     l0 = seek_l0(pi, parts[pi].lo.as_slice());

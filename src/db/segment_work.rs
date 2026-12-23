@@ -1483,9 +1483,6 @@ pub(super) struct Maint {
     pub(super) fill_bounded: bool,
     pub(super) fill_wait: u32,
     pub(super) fill_faults: u64,
-    /// What the segments opened since the last publish were advised by, a
-    /// bit each way (`Maint::open_random`).
-    pub(super) opened_by: u8,
     /// Whether the writer committed since the step before with no read
     /// between its last two commits (`Shared::write_quiet`), by the live
     /// table's log as the last step found it: a load, beside which one

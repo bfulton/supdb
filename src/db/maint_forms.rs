@@ -285,7 +285,7 @@ impl Maint {
                     },
                 )
             });
-            let random = self.open_random();
+            let random = self.opens_random();
             match Seg::open_landed(
                 &self.dir,
                 &old.name,
@@ -430,7 +430,7 @@ impl Maint {
         let _op = self.op();
         if filling {
             if zselect::fill_ends(room) {
-                self.advise_set(ADVICE_FILL, false);
+                self.advise_fill(false);
                 zfile::ZEvents::add(&self.shared.z.fill_ends, 1);
             } else {
                 // A form file attached since the fill began is advised for
@@ -454,7 +454,7 @@ impl Maint {
         if room >= zselect::FILL_LEAST && most.saturating_add(room) >= total / 2 {
             let held = self.fill_held(total, raw_gate);
             if zselect::fill_begins(total, held, room) {
-                self.advise_set(ADVICE_FILL, true);
+                self.advise_fill(true);
                 zfile::ZEvents::add(&self.shared.z.fills, 1);
             } else {
                 self.fill_wait = FILL_WAIT;

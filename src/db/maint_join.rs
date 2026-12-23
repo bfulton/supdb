@@ -871,7 +871,7 @@ impl Maint {
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());
         let mut kept_seqs = 0u64;
         for name in &outputs {
-            let random = self.open_random();
+            let random = self.opens_random();
             let mut out = Seg::open(
                 &self.dir,
                 name,

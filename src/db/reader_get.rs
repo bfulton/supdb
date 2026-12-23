@@ -213,9 +213,8 @@ impl Reader {
     /// Put the segment mappings in `random` if they are not already there.
     ///
     /// A no-op unless the mode actually changes, so the steady state costs a
-    /// `Cell` load and a compare. On a change it is one `madvise` per live
-    /// segment -- a cost priced over a store of several segments, since the
-    /// earlier measurement was over a single mapping.
+    /// load and a compare. On a change it is one `madvise` for each segment
+    /// long scans walk or walked (`scan_enters`).
     /// Will this scan walk enough contiguous bytes for readahead to pay?
     ///
     /// The span is the limit times what a key costs on disk, taken from the
@@ -305,7 +304,24 @@ impl Reader {
     #[cold]
     #[inline(never)]
     pub(super) fn advise_switch(&self, random: bool) {
-        self.advise_set(ADVICE_FAR, random);
+        let word = &self.shared.advice;
+        if random {
+            word.fetch_or(ADVICE_FAR, AtomicOrdering::AcqRel);
+            self.far_again();
+        } else {
+            word.fetch_and(!ADVICE_FAR, AtomicOrdering::AcqRel);
+        }
+    }
+
+    /// The advice of a scan long enough to want readahead, from `from`: the
+    /// phase, and the segments it reads first. Each partition after them is
+    /// asked of as the walk enters it (`scan_enters`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn advise_scan(&self, from: &[u8]) {
+        self.advise(false);
+        let np = self.state().parts;
+        self.scan_enters(np, self.first_reaching(np, from), true);
     }
 
     /// Which phase the store advises its segment mappings by: `true` is
@@ -320,10 +336,12 @@ impl Reader {
         self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
     }
 
-    /// Whether the segment mappings are `MADV_RANDOM` now: what a segment
-    /// opened now is given.
-    pub(super) fn maps_random(&self) -> bool {
-        advice_maps_random(self.shared.advice.load(AtomicOrdering::Acquire))
+    /// Whether a segment opened now is advised `MADV_RANDOM`: as the store's
+    /// first ones were, but while a fill stands. A long scan leaves the
+    /// kernel's advice to those it walks (`scan_enters`).
+    pub(super) fn opens_random(&self) -> bool {
+        self.opts.read_advice.starts_random()
+            && self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL == 0
     }
 
     /// Whether reads route to the pieces over their range, for a test to
@@ -777,6 +795,7 @@ impl Reader {
             fill_looks: get(&ev.fill_looks),
             fills: get(&ev.fills),
             fill_ends: get(&ev.fill_ends),
+            seg_advices: get(&ev.seg_advices),
             raw_rewarms: get(&ev.raw_rewarms),
             raw_rewarm_files: get(&ev.raw_rewarm_files),
             raw_rewarm_bytes: get(&ev.raw_rewarm_bytes),
@@ -3353,7 +3372,11 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<usize> {
-        self.advise(!self.scan_wants_readahead(span));
+        if self.scan_wants_readahead(span) {
+            self.advise_scan(from);
+        } else {
+            self.advise(true);
+        }
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
         // Instead the segments are told exactly which value bytes this scan
         // will walk, before it walks them. Errors are dropped: a plan that

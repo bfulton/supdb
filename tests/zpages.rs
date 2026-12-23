@@ -5074,6 +5074,32 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
             alone <= 8 * 4 && around >= 8 * 8,
             "{what}: eight reads brought in {around} pages in a fill and {alone} after it"
         );
+        if !form {
+            // Segments a scan walked before a fill: a point read in it
+            // leaves them read around as the rest are, and its end puts
+            // them back with the rest.
+            check_long_scan(&db);
+            inject.set_slack(1 << 30);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (2, 1), "{what}: a second fill");
+            far(41);
+            assert!(db.advice_random(), "{what}: point reads in it");
+            assert!(advised(&dir, suffix).iter().all(|&r| !r), "{what}: scanned");
+            inject.set_slack(0);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (2, 2), "{what}: the room gone again");
+            assert!(advised(&dir, suffix).iter().all(|&r| r), "{what}: ended");
+            // Ended in the phase of scans, it leaves the scan's its advice.
+            check_long_scan(&db);
+            inject.set_slack(1 << 30);
+            ticks(&db, 1);
+            inject.set_slack(0);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (3, 3), "{what}: a fill between scans");
+            assert!(!db.advice_random(), "{what}: in a phase of scans");
+            let near = advised(&dir, suffix).iter().filter(|&&r| !r).count();
+            assert!(near >= 1 && near < files.len(), "{what}: {near} scanned");
+        }
         if form {
             // Form files attached while a fill stands, a rewrite's here,
             // are read around as the rest are.
@@ -5095,6 +5121,10 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
                 advised(&dir, suffix).iter().all(|&r| !r),
                 "{what}: attached"
             );
+            assert!(
+                advised(&dir, ".sup").iter().all(|&r| !r),
+                "{what}: and the segments landed in it"
+            );
         }
         drop(r);
         db.close().unwrap();
@@ -5111,49 +5141,130 @@ fn check_long_scan(db: &Db) {
     assert!(n >= 20_000);
 }
 
-/// A phase that changes between a segment's open by the segment work and
-/// its publish reaches the segment: the change walked a state without it,
-/// and the publish holds what it opened to the phase as it then stands.
-/// Every open here is followed by a change, so the last segment opened for
-/// any publish stands against the phase it is published in, whichever of
-/// the store's publishes made the segments the test reads.
+/// A long scan between two point reads advises the segments it walks and
+/// the point read after it puts those back, and no other segment of the
+/// store is asked of: the same count over a store of a few partitions and
+/// one of many. Asked of each way a scan walks -- the partitions in bulk,
+/// the block cache, the merge with pieces standing -- of a scan made whole
+/// and of one made in a cursor's pages with point reads between, and each
+/// answer checked against the kernel's own word for every mapping.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_segment_opened_as_the_phase_changes_is_advised_by_the_phase_it_is_published_in() {
-    const OPENS: u64 = 1 << 20;
-    let dir = scratch("advice-at-open");
-    let inject = std::sync::Arc::new(supdb::ZInject::new());
+fn a_change_of_phase_advises_the_segments_the_scan_walked_and_no_other() {
+    for (cache, pieces) in [(false, false), (true, false), (false, true)] {
+        let what = format!("cache {cache}, pieces {pieces}");
+        let few = phase_changes(4_000, cache, pieces);
+        let many = phase_changes(32_000, cache, pieces);
+        let both = format!("{what}: {few:?} {many:?}");
+        assert!(many.parts >= 4 * few.parts, "premise, {both}");
+        // Two partitions, and the piece over each.
+        let walked = if pieces { 4 } else { 2 };
+        for s in [few, many] {
+            assert_eq!(
+                (s.walked, s.there, s.back),
+                (walked, walked, walked),
+                "{both}"
+            );
+            // Three pages of 1,024 keys, each over two partitions at the
+            // most, and each put back: where the boundaries fall is each
+            // store's own.
+            assert!(s.paged <= 3 * 2 * walked, "{both}");
+        }
+    }
+}
+
+/// What a long scan of 1,300 keys between two point reads did to the
+/// segments' advice, over a store of `keys`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+struct PhaseChange {
+    parts: usize,
+    /// The segments the kernel was left to read around after the scan, the
+    /// advices the scan gave, those of the point read after it, and those
+    /// of 3,000 keys by a cursor with point reads between.
+    walked: u64,
+    there: u64,
+    back: u64,
+    paged: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn phase_changes(keys: usize, cache: bool, pieces: bool) -> PhaseChange {
+    let dir = scratch(&format!("advice-switch-{keys}-{cache}-{pieces}"));
     let mut db = Db::create(
         &dir,
         forced_files(|o| {
             o.zpages = ZPages::Off;
+            o.scan_block_cache = cache;
             o.partition_bytes = Some(160 << 10);
-            o.zpages_inject = Some(inject.clone());
+            o.scan_readahead_bytes = 64 << 10;
+            // The pieces laid below are merged by nothing.
+            o.l0_trigger = 100;
         }),
     )
     .unwrap();
-    for turn in 0..4 {
-        inject.switch_at_open(OPENS);
-        ordered_load(&mut db, 3000, 0xAD73 + turn);
+    ordered_load(&mut db, keys, 0xAD76);
+    db.settle().unwrap();
+    if pieces {
+        for i in 0..keys {
+            db.append(&spaced_key(i), b"over");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
         db.settle().unwrap();
-        let left = inject
-            .open_switches
-            .load(std::sync::atomic::Ordering::Acquire);
-        assert!(left < OPENS, "premise: a phase switched at an open");
-        let segments = advised(&dir, ".sup");
-        assert!(segments.len() >= 2, "{segments:?}");
-        assert!(
-            segments.iter().all(|&r| r == db.advice_random()),
-            "turn {turn}: in a phase of random {}: {segments:?}",
-            db.advice_random()
-        );
     }
+    let (parts, l0) = db.levels();
+    assert_eq!(
+        l0,
+        if pieces { parts } else { 0 },
+        "premise: {parts} partitions"
+    );
+    let point = |r: &Reader| assert!(r.count(&spaced_key(7)).unwrap() > 0);
+    let near = || advised(&dir, ".sup").iter().filter(|&&r| !r).count() as u64;
+    let asked = |f: &mut dyn FnMut()| {
+        let before = db.zpage_counts().seg_advices;
+        f();
+        db.zpage_counts().seg_advices - before
+    };
+    let r = db.reader().unwrap();
+    point(&r);
+    assert_eq!(near(), 0, "a store read at points");
+    let there = asked(&mut || {
+        let n = r
+            .scan(&spaced_key(100), 1_300, common::kv(&mut |_, _| ()))
+            .unwrap();
+        assert!(n >= 1_300, "{n}");
+    });
+    let walked = near();
+    assert!(!r.advice_random(), "premise: a long scan");
+    let back = asked(&mut || point(&r));
+    assert_eq!(near(), 0, "put back");
+    let paged = asked(&mut || {
+        let mut c = r.cursor(&spaced_key(100), 3_000);
+        for i in 0..3_000 {
+            assert!(c.next_value().unwrap().is_some());
+            if i % 500 == 0 {
+                point(&r);
+            }
+        }
+    });
+    point(&r);
+    assert_eq!(near(), 0, "put back after the pages");
+    drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+    PhaseChange {
+        parts,
+        walked,
+        there,
+        back,
+        paged,
+    }
 }
 
-/// A phase changed by a reader that holds a snapshot reaches the segments
-/// published since it was taken, which the state it reads does not name.
+/// A point read through a reader that holds a snapshot puts back the
+/// segments a scan walked that were published since it was taken, which the
+/// state it reads does not name.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_phase_a_snapshots_reader_changes_reaches_the_segments_published_since() {
@@ -5172,7 +5283,10 @@ fn a_phase_a_snapshots_reader_changes_reaches_the_segments_published_since() {
     r.snapshot();
     // Every key written again: the merge makes segments of its own.
     let before = common::store_paths(&dir);
-    ordered_load(&mut db, 3000, 0xAD75);
+    let mut rewritten = model.clone();
+    for (k, v) in ordered_load(&mut db, 3000, 0xAD75) {
+        rewritten.get_mut(&k).unwrap().extend(v);
+    }
     db.settle().unwrap();
     let live: Vec<PathBuf> = common::store_paths(&dir)
         .into_iter()
@@ -5191,14 +5305,9 @@ fn a_phase_a_snapshots_reader_changes_reaches_the_segments_published_since() {
             let key = model.keys().next().unwrap();
             assert!(r.count(key).unwrap() > 0);
         } else {
-            let seen = r.scan(b"", 3000, |_, _| {}).unwrap();
-            assert!(seen >= 3000, "{seen}");
+            check_scan(&db, &rewritten, "the live segments");
         }
-        assert_eq!(
-            r.advice_random(),
-            random,
-            "premise: the phase is the reader's"
-        );
+        assert_eq!(r.advice_random(), random, "premise: the phase");
         let segments = of_live();
         assert_eq!(segments.len(), live.len(), "{segments:?}");
         assert!(
@@ -5260,7 +5369,11 @@ fn a_form_file_is_advised_random_whatever_mode_the_store_was_in_when_it_was_atta
         "{c:?}"
     );
     assert!(!db.advice_random(), "nothing read since the scan");
-    assert!(advised(&dir, ".sup").iter().all(|r| !r), "the segments");
+    let sup = advised(&dir, ".sup");
+    assert!(
+        sup.iter().any(|&r| r) && sup.iter().any(|&r| !r),
+        "the segments scanned, and those landed since: {sup:?}"
+    );
     let z = advised(&dir, ".zpg");
     assert_eq!(z.len() as u64, c.form_files, "every form file is mapped");
     assert!(

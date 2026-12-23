@@ -491,6 +491,7 @@ impl Db {
                 } else {
                     0
                 }),
+                near: Default::default(),
                 retired_forms: RetireList::new(),
                 retired_snaps: RetireList::new(),
                 snap_builds: AtomicU64::new(0),
@@ -2504,6 +2505,7 @@ impl Db {
             retired: RetireList::new(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
             advice: std::sync::atomic::AtomicU8::new(if starts_random { ADVICE_FAR } else { 0 }),
+            near: Default::default(),
             retired_forms: RetireList::new(),
             retired_snaps: RetireList::new(),
             snap_builds: AtomicU64::new(0),

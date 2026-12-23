@@ -1521,59 +1521,100 @@ impl Reader {
         }
     }
 
-    /// `bit` of the advice word set to `on`, and every segment's mapping
-    /// given what the word then says. Two threads may change a bit each at
-    /// once, a reader the phase and the segment work the fill: each change
-    /// is a read-modify-write of the one word, and the word is read again
-    /// by one after the mappings are advised, so whichever change is later
-    /// in the word's order either is seen by the other's last reading or
-    /// begins its own advice after it, and the mappings end as the word
-    /// does.
-    pub(super) fn advise_set(&self, bit: u8, on: bool) {
-        let word = &self.shared.advice;
-        let was = if on {
-            word.fetch_or(bit, AtomicOrdering::AcqRel)
-        } else {
-            word.fetch_and(!bit, AtomicOrdering::AcqRel)
-        };
-        let now = if on { was | bit } else { was & !bit };
-        if bit == ADVICE_FILL {
-            self.advise_forms(!on);
-        }
-        if advice_maps_random(was) == advice_maps_random(now) {
+    /// The segments a long scan reads as it enters partition `pi`, left the
+    /// kernel's advice: the partition, and the pieces over it. Each is
+    /// opened advised for reads far apart, so a scan advises what it walks
+    /// and lists it (`Shared::near`), and the point read that ends the phase
+    /// puts the listed ones back (`far_again`): a change of phase asks the
+    /// kernel of what the scans walked, whatever the store holds.
+    ///
+    /// The phase is read under the list's lock, which a point read takes
+    /// after it has set the phase: a segment is listed before that read's
+    /// last look at the list, or not advised at all. `first` where the scan
+    /// begins here: pieces not aligned to a partition are read whole by the
+    /// one scan, and asked of there alone.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn scan_enters(&self, np: usize, pi: usize, first: bool) {
+        if self.opts.read_advice != ReadAdvice::Adaptive {
             return;
         }
-        self.advise_segs(advice_maps_random(now));
+        let pieces = if first || self.state().l0_aligned {
+            self.pieces_over(np, pi)
+        } else {
+            &[]
+        };
+        let part = self.segs()[..np].get(pi);
+        let mut near = self.shared.near();
+        if self.shared.advice.load(AtomicOrdering::Relaxed) & (ADVICE_FAR | ADVICE_FILL) != 0 {
+            return;
+        }
+        for s in part.into_iter().chain(pieces) {
+            if s.near.swap(true, AtomicOrdering::Relaxed) {
+                continue;
+            }
+            s.blob.advise_normal();
+            zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+            // What scans walked and merges have retired since is let go
+            // before the list grows.
+            if near.len() == near.capacity() {
+                near.retain(|s| s.strong_count() > 0);
+            }
+            near.push(std::sync::Arc::downgrade(s));
+        }
     }
 
-    /// Every segment of the state published now advised `random`, what the
-    /// word said, and again until the word says what was done. Called in an
-    /// operation: its pin holds the state read here as it holds its own,
-    /// which may be older and lack a segment published since.
-    pub(super) fn advise_segs(&self, mut random: bool) {
-        let word = &self.shared.advice;
+    /// Every segment a long scan left the kernel's advice (`scan_enters`)
+    /// advised for reads far apart again, while the word says so: a scan
+    /// that begins meanwhile keeps what is left of the list, and a fill has
+    /// no use for either. One segment a hold of the lock, so that no other
+    /// thread waits out more than one call of the kernel.
+    pub(super) fn far_again(&self) {
         loop {
-            // SAFETY: this handle is pinned for its operation, and a state
-            // is freed only past every pinned slot.
-            let st = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
-            // Segments only. A segment's pages are walked in whichever way
-            // the workload is walking them, so the advice follows the
-            // phase; the ordered companion is reached only by a binary
-            // search and a form file only by point reads and counts, and
-            // neither follows it.
-            for s in &st.segs {
-                if random {
-                    s.blob.advise_random();
-                } else {
-                    s.blob.advise_normal();
-                }
-            }
-            let again = advice_maps_random(word.fetch_or(0, AtomicOrdering::AcqRel));
-            if again == random {
+            let mut near = self.shared.near();
+            if !advice_maps_random(self.shared.advice.load(AtomicOrdering::Relaxed)) {
                 return;
             }
-            random = again;
+            let Some(s) = near.pop() else { return };
+            if let Some(s) = s.upgrade() {
+                s.near.store(false, AtomicOrdering::Relaxed);
+                s.blob.advise_random();
+                zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+            }
         }
+    }
+
+    /// A fill begun or ended (`ADVICE_FILL`): the form files, and every
+    /// segment of the state, left the kernel's advice or advised for reads
+    /// far apart again. By the segment work alone, which also opens every
+    /// segment published while the store runs, so none is opened by one
+    /// word and published under another. The segments a phase of long scans
+    /// has listed stay theirs.
+    pub(super) fn advise_fill(&self, on: bool) {
+        let word = &self.shared.advice;
+        {
+            let _near = self.shared.near();
+            if on {
+                word.fetch_or(ADVICE_FILL, AtomicOrdering::AcqRel);
+            } else {
+                word.fetch_and(!ADVICE_FILL, AtomicOrdering::AcqRel);
+            }
+        }
+        self.advise_forms(!on);
+        for s in self.segs() {
+            let _near = self.shared.near();
+            if s.near.load(AtomicOrdering::Relaxed) {
+                continue;
+            }
+            if on {
+                s.blob.advise_normal();
+            } else {
+                s.blob.advise_random();
+            }
+            zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+        }
+        // The point reads that came in the fill put nothing back.
+        self.far_again();
     }
 }
 
