@@ -6051,9 +6051,14 @@ fn a_put_back_stopped_at_any_step_leaves_a_creation_that_never_finished() {
     {
         // The steps of a creation that none fails, the last sync of which
         // is the one refused below: everything it makes stands by then.
-        let refused = {
-            let d = scratch(name);
-            let s = cutfs::watch(&[&d]);
+        let refused = |own: bool| {
+            let root = scratch(name);
+            let d = if own {
+                root.join("store")
+            } else {
+                root.clone()
+            };
+            let s = cutfs::watch(&[&root]);
             let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = steps.clone();
             s.fault(Box::new(move |w: &str, _: &Path| {
@@ -6064,15 +6069,23 @@ fn a_put_back_stopped_at_any_step_leaves_a_creation_that_never_finished() {
             let steps = steps.lock().unwrap().clone();
             made.crash();
             drop(s);
-            let _ = std::fs::remove_dir_all(&d);
+            let _ = std::fs::remove_dir_all(&root);
             steps.iter().rposition(|w| w.contains("sync")).unwrap()
         };
-        for cut in [false, true] {
+        // The directory the caller's, or the creation's own: the layer lays
+        // back the names in a directory and not a directory, so no cut there.
+        for (cut, own) in [(false, false), (true, false), (false, true)] {
+            let refused = refused(own);
             let (mut stood, mut none) = (0, 0);
             for after in 1.. {
                 assert!(after < 64, "{name}: a put back of more than 64 steps");
-                let d = scratch(&format!("{name}-{cut}-{after}"));
-                let s = cutfs::watch(&[&d]);
+                let root = scratch(&format!("{name}-{cut}-{own}-{after}"));
+                let d = if own {
+                    root.join("store")
+                } else {
+                    root.clone()
+                };
+                let s = cutfs::watch(&[&root]);
                 let mut n = 0;
                 s.fault(Box::new(move |_: &str, _: &Path| {
                     n += 1;
@@ -6092,10 +6105,39 @@ fn a_put_back_stopped_at_any_step_leaves_a_creation_that_never_finished() {
                 if cut && !whole {
                     s.restore(Mode::Drop);
                 }
+                // Each group of names behind a sync of the directory, which
+                // no cut of the layer shows: it keeps a directory's changes
+                // in the order they were made.
+                if whole && !cut {
+                    let calls: Vec<String> = s
+                        .trail()
+                        .into_iter()
+                        .skip_while(|l| !(l.contains("unlink") && l.ends_with("/manifest.alt")))
+                        .collect();
+                    let at = |what: &str, of: &str| {
+                        calls
+                            .iter()
+                            .position(|l| l.contains(what) && l.ends_with(of))
+                            .unwrap_or_else(|| panic!("{name}: no {what} of {of}: {calls:#?}"))
+                    };
+                    let slot = at("rename", "/manifest.tmp");
+                    let (log, temp) =
+                        (at("unlink", "/wal-00000000"), at("unlink", "/manifest.tmp"));
+                    let synced = |r: std::ops::Range<usize>| {
+                        let dir = format!("/{}", d.file_name().unwrap().to_str().unwrap());
+                        calls[r]
+                            .iter()
+                            .any(|l| l.contains("fsync") && l.ends_with(&dir))
+                    };
+                    assert!(
+                        slot < log && synced(slot..log) && synced(log..temp),
+                        "{name}: {calls:#?}"
+                    );
+                }
                 drop(s);
                 let tag = format!(
-                    "{name}, cut {cut}, stopped at step {after}: {:?}",
-                    names(&d)
+                    "{name}, cut {cut}, own {own}, stopped at step {after}: {:?}",
+                    if d.exists() { names(&d) } else { vec![] }
                 );
                 match Db::open(&d, opts.clone()) {
                     Ok(db) => {
@@ -6113,12 +6155,12 @@ fn a_put_back_stopped_at_any_step_leaves_a_creation_that_never_finished() {
                         db.close().unwrap();
                     }
                 }
-                let _ = std::fs::remove_dir_all(&d);
+                let _ = std::fs::remove_dir_all(&root);
                 if whole {
                     break;
                 }
             }
-            println!("{name}, cut {cut}: {stood} left the empty store, {none} no store");
+            println!("{name}, cut {cut}, own {own}: {stood} left the empty store, {none} no store");
             assert!(
                 none > 2 && (cut || stood > 0),
                 "{name}: premise: {stood}, {none}"
