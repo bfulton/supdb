@@ -74,8 +74,9 @@ plaintext; `open` refuses a directory that is not under the key it was
 given. It needs a filesystem with the feature (ext4 or f2fs with `encrypt`
 on) and protects the device: file contents and names, not sizes, and not
 against whoever can read the files while the kernel holds the key
-(`supdb::dirkey::lock` gives it up). The `supdb::dirkey` module docs have
-the rest.
+(`supdb::dirkey::lock` gives it up, and nothing else does: not the store's
+close, nor a refused `create` or `open`). The `supdb::dirkey` module docs
+have the rest.
 
 ### Under a cipher you supply
 
@@ -104,9 +105,11 @@ let mut db = Db::create(std::path::Path::new("./store"), opts)?;
 
 Everything the store writes to its directory is sealed and authenticated:
 the segments, the log and the manifest. What that hides is the store's
-contents, not its files' names or their sizes; a segment's file goes under
-a name of the store's own making, where a plain store's carries the first
-bytes of keys. Your cipher wraps one key, the
+contents. It does not hide how many files there are and how large each is,
+the size of each commit, how many records the store has taken, how many
+times a manifest was published, the store's id, or your name for your key.
+A segment's file goes under a name of the store's own making, where a plain
+store's carries the first bytes of keys. Your cipher wraps one key, the
 store's own, at `create` and unwraps it at each `open`, so your key can be
 slow to reach or kept elsewhere: it is a `supdb::crypt::KeyWrap`, which
 any `Aead` is, and which a key service implements with a wrap of its own
@@ -214,7 +217,8 @@ A store remembers nothing that says a newer copy of it existed, so you
 hold that outside it. `Db::cipher_mark` gives the store's id and the
 sequence below which every commit was durable when the last `sync`,
 `flush` or commit the policy synced returned; it never names a commit a
-crash can take. `CipherMark::to_bytes` keeps it, and
+crash can take. A mark says nothing of a sync after it, so take one after
+every sync you rely on and keep the newest. `CipherMark::to_bytes` keeps it, and
 `StoreCipher::expect` gives it back to `open`. `supdb::cipher_store_id`
 reads the id without the key.
 
@@ -226,9 +230,11 @@ What is not detected:
   directory put back from an older copy, or the log cut at a record's end.
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
-- with a mark, a store run on from an earlier copy of itself while it was
-  opened without the mark: two histories of one store, either of which
-  can stand past the mark;
+- with a mark, another history of the same store: a mark names a store and
+  a sequence, not which history reached it. Where the store is run on from
+  an earlier copy of itself, opened with no mark or with one older than the
+  newest sync, any copy of the history it left that stands past the mark
+  opens under it;
 - a copy of a running process resumed twice from one snapshot of a
   virtual machine: on Linux 6.11 and later, whose vDSO gives each log
   record's nonce eight bytes of the kernel's generator, two copies repeat
@@ -273,4 +279,5 @@ wherever Linux does, authenticates, leaves files that are ciphertext
 wherever they are copied, and reads through a cache you size. It is one or
 the other: a store under both would encrypt every byte twice for nothing,
 so the option takes one, and a store kept one way is refused when it is
-opened the other.
+opened the other. An encrypted directory opens with `Encryption::None` too
+for as long as the kernel holds its key.

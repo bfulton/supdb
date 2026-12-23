@@ -1458,6 +1458,52 @@ fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A rewrap whose last step fails, the sync of the directory that names the
+/// new marker, says that the marker was written: the store is under the new
+/// key, as the marker's own word says, and asked again from the new key to
+/// itself the rewrap ends well. One that fails before the marker has its
+/// name says no such thing, and leaves the store under the old key.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_rewrap_that_failed_says_which_marker_stands() {
+    let key = |n: u8| {
+        supdb::StoreCipher::new(common::Gcm::new(&[n; 32]), common::Gcm::new).key_id(u64::from(n))
+    };
+    let opts = |n: u8| Options {
+        encryption: supdb::Encryption::Cipher(key(n)),
+        ..common::options()
+    };
+    const WRITTEN: &str = "new marker was written and stands";
+    for (of_dir, stands) in [(false, 1u8), (true, 2)] {
+        let d = std::fs::canonicalize(scratch("everysync-rewrap")).unwrap();
+        let mut db = Db::create(&d, opts(1)).unwrap();
+        db.put(b"k", b"v");
+        db.close().unwrap();
+        let s = cutfs::watch(&[&d]);
+        let root = d.clone();
+        s.fault(Box::new(move |w, p| {
+            (w == "fsync" && (p == root) == of_dir).then_some(libc::EIO)
+        }));
+        let e = supdb::cipher_rewrap(&d, &key(1), &key(2)).unwrap_err();
+        assert_eq!(s.faults(), 1, "premise: a sync failed: {e}");
+        s.fault(Box::new(|_, _| None));
+        assert_eq!(e.to_string().contains(WRITTEN), of_dir, "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Io, "{e}");
+        assert_eq!(supdb::cipher_key_id(&d).unwrap(), Some(u64::from(stands)));
+        let other = 3 - stands;
+        Db::open(&d, opts(other)).map(drop).unwrap_err();
+        supdb::cipher_rewrap(&d, &key(stands), &key(2)).unwrap();
+        let db = Db::open(&d, opts(2)).unwrap();
+        let mut got = Vec::new();
+        db.read_all(b"k", common::vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        assert_eq!(got, [b"v"]);
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// In a store kept in one file every seal writes the data file through a
 /// description of its own, so one seal's fdatasync can be in flight while
 /// another's no-wait writeback of the same file fails. The sync began
