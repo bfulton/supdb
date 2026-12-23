@@ -350,22 +350,15 @@ scan_at_probe::scans
 # flushed in small batches keeps few, and its plan's for pieces whose deletes
 # make their range due.
 +land: supdb::db::Maint::join_ranges 0.0119
-+land_many: supdb::db::Maint::join_ranges 3.2
-+land_many: supdb::db::Maint::join_merge 0.04
-+land_many: supdb::db::Reader::merge_due_in 1.9
-+land_many: supdb::db::Seg::open_full 0.16
 # A merge's start, two in the run: its options and its three boxes, which the
 # compiler leaves out of line of it.
 +land: supdb::db::Maint::merge_opts 0.0016
-+land_many: supdb::db::Maint::merge_opts 0.0035
 +land: alloc::boxed::box_new_uninit 0.001
 # Once a segment: the path beside which a writer of its caller's puts the
 # blocks it holds past a bound, made and dropped, and once a piece, whether the
-# writer spreads its syncs, in either layout; and the section's hashes taken
-# back at a turn as at the finish, out of line of both.
+# writer spreads its syncs, in either layout.
 +seal: supdb::db::SegmentWriter::create 0.0013
-+seal: core::ptr::drop_glue (over the engine) 0.0032
-+seal: supdb::db::AlignedWriter::hashed_so_far 0.0033
++seal: core::ptr::drop_glue (over the engine) 0.0013
 +commit_durable,commit_buffered: supdb::db::PieceWriter::create 0.0011
 +commit_durable,commit_buffered: supdb::db::AlignedWriter::stream_flush 0.0012
 # A key's values asked against an extent's count ahead of its bytes, so that a
