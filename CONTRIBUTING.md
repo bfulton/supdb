@@ -83,7 +83,11 @@ a line in `bench/runs/left-out.txt`.
 ## What goes where
 
 Code, tests and the design notes (`docs/design.md`, `docs/measurements.md`)
-here; the suite, its rows and its figures under `bench/`. Keep `README.md`
+here; the suite, its rows and its figures under `bench/`. `examples/basic.rs`,
+`cipher_store.rs` and `crypt.rs` show the crate in use; `crypt_cost.rs`,
+`second_sync.rs` and `verify_rate.rs` beside them are probes that a
+measurement cites by command. `ships/` tests the library as a dependant
+builds it, and `experiments/` holds trials that nothing ships or checks. Keep `README.md`
 and the crate docs to what is true now and likely to stay so: no standing
 figures, a figure attached to a change goes in the pull request that made
 it, rounded. The rules go in `CLAUDE.md` on each side; the measurement or
