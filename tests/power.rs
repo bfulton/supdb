@@ -2124,6 +2124,86 @@ fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
     }
 }
 
+/// An ordered index is written unsynced and held to its checksum once, where
+/// an open maps it, so the open takes it from the device: one whose
+/// writeback failed is found whole in the page cache, and once the kernel
+/// gave its pages back a scan from a key went to where the device's bytes
+/// said, with no error. One that does not check is made again, synced.
+#[test]
+fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
+    let key = |i: usize| format!("k{:06}", i * 7).into_bytes();
+    const N: usize = 3000;
+    for kept in [false, true] {
+        let tag = format!("kept {kept}");
+        let d = scratch(&format!("lost-ord-{kept}"));
+        let opts = Options {
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(128 << 10),
+            l0_trigger: 1,
+            direct_puts: false,
+            ..common::files(base())
+        };
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in (0..N).rev() {
+            db.put(&key(i), &(i as u32).to_le_bytes());
+        }
+        db.commit().unwrap();
+        db.flush().and_then(|()| db.settle()).unwrap();
+        db.close().unwrap();
+        // Each index as a life whose device refused its writeback
+        // leaves it: whole in the cache, and nothing on the device.
+        s.fail_writeback(Box::new(|_, p| named(p, "ord-")));
+        let ords: Vec<String> = names(&d)
+            .into_iter()
+            .filter(|n| n.starts_with("ord-"))
+            .collect();
+        assert!(!ords.is_empty(), "{tag}: premise");
+        for n in &ords {
+            let bytes = std::fs::read(d.join(n)).unwrap();
+            std::fs::remove_file(d.join(n)).unwrap();
+            std::fs::write(d.join(n), bytes).unwrap();
+        }
+        s.fail_writeback(Box::new(|_, _| false));
+        if kept {
+            s.keep_pages();
+        }
+        let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let right = |db: &Db, when: &str| {
+            for i in 0..N {
+                let mut got = None;
+                db.scan(
+                    &key(i),
+                    1,
+                    common::kv(&mut |k: &[u8], _: &[u8]| got = Some(k.to_vec())),
+                )
+                .unwrap();
+                assert_eq!(got, Some(key(i)), "{tag}: {when}: the scan from key {i}");
+            }
+        };
+        right(&db, "as opened");
+        // The kernel takes the pages back, as it may at any time.
+        for n in &ords {
+            let f = std::fs::File::open(d.join(n)).unwrap();
+            // SAFETY: an advice on an open file.
+            let rc = unsafe {
+                use std::os::fd::AsRawFd;
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
+            };
+            assert_eq!(rc, 0);
+        }
+        right(&db, "with its pages given back");
+        drop(db);
+        s.cut_now();
+        s.restore(Mode::Drop);
+        drop(s);
+        let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        right(&db, "after a cut");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The same of every slot a seal, a merge, a promotion or a run's close
 /// writes, and of every sync of a run's file, each failed in turn under the
 /// policies whose commits no sync covers: what the open after the failure
