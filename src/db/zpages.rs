@@ -3384,14 +3384,17 @@ impl ZFence {
         }
         // The last entry not above by word is tied, and most often alone.
         let e = e.checked_sub(1)?;
-        if self.at_or_below(e, key) {
+        #[cfg(test)]
+        FENCE_KEYS_READ.with(|n| n.set(n.get() + 1));
+        let k = self.key(e).expect("an entry has its key");
+        if k.is_empty() || super::key_cmp(k, key) != Ordering::Greater {
             return Some(e);
         }
         self.tied_at_or_below(e, key)
     }
 
     /// Whether entry `i`'s key is at or below `key`, which is not empty.
-    #[inline(always)]
+    #[inline]
     fn at_or_below(&self, i: usize, key: &[u8]) -> bool {
         #[cfg(test)]
         FENCE_KEYS_READ.with(|n| n.set(n.get() + 1));
@@ -3472,7 +3475,11 @@ impl ZFence {
         if from >= n || key.is_empty() {
             return self.entry_of(key);
         }
-        let at_or_below = |i: usize| self.at_or_below(i, key);
+        // Whether entry `i`'s key is at or below `key`, `key` non-empty.
+        let at_or_below = |i: usize| -> bool {
+            let k = self.key(i).expect("an entry has its key");
+            k.is_empty() || super::key_cmp(k, key) != Ordering::Greater
+        };
         if !at_or_below(from) {
             return self.entry_of(key);
         }
