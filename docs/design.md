@@ -432,7 +432,8 @@ read must save to pay for its decode.
 
 ```text
  s       = (t_z - t_hit) / t_f
- suspect : raw >= s / 2, or the memory group is refaulting
+ suspect : raw >= s / 2, or the memory group is refaulting and not
+           for memory the block cache holds or has just given up
  buy     : raw - z >= 1.5 * s, predicted and measured, and
            sum over reads of t_f * (faults - z - s)  >=  build
  leave   : raw < s / 4, or the measured saving < s, or a trial of raw holds
@@ -498,8 +499,10 @@ The threads of a store:
   the writer's, lent: one atomic word says who holds it, and the writer
   never takes a lock the upkeep thread holds. Forms stand down
   where reads come and none is a scan: once the writer has waited for the
-  thread longer than building them again would take, they are given up,
-  their memory goes back to the system, and the next scan takes them back;
+  thread, and the reads for records the forms keep out of memory, longer
+  than building them again would take, they are given up. Their memory
+  goes back to the system, the records' files are asked back into it, and
+  the next scan takes the forms back;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is
   written;

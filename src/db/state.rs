@@ -1276,16 +1276,17 @@ pub(super) struct Shared {
     /// for the blocks it sheds (`Reader::bind_cache`): what the chain
     /// through writes reads (`Maint::forms_uncovered`).
     pub(super) cache_bound_any: std::sync::atomic::AtomicBool,
-    /// The store's scans (`Shared::scans_all`) when a publish kept fewer
-    /// tables than the upkeep was behind and asked the thread to give up
-    /// its forms, `u64::MAX` when nothing is
-    /// asked. A scan since makes the ask stale: the writer's look has
+    /// The store's scans (`Shared::scans_all`) when the writer asked the
+    /// thread to give up its forms, `u64::MAX` when nothing is asked: a
+    /// publish kept fewer tables than the upkeep was behind, or keeping
+    /// the forms has cost more than building them again with no scan to
+    /// use them (`Db::unscanned_look`). A scan since makes the ask stale: the writer's look has
     /// dropped the tables by then, and the scan wants forms again.
     pub(super) abandon_at: AtomicU64,
     /// The store's scans when the upkeep thread last gave up its forms,
     /// `u64::MAX` before it ever has: while the count is still that, the
-    /// writes have outrun the upkeep since the last scan, and the store
-    /// is far from reads whatever the count of writes says.
+    /// forms were not worth their upkeep since the last scan, and the
+    /// store is far from scans whatever the count of writes says.
     pub(super) outran_at: AtomicU64,
     /// The times the upkeep thread gave its forms up, on an ask and on
     /// what its own pin held.
@@ -2250,9 +2251,8 @@ impl Shared {
             + self.scans_merged.load(AtomicOrdering::Relaxed)
     }
 
-    /// Whether the writes have outrun the upkeep since the store was last
-    /// scanned: the thread gave its forms up
-    /// and no scan has come since.
+    /// Whether the thread has given its forms up since the store was last
+    /// scanned, outrun by the writes or for want of a scan.
     pub(super) fn outran(&self) -> bool {
         let at = self.outran_at.load(AtomicOrdering::Acquire);
         at != u64::MAX && at == self.scans_all()

@@ -1932,6 +1932,10 @@ impl Maint {
         self.z_rewarm_join();
         self.shared.refill_due.store(false, AtomicOrdering::Relaxed);
         zfile::ZEvents::add(&self.shared.z.refills, 1);
+        // The most the process held was with the forms: what is built from
+        // here on is planned against what it holds without them.
+        self.z_anon_peak
+            .set(zselect::WindowMax::new(zselect::RETAIN_FLOOR));
         let Some(room) = self.raw_rewarm_room() else {
             return;
         };
@@ -2425,7 +2429,8 @@ impl Maint {
             build,
             footprint,
             rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
-            refilling: self.z_refilling(&census) | self.z_faults_are_the_caches(now),
+            displaced: self.z_faults_are_the_caches(now),
+            refilling: self.z_refilling(&census),
         };
         let d = self.zsel.step(&input);
         // The buy before the crossing: the crossing made now, ahead of the
