@@ -862,6 +862,10 @@ Benchmarking* (2020), with one CPU for their two.
 
 - **A test** is an arm, a pass and a size, run alone, so that one that failed
   can be run first. A run is one rep of it, without the machine's floors.
+- **One suite** is over both engines: the head's, or the base's where the
+  head's calls what the base's engine lacks. Where neither builds over the
+  other's engine `perf` did not run, and exits 2: what the base's suite calls
+  is taken out of the engine in a change of its own.
 - **The order of the functions** is another in every run. An edit moves what
   lies after it in the binary, and three lines that do nothing, in a function
   no scan calls, read as scans three in a hundred slower on one CPU model and
