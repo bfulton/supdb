@@ -947,7 +947,7 @@ two.
   of those that failed most before that record began (`scripts/duet-seed.txt`),
   then the rest, the smallest stores first. The clock ends a length of `perf`,
   and a test it cuts has no verdict, but the first runs to its end whatever the
-  clock says. `main` runs them all, a twelfth on each
+  clock says. A run may pass with nothing settled; its last line says so. `main` runs them all, a twelfth on each
   of twelve machines (`PERF_SHARD`).
 - **A loss that is meant** is a line of `scripts/slower.txt`, in the change
   that makes it: the test, the rate, the loss, and what it buys. The rate is
