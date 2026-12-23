@@ -1214,6 +1214,10 @@ impl Reader {
             self.force_due.set(to.force);
             self.fs().pass_batch.set(to.big);
             self.fs().log_short.set(false);
+            // The step afresh: the writer may have settled since what a cut
+            // pass left.
+            let left = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
+            self.fs().keep_frozen(left);
             // Asked to give the forms up before the pass began: nothing of
             // it is filed, and `settle_due` finds the store outrun.
             if self.abandon_asked() {

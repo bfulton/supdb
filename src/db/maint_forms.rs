@@ -75,8 +75,7 @@ impl Maint {
         // own budget never having bound: the misfit is its bytes either
         // way (`z_misfit_is_the_caches`), and no point read is near to
         // buy anything.
-        let beside = self.shared.copies_stand.load(AtomicOrdering::Acquire)
-            || (self.z_misfit_caches && self.shared.points_far.load(AtomicOrdering::Acquire));
+        let beside = self.place_beside();
         let model_raw = !self.z_auto || self.z_leaves_raw;
         let census_raw = model_raw || beside;
         let _op = self.op();
@@ -1858,6 +1857,16 @@ impl Maint {
     /// nothing says what the budget is.
     pub(super) fn z_cache_holds(&self, bytes: u64) -> bool {
         self.z_budget().is_none_or(|budget| bytes <= budget)
+    }
+
+    /// Whether the block cache holds the raw records' place, by a grant or
+    /// with none (`z_heads_look`). A point read come near ends every grant
+    /// here at once: a handle gives its own back at its next scan
+    /// (`Reader::hold_copies_look`), and one that reads only points from
+    /// then on makes none.
+    pub(super) fn place_beside(&self) -> bool {
+        self.shared.points_far.load(AtomicOrdering::Acquire)
+            && (self.z_misfit_caches || self.shared.copies_stand.load(AtomicOrdering::Acquire) != 0)
     }
 
     /// Whether the misfit the model reads under `budget` is the block

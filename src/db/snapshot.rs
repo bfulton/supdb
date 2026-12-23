@@ -1190,11 +1190,11 @@ impl Snapshot {
             .map(|e| (self.arena.slice(e.off, e.len), e))
     }
     /// The first index at or past `from` whose key is not below `key`, or
-    /// the length: a table's walk over the main run against a partition's
-    /// block boundaries, a few keys per boundary.
-    pub(super) fn advance_below(&self, from: usize, key: &[u8]) -> usize {
+    /// `end`, or the length where that is less: a table's walk over the main
+    /// run against a partition's block boundaries, a few keys per boundary.
+    pub(super) fn advance_below(&self, from: usize, end: usize, key: &[u8]) -> usize {
         let mut i = from;
-        while let Some(e) = self.ents.get(i) {
+        while let Some(e) = self.ents[..end.min(self.ents.len())].get(i) {
             if self.arena.slice(e.off, e.len) >= key {
                 break;
             }

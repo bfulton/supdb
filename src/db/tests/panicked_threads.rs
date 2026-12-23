@@ -89,6 +89,26 @@ fn pass_panics(db: &mut Db) {
     crate::bytes::wait_for("the pass's panic kept", || kept(&sh));
 }
 
+/// A grant of the raw records' place that the pass which panicked held for
+/// the writer goes with the upkeep it was kept in.
+#[test]
+fn a_panicked_passes_grant_is_not_left_standing() {
+    let d = scratch("grant");
+    let mut db = store(&d);
+    db.take_back_upkeep();
+    {
+        let _in = db.r.entered();
+        assert!(db.r.grant_copies(1 << 30, 4096), "premise: a grant");
+    }
+    let stand = |db: &Db| db.shared.copies_stand.load(AtomicOrdering::Acquire);
+    pass_panics(&mut db);
+    assert_eq!(stand(&db), 1, "premise: the grant stands at the panic");
+    said(catch_unwind(AssertUnwindSafe(|| db.take_back_upkeep())));
+    assert_eq!(stand(&db), 0, "after the upkeep is given up");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A drop joins every thread of the store's before it raises the panic of
 /// the upkeep's pass or of the builder ahead, here with a seal in flight:
 /// raised first, it left the segment work and the seal writing the

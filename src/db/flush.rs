@@ -1943,7 +1943,9 @@ impl Db {
         let settled = self.freeze_prepare();
         let settled_at = self.state() as *const State;
         let from = self.kept_from(&fresh);
-        let complete = self.fs().tables_complete.get();
+        // The tables' forms, whole and none left unpublished for want of a
+        // reader (`publish_dirty`): the state vouches for what it holds.
+        let complete = self.fs().tables_complete.get() && !self.fs().dirty_any.get();
         let carried = std::cell::Cell::new(false);
         let by_capacity = self.opts.counts_capacity();
         self.close_shared(table);
@@ -2423,6 +2425,8 @@ impl Db {
         }
         self.fs().snap_added.borrow_mut().clear();
         self.fs().pending.borrow_mut().clear();
+        #[cfg(debug_assertions)]
+        self.check_carried(next);
     }
 
     /// The state with `mem` as the live memtable.

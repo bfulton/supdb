@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// A caller's handle's slot and its count in `Shared::live_handles`, given
+/// back where a panic ends the claim before there is a `Reader` to.
+struct ClaimedSlot<'a>(&'a Shared, usize);
+
+impl Drop for ClaimedSlot<'_> {
+    fn drop(&mut self) {
+        self.0.live_handles.fetch_sub(1, AtomicOrdering::Release);
+        self.0.readers.release(self.1);
+    }
+}
+
 impl Reader {
     /// This handle's seeks that hinted their stride window's directory
     /// (`Reader::scan_seek`); the writer's own count is
@@ -235,7 +246,10 @@ impl Reader {
             self.shared
                 .live_handles
                 .fetch_add(1, AtomicOrdering::Relaxed);
+            // Until the handle is made, whose own drop gives them back.
+            let claimed = ClaimedSlot(&self.shared, slot);
             self.publish_for_handle();
+            std::mem::forget(claimed);
         }
         // A handle made here looks as the writer's does in a store under a
         // cipher, for the rest a look is ahead of a read's walk
@@ -606,6 +620,10 @@ impl Reader {
         // scans see -- are filed now; the log is read on from where it
         // was, so nothing is filed twice.
         let mut since = Since::default();
+        // Read as of no state, a cut pass's mark (`Reader::upkeep_pass`),
+        // what this handle has read would be left out: the scan that asks
+        // for the builder has read the log since.
+        debug_assert_ne!(self.fs().log_gen.get(), u64::MAX, "a mark nobody read");
         if self.fs().log_gen.get() == gen {
             for i in from..self.fs().log_seen.get() {
                 let (id, _) = mem.log_at(i);

@@ -410,10 +410,11 @@ pub enum ReadAdvice {
     /// The other three tell the kernel what kind of access to expect and let
     /// it decide what to fetch. This one stops guessing: the reader is handed
     /// a `limit`, so it knows the span, plans the exact ranges its records
-    /// name and asks for those. There is no phase to detect and no mode to
-    /// switch, which makes it the simplest of the four rather than the most
-    /// elaborate -- whether it is also the fastest is a question for the
-    /// measurement.
+    /// name and asks for those, a window of at most a megabyte of an average
+    /// key's values and 1,024 keys ahead of the walk. There is no phase to
+    /// detect and no mode to switch, which makes it the simplest of the four
+    /// rather than the most elaborate -- whether it is also the fastest is a
+    /// question for the measurement.
     Prefetch,
 }
 

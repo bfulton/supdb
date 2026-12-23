@@ -395,3 +395,46 @@ scan_at_probe::scans
 # open that takes flags: 26 instructions a file, in a function of its own.
 +merge: supdb::bytes::MmapBytes::open_store 0.02
 +land: supdb::bytes::MmapBytes::open_store 0.0105
+# A partition's bounds over the snapshot and over each of its bases are one
+# value, made once and taken whole, so that no block is called clean by the
+# bounds of two snapshots.
++land: supdb::db::BuildCtx::snap_bounds 0.141
++land_many: supdb::db::BuildCtx::snap_bounds 0.2195
++land: supdb::db::SnapBounds::cuts_of 0.125
++land_many: supdb::db::SnapBounds::cuts_of 0.2485
++land: supdb::db::BuildCtx::table_bounds 0.0313
++land_many: supdb::db::Reader::rebase_tables 0.054
+# A walk of a piece's heads tells a key that ties with the bound's head from
+# one past it, so that a group of one head is walked once a block and not once
+# a bound: a compare a piece a block.
++land: supdb::db::bound_pieces_of 0.219
+# What a pass cut short leaves of a frozen table's writes is owed to the next
+# read of the log, and the step a pass reads is kept with it.
++land: supdb::db::FormsState::keep_frozen 0.0027
++work: supdb::db::FormsState::keep_frozen 0.0165
++land_many: supdb::db::FormsState::keep_frozen 0.0055
++land_many: supdb::db::Reader::complete_forms 0.0185
++land: supdb::db::Reader::settle_pending_more 0.0007
+# The walk over the log's entries, out of line of the look at the log
+# (`Reader::sync_log`), which falls by more than these.
++land: supdb::db::Reader::file_log 65.64
++work: supdb::db::Reader::file_log 4.44
++land_many: supdb::db::Reader::file_log 56.27
+# A grant of the records' place is counted by the store, and given back.
++land: supdb::db::Reader::hold_copies_look 0.0016
++land_many: supdb::db::Reader::hold_copies_look 0.0036
++work: supdb::db::Reader::hold_copies_look 0.011
+# A block's copy is made in one function, `copy_block`, whoever asks for it, and
+# `BuildCtx::materialize_with` loses more than these.
++land: supdb::db::BuildCtx::copy_block 70.63
++land_many: supdb::db::BuildCtx::copy_block 141.43
++land: supdb::db::BuildCtx::materialize 2.71
++land_many: supdb::db::BuildCtx::materialize 6.7
+# A settle passes by a block whose records do not read, and leaves its form.
++land: supdb::db::Reader::settle_each 1.87
++land_many: supdb::db::Reader::settle_each 1.36
++land: supdb::db::Reader::settle_moved 0.0009
+# The second copy of a block is out of the scan's loop: two moves a scan between
+# registers and the stack, and no question asked. The whole scan costs six
+# fewer, by the callback lent to the path that asks ahead alone.
++scan,scan_long: supdb::db::Reader::scan_blocks 2.01
