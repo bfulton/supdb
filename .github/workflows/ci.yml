@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        groups: [lint wasm ships, test-sync, test-durable, test-rest, unit test-fuzz, modes]
+        groups: [lint wasm ships, test-sync, test-durable, test-rest, unit test-fuzz, unit-cipher, modes]
     runs-on: ubuntu-24.04
     timeout-minutes: 21
     steps:
