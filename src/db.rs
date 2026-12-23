@@ -98,6 +98,7 @@ pub mod vault;
 // one module.
 mod ahead;
 mod block_cache;
+mod bounds;
 mod build;
 mod db_log;
 mod db_seams;

@@ -3803,7 +3803,11 @@ impl Reader {
                 });
         let moved = moved || unfiled;
         self.scan_tick(1, t);
-        if use_cache && moved {
+        // Before the snapshot moves, and for the counting merge (`STOPS`)
+        // too, which reads no table: the scan after it finds the log read
+        // and settles nothing (`moved`), and the tables it walks would be
+        // short of every write this one's look took from the log.
+        if (use_cache || STOPS) && moved {
             let t = self.tick_start();
             self.settle_pending()?;
             self.scan_tick(2, t);
@@ -3968,6 +3972,11 @@ impl Reader {
     /// when the cache is in use. A new generation -- a seal, a join, a
     /// merge, a fresh memtable -- makes this handle's tables and snapshot
     /// stale, so they are dropped and the log is read from its start.
+    ///
+    /// Whoever is answered that something moved settles what was read
+    /// (`settle_pending`) before the snapshot moves and before it returns:
+    /// the next reader of the log is answered that nothing did, and takes
+    /// the tables for current.
     pub(super) fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
@@ -4015,6 +4024,10 @@ impl Reader {
             n = n.min(seen.saturating_add(step));
         }
         if seen == n {
+            debug_assert!(
+                moved || self.fs().pending.borrow().is_empty(),
+                "writes read from the log and settled in no table"
+            );
             return moved;
         }
         if seen > n {

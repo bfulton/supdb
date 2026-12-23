@@ -351,13 +351,10 @@ impl Db {
         let parts = &cur.segs[..np_cur];
         segs.iter()
             .take_while(|s| s.level > 0)
-            .map(|seg| {
-                let was = parts.iter().position(|q| q.lo == seg.lo && q.hi == seg.hi);
-                match was {
-                    Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
-                    Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
-                    _ => seg.blob.id(),
-                }
+            .map(|seg| match part_at(parts, &seg.lo, &seg.hi) {
+                Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
+                Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
+                _ => seg.blob.id(),
             })
             .collect()
     }
@@ -399,10 +396,7 @@ impl Db {
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
         let np = segs.partition_point(|s| s.level > 0);
         let (parts, l0) = segs.split_at(np);
-        !parts.is_empty()
-            && l0
-                .iter()
-                .all(|s| parts.iter().any(|p| p.lo == s.lo && p.hi == s.hi))
+        !parts.is_empty() && l0.iter().all(|s| part_at(parts, &s.lo, &s.hi).is_some())
     }
 
     /// The partitions' bytes on disk. A free function over the segments,
