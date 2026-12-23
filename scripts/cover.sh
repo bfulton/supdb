@@ -137,25 +137,7 @@ report() {
     echo "cover: could not read the profile: it holds the counts of a binary the run does not name (build ID $other)"
     return 1
   }
-  "$bin/llvm-cov" export -format=lcov -instr-profile "$dir/cover.profdata" "$@" \
-    >"$dir/cover.lcov" 2>"$err" || {
-    cat "$err"
-    echo "cover: could not read the profile: llvm-cov read no counts for the binaries"
-    return 1
-  }
-  # One warning is the run's own: a function of the library that one
-  # binary calls and another does not has counts in the first's profile
-  # and a record of no counts in the second ("N functions have mismatched
-  # data"), and the line counts are the first's. That none was dropped is
-  # what the count of functions below holds; any other word from llvm-cov
-  # fails.
-  if grep -qv '^warning: [0-9]* functions have mismatched data$' "$err"; then
-    cat "$err"
-    echo "cover: could not read the profile: llvm-cov warned of the counts"
-    return 1
-  fi
-  sed 's/^warning: /cover: llvm-cov: /' "$err"
-  rm -f "$err"
+  exported "$dir/cover.profdata" "$dir/objects.txt" "$dir/cover.lcov" || return 1
   "$bin/llvm-profdata" show --all-functions "$dir/cover.profdata" >"$dir/functions.txt" 2>&1 || {
     tail -n 5 "$dir/functions.txt"
     echo "cover: could not read the profile: llvm-profdata named no functions"
@@ -165,6 +147,45 @@ report() {
   # shellcheck disable=SC2086
   python3 scripts/cover.py ${COVER_RELIST:+--relist} . "$dir/cover.lcov" "$dir/unreached.txt" $held || return 1
 }
+
+# PROFDATA read against each binary OBJECTS names, one at a time, into LCOV, a
+# record of every source for each. Of several binaries together llvm-cov takes
+# the first's record of a function and no other: a small function of the
+# library is compiled where it is called, a binary that calls it nowhere has a
+# record of it with no counts, and with that one first its lines can read as
+# unreached. A line or a function is reached where it is in any (cover.py).
+exported() {
+  : >"$3"
+  n=0
+  while IFS= read -r o; do
+    # A binary with nothing of the library in it has no record to read.
+    if "$bin/llvm-cov" export -format=lcov -instr-profile "$1" "$o" >"$3.one" 2>"$3.err"; then
+      n=$((n + 1))
+    elif ! grep -q ': no coverage data found$' "$3.err"; then
+      cat "$3.err"
+      echo "cover: could not read the profile: llvm-cov read no counts of $o"
+      return 1
+    fi
+    # A binary that has a function's record and calls it nowhere is warned of
+    # ("N functions have mismatched data"). That no count was dropped is what
+    # `cover.py --entered` holds; any other warning fails.
+    if grep '^warning: ' "$3.err" | grep -qv '^warning: [0-9]* functions have mismatched data$'; then
+      cat "$3.err"
+      echo "cover: could not read the profile: llvm-cov warned of the counts of $o"
+      return 1
+    fi
+    cat "$3.one" >>"$3"
+  done <"$2"
+  rm -f "$3.one" "$3.err"
+  [ "$n" -gt 0 ] || {
+    echo "cover: could not read the profile: llvm-cov read no counts for the binaries"
+    return 1
+  }
+}
+if [ "${1:-}" = exported ]; then
+  exported "$2" "$3" "$4"
+  exit $?
+fi
 
 # What a run's log says of each test that failed, in every binary of it: the
 # end of the log is of the last one alone.

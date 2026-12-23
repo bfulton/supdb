@@ -72,6 +72,8 @@ fn a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher() {
             },
             zpages: ZPages::Auto,
             zpages_under_cipher: true,
+            // Room enough that the gate moves by the test alone.
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts).unwrap();
