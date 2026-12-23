@@ -552,6 +552,8 @@ impl Maint {
             || sh.z_redrop_owe.load(AtomicOrdering::Acquire)
             || sh.z_finish_live.load(AtomicOrdering::Acquire) != 0
             || sh.retired_heads.len() > 0
+            // The trim thread unparks this one, but a wait in the turn's
+            // own work may have taken that.
             || sh.refill_due.load(AtomicOrdering::Acquire)
         {
             return false;
@@ -627,14 +629,13 @@ impl Maint {
             return None;
         }
         let mut clock = self.clock_due();
+        let mut rest = std::time::Duration::ZERO;
         if self.z_auto && (self.zsel.phase() == zselect::Phase::Suspect || self.z_past_fill) {
-            self.watch_rest = watch_rest_after(self.watch_rest);
-            clock = Some(clock.map_or(self.watch_rest, |c| c.min(self.watch_rest)));
+            rest = watch_rest_after(self.watch_rest);
+            clock = Some(clock.map_or(rest, |c| c.min(rest)));
             // Read afresh at the next step: what the group refaulted while
             // the store rested is no interval's (`z_refault_delta`).
             self.z_census_refaults = None;
-        } else {
-            self.watch_rest = std::time::Duration::ZERO;
         }
         raise_asleep(&self.shared.idle_asleep.0);
         if self.z_auto {
@@ -662,6 +663,8 @@ impl Maint {
                 return Some(MAINT_POLL);
             }
         }
+        // Taken only here: a look at the floor is no rest to double.
+        self.watch_rest = rest;
         Some(clock.unwrap_or(IDLE_FOREVER))
     }
 

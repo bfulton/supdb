@@ -6582,10 +6582,10 @@ pub(super) struct ZEvents {
     pub raw_rewarm_files: AtomicU64,
     pub raw_rewarm_bytes: AtomicU64,
     pub raw_rewarm_short: AtomicU64,
-    /// The busy wall less the CPU, nanoseconds, of the census's windows with
-    /// a commit inside whose reads faulted: written once a window, by reads
-    /// that waited on the device in it.
-    pub commit_waits: AtomicU64,
+    /// What the point reads that faulted waited, their wall less their CPU,
+    /// nanoseconds, in the census's windows, a commit inside or none:
+    /// written once a window, by reads that waited on the device in it.
+    pub read_waits: AtomicU64,
     /// `ZCounts::refills` and `ZCounts::refill_left`.
     pub refills: AtomicU64,
     pub refill_left: AtomicU64,

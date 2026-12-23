@@ -122,25 +122,81 @@ fn forms_are_published_for_the_handles_that_scan() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// What was waited on faults is the point reads' to charge the cache with
-/// only where point reads faulted: a scan's own is its own.
+/// What the cache is charged with is what the point reads that faulted
+/// waited since the last look, and only where the misfit is the cache's.
 #[test]
-fn faults_of_scans_alone_are_not_charged_to_the_cache() {
-    let (d, mut db) = store("scans-fault");
+fn the_cache_is_charged_with_what_faulting_reads_waited() {
+    let (d, mut db) = store("reads-fault");
     db.with_maint(|m| {
         let now = std::time::Duration::from_secs(100);
         let owed = |m: &Maint| m.shared.fault_ns.load(AtomicOrdering::Relaxed);
-        m.z_misfit_caches = true;
+        let wait = |m: &Maint, ns| zfile::ZEvents::add(&m.shared.z.read_waits, ns);
         m.z_kept = (u64::MAX, now);
-        let mut census = zselect::Census::default();
-        census.scans.faults = 9;
-        m.z_census_last.cwait += 500;
-        assert!(!m.z_faults_are_the_caches(&census, now));
+        wait(m, 500);
+        assert!(!m.z_faults_are_the_caches(now));
         assert_eq!(owed(m), 0);
-        census.reads.faults = 1;
-        m.z_census_last.cwait += 700;
-        assert!(m.z_faults_are_the_caches(&census, now));
+        m.z_misfit_caches = true;
+        wait(m, 700);
+        assert!(m.z_faults_are_the_caches(now));
         assert_eq!(owed(m), 700);
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle whose scans all go by the merged path, no partition there to
+/// hang blocks on or the forms off, is one the forms are published for:
+/// its next scan may take the block path.
+#[test]
+fn a_handle_that_scans_by_the_merged_path_is_a_scanner() {
+    for off in [false, true] {
+        let (d, mut db) = store(if off { "off" } else { "merged" });
+        let r = db.reader().unwrap();
+        let scanners = |db: &Db| db.shared.scan_handles.load(AtomicOrdering::Relaxed);
+        if off {
+            let op = r.entered();
+            r.signal_scan();
+            drop(op);
+        } else {
+            let merged = db.shared.scans_merged.load(AtomicOrdering::Relaxed);
+            let op = r.entered();
+            r.note_merged_scan();
+            r.note_merged_scan();
+            drop(op);
+            assert_eq!(
+                db.shared.scans_merged.load(AtomicOrdering::Relaxed),
+                merged + 1
+            );
+        }
+        assert_eq!(scanners(&db), 1, "off {off}");
+        db.scan(b"", usize::MAX, |_, _| ()).unwrap();
+        db.put(&7u32.to_be_bytes(), b"w");
+        db.commit().unwrap();
+        db.settle().unwrap();
+        assert!(!db.fs().dirty_any.get(), "off {off}: published for it");
+        drop(r);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The records' way back into the forms' room is owed work, whatever took
+/// the trim thread's unpark.
+#[test]
+fn a_store_that_owes_a_refill_does_not_sleep() {
+    let (d, mut db) = store("refill-owed");
+    db.with_maint(|m| {
+        // The flush's file is the next flush's to remove.
+        let tmps = std::mem::take(&mut m.retiring_tmps);
+        assert!(m.idle_now(), "premise: at rest");
+        m.shared.refill_due.store(true, AtomicOrdering::Release);
+        assert!(!m.idle_now());
+        m.z_refill_look();
+        m.z_rewarm_join();
+        assert!(m.idle_now(), "looked at");
+        m.retiring_tmps = tmps;
         Ok(())
     })
     .unwrap();

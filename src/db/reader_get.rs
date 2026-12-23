@@ -719,7 +719,7 @@ impl Reader {
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
             census_cpu_ns: rd.stat(|s| &s.zcfcpu),
-            census_commit_wait_ns: get(&ev.commit_waits),
+            census_read_wait_ns: get(&ev.read_waits),
             census_t_f_ns: get(&ev.census_costs[0]),
             census_t_hit_ns: get(&ev.census_costs[1]),
             census_t_hit_scan_ns: get(&ev.census_costs[2]),

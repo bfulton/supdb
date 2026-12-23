@@ -177,35 +177,82 @@ fn the_census_begins_with_the_refaults_as_they_stand() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A window beside a commit in which nothing faulted waited on no fault,
-/// however its wall and its CPU differ.
+/// What reads waited on faults is the wait of the point reads that
+/// faulted, and of no other operation: not a read's that took no fault,
+/// nor a scan's, whose wall is its callback's too, faulting or not.
 #[test]
-fn a_window_beside_a_commit_waits_for_nothing_where_nothing_faulted() {
-    let (d, mut db) = counted("no-fault", false);
+fn what_reads_waited_is_the_faulting_point_reads_own() {
+    let (d, mut db) = counted("waits", false);
     let h = reader(&db);
-    let slot = h.zcensus_slot().unwrap();
-    let closed = |db: &Db| {
-        db.shared.readers.slots[slot]
-            .zccommit
-            .load(AtomicOrdering::Relaxed)
-    };
-    for i in 0..400 {
-        // A wait of the caller's own, which is no fault's.
-        h.read_all(&key(i), |_| {
-            std::thread::sleep(std::time::Duration::from_micros(50))
-        })
-        .unwrap();
-        if i % 16 == 0 {
+    let inject = db.opts.zpages_inject.clone().unwrap();
+    let slow = || std::thread::sleep(std::time::Duration::from_millis(1));
+    let own = |h: &Reader| h.zwin.get().rwait[0];
+    h.read_all(&key(1), |_| slow()).unwrap();
+    h.scan(b"", 1, |_, _| {
+        inject.add_faults_between(1);
+        slow();
+    })
+    .unwrap();
+    assert_eq!(h.zwin.get().opflt[0], [0, 1], "premise: the scan's fault");
+    assert_eq!(own(&h), 0);
+    h.read_all(&key(1), |_| {
+        inject.add_faults_between(1);
+        slow();
+    })
+    .unwrap();
+    let waited = own(&h);
+    assert!(waited > 0, "a read's that faulted");
+    // Said as the window closes, a commit in it or none.
+    let total = |db: &Db| db.shared.z.read_waits.load(AtomicOrdering::Relaxed);
+    assert_eq!(total(&db), 0);
+    for commit in [true, false] {
+        let was = total(&db);
+        if !commit {
+            h.read_all(&key(1), |_| {
+                inject.add_faults_between(1);
+                slow();
+            })
+            .unwrap();
+        }
+        if commit {
             db.put(b"z", b"v");
             db.commit().unwrap();
         }
+        let owed = own(&h);
+        while h.zwin.get().rwait[0] != 0 {
+            h.count(&key(2)).unwrap();
+        }
+        assert_eq!(total(&db) - was, owed, "commit {commit}");
     }
-    assert!(closed(&db) > 0, "premise: a window with a commit in it");
-    let flt = db.shared.readers.slots[slot]
-        .zcrflt
-        .load(AtomicOrdering::Relaxed);
-    assert_eq!(flt, 0, "premise: no fault");
-    assert_eq!(db.shared.z.commit_waits.load(AtomicOrdering::Relaxed), 0);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// In a window past the length at which every read is stamped, the tail's
+/// stamps stand for its reads: each waits a fault, and the sum is theirs.
+#[test]
+fn a_long_windows_waits_are_all_its_reads() {
+    let (d, db) = counted("long", false);
+    let h = reader(&db);
+    let inject = db.opts.zpages_inject.clone().unwrap();
+    inject.window_ops.store(4_096, AtomicOrdering::Release);
+    inject.set_fault_cost(std::time::Duration::from_micros(1));
+    let read = || {
+        h.read_all(&key(1), |_| inject.add_faults_between(1))
+            .unwrap()
+    };
+    while h.zwin.get().n != 4_096 {
+        read();
+    }
+    let total = || db.shared.z.read_waits.load(AtomicOrdering::Relaxed);
+    let was = total();
+    let begun = h.zwin.get().reads;
+    for _ in begun..4_097 {
+        read();
+    }
+    assert!(h.zwin.get().reads < 4_096, "premise: the window closed");
+    assert_eq!(total() - was, 4_096_000);
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -256,6 +303,25 @@ fn the_rests_in_suspect_double_until_a_read() {
         Ok(())
     })
     .unwrap();
+    // Looks at the floor beside a read in flight, which holds what a flush
+    // retires, are no rests.
+    let h = db.reader().unwrap();
+    h.read_all(&key(1), |_| {
+        db.put(b"z", b"v");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.with_maint(|m| {
+            for _ in 0..8 {
+                assert_eq!(m.fall_asleep().unwrap(), MAINT_POLL, "premise");
+                m.awake(true);
+            }
+            assert_eq!(m.watch_rest, std::time::Duration::from_secs(1));
+            Ok(())
+        })
+        .unwrap();
+    })
+    .unwrap();
+    drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

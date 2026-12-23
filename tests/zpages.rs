@@ -12911,7 +12911,7 @@ fn windows_with_commits_count_for_the_rate_and_not_for_the_price_of_a_fault() {
     );
     assert!(c.census_t_hit_ns > 0 && c.sel_t_hit_ns > 0, "{c:?}");
     assert!(
-        c.census_commit_wait_ns >= 640 * 39_990,
+        c.census_read_wait_ns >= 640 * 39_990,
         "what the faults took, commits or none: {c:?}"
     );
     assert_eq!(
@@ -12952,8 +12952,9 @@ fn windows_with_commits_count_for_the_rate_and_not_for_the_price_of_a_fault() {
         );
     }
     assert_eq!(
-        c2.census_commit_wait_ns, c.census_commit_wait_ns,
-        "commit-free windows' waits are their busy time's: {c2:?}"
+        c2.census_read_wait_ns - c.census_read_wait_ns,
+        641 * 40_000,
+        "and in commit-free windows alike: {c2:?}"
     );
     // Commits and no fault past the read before them: nothing waited for.
     for _ in 0..640 {
@@ -12971,7 +12972,7 @@ fn windows_with_commits_count_for_the_rate_and_not_for_the_price_of_a_fault() {
         "{c3:?}"
     );
     assert_eq!(
-        c3.census_commit_wait_ns - c2.census_commit_wait_ns,
+        c3.census_read_wait_ns - c2.census_read_wait_ns,
         40_000,
         "the read that closed the windows before, and no other: {c3:?}"
     );

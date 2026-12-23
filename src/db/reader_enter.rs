@@ -628,7 +628,16 @@ impl Reader {
         // window has a stamped operation whose faults nobody knows.
         match f1 {
             Some(f1) if w.f0 != u64::MAX => {
-                w.opflt[h][c] = w.opflt[h][c].saturating_add(f1.saturating_sub(w.f0));
+                let flt = f1.saturating_sub(w.f0);
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(flt);
+                if flt > 0 && !w.scan {
+                    let wall = wall.as_nanos().min(u64::MAX as u128) as u64;
+                    let waited = match self.opts.inject().and_then(|i| i.fault_cost()) {
+                        Some(cost) => flt.saturating_mul(cost.as_nanos() as u64),
+                        None => wall.saturating_sub(cpu),
+                    };
+                    w.rwait[h] = w.rwait[h].saturating_add(waited);
+                }
             }
             _ => w.lost = true,
         }
@@ -710,6 +719,7 @@ impl Reader {
         w.busy = [0; 2];
         w.opcpu = [[0; 2]; 2];
         w.opflt = [[0; 2]; 2];
+        w.rwait = [0; 2];
         w.t0 = now;
     }
 
@@ -848,15 +858,16 @@ impl Reader {
         }
         if (self.state().gen, self.mem().committed_log()) != w.commit {
             bump(&s.zccommit, 1);
-            // No price of a fault is read off reads a commit ran beside, but
-            // what those that faulted waited is what they waited.
-            if flt > 0 {
-                zfile::ZEvents::add(&self.shared.z.commit_waits, busy.saturating_sub(cpu));
-            }
         } else {
             bump(&s.zcfwall, busy);
             bump(&s.zcfcpu, cpu);
             bump(&s.zcfflt, flt);
+        }
+        // No price of a fault is read off reads a commit ran beside, but
+        // what those that faulted waited is what they waited.
+        let waited = w.rwait[0].saturating_add(scale(w.rwait[1], tops[0], u64::from(w.sampled[0])));
+        if waited > 0 {
+            zfile::ZEvents::add(&self.shared.z.read_waits, waited);
         }
         // The least CPU an operation took, by class: the class's stamps'
         // CPU over their count, which is the window's CPU over its

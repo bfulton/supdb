@@ -1501,7 +1501,7 @@ pub(super) struct Maint {
     /// scans paid back, and the blocks walked at the last step.
     pub(super) z_lately: Lately,
     pub(super) z_walked: u64,
-    /// `ZCensusSums::waited` then.
+    /// `ZEvents::read_waits` then.
     pub(super) z_waited: u64,
     pub(super) z_census_slots: Vec<u64>,
     /// Whether the last decision wanted builds (`Decision::build`); the
@@ -1750,19 +1750,8 @@ pub(super) struct ZCensusSums {
     pub(super) fwall: u64,
     pub(super) fcpu: u64,
     pub(super) fflt: u64,
-    pub(super) cwait: u64,
     pub(super) mixed: u64,
     pub(super) skeys: u64,
-}
-
-impl ZCensusSums {
-    /// What the reads and scans have waited on their faults, nanoseconds:
-    /// their busy wall less their CPU.
-    pub(super) fn waited(&self) -> u64 {
-        self.fwall
-            .saturating_sub(self.fcpu)
-            .saturating_add(self.cwait)
-    }
 }
 
 impl std::ops::Deref for Maint {

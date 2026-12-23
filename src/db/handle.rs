@@ -396,6 +396,10 @@ pub(super) struct ZWindow {
     pub(super) busy: [u64; 2],
     pub(super) opcpu: [[u64; 2]; 2],
     pub(super) opflt: [[u64; 2]; 2],
+    /// What the stamped point reads that faulted waited, their wall less
+    /// their CPU, ns, the head's and the tail's. No scan's, whose wall is
+    /// its callback's too, and no read's that took no fault.
+    pub(super) rwait: [u64; 2],
     /// The operation in progress began at, by the wall, by its thread's
     /// CPU clock and by its thread's major faults (`u64::MAX`: unread),
     /// and whether it is one the window counted: the
@@ -521,6 +525,7 @@ impl ZWindow {
             busy: [0; 2],
             opcpu: [[0; 2]; 2],
             opflt: [[0; 2]; 2],
+            rwait: [0; 2],
             t0: now,
             c0: 0,
             f0: 0,

@@ -1868,7 +1868,9 @@ impl Maint {
     /// the group's count, or the store's own faults where it has none. Over
     /// too once none has come for a model's period, the look for the raw
     /// files begun (`z_refill_look`) counting as one: records that never
-    /// left have nothing to bring back.
+    /// left have nothing to bring back. What bounds it is a count and no
+    /// time: at a refault a period it lasts as many periods as pages were
+    /// given, and forgives no more than one fault for each of them.
     pub(super) fn z_refilling(
         &mut self,
         census: &zselect::Census,
@@ -1915,13 +1917,9 @@ impl Maint {
     /// do stand down for it only where that outgrows what the scans pay
     /// back (`outgrown`). With scans that use what they cost, nothing would
     /// end the faults but the form.
-    pub(super) fn z_faults_are_the_caches(
-        &mut self,
-        census: &zselect::Census,
-        now: std::time::Duration,
-    ) -> bool {
+    pub(super) fn z_faults_are_the_caches(&mut self, now: std::time::Duration) -> bool {
         let sh = self.shared.clone();
-        let total = self.z_census_last.waited();
+        let total = sh.z.read_waits.load(AtomicOrdering::Relaxed);
         let waited = total.saturating_sub(std::mem::replace(&mut self.z_waited, total));
         let walked = sh.blocks_walked.load(AtomicOrdering::Relaxed);
         let paid = walked
@@ -1937,11 +1935,7 @@ impl Maint {
         }
         let caches =
             self.z_misfit_caches && now.saturating_sub(self.z_kept.1) <= zselect::S1_PERIOD;
-        let owed = if caches && census.reads.faults > 0 {
-            waited
-        } else {
-            0
-        };
+        let owed = if caches { waited } else { 0 };
         sh.fault_ns.fetch_add(owed, AtomicOrdering::Relaxed);
         outgrown(self.z_lately.step(now, owed, paid)) && caches
     }
@@ -2460,7 +2454,7 @@ impl Maint {
             build,
             footprint,
             rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
-            displaced: self.z_faults_are_the_caches(&census, now),
+            displaced: self.z_faults_are_the_caches(now),
             refilling: self.z_refilling(&census, now),
         };
         let d = self.zsel.step(&input);
@@ -4523,7 +4517,6 @@ impl Maint {
             fwall: rd.stat(|s| &s.zcfwall),
             fcpu: rd.stat(|s| &s.zcfcpu),
             fflt: rd.stat(|s| &s.zcfflt),
-            cwait: shared.z.commit_waits.load(AtomicOrdering::Relaxed),
             mixed: rd.stat(|s| &s.zcmixed),
             skeys: rd.stat(|s| &s.zcskeys),
         };

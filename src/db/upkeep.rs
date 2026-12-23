@@ -2833,21 +2833,6 @@ impl Db {
 mod unscanned_tests {
     use super::*;
 
-    #[test]
-    fn reads_waited_their_faulting_windows_wall_less_their_cpu_commits_or_none() {
-        let sums = |fwall, fcpu, cwait| {
-            ZCensusSums {
-                fwall,
-                fcpu,
-                cwait,
-                ..ZCensusSums::default()
-            }
-            .waited()
-        };
-        assert_eq!(sums(10, 3, 5), 12);
-        assert_eq!(sums(3, 10, 5), 5);
-    }
-
     /// What the look for forms nobody scans does with its state: an ask that
     /// stands is not made again, a walk the writer's own scans have not said is
     /// said first, and with nothing owed the time and the reads begin anew.
