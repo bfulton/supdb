@@ -261,9 +261,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   under `Isolation::Dirty` that scanned a batch staged on an ordered run scans
   it still after its commit failed, where every other read has lost it. Done
   when it loses it too.
-- **Miri in a gate.** It found the memtable's index freed under a live borrow
-  and runs in no gate. Done when a group outside the default set runs the
-  library's tests under it and is green.
+- **The rest of the unsafe code under Miri.** The `miri` group runs the key
+  index, the block decoder and a segment's reads. Not run under it: `reserve`,
+  `crypt`, `ordindex`, `block`, and in the store the radix index, the memtable
+  without locks and the index of puts. Done when the group runs the tests of
+  each that map no file.
 
 ### Encryption
 
