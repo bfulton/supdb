@@ -73,8 +73,8 @@ use super::*;
 /// whether or not its seal has landed. The run's file reaches the device
 /// by other ways as well: the thread behind the run's writer fdatasyncs
 /// it once the file is `SegmentOptions::sync_ahead` long and, where the
-/// policy leaves commits unsynced, waits for the writeback of each megabyte
-/// before the table gives up the memory that held it, the kernel
+/// policy leaves commits unsynced, waits for the writeback of what is written, a megabyte
+/// at a time, before the table gives up the memory that held it, the kernel
 /// writes back its pages, and a run that closes has its records synced by
 /// the flush that closes it and its whole file
 /// by its seal. A crash that keeps such bytes and loses older frames of

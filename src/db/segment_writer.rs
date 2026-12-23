@@ -985,13 +985,14 @@ pub(super) fn run_write_fault(
     }))
 }
 
-/// What a run's helper waits for the writeback of at a time
-/// (`AlignedWriter::back`): one block of the run's table (`STREAM_SHIFT`).
-/// A block is given up once the device has taken its bytes, and until then
-/// the run takes a fresh one, every page of it a fault: with the wait at
-/// `SegmentOptions::sync_ahead` a run of a hundred thousand keys made nine
-/// blocks and with this three. A wait and not a sync, since a sync flushes
-/// the device and nothing here is acknowledged.
+/// The most a run's helper waits for the writeback of at a time
+/// (`AlignedWriter::back`): one block of the run's table (`STREAM_SHIFT`),
+/// or an eighth of `SegmentOptions::sync_ahead` where that is less. A block
+/// is given up once the device has taken its bytes, and until then the run
+/// takes a fresh one, every page of it a fault. A wait and not a sync, since
+/// a sync flushes the device and nothing here is acknowledged; where only a
+/// sync says that the bytes were taken (`vault::File::written_back`), the
+/// helper makes the one and leaves the rest to `sync_ahead`'s.
 pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
 
 /// The thread behind a segment's writer (`SegmentOptions::sync_ahead`):
@@ -1065,7 +1066,7 @@ impl HelperShared {
     /// code stored, before the extent it covers is moved.
     fn answered(&self, r: std::io::Result<()>, seams: Option<&HelperSeams>) {
         let Err(e) = r else { return };
-        let code = e.raw_os_error().unwrap_or(libc::EIO);
+        let code = crate::error::raw_code(&e).unwrap_or(libc::EIO);
         let _ =
             self.error
                 .compare_exchange(0, code, AtomicOrdering::AcqRel, AtomicOrdering::Acquire);
@@ -1107,14 +1108,16 @@ impl HelperSeams {
     /// `vault::File::written_back`, failed where a sync would be.
     #[cold]
     #[inline(never)]
-    pub(super) fn written_back(&self, dup: &vault::File, at: u64, len: u64) -> std::io::Result<()> {
+    pub(super) fn written_back(
+        &self,
+        dup: &vault::File,
+        at: u64,
+        len: u64,
+    ) -> std::io::Result<vault::Waited> {
         if self.fail.is_some() || self.fault.as_ref().is_some_and(|f| f.armed()) {
-            return self.sync(dup);
+            return self.sync(dup).map(|()| vault::Waited::Range);
         }
-        match self.fault.as_ref().map_or(0, |f| f.range()) {
-            0 => dup.written_back(at, len),
-            code => Err(std::io::Error::from_raw_os_error(code)),
-        }
+        dup.written_back(at, len)
     }
 
     #[cold]
@@ -1161,15 +1164,6 @@ impl HelperSeams {
 pub(super) struct Behind {
     pub(super) ahead: u64,
     pub(super) back: u64,
-}
-
-/// Whether `e` is the kernel's or the filesystem's word that it waits for no
-/// range, which says nothing of the bytes.
-fn no_answer(e: &std::io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM)
-    )
 }
 
 impl WriterHelper {
@@ -1265,28 +1259,6 @@ impl WriterHelper {
                 }
             }
             let stop = s.stop.load(AtomicOrdering::Acquire);
-            if back > 0 && !stop {
-                let taken = s.taken.load(AtomicOrdering::Acquire).max(synced);
-                if landed.saturating_sub(taken) >= back {
-                    let len = landed - taken;
-                    let r = match seams {
-                        Some(m) => m.written_back(dup, taken, len),
-                        None => dup.written_back(taken, len),
-                    };
-                    let r = r.map_err(vault::unmarked);
-                    if r.as_ref().is_err_and(no_answer) {
-                        // The blocks wait for the syncs, then.
-                        back = 0;
-                        if let Some(m) = seams {
-                            m.counted();
-                        }
-                        continue;
-                    }
-                    s.answered(r, seams);
-                    s.taken.fetch_max(landed, AtomicOrdering::AcqRel);
-                    continue;
-                }
-            }
             // No sync begins once a stop is asked: the fsync that closes
             // the segment covers what is left, and the finish waits for the
             // join.
@@ -1304,6 +1276,29 @@ impl WriterHelper {
                 s.taken.fetch_max(landed, AtomicOrdering::AcqRel);
                 s.flushes.fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
+            }
+            // After the sync, which is due by the bytes: a device no faster
+            // than the writer has a wait due at every turn.
+            if back > 0 && !stop {
+                let taken = s.taken.load(AtomicOrdering::Acquire).max(synced);
+                if landed.saturating_sub(taken) >= back {
+                    let r = match seams {
+                        Some(m) => m.written_back(dup, taken, back),
+                        None => dup.written_back(taken, back),
+                    };
+                    if let Ok(vault::Waited::Synced) = r {
+                        // No range is waited for here, so the blocks wait
+                        // for the syncs from now on.
+                        back = 0;
+                        s.synced.fetch_max(landed, AtomicOrdering::AcqRel);
+                        s.taken.fetch_max(landed, AtomicOrdering::AcqRel);
+                        s.flushes.fetch_add(1, AtomicOrdering::Relaxed);
+                        continue;
+                    }
+                    s.answered(r.map(|_| ()), seams);
+                    s.taken.fetch_max(taken + back, AtomicOrdering::AcqRel);
+                    continue;
+                }
             }
             if stop {
                 // A stop is asked after the section's last write; whatever
@@ -2651,8 +2646,17 @@ impl SegmentWriter {
         self.out.fault & RUN_ATTN_LOST != 0
     }
 
-    /// The failure of an fdatasync the writer's helper made, where its
-    /// thread stored one, kept as the writer's own sync keeps it
+    /// Whether the writer's helper has stored a failure (`helper_failed`).
+    #[inline(always)]
+    pub(super) fn helper_told(&self) -> bool {
+        self.out
+            .helper
+            .as_ref()
+            .is_some_and(|h| h.shared.error.load(AtomicOrdering::Acquire) != 0)
+    }
+
+    /// The failure of an fdatasync the writer's helper made, or of a
+    /// writeback it waited for, where its thread stored one, kept as the writer's own sync keeps it
     /// (`AlignedWriter::lose`): the writer hears the helper at its next
     /// sync of the file (`synced_all`), and a call that syncs nothing of
     /// the run asks here.
@@ -4464,6 +4468,10 @@ pub struct SegmentOptions {
     /// shape in two sittings. What the thread's sync saves the close, its
     /// presence beside the writer's last pieces and the finish costs
     /// more at those sizes, by a mechanism the stamps did not name.
+    /// A run whose commits are not synced starts the thread at two eighths of
+    /// this all the same, and syncs no sooner: the thread waits for
+    /// writebacks there, and what they give back is the memory of the run's
+    /// table (`RUN_BACK`).
     pub sync_ahead: u64,
     /// A test's: every fdatasync the helper thread of a writer made with
     /// these options would issue is skipped and reported as `EIO`, as a
@@ -4569,9 +4577,6 @@ pub struct HelperFault {
     pub(super) hold_row: std::sync::atomic::AtomicBool,
     pub(super) looked: std::sync::atomic::AtomicBool,
     pub(super) handed: std::sync::atomic::AtomicBool,
-    /// The system's code a wait for a range answers, zero for the kernel's
-    /// own answer (`no_range`).
-    pub(super) no_range: std::sync::atomic::AtomicI32,
     /// A duplicate of the description the error was reported to, the
     /// helper's.
     pub(super) met: std::sync::Mutex<Option<vault::File>>,
@@ -4589,9 +4594,6 @@ impl HelperFault {
         match *self {}
     }
     pub(super) fn refuses(&self) -> bool {
-        match *self {}
-    }
-    pub(super) fn range(&self) -> i32 {
         match *self {}
     }
     pub(super) fn helper_sync(&self, _: &vault::File) -> std::io::Result<()> {
@@ -4627,17 +4629,6 @@ impl HelperFault {
     /// failure is met whatever the thread's timing.
     pub fn arm(&self, on: bool) {
         self.armed.store(on, AtomicOrdering::Release);
-    }
-
-    /// The helper's waits for a range answer `code`, made on no file, as a
-    /// kernel or a filesystem without the call does; its syncs are the
-    /// file's.
-    pub fn no_range(&self, code: i32) {
-        self.no_range.store(code, AtomicOrdering::Release);
-    }
-
-    pub(super) fn range(&self) -> i32 {
-        self.no_range.load(AtomicOrdering::Acquire)
     }
 
     /// The helper waits, after its failed fdatasync returns and before it
@@ -5088,7 +5079,7 @@ impl PieceWriter {
         // Elsewhere nothing waits for a range, and the blocks wait for the
         // syncs (`vault::File::written_back`).
         if cfg!(target_os = "linux") {
-            self.0.out.back = RUN_BACK;
+            self.0.out.back = RUN_BACK.min(self.0.out.ahead / 8);
         }
     }
 

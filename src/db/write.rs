@@ -2728,6 +2728,11 @@ impl Db {
     /// `commit_direct` with a batch for the run's file.
     #[inline(always)]
     pub(super) fn commit_run_batch(&mut self) -> Result<()> {
+        // A failure the run's helper met is kept from here, as one of the
+        // log's is, before a byte of the batch is written.
+        if self.direct.as_ref().is_some_and(|d| d.w.0.helper_told()) {
+            return Err(self.run_helper_failed());
+        }
         if self.direct.is_none() {
             // In the file made ahead where it is ready (`Options::run_spare`):
             // its name is behind a directory sync already, so the run asks
@@ -3086,6 +3091,15 @@ impl Db {
             SealCounts::add(&self.shared.seal_counts.run_names, 1);
         }
         Ok(())
+    }
+
+    /// The failure the open run's helper stored, kept (`run_failed`).
+    #[cold]
+    #[inline(never)]
+    fn run_helper_failed(&mut self) -> std::io::Error {
+        let d = self.direct.as_mut().expect("the caller found its helper");
+        let e = d.w.0.helper_failed().expect("the caller found its failure");
+        self.run_failed(e)
     }
 
     /// A failed sync of the run's file: a write's failure is the answer,

@@ -6825,7 +6825,8 @@ fn a_sync_over_a_run_whose_helper_sync_failed_answers_it_and_keeps_it() {
         ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
     };
     let mut db = Db::create(&d, opts).unwrap();
-    sr_commits(&mut db, 0, 3000, 1000);
+    // One commit, since one after the failure would answer it.
+    sr_commits(&mut db, 0, 3000, 3000);
     wait_count(&failed, 1, "the run's helper never took its turn at a sync");
     assert!(db.run_synced_bytes().is_some(), "the run is open");
     assert!(
@@ -6858,7 +6859,8 @@ fn a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it() {
         ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
     };
     let mut db = Db::create(&d, opts).unwrap();
-    sr_commits(&mut db, 0, 3000, 1000);
+    // One commit, since one after the failure would answer it.
+    sr_commits(&mut db, 0, 3000, 3000);
     // The count follows the helper's store of the error.
     wait_count(&failed, 1, "the run's helper never took its turn at a sync");
     assert!(db.run_synced_bytes().is_some(), "premise: the run is open");
@@ -6990,54 +6992,6 @@ fn a_run_gives_its_blocks_up_behind_their_writeback() {
     }
 }
 
-/// Where the kernel or the filesystem waits for no range, its word is no
-/// failure and gives up no block: the blocks wait for the helper's sync,
-/// `sync_ahead` on, and no commit or sync is refused.
-#[test]
-fn a_runs_blocks_wait_for_the_sync_where_no_range_is_waited_for() {
-    let key = |i: u32| format!("key-{i:06}").into_bytes();
-    let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
-    for code in [libc::ENOSYS, libc::EINVAL] {
-        let d = scratch(&format!("dur-run-norange-{code}"));
-        let fault = std::sync::Arc::new(HelperFault::default());
-        fault.no_range(code);
-        let opts = Options {
-            segment: SegmentOptions {
-                helper_fault: Some(fault.clone()),
-                ..Default::default()
-            },
-            ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
-        };
-        let mut db = Db::create(&d, opts).unwrap();
-        let mut n = 0;
-        let mut commit = |db: &mut Db, keys: u32| {
-            for i in n..n + keys {
-                db.append(&key(i), &val(i));
-            }
-            n += keys;
-            db.commit().unwrap();
-            n
-        };
-        commit(&mut db, 20_000);
-        wait_count_fault(&fault, "the wait that was not answered");
-        (0..20).for_each(|_| _ = commit(&mut db, 1));
-        assert_eq!(db.stream_recycled(), 0, "{code}: a block given up");
-        assert_eq!(db.run_device_synced(), Some((0, 0)), "{code}: premise");
-        commit(&mut db, 25_000);
-        wait_for("the helper's sync of the run", || {
-            db.run_device_synced().is_some_and(|(to, _)| to > 0)
-        });
-        let last = commit(&mut db, 1);
-        assert!(db.stream_recycled() >= 7, "{code}: a synced block kept");
-        db.sync().unwrap();
-        for i in 0..last {
-            assert_eq!(read_vec(&db, &key(i)), [val(i)], "{code}: key {i}");
-        }
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
 /// The same of the syncs the run's helper makes behind its writer: the
 /// blocks they covered are given up, and none past one that failed, whose
 /// extent covers nothing; those given up before it still read.
@@ -7070,13 +7024,18 @@ fn a_run_gives_up_no_block_behind_its_helpers_failed_sync() {
     wait_for("the helper's sync of the run", || {
         db.run_device_synced().unwrap().0 > 2 << 20
     });
-    commit(&mut db, 10);
+    // Held before its failure is stored, so that this commit is answered
+    // `Ok` and gives up the last of what was taken before.
+    fault.hold_store(true);
+    fault.arm(true);
+    let last = commit(&mut db, 15_000);
     let gone = db.stream_recycled();
     assert!(gone >= 1, "a block the helper synced kept");
-    fault.arm(true);
-    commit(&mut db, 15_000);
+    fault.hold_store(false);
     wait_count_fault(&fault, "the helper's failed sync");
-    let last = commit(&mut db, 10);
+    // The next commit answers the failure, and gives up nothing.
+    db.append(&key(last), &val(last));
+    kept(db.commit(), "the commit after the helper's failed sync");
     assert_eq!(db.stream_recycled(), gone, "a block behind a failed sync");
     lose_page(&d.join("direct-00000000.tmp"), 5 << 20);
     for i in 0..last {

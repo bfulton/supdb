@@ -5746,15 +5746,17 @@ impl File {
     }
 
     /// `[at, at + len)` written back and waited for, a length of nothing
-    /// reaching the file's end, and the writeback's error read:
+    /// reaching the file's end, and the writeback's error read: by
     /// `sync_file_range` with both waits, which reports a writeback error
     /// the descriptor has not yet seen as an fsync does, once, and asks
     /// the filesystem for no journal commit and the device for no flush,
-    /// as an fsync would. Off Linux, where nothing waits for a range, the
-    /// file's sync.
-    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<()> {
+    /// as an fsync would. By the file's sync where that call's answer says
+    /// nothing of the bytes: off Linux, on a filesystem not known to write
+    /// the range (`ranges_reach_the_device`), and where the system has no
+    /// such call or refuses it. Which of the two is the answer.
+    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<Waited> {
         #[cfg(target_os = "linux")]
-        {
+        if self.ranges_reach_the_device() {
             let rc = self.sync_range(
                 at,
                 len,
@@ -5762,16 +5764,41 @@ impl File {
                     | libc::SYNC_FILE_RANGE_WRITE
                     | libc::SYNC_FILE_RANGE_WAIT_AFTER,
             );
-            if rc != 0 {
-                return Err(sync_failed(Error::last_os_error()));
+            if rc == 0 {
+                return Ok(Waited::Range);
             }
-            Ok(())
+            let e = Error::last_os_error();
+            if !matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::EOPNOTSUPP)
+            ) {
+                return Err(sync_failed(e));
+            }
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (at, len);
-            self.sync_data()
+        let _ = (at, len);
+        self.sync_data().map(|()| Waited::Synced)
+    }
+
+    /// Whether a waited `sync_file_range` of this file writes its pages:
+    /// on ext2, ext3, ext4, xfs and tmpfs. On overlayfs it answers `0` and
+    /// writes nothing, the pages being another inode's, so a filesystem is
+    /// named here once it is known to, and any other's files are synced.
+    #[cfg(target_os = "linux")]
+    fn ranges_reach_the_device(&self) -> bool {
+        let Some((fd, ..)) = self.fd_range(0, 0) else {
+            return false;
+        };
+        // SAFETY: plain integers, for which zeroes are a value.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: an open file, and a struct of the call's own to fill.
+        if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+            return false;
         }
+        const EXT: u32 = 0xef53;
+        const XFS: u32 = 0x5846_5342;
+        const TMPFS: u32 = 0x0102_1994;
+        matches!(st.f_type as u32, EXT | XFS | TMPFS)
     }
 
     /// Another open file description of the same file, for a thread that
@@ -7136,6 +7163,15 @@ fn stepped(kind: ErrorKind, words: String, cause: Error, marked: bool) -> Error 
     }
 }
 
+/// What waited for a range's writeback (`File::written_back`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waited {
+    /// `sync_file_range`, of the range alone.
+    Range,
+    /// The file's sync, of all of it.
+    Synced,
+}
+
 /// `e`, the failure of a sync or a barrier, marked as one (`SyncFailed`):
 /// of its kind, in its own words.
 #[cold]
@@ -7924,7 +7960,7 @@ pub(crate) mod tests {
             return;
         };
         assert!(c.cached >= 1 && c.busy() >= 1, "written, unsynced: {c:?}");
-        f.written_back(0, 0).unwrap();
+        _ = f.written_back(0, 0).unwrap();
         let c = f.cache_held(0, 0).unwrap();
         assert!(c.cached >= 1 && c.busy() == 0, "written back: {c:?}");
         // SAFETY: a name the call copies, and flags of none.
