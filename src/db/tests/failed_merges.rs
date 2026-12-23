@@ -1155,6 +1155,77 @@ fn a_join_waits_for_the_seals() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A merge's landing begins no join while a range is due a merge, by
+/// whatever makes it due: here a partition an older release left holding a
+/// deleted key, which no piece stands over.
+#[test]
+fn a_join_waits_for_the_merge_that_is_due() {
+    let d = scratch("join-due");
+    let mut model = Model::new();
+    let apart = Options {
+        join_partitions: false,
+        merge_plan_idle: false,
+        partition_on_flush: false,
+        l0_trigger: 1,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, apart.clone()).unwrap();
+    db.write_as_older_release(true);
+    for r in 0..8 {
+        write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+        // The last, since the next flush would merge it away.
+        if r == 7 {
+            db.delete(&key(705));
+            model.remove(&key(705));
+            db.commit().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(db.levels(), (8, 0), "premise");
+    drop(db);
+    let o = Options {
+        join_partitions: true,
+        ..apart
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    let bare = |db: &mut Db| {
+        db.with_maint(|m| Ok(m.segs().iter().filter(|s| s.bare).count()))
+            .unwrap()
+    };
+    assert_eq!(bare(&mut db), 1, "premise: one bare partition");
+    let begun = |db: &mut Db| {
+        db.with_maint(|m| {
+            let first = (m.segs()[0].lo.clone(), m.segs()[0].hi.clone());
+            m.start_compact(Some(vec![first]), false)?;
+            assert!(!m.compacting.is_empty(), "premise: a merge to land");
+            crate::bytes::wait_for("the merge's end", || m.merge_finished());
+            // No read since the last landing, or this one plans for it.
+            m.chain_life = m.scan_life();
+            m.collect();
+            let begun = m.compacting.iter().map(|c| c.inputs.len()).sum::<usize>();
+            let _op = m.op();
+            m.join_compact()?;
+            Ok((begun, m.segs().iter().filter(|s| s.bare).count()))
+        })
+        .unwrap()
+    };
+    assert_eq!(begun(&mut db), (0, 1), "a join ahead of a due merge");
+    // The plan makes the due merge, and with none due the landing joins.
+    let made = db.with_maint(|m| {
+        m.maybe_compact_at(1)?;
+        m.join_compact()
+    });
+    made.unwrap();
+    let (joined, bare) = begun(&mut db);
+    assert!(joined >= 4, "premise: they were there to join: {joined}");
+    assert_eq!(bare, 0, "premise: the due merge was the bare partition's");
+    holds(&db, &model, "joined");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A join of more than one output holds is not begun: cut into partitions
 /// again, it would be due at its own landing.
 #[test]
