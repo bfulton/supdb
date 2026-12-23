@@ -2795,7 +2795,7 @@ impl Paging for Paged {
         Some(have as f64 / (b - a + 1) as f64)
     }
 
-    #[cfg(all(test, feature = "cipher"))]
+    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
     fn given_back(&self, off: u64) -> bool {
         self.state[(off / CHUNK as u64) as usize].load(Ordering::SeqCst) == EMPTY
     }

@@ -621,7 +621,7 @@ pub(crate) trait Paging: Send + Sync {
     /// test that damages the file. `mapped` answers less: it stops counting
     /// a chunk once it is marked to go, and a read may take it back from
     /// the mark as it was.
-    #[cfg(all(test, feature = "cipher"))]
+    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
     fn given_back(&self, _off: u64) -> bool {
         false
     }
@@ -937,7 +937,7 @@ impl MmapBytes {
 
     /// Whether the chunk that holds the byte at `off` of a paged mapping has
     /// been given back (`Paging::given_back`).
-    #[cfg(all(test, feature = "cipher"))]
+    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
     pub(crate) fn given_back(&self, off: u64) -> bool {
         self.behind().is_some_and(|p| p.given_back(off))
     }
