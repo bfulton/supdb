@@ -2013,8 +2013,13 @@ impl Drop for Reader {
         // segment work, gone quiet with only snapshots' pins holding what
         // waits, sleeps with no deadline on that sweep.
         self.release();
-        // Its forms go with it, and leave the count of the handles'.
-        self.set_cache_bytes(0);
+        // A caller's handle's forms go with it, and leave the count of the
+        // handles'. Any other's are in no count, and the upkeep thread's
+        // own hold their tables only while the writer's upkeep is lent
+        // (`FormsCell`).
+        if self.counted {
+            self.set_cache_bytes(0);
+        }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
         }

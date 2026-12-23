@@ -1811,7 +1811,7 @@ impl Db {
     /// drop: a pass's panic is answered and not raised, since what the
     /// drop has yet to join would run on past it.
     pub(super) fn stop_upkeep(&mut self) -> Option<ThreadPanic> {
-        let unwound = if self.fs_home() {
+        let mut unwound = if self.fs_home() {
             None
         } else {
             self.bring_fs_home()
@@ -1820,7 +1820,8 @@ impl Db {
             u.stop.store(UPKEEP_STOP, AtomicOrdering::SeqCst);
             self.shared.upkeep.wake();
             if let Some(h) = u.handle.take() {
-                let _ = h.join();
+                // And a panic outside a pass, at the thread's own end.
+                unwound = unwound.or(h.join().err());
             }
         }
         unwound
