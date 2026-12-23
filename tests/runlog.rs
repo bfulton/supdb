@@ -4023,6 +4023,61 @@ fn a_run_damaged_before_a_chained_run_is_refused_and_nothing_touched() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A bit changed at each of forty-eight places of the first of two runs,
+/// the second one's marker naming a sync that covered both: the open
+/// refuses with the directory as found, or reads every commit.
+#[test]
+fn a_bit_of_a_run_a_later_runs_marker_names_is_refused_or_harmless() {
+    let opts = Options {
+        sync: SyncPolicy::EveryN(3),
+        ..common::options()
+    };
+    let d = scratch("run-bits");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    ordered_batch(&mut db, 0);
+    ordered_batch(&mut db, 1);
+    db.seal().unwrap();
+    ordered_batch(&mut db, 2);
+    ordered_batch(&mut db, 3);
+    db.crash();
+    let runs = begun_runs(&d);
+    assert_eq!(runs.len(), 2, "premise: two runs stand: {runs:?}");
+    let was = files_of(&d);
+    let len = std::fs::metadata(d.join(&runs[0])).unwrap().len() as usize;
+    let cut = scratch("run-bits-cut");
+    let (mut refused, mut whole) = (0, 0);
+    for hit in 0..48 {
+        let at = len * hit / 48 + 100;
+        let _ = std::fs::remove_dir_all(&cut);
+        std::fs::create_dir_all(&cut).unwrap();
+        for (n, b) in &was {
+            std::fs::write(cut.join(n), b).unwrap();
+        }
+        let mut b = std::fs::read(cut.join(&runs[0])).unwrap();
+        if at >= b.len() {
+            continue;
+        }
+        b[at] ^= 1;
+        std::fs::write(cut.join(&runs[0]), &b).unwrap();
+        let found = files_of(&cut);
+        match Db::open(&cut, opts.clone()) {
+            Ok(db) => {
+                assert!((0..4).all(|b| holds(&db, b)), "byte {at}: opened short");
+                whole += 1;
+            }
+            Err(e) => {
+                assert!(files_of(&cut) == found, "byte {at}: changed: {e}");
+                refused += 1;
+            }
+        }
+    }
+    println!("{refused} refused, {whole} whole");
+    assert!(refused > 0 && whole > 0, "premise: damage of both kinds");
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&cut);
+}
+
 /// A run copied in from another store, where it does not fit: one that
 /// starts inside the log's frames, and one of more records than the frames
 /// behind it leave it numbers. Each is refused with the directory as

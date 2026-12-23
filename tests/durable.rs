@@ -19833,6 +19833,117 @@ fn damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher() {
     damage_matrix("cipher", under_cipher());
 }
 
+/// Every sector of each log file of a sealed store zeroed in turn, and a
+/// bit changed at a hundred and fifty places of each: the open refuses, or
+/// reads every commit, or reads short of what nothing can name. That is
+/// the store's last commit, in the last page the log wrote, and where that
+/// page's own first sector is the one lost, the commits of that page: no
+/// page is written after it to say they were there.
+fn damage_past_a_seal(tag: &str, base: Options) {
+    let (sealed, after) = (40u32, 60u32);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        ..base
+    };
+    let d = scratch(&format!("dur-past-seal-{tag}"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // Keys in no order, so that the log takes every commit.
+    let k = |i: u32| format!("k{:08x}", i.wrapping_mul(0x9E37_79B9));
+    let v = |i: u32| format!("v{i:06}").repeat(28);
+    for i in 0..sealed + after {
+        db.put(k(i).as_bytes(), v(i).as_bytes());
+        db.commit().unwrap();
+        if i + 1 == sealed {
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+    }
+    db.crash();
+    let was = files_now(&d);
+    let logs: Vec<&String> = was.keys().filter(|n| n.starts_with("wal-")).collect();
+    let live = *logs.last().expect("premise: a log");
+    assert!(
+        was[live].len() > 2 * CUT_PAGE,
+        "{tag}: premise: a log of three pages or more"
+    );
+    let crash = scratch(&format!("dur-past-seal-{tag}-cut"));
+    let (mut refused, mut whole, mut short) = (0, 0, 0);
+    for &log in &logs {
+        let file = &was[log];
+        let last_page = (file.len() - 1) / CUT_PAGE * CUT_PAGE;
+        let zeroes = (0..file.len()).step_by(512).map(|at| (at, true));
+        let flips = (0..file.len())
+            .step_by((file.len() / 150).max(1))
+            .map(|at| (at, false));
+        for (at, zero) in zeroes.chain(flips) {
+            let mut f = file.clone();
+            if zero {
+                let end = (at + 512).min(f.len());
+                f[at..end].fill(0);
+            } else {
+                f[at] ^= 0x10;
+            }
+            let _ = std::fs::remove_dir_all(&crash);
+            std::fs::create_dir_all(&crash).unwrap();
+            for (name, bytes) in &was {
+                let bytes = if name == log { &f } else { bytes };
+                std::fs::write(crash.join(name), bytes).unwrap();
+            }
+            let what = format!(
+                "{tag}: {log} of {} bytes, {} {at}",
+                file.len(),
+                if zero { "sector" } else { "a bit of byte" }
+            );
+            let Ok(db) = Db::open(&crash, opts.clone()) else {
+                refused += 1;
+                continue;
+            };
+            let holds = |i: u32| read_vec(&db, k(i).as_bytes()) == [v(i).as_bytes()];
+            let held = (0..sealed + after).take_while(|&i| holds(i)).count() as u32;
+            for i in held..sealed + after {
+                assert!(
+                    read_vec(&db, k(i).as_bytes()).is_empty(),
+                    "{what}: commit {i} is there and commit {held} is not"
+                );
+            }
+            let lost = sealed + after - held;
+            if lost == 0 {
+                whole += 1;
+                continue;
+            }
+            short += 1;
+            let page = log == live && at >= last_page;
+            assert!(
+                page && (lost == 1 || (zero && at == last_page)),
+                "{what}: opened without the last {lost} commits"
+            );
+        }
+    }
+    println!(
+        "{tag}: {} logs: {refused} refused, {whole} whole, {short} short",
+        logs.len()
+    );
+    assert!(
+        refused > 0 && short > 0,
+        "{tag}: premise: damage of both kinds"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&crash);
+}
+
+#[test]
+fn damage_to_a_log_behind_a_seal_is_refused_or_loses_what_nothing_names() {
+    for (tag, seal_rotates_wal) in [("kept", false), ("rotated", true)] {
+        let o = Options {
+            seal_rotates_wal,
+            ..base()
+        };
+        damage_past_a_seal(tag, o.clone());
+        #[cfg(all(feature = "cipher", target_os = "linux"))]
+        damage_past_a_seal(&format!("cipher-{tag}"), ciphered(common::files(o)));
+    }
+}
+
 /// A spare whose pages are another life's -- here another store's live
 /// log, paged, written under id 0 and naming sequences far past anything
 /// this store reaches -- recycled into this store's next log: the pages
