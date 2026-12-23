@@ -756,8 +756,9 @@ mod pace_runs_tests {
         assert!(after([PACE_RUN_HIST - 1; 2], PACE_RUN_HIST - 1));
     }
 
-    /// The same of a store's commits: after two runs of eighty between
-    /// scans, no commit of the next eighty waits for the whole backlog.
+    /// The same of a store's syncing commits: after two runs of eighty
+    /// between scans, no commit of the next eighty waits for the whole
+    /// backlog, and each still holds for its share of it.
     #[test]
     fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
         let d =
@@ -767,7 +768,7 @@ mod pace_runs_tests {
             &d,
             Options {
                 upkeep: Upkeep::Background(1),
-                sync: SyncPolicy::Explicit,
+                sync: SyncPolicy::Always,
                 ..Options::default()
             },
         )
@@ -782,8 +783,11 @@ mod pace_runs_tests {
             db.scan(b"", 1, |_, _| ()).unwrap();
             for k in 1..=80u32 {
                 db.put(&k.to_be_bytes(), b"w");
+                let holds = |db: &Db| db.shared.upkeep.holds.load(AtomicOrdering::Relaxed);
+                let before = holds(&db);
                 db.commit().unwrap();
                 assert_eq!(db.pace_runs.len, k, "premise: one run a scan");
+                assert_eq!(holds(&db) - before, 1, "commit {k} is paced");
                 if db.pace_runs.hold_pays() {
                     held.push(k);
                 }
