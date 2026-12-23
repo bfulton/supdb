@@ -506,8 +506,9 @@ fn a_checkpoint_carries_on_from_the_stores_sequence() {
 
 /// The stores here read the memory of the machine (`machine_options`): the
 /// room a table is given (`room_top`) is the reading's, less what this
-/// process holds, and never the one a stated memory gives, which nothing is
-/// taken off. A store told a memory reads none.
+/// process holds, or none where the others hold too much, and never the one
+/// a stated memory gives, which nothing is taken off. A store told a memory
+/// reads none.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_stores_here_read_the_machines_memory() {
@@ -515,14 +516,14 @@ fn the_stores_here_read_the_machines_memory() {
         let (d, _) = dirs(name);
         let db = Db::create(&d, o).unwrap();
         let census = db.memory_census();
-        let top = census.iter().find(|(k, _)| k == "room_top");
-        let top = top.expect("premise: the first table was given a top").1;
+        let top = census.iter().find(|(k, _)| k == "room_top").map(|t| t.1);
         drop(db);
         let _ = std::fs::remove_dir_all(root_of(&d));
         top
     };
     let stated = top("room-stated", common::options());
-    assert_eq!(stated, common::ROOM / 3, "the room of a stated memory");
+    let room = Some(common::ROOM / 3);
+    assert_eq!(stated, room, "the room of a stated memory");
     assert_ne!(top("room-read", small(true)), stated, "the memory is read");
     assert_ne!(
         top("room-read-inline", small(false)),
