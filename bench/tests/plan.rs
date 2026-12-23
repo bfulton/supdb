@@ -147,7 +147,7 @@ fn a_runs_rows_are_its_plan() {
     let mut got: Vec<(String, u64)> = row
         .measurements
         .iter()
-        .filter(|m| m.size.is_some())
+        .filter(|m| m.size.is_some() && m.arm != supdb_bench::run::FLOOR_ARM)
         .map(|m| (m.arm.clone(), m.size.unwrap()))
         .collect();
     got.sort();
