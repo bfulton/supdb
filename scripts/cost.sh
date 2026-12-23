@@ -625,8 +625,9 @@ sys.exit(1 if red else 0)
 PY
     done
 fi
-# The hot lines no probe of a whole run reached: inlined into their callers
-# on both sides today, or gone. Named, not failed: a probe that matched no
+# The hot lines no probe of a whole run counted under their own name: inlined
+# into their callers on both sides today, whose counts hold theirs, or gone.
+# Named, not failed: a probe that matched no
 # line at all has failed above. A run of named probes reaches what those
 # probes run, so it names nothing.
 [ "$WHOLE" = 0 ] || python3 - "$ROOT/scripts/cost-hot.txt" "$W/out/seen" <<'PY'
@@ -638,7 +639,7 @@ lines = [l.strip() for l in open(sys.argv[1]) if l.strip() and l[0] not in "#!~@
 seen = {l.strip() for l in open(sys.argv[2])}
 for l in lines:
     if (l if l.endswith("::") else canon(l)) not in seen:
-        print(f"== hot line reached by no probe of this run: {l}")
+        print(f"== hot line under its own name in no probe of this run, inlined into its callers or gone: {l}")
 PY
 if [ "$status" -ne 0 ]; then
     echo "cost: RED"

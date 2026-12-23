@@ -4775,7 +4775,10 @@ impl Places {
     /// file before that one, no file between them holds a record past it,
     /// and the slot says the head of the file it needs: a place in a file
     /// that goes would leave the open to tell files of no record, retired,
-    /// from files of the history lost (`Wal::walk_of`).
+    /// from files of the history lost (`Wal::walk_of`). A file a power loss
+    /// left with nothing in it has no head (`Wal::note_heads`), and the slot
+    /// says the next one's, which follows the same record: that no record
+    /// stands between them is what its tag says.
     ///
     /// Said here and not noted where the file is begun, whose name may not
     /// be on the device yet: a slot that said its head while the file before
@@ -4793,19 +4796,19 @@ impl Places {
         if place.id >= needs_log {
             return Some(place);
         }
-        let head = self.heads.get(&needs_log);
+        let head = self.heads.range(needs_log..).next().map(|(_, h)| h);
         debug_assert!(
-            head.is_some(),
-            "nobody noted where file {needs_log} begins: a slot covers {covered}, {place:?}"
+            head.is_some_and(|h| h.tag == place.tag),
+            "{head:?} is the first head noted from file {needs_log} on, and does not follow \
+             {place:?}, which a slot covers to {covered}"
         );
-        debug_assert!(
-            head.is_none_or(|h| h.tag == place.tag),
-            "{head:?} begins past a record behind {place:?}, which a slot covers to {covered}"
-        );
-        Some(head.map_or(place, |&head| Place {
-            exact: place.exact,
-            ..head
-        }))
+        Some(
+            head.filter(|h| h.tag == place.tag)
+                .map_or(place, |&head| Place {
+                    exact: place.exact,
+                    ..head
+                }),
+        )
     }
 }
 
