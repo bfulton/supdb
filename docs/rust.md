@@ -93,9 +93,9 @@ limit of a scan counts keys, and it returns the number of keys it handed over.
 Under `Isolation::Latest` and `Isolation::Snapshot` a scan or a cursor sees each
 commit whole or not at all, however long it runs. Under `Isolation::Dirty` it
 sees the writer's staged batch as far as it had come when the read began, and
-nothing staged after. It may miss some of that batch where the writer, on another
-thread, leaves an ordered load or takes the batch back while the read is under
-way.
+nothing staged after. It may miss some of that batch, and never a committed key,
+where the writer, on another thread, leaves an ordered load or takes the batch
+back while the read is under way.
 
 ## What a store promises
 
