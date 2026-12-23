@@ -2405,10 +2405,15 @@ fn again(r: &Row) -> Result<String, String> {
         let _ = write!(c, " --pass-limit {l}");
     }
     // The arms take turns, so which they are is part of the row: its own,
-    // in the roster's order.
+    // in the order of its kind's roster, as every host names it: this
+    // build's own has no FASTER where none is built.
+    let roster: &[&str] = match r.machine.mem_limit_bytes {
+        Some(_) => &crate::engines::OOC_ARMS_EVERYWHERE,
+        None => &crate::engines::ARMS_EVERYWHERE,
+    };
     let arms: BTreeSet<&str> = r.measurements.iter().map(|m| m.arm.as_str()).collect();
     let mut arms: Vec<&str> = arms.into_iter().filter(|a| *a != "floor").collect();
-    let turn = |a: &str| crate::engines::ARMS.iter().position(|b| *b == a);
+    let turn = |a: &str| roster.iter().position(|b| *b == a);
     arms.sort_by_key(|a| turn(a).unwrap_or(usize::MAX));
     let _ = write!(c, " --arms {}", arms.join(","));
     if arms.iter().any(|a| cells::FIRST.contains(a)) {
@@ -4661,7 +4666,8 @@ mod tests {
             ),
             (
                 ROWS[2],
-                "sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --arms supdb,",
+                "sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --arms \
+                 supdb,supdb-nocache,",
             ),
             (
                 "runs/ooc/20261202T072813Z-5488cd3.json",

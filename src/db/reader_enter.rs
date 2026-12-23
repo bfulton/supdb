@@ -872,9 +872,10 @@ impl Reader {
     /// whose reads are the writer's own and see all it wrote, this does
     /// nothing: take a handle (`Db::reader`).
     ///
-    /// Set to the isolation the handle already reads under, it changes
-    /// nothing, but for `Snapshot`, which lets the one held go and takes a
-    /// new one.
+    /// `Isolation::Snapshot` takes the snapshot at this call, not at the next
+    /// read, as `snapshot` does. Set to the isolation the handle already
+    /// reads under, it changes nothing, but for `Snapshot`, which lets the
+    /// one held go and takes a new one.
     ///
     /// Changed from inside an operation of this handle's -- a read's
     /// callback, or while a cursor stands -- it is the isolation of every
