@@ -3440,8 +3440,7 @@ impl Reader {
         // The outermost scan of a store under a cipher is walked with
         // rests where it is long; a scan inside another read is lent what
         // that read is, and a rest of its own would be the other's. How
-        // long is long is asked in there: asked here, a scan of a store in
-        // the clear kept what the question reads across its start.
+        // long is long is asked in there.
         if self.zcensus_begin(true) {
             return self.scan_rested(from, limit, f);
         }
