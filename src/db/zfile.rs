@@ -10760,6 +10760,9 @@ impl ZInject {
     pub(super) fn late_ask(&self) -> Option<Duration> {
         match *self {}
     }
+    pub(super) fn switches_at_open(&self) -> bool {
+        match *self {}
+    }
     pub(super) fn take_asked_hold(&self) -> bool {
         match *self {}
     }
