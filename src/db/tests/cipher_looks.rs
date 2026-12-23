@@ -147,6 +147,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         let _op = db.op();
         assert!(db.r.state().segs_bare, "premise: and known to be");
     }
+    let op = db.op();
     let old = db.publish_writer(|cur| State {
         forms: Reader::forms_for(&cur.segs),
         forms_moved: std::sync::atomic::AtomicBool::new(false),
@@ -175,6 +176,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         layout: cur.layout.clone(),
     });
     db.published(old);
+    drop(op);
     let mut handed = 0;
     assert_eq!(db.scan(&key(1), 3, |_, _| handed += 1).unwrap(), 3);
     assert_eq!(handed, 0, "premise: counted, and nothing handed over");

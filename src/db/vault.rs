@@ -4550,8 +4550,9 @@ impl Vault {
     }
 
     /// A test's: the place a slot that covers up to `covered` and needs the
-    /// log from the file `needs_log` on would say.
-    #[cfg(test)]
+    /// log from the file `needs_log` on would say. Its one caller is a Linux
+    /// test's.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn place_of_slot(&self, covered: u64, needs_log: u64) -> Option<Place> {
         lock(&self.places).of_slot(covered, needs_log)
     }
