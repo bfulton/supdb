@@ -235,6 +235,17 @@ impl Maint {
     /// the returned segment's from here on, so that what it finds of the
     /// partition is noted where the next look reads it.
     pub(super) fn key_check_return(&mut self, ready: &[std::sync::Arc<Seg>]) -> bool {
+        self.key_check_return_as(ready, Seg::returned)
+    }
+
+    /// `key_check_return`, each segment made again by `again`: a segment on
+    /// its checks has a mapped file under it, which `Seg::returned` always
+    /// makes again, so one that cannot be is a test's to hand in.
+    pub(super) fn key_check_return_as(
+        &mut self,
+        ready: &[std::sync::Arc<Seg>],
+        again: impl Fn(&Seg) -> Option<Seg>,
+    ) -> bool {
         // One operation from the list it reads to the publish: the loop's
         // turn comes here in none, and the writer publishes beside it.
         let _op = self.op();
@@ -244,7 +255,7 @@ impl Maint {
             let Some(si) = segs.iter().position(|s| std::sync::Arc::ptr_eq(s, r)) else {
                 continue;
             };
-            match r.returned() {
+            match again(r) {
                 Some(seg) => {
                     segs[si] = std::sync::Arc::new(seg);
                     returned.push((r, segs[si].clone()));

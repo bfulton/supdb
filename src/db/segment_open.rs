@@ -1640,6 +1640,35 @@ mod taken_over_tests {
         });
         assert!(rests(&mut db), "nothing of a damaged section is owed");
         drop(db);
+        // A segment that cannot be made again on the plain mapping is on its
+        // checks for the open's life, alone: the others are returned.
+        let mut db = Db::open(&d, opts()).unwrap();
+        let on: Vec<_> = {
+            let _entered = db.entered();
+            db.segs()
+                .iter()
+                .filter(|s| s.lazy.is_some())
+                .cloned()
+                .collect()
+        };
+        assert!(on.len() > 1, "premise: several segments on their checks");
+        let first = on[0].blob.id();
+        let made = db
+            .with_maint(|m| {
+                let again = |s: &Seg| (s.blob.id() != first).then(|| s.returned()).flatten();
+                Ok(m.key_check_return_as(&on, again))
+            })
+            .unwrap();
+        assert!(made, "the others returned");
+        lazies(&db, &|l| {
+            assert!(
+                l.no_return.load(AtomicOrdering::Relaxed),
+                "a segment refused its return is owed one"
+            );
+        });
+        assert!(rests(&mut db), "no return left to make");
+        drop(on);
+        drop(db);
         // The turns' own end: returned, then the route taken down.
         let mut db = Db::open(&d, opts()).unwrap();
         while db
