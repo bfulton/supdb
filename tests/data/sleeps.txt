@@ -46,7 +46,6 @@ tests/zpages.rs	the_controller_serves_the_hottest_partition_raw_within_the_budge
 tests/zpages.rs	a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step	1	no look between steps over thirty turns of the loop: an absence; the loop's turns are not counted
 tests/zpages.rs	a_build_in_flight_at_the_crossing_has_the_file_it_dropped_asked_back	1	without the option nothing asks for the dropped file's pages: an absence of pages arriving in the kernel's cache
 tests/zpages.rs	a_finish_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns	1	reads that no form file or temp name moves after the crash returns: an absence over time
-tests/zpages.rs	readers_read_through_a_partitions_conversions_both_ways	1	paces the injected clock's looks against reader threads running in real time, so each period of the clock has reads in it (the heat the conversions price)
 src/db.rs	ZFinishEnd::drop	1	a cfg(test) hold (finish_end_pause) keeps the builder's thread past its give-back for real time, to widen the close-versus-thread race; the test releases it, and a deadline there would fire in a store thread's drop
 src/db.rs	hold_after_claim	1	a cfg(test) seam holds the claiming thread a set number of microseconds after its claim, to widen the race window: the length of the hold is the point, and no event ends it
 src/db.rs	a_retire_list_frees_each_item_once_and_never_early	1	paces the oldest epoch's advance across the pushers' run so the sweeps meet each epoch while pushes land: the overlap of two loads is the point

@@ -1051,6 +1051,13 @@ impl SegLazy {
     }
 }
 
+/// A segment's reader lies at the segment's start, so that a read hands it
+/// on with no sum made: behind the other fields, where the compiler lays
+/// it once the fields of the reader's source have no more spare values than
+/// theirs (`bytes::Own`), a read through a form file adds the reader's
+/// place two and a half times and a scan once an entry.
+const _: () = assert!(std::mem::offset_of!(Seg, blob) == 0);
+
 pub(super) struct Seg {
     pub(super) blob: SegBlob,
     /// The identity of this partition's key sequence: its own blob's id,

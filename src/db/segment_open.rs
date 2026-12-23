@@ -1457,13 +1457,6 @@ mod taken_over_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A segment's reader begins where the segment does, so a read hands it
-    /// on with no sum made (`bytes::Own`).
-    #[test]
-    fn a_segments_reader_lies_at_its_start() {
-        assert_eq!(std::mem::offset_of!(Seg, blob), 0);
-    }
-
     /// A builder ahead that reaches its state after a return holds the one
     /// the return published, which is made of what the commit it was named
     /// is; one that reaches it after a publish that changed the pieces holds

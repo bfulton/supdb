@@ -605,7 +605,7 @@ mod a_last_key_that_does_not_read {
 
     /// A store closed over one segment of `KEYS` keys, a partition or a
     /// piece, and with a piece of one key, `over`.
-    fn store(tag: &str, level: usize, over: &[u8]) -> (PathBuf, Options) {
+    fn store_over(tag: &str, level: usize, over: &[u8]) -> (PathBuf, Options) {
         let d =
             std::env::temp_dir().join(format!("supdb-next-promote-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -636,7 +636,7 @@ mod a_last_key_that_does_not_read {
     }
 
     /// The greatest segment of `db`, out of the cache, and the byte of its
-    /// envelope inside the chunk that holds what `at` finds in it.
+    /// file inside the chunk that holds what `at` finds in it.
     fn out_of_cache(db: &Db, d: &Path, at: impl Fn(&Seg) -> usize) -> (PathBuf, u64) {
         let off = {
             let _op = db.op();
@@ -655,13 +655,13 @@ mod a_last_key_that_does_not_read {
             let s = db.segs().iter().max_by_key(|s| s.blob.keys()).unwrap();
             s.raw().source().mapped_share(off, 1) == Some(0.0)
         });
-        let envelope = std::fs::read_dir(d)
+        let file = std::fs::read_dir(d)
             .unwrap()
             .map(|e| e.unwrap())
             .max_by_key(|e| e.metadata().unwrap().len())
             .unwrap()
             .path();
-        (envelope, crate::crypt::DATA_START + off / 4080 * 4096 + 100)
+        (file, 4096 + off / 4080 * 4096 + 100)
     }
 
     fn last_key(s: &Seg) -> usize {
@@ -700,7 +700,7 @@ mod a_last_key_that_does_not_read {
     #[test]
     fn leaves_its_range_to_the_merge() {
         for (tag, level) in [("unread-floor", 1), ("unread-piece", 0)] {
-            let (d, o) = store(tag, level, &between());
+            let (d, o) = store_over(tag, level, &between());
             let mut db = Db::open(&d, o.clone()).unwrap();
             let before = live(&db);
             let at = out_of_cache(&db, &d, last_key);
@@ -716,7 +716,9 @@ mod a_last_key_that_does_not_read {
                 .expect_err("a flush over a file that did not read");
             let asked = db.shared.refuse_links.1.load(AtomicOrdering::Acquire);
             assert_eq!(asked, 0, "{tag}: a promotion was decided");
-            let kept = vault::check(&db.dir).expect_err("premise: the failure kept");
+            let kept = db
+                .read_all(b"key", |_| {})
+                .expect_err("premise: the failure kept");
             assert!(
                 kept.to_string().contains("failed its check"),
                 "{tag}: {kept}, {e}"
@@ -736,7 +738,7 @@ mod a_last_key_that_does_not_read {
     /// own keys all read among them, and takes back the names it linked.
     #[test]
     fn stops_every_promotion_after_it() {
-        let (d, o) = store("unread-store", 1, &key(KEYS));
+        let (d, o) = store_over("unread-store", 1, &key(KEYS));
         let mut db = Db::open(&d, o).unwrap();
         assert_eq!(db.levels(), (1, 1), "premise: a piece to promote");
         let before = live(&db);
@@ -748,7 +750,10 @@ mod a_last_key_that_does_not_read {
         for k in 0..KEYS {
             let _ = db.read_all(&key(k), |_| {});
         }
-        assert!(vault::check(&db.dir).is_err(), "premise: a failure kept");
+        assert!(
+            db.read_all(b"key", |_| {}).is_err(),
+            "premise: a failure kept"
+        );
         flip(&at);
         db.with_maint(|m| {
             let _op = m.op();
@@ -769,7 +774,7 @@ mod a_last_key_that_does_not_read {
     #[test]
     fn leaves_no_write_past_every_key() {
         for shared in [false, true] {
-            let (d, o) = store("unread-greatest", 1, &between());
+            let (d, o) = store_over("unread-greatest", 1, &between());
             let mut db = Db::open(&d, o).unwrap();
             let past = key(KEYS);
             let op = db.op();

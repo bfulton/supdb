@@ -3399,7 +3399,11 @@ impl Maint {
             replaced.push((std::mem::replace(&mut segs[si], seg.clone()), seg));
         }
         // A promotion decided over a file that did not read is not named,
-        // as a merge's outputs are not (`compact_run`).
+        // as a merge's outputs are not (`compact_run`). A piece of keys
+        // that failed its check between a segment's first key and its last
+        // is no question of a promotion, which copies nothing: the reads
+        // answer it, before and after (`Reader::lazy_end`), and the merge
+        // that takes the segment.
         vault::check(&self.dir)?;
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;
