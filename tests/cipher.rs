@@ -1591,14 +1591,19 @@ fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
         ..small()
     };
     const KEYS: u32 = 400_000;
-    let key = |i: u32| format!("{i:07}{:.>100}", "").into_bytes();
+    // The keys above are their heads and tie the partition's, so that the
+    // walk reads a key of the partition a block and none of theirs.
+    let key = |i: u32| {
+        let pad = (i as usize + 1) % 2 * 100;
+        format!("{:08}{:.>pad$}", (i + 1) / 2 * 200, "").into_bytes()
+    };
     let mut past = Vec::new();
     for over in ["pieces", "unsealed"] {
         for by in ["scan", "cursor", "handle"] {
             let dir = common::scratch_name("table-in-budget");
             let mut db = Db::create(&dir, o.clone()).unwrap();
             for i in 0..KEYS {
-                db.put(&key(i), &noise(i, 200));
+                db.put(&key(2 * i), &noise(i, 200));
             }
             db.flush().unwrap();
             db.settle().unwrap();
@@ -1606,7 +1611,7 @@ fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
             drop(db);
             let mut db = Db::open(&dir, o.clone()).unwrap();
             for i in 0..KEYS {
-                db.put(&key(i), &[1; 8]);
+                db.put(&key(2 * i + 1), &[1; 8]);
                 if i % 100_000 == 99_999 && over == "pieces" {
                     db.commit().unwrap();
                     db.seal().unwrap();
@@ -1621,7 +1626,7 @@ fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
             );
             let built = db.blocks_built();
             db.restart_cipher_peak();
-            let from = key(KEYS / 2);
+            let from = key(KEYS);
             let mut got = Vec::new();
             let mut see = |k: &[u8], v: &[u8]| {
                 if v.len() == 8 {
@@ -1647,7 +1652,7 @@ fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
                 db.blocks_built() != built,
                 "the premise: {over} {by}: a block was built"
             );
-            let want: Vec<_> = (KEYS / 2..KEYS / 2 + 15).map(key).collect();
+            let want: Vec<_> = (0..7).map(|i| key(KEYS + 2 * i + 1)).collect();
             assert!(got == want, "{over} {by}");
             let peak = db.cipher_counts().unwrap().cache.peak;
             if peak >= 16 << 20 {

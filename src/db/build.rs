@@ -89,8 +89,9 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
 /// The first rank of the piece `p` at or past `from` whose key is not below
 /// `bound`: a bounds walk's step over it (`OrdIndex::advance_below`). In a
 /// store under a cipher the heads between are passed by the top level, which
-/// is in memory, so that a step reads a stride of them and the keys that tie
-/// however far it goes, with a rest before each key (`Reader::bounds_rest`).
+/// is in memory from the first seek on, so that a step reads a stride of
+/// them and the keys that tie however far it goes, with a rest before each
+/// key (`Reader::bounds_rest`).
 #[inline(always)]
 pub(super) fn advance_piece(p: &Seg, from: usize, bound: &[u8], rd: &Reader) -> usize {
     let from = match &rd.shared.pager {
@@ -361,7 +362,7 @@ impl<'s> BuildCtx<'s> {
         }
     }
     /// PROTOTYPE: where the snapshot's keys fall against the partition's
-    /// block boundaries. A rest as it goes (`Reader::bounds_rest`): a caller
+    /// block boundaries, resting as it goes (`Reader::bounds_rest`): a caller
     /// with a cursor over the partition puts it down first
     /// (`Reader::snap_ahead`).
     pub(super) fn snap_bounds(

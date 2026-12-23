@@ -555,7 +555,7 @@ src/db.rs	Reader::snap_ahead	pager	code	1	stays	a scan puts its cursor down befo
 src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	cipher	test	3	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	crypt	test	2	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
-src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	6	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	8	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	vault::tests	test	1	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	kind of form file	test	2	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists

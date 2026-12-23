@@ -1367,6 +1367,21 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
         assert_eq!(page(), epoch, "{who}: a look in the outermost read rests");
         drop(outer);
     }
+    // The upkeep thread's pass has no caller to be lent anything, and rests
+    // at whatever depth its bounds are walked, as its looks do.
+    let u = db.r.understudy();
+    let page = || {
+        readers.slots[u.pin_slot.unwrap()]
+            .page
+            .load(AtomicOrdering::SeqCst)
+    };
+    let (outer, inner) = (u.entered(), u.entered());
+    let epoch = readers.bump();
+    assert!(page() < epoch, "a pass: nothing has rested yet");
+    u.bounds_rest();
+    assert_eq!(page(), epoch, "a pass's bounds rest");
+    drop((inner, outer));
+    drop(u);
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1380,15 +1395,20 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
 #[test]
 fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
     const KEYS: u32 = 400_000;
-    // Every key told from its neighbours by its head, and a run of keys as
-    // long as an eighth of the store sharing one, with keys of two lengths,
-    // so that each that ties is read.
+    // A piece whose keys are their heads and tie the partition's, so that
+    // the walk reads the partition's alone; and one head for them all, with
+    // keys of two lengths, so that a step reads each of the piece's it
+    // passes.
     type KeyOf = fn(u32) -> Vec<u8>;
     let shapes: [(&str, KeyOf); 2] = [
-        ("apart", |i| format!("{i:07}{:.>100}", "").into_bytes()),
+        ("heads", |i| {
+            let pad = (i as usize + 1) % 2 * 100;
+            format!("{:08}{:.>pad$}", (i + 1) / 2 * 200, "").into_bytes()
+        }),
         ("tied", |i| {
             let pad = 90 + i as usize % 2;
-            format!("{}{:->10}{i:07}{:.>pad$}", i / 50_000, "", "").into_bytes()
+            let run = i / (2 * KEYS - 2);
+            format!("{run}{:->10}{i:07}{:.>pad$}", "", "").into_bytes()
         }),
     ];
     for (what, key) in shapes {
@@ -1406,51 +1426,71 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         };
         let mut db = Db::create(&dir, o.clone()).unwrap();
         for i in 0..KEYS {
-            db.put(&key(i), &[7; 100]);
+            db.put(&key(2 * i), &[7; 100]);
         }
         db.flush().unwrap();
         db.settle().unwrap();
-        for i in (0..KEYS).step_by(2) {
-            db.put(&key(i), b"again");
+        for i in 0..KEYS {
+            db.put(&key(2 * i + 1), b"between");
         }
         db.commit().unwrap();
         db.seal().unwrap();
         db.settle().unwrap();
         drop(db);
         let db = Db::open(&dir, o).unwrap();
+        // The indexes' top levels read, which their first seek reads the
+        // heads whole for, and the heads given back.
+        let segs = {
+            let _op = db.op();
+            db.segs().iter().for_each(|s| s.ord.top_now());
+            db.segs().to_vec()
+        };
+        let pager = db.shared.pager.as_ref().unwrap();
+        crate::bytes::wait_for("the cache emptied", || {
+            for s in &segs {
+                s.ord.advise_dontneed();
+                s.raw().advise_dontneed();
+            }
+            pager.held() == 0
+        });
         let _op = db.op();
-        let segs = db.segs();
         assert_eq!(
             segs.iter().map(|s| s.level > 0).collect::<Vec<_>>(),
             [true, false],
             "{what}: premise: a piece over a partition"
         );
         let (seg, p) = (&segs[0], &segs[1]);
-        let pager = db.shared.pager.as_ref().unwrap();
+        let held = |of: &str| {
+            let peak = pager.counts().peak;
+            assert!(peak < 10 << 20, "{what}: {of} held {peak} bytes");
+            let _ = db.r.build_rest();
+            pager.restart_peak();
+        };
         let _ = db.r.build_rest();
-        let before = pager.held();
-        let last = key(KEYS - 2);
+        pager.restart_peak();
+        let before = pager.counts().fills;
+        let last = key(2 * KEYS - 4);
         assert_eq!(
             advance_piece(p, 0, &last, &db.r),
-            p.blob.keys() - 1,
+            p.blob.keys() - 2,
             "{what}"
         );
-        if what == "apart" {
-            let took = pager.held().saturating_sub(before);
-            assert!(took < 1 << 20, "a step over every key read {took} bytes");
+        if what == "heads" {
+            let read = pager.counts().fills - before;
+            assert!(read > 0, "premise: a step reads heads that were not here");
+            assert!(read < 100, "a step over every key read {read} chunks");
         }
-        pager.restart_peak();
+        held("a step");
         let walks = AtomicU64::new(0);
-        bound_pieces_of(segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
+        bound_pieces_of(&segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
         assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "{what}");
         let at = p.bounds.get(seg.blob.id()).unwrap();
         for (b, &i) in at.iter().enumerate().skip(1).take(seg.blocks() - 1) {
-            let first = (b * CACHE_BLOCK).div_ceil(2);
-            assert_eq!(i as usize, first, "{what}: block {b}");
+            assert_eq!(i as usize, b * CACHE_BLOCK, "{what}: block {b}");
         }
-        let peak = pager.counts().peak;
-        assert!(peak < 16 << 20, "{what}: the walk held {peak} bytes");
+        held("the walk");
         drop(_op);
+        drop(segs);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

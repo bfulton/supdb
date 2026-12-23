@@ -338,3 +338,8 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
+# Register spills in the segment writer's row, from a key to its block, whose
+# source and calls are the same on both sides: read by instruction and
+# bisected, the count follows `src/db/onefile.rs` alone, which the probe never
+# runs, so that the compiler lays the loop's registers out another way.
++seal: seal_probe::seal 4.0
