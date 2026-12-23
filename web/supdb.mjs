@@ -27,7 +27,7 @@
 // runs synchronously and cannot miss. The await lives out here; nothing
 // inside the module ever suspends, so no Asyncify, no JSPI, no size cost.
 
-import { writeWhole } from "./cache.mjs";
+import { fileNamed, writeWhole } from "./cache.mjs";
 
 const NO_HANDLE = -1;
 
@@ -574,8 +574,7 @@ export async function openCached(wasm, cache) {
 /// into the file's: `(bytes) => decryptObject(bytes, key)` from `crypt.mjs`.
 /// The file in OPFS is then the plaintext.
 export async function fetchIntoOpfs(url, name, { decrypt } = {}) {
-  const root = await navigator.storage.getDirectory();
-  const file = await root.getFileHandle(`${encodeURIComponent(name)}.object`, { create: true });
+  const file = await fileNamed(name, "object");
   const res = await fetch(url);
   if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
   let bytes = new Uint8Array(await res.arrayBuffer());

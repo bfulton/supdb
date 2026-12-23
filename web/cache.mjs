@@ -113,6 +113,26 @@ function short(want, off, got) {
   return new Error(`supdb cache: asked ${want} bytes at ${off}, got ${got}`);
 }
 
+/// The file in OPFS that holds the `kind` of what `name` names, made where it
+/// is not there. A URL and a weak ETag hold characters no file's name may, so
+/// the name is escaped. A browser may refuse a name for its length, in words
+/// that do not say which: these do, under the error's own `name`.
+export async function fileNamed(name, kind) {
+  const root = await navigator.storage.getDirectory();
+  const file = `${encodeURIComponent(name)}.${kind}`;
+  try {
+    return await root.getFileHandle(file, { create: true });
+  } catch (cause) {
+    const e = new Error(
+      `supdb: the browser made no file in OPFS of ${file.length} characters for the name ` +
+        `${JSON.stringify(name)}: ${cause?.message ?? cause}`,
+      { cause },
+    );
+    e.name = cause?.name ?? e.name;
+    throw e;
+  }
+}
+
 /// Every byte of `bytes` written to a sync access handle at `at`, or a
 /// throw: the handle's `write` answers how many it made, which a full disk
 /// can leave short.
@@ -213,11 +233,8 @@ export class CachedBytes {
     c.busy = false;
     c.waiting = [];
 
-    const root = await navigator.storage.getDirectory();
-    // A URL and a weak ETag hold characters no file's name may.
-    const file = encodeURIComponent(name);
-    const dataFile = await root.getFileHandle(`${file}.pages`, { create: true });
-    const metaFile = await root.getFileHandle(`${file}.meta`, { create: true });
+    const dataFile = await fileNamed(name, "pages");
+    const metaFile = await fileNamed(name, "meta");
     try {
       c.data = await dataFile.createSyncAccessHandle();
       c.meta = await metaFile.createSyncAccessHandle();

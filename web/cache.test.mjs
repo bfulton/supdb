@@ -75,6 +75,7 @@ class Storage {
   directory() {
     return {
       getFileHandle: async (name) => {
+        if (name.length > 255) throw named(new Error("no"), "UnknownError");
         if (/[/\\]/.test(name) || name === "." || name === "..") throw new TypeError(`Name is not allowed: ${name}`);
         return {
           createSyncAccessHandle: async () => {
@@ -1169,6 +1170,22 @@ for (const how of ["short", "offline", "refused", "full"]) {
       await rejects((await open(st3)).ensure([[1000, 100]]), "SupdbCacheStale");
     }
   }
+  // A name whose file the browser refuses for its length is told as that, and
+  // the longest it takes opens.
+  {
+    const o = new Obj(0, 1000, 256);
+    const open = (name) => {
+      const st = new Storage();
+      mount(st);
+      return CachedBytes.open({ name, fetcher: o.fetcher(st), budgetBytes: 512, pageSize: 256 });
+    };
+    (await open("/".repeat(83))).close();
+    const e = await open("/".repeat(84)).then(() => assert.fail("opened"), (x) => x);
+    assert.equal(e.name, "UnknownError");
+    assert.match(e.message, /no file in OPFS of 258 characters for the name "\/{84}": no$/);
+    assert.equal(e.cause.message, "no");
+  }
+
   // And by the bytes: an object republished under its name, of its length or
   // another. The session that resumed over the old one and read from it is
   // told once; the next open refuses nothing, fetches the first page again

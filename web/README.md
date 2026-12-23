@@ -203,7 +203,10 @@ read the object's length and the first fetch throws. With `ETag` exposed too,
 a cache sees an object replaced by one of the same length at its next fetch,
 and throws `SupdbCacheStale`. It fetches only what it does not hold: one
 resumed under a reused name answers from the old object's pages until then, so
-name a cache after the object's version. An object republished under its name
+name a cache after the object's own address and version, kept short, since the
+name escaped is a file's name and a browser may limit its length. A presigned
+URL is no such name: its signature is another at every signing, so nothing is
+resumed and the caches before it stay. An object republished under its name
 is met by that error once, in a session that is reading it, and by none at the
 next open; the worker's `open` that meets it opens again by itself. Servers that
 give the same bytes several `ETag`s, as nginx does for copies written at
