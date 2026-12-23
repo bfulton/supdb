@@ -256,3 +256,39 @@ fn a_dirty_read_begun_while_a_run_is_cut_reads_its_staged_tail() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// A writer that panics between a run's cut and the publish of the table in
+/// its place leaves no read under `Isolation::Dirty` waiting: the word on
+/// the run goes with the unwinding, and the read answers from the run.
+#[test]
+fn a_dirty_read_does_not_wait_for_a_writer_that_panicked() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-run-panic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        direct_ingest: true,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.append(b"k1", b"committed");
+    db.commit().unwrap();
+    db.append(b"k2", b"staged");
+    assert!(db.direct.is_some(), "premise: a run with a file");
+    let r = db.reader().unwrap();
+    r.set_isolation(Isolation::Dirty);
+    set_look(At::RunCut, || panic!("a test's, at the cut"));
+    let left = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.append(b"a", b"below")));
+    assert!(left.is_err(), "premise: the writer panicked at the cut");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        r.read_all(b"k1", |v| got.push(v.to_vec())).unwrap();
+        tx.send(got).unwrap();
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the read answers");
+    assert_eq!(got, [b"committed".to_vec()]);
+    reader.join().unwrap();
+    db.crash();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -3,6 +3,31 @@
 
 use super::*;
 
+/// A run the writer is taking from the live place (`MemTable::leaving`),
+/// until the table in its place is published. Between are the cut, which
+/// stores the lengths, and the state's copy and swap, where memory refused
+/// ends the process: nothing answers an error or waits for a reader. But a
+/// panic there, an assertion's, would leave the word on a table that stays
+/// live, and every read under `Isolation::Dirty` waiting for a publish that
+/// never comes: unwinding takes the word back, and those reads read the run
+/// as it was cut.
+struct Leaving(Option<std::sync::Arc<MemTable>>);
+
+impl Leaving {
+    fn of(run: std::sync::Arc<MemTable>) -> Leaving {
+        run.leaving.store(true, AtomicOrdering::Release);
+        Leaving(Some(run))
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(run) = &self.0 {
+            run.leaving.store(false, AtomicOrdering::Release);
+        }
+    }
+}
+
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
     /// which is the read-your-writes contract `Store::read_all` set.
@@ -3122,12 +3147,14 @@ impl Db {
             self.set_mem(fresh);
             return Ok(());
         };
-        let run = self.r.mem();
-        run.leaving.store(true, AtomicOrdering::Release);
-        run.truncate_entries(self.wkey.writing(), d.committed);
+        let mut left = Leaving::of(self.r.mem().clone());
+        self.r
+            .mem()
+            .truncate_entries(self.wkey.writing(), d.committed);
         #[cfg(test)]
         super::dirty::look(super::dirty::At::RunCut);
         let table = self.freeze_under(fresh);
+        left.0 = None;
         self.close_run(d, table)
     }
 
