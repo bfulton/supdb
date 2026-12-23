@@ -2710,6 +2710,15 @@ impl Maint {
                     if self.opts.promote() && self.promote_unpartitioned()? {
                         return Ok(());
                     }
+                    // A refused input is every merge's here, which takes the
+                    // whole store: told as a range's is, at a seal's landing
+                    // and not at the plans the reads make (`refused_due`).
+                    if !self.refused.is_empty() {
+                        if let Err(e) = self.refused_answer(&self.live_names()) {
+                            self.refused_due = Some(e);
+                            return Ok(());
+                        }
+                    }
                     return self.start_compact(None);
                 }
                 Ok(())
