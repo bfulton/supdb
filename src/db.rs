@@ -20,10 +20,9 @@
 //! a log append and one fdatasync where the policy syncs (`SyncPolicy`):
 //! the batch is durable whole, or its frame fails its check and replay
 //! stops before it. A seal writes its segment under a temp name, renames
-//! it into place and publishes it to readers, then fsyncs it, and only
-//! then writes the manifest slot that names it; no manifest is written
-//! while a seal's segments are published and unsynced, and seals land in
-//! the order they were handed. The log is kept across seals and rotates
+//! it into place, fsyncs it, publishes it to readers, and only then
+//! writes the manifest slot that names it. Until the publish the frozen
+//! table answers for it, and seals land in the order they were handed. The log is kept across seals and rotates
 //! by size; a log file is retired once a durable manifest covers every
 //! record in it. A crash between any two steps leaves a segment the
 //! manifest does not name, swept at open, beside a log that replays it,

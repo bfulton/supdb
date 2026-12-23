@@ -338,6 +338,12 @@ scan_at_probe::scans
 # calls.
 +land: supdb::db::BuildCtx::table_bounds 13
 +land: supdb::db::Maint::rank_before_publish 0.056
++land_many: core::ptr::drop_glue (over the engine) 0.0031
++land_many: supdb::db::BuildCtx::table_bounds 19.1
++land_many: supdb::db::Maint::join_seal 0.0052
++land_many: supdb::db::Maint::land_front 0.0036
++land_many: supdb::db::Maint::open_placed 7.96
++land_many: supdb::db::Maint::step_front 1.19
 # A landing's questions of every segment about every partition, but one
 # (`bound_pieces_of`) each a search (`part_at`, `fences_met`, `Among`, the sorted
 # names of `retire_segs`) where it was a walk: the searches and the sorts gain what the walks around them lose

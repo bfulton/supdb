@@ -1020,7 +1020,8 @@ impl Db {
             };
             let mut names = Vec::new();
             let mut facts = Vec::new();
-            // The files of every piece, unsynced until all are in place.
+            // The files of the pieces not yet synced, `SEAL_FILES_HELD`
+            // pieces' at most.
             let mut files: Vec<(vault::File, vault::File)> = Vec::new();
             // Those pieces made durable, each through its writer's own
             // handles, and the handles closed.
@@ -1559,11 +1560,15 @@ impl Db {
     ///
     /// Where every write was durable before the flush -- under
     /// `SyncPolicy::Always`, or with the log synced by the flush itself --
-    /// it is answered once its segment is written, and the segment takes
-    /// over from the table once its sync has returned. Until then, as long
-    /// as the device takes over that sync and, under a cipher, the store
-    /// over encrypting the segment, the table answers every read, a scan
-    /// several times slower than the segment will. A call that reports the
+    /// a flush that writes the store's first segment, with no delete in it
+    /// and no more than one partition's worth, is answered once that is
+    /// written: the segment takes over from the table once its sync has
+    /// returned. Any other flush leaves work behind the segment, an earlier
+    /// seal or a merge, and is answered once the sync and that are done.
+    /// After the early answer, for as long as the device takes over that
+    /// sync and, under a cipher, the store over encrypting the segment,
+    /// the table answers every read, a scan several times slower than the
+    /// segment will. A call that reports the
     /// store's segments (`Db::stats`, `Reader::levels`) waits for that
     /// moment, except inside a read of its own handle's, whose state the
     /// landing does not change. A caller that flushes to read fast makes
