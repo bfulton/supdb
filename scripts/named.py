@@ -45,9 +45,8 @@ IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 ITEM = re.compile(rf"^{IDENT}(::{IDENT})+(\(\))?$")
 ONE = re.compile(rf"^{IDENT}(\(\))?$")
 HOLE = re.compile(r"<[^>]*>|\*|…|\.\.\.")
-# A public item, with whatever attributes stand on it; and the attribute
-# that leaves it out of the crate as shipped.
-PUBLIC = r"((?:^[ \t]*#\[[^\n]*\]\n)*)^[ \t]*pub\s+(?:unsafe\s+)?(?:(?:fn|struct|enum|trait|const|static|type|mod|union)\s+{n}\b|{n}\s*:)"
+# A public item; and the attribute that leaves it out of the crate as shipped.
+PUBLIC = r"^[ \t]*pub (?:unsafe )?(?:(?:fn|struct|enum|trait|const|static|type|mod|union) {n}\b|{n}:).*$"
 SEAM = re.compile(r"#\[cfg\((?!not\b).*feature = \"testing\"")
 PATHLIKE = re.compile(r"^[\w./-]*(/|\.(rs|md|sh|py|txt|toml|yml|mjs|json))[\w./-]*$")
 
@@ -64,6 +63,7 @@ class Source:
                 self.paths.add(p)
         self.text = "\n".join(files.values())
         self.rust = {p: t for p, t in files.items() if p.endswith(".rs")}
+        self.held = {}
 
     def defines(self, name, text):
         n = re.escape(name)
@@ -75,9 +75,38 @@ class Source:
             re.M,
         )
 
+    def lines(self, name):
+        """The lines that hold `name`, by file: the patterns are slow over
+        the whole source, and each asks about one line."""
+        if name not in self.held:
+            self.held[name] = {}
+            for p, text in self.rust.items():
+                got, at = [], text.find(name)
+                while at >= 0:
+                    end = text.find("\n", at)
+                    end = len(text) if end < 0 else end
+                    got.append(text[text.rfind("\n", 0, at) + 1 : end])
+                    at = text.find(name, end)
+                if got:
+                    self.held[name][p] = "\n".join(got)
+        return self.held[name]
+
     def module(self, name):
         """The files of the module `name`, where it is one."""
         return [p for p in self.rust if p.endswith(f"/{name}.rs") or p.endswith(f"/{name}/mod.rs")]
+
+    @staticmethod
+    def attributes(text, at):
+        """The attributes on the item whose line starts at `at`."""
+        out = []
+        while at:
+            start = text.rfind("\n", 0, at - 1) + 1
+            line = text[start:at].strip()
+            if not line.startswith("#["):
+                break
+            out.append(line)
+            at = start
+        return "\n".join(out)
 
     def item(self, span):
         """Why the item path `span` is not in the source, or None."""
@@ -86,7 +115,8 @@ class Source:
             segs = segs[1:]
         scope = list(self.rust)
         for i, seg in enumerate(segs):
-            here = [p for p in scope if self.defines(seg, self.rust[p])]
+            having = self.lines(seg)
+            here = [p for p in scope if p in having and self.defines(seg, having[p])]
             impls = re.compile(rf"^impl\b[^{{;\n]*\b{re.escape(seg)}\b", re.M)
             mods = self.module(seg)
             if not here and not (i == 0 and mods):
@@ -94,10 +124,10 @@ class Source:
                 return f"`{seg}` is defined in no file of {where}"
             # What follows a module is in its file; what follows a type is
             # in a file that defines the type or has an impl of it.
-            within, scope = scope, mods if mods else [p for p in self.rust if p in here or impls.search(self.rust[p])]
+            within, scope = scope, mods if mods else [p for p in self.rust if p in here or p in having and impls.search(having[p])]
         # The last segment, in the files it was looked for in.
-        attrs = [m for p in within if p.startswith("src/")
-                 for m in re.findall(PUBLIC.replace("{n}", re.escape(segs[-1])), self.rust[p], re.M)]
+        attrs = [self.attributes(self.rust[p], m.start()) for p in within if p.startswith("src/") and segs[-1] in self.rust[p]
+                 for m in re.finditer(PUBLIC.replace("{n}", re.escape(segs[-1])), self.rust[p], re.M)]
         if len(segs) > 1 and attrs and all(SEAM.search(a) for a in attrs):
             return f"`{segs[-1]}` is public behind the `testing` feature alone"
         return None
