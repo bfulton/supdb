@@ -474,11 +474,12 @@ pub(super) const MANIFEST_CLEAN: u32 = 1;
 /// always holds a log file. A creation makes its log file and then renames its
 /// slot into place, and one sync of the directory covers both: the bit rests
 /// there on a filesystem that keeps a directory's changes in the order they
-/// were made, as a journal does. A creation's slot says so and so does every slot the segment work writes
-/// (`Maint::write_slot`); a checkpoint's, which holds no log, does not. A
-/// store whose slot says it and whose directory holds no log file has lost
-/// what the log held (`Db::log_refusal`). A release from before the bit
-/// neither reads nor writes it, and a slot without it says nothing.
+/// were made, as a journal does. A creation's slot says so and so does every
+/// slot the segment work writes (`Maint::write_slot`); a checkpoint's, which
+/// holds no log, does not. A store whose slot says it and whose directory
+/// holds no log file has lost what the log held (`Db::log_refusal`). A
+/// release from before the bit neither reads nor writes it, and a slot
+/// without it says nothing.
 pub(super) const MANIFEST_HAS_LOG: u32 = 2;
 
 /// The store's format version: one number for the files a store's

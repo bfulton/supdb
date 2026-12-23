@@ -3150,8 +3150,8 @@ fn lose_first_sector(p: &Path) {
 }
 
 /// A log that reads otherwise once its held file is copied is walked again,
-/// and refused for what the copy says, not replayed by what the walk before
-/// it found.
+/// and refused for what the copy says before the open removes a file, not
+/// replayed by what the walk before it found.
 #[test]
 fn a_held_log_that_reads_otherwise_once_copied_is_walked_again() {
     for (form, mut o) in forms() {
@@ -3164,6 +3164,9 @@ fn a_held_log_that_reads_otherwise_once_copied_is_walked_again() {
             db.commit().unwrap();
         }
         db.crash();
+        // A file the open sweeps once it has decided.
+        let swept = d.join("compact-00009999.tmp");
+        std::fs::write(&swept, b"left").unwrap();
         s.keep_pages();
         let hit = std::sync::Arc::new(std::sync::Mutex::new(false));
         let seen = hit.clone();
@@ -3183,6 +3186,7 @@ fn a_held_log_that_reads_otherwise_once_copied_is_walked_again() {
             "{form}: premise: the log's copy harmed"
         );
         assert!(e.to_string().contains("log"), "{form}: {e}");
+        assert!(swept.exists(), "{form}: refused after its sweeps: {e}");
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
     }
