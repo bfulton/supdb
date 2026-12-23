@@ -379,6 +379,88 @@ fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a scan reads to size its walk goes by the keys it is to hand over,
+/// and not by the deletes the store holds, in a table or in a piece, nor by
+/// the records of a piece that holds one: two records of each source the
+/// walk is over, where every value lies out of line, and as many as it is to
+/// hand over among records that hold theirs in line.
+#[test]
+fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-sized-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(22)),
+            seal_bytes: 256 << 20,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    const N: u32 = 20_000;
+    let key = |i: u32| format!("k{i:05}").into_bytes();
+    for i in 0..N {
+        db.put(&key(i), &[b'v'; 1000][..if i < 5_000 { 5 } else { 1000 }]);
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let looks = |db: &Db, what: &str, sources: usize| {
+        let h = db.reader().unwrap();
+        for (limit, from) in [
+            (10, 40),
+            (100, 1_000),
+            (10, 5_040),
+            (100, 6_000),
+            (1_000, 7_000),
+        ] {
+            crate::blob::APART_LOOKS.with(|n| n.set(0));
+            let mut n = 0;
+            h.scan(&key(from), limit, |_, _| n += 1).unwrap();
+            assert_eq!(n, limit, "{what}");
+            let read = crate::blob::APART_LOOKS.with(|n| n.get());
+            // Once a scan: each fits whole, or is counted as it is walked.
+            let most = if from < 5_000 { limit } else { 2 };
+            assert!(
+                read > 0 && read <= most * sources,
+                "{what}: {read} records read to size a scan of {limit}"
+            );
+        }
+    };
+    looks(&db, "none", 1);
+    {
+        // A run of far more than a rest's bytes is told by its ends, and not
+        // block by block up to them.
+        let h = db.reader().unwrap();
+        let _in = h.entered();
+        let raw = h.state().segs[0].raw();
+        let whole = raw.apart_bytes(5_000, raw.keys(), 1, SCAN_REST_BYTES);
+        assert!(whole > Some(2 * SCAN_REST_BYTES), "{whole:?}");
+    }
+    // As many deleted, above every scan, as a rest's bytes hold and more.
+    for i in N - 6_000..N {
+        db.delete(&key(i));
+        if i == N - 4_000 {
+            db.commit().unwrap();
+            looks(&db, "a table's few", 1);
+        }
+    }
+    db.commit().unwrap();
+    looks(&db, "a table's many", 1);
+    for i in 0..1_500 {
+        db.put(&key(i * 9), &[b'w'; 1000]);
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert!(
+        db.levels().1 > 0 && db.reader().unwrap().state().segs.iter().any(|g| g.bare),
+        "the premise: a piece that holds deleted keys"
+    );
+    looks(&db, "a piece's", 2);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A merge's walk rests at the step after its hold is asked to, between two
 /// of the rests it counts keys to.
 #[test]

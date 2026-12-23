@@ -3356,7 +3356,8 @@ impl Reader {
             if self.walks_narrow(at, n, gone) || self.walked_bytes(at, n, gone).is_some() {
                 return Some(n);
             }
-            if some && n <= 64 {
+            // Fewer keys to hand over make no fewer deleted ones to pass.
+            if some && (n <= 64 || Reader::walk_over(s, s.part_of(at), n, gone).1 - n >= n) {
                 return None;
             }
             if n <= 1 {
@@ -3418,8 +3419,9 @@ impl Reader {
         let s = self.state();
         let mut q = s.part_of(at);
         let (mut from, mut left, mut bytes) = (at, n, 0u64);
-        // A walk over more partitions than this is over records of nothing,
-        // and is walked by what it passes.
+        // A walk over more partitions than this is not counted: it is asked
+        // of fewer keys, down to one, and where the store holds deleted keys
+        // it is walked by what it passes (`rest_keys`).
         for _ in 0..64 {
             let (over, records) = Reader::walk_over(s, q, left, gone);
             let part = s.segs[..s.parts].get(q);
@@ -3433,7 +3435,7 @@ impl Reader {
                 if i == 0 && part.is_some() {
                     have = raw.keys().saturating_sub(rank);
                 }
-                bytes += Reader::records_bytes(raw, rank, records, SCAN_REST_BYTES)?;
+                bytes += self.records_bytes(raw, rank, records, left)?;
                 if bytes > SCAN_REST_BYTES {
                     return None;
                 }
@@ -3457,11 +3459,20 @@ impl Reader {
         crate::bytes::Bytes::len(raw.source()) > raw.index_bytes() as u64 + IN_LINE
     }
 
-    /// The bytes of `n` records of a segment from `rank` on, with their
-    /// values out of line: by the directory, and by each record's extents
-    /// where the segment holds any. `None` once past `most`.
+    /// The bytes of `n` records of a segment from `rank` on, no fewer, with
+    /// their values out of line: by the directory, and where the segment
+    /// holds any by the first and the last of them (`Blob::apart_bytes`), so
+    /// that what is read for it is no more than twice the `keys` the walk
+    /// is to hand over, however many it may pass. `None` past
+    /// `SCAN_REST_BYTES`, or where so few do not say.
     #[cfg(feature = "cipher")]
-    fn records_bytes(raw: &Blob<MmapBytes>, rank: usize, n: usize, most: u64) -> Option<u64> {
+    fn records_bytes(
+        &self,
+        raw: &Blob<MmapBytes>,
+        rank: usize,
+        n: usize,
+        keys: usize,
+    ) -> Option<u64> {
         let end = rank.saturating_add(n).min(raw.keys());
         if rank >= end {
             return Some(0);
@@ -3473,15 +3484,26 @@ impl Reader {
         };
         let mut bytes = to.saturating_sub(raw.record_offset(rank)?);
         if Reader::apart(raw) {
-            for r in rank..end {
-                if bytes > most {
-                    return None;
-                }
-                let (_, exts) = raw.exts_at(r)?;
-                bytes += exts.iter().map(|e| u64::from(e.len)).sum::<u64>();
-            }
+            bytes += raw.apart_bytes(rank, end, keys, SCAN_REST_BYTES)?;
+            debug_assert!(
+                bytes > SCAN_REST_BYTES || bytes >= Reader::records_bytes_each(raw, rank, end),
+                "a segment's values lie out of key order"
+            );
         }
-        (bytes <= most).then_some(bytes)
+        (bytes <= SCAN_REST_BYTES).then_some(bytes)
+    }
+
+    /// The bytes of the values out of line of the records `rank` to `end`,
+    /// by every record's extents: what `records_bytes` is held to under
+    /// debug assertions.
+    #[cfg(feature = "cipher")]
+    fn records_bytes_each(raw: &Blob<MmapBytes>, rank: usize, end: usize) -> u64 {
+        (rank..end)
+            .filter_map(|r| raw.exts_at(r))
+            .flat_map(|(_, exts)| exts.iter().copied().collect::<Vec<_>>())
+            .filter(|e| !e.is_inline())
+            .map(|e| u64::from(e.len))
+            .sum()
     }
 
     /// One walk of a scan under a cipher, from `at` over at most `most` keys
@@ -3605,8 +3627,10 @@ impl Reader {
 
     /// A walk of a scan under `Isolation::Dirty` whose store was written to
     /// after the scan began, in its callback or on the writer's thread:
-    /// bounded where it began, so that every walk of the scan reads one
-    /// state. The handle's snapshot and tables may hold what was written, so
+    /// bounded where it began, so that every walk after the one a write is
+    /// made in reads the state the scan began in. That walk itself is bounded
+    /// by nothing, as the reads of a handle under `Isolation::Dirty` are, and
+    /// may hand over what was written during it. The handle's snapshot and tables may hold what was written, so
     /// it is walked as a scan inside a scan is (`scan_nested`), and what the
     /// callback reads through the handle it reads unbounded, as elsewhere.
     #[cold]

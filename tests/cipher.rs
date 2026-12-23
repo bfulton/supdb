@@ -1666,10 +1666,83 @@ fn a_read_in_a_forked_child_is_refused_and_its_parents_reads_stand() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A scan reads one state of the store however many walks it is made in,
-/// under `Isolation::Dirty` too: what its callback has the writer put is in
-/// no later walk of it, in the clear and under a cipher, and is in what the
-/// callback itself reads.
+/// What the callback of a read under `Isolation::Dirty` has the writer put
+/// is in no walk of the read after the one it was put in, over keys the live
+/// table holds: that walk, of `SCAN_REST` keys at the most, may hand it over.
+#[test]
+fn a_dirty_reads_later_walks_read_none_of_what_was_put_in_the_first() {
+    let _quiet = one_at_a_time();
+    const N: u32 = 3000;
+    // `SCAN_REST`.
+    const WALK: u32 = 1024;
+    let sides = [(true, "scan"), (true, "range"), (true, "cursor")];
+    for (sealed, what) in sides
+        .into_iter()
+        .chain([(false, "range"), (false, "cursor")])
+    {
+        let dir = common::scratch_name("walks-dirty");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: match sealed {
+                    true => Encryption::Cipher(cipher(12)),
+                    false => Encryption::None,
+                },
+                seal_bytes: 256 << 20,
+                ..small()
+            },
+        )
+        .unwrap();
+        // Not in order, which would have the callback's puts begin a table of
+        // their own.
+        for i in (0..N).rev() {
+            db.put(&k(i), b"old");
+        }
+        db.commit().unwrap();
+        assert_eq!(db.unsealed_keys(), N as usize, "the premise: in the table");
+        let r = db.reader().unwrap();
+        r.set_isolation(supdb::Isolation::Dirty);
+        let mut n = 0;
+        let mut see = |key: &[u8], v: &[u8]| {
+            assert_eq!(key, k(n).as_slice(), "{what} sealed {sealed}");
+            assert!(
+                v == b"old" || v == b"new" && n < WALK,
+                "{what} sealed {sealed}: key {n} reads what was put after"
+            );
+            if n == 0 {
+                for i in 0..N {
+                    db.put(&k(i), b"new");
+                }
+            }
+            n += 1;
+        };
+        match what {
+            "scan" => r.scan(b"", usize::MAX, kv(&mut see)).map(drop),
+            "range" => r
+                .scan_range(b"", b"\xff", usize::MAX, kv(&mut see))
+                .map(drop),
+            _ => {
+                let mut c = r.cursor(b"", usize::MAX);
+                while let Some((key, v)) = c.next_value().unwrap() {
+                    see(key, v);
+                }
+                Ok(())
+            }
+        }
+        .unwrap();
+        assert_eq!(n, N, "{what} sealed {sealed}");
+        assert_eq!(db.unsealed_keys(), N as usize, "the premise: put over them");
+        drop(r);
+        db.commit().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A scan under `Isolation::Dirty` is made of the keys the store held as it
+/// began: what its callback has the writer put, over keys the live table
+/// did not hold, is in no walk of it, in the clear and under a cipher, and
+/// is in what the callback itself reads.
 #[test]
 fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
     let _quiet = one_at_a_time();
