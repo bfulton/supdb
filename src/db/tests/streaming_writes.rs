@@ -175,6 +175,89 @@ fn a_helpers_thread_refused_is_no_failure_of_the_write() {
     reads_verified(&path, 3000, key);
 }
 
+/// A commit of an ordered batch that fails past the batch's whole pieces --
+/// at the tail's write, or under a cipher at the log's -- cuts the run's
+/// file back to the commit before, and gives up no block of the batch: a
+/// cursor of a handle that reads the batch staged goes on in the table's
+/// memory, where through the run's mapping it would read past the file's
+/// end and be killed. So the length the table is read through the mapping
+/// below is held to the last commit's before the cursor goes on. The batch
+/// made again gives its blocks up.
+#[cfg(feature = "testing")]
+pub(super) fn a_failed_commit_gives_up_no_block(arm: Options, sealed: bool) {
+    const N: u32 = 16_500;
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    for before in [false, true] {
+        let what = format!("sealed {sealed}, a commit before {before}");
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-run-blocks-{sealed}-{before}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            seal_bytes: 64 << 20,
+            sync: SyncPolicy::Always,
+            direct_ingest: true,
+            ..arm.clone()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let put = |db: &mut Db, from: u32| {
+            for i in from..from + N {
+                db.append(&key(i), &[b'v'; 200]);
+            }
+        };
+        let mut from = 0;
+        if before {
+            put(&mut db, 0);
+            db.commit().unwrap();
+            from = N;
+        }
+        let r = db.reader().unwrap();
+        r.set_isolation(Isolation::Dirty);
+        put(&mut db, from);
+        let mem = {
+            let _op = db.op();
+            db.r.mem().clone()
+        };
+        let flushed = || mem.run_flushed.load(AtomicOrdering::Acquire);
+        let was = flushed();
+        assert_eq!(was > 0, before, "{what}: premise");
+        let mut c = r.cursor(b"", usize::MAX);
+        assert!(c.next_value().unwrap().is_some(), "{what}");
+        if sealed {
+            db.fail_next_wal_write(0);
+        } else if before {
+            db.run_fault(RUN_FAULT_TAIL);
+        } else {
+            db.run_fault_open = RUN_FAULT_TAIL;
+        }
+        db.commit().expect_err(&what);
+        assert!(db.lost.is_none(), "{what}: premise: the batch taken back");
+        assert_eq!(flushed(), was, "{what}: read through the file");
+        let mut read = 1;
+        while let Some((k, v)) = c.next_value().unwrap() {
+            assert_eq!((k, v), (&key(read)[..], &[b'v'; 200][..]), "{what}");
+            read += 1;
+        }
+        // Its batch is in the table until the cut takes the entries out.
+        assert!((from.max(1)..=from + N).contains(&read), "{what}: {read}");
+        drop(c);
+        let gone = db.stream_recycled();
+        put(&mut db, from);
+        db.commit().unwrap();
+        assert!(db.stream_recycled() > gone, "{what}: premise: blocks go");
+        assert_eq!(db.count(&key(from)).unwrap(), 1, "{what}");
+        drop((r, mem, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn a_failed_commit_of_a_run_gives_up_no_block_of_its_batch() {
+    a_failed_commit_gives_up_no_block(Options::default(), false);
+}
+
 /// Every key of a finished segment read back under checks at its open.
 fn reads_verified(path: &Path, keys: u32, key: impl Fn(u32) -> String) {
     let blob = crate::blob::Blob::open_with(
