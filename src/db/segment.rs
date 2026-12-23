@@ -1148,6 +1148,10 @@ pub(super) struct Seg {
     /// (`Seg::walk_bare`), and while one that does stands the scans take
     /// the merge paths (`State::segs_bare`).
     pub(super) bare: bool,
+    /// How many records here hold no value: what makes a range due by its
+    /// deletes (`dead_due`). For a piece whose open took its facts from its
+    /// ordered index, which say only whether there is one, every key.
+    pub(super) dels: usize,
     /// The key and value bytes the segment holds, as its writer recorded
     /// them; for a segment that recorded none, two thirds of its file,
     /// the ratio `seal_threshold` is calibrated at.
@@ -1231,6 +1235,16 @@ pub(super) struct Seg {
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
     pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+}
+
+/// Whether `dels` deletes in the pieces over a partition of `keys` keys
+/// make it due a merge whatever the count of pieces: a quarter of the keys.
+/// The deletes of a queue or of a bulk delete come in one or two seals, so
+/// by the count alone the range was never merged and its values, and every
+/// step a scan takes over them, stood until a flush. At a quarter a merge
+/// writes at most four keys for each delete it settles.
+pub(super) fn dead_due(dels: usize, keys: usize) -> bool {
+    dels > 0 && dels >= keys / 4
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing

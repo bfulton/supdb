@@ -31,7 +31,7 @@ fn the_writers_facts_are_the_walks() {
         facts.1,
         Tombs {
             any: true,
-            bare: true
+            dels: 455
         },
         "keys ended with a tombstone, some with no value"
     );
@@ -86,8 +86,20 @@ fn the_writers_facts_are_the_walks() {
             s = (s + crate::flatindex::SLOT_BYTES) & (mask * crate::flatindex::SLOT_BYTES);
         }
     }
-    assert_eq!((walked.tombs, walked.bare), (handed.tombs, handed.bare));
+    assert_eq!(
+        (walked.tombs, walked.bare, walked.dels),
+        (handed.tombs, handed.bare, handed.dels)
+    );
     assert!(walked.bare, "the walk found the records with no value");
+    // The ordered index's facts keep whether there is such a record and not
+    // how many, which is read back as every key: a range is never taken to
+    // hold fewer deletes than it does (`dead_due`).
+    let kept = |t: Tombs| {
+        let bloom = handed.bloom.as_ref().unwrap();
+        stored_facts(&piece_facts(bloom, t, 0), 5000).unwrap().1
+    };
+    assert_eq!(kept(Tombs { any: true, dels: 3 }).dels, 5000);
+    assert_eq!(kept(Tombs { any: true, dels: 0 }).dels, 0);
     assert_eq!(
         walked.bloom.as_ref().unwrap().blocks,
         handed.bloom.as_ref().unwrap().blocks,

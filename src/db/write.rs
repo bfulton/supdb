@@ -1430,7 +1430,10 @@ impl Db {
 
     /// End every value of `key` written before this point; later appends
     /// start fresh. Durable at the next `commit`, exactly like an append,
-    /// and reclaimed by the next merge that reaches the key. A deleted key
+    /// and reclaimed by the next merge that reaches the key: the store
+    /// merges a range on its own once enough pieces lie over it or its
+    /// deletes come to a quarter of its keys, and [`Db::flush`] merges
+    /// every range that holds a piece. A deleted key
     /// counts toward the store's greatest, so ordered appends go through
     /// the log, not a direct run, until they pass it. A key longer than
     /// [`MAX_KEY_LEN`] is refused as `append` refuses it.

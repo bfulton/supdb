@@ -282,8 +282,11 @@ impl Maint {
         // 336 of them, seventeen a range, with one merge in flight and
         // nothing to start the next. A write-only stretch keeps its seals'
         // plans, since merges chained through a burst ran beside its
-        // writes; a settle joins the merge in flight itself and plans
-        // nothing, as before.
+        // writes -- until a range is behind (`Reader::range_behind`): each
+        // seal leaves a piece in every range and its plan starts one merge,
+        // of a range or two, so with nothing chained the ranges of a store
+        // of many held about as many pieces each as there were ranges. A
+        // settle joins the merge in flight itself and plans nothing.
         if merged && done.is_ok() && !between {
             let life = self.scan_life();
             let reads = life != self.chain_life;
@@ -294,8 +297,11 @@ impl Maint {
             let writes = self.opts.merge_chains_writes()
                 && !self.shared.zgate.is_raw()
                 && self.forms_uncovered();
-            if (reads || writes) && self.opts.merge_chains() && self.opts.compact() {
-                let base = self.opts.l0_trigger.max(1);
+            let base = self.opts.l0_trigger.max(1);
+            if self.opts.merge_chains()
+                && self.opts.compact()
+                && (reads || writes || self.range_behind(base.saturating_mul(2)))
+            {
                 self.merge_why.1 = true;
                 done = self.plan_merges(base);
                 self.merge_why.1 = false;

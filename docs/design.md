@@ -265,9 +265,13 @@ holds the fences in one array, so finding the one partition a key can be in
 is a search of memory already in cache, and no file is probed in vain.
 
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
-lie over it. A merge takes ranges that are due, up to 64 MiB of partitions
-at a time, and leaves the rest of the store alone. `flush` merges every
-range that has a piece.
+lie over it, or when the deletes in its pieces come to a quarter of its
+keys. A merge takes ranges that are due, up to 64 MiB of partitions at a
+time, the range with the most pieces first, and leaves the rest of the store
+alone. A seal's landing starts one merge; a merge's landing starts the next
+while the store is being scanned, and otherwise while any range holds twice
+the trigger's pieces or is due by its deletes. `flush` merges every range
+that has a piece.
 
 Pieces may overlap, so a read considers each piece over its key, newest
 first. Each has a blocked Bloom filter held in memory, of 10 bits a key and
@@ -361,7 +365,9 @@ follows the store's size.
 
 **Space.** A partition takes about 1.4 times its key and value bytes in the
 suite's shape (`DATA_PER_FILE`), most of the rest being the index. To that
-add the values that newer pieces supersede, until their range is merged; the
+add the values that newer pieces supersede or delete, until their range is
+merged, which `flush` does at once and the store itself once the range is
+due; the
 outputs of a merge beside its inputs, until it lands; the log and one
 retired file of it; and a compact form where one is built, which is a second
 copy.

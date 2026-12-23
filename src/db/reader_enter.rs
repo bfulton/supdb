@@ -1545,8 +1545,9 @@ impl Reader {
     /// taking them all at once under a load merged twice as often and
     /// wrote a tenth more before the flush (the suite's shuffled load at
     /// ten million keys). Otherwise a range is selected when it holds at
-    /// least `threshold` pieces. `maybe_compact` uses the trigger as the
-    /// threshold; a flush uses one.
+    /// least `threshold` pieces, or pieces whose deletes are a share of its
+    /// partition's keys (`dead_due`). `maybe_compact` uses the trigger as
+    /// the threshold; a flush uses one.
     ///
     /// `every` names the ranges of every piece aligned to no live range,
     /// and without it of the first such piece alone. One function under
@@ -1585,11 +1586,17 @@ impl Reader {
                 .iter()
                 .any(|s| s.level > 0 && s.bare && s.lo == f.0 && s.hi == f.1)
         };
+        let dead = if self.segs().iter().any(|s| s.level == 0 && s.bare) {
+            self.dead_ranges()
+        } else {
+            Vec::new()
+        };
         Some(
             parts
                 .into_iter()
                 .filter(|f| {
                     bare(f)
+                        || dead.contains(f)
                         || self
                             .segs()
                             .iter()
@@ -1599,6 +1606,58 @@ impl Reader {
                 })
                 .collect(),
         )
+    }
+
+    /// The ranges due by the deletes in their pieces (`dead_due`). Out of
+    /// line of the plan of a store whose pieces hold none.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn dead_ranges(&self) -> Vec<Fence> {
+        let mut out = Vec::new();
+        self.each_range(|p, _, dels| {
+            if dead_due(dels, p.blob.keys()) {
+                out.push((p.lo.clone(), p.hi.clone()));
+            }
+        });
+        out
+    }
+
+    /// Whether a range is so far behind its merges that a landing plans the
+    /// next whatever the store is doing: one that holds `deep` pieces, or
+    /// one due by its deletes. Out of line of the landings, which ask it
+    /// only where nothing else has them plan.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn range_behind(&self, deep: usize) -> bool {
+        let mut behind = false;
+        self.each_range(|p, pieces, dels| {
+            behind |= pieces >= deep || dead_due(dels, p.blob.keys());
+        });
+        behind
+    }
+
+    /// `f` of each partition, with the count of the pieces cut at its
+    /// fences and of the deletes they hold: one walk of the segments, each
+    /// piece found among the partitions by its lower fence.
+    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) {
+        let mut parts: Vec<(&Seg, usize, usize)> = self
+            .segs()
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| (&**s, 0, 0))
+            .collect();
+        debug_assert!(parts.windows(2).all(|w| w[0].0.lo < w[1].0.lo));
+        for s in self.segs().iter().filter(|s| s.level == 0) {
+            if let Ok(i) = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo)) {
+                if parts[i].0.hi == s.hi {
+                    parts[i].1 += 1;
+                    parts[i].2 += s.dels;
+                }
+            }
+        }
+        for (p, pieces, dels) in parts {
+            f(p, pieces, dels);
+        }
     }
 
     /// The first of the partitions `segs[..np]` that may hold a key at or

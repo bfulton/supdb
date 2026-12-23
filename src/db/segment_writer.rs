@@ -4408,9 +4408,16 @@ pub(super) struct PieceWriter(
 pub(super) struct Tombs {
     /// Whether any extent carries the tombstone flag.
     pub(super) any: bool,
-    /// Whether any record holds no value: a delete of a key nothing was
+    /// The records that hold no value: each a delete of a key nothing was
     /// written to after it. No partition holds such a record (`Seg::bare`).
-    pub(super) bare: bool,
+    pub(super) dels: usize,
+}
+
+impl Tombs {
+    /// Whether any record holds no value.
+    pub(super) fn bare(&self) -> bool {
+        self.dels > 0
+    }
 }
 
 /// A walk of a segment's key section in order that the store makes outside
@@ -4509,7 +4516,7 @@ pub(super) fn piece_facts(bloom: &BlockedBloom, tombs: Tombs, row: u32) -> Vec<u
     let mut v = Vec::with_capacity(FACT_WORDS * 8 + bloom.blocks.len() * 64 + 4);
     v.extend_from_slice(&BLOOM_SIG.to_le_bytes());
     v.extend_from_slice(&(bloom.blocks.len() as u64).to_le_bytes());
-    v.extend_from_slice(&(u64::from(tombs.any) | u64::from(tombs.bare) << 1).to_le_bytes());
+    v.extend_from_slice(&(u64::from(tombs.any) | u64::from(tombs.bare()) << 1).to_le_bytes());
     v.extend_from_slice(&u64::from(row).to_le_bytes());
     for b in &bloom.blocks {
         for w in &b.0 {
@@ -4557,7 +4564,9 @@ pub(super) fn stored_facts(bytes: &[u8], keys: usize) -> Option<(BlockedBloom, T
         BlockedBloom::of_blocks(blocks),
         Tombs {
             any: w(2) & 1 != 0,
-            bare: w(2) & 2 != 0,
+            // The facts say whether there is one and not how many: every
+            // key, the most there can be, until the piece is merged.
+            dels: if w(2) & 2 != 0 { keys } else { 0 },
         },
         w(3),
     ))
@@ -4675,7 +4684,7 @@ impl PieceWriter {
         // was four instructions a key in its walk (`scripts/cost.sh`).
         if tombstone {
             self.2.any = true;
-            self.2.bare |= self.0.records == 0;
+            self.2.dels += usize::from(self.0.records == 0);
         }
         self.0.end_with(tombstone).map_err(std::io::Error::from)
     }

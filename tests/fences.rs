@@ -823,6 +823,165 @@ fn pieces_of(d: &std::path::Path, fences: &Fences, r: usize) -> usize {
         .count()
 }
 
+/// A store that nobody scans holds its ranges to a bounded depth. A seal
+/// leaves a piece in every range and its landing starts one merge, here of
+/// one range, so with a merge's landing planning nothing in a store in
+/// memory that is only written, twenty ranges came to hold about twenty
+/// pieces each. The landing plans the next merge while a range holds twice
+/// the trigger's, scans or none.
+#[test]
+fn a_store_only_written_holds_every_range_to_a_bounded_depth() {
+    let d = scratch("depth-bound");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 32 << 10,
+            partition_bytes: Some(32 << 10),
+            l0_trigger: 4,
+            merge_bytes_cap: 1,
+            merge_parallel: 1,
+            merge_parallel_quiet: 0,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let keys: Vec<Vec<u8>> = (0..30_000u32)
+        .map(|k| format!("key-{k:05}").into_bytes())
+        .collect();
+    for k in &keys {
+        db.append(k, b"0");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let fences = partition_fences(&d);
+    assert!(fences.len() >= 20, "partitions: {}", fences.len());
+    let first: Vec<&Vec<u8>> = fences
+        .iter()
+        .map(|(lo, _)| keys.iter().find(|k| *k >= lo).expect("a key"))
+        .collect();
+    let merges0 = db.seal_waits().merges;
+    let mut most = 0;
+    for _ in 0..3 * fences.len() {
+        for k in &first {
+            db.put(k, b"n");
+        }
+        db.commit().unwrap();
+        let plans = db.seal_waits().plans;
+        db.seal().unwrap();
+        wait_past("the seal's plan", plans, || db.seal_waits().plans);
+        // Every range comes back under twice the trigger with no further
+        // write, by the merges the seal's plan and their landings start.
+        let deepest = || {
+            (0..fences.len())
+                .map(|r| pieces_of(&d, &fences, r))
+                .max()
+                .unwrap()
+        };
+        most = most.max(deepest());
+        until("every range merged to under eight pieces", &|| {
+            deepest() < 8 && db.stats().merges_in_flight == 0
+        });
+    }
+    assert!(db.seal_waits().merges > merges0, "merges ran");
+    assert!(
+        (4..=8).contains(&most),
+        "the deepest range held {most} pieces"
+    );
+    hold_to(&db, &keys);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The bytes of a store's segment files.
+fn seg_bytes(db: &Db) -> u64 {
+    db.partition_ranges().iter().map(|p| p.bytes).sum()
+}
+
+/// A range whose keys were deleted is merged without a flush, though its
+/// deletes came in one seal and leave it one piece: a range is due once the
+/// deletes over it are a quarter of its keys. By the count of pieces alone
+/// a bulk delete's space was never given back while the writes went on
+/// above it. A lone delete in a range rewrites nothing.
+#[test]
+fn a_range_of_deleted_keys_is_merged_without_a_flush() {
+    let d = scratch("dead-ranges");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(1 << 20),
+            l0_trigger: 4,
+            // A range a merge, so that the landings have to go on.
+            merge_bytes_cap: 1,
+            merge_parallel: 1,
+            merge_parallel_quiet: 0,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    const N: u32 = 20_000;
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let mut x = 1u64;
+    let mut value = [0u8; 400];
+    for i in 0..N {
+        for b in value.as_chunks_mut::<8>().0 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x.to_le_bytes();
+        }
+        db.append(&key(i), &value);
+        if i % 1000 == 999 {
+            db.commit().unwrap();
+        }
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels().1, 0, "no piece to begin with");
+    let parts = db.partition_ranges();
+    assert!(parts.len() >= 5, "partitions: {}", parts.len());
+    let full = seg_bytes(&db);
+    let merges0 = db.seal_waits().merges;
+    let seal = |db: &mut Db| {
+        db.commit().unwrap();
+        let plans = db.seal_waits().plans;
+        db.seal().unwrap();
+        wait_past("the seal's plan", plans, || db.seal_waits().plans);
+    };
+    // The control: one delete a range.
+    for p in &parts {
+        let k = (0..N).map(key).find(|k| *k >= p.lo).expect("a key");
+        db.delete(&k);
+    }
+    seal(&mut db);
+    // Joins a merge the plan started, had it started one.
+    db.settle().unwrap();
+    assert_eq!(db.seal_waits().merges, merges0, "a lone delete a range");
+    assert_eq!(db.levels().1, parts.len(), "its pieces stand");
+    assert!(seg_bytes(&db) * 10 > full * 9);
+    // Nine tenths of the store, in one batch.
+    for i in 0..N / 10 * 9 {
+        db.delete(&key(i));
+    }
+    seal(&mut db);
+    wait_for_with(
+        || seg_bytes(&db) * 4 < full,
+        || {
+            format!(
+                "{} bytes of partitions stand of {full}, nine tenths deleted",
+                seg_bytes(&db)
+            )
+        },
+    );
+    let mut n = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    let lone = parts.iter().filter(|p| p.lo >= key(N / 10 * 9)).count() as u32;
+    assert_eq!(n, N / 10 - lone);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The capped run of due ranges a merge takes starts at the range that
 /// holds the most pieces (`Maint::cap_due`), not at the lowest key: of two
 /// ranges due at one plan, the higher, with four pieces, is merged before
