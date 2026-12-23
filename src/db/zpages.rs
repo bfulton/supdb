@@ -1330,27 +1330,24 @@ pub fn seek_group_partly_with(
 /// Which LZ4 decoder a build links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lz4Decoder {
-    /// The decoder the engine's manifest asks for: `lz4_flex` with its
-    /// default features off.
+    /// The decoder of a build without `safe-decode`, which the engine's
+    /// manifest leaves no build of it.
     Unsafe,
-    /// The decoder the crate's default features select.
+    /// The decoder the engine's manifest asks for (`safe-decode`), which
+    /// has no unsafe code in it.
     Safe,
     /// Neither answered as the version this was written against does.
     Unknown,
 }
 
-/// Which decoder this build links, found by running it. A read's largest
-/// fixed cost is the decode of a page, and the two decoders do not cost the
-/// same; cargo unifies a dependency's features across the whole build, so a
-/// tool whose own dependencies ask for the crate's defaults (a dev-dependency
-/// of the suite did) links the engine to the other decoder, and a timing of
-/// the decode taken there is a timing of a codec the engine does not ship.
+/// Which decoder this build links, found by running it. The bytes it is
+/// given are a file's, which someone else may have written with its
+/// checksums, so the engine takes the decoder that has no unsafe code; the
+/// two do not cost the same, and a timing says which it is of.
 /// The two check a malformed block in the other order -- a match at an offset
 /// there is no data for, into an output with no room for it -- and say which
 /// they are. Their encoders emit the same bytes, so no output tells them
-/// apart, and only the decoder is found here; a build that asks for the safe
-/// decoder (`safe-decode`) asks for the safe encoder (`safe-encode`) beside
-/// it.
+/// apart, and only the decoder is found here.
 pub fn lz4_decoder() -> Lz4Decoder {
     use lz4_flex::block::DecompressError;
     let block = [0x10u8, b'a', 0x05, 0x00];
@@ -5742,6 +5739,33 @@ mod tests {
         (off, off + 1, ulen_at, ulen_at + 1)
     }
 
+    /// A coded tail that is anything at all, against the first record's, is
+    /// decoded or refused and never panics: its bytes are a file's.
+    #[test]
+    fn a_coded_group_with_forged_tails_is_decoded_or_refused() {
+        let imgs = suite_images(8, 9);
+        let (all, _, payload) = coded(&imgs);
+        let (_, _, _, clen_at) = fields_of(&payload, 1);
+        let mut rng = Rng(0xF026);
+        let (mut refused, mut decoded) = (0, 0);
+        for _ in 0..20_000 {
+            let mut p = payload.clone();
+            for _ in 0..1 + rng.below(4) {
+                let at = clen_at + 1 + rng.below(p.len() - clen_at - 1);
+                p[at] = [0, 0xF0, 0x0F, 0xFF, rng.below(256) as u8][rng.below(5)];
+            }
+            let mut b = GroupBuf::new();
+            match decode_record_group(&p, imgs.len(), all.len(), &mut b) {
+                Ok(_) => decoded += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(
+            refused > 1_000 && decoded > 1_000,
+            "{refused} refused and {decoded} decoded: both arms are run"
+        );
+    }
+
     #[test]
     fn a_coded_group_that_lies_is_refused() {
         let imgs = suite_images(8, 9);
@@ -10041,14 +10065,12 @@ mod tests {
 
     #[test]
     fn the_lz4_codec_is_the_one_the_sizes_were_measured_with() {
-        // The decoder the engine's manifest asks for. A build that links the
-        // other -- a dependency that asks for the crate's defaults -- fails
-        // here, and its timings of a decode are not the engine's.
+        // The decoder the engine's manifest asks for, which has no unsafe
+        // code for a forged block to reach.
         assert_eq!(
             lz4_decoder(),
-            Lz4Decoder::Unsafe,
-            "lz4_flex is not built with default-features off: some dependency of this build \
-             turned on safe-decode"
+            Lz4Decoder::Safe,
+            "lz4_flex is built without safe-decode"
         );
         // The encoder: the bytes it makes of a fixed input are what the
         // pages' sizes, and so every records-a-page figure, depend on. A new
