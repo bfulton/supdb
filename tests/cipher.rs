@@ -35,10 +35,12 @@ fn under(n: u8) -> Options {
 
 /// The engine's options as the tests' switches have them: the store's
 /// envelopes files of its data file under `SUPDB_TEST_ONEFILE=1`
-/// (`Options::one_file`), and files of the directory otherwise.
+/// (`Options::one_file`), and files of the directory otherwise; and the
+/// memory stated, as in `common::options`.
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
+        memory_budget: Some(common::ROOM),
         ..Options::default()
     }
 }

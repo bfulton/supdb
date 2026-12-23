@@ -32,15 +32,13 @@ use common::{kv, scratch, seg_names, vf};
 /// there (`vault::File::ride`, `One::sync`). A test about the files a store
 /// of files keeps in its directory names that store (`common::files`).
 ///
-/// The memory is stated, room for every table a test freezes: sized by a
-/// machine with little of it, the writer waited for room in the frozen list
-/// behind landings the test itself held, and never came back.
+/// The memory is stated, as in `common::options`.
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
         // A put here is a write to the log (`common::options`).
         direct_puts: false,
-        memory_budget: Some(8 << 30),
+        memory_budget: Some(common::ROOM),
         ..Options::default()
     }
 }
