@@ -1685,12 +1685,12 @@ fn a_scan_into_wider_records_keeps_the_cache_to_its_budget() {
         }
         db.flush().unwrap();
         db.settle().unwrap();
-        // One table for all the deletes, or a few pieces left as they are,
-        // since an open reads each piece's keys whole and rests after it.
+        // One table for all the deletes, or a few pieces that no merge takes
+        // in, since an open reads each piece's keys whole and rests after it.
         drop(db);
         let o = Options {
             seal_bytes: 256 << 20,
-            l0_trigger: 100,
+            compact: false,
             ..o.clone()
         };
         let mut db = Db::open(&dir, o.clone()).unwrap();
