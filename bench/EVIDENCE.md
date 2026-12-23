@@ -115,7 +115,7 @@ LMDB's 4, and its cell was refused most, where FASTER's own threads ran
 0-0.8 ms across a cell and its reads were made cold in every cell whose
 control was warm (`cold_sign supdb,lmdb-nosync,faster 10000 100`, with
 `COLD_SIGN_CHASE=32768 COLD_SIGN_ROUNDS=1` for the chase and
-`COLD_SIGN_SLEEP_MS=4000` for the pause, `examples/cold_sign.rs`, at
+`COLD_SIGN_SLEEP_MS=4000` for the pause, `bench/examples/cold_sign.rs`, at
 `1cc5a1a`). So the
 premise's verdict is the cell's and never the run's: a refused cell is left
 out of its row, named with both attempts' counts (`Row::cold_refused`), and
@@ -344,7 +344,7 @@ its median, binned by how long the pass lasted, reads at the ninety-ninth
 percentile 3.2-4.5x for passes under ten milliseconds, 2.3-3.4x between ten
 and a hundred, and 1.7-2.1x from a tenth of a second to ten seconds; at the
 ninetieth, 1.6-1.8x, 1.5-1.6x and 1.35-1.46x (`python3
-scripts/pass_length.py length` over the rows banked at `6889cc8e`). Past a
+bench/scripts/pass_length.py length` over the rows of `6889cc8e`). Past a
 tenth what separates a cell's reps is the host's speed over the sitting,
 which no length of pass takes away, and every tenth of a second more is
 paid by every pass of every arm (below).
@@ -353,7 +353,7 @@ paid by every pass of every arm (below).
 
 Each scale's time has the minimum a timed pass lasts in it, and the minimum
 is paid where a pass is short: at the small rungs, by the fastest arms. By
-the count over the rate of a hosted row (`python3 scripts/pass_length.py
+the count over the rate of a hosted row (`python3 bench/scripts/pass_length.py
 cost runs/quick/20261204T190351Z-f22b2fc.json`), a quick rep's timed phases
 summed over arms and rungs are 168 s, and the minimum adds 132 s to them;
 the loads' and the appends' builds made again add their opens and primes
@@ -413,7 +413,7 @@ against the ten rows before it, the median banked quick row had a seventh
 of its engine cells below 0.9 of their window's median, after the row's
 comparators' factor was taken out, from a fiftieth to more than half
 across the 65 rows of the three largest classes (`python3
-bench/scripts/window_spread.py quick`, at `a54478a`).
+bench/scripts/window_spread.py quick`, over the rows of `a54478a`).
 
 Replayed over the series, each row against only its last rows, of the 46
 quick rows with ten before them a comparator, code no engine change

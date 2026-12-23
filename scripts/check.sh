@@ -141,9 +141,9 @@
 #            base carries a signature), and the red input of scripts/prune.sh,
 #            which the prune workflow runs by hand: on a remote made for it,
 #            a branch for each of its rules and refusals, and exactly the
-#            branches its rules name deleted; every note cited under
-#            release/findings/ or scratch/ in the tree of the commit it is
-#            cited at (scripts/cited.py); every link in the tracked Markdown
+#            branches its rules name deleted; every note, path, arm and
+#            script a document cites at a commit in that commit's tree
+#            (scripts/cited.py); every link in the tracked Markdown
 #            resolving to a file of the tree, and to a heading where it
 #            names one (scripts/links.py); and the glossary's and the
 #            design's names held to the source (scripts/named.py); and the
@@ -811,9 +811,8 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
-      # Every note cited under release/findings/ or scratch/ is in the
-      # tree of the commit it is cited at (scripts/cited.py), its red
-      # inputs first. Needs the pull requests' refs, and exits 2 without.
+      # Every note, path, arm and script cited at a commit is in that
+      # commit's tree (scripts/cited.py), its red inputs first. Needs the pull requests' refs, and exits 2 without.
       python3 scripts/cited.py --red || exit $?
       python3 scripts/cited.py || exit $?
       # Every link in the tracked Markdown names a file of the tree, and
