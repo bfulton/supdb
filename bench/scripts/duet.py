@@ -494,8 +494,10 @@ def perf(a, sample=run, pause=time.sleep):
         if not 1 <= i <= n:
             raise DidNotRun(f"no shard {a.shard}")
         tests = tests[i - 1 :: n]
+    lately = []
     if not a.tests:
-        tests = in_order(tests, failed_lately(), seed())
+        lately = failed_lately()
+        tests = in_order(tests, lately, seed())
     began = time.time()
 
     def over():
@@ -573,6 +575,15 @@ def perf(a, sample=run, pause=time.sleep):
         )
     if cut:
         print(f"perf: the clock cut {cut}, which has no verdict")
+    # The rest had no turn. One that failed a run lately is named, since a
+    # green verdict beside it is none of it.
+    waiting = tests[done + bool(cut) :]
+    if waiting:
+        print(f"perf: the clock ended before {len(waiting)} tests began, which have no verdict")
+    for test in [t for t in tests[done:] if t in lately]:
+        print(f"perf: NO VERDICT, and it failed a run lately: {test}")
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::warning title=perf: no verdict::{test} failed a run lately, and the clock left it none")
     for test, q, (_, m, n) in unsettled:
         print(f"perf: not settled after {n} runs, a loss of {100 * margin(q):.0f}% not ruled out: {test} {q} {shown(test, q, m)}")
     for test, slow in once:
@@ -624,6 +635,13 @@ def chances(times=1000):
                 said[got["load handed_bytes_per_byte"][0]] += 1
             row = "  ".join(f"{said[v] / times:6.1%}" for v in ("slower", "clear", None))
             print(f"{spread:6.1%} {grew:5.1%}  {row}")
+
+
+def settled_in(pairs):
+    """The runs a test whose every run is `pairs`' takes to settle."""
+    ran = []
+    settle(lambda i: ran.append(i) or pairs(), lambda: False)
+    return len(ran)
 
 
 def self_test():
@@ -895,6 +913,24 @@ def self_test():
             code, said = go(a, b, suite=suite_of(["scan", "gone"]), sample=level)
             assert code == 0 and "in the base's suite alone, and not run: gone" in said and ":gone:" not in said, said
             assert go(a, b, suite=suite_of(["gone"]), sample=level)[0] == 2
+        # What the clock left no turn is counted, and one of it that failed
+        # lately is named; one that had its verdict is not.
+        def level_and_long(*_):
+            clock[0] += 1
+            return level()
+
+        late = [f"supdb:{p}:10000" for p in ("lag", "read", "scan")]
+        every = len(every_test(b))
+        with unittest.mock.patch.object(sys.modules[__name__], "failed_lately", lambda: [*late, "gone:scan:1"]):
+            for seconds, had in ((1, 0), (long := settled_in(level), 1), (long + 1, 1), (2 * long, 2)):
+                with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+                    code, said = go(a, b, seconds=seconds, sample=level_and_long)
+                named = re.findall(r"^perf: NO VERDICT, and it failed a run lately: (\S+)$", said, re.M)
+                assert code == (0 if had else 2) and named == late[had:], (seconds, said)
+                cut = seconds in (1, long + 1)
+                assert ("the clock cut" in said) == cut, (seconds, said)
+                assert f"ended before {every - had - cut} tests began" in said, (seconds, said)
+            assert "NO VERDICT" not in go(a, b, sample=level)[1]
         plan = [f"{x}:scan:10000" for x in ("supdb", "supdb-old")]
         sides = (["scan"], ["supdb", "supdb-new", "supdb-unbuilt"]), (["scan"], ["supdb", "supdb-old", "supdb-unbuilt"])
         with contextlib.redirect_stdout(io.StringIO()) as out:
