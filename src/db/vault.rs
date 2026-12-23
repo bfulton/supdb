@@ -9677,6 +9677,112 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&real);
     }
 
+    /// A slot's place reads back as it was written, with each of its flags,
+    /// and bytes no place is written as are none: another flag, or a place
+    /// that says it is not one beside bytes that are not zeroes.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_place_reads_back_and_bytes_no_place_has_are_refused() {
+        assert_eq!(place_of(&place_bytes(None)), Some(None));
+        let mut n = 0;
+        for own in [None, Some([3; TAG])] {
+            for (exact, synced) in [(false, false), (false, true), (true, false), (true, true)] {
+                let p = Place {
+                    id: 0x0102_0304_0506_0708,
+                    own,
+                    at: 0x1112_1314_1516_1718,
+                    tag: [5; TAG],
+                    exact,
+                    synced,
+                };
+                let b = place_bytes(Some(&p));
+                assert_eq!(place_of(&b), Some(Some(p)));
+                for flag in [1, 0x10, 0x20, 0x40] {
+                    let mut bad = b;
+                    bad[0] |= flag;
+                    assert_eq!(place_of(&bad), None, "flag {flag:#x} of {p:?}");
+                    n += 1;
+                }
+                let mut bad = b;
+                bad[0] &= !PLACE_SAID;
+                assert_eq!(place_of(&bad), None, "no place, and bytes of one: {p:?}");
+            }
+        }
+        assert_eq!(n, 32);
+    }
+
+    /// The place a slot says is the last noted at what it covers or below,
+    /// exact only where it was noted there and as exact: from one noted
+    /// below, records the slot covers stand behind it. What lies below the
+    /// place the last slot said is let go.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_slot_says_the_last_place_at_what_it_covers_or_below() {
+        let place = |at: u64, exact: bool| Place {
+            id: 1,
+            own: Some([3; TAG]),
+            at,
+            tag: [5; TAG],
+            exact,
+            synced: false,
+        };
+        let mut p = Places::default();
+        for (seq, exact) in [(5, true), (9, false), (12, true)] {
+            p.at.insert(seq, place(seq * 100, exact));
+        }
+        assert_eq!(p.of(4), None);
+        for (seq, at, exact) in [
+            (5, 500, true),
+            (7, 500, false),
+            (9, 900, false),
+            (12, 1200, true),
+            (13, 1200, false),
+        ] {
+            assert_eq!(p.of(seq), Some(place(at, exact)), "{seq}");
+        }
+        assert_eq!(p.of_slot(9), Some(place(900, false)));
+        assert_eq!(p.of_slot(9), Some(place(900, false)), "the same slot again");
+        assert_eq!(p.of(5), None, "below what the last slot covers");
+        assert_eq!(p.of_slot(12), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12).map(|p| p.at), Some(1200));
+        assert_eq!(p.of(9), None);
+    }
+
+    /// A record of a log file opens only behind the record it was sealed
+    /// after: one of another life of the file, under the same key and at
+    /// the same offset, is no record of a life whose record before it is
+    /// another.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_log_record_opens_only_behind_the_one_it_was_sealed_after() {
+        let real = dir("chained-records");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let v = held.vault();
+        let (mut enc, _) = v.log_begin(3, 1, 1, NO_LINK).unwrap();
+        let mut life = |second: &[u8]| {
+            enc.resume_after(NO_LINK);
+            let mut file = Vec::new();
+            for plain in [&b"first"[..], second, b"third"] {
+                let mut r = Vec::new();
+                enc.seal_into(file.len() as u64, plain, &mut r).unwrap();
+                file.extend_from_slice(&r);
+            }
+            file
+        };
+        let (a, b) = (life(b"one life"), life(b"another!"));
+        let third = a.len() - (RECORD_HEAD + 5 + TAG);
+        let opened = |file: &[u8]| {
+            let mut plain = PlainBuf::with(&[], file.len());
+            let o = enc.open_records(&LogStream::whole(file), 0, NO_LINK, &mut plain);
+            (o.stop, plain.to_vec())
+        };
+        assert_eq!(opened(&b), (b.len(), b"firstanother!third".to_vec()));
+        let spliced = [&b[..third], &a[third..]].concat();
+        assert_eq!(opened(&spliced), (third, b"firstanother!".to_vec()));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
     /// Memory for a key refused, with the key's wrap whole, is the memory's
     /// error and says nothing of the wrap, which opens at the next ask.
     #[test]

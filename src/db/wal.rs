@@ -237,6 +237,11 @@ pub(super) struct Wal {
     /// sequence: what `chain` names in the file's first page. Zero for a
     /// file behind none.
     pub(super) run_end: u64,
+    /// Whether a sync of this file this process issued returned, which
+    /// `synced` does not say of a file an open took on: what a place in it
+    /// says (`vault::Place::synced`).
+    #[cfg(feature = "cipher")]
+    head_synced: bool,
     /// How far from the file's start its pages have been dropped from
     /// the page cache (`WAL_DROP_BYTES`), a page boundary.
     pub(super) dropped: u64,
@@ -1184,6 +1189,8 @@ impl Wal {
             loose: kind != WAL_CHAINED,
             after_run: kind == WAL_LOOSE_RUN,
             run_end: 0,
+            #[cfg(feature = "cipher")]
+            head_synced: false,
             dropped: 0,
             head: head.len() as u64,
             enc,
@@ -1464,6 +1471,8 @@ impl Wal {
             loose: kind != WAL_CHAINED,
             after_run: kind == WAL_LOOSE_RUN,
             run_end: 0,
+            #[cfg(feature = "cipher")]
+            head_synced: false,
             dropped: 0,
             extent,
             pads: enc.is_none(),
@@ -1687,6 +1696,8 @@ impl Wal {
             loose,
             after_run,
             run_end: 0,
+            #[cfg(feature = "cipher")]
+            head_synced: false,
             dropped: 0,
             head,
             enc,
@@ -2413,7 +2424,7 @@ impl Wal {
             },
             tag,
             exact: true,
-            synced: self.synced > 0,
+            synced: self.head_synced,
         }
     }
 
@@ -2474,6 +2485,10 @@ impl Wal {
         );
         self.file.plain().sync_data_at(&self.path, self.written)?;
         self.synced = self.written;
+        #[cfg(feature = "cipher")]
+        {
+            self.head_synced = true;
+        }
         // What a page begun from here names: every commit handed to this
         // file is on the device, and its only caller syncs every file
         // before this one first (`Db::sync_wal`).
@@ -2854,7 +2869,7 @@ impl Wal {
             // file's own first record in any other, one begun again at the
             // place among them (`Wal::open_append`), whose link is the
             // place's tag.
-            let placed = place.filter(|p| enc.link() == p.own && enc.link() != Some(p.tag));
+            let placed = place.filter(|p| enc.link() == p.own);
             let (start, tag) = match placed {
                 Some(p) => (p.at as usize, p.tag),
                 None => (head, enc.link().unwrap_or(vault::NO_LINK)),

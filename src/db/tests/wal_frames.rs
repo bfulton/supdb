@@ -302,6 +302,43 @@ fn a_log_header_the_device_refuses_is_an_error_and_a_short_one_is_not() {
     }
 }
 
+/// The first sync over a log file begun loose writes its header again as
+/// chained, and the header of its first page keeps the commits it named:
+/// those synced before the file began, which it alone says where no run
+/// closed before it.
+#[test]
+fn a_loose_file_chained_names_the_commits_it_named() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-chain-named-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            direct_ingest: false,
+            one_file: false,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for (k, sync) in [(b"a", true), (b"b", false)] {
+        db.put(k, b"v");
+        db.commit().unwrap();
+        if sync {
+            db.sync().unwrap();
+        }
+    }
+    db.rotate_wal().unwrap();
+    let (path, id) = (db.wal_durable().0, db.wal_id);
+    let kind = || std::fs::read(&path).unwrap()[WAL_MAGIC.len() - 1];
+    let named = Wal::durable_named(&path, id).unwrap();
+    assert_eq!((kind(), named > 0), (WAL_LOOSE | WAL_PAGED, true));
+    db.sync().unwrap();
+    assert_eq!(kind(), WAL_CHAINED | WAL_PAGED, "the premise: chained");
+    assert_eq!(Wal::durable_named(&path, id).unwrap(), named);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A spare taken as the next log file has its new header before it has the
 /// log's name: where the rename fails, or a process dies before it, the
 /// last life's header stands under no log file's name.

@@ -1552,6 +1552,31 @@ mod store_lock_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A refused creation's put back leaves the directory it made where a
+    /// name stands in it, which another creation has made since, and
+    /// answers the refusal alone; an empty one it removes.
+    #[test]
+    fn a_put_back_leaves_a_directory_another_creation_is_in() {
+        use crate::db::{put_back, Found};
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lock-another-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = Found {
+            dir: false,
+            lock: false,
+        };
+        let another = StoreLock::take(&dir).unwrap();
+        let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert!(super::vault::is_at(&another.file, dir.join(StoreLock::NAME)).unwrap());
+        another.unlink(&dir).unwrap();
+        drop(another);
+        let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert!(!dir.exists(), "an empty directory the creation made");
+    }
+
     /// A forked child that drops its copy of the lock leaves it its
     /// parent's: the drop's unlock reaches every copy of the descriptor,
     /// the parent's with the store still open among them, so it is the
