@@ -2695,6 +2695,21 @@ impl Db {
 mod unscanned_tests {
     use super::*;
 
+    #[test]
+    fn reads_waited_their_faulting_windows_wall_less_their_cpu_commits_or_none() {
+        let sums = |fwall, fcpu, cwait| {
+            ZCensusSums {
+                fwall,
+                fcpu,
+                cwait,
+                ..ZCensusSums::default()
+            }
+            .waited()
+        };
+        assert_eq!(sums(10, 3, 5), 12);
+        assert_eq!(sums(3, 10, 5), 5);
+    }
+
     /// Both terms at their edges: the wait against the building of every
     /// block's form, and against the writer's own time.
     #[test]

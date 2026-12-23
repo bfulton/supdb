@@ -370,6 +370,9 @@ pub struct ZCounts {
     pub census_stamped: u64,
     pub census_busy_ns: u64,
     pub census_cpu_ns: u64,
+    /// The busy wall less the CPU of the windows with a commit inside whose
+    /// operations faulted, nanoseconds.
+    pub census_commit_wait_ns: u64,
     pub census_t_f_ns: u64,
     pub census_t_hit_ns: u64,
     pub census_t_hit_scan_ns: u64,

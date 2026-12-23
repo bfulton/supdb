@@ -12783,6 +12783,10 @@ fn windows_with_commits_count_for_the_rate_and_not_for_the_price_of_a_fault() {
         "no price from windows with commits: {c:?}"
     );
     assert!(c.census_t_hit_ns > 0 && c.sel_t_hit_ns > 0, "{c:?}");
+    assert!(
+        c.census_commit_wait_ns >= 640 * 39_990,
+        "what the faults took, commits or none: {c:?}"
+    );
     assert_eq!(
         (
             c.census_t_z_ns,
@@ -12820,6 +12824,26 @@ fn windows_with_commits_count_for_the_rate_and_not_for_the_price_of_a_fault() {
             "the price of a fault: {c2:?}"
         );
     }
+    assert_eq!(
+        c2.census_commit_wait_ns, c.census_commit_wait_ns,
+        "commit-free windows' waits are their busy time's: {c2:?}"
+    );
+    // Commits and no fault: nothing was waited for.
+    for _ in 0..640 {
+        r.count(&keys[(i * 7) % keys.len()]).unwrap();
+        i += 1;
+        if i.is_multiple_of(32) {
+            db.append(b"zzz-census", b"v");
+            db.commit().unwrap();
+        }
+    }
+    close_window(&db, &r, &keys[0]);
+    let c3 = db.zpage_counts();
+    assert!(
+        c3.census_commit_windows > c2.census_commit_windows,
+        "{c3:?}"
+    );
+    assert_eq!(c3.census_commit_wait_ns, c2.census_commit_wait_ns, "{c3:?}");
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
