@@ -385,8 +385,8 @@ impl Maint {
     #[cold]
     #[inline(never)]
     fn fill_look_due(&mut self) {
-        // Looks put off: after one that found nothing to begin, and while
-        // nothing is read from the device.
+        // Looks put off, after one that counted the files' pages and found
+        // nothing to begin.
         if self.fill_wait > 0 {
             self.fill_wait -= 1;
             return;
@@ -397,14 +397,10 @@ impl Maint {
             None => zfile::process_major_faults(),
         };
         let Some(faults) = faults else { return };
+        // Nothing read from the device since the last look.
         if std::mem::replace(&mut self.fill_faults, faults) == faults {
-            self.fill_still = self.fill_still.saturating_add(1);
-            if self.fill_still > FILL_WAIT {
-                self.fill_wait = FILL_WAIT;
-            }
             return;
         }
-        self.fill_still = 0;
         let filling = self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL != 0;
         if !filling && self.z_rewriting() {
             return;
@@ -457,10 +453,10 @@ impl Maint {
             if zselect::fill_begins(total, held, room) {
                 self.advise_set(ADVICE_FILL, true);
                 zfile::ZEvents::add(&self.shared.z.fills, 1);
-                return;
+            } else {
+                self.fill_wait = FILL_WAIT;
             }
         }
-        self.fill_wait = FILL_WAIT;
     }
 
     /// Whether a merge or a seal is in flight, as the selector takes it

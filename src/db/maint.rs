@@ -1190,7 +1190,6 @@ impl Maint {
             z_leaves_raw: false,
             fill_bounded: false,
             fill_wait: 0,
-            fill_still: 0,
             fill_faults: 0,
             z_loading: false,
             z_log_mark: 0,

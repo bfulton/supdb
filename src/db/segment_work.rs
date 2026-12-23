@@ -1415,11 +1415,9 @@ pub(super) struct Maint {
     pub(super) z_leaves_raw: bool,
     /// The look at the page cache's unused room (`Maint::fill_look`):
     /// whether the platform counts the cache against a limit, the looks to
-    /// put off, the looks in a row that found nothing read from the device,
-    /// and the process's major faults as the last one read them.
+    /// put off, and the process's major faults as the last one read them.
     pub(super) fill_bounded: bool,
     pub(super) fill_wait: u32,
-    pub(super) fill_still: u32,
     pub(super) fill_faults: u64,
     /// Whether the writer committed since the step before with no read
     /// between its last two commits (`Shared::write_quiet`), by the live
