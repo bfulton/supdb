@@ -18,7 +18,9 @@
 //! - Handles that write one live table beside the writer
 //!   (`handles_that_write_lose_nothing`): no update is lost under a
 //!   conditional write or a read-modify-write, no append is lost or handed
-//!   over twice, and a thread reads what it wrote, by key and by scan.
+//!   over twice, and a thread reads what it wrote, by key and by scan,
+//!   with a cursor of its own standing or a snapshot let go inside a scan,
+//!   and is refused once the store has ended.
 //!
 //! `SUPDB_HISTORY=FROM..TO` runs those seeds in place of the few the gate
 //! runs, and `SUPDB_HISTORY_SCALE=N` makes each history `N` times as long:
@@ -780,7 +782,7 @@ fn write_until_done(
     while !clock.stop.load(SeqCst) {
         let c = d.below(keys);
         let mine = format!("own-{t}-{:05}", d.below(own)).into_bytes();
-        match d.below(12) {
+        match d.below(14) {
             0 | 1 => loop {
                 // A counter by compare and swap: its number, then a tag no
                 // other write has, so no value stands twice.
@@ -853,6 +855,48 @@ fn write_until_done(
                 let v = vec![d.next() as u8; d.below(200) as usize];
                 until!(r.put(&mine, &v));
                 did.own.insert(mine, vec![v]);
+            }
+            // Writes made with a cursor of the handle's standing, over as
+            // many of the writer's freezes as they meet.
+            12 => {
+                let mut cursor = r.cursor(b"own-", 4);
+                cursor.next_value().map_err(|e| e.to_string())?;
+                for _ in 0..1 + d.below(4) {
+                    let v = vec![d.next() as u8; d.below(200) as usize];
+                    until!(r.append(&mine, &v));
+                    did.own.entry(mine.clone()).or_default().push(v);
+                }
+                if read(r, &mine) != did.own[&mine] {
+                    return Err("a write under a cursor does not read there".into());
+                }
+                drop(cursor);
+            }
+            // A put past a snapshot let go inside the scan it is made in.
+            13 if did.own.keys().next().is_some() => {
+                let v = vec![d.next() as u8; d.below(200) as usize];
+                let (mut put, mut full) = (None, 0);
+                r.snapshot();
+                let of = format!("own-{t}-").into_bytes();
+                r.scan_prefix(
+                    &of,
+                    1,
+                    kv(&mut |_, _| {
+                        r.release();
+                        let mut done = r.put(&mine, &v);
+                        while let Ok(false) = done {
+                            full += 1;
+                            std::thread::yield_now();
+                            done = r.put(&mine, &v);
+                        }
+                        put = Some(done);
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+                did.full += full;
+                match put {
+                    Some(Ok(_)) => did.own.insert(mine, vec![v]),
+                    other => return Err(format!("a put inside a scan: {other:?}")),
+                };
             }
             10 if d.one_in(1 + own / 50) => {
                 let mut got = Vec::new();
@@ -1032,7 +1076,16 @@ fn write_beside(name: &str, own_seeds: Range<u64>, o: impl Fn(&mut Draw) -> Opti
         );
         hold(&db, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         db.sync().unwrap();
-        drop(db);
+        // What is written past the store's end is refused, and not lost.
+        let r = db.reader().unwrap();
+        if seed % 2 == 0 {
+            db.close().unwrap();
+        } else {
+            drop(db);
+        }
+        assert!(r.put(b"own-w-late", b"v").is_err(), "seed {seed}");
+        hold(&r, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}, ended: {e}"));
+        drop(r);
         let db = Db::open(&dir, o).unwrap();
         hold(&db, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}, reopened: {e}"));
         drop(db);
