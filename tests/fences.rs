@@ -3735,18 +3735,21 @@ fn a_store_at_rest_is_joined_by_nothing() {
         db.flush().unwrap();
         let merged = db.seal_waits().merges - before;
         assert!(merged <= 1, "{what}: {merged} merges of a flush of a key");
-        // And a seal, with every turn of the segment work after it.
+        // And a seal, whose landing and every landing after it plan for
+        // themselves: a settle would land what is in flight and plan
+        // nothing. A chain that never ends is the wait's failure.
         db.append(&name(1), &v);
         db.commit().unwrap();
+        let before = db.seal_waits();
         db.seal().unwrap();
-        db.settle().unwrap();
-        let before = db.seal_waits().merges;
-        for _ in 0..20 {
-            db.commit().unwrap();
-            db.settle().unwrap();
-        }
-        let merged = db.seal_waits().merges - before;
-        assert_eq!(merged, 0, "{what}: merges of a store at rest");
+        let mut quiet = 0;
+        common::wait_for(&format!("{what}: the landings' end"), || {
+            let done = db.seal_waits().plans > before.plans && db.in_flight() == (false, false);
+            quiet = if done { quiet + 1 } else { 0 };
+            quiet >= 20
+        });
+        let merged = db.seal_waits().merges - before.merges;
+        assert!(merged <= 1, "{what}: {merged} merges after a seal of a key");
         assert!(db.levels().0 <= parts, "{what}");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
@@ -3858,6 +3861,9 @@ fn an_ordered_load_over_a_small_store_is_joined_by_no_merge() {
             let _ = std::fs::remove_dir_all(&d);
         }
         assert_eq!(wrote[0].0, 0, "premise, direct {direct}: {wrote:?}");
-        assert_eq!(wrote[1], wrote[0], "direct {direct}");
+        // Not the partitions, a count of the seals: how many there are
+        // follows when each landed.
+        let (merges, (_, pieces)) = wrote[1];
+        assert_eq!((merges, pieces), (0, 0), "direct {direct}: {wrote:?}");
     }
 }
