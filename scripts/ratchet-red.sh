@@ -33,7 +33,9 @@
 #    where the last ended, in one change or in two, and red with one missing,
 #    one too far, a gap, or a third over both; and, where the parent has
 #    them, green with the count lowered since, and red past the last or with
-#    one from past what the others reach.
+#    one from past what the others reach. A line in place of one of the
+#    base's, from the same number, is green where the count was lowered to
+#    what it says, and red anywhere else.
 # G. the group: `sh scripts/check.sh lists` exits non-zero where this script
 #    fails, and runs no check after it, and where scripts/ratchet.sh fails;
 #    and `sh scripts/check.sh cost` takes its base from COST_BASE before the
@@ -475,6 +477,41 @@ at "$c6"; bump "$CP" 5 1; commit "$L" "c11: undeclared"
 expect l_past_the_lines 1 check "$c1"
 at "$c6"; decl $cpl "$ckey" "$((s1 + 3))" "$((s1 + 4))" "from nowhere"; commit "$L" "c12"
 expect l_from_nowhere 1 check "$c1"
+
+# A raise a branch declared, lowered by a request into the branch, whose line
+# takes the place of the branch's: green against the branch and against the
+# base before it; red where it says more or less than the tree's number,
+# starts elsewhere, or takes the place of none.
+three=$((ctotal + 3)) two=$((ctotal + 2))
+at "$c1"; bump "$CP" 5 3; decl $cpl "$ckey" "$ctotal" "$three" "the branch's"; commit "$L" "c17: three"
+c17=$(git -C "$L" rev-parse HEAD)
+instead() { # FROM TO DELTA: c17's count moved, and its line said so
+  at "$c17"; bump "$CP" 5 "$3"
+  grep -v "the branch's" "$L/scripts/raises.txt" >"$L/t" && mv "$L/t" "$L/scripts/raises.txt"
+  decl $cpl "$ckey" "$1" "$2" "in its place"
+}
+instead "$ctotal" "$two" -1
+expect l_lowered_line 0 check "$c17"
+has l_lowered_line "said again (in place of a line of the base's): $cpl $ckey $ctotal -> $two"
+expect l_lowered_line_whole 0 check "$c1"
+instead "$ctotal" "$three" 0
+expect l_line_in_other_words 0 check "$c17"
+instead "$ctotal" "$three" -1
+expect l_lowered_line_over 1 check "$c17"
+instead "$ctotal" "$craise" -1
+expect l_lowered_line_under 1 check "$c17"
+instead "$craise" "$two" -1
+expect l_lowered_line_from 1 check "$c17"
+instead "$ctotal" "$((ctotal + 4))" 1
+expect l_raised_line 1 check "$c17"
+has l_raised_line "which matches no raise; observed $three -> $((ctotal + 4))"
+at "$c17"; bump "$CP" 5 -1; decl $cpl "$ckey" "$ctotal" "$two" "beside it"
+expect l_lowered_line_beside 1 check "$c17"
+# Two lines of the branch's in one.
+at "$c6"; grep -v "a fixture's raise\|a second raise" "$L/scripts/raises.txt" >"$L/t" && mv "$L/t" "$L/scripts/raises.txt"
+decl $cpl "$ckey" "$ctotal" "$s1" "both in one"
+expect l_two_lines_in_one 0 check "$c6"
+expect l_two_lines_in_one_whole 0 check "$c1"
 
 }
 
