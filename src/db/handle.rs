@@ -697,6 +697,12 @@ pub(super) struct FormsState {
     /// look at the log (`rebase_tables`), which moves `pending` here with
     /// the rest of the frozen table's log, to settle with no live entry.
     pub(super) pending_frozen: std::cell::RefCell<PendingFrozen>,
+    /// The entries of the live log a pass that yields reads in a step
+    /// (`Options::upkeep_yields`): `UPKEEP_YIELD_ENTRIES`, and none while
+    /// `pending_frozen` holds any, whose writes are settled first
+    /// (`FormsState::keep_frozen`). A word of its own, so that the read of
+    /// the log every scan makes borrows nothing for it.
+    pub(super) yield_step: std::cell::Cell<usize>,
     /// A settled write's resolved run, built here and spliced into the
     /// block: one buffer for every write of a settle, where a `Vec` built
     /// from empty per write was a malloc, a realloc and a free apiece,
@@ -720,6 +726,18 @@ pub(super) struct FormsState {
     /// form in this handle's tables, which the state's `forms_complete`
     /// takes at each publish.
     pub(super) tables_complete: std::cell::Cell<bool>,
+    /// The partitions a check of complete tables could not make, their
+    /// bounds unread (`Reader::check_empty_slots`).
+    #[cfg(debug_assertions)]
+    pub(super) unchecked: std::cell::Cell<u64>,
+    /// The patches since a copy's dead bytes were last checked
+    /// (`Reader::check_dead`).
+    #[cfg(debug_assertions)]
+    pub(super) dead_owed: std::cell::Cell<usize>,
+    /// The value bytes this handle's scans asked for ahead of their walks
+    /// (`Reader::prefetch_walk`).
+    #[cfg(debug_assertions)]
+    pub(super) asked: std::cell::Cell<u64>,
     /// The ask to give the forms up (`Shared::abandon_at`) as a step of
     /// the upkeep thread's pass found it, `u64::MAX` when none did: the
     /// step stops where it is, every caller up to the pass returns, and
@@ -946,6 +964,17 @@ pub(super) fn same_tables(
 }
 
 impl FormsState {
+    /// Keep `left` as what the frozen tables leave to settle, and with it
+    /// whether a pass that yields reads on in the live log.
+    pub(super) fn keep_frozen(&self, left: PendingFrozen) {
+        self.yield_step.set(if left.is_empty() {
+            UPKEEP_YIELD_ENTRIES
+        } else {
+            0
+        });
+        *self.pending_frozen.borrow_mut() = left;
+    }
+
     pub(super) fn new() -> FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
@@ -960,12 +989,19 @@ impl FormsState {
             shed_seed: std::cell::Cell::new(0x9E37_79B9_7F4A_7C15),
             pending: std::cell::RefCell::new(Vec::new()),
             pending_frozen: std::cell::RefCell::new(Vec::new()),
+            yield_step: std::cell::Cell::new(UPKEEP_YIELD_ENTRIES),
             settle_run: std::cell::RefCell::new(Vec::new()),
             settle_offs: std::cell::RefCell::new(Vec::new()),
             clean: std::sync::Arc::new(Cached::Clean),
             emit_offs: std::cell::RefCell::new(Vec::new()),
             dirty_any: std::cell::Cell::new(false),
             tables_complete: std::cell::Cell::new(false),
+            #[cfg(debug_assertions)]
+            unchecked: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            dead_owed: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            asked: std::cell::Cell::new(0),
             abandoned: std::cell::Cell::new(u64::MAX),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),
             reuse: std::cell::Cell::new((0, 0)),
@@ -2152,6 +2188,7 @@ impl Drop for Reader {
         // (`FormsCell`).
         if self.counted {
             self.set_cache_bytes(0);
+            self.give_copies_back();
         }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);

@@ -1196,7 +1196,8 @@ pub struct Options {
     /// `Reader::scan_prefix`) the keys it has walked times that; a scan below
     /// it reads under `MADV_RANDOM`, where a short scan's seeks pay for no
     /// readahead they never read, and one at or above it under the kernel's
-    /// default, where the readahead is what the scan goes on to use. It is not the device's readahead window.
+    /// default, where the readahead is what the scan goes on to use. It is not
+    /// the device's readahead window.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it
@@ -1251,12 +1252,17 @@ pub struct Options {
     /// room for fewer than four blocks merges them all. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
     /// the cgroup's bound or of the machine's memory, none where neither can
-    /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least
-    /// recently touched of a few sampled blocks until it is under, and a shed
-    /// block is built again from the partition, the pieces and the memtables
-    /// when a scan next wants it. A budget below what the scans touch sheds
-    /// blocks the next pass builds again, so the bound is the caller's to set
-    /// from the memory it has.
+    /// be read, which the cache keeps to once it first passes it. A block
+    /// that collected far more keys than its records is copied where the copy
+    /// stays within an eighth of the budget and its build, whose memory is
+    /// given back, takes no more than is free of the budget or than the
+    /// eighth, the builds of every handle at one time no more than half of
+    /// it; otherwise each scan merges it.
+    /// Past its budget a build sheds the least recently touched of a few
+    /// sampled blocks until it is under, and a shed block is built again from
+    /// the partition, the pieces and the memtables when a scan next wants it.
+    /// A budget below what the scans touch sheds blocks the next pass builds
+    /// again, so the bound is the caller's to set from the memory it has.
     pub scan_cache_bytes: usize,
     /// Whether a store with no `scan_cache_bytes` budgets its block cache
     /// from the memory available: `scan_cache_auto_bytes`, by default an
@@ -1349,7 +1355,8 @@ pub struct Options {
     /// A block wide by its count of keys above the partition -- the last
     /// block, where every insert past the store's greatest key lands --
     /// copied once its walks have paid for the copy, and the copy kept past
-    /// the wide bound, the settle appending each later insert to it: every
+    /// the wide bound, the settle appending each later insert to it, for as
+    /// long as it takes no more than a part of the cache's budget: every
     /// scan that started among the inserts merged a window of the block's
     /// sources, about 50,000 instructions where a copy's walk takes a tenth
     /// of that, 385 such walks in the scrambled E at a hundred thousand

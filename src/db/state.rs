@@ -1351,12 +1351,15 @@ pub(super) struct Shared {
     /// taken back for a point read come near.
     pub(super) cache_copies_grants: AtomicU64,
     pub(super) cache_copies_revokes: AtomicU64,
-    /// Whether a grant of the raw records' place stands
-    /// (`Options::scan_cache_copies_fit`): set by the writer's side where
-    /// it grants one and cleared where it takes one back, for the segment
-    /// work's look at the heads,
-    /// which cannot read the writer's own record of it.
-    pub(super) copies_stand: std::sync::atomic::AtomicBool,
+    /// The grants of the raw records' place that stand
+    /// (`Options::scan_cache_copies_fit`), the writer's side's and each
+    /// caller's handle's: counted where one is made and where it is given
+    /// back (`Reader::give_copies_back`), for the segment work's look at
+    /// the heads, which cannot read a handle's own record of it.
+    pub(super) copies_stand: std::sync::atomic::AtomicUsize,
+    /// The bytes asked for the builds of wide blocks' copies in progress, of
+    /// every handle (`Reader::copy_room`).
+    pub(super) copies_building: std::sync::Arc<AtomicUsize>,
     /// The writer's block cache, bytes, as its last commit's maintenance
     /// counted it (`Reader::maintain_forms`): what the controller's tick
     /// gives back to the model's budget to ask whose the misfit is

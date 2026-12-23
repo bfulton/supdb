@@ -896,6 +896,80 @@ fn the_block_caches_counts_are_answered_inside_a_scan() {
     );
 }
 
+/// A handle claimed inside a callback of a scan of the writer's, which holds
+/// the snapshot and the tables the claim would bring current for it: the
+/// claim answers, the scan goes on, the handle reads what the writer does,
+/// and the next commit publishes for it.
+#[test]
+fn a_handle_is_claimed_inside_a_scan_of_the_writers() {
+    let mut db = Db::create(
+        &common::scratch("claim-inside"),
+        Options {
+            upkeep: supdb::Upkeep::Inline,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let k = |i: u32| format!("k{i:05}").into_bytes();
+    for i in 0..1000 {
+        db.put(&k(i), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.put(&k(500), b"new");
+    db.commit().unwrap();
+    let rows = |r: &Reader| {
+        let mut rows = Rows::new();
+        r.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| rows.push((k.to_vec(), v.to_vec()))),
+        )
+        .unwrap();
+        rows
+    };
+    let want = rows(&db);
+    let (mut h, mut n) = (None, 0);
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |_, _| {
+            n += 1;
+            if n == 1 {
+                h = Some(db.reader().unwrap());
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(n, want.len(), "the scan the claim was in");
+    let h = h.unwrap();
+    assert!(rows(&h) == want, "the handle's scan");
+    let at = db.forms_position();
+    db.put(&k(501), b"new");
+    db.commit().unwrap();
+    assert_ne!(db.forms_position(), at, "the commit published nothing");
+    assert!(rows(&h) == rows(&db), "after the commit");
+}
+
+/// Where a key's block stands, asked inside a scan's callback: `None` for
+/// the partition the scan walks, and an answer once it is done.
+#[test]
+fn a_blocks_state_is_asked_inside_a_scan() {
+    let mut db = Db::create(&common::scratch("state-inside"), common::options()).unwrap();
+    db.put(b"a", b"old");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.put(b"a", b"new");
+    db.commit().unwrap();
+    let mut inside = Vec::new();
+    db.scan(b"", 1, kv(&mut |k, _| inside.push(db.block_state(k))))
+        .unwrap();
+    assert_eq!(inside, [None]);
+    assert!(db.block_state(b"a").is_some(), "the premise: a table");
+}
+
 /// A handle's census of its memory taken from inside a scan's callback,
 /// which holds the handle's snapshot for its walk: it answers, and the
 /// scan goes on as it began.

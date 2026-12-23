@@ -1176,11 +1176,33 @@ pub(super) fn form_room(entries: usize) -> usize {
         .saturating_mul(1 << 10)
         .clamp(FORM_BYTES_MIN, FORM_BYTES_MAX)
 }
-const FORM_BYTES_MIN: usize = 2 << 20;
+pub(super) const FORM_BYTES_MIN: usize = 2 << 20;
 const FORM_BYTES_MAX: usize = 1 << 30;
 // Twice the bound, and the length word a value gains where a packed copy is
 // unpacked beside at least a byte of its record, stay under 4 GiB.
 const _: () = assert!(FORM_BYTES_MAX as u64 * 2 + FORM_RUN_MAX as u64 <= u32::MAX as u64);
+
+/// Of the block cache's budget, the one part in this many the copy of a
+/// block past the wide bound may stay at, built and as patches grow it
+/// (`Reader::copy_part`).
+pub(super) const COPY_PART: usize = 8;
+
+/// The most a wide block's copy takes an entry it merges while it is built
+/// (`BuildCtx::materialize`), given back when it is, but for values longer
+/// than the room for them: the overlay's entry and its piece's key, and the
+/// copy's key, place and values, the values twice where a packed copy is
+/// unpacked (`CopyBuild`, whose buffers `BuildCtx::copy_block` sizes). The
+/// lists the overlay is merged from come to less, and are gone by then.
+pub(super) const COPY_ENTRY_PEAK: usize = size_of::<Over<'_>>()
+    + size_of::<(&[u8], usize, usize, u32)>()
+    + 16
+    + size_of::<[u32; 4]>()
+    + 2 * 128;
+
+/// The most keys of a wide block a scan's walk assembles at once: a scan
+/// of more goes on from the last of them, as past any window cut short
+/// (`Overlay::cut`).
+pub(super) const WIDE_WINDOW: usize = 4096;
 
 /// The headroom, in bytes, a sparse form's values are given for runs still
 /// to come: sixteen of a long run is room no form will fill.
@@ -1428,6 +1450,38 @@ impl Drop for TableCharge {
     }
 }
 
+/// The bytes the build of a wide block's copy may take, counted in
+/// `Shared::copies_building` until it is dropped (`Reader::copy_room`).
+pub(super) struct CopyRoom {
+    to: std::sync::Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl CopyRoom {
+    /// `bytes` more in the count, unless that takes it past `most`.
+    pub(super) fn take(
+        to: &std::sync::Arc<AtomicUsize>,
+        bytes: usize,
+        most: usize,
+    ) -> Option<CopyRoom> {
+        let (set, get) = (AtomicOrdering::Relaxed, AtomicOrdering::Relaxed);
+        to.try_update(set, get, |held| {
+            held.checked_add(bytes).filter(|&all| all <= most)
+        })
+        .ok()?;
+        Some(CopyRoom {
+            to: to.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for CopyRoom {
+    fn drop(&mut self) {
+        self.to.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+    }
+}
+
 impl BlockTable {
     /// Whether a fill found block `b` damaged. One test of an empty list
     /// in every store with no damage.
@@ -1549,10 +1603,10 @@ impl TableBounds {
 /// block's lower bound, and last the first not below the partition's
 /// upper fence, so block `b` holds positions `at[b]..at[b + 1]`. The two
 /// fences are answered by `seek`; between them the source is walked with
-/// `advance`, the first position at or past the given one not below a
-/// boundary key, reading each boundary key of the partition once. An open
-/// fence is the source's start or end, never a compare against an empty
-/// slice.
+/// `advance`, the first position from the one given not below a boundary
+/// key, or the end given or the source's where none before it is, reading
+/// each boundary key of the partition once. An open fence is the source's
+/// start or end, never a compare against an empty slice.
 ///
 /// With `by_heads` (`Options::bounds_by_heads`) a boundary whose head is
 /// not the whole of its key is placed by the head where the head is
@@ -1563,18 +1617,20 @@ impl TableBounds {
 /// both name, with no record read. Only where a key of the source falls
 /// inside the bracket -- the boundary's own key written again, or a key
 /// that shares its head -- is the record read, and the walk goes on from
-/// the lower position. The store's counters take the boundaries placed
-/// by the head and the boundary records read, whichever way the walk
-/// goes: with the option off every boundary whose head is not its key is
-/// a record, and with it on only the ties are, so two walks of one store
-/// read `records` against `placed + records`.
+/// the lower position. Whether one does is asked of the key at that position
+/// alone: a head many keys of both sides share spans many boundaries, and a
+/// walk to the upper from each is a walk of them all. The store's counters
+/// take the boundaries placed by the head and the boundary records read,
+/// whichever way the walk goes: with the option off every boundary whose
+/// head is not its key is a record, and with it on only the ties are, so two
+/// walks of one store read `records` against `placed + records`.
 pub(super) fn block_bounds_of(
     seg: &Seg,
     nblocks: usize,
     len: usize,
     (by_heads, counts): (bool, &AskCounts),
     seek: impl Fn(&[u8]) -> usize,
-    advance: impl Fn(usize, &[u8]) -> usize,
+    advance: impl Fn(usize, usize, &[u8]) -> usize,
     key_at: impl Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
     counts.bounds_walks.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1600,31 +1656,26 @@ pub(super) fn block_bounds_of(
             // the record is a cold line per block for every source the
             // table maps, the top level is in memory.
             if seg.ord.whole_key_at(rank, &mut kbuf).is_some() {
-                i = advance(i, &kbuf).min(len);
+                i = advance(i, len, &kbuf);
             } else if by_heads && seg.ord.head_bracket(rank, &mut kbuf, &mut above) {
-                // Below `lo`, below the key; from `hi` on, above it.
-                let lo = advance(i, &kbuf).min(len);
-                let hi = if lo < len {
-                    advance(lo, &above).min(len)
-                } else {
-                    lo
-                };
-                if lo == hi {
+                // Before `i`, below the key; from the first not below
+                // `above` on, above it.
+                i = advance(i, len, &kbuf);
+                if advance(i, i + 1, &above) == i {
                     placed += 1;
-                    i = lo;
                 } else {
                     records += 1;
                     if !key_at(rank, &mut kbuf) {
                         return Err(err("block cache: a rank did not resolve"));
                     }
-                    i = advance(lo, &kbuf).min(len);
+                    i = advance(i, len, &kbuf);
                 }
             } else {
                 records += 1;
                 if !key_at(rank, &mut kbuf) {
                     return Err(err("block cache: a rank did not resolve"));
                 }
-                i = advance(i, &kbuf).min(len);
+                i = advance(i, len, &kbuf);
             }
         }
         at.push(i as u32);

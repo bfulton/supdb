@@ -2033,6 +2033,15 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
     assert_eq!(c[8] - before[8], 1, "cut once: {before:?} {c:?}");
     db.hold_upkeep_unwanted(false);
     m.check_one(&h, b"", usize::MAX, "the handle");
+    // The rest was the writer's to file, and the thread's next pass reads the
+    // live log again.
+    let _spins = Watchdog::arm("the pass after the cut one never ended");
+    for k in 300..600 {
+        m.append(&mut db, &key(k), "3");
+    }
+    db.commit().unwrap();
+    wait_for("the pass after it", || db.upkeep_counts()[0] > c[0]);
+    m.check_one(&db, b"", usize::MAX, "the writer, after another pass");
     db.hold_seal_landing(false);
     drop(h);
 }
@@ -21142,6 +21151,34 @@ fn handles_at_their_parts_of_the_cache_build_few_blocks_more() {
         held <= BUDGET + 4 * largest.unwrap(),
         "{held} held of {BUDGET}"
     );
+}
+
+/// A set of blocks a handle comes to once its part of the cache is full, and
+/// has walked in their sources already, is built one walk in eight, until
+/// scans of it walk its forms: asked of the turn after the one a block was
+/// given, no block once walked so was ever built.
+#[test]
+fn a_set_that_moves_over_blocks_walked_short_is_built() {
+    const BUDGET: usize = 1 << 19;
+    const SET: u64 = 40;
+    let db = overlaid("pool-moves", 40_000, BUDGET, true);
+    let other = db.reader().unwrap();
+    let h = db.reader().unwrap();
+    other.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    for from in ["key-010000", "key-020000", "key-030000"] {
+        let set = || h.scan(from.as_bytes(), SET as usize * 64, kv(&mut |_, _| {}));
+        set().unwrap();
+        let was = copied(&h).0;
+        for _ in 0..32 {
+            set().unwrap();
+        }
+        let built = copied(&h).0 - was;
+        assert!(
+            (SET / 2..=32 * (SET + 1) / 8).contains(&built),
+            "{from}: {built} built of a set of {SET}"
+        );
+    }
 }
 
 /// Handles claimed one after another, each filling its part before the next
