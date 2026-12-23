@@ -2227,12 +2227,9 @@ impl Maint {
             || !self.shared.points_far.load(AtomicOrdering::Acquire)
     }
 
-    /// Whether scans are near (`Shared::scans_far_at`): a scan in the
-    /// store's life, and none of the writer's seals since it has found the
-    /// store two stores' worth of writes past it.
+    /// `Shared::scans_near`.
     pub(super) fn scans_near(&self) -> bool {
-        let life = self.scan_life();
-        life > 0 && self.shared.scans_far_at.load(AtomicOrdering::Acquire) != life
+        self.shared.scans_near()
     }
 
     pub(super) fn publish_segs(&mut self, segs: Vec<std::sync::Arc<Seg>>) {

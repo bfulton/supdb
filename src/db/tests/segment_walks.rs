@@ -403,3 +403,54 @@ fn an_operation_beside_a_cursor_reads_none_of_the_replaced_states() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Handles claimed one after another beside a writer that creates keys
+/// carry the snapshot forward by a few entries for each key created, and
+/// in a store nothing scans by none.
+#[test]
+fn a_claim_carries_a_snapshot_by_the_keys_created() {
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let (mut db, d, keys) = partitioned("claims", 4, opts);
+    let made = |db: &Db| db.snapshot_builds() + db.snapshot_extends();
+    let fresh = |k: u32| format!("key-{:07}-{k}", k % keys).into_bytes();
+    let mut next = 0;
+    let mut claims = |db: &mut Db, n: u32| {
+        for _ in 0..n {
+            db.put(&fresh(next), b"new");
+            next += 1;
+            db.commit().unwrap();
+            drop(db.reader().unwrap());
+        }
+    };
+    claims(&mut db, 100);
+    assert_eq!(made(&db), 0, "nothing scans");
+    let scan = |r: &Reader| {
+        let mut n = 0;
+        r.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+        n
+    };
+    assert_eq!(scan(&db), keys + 100);
+    let before = made(&db);
+    let carried = over(&ENTRIES_CARRIED, || claims(&mut db, 4000));
+    assert!(made(&db) > before, "premise: a claim carries it");
+    assert!(carried <= 10 * 4000, "{carried} entries for 4000 keys");
+    let h = db.reader().unwrap();
+    assert_eq!(scan(&h), keys + 4100);
+    // A key beside a long run carries nothing.
+    assert_eq!(over(&ENTRIES_CARRIED, || claims(&mut db, 20)), 0);
+    drop(h);
+    // Nor does one beside no run, where a refresh would look at every
+    // block of the partitions.
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(scan(&db), keys + 4120);
+    let before = made(&db);
+    claims(&mut db, 1);
+    assert_eq!(made(&db), before, "one key over many blocks");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

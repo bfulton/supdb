@@ -1770,6 +1770,37 @@ impl Reader {
         true
     }
 
+    /// Whether a claim brings the snapshot current for the handle it makes.
+    /// Only while scans are near, since a handle that never scans adopts
+    /// none, and only once the keys created past the longest run there is
+    /// are an eighth of that run and of the partitions' blocks: a refresh
+    /// copies the run whole and looks at the tables' every block, so it
+    /// comes to a few steps for each key created, however often a handle
+    /// is claimed. Short of that a handle that scans carries the published
+    /// run forward itself.
+    ///
+    /// And once a state where the writer has none of it and calls its tables
+    /// complete, as a landing leaves it that carries no snapshot
+    /// (`Options::snapshot_carry`): the claim publishes the forms, and what
+    /// an empty slot under complete tables says is counted over a snapshot
+    /// (`check_empty_slots`).
+    pub(super) fn claim_extends(&self, st: &State) -> bool {
+        let own = match self.fs().scan_keys.borrow().as_ref() {
+            Some((g, s)) if *g == st.gen => Some(s.live_len),
+            _ => None,
+        };
+        if own.is_none() && self.opts.commit_forms() && self.fs().tables_complete.get() {
+            return true;
+        }
+        if !self.shared.scans_near() {
+            return false;
+        }
+        let published = self.adopt_snapshot().map_or(0, |s| s.live_len);
+        let held = own.unwrap_or(0).max(published);
+        let added = self.mem_len().saturating_sub(held);
+        added > 0 && added.saturating_mul(8) >= held + st.part_totals.blocks
+    }
+
     /// The forms published for a handle just claimed, when
     /// they were left dirty for want of one: the backlog filed so they
     /// are current to the whole log, and every dirty block published at
@@ -1790,7 +1821,8 @@ impl Reader {
         }
         // The log read and the batch settled first, which is the order a
         // snapshot may move in; then the snapshot brought current and
-        // published, so the handle adopts it.
+        // published, so the handle adopts it, where the claim is to
+        // (`claim_extends`).
         let moved = self.sync_log();
         if moved && self.settle_pending().is_err() {
             return;
@@ -1798,7 +1830,7 @@ impl Reader {
         // A snapshot the arena cannot be given a block for is none
         // published (`refresh_snapshot_to`): the handle's next read that
         // takes the cache answers the refusal.
-        if self.segs().first().is_some_and(|s| s.level > 0) {
+        if self.segs().first().is_some_and(|s| s.level > 0) && self.claim_extends(st) {
             self.refresh_snapshot_to(st.gen, true, moved, true);
         }
         if !self.opts.commit_forms()

@@ -2435,6 +2435,14 @@ impl Shared {
             + self.scans_merged.load(AtomicOrdering::Relaxed)
     }
 
+    /// Whether scans are near (`scans_far_at`): a scan in the store's life,
+    /// and none of the writer's seals since it has found the store two
+    /// stores' worth of writes past it.
+    pub(super) fn scans_near(&self) -> bool {
+        let life = self.scans_all();
+        life > 0 && self.scans_far_at.load(AtomicOrdering::Acquire) != life
+    }
+
     /// Whether the writes have outrun the upkeep since the store was last
     /// scanned: the thread gave its forms up
     /// and no scan has come since.
