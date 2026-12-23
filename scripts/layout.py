@@ -978,7 +978,7 @@ def check_ord(o, seg, what):
     want_flags = (1 if any(t for _, _, t in seg.kv) else 0) | (2 if any(not v for _, v, _ in seg.kv) else 0)
     need(flags & 3 == want_flags, "%s: facts flags %d, segment says %d" % (what, flags & 3, want_flags))
     bare = sum(1 for _, v, _ in seg.kv if not v)
-    need(flags >> 2 in (0, bare), "%s: facts count %d records with no value, the segment %d" % (what, flags >> 2, bare))
+    need(flags >> 2 == bare, "%s: facts count %d records with no value, the segment %d" % (what, flags >> 2, bare))
     need(row == seg.row_crc, "%s: facts row" % what)
     need(len(f) == 32 + 64 * blocks + 4, "%s: facts length %d" % (what, len(f)))
     need(crc32c(f[:-4]) == u32(f, len(f) - 4), "%s: facts CRC fails" % what)
