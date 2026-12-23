@@ -2,9 +2,9 @@
 //! pass, with a limit the store cannot cache past, holding the pass's own
 //! process and nothing else.
 //!
-//! Every banked row is in-core: the full scale's top, the rung at 1.5x the
-//! machine's memory, was never reached, and the quick ladder fits the
-//! page cache a hundred times over. A bound is how the out-of-core regime
+//! The quick ladder fits the page cache a hundred times over, and the full
+//! scale's top, the rung at 1.5x the machine's memory, is days away on a
+//! large machine. A bound is how the out-of-core regime
 //! is reached on a machine whose memory is not the store's size -- the
 //! kernel reclaims the group's page cache at the limit, so a store past it
 //! reads from the device, which is the regime the `ooc` scale measures.
@@ -350,6 +350,33 @@ fn remove_tree(group: &Path) -> io::Result<()> {
     std::fs::remove_dir(group)
 }
 
+/// Keeps the pass's group from swapping, where the kernel has a say of it
+/// (the run's group beside it holds the same files): v2's
+/// `memory.swap.max` at nothing, and v1's `memory.swappiness` at zero,
+/// under which the kernel swaps none of a group's pages out at its limit.
+/// A group that can swap its anonymous memory keeps more of the store in
+/// the page cache than its bound allows, under a class that says the
+/// bound. Read back, since a kernel that did not take it is that group.
+fn forbid_swap(run: &Path, group: &Path, v2: bool) -> io::Result<()> {
+    let name = if v2 {
+        "memory.swap.max"
+    } else {
+        "memory.swappiness"
+    };
+    if !run.join(name).exists() {
+        return Ok(());
+    }
+    let file = group.join(name);
+    write_to(&file, "0")?;
+    match read_u64(&file)? {
+        0 => Ok(()),
+        n => Err(io::Error::other(format!(
+            "{} reads back {n} after writing 0: a group that can swap is not this bound",
+            file.display()
+        ))),
+    }
+}
+
 impl Bound {
     /// The run's bound, `limit` bytes for each of its passes. Under cgroup
     /// v1 (this host) a group of the run's own is made under the one this
@@ -557,8 +584,8 @@ impl Bound {
     }
 
     /// The group pass `n` runs in. `Mode::PerPass`: a group of its own under
-    /// the run's, `pass-<n>`, made here with the limit on it (and, under v2,
-    /// no swap and the whole group killed together at the limit), and
+    /// the run's, `pass-<n>`, made here with the limit on it and no swap
+    /// (and, under v2, the whole group killed together at the limit), and
     /// removed at the `PassGroup`'s drop. `Mode::Shared`: the run's group.
     pub fn pass(&self, n: u64) -> io::Result<PassGroup> {
         if self.mode == Mode::Shared {
@@ -598,10 +625,6 @@ impl Bound {
                     self.limit
                 )));
             }
-            let swap = group.join("memory.swap.max");
-            if swap.exists() {
-                write_to(&swap, "0")?;
-            }
             let oom = group.join("memory.oom.group");
             if oom.exists() {
                 write_to(&oom, "1")?;
@@ -623,6 +646,7 @@ impl Bound {
             }
             got
         };
+        forbid_swap(&self.group, &group, self.v2)?;
         let procs =
             std::ffi::CString::new(group.join("cgroup.procs").as_os_str().as_encoded_bytes())
                 .map_err(io::Error::other)?;
@@ -1100,6 +1124,13 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
         clear_files(&pass_dir);
         drop(p);
         assert!(!pass_dir.exists(), "the pass's group goes with it");
+        // Where the kernel accounts swap, the pass's group has none.
+        std::fs::write(group.join("memory.swap.max"), "max\n").unwrap();
+        let p = b.pass(4).unwrap();
+        let swap = std::fs::read_to_string(p.group().join("memory.swap.max"));
+        assert_eq!(swap.unwrap(), "0");
+        clear_files(p.group());
+        drop(p);
         // A stale pass group of the same number that will not go -- a file
         // stands for a process in it -- refuses, naming it.
         std::fs::create_dir(&pass_dir).unwrap();
@@ -1162,9 +1193,27 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
             !p.bound().is_owned(),
             "the pass's process is handed it attached"
         );
+        // A host with swap: the pass's group is told to use none of it, and
+        // one the kernel leaves able to is refused.
         clear_files(&pass_dir);
         drop(p);
         assert!(!pass_dir.exists());
+        std::fs::write(group.join("memory.swappiness"), "60\n").unwrap();
+        let p = b.pass(1).unwrap();
+        let swap = std::fs::read_to_string(pass_dir.join("memory.swappiness"));
+        assert_eq!(swap.unwrap(), "0");
+        clear_files(&pass_dir);
+        #[cfg(target_os = "linux")]
+        {
+            // A file that takes the write and does not answer it: a kernel
+            // that did not take the number is refused by what it reads.
+            std::os::unix::fs::symlink("/dev/null", pass_dir.join("memory.swappiness")).unwrap();
+            assert!(forbid_swap(&group, &pass_dir, false).is_err());
+            std::fs::remove_file(pass_dir.join("memory.swappiness")).unwrap();
+        }
+        drop(p);
+        assert!(!pass_dir.exists());
+        std::fs::remove_file(group.join("memory.swappiness")).unwrap();
         // A pass group the kernel will not make refuses, naming it.
         std::fs::write(group.join("pass-2"), "a file where the group goes").unwrap();
         let err = b.pass(2).err().expect("refused");

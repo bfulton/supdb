@@ -53,10 +53,9 @@ pub enum Scale {
     Full,
     /// Out of core, under a memory bound (`bound::Bound`): the store past
     /// the page cache the run is allowed, on a machine whose memory it
-    /// would otherwise fit. Every banked row is in-core -- the full
-    /// scale's top was never reached -- and a bound of a gigabyte or two
-    /// over the rungs from three to ten million keys reaches the regime in
-    /// hours rather than days. Its rows live under `runs/ooc/`, apart from
+    /// would otherwise fit. A bound of a gigabyte or two over the rungs from
+    /// three to ten million keys reaches the regime in hours, where the full
+    /// scale's top on a large machine is days. Its rows live under `runs/ooc/`, apart from
     /// the other two, since a bounded row's class carries the bound and
     /// its quantities include counts no unbounded row records.
     Ooc,
