@@ -352,10 +352,11 @@ fn table(cells: &[Cell]) -> String {
 }
 
 /// The kinds of cell a store loses, a line an engine: those lost in more
-/// than half their cells, and the rates and latencies with one behind by ten
-/// times or more wherever it is measured (`Band::holds`). The lists with their counts are
-/// the method's (`losses`, `limited`).
-fn loses(cells: &[Cell], band: &Band) -> Result<String, String> {
+/// than half their cells, and every rate and latency with a cell behind by
+/// more than ten times as it was measured, lost or on mixed rounds, with how
+/// far the farthest is. The lists with their counts are the method's
+/// (`losses`, `limited`).
+fn loses(cells: &[Cell]) -> Result<String, String> {
     const FAR: f64 = 10.0;
     let mut by: BTreeMap<&str, BTreeMap<Kind, (usize, usize, f64)>> = BTreeMap::new();
     for (e, c) in counted(cells) {
@@ -368,32 +369,34 @@ fn loses(cells: &[Cell], band: &Band) -> Result<String, String> {
         if c.standing.verdict == Verdict::Lost {
             n.0 += 1;
         }
-        if c.standing.verdict == Verdict::Lost && cells::is_time(&c.quantity) {
-            n.2 =
-                n.2.max(band.holds(1.0 / rounds_mean(c), Measure::of(&c.quantity)));
+        let behind = matches!(c.standing.verdict, Verdict::Lost | Verdict::MixedLoss);
+        if behind && cells::is_time(&c.quantity) {
+            n.2 = n.2.max(1.0 / rounds_mean(c));
         }
     }
     let mut s = format!(
         "These are the kinds of cell it loses more than half of, and the rates and latencies \
-         it loses anywhere by over {FAR:.0}x ([every kind lost](bench/README.md#what-supdb-loses)):\n"
+         it is behind in by over {FAR:.0}x in any cell, with how far at most ([every kind lost](bench/README.md#what-supdb-loses)):\n"
     );
     for (e, _) in ENGINES {
         let Some(kinds) = by.get(e) else { continue };
         let (lost, all) = kinds.values().fold((0, 0), |a, n| (a.0 + n.0, a.1 + n.1));
-        let mut at: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
+        let mut at: BTreeMap<&str, Vec<(usize, String)>> = BTreeMap::new();
         for ((place, what), (l, n, far)) in kinds {
-            if 2 * l > *n || *far >= FAR {
+            let far = (*far > FAR).then(|| format!(" ({}x)", figure(*far)));
+            if 2 * l > *n || far.is_some() {
+                let what = format!("{what}{}", far.unwrap_or_default());
                 at.entry(place).or_default().push((*l, what));
             }
         }
         let mut at: Vec<_> = at.into_iter().collect();
-        let sum = |k: &[(usize, &str)]| k.iter().map(|n| n.0).sum::<usize>();
+        let sum = |k: &[(usize, String)]| k.iter().map(|n| n.0).sum::<usize>();
         at.sort_by(|a, b| sum(&b.1).cmp(&sum(&a.1)).then(a.0.cmp(b.0)));
         let said: Vec<String> = at
             .iter_mut()
             .map(|(place, k)| {
-                k.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-                let k: Vec<String> = k.iter().map(|k| k.1.to_string()).collect();
+                k.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                let k: Vec<String> = k.iter().map(|k| k.1.clone()).collect();
                 format!("{place}, {}", listed(&k))
             })
             .collect();
@@ -2064,7 +2067,7 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
         one("its rate over each competitor's", factors(rows)?),
         one("the table of cells", table(&cells)),
         one("what a cell rests on", brief(rows, &cells)?),
-        one("what it loses", loses(&cells, &band)?),
+        one("what it loses", loses(&cells)?),
         one("what the keys' shape changes", keys_short),
         one("the caches beside each other", cache_short),
         one("what a choice is worth", selection(rows)?),
@@ -3221,15 +3224,43 @@ mod tests {
         // One lost and one won: half of a kind, which is not more than half.
         ms.push(read("rocksdb-tuned", "scan", "entries_per_s", on[0], 1.0));
         ms.push(read("rocksdb-tuned", "scan", "entries_per_s", on[1], 0.1));
-        let band = band_of(&BAND).unwrap();
-        let said = loses(&cells_of(&[row(&ms)]), &band).unwrap();
+        let said = loses(&cells_of(&[row(&ms)])).unwrap();
         assert_eq!(
             said,
             "These are the kinds of cell it loses more than half of, and the rates and latencies \
-             it loses anywhere by over 10x ([every kind lost](bench/README.md#what-supdb-loses)):\n\n\
+             it is behind in by over 10x in any cell, with how far at most ([every kind lost](bench/README.md#what-supdb-loses)):\n\n\
              - To RocksDB, 1 of 2 cells.\n\
-             - To LMDB, 6 of 12 cells: in the ordered load, stored bytes; in point reads, read rate."
+             - To LMDB, 6 of 12 cells: in the ordered load, stored bytes; in point reads, read rate (100x)."
         );
+    }
+
+    /// A latency lost once in three is named where it is behind by over ten
+    /// times as it was measured, whatever a latency moves by between two
+    /// machines, and on mixed rounds too; one behind by less is not.
+    #[test]
+    fn a_loss_past_ten_times_is_named_by_its_own_ratio() {
+        let said = |behind: f64, verdict: Verdict| {
+            let mut ms = Vec::new();
+            for (i, size) in [10_000, 30_000, 100_000].into_iter().enumerate() {
+                let p99 = if i == 0 { behind } else { 0.5 };
+                ms.push(("supdb", Durable, "beside", "p99_us", size, p99));
+                ms.push(("rocksdb-tuned", Durable, "beside", "p99_us", size, 1.0));
+                for arm in ["supdb", "rocksdb-tuned"] {
+                    ms.push((arm, Durable, "beside", "reads", size, 1000.0));
+                }
+            }
+            let mut cells = cells_of(&[row(&ms)]);
+            let one = cells.iter_mut().find(|c| c.size == 10_000).unwrap();
+            assert_eq!(one.standing.verdict, Verdict::Lost, "the premise");
+            one.standing.verdict = verdict;
+            loses(&cells).unwrap()
+        };
+        let named = "while one thread reads and another updates, p99 read latency (14x).";
+        assert!(said(13.8, Verdict::Lost).ends_with(named));
+        assert!(said(13.8, Verdict::MixedLoss).ends_with(named));
+        let not = said(9.9, Verdict::Lost);
+        assert!(not.ends_with("- To RocksDB, 1 of 3 cells."), "{not}");
+        assert!(!said(13.8, Verdict::Won).contains("p99"));
     }
 
     /// The family whose hot keys lie side by side draws its D uniformly, and
