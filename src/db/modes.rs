@@ -386,17 +386,21 @@ pub enum ReadAdvice {
     /// outgrows memory and whose reads are points.
     Random,
     /// Follow the workload: `MADV_RANDOM` while the store is answering point
-    /// reads, the kernel's default while it is scanning, switched on the
-    /// first call of the other kind.
+    /// reads and short scans, and the kernel's default for the segments a
+    /// long scan walks, from the scan's entry of each until the next point
+    /// read puts them back. Under a memory limit whose page cache
+    /// has room standing unused, point reads keep the kernel's default too,
+    /// until the room is gone: what is read around one then costs a later
+    /// read no device round trip and pushes nothing out. The compact form's
+    /// files, which only point reads use, are advised by the room alone.
     ///
     /// The store does not have to infer which it is doing -- `read_all` and
     /// `scan` are different calls -- so the phase signal is free and exact.
     /// There is no threshold to tune: a sweep of one found that waiting for
     /// a second consecutive scan before switching falls to 33.2% and 30.8% of
     /// the better fixed advice on a workload with no phases, where switching
-    /// on the first is 1.5x it. A switch is a `madvise` in microseconds and
-    /// one cold scan in the wrong mode is milliseconds, so there is nothing
-    /// to be gained by waiting.
+    /// on the first is 1.5x it. A switch is a `madvise` for each segment the
+    /// scan walks, there and back, whatever the store holds.
     ///
     /// The default, because it wins where the advice matters and costs
     /// nothing where it does not. Out-of-core it is 4.3-4.4x the kernel's

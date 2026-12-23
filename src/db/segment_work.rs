@@ -1586,6 +1586,23 @@ pub(super) struct Maint {
     /// Whether the controller leaves the store raw at the census by its
     /// last steps (`heads_left_raw`): what `z_heads_look` copies heads on.
     pub(super) z_leaves_raw: bool,
+    /// The look at the page cache's unused room (`Maint::fill_look`):
+    /// whether the platform counts the cache against a limit, the looks to
+    /// put off, and the process's major faults as the last one read them.
+    pub(super) fill_bounded: bool,
+    pub(super) fill_wait: u32,
+    pub(super) fill_faults: u64,
+    /// Whether the writer committed since the step before with no read
+    /// between its last two commits (`Shared::write_quiet`), by the live
+    /// table's log as the last step found it: a load, beside which one
+    /// build ahead runs and not two.
+    pub(super) z_loading: bool,
+    /// The segments left the kernel's advice for a stretch of commits with
+    /// no read between, and where the next step of it begins
+    /// (`Maint::quiet_look`).
+    pub(super) quiet: Vec<std::sync::Weak<Seg>>,
+    pub(super) quiet_at: usize,
+    pub(super) z_log_mark: usize,
     /// Whether the misfit the model last read is the block cache's own
     /// bytes (`z_misfit_is_the_caches`): with no point read near, the
     /// store reads as left raw for `z_heads_look` all the same.

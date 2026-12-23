@@ -445,3 +445,17 @@ scan_at_probe::scans
 # of the run cost 7,292 instructions with their calls where they cost 9,297.
 +land: supdb::db::Reader::promotion_chain 0.0062
 +land: core::slice::sort::shared::smallsort::insertion_sort_shift_left (over the engine) 0.001
+# What a long scan pays to advise the partitions it walks and no other: it
+# finds its first, asks each it enters and gives the kernel's default to those
+# without it. A change of phase then costs calls by what the scan walked, not
+# by the store's segments.
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::first_reaching 60
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::scan_enters 54.12
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::advise_scan 29.02
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::scan 5
+# The walk over unsealed keys that no partition holds asks what it asked, in
+# the same order, in 159 instructions a key for 155: four values are read back
+# from the stack that stood in registers. Of five changes to the function each
+# taken back or moved alone, the calls for advice among them, none gave the
+# registers back.
++work: supdb::db::Reader::scan 3.4

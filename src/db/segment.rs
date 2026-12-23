@@ -1045,6 +1045,10 @@ pub(super) struct SegLazy {
     /// Set where its return to the plain mapping failed: kept, never
     /// retried, the segment read through its checks for the open's life.
     pub(super) no_return: std::sync::atomic::AtomicBool,
+    /// The segment this one was returned as, over the same mapping: whose
+    /// it is, from then on, to say how the mapping is advised
+    /// (`Maint::advice_follows`). Set under the lock of `Shared::near`.
+    pub(super) heir: std::sync::OnceLock<std::sync::Weak<Seg>>,
     /// Whether nothing holds the key section to its checksum row: an open
     /// under `KeyCheck::Never` of a file this process did not write, or a
     /// promotion of one. What a form build that copies the section's
@@ -1066,6 +1070,7 @@ impl SegLazy {
             #[cfg(feature = "testing")]
             facts_walked: false,
             no_return: Default::default(),
+            heir: Default::default(),
             unverified: true,
             build_checks: Default::default(),
         }
@@ -1095,6 +1100,11 @@ pub(super) struct Seg {
     #[cfg(feature = "testing")]
     pub(super) raw_touches: AtomicU64,
     pub(super) name: String,
+    /// Whether a long scan left this mapping the kernel's advice and listed
+    /// it (`Reader::scan_enters`), or a stretch of commits did
+    /// (`Reader::quiet_begins`): written under the list's lock, and handed
+    /// on with the mapping or the form file (`Maint::advice_follows`).
+    pub(super) near: std::sync::atomic::AtomicBool,
     /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
     /// keys' rank in that partition, shifted left one, with the low bit
     /// set when the partition holds the key: where the key cuts a block's

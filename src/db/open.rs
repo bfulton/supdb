@@ -577,7 +577,12 @@ impl Db {
                 readers: Readers::new(opts.asym_pins),
                 retired: RetireList::new(),
                 raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
-                advice_random: std::sync::atomic::AtomicBool::new(starts_random),
+                advice: std::sync::atomic::AtomicU8::new(if starts_random {
+                    ADVICE_FAR
+                } else {
+                    0
+                }),
+                near: Default::default(),
                 retired_forms: RetireList::new(),
                 retired_snaps: RetireList::new(),
                 snap_builds: AtomicU64::new(0),
@@ -2730,7 +2735,8 @@ impl Db {
             readers,
             retired: RetireList::new(),
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
-            advice_random: std::sync::atomic::AtomicBool::new(starts_random),
+            advice: std::sync::atomic::AtomicU8::new(if starts_random { ADVICE_FAR } else { 0 }),
+            near: Default::default(),
             retired_forms: RetireList::new(),
             retired_snaps: RetireList::new(),
             snap_builds: AtomicU64::new(0),

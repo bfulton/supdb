@@ -39,6 +39,21 @@ impl AskRoom {
     }
 }
 
+/// The steps a fill's look is put off by, a second of the controller's
+/// (`Maint::fill_look`).
+const FILL_WAIT: u32 = 10;
+
+/// The segments a step of the controller gives an advice for a stretch of
+/// commits with no read between, and takes it back from after
+/// (`Maint::quiet_look`): a bound on what a step asks of the kernel,
+/// whatever the store holds.
+const QUIET_STEP: usize = 64;
+
+/// The form file `s`'s point reads are answered from, where one serves it.
+fn fill_form(s: &Seg, raw_gate: bool) -> Option<&zfile::ZFile> {
+    s.z.get().filter(|_| s.level > 0 && !raw_gate)
+}
+
 impl Maint {
     /// The partitions' ordered-index heads moved between their mappings
     /// and anonymous memory (`Options::heads_owned`). Away from the raw
@@ -325,6 +340,7 @@ impl Maint {
         self.publish_segs(segs);
         for (old, new) in &returned {
             self.builds_follow(old, new);
+            self.advice_follows(old, new, true);
         }
         true
     }
@@ -339,6 +355,229 @@ impl Maint {
                 b.seg = new.clone();
             }
         }
+    }
+
+    /// What `old` was left of the kernel's advice, by a long scan or a
+    /// stretch of commits, handed to `new`, which has replaced it: over its
+    /// mapping (`same_map`, a return's) or over its form file alone (a
+    /// promotion's). The lists own no segment, so one that named `old` would
+    /// put back nothing once `old` had gone, and what `new` shares with it
+    /// would keep the kernel's advice under point reads. In one hold of the
+    /// list's lock, past which a scan still walking a state of `old`'s lists
+    /// `new` in its place (`SegLazy::heir`).
+    pub(super) fn advice_follows(
+        &mut self,
+        old: &std::sync::Arc<Seg>,
+        new: &std::sync::Arc<Seg>,
+        same_map: bool,
+    ) {
+        let shared = self.shared.clone();
+        let mut near = shared.near();
+        if let Some(l) = old.lazy.as_deref().filter(|_| same_map) {
+            let _ = l.heir.set(std::sync::Arc::downgrade(new));
+        }
+        if !old.near.swap(false, AtomicOrdering::Relaxed) {
+            return;
+        }
+        let olds = |s: &std::sync::Weak<Seg>| std::ptr::eq(s.as_ptr(), &**old);
+        // Listed by a scan of its own since the publish.
+        if new.near.swap(true, AtomicOrdering::Relaxed) {
+            near.retain(|s| !olds(s));
+        } else if !same_map {
+            new.blob.advise_normal();
+            zfile::ZEvents::add(&shared.z.seg_advices, 1);
+        }
+        for s in near.iter_mut().chain(&mut self.quiet).filter(|s| olds(s)) {
+            *s = std::sync::Arc::downgrade(new);
+        }
+    }
+
+    /// The look at whether the page cache has room standing unused for the
+    /// files the reads bring in, once a `CENSUS_INTERVAL` while something is
+    /// read from the device. A merge's inputs take their pages with them
+    /// when their files go, and leave its outputs largely out of the cache
+    /// beside the room; advised for reads far apart, the reads then bring
+    /// them back a page a fault, each a device round trip, where the
+    /// kernel's own advice reads a window around each. So while there is
+    /// room, and the cache can hold enough of the files that a page read
+    /// around is likely to be there when it is wanted
+    /// (`zselect::fill_begins`), the mappings keep the kernel's advice in a
+    /// phase of point reads too (`ADVICE_FILL`); once the room is gone they
+    /// are advised for reads far apart, and the form files, whose reads are
+    /// points whatever the phase, with them. Under `ReadAdvice::Adaptive` alone.
+    ///
+    /// None is begun while a merge or a seal is in flight: what they write
+    /// takes the room, and what they read is not the reads'. One begun
+    /// before them stands until the room is gone.
+    ///
+    /// Taken at the controller's step, and only where the platform counts
+    /// the page cache against a limit (`fill_bounded`, read with the
+    /// model): elsewhere no room is known to stand unused, and the store
+    /// makes no call for it: nor under a memory stated
+    /// (`Options::memory_budget`), which counts what the store holds and no
+    /// page cache, and so gives no slack. Whether something was read from the device is
+    /// the whole process's count of faults, so a host whose own files fault
+    /// keeps the look going, at one read of the group's files a step.
+    #[inline]
+    pub(super) fn fill_look(&mut self) {
+        if self.fill_bounded {
+            self.fill_look_due();
+        } else if self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL != 0 {
+            // No limit to read the room of any more: nothing would say
+            // when it is gone.
+            self.fill_over();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_over(&mut self) {
+        let _op = self.op();
+        self.advise_fill(false);
+        zfile::ZEvents::add(&self.shared.z.fill_ends, 1);
+    }
+
+    /// A stretch of commits with no read between (`z_loading`): the segments
+    /// left the kernel's advice while it lasts, their form files with them.
+    ///
+    /// The kernel keeps no record of the use of a page mapped for reads far
+    /// apart, so what the writer brings into a full page cache pushes out
+    /// the pages the last reads wanted with those they did not, and the
+    /// first reads after the stretch take them back from the device. Under
+    /// its own advice it knows them apart, and nothing reads around a fault
+    /// in a stretch with no read.
+    ///
+    /// `QUIET_STEP` segments a step at the most, by turns over the store,
+    /// and as many put back a step once a read has come, the commits have
+    /// stopped or there is no limit to read any more. Where the platform
+    /// counts the page cache against a limit alone, as a fill's look is.
+    #[inline]
+    pub(super) fn quiet_look(&mut self) {
+        let begins = self.z_loading && self.fill_bounded;
+        if begins || !self.quiet.is_empty() {
+            self.quiet_step(begins);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn quiet_step(&mut self, begins: bool) {
+        let _op = self.op();
+        if !begins {
+            let keep = self.quiet.len().saturating_sub(QUIET_STEP);
+            for s in self.quiet.split_off(keep) {
+                if let Some(s) = s.upgrade() {
+                    self.quiet_ends(&s);
+                }
+            }
+            return;
+        }
+        let n = self.segs().len();
+        for i in 0..n.min(QUIET_STEP) {
+            let s = self.segs()[(self.quiet_at + i) % n].clone();
+            if self.quiet_begins(&s) {
+                list_seg(&mut self.quiet, &s);
+            }
+        }
+        self.quiet_at = (self.quiet_at + QUIET_STEP) % n.max(1);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_look_due(&mut self) {
+        // Looks put off, after one that counted the files' pages and found
+        // nothing to begin.
+        if self.fill_wait > 0 {
+            self.fill_wait -= 1;
+            return;
+        }
+        let inject = self.opts.inject().filter(|i| i.budget().is_some()).cloned();
+        let faults = match &inject {
+            Some(i) => i.faults(),
+            None => zfile::process_major_faults(),
+        };
+        let Some(faults) = faults else { return };
+        // Nothing read from the device since the last look.
+        if std::mem::replace(&mut self.fill_faults, faults) == faults {
+            return;
+        }
+        let filling = self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL != 0;
+        if !filling && self.z_rewriting() {
+            return;
+        }
+        // The room, and the most of the store the cache can be holding.
+        let (room, most) = match &inject {
+            Some(i) => (i.slack(), u64::MAX),
+            None => {
+                let b = self.shared.budget(&self.opts);
+                (
+                    b.and_then(|b| b.slack()),
+                    b.and_then(|b| b.cache).unwrap_or(u64::MAX),
+                )
+            }
+        };
+        let Some(room) = room else { return };
+        zfile::ZEvents::add(&self.shared.z.fill_looks, 1);
+        let _op = self.op();
+        if filling {
+            if zselect::fill_ends(room) {
+                self.fill_over();
+            } else {
+                // A form file attached since the fill began is advised for
+                // reads far apart, as every attach advises its own.
+                self.advise_forms(false);
+            }
+            return;
+        }
+        // The files the reads are answered from: a partition's form file
+        // where one serves it, else the segment's own.
+        let raw_gate = self.shared.zgate.is_raw();
+        let total: u64 = self
+            .segs()
+            .iter()
+            .map(|s| fill_form(s, raw_gate).map_or_else(|| s.file_bytes(), |z| z.file_bytes()))
+            .sum();
+        // The pages are counted only where the answer rests on them, not
+        // where the cache holding all it could would not be enough, and
+        // over a sample of bounded length (`zselect::fill_ranges`): the
+        // kernel's count is a walk of the pages it is asked for.
+        if zselect::fill_may_begin(total, most, room) {
+            let held = self.fill_held(total, raw_gate);
+            if zselect::fill_begins(total, held, room) {
+                self.advise_fill(true);
+                zfile::ZEvents::add(&self.shared.z.fills, 1);
+            } else {
+                self.fill_wait = FILL_WAIT;
+            }
+        }
+    }
+
+    /// The bytes the page cache holds of the files the reads are answered
+    /// from, `total` of them laid end to end, by the share of a sample.
+    fn fill_held(&self, total: u64, raw_gate: bool) -> u64 {
+        let segs = self.segs();
+        let lens = segs
+            .iter()
+            .map(|s| fill_form(s, raw_gate).map_or_else(|| s.file_bytes(), |z| z.file_bytes()));
+        let (mut held, mut asked) = (0f64, 0u64);
+        zselect::fill_pieces(zselect::fill_ranges(total), lens, |i, at, n| {
+            let share = match fill_form(&segs[i], raw_gate) {
+                Some(z) => z.resident_in(at, n as usize),
+                None => segs[i].file_resident(at, n as usize),
+            };
+            held += share * n as f64;
+            asked += n;
+        });
+        if asked == 0 {
+            return 0;
+        }
+        (held / asked as f64 * total as f64) as u64
+    }
+
+    /// Whether a merge or a seal is in flight, as the selector takes it
+    /// (`zselect::Input::rewriting`).
+    fn z_rewriting(&self) -> bool {
+        !self.compacting.is_empty() || !self.sealing.is_empty()
     }
 
     /// One turn of the second form's building (`Options::zpages`
@@ -2142,8 +2381,10 @@ impl Maint {
     /// rewarm asks them, within the group's room, on this thread, and waited
     /// for as the form files are (`z_join_asks`): a look every
     /// `ASK_JOIN_POLL` until every file asked is `HOT_RAW_RESIDENT`
-    /// resident, `ASK_JOIN_STALLS` looks with no page more, or
-    /// `ASK_JOIN_CAP`. Counted (`ZCounts::raw_settles`, `raw_settle_ms`).
+    /// resident, `ASK_JOIN_STALLS` looks with no page more than the most
+    /// any look found, or `ASK_JOIN_CAP`: against the look before, a page
+    /// cache that gives pages up as others come reads as progress for as
+    /// long as it does. Counted (`ZCounts::raw_settles`, `raw_settle_ms`).
     pub(super) fn z_raw_settle(&mut self) {
         let Some(room) = self.raw_rewarm_room() else {
             return;
@@ -2165,7 +2406,11 @@ impl Maint {
         // coming in then -- one partition of seven, or the ordered indexes
         // a hosted runner read in last -- was left unmapped, resident a
         // moment later and a fault at each first touch.
+        let inject = self.opts.inject().cloned();
         let look = |maps: &[MmapBytes]| -> (u64, bool) {
+            if let Some(held) = inject.as_ref().and_then(|i| i.take_raw_swing()) {
+                return (held, false);
+            }
             let (mut held, mut back) = (0u64, true);
             for m in maps {
                 let share = map_resident_share(m);
@@ -2174,21 +2419,21 @@ impl Maint {
             }
             (held, back)
         };
-        let ((mut last, mut back), mut stalls) = (look(&maps), 0u32);
+        let ((mut best, mut back), mut stalls) = (look(&maps), 0u32);
         while !back && t.elapsed() < ASK_JOIN_CAP && stalls < ASK_JOIN_STALLS {
             std::thread::sleep(ASK_JOIN_POLL);
             let (now, all) = look(&maps);
-            stalls = if now > last { 0 } else { stalls + 1 };
-            (last, back) = (now, all);
+            stalls = if now > best { 0 } else { stalls + 1 };
+            (best, back) = (best.max(now), all);
         }
         let ms = t.elapsed().as_millis() as u64;
         zfile::ZEvents::add(&self.shared.z.raw_settles, 1);
         zfile::ZEvents::add(&self.shared.z.raw_settle_ms, ms);
         if self.z_trace {
             eprintln!(
-                "zrawsettle asked {} held_mb {:.1} of {:.1} ms {ms}",
+                "zrawsettle asked {} most_mb {:.1} of {:.1} ms {ms}",
                 maps.len(),
-                last as f64 / 1e6,
+                best as f64 / 1e6,
                 total as f64 / 1e6
             );
         }
@@ -2461,6 +2706,7 @@ impl Maint {
         } else {
             None
         };
+        self.fill_look();
         let census = self.z_census(now);
         self.z_ops_life = self
             .z_ops_life
@@ -2469,12 +2715,16 @@ impl Maint {
         self.z_sample_collect();
         let (generation, build, footprint) = {
             let _op = self.op();
+            let mark = self.mem().log_mark();
+            self.z_loading = std::mem::replace(&mut self.z_log_mark, mark) != mark
+                && self.shared.write_quiet.load(AtomicOrdering::Relaxed);
             (
                 self.z_generation(),
                 self.z_report_take(self.zsel.reads_coverage()),
                 self.z_footprint(),
             )
         };
+        self.quiet_look();
         // The partitions changed since the last step (a landing, a
         // promotion, a form attached or retired): the coding's pick taken
         // again against them as they now stand (`Maint::z_repick`). A
@@ -2518,7 +2768,7 @@ impl Maint {
             census,
             build,
             footprint,
-            rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
+            rewriting: self.z_rewriting(),
             displaced: self.z_faults_are_the_caches(now),
             refilling: self.z_refilling(&census, now),
         };
@@ -4342,7 +4592,12 @@ impl Maint {
         // The second build ahead, beside a build ahead in the builder's
         // slot and never beside the controller's own job: started into the
         // builder's slot, which `z_start` fills, and moved to its own.
+        // Held back while the writer commits with no read between
+        // (`Maint::z_loading`): a form file's bytes are the device's to
+        // flush at the next commit's sync, whoever wrote them, and two
+        // builds at once are twice as many in a commit's way.
         if self.opts.zpages_ahead_builders() >= 2
+            && !self.z_loading
             && self.zahead.is_none()
             && self.zbuild.as_ref().is_some_and(|b| b.dormant)
         {
@@ -4761,6 +5016,12 @@ impl Maint {
             self.z_anon_note(b.anon);
         }
         self.limit_note(platform.as_ref());
+        self.fill_bounded = self.opts.read_advice == ReadAdvice::Adaptive
+            && match inject.as_ref().filter(|i| i.budget().is_some()) {
+                Some(i) => i.slack(),
+                None => platform.and_then(|b| b.slack()),
+            }
+            .is_some();
         let budget = inject
             .as_ref()
             .and_then(|i| i.budget())
