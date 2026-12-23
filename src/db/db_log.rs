@@ -94,8 +94,10 @@ impl Db {
     /// sequence below which every commit was durable when the last call
     /// that promises durability returned -- a `sync`, a `flush`, a commit
     /// the policy synced -- and nothing past that, so a crash takes nothing
-    /// it names. Read after such a call returned; nothing for a store not
-    /// under a cipher.
+    /// it names. Read after such a call returned: straight after an open it
+    /// is what the store's files say, or the mark the open was held to
+    /// where that is later, and a `sync` brings it to every commit the open
+    /// found. Nothing for a store not under a cipher.
     pub fn cipher_mark(&self) -> Option<vault::CipherMark> {
         let v = self.vault.as_ref()?;
         Some(vault::CipherMark::new(

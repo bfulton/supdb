@@ -1204,6 +1204,9 @@ impl Db {
         }
         self.sync_run()?;
         self.unsynced = 0;
+        // Every commit so far, those the open replayed among them, is on
+        // the device: what a mark may say (`cipher_mark`).
+        self.flushed = self.flushed.max(self.wal.seq);
         // The tail goes to a seal too, without waiting for it and without
         // a freeze (`hand_tail`): the segment work partitions what lands
         // as soon as anything reads it, and promotes by link what it can

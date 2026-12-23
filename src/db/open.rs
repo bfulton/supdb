@@ -2850,7 +2850,8 @@ impl Db {
             upkeep_hand: Hand::Lend,
             upkeep_file_first: false,
             unsynced: replayed_unsynced,
-            flushed: 0,
+            // The caller's own word for it, which the replay has been held to.
+            flushed: expect_seq.unwrap_or(0),
             unframed_to: 0,
             phase_ns: [0; 3],
             draining: false,

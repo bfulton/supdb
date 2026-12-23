@@ -5738,6 +5738,80 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
     );
 }
 
+/// A mark does not go back over a reopen. Taken straight after an open
+/// under a mark it says no less than that mark, which the replay was held
+/// to, and after a `sync` it names the commits the open replayed, whose
+/// durability that sync promised, the open given a mark or none: a copy of
+/// the store from before those commits is refused under it.
+#[test]
+fn a_mark_stands_over_a_reopen_and_a_sync_after_it() {
+    use supdb::SyncPolicy;
+    for (p, policy) in [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(3),
+        SyncPolicy::Explicit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = common::scratch_name(&format!("mark-reopen-{p}"));
+        let opts = |c: StoreCipher| Options {
+            encryption: Encryption::Cipher(c),
+            sync: policy,
+            direct_ingest: false,
+            ..small()
+        };
+        let mut db = Db::create(&dir, opts(cipher(54))).unwrap();
+        for i in 0..30 {
+            db.put(&k(i), &v(i, 0));
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let early = power_cut_copy(&db, &dir);
+        for i in 0..30 {
+            db.put(&k(i), &v(i, 1));
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let mark = db.cipher_mark().unwrap();
+        db.crash();
+        let whole = snapshot(&dir);
+        for given in [true, false] {
+            restore(&dir, &whole);
+            let c = if given {
+                cipher(54).expect(mark)
+            } else {
+                cipher(54)
+            };
+            let mut db = Db::open(&dir, opts(c)).unwrap();
+            if given {
+                let opened = db.cipher_mark().unwrap();
+                assert!(
+                    opened.seq() >= mark.seq(),
+                    "{policy:?}: {opened:?} {mark:?}"
+                );
+            }
+            db.sync().unwrap();
+            let synced = db.cipher_mark().unwrap();
+            assert!(
+                synced.seq() >= mark.seq(),
+                "{policy:?}: {synced:?} {mark:?}"
+            );
+            drop(db);
+            restore(&dir, &early);
+            let e = Db::open(&dir, opts(cipher(54).expect(synced)))
+                .err()
+                .expect("a copy from before the mark");
+            assert!(
+                e.to_string()
+                    .contains("the mark the caller holds says every commit below"),
+                "{policy:?}: {e}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Options under `c`, as `under` gives them for a cipher of its own.
 fn under_cipher(c: StoreCipher) -> Options {
     Options {

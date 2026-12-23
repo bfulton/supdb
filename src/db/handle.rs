@@ -1248,9 +1248,12 @@ pub struct Db {
     /// and before the first the commits the open replayed from files of
     /// the log it did not sync (`Db::open`): read back is not synced.
     pub(super) unsynced: u32,
-    /// The sequence below which every commit was durable when a `flush`
-    /// last returned: its segments named by a slot on the device. Beside
-    /// the log's own (`Wal::durable`), what a mark says (`cipher_mark`).
+    /// The sequence below which every commit was durable when a `flush` or
+    /// a `sync` last returned, and before the first the caller's own word
+    /// for it, the mark the open was held to (`StoreCipher::expect`).
+    /// Beside the log's own (`Wal::durable`), which an open starts at what
+    /// the files name and not at where its replay ended, what a mark says
+    /// (`cipher_mark`).
     pub(super) flushed: u64,
     /// The sequence the last commit with no frames ended at
     /// (`Options::held_frames` off): that commit and every one before it
