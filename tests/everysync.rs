@@ -1066,7 +1066,6 @@ const CHANGES_NOTHING: &[(&str, &str)] = &[
     ),
     ("dlsym", "resolves a symbol, std's weak symbols"),
     ("pthread_setname_np", "names a thread"),
-    ("posix_fadvise", "advises the page cache"),
     ("madvise", "advises a mapping"),
     ("mincore", "reads a mapping's residency"),
     ("munmap", "unmaps"),

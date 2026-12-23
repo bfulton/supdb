@@ -1373,6 +1373,17 @@ pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_
 }
 
 /// # Safety
+/// libc's `syncfs`: a sync of the directory it is asked through, and of
+/// nothing else here, which is less than the call promises.
+#[no_mangle]
+pub unsafe extern "C" fn syncfs(fd: c_int) -> c_int {
+    // SAFETY: as `fsync`.
+    ret_int(on_sync(fd, "syncfs", || unsafe {
+        libc::syscall(libc::SYS_syncfs, fd)
+    }))
+}
+
+/// # Safety
 /// libc's `splice`: a write of the file it moves bytes into.
 #[no_mangle]
 pub unsafe extern "C" fn splice(
@@ -1472,9 +1483,13 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
         }
         if let Some((_, synced, lost)) = s.lossy.get(&id) {
             let now = own_read_fd("an ask for its pages", fd);
-            let device = past_loss(synced, lost, now.clone());
+            let device = past_loss(synced, lost, now.clone(), false);
             if device != now {
-                std::fs::write(format!("/proc/self/fd/{fd}"), &device)
+                // In place and never cut first: the store may have it mapped.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(format!("/proc/self/fd/{fd}"))
+                    .and_then(|f| std::os::unix::fs::FileExt::write_all_at(&f, &device, 0))
                     .expect("cutfs: the device's bytes laid back");
                 s.lossy.remove(&id);
             }
