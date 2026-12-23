@@ -128,6 +128,8 @@ the open, and refuses a newer one by its version.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.
+- Threads that read a store under a cipher past its cache's bound read what its
+  files hold. A read could answer that a good file was damaged, or zeroes.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
