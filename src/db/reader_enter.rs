@@ -84,6 +84,12 @@ impl Reader {
     /// (`std::mem::forget`), beside which it holds what it reads as beside
     /// one that stands (`enter_marked`).
     pub(super) fn enter_writer(&self) -> Entered<'_> {
+        debug_assert!(
+            self.depth_plain() + 1 + WRITER_OP < RESTED,
+            "the writer's operations nested into the marks"
+        );
+        #[cfg(all(test, target_os = "linux", feature = "cipher"))]
+        super::cipher_looks::nested(self.depth_plain() / WRITER_OP + 1);
         self.enter_by(1 + WRITER_OP, false)
     }
 
@@ -1173,9 +1179,8 @@ impl Reader {
     /// progress leaves the cursors that stand, which hold nothing, and the
     /// slot says so; and the end of the last cursor leaves the slot holding
     /// from its pin, for the operation that begins next.
-    /// Under `MOVED`, a nested operation's end gives back what it put
-    /// aside at its start, and the outermost one's makes the move the
-    /// handle's.
+    /// Under `MOVED`, an operation's end gives back what it put aside at
+    /// its start, and the outermost one's makes the move the handle's.
     ///
     /// The outermost: the handle is put where a caller who had made the
     /// same calls outside any operation would have left it, through the
@@ -1208,6 +1213,10 @@ impl Reader {
             }
         }
         if depth & MOVED == 0 {
+            debug_assert!(
+                self.moved_under.borrow().is_empty(),
+                "a view put aside on a handle nothing has moved"
+            );
             if plain == 0 {
                 // The outermost operation's end, with the bit that hid it
                 // gone.
@@ -1224,7 +1233,19 @@ impl Reader {
             }
             return;
         }
-        debug_assert!(self.moved_under.borrow().is_empty());
+        // What a call that began beside nothing but cursors put aside, its
+        // end the handle's last where they were ended inside it: given back
+        // first, so that the move is made from what the handle's operations
+        // began under. No other is left, since calls end in their order and
+        // a cursor gives back at its making (`cursor_made_marked`).
+        let left = self.moved_under.take();
+        debug_assert!(
+            left.len() <= 1 && left.iter().all(|&(at, _)| at == 0),
+            "a call's end left what it put aside"
+        );
+        if let Some(&(_, was)) = left.first() {
+            self.set_view(was);
+        }
         // As it stood before this end, less the bit.
         self.depth.set(by);
         let Some(to) = self.moved.take() else {
