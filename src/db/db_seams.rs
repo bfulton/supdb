@@ -632,8 +632,6 @@ impl Reader {
             .name("supdb-ahead".into())
             .spawn(move || {
                 let _live = live.on_thread();
-                #[cfg(feature = "testing")]
-                Reader::upkeep_held(&r.shared, 8);
                 let at = AtCommit {
                     gen,
                     wm,
@@ -669,6 +667,16 @@ impl Reader {
         word == AHEAD_STOP
             || self
                 .build_rest_unless(|| stop.load(std::sync::atomic::Ordering::Relaxed) == AHEAD_STOP)
+    }
+
+    /// The builder's wait under a test's hold (`Db::hold_ahead`).
+    #[cfg(feature = "testing")]
+    pub(super) fn ahead_held(&self, stop: &std::sync::atomic::AtomicU8) {
+        hold_wait(|| {
+            self.shared.ahead_hold.load(AtomicOrdering::Acquire)
+                && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP
+                && !self.shared.life.dead()
+        });
     }
 
     /// PROTOTYPE: the builder told to stop and joined, its forms dropped.
@@ -2113,6 +2121,16 @@ impl Db {
         self.shared
             .forms_position_hold
             .store(on, AtomicOrdering::Release);
+    }
+
+    /// A test's: while `on`, a builder ahead waits with the first forms it
+    /// has built in hand and none sent, so that the scan that started it
+    /// returns with none of them installed, whichever thread runs first. A
+    /// builder that is stopped or whose store is crashed waits no longer.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_ahead(&self, on: bool) {
+        self.shared.ahead_hold.store(on, AtomicOrdering::Release);
     }
 
     /// A test's: the store's segment work stopped where it stands until
