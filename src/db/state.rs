@@ -2033,6 +2033,11 @@ pub(super) struct RetireList<T> {
     /// end (`Pins::ended`): what a snapshot does not read of it is given up
     /// there (`RetireList::of_states`).
     pub(super) alone: fn(&T),
+    /// The bytes an item keeps, where the list is held to them
+    /// (`RetireList::of_forms`), and what the items keep together: added
+    /// at the push and taken off as each goes.
+    pub(super) weight: fn(&T) -> usize,
+    pub(super) bytes: crate::sync::AtomicUsize,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2083,10 +2088,23 @@ impl RetireList<Box<State>> {
     }
 }
 
+impl RetireList<RetiredForm> {
+    /// The replaced forms' list, which counts their bytes for the writer to
+    /// hold them to (`Reader::retired_forms_past`).
+    pub(super) fn of_forms() -> RetireList<RetiredForm> {
+        let mut l: RetireList<RetiredForm> = RetireList::new();
+        // SAFETY: the list's own until it drops it.
+        l.weight = |f| unsafe { &*f.0 }.bytes;
+        l
+    }
+}
+
 impl<T> RetireList<T> {
     pub(super) fn new() -> RetireList<T> {
         RetireList {
             alone: |_| {},
+            weight: |_| 0,
+            bytes: crate::sync::AtomicUsize::new(0),
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
@@ -2170,7 +2188,10 @@ impl<T> RetireList<T> {
             // SAFETY: as above.
             if found.is_none() && want(unsafe { &(*p)._item }) {
                 // SAFETY: made by `push`, and in nobody else's hands.
-                found = Some(unsafe { Box::from_raw(p) }._item);
+                let item = unsafe { Box::from_raw(p) }._item;
+                self.bytes
+                    .fetch_sub((self.weight)(&item), AtomicOrdering::Relaxed);
+                found = Some(item);
                 self.len.fetch_sub(1, AtomicOrdering::Relaxed);
             } else {
                 self.splice(p, p);
@@ -2184,6 +2205,10 @@ impl<T> RetireList<T> {
     /// `item`, published at `born` or after it, which no reader pinned at
     /// `epoch` or later can reach.
     pub(super) fn push(&self, born: u64, epoch: u64, item: T) {
+        let bytes = (self.weight)(&item);
+        if bytes > 0 {
+            self.bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
+        }
         let node = Box::into_raw(Box::new(RetireNode {
             born,
             epoch,
@@ -2279,7 +2304,7 @@ impl<T> RetireList<T> {
             #[cfg(feature = "testing")]
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let mut freed = 0;
+            let (mut freed, mut bytes) = (0, 0);
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
@@ -2299,6 +2324,7 @@ impl<T> RetireList<T> {
                 };
                 match by {
                     None => {
+                        bytes += (self.weight)(&n._item);
                         // SAFETY: as above, and no pin can reach it.
                         drop(unsafe { Box::from_raw(p) });
                         freed += 1;
@@ -2315,6 +2341,9 @@ impl<T> RetireList<T> {
                 p = next;
             }
             self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
+            if bytes > 0 {
+                self.bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+            }
             if first.is_null() {
                 return;
             }

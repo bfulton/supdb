@@ -1729,6 +1729,7 @@ impl Reader {
         if !self.opts.commit_forms_build || !self.fs().dirty_any.get() {
             return true;
         }
+        let past = self.retired_forms_past();
         let tables = self.fs().tables.borrow();
         for (p, cell) in tables.iter().enumerate() {
             let mut held = cell.borrow_mut();
@@ -1737,17 +1738,36 @@ impl Reader {
                 if !t.dirty[b] {
                     continue;
                 }
-                t.dirty[b] = false;
+                // Past the bound still owed, for the first publish within it.
+                t.dirty[b] = past;
                 match t.slots[b].as_ref() {
-                    Some(form) if !matches!(**form, Cached::Wide(_)) => {
+                    Some(form) if !past && !matches!(**form, Cached::Wide(_)) => {
                         self.publish_form(p, b, form, at)
                     }
                     _ => self.publish_marker(p, b),
                 }
             }
         }
-        self.fs().dirty_any.set(false);
+        self.fs().dirty_any.set(past);
         true
+    }
+
+    /// Whether the replaced forms that wait for a pin keep more than a
+    /// quarter of the block cache's budget: from there the writer publishes
+    /// marks in place of its forms, which a reader builds for itself, until
+    /// a pin goes and takes what it held. A form that is not published is
+    /// the writer's alone and patched where it is, so a pin that stands
+    /// (a cursor's, a long scan's) costs that and the forms published once,
+    /// however long it stands beside commits.
+    pub(super) fn retired_forms_past(&self) -> bool {
+        let budget = self.whole_budget();
+        budget > 0
+            && self
+                .shared
+                .retired_forms
+                .bytes
+                .load(AtomicOrdering::Relaxed)
+                > budget / 4
     }
 
     /// The forms published for a handle just claimed, when

@@ -1304,3 +1304,98 @@ fn a_sweep_under_a_snapshot_alone_fences_before_it_frees() {
         "freed on a look no barrier came before"
     );
 }
+
+/// A cursor of a handle under `Latest`, whose pin has no end, stands
+/// beside commits and scans that would publish every block anew each time:
+/// the replaced forms it holds keep a quarter of the cache's budget and
+/// what stood published as they passed it, and no more however many rounds
+/// go by; the scans beside it answer right; and once it is gone the forms
+/// are published again.
+#[test]
+fn the_forms_a_standing_cursor_holds_are_bounded() {
+    let budget = 1 << 20;
+    let (dir, mut db) = published(
+        "snapshot-ends-cursor",
+        Options {
+            scan_cache_bytes: budget,
+            ..inline()
+        },
+    );
+    let sh = db.shared.clone();
+    let (r, o, s) = (
+        db.reader().unwrap(),
+        db.reader().unwrap(),
+        db.reader().unwrap(),
+    );
+    let kept = || sh.retired_forms.bytes.load(AtomicOrdering::Relaxed);
+    let standing = |db: &Db| {
+        let _op = db.op();
+        db.state().forms_bytes.load(AtomicOrdering::Relaxed)
+    };
+    let mut c = r.cursor(b"", usize::MAX);
+    assert!(c.next_value().unwrap().is_some());
+    let (mut most, mut stood) = (0, standing(&db));
+    for round in 2..12u8 {
+        for from in 0..40u32 {
+            for i in 0..100u32 {
+                db.put(&(i * 40 + from).to_be_bytes(), &[round; 100]);
+            }
+            db.commit().unwrap();
+            // The writer's scan files the commit and publishes what it
+            // rewrote.
+            assert_eq!(
+                db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap(),
+                4000
+            );
+            db.put(&5u32.to_be_bytes(), &[round; 100]);
+            db.commit().unwrap();
+            stood = stood.max(standing(&db));
+            most = most.max(kept());
+        }
+        sees(&db, round);
+        sees(&o, round);
+        s.snapshot();
+        sees(&s, round);
+        s.release();
+        assert_eq!(
+            {
+                let mut n = 0;
+                sh.retired_forms.census(|f| {
+                    // SAFETY: the walk's while it runs.
+                    n += unsafe { &*f.0 }.bytes
+                });
+                n
+            },
+            kept(),
+            "the count of what waits"
+        );
+    }
+    assert!(most > budget / 4, "premise: the bound passed, {most}");
+    assert!(
+        most <= budget / 4 + 2 * stood,
+        "{most} bytes wait under a budget of {budget}, {stood} standing"
+    );
+    // The cursor goes on over what it began with.
+    let mut n = 1;
+    while let Some((_, v)) = c.next_value().unwrap() {
+        assert_eq!(v, [1; 100]);
+        n += 1;
+    }
+    assert_eq!(n, 4000);
+    drop(c);
+    assert_eq!(waits(&sh), [0; 5]);
+    assert_eq!(kept(), 0);
+    db.put(&5u32.to_be_bytes(), &[12; 100]);
+    db.commit().unwrap();
+    db.put(&5u32.to_be_bytes(), &[11; 100]);
+    db.commit().unwrap();
+    assert!(
+        standing(&db) > stood / 2,
+        "published again: {}",
+        standing(&db)
+    );
+    sees(&o, 11);
+    drop((r, o, s));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
