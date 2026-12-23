@@ -2474,10 +2474,19 @@ fn an_envelope_nobody_names_is_swept_and_one_missing_is_refused() {
     let orphan = format!("x-{}", "ab".repeat(16));
     std::fs::copy(dir.join(&segment), dir.join(&orphan)).unwrap();
     std::fs::write(dir.join(format!("{orphan}.o")), b"torn").unwrap();
+    // Names no envelope has, whatever they begin with: another's.
+    let theirs = ["x-notes.tmp", "x-notes", "ord-notes", "seal-x.tmp"];
+    for name in theirs {
+        std::fs::write(dir.join(name), b"theirs").unwrap();
+    }
     {
         let db = Db::open(&dir, files()).unwrap();
         holds(&db, n);
         assert_eq!(db.cipher_counts().unwrap().swept, 2);
+    }
+    for name in theirs {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"theirs", "{name}");
+        std::fs::remove_file(dir.join(name)).unwrap();
     }
     assert!(!dir.join(&orphan).exists());
     assert!(!dir.join(format!("{orphan}.o")).exists());

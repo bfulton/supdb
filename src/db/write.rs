@@ -638,11 +638,11 @@ impl Db {
             if name != on_disk && names.iter().any(|m| m == name) {
                 continue;
             }
-            let ours = name.starts_with("wal-") && !name.ends_with(".aside")
-                || name.starts_with("direct-") && name.ends_with(".tmp")
+            let ours = Db::log_id(name).is_some()
+                || Db::run_id(name).is_some()
                 || MANIFEST_SLOTS.contains(&name)
                 || Db::cov_range(name).is_some()
-                || clear && name.ends_with(".oidx");
+                || clear && matches!(name_kind(name), Some((Named::Index, _)));
             if ours && vault::drop_pages(dir.join(on_disk)).map_err(|e| not_taken(on_disk, &e))? {
                 kept.push(name.to_string());
             }
@@ -829,8 +829,7 @@ impl Db {
             let mut tmp = None;
             for n in listed {
                 let p = dir.join(n);
-                if n.starts_with("direct-")
-                    && n.ends_with(".tmp")
+                if Db::run_id(n).is_some()
                     && vault::len(&p)? > 0
                     && SegmentWriter::run_start_of(&p)?.is_some_and(|(start, _)| start == a)
                 {
@@ -1151,7 +1150,7 @@ impl Db {
         }
         let end = listed
             .iter()
-            .filter(|n| (n.starts_with("pcs-") || n.starts_with("seg-")) && n.ends_with(".sup"))
+            .filter(|n| !n.starts_with("par-"))
             .filter(|n| Db::name_id(n) == Some(id))
             .find_map(|n| Db::name_end_seq(n))?;
         end.checked_sub(walk.len() as u64)

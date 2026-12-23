@@ -3125,7 +3125,7 @@ impl Db {
             live.filter_map(zfile::zpg_name_for).collect();
         let mut removed = 0;
         for name in vault::names(dir)? {
-            if zfile::is_zpg_file(&name)
+            if matches!(name_kind(&name), Some((Named::Form, _)))
                 && !claimed.contains(&name)
                 && vault::remove_file(dir.join(&name)).is_ok()
             {

@@ -199,10 +199,8 @@ impl Db {
     /// `suffix`. Any other spelling of an id, and any other end, is no file
     /// of the store's: it is passed over as a stranger's file is, since
     /// what is done to the id is done to the store's own file.
-    fn id_named(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
-        let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
-        let id: u64 = digits.parse().ok()?;
-        (format!("{id:08}") == digits).then_some(id)
+    pub(super) fn id_named(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
+        numbered(name.strip_prefix(prefix)?.strip_suffix(suffix)?, 8)
     }
 
     /// The id of the log file `name` is (`wal_path`).

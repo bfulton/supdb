@@ -18679,15 +18679,13 @@ fn a_store_whose_only_log_file_is_gone_is_refused() {
 
 /// A file whose name is not one the store writes is a stranger's, whatever
 /// it begins with: `wal-0` beside `wal-00000000` was read as the same log a
-/// second time, and the retirement of the one removed the other; and a
-/// copy with an ending of its own refused every open in words that named no
-/// file. Each is passed over and left as it is, and the store reads and
-/// writes on.
+/// second time, and the retirement of the one removed the other; a copy with
+/// an ending of its own refused every open in words that named no file; and
+/// one that began as an index, a segment or a temp name does was removed. Each
+/// is passed over and left as it is, a directory or a link as a file, and the
+/// store reads and writes on.
 #[test]
 fn a_file_beside_the_log_under_a_name_the_store_does_not_write_is_left_alone() {
-    let d = scratch("strangers");
-    let opts = young(&d);
-    let log = std::fs::read(d.join("wal-00000000")).unwrap();
     let strangers = [
         "wal-0",
         "wal-000000000",
@@ -18697,31 +18695,74 @@ fn a_file_beside_the_log_under_a_name_the_store_does_not_write_is_left_alone() {
         "spare-0",
         "spare-00000001.bak",
         "direct-0.tmp",
+        "direct-old.tmp",
         "direct-00000000.tmp.bak",
         "cov-0-9",
         "cov-0000000000000000-0000000000000009.bak",
+        "seg-old.sup",
+        "seg-00000001-0000000000000009-.sup",
+        "par-00000001-0000000000000009-61.sup",
+        "pcs-00000001-0000000000000009-6-.sup",
+        "ord-notes",
+        "ord-1-2.oidx",
+        "ord-00000001-0000000000000009.oidx.bak",
+        "zpg-old.zpg",
+        "zpg-dead-1.zpg",
+        "seal-notes.tmp",
+        "seal-1.tmp",
+        "compact-list.tmp",
+        "manifest.prev-mine",
     ];
-    for n in strangers {
-        std::fs::write(d.join(n), &log).unwrap();
-    }
-    for life in 0..3u32 {
-        let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("life {life}: {e}"));
-        for k in 0..3 + life {
-            assert_eq!(db.count(key(k).as_bytes()).unwrap(), 1, "life {life}: {k}");
+    let dirs = ["wal-old", "direct-x.tmp", "ord-mine.oidx", "compact-x.tmp"];
+    for one_file in [false, true] {
+        let d = scratch("strangers");
+        let made = young(&d);
+        let opts = Options { one_file, ..made };
+        if one_file {
+            std::fs::remove_dir_all(&d).unwrap();
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            for k in 0..3u32 {
+                db.put(key(k).as_bytes(), b"v0");
+            }
+            db.commit().unwrap();
+            db.crash();
         }
-        db.put(key(3 + life).as_bytes(), b"v0");
-        db.commit().unwrap();
-        // The second life retires the log the names are near.
-        if life == 1 {
-            db.flush().unwrap();
-            db.settle().unwrap();
-        }
-        db.crash();
+        let log = std::fs::read(d.join("wal-00000000")).unwrap();
         for n in strangers {
-            assert!(std::fs::read(d.join(n)).unwrap() == log, "life {life}: {n}");
+            std::fs::write(d.join(n), &log).unwrap();
         }
+        for n in dirs {
+            std::fs::create_dir(d.join(n)).unwrap();
+            std::fs::write(d.join(n).join("kept"), b"theirs").unwrap();
+        }
+        std::os::unix::fs::symlink("wal-0", d.join("wal-archive")).unwrap();
+        for life in 0..3u32 {
+            let tag = format!("one file {one_file}, life {life}");
+            let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            for k in 0..3 + life {
+                assert_eq!(db.count(key(k).as_bytes()).unwrap(), 1, "{tag}: {k}");
+            }
+            db.put(key(3 + life).as_bytes(), b"v0");
+            db.commit().unwrap();
+            // The second life retires the log the names are near.
+            if life == 1 {
+                db.flush().unwrap();
+                db.settle().unwrap();
+            }
+            db.crash();
+            for n in strangers {
+                let left = std::fs::read(d.join(n)).unwrap_or_else(|e| panic!("{tag}: {n}: {e}"));
+                assert!(left == log, "{tag}: {n}");
+            }
+            for n in dirs {
+                let left = std::fs::read(d.join(n).join("kept"));
+                assert!(left.is_ok_and(|b| b == b"theirs"), "{tag}: {n}");
+            }
+            let link = std::fs::read_link(d.join("wal-archive"));
+            assert!(link.is_ok_and(|l| l == Path::new("wal-0")), "{tag}: a link");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Every bit of a log file's name and kind, changed one at a time under a

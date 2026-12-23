@@ -4191,7 +4191,7 @@ fn damage_a_runs_marker_names_is_refused_and_nothing_touched() {
     }
     // Beside a file no manifest names, which an open that has taken the
     // store sweeps: the refusal comes before the sweep.
-    std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
+    std::fs::write(d.join("seg-00000000-0000000000000000.sup"), b"an orphan").unwrap();
     for (p, what) in &at {
         let mut bad = file.clone();
         bad[*p] ^= 0x40;

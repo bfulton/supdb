@@ -188,12 +188,6 @@ pub(super) fn zpg_name_for(seg: &str) -> Option<String> {
     Some(zpg_name(id, end_seq))
 }
 
-/// Whether `name` is one of the form files or a build's temp name:
-/// what a sweep of a store's directory takes for the form's.
-pub(super) fn is_zpg_file(name: &str) -> bool {
-    name.starts_with("zpg-")
-}
-
 /// Why an attach refused a file.
 #[derive(Debug)]
 pub(super) enum Reject {

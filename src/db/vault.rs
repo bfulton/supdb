@@ -4386,9 +4386,11 @@ impl Vault {
         let mut swept = 0;
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.starts_with("x-") && name.ends_with(ENVELOPE_TMP) {
+            let temp = name.strip_suffix(ENVELOPE_TMP);
+            if name == HELD_ENVELOPE || temp.is_some_and(|n| disk_parse(n).is_some()) {
                 // An envelope a crash came while it was written under its
-                // temp name (`persist_form`): nobody's.
+                // temp name (`persist_form`), or copied under another
+                // (`copy_held`): nobody's.
                 if gone(&self.real.join(&name)) {
                     swept += 1;
                 }
@@ -6873,7 +6875,7 @@ fn kept_as(path: &Path) -> Option<(PathBuf, &'static str)> {
 
 /// The temp names a held file is copied under (`copied_anew`): of a seal's
 /// form, and of an envelope's under a cipher, which an open sweeps.
-const HELD: &str = "seal-held.tmp";
+pub(crate) const HELD: &str = "seal-held.tmp";
 #[cfg(feature = "cipher")]
 const HELD_ENVELOPE: &str = "x-held.tmp";
 

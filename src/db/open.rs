@@ -1496,10 +1496,7 @@ impl Db {
         }
         let on_disk: Vec<String> = listed
             .iter()
-            .filter(|name| {
-                (name.starts_with("seg-") || name.starts_with("par-") || name.starts_with("pcs-"))
-                    && name.ends_with(".sup")
-            })
+            .filter(|name| matches!(name_kind(name), Some((Named::Segment, _))))
             .cloned()
             .collect();
         // A slot to write below: pending names verified whole, or a slot
@@ -1570,9 +1567,9 @@ impl Db {
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || listed.iter().any(|n| n == vault::DIR_LOST_MARK)
             || on_disk.iter().any(|n| !live.contains(n))
-            || listed.iter().any(|n| {
-                (n.starts_with("compact-") || n.starts_with("seal-")) && n.ends_with(".tmp")
-            })
+            || listed
+                .iter()
+                .any(|n| matches!(name_kind(n), Some((Named::Temp, _))))
             || (one.is_none()
                 && listed
                     .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
@@ -1696,9 +1693,7 @@ impl Db {
         // each is renamed into place when its file is whole, so one that
         // stands under its temp name is nobody's.
         for name in &listed {
-            let temp = (name.starts_with("compact-") || name.starts_with("seal-"))
-                && name.ends_with(".tmp");
-            if temp {
+            if matches!(name_kind(name), Some((Named::Temp, _))) {
                 let _ = vault::remove_file(dir.join(name));
             }
         }
@@ -2330,7 +2325,7 @@ impl Db {
         let live_ord: std::collections::HashSet<String> =
             live.iter().filter_map(|n| Db::ord_name_for(n)).collect();
         for name in vault::names(dir)? {
-            if name.starts_with("ord-") && !live_ord.contains(&name) {
+            if matches!(name_kind(&name), Some((Named::Index, _))) && !live_ord.contains(&name) {
                 let _ = vault::remove_file(dir.join(name));
             }
         }

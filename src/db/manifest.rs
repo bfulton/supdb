@@ -1022,7 +1022,8 @@ pub type LogSyncWatch = std::sync::Arc<dyn Fn(&Db) + Send + Sync>;
 /// idle, and a store it left closed or crashed before that may hold one.
 pub(super) fn sweep_manifest_spares(dir: &Path) -> Result<()> {
     for name in vault::names(dir)? {
-        if name.starts_with("manifest.prev-") {
+        let spare = name.strip_prefix("manifest.prev-");
+        if spare.is_some_and(|n| numbered(n, 1).is_some()) {
             let _ = vault::remove_file(dir.join(name));
         }
     }
@@ -1153,6 +1154,85 @@ pub(super) const NAME_WHOLE: u8 = 0;
 pub(super) const NAME_PAR: u8 = 1;
 pub(super) const NAME_PCS: u8 = 2;
 pub(super) const NAME_PENDING_BIT: u8 = 0x80;
+
+/// The number `text` is where it is as the store writes one of `width` digits
+/// or as many as it takes: digits alone, and no zero ahead of a longer one.
+pub(super) fn numbered(text: &str, width: usize) -> Option<u64> {
+    let whole = text.len() == width || text.len() > width && !text.starts_with('0');
+    (whole && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// A file of the store's that a manifest does or does not name, by its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Named {
+    /// A segment (`Db::seg_name`, `fenced_name`), under its whole name or the
+    /// short form a directory takes of it (`vault::fitted`).
+    Segment,
+    /// A segment's ordered index (`Db::ord_name`).
+    Index,
+    /// A segment's form file (`zfile::zpg_name`), or one retired
+    /// (`zfile::zpg_dead_name`).
+    Form,
+    /// A seal's or a merge's output under its temp name, or a held file's
+    /// copy (`vault::HELD`).
+    Temp,
+}
+
+/// What `name` is of the files an open or a failed merge removes, and the id
+/// it carries, where it is a name the store writes to the letter. Any other
+/// name, whatever it begins with, is a stranger's: it is passed over and
+/// left (`Db::log_id` is the same of a log's).
+pub(super) fn name_kind(name: &str) -> Option<(Named, Option<u64>)> {
+    if name == vault::HELD {
+        return Some((Named::Temp, None));
+    }
+    let temp = |prefix| Db::id_named(name, prefix, ".tmp");
+    if let Some(id) = temp("seal-").or_else(|| temp("compact-")) {
+        return Some((Named::Temp, Some(id)));
+    }
+    let two = |rest: &str| {
+        let (id, end) = rest.split_once('-')?;
+        numbered(end, 16)?;
+        numbered(id, 8)
+    };
+    // An index and a form file are written under their name with `.tmp`
+    // behind it.
+    let whole = name.strip_suffix(".tmp").unwrap_or(name);
+    if let Some(rest) = whole.strip_prefix("ord-") {
+        return Some((Named::Index, Some(two(rest.strip_suffix(".oidx")?)?)));
+    }
+    if let Some(rest) = whole.strip_prefix("zpg-") {
+        let rest = rest.strip_suffix(".zpg")?;
+        return match rest.strip_prefix("dead-") {
+            Some(n) => numbered(n, 8).map(|_| (Named::Form, None)),
+            None => Some((Named::Form, Some(two(rest)?))),
+        };
+    }
+    let rest = name.strip_suffix(".sup")?;
+    if let Some(rest) = rest.strip_prefix("seg-") {
+        return Some((Named::Segment, Some(two(rest)?)));
+    }
+    let rest = rest
+        .strip_prefix("par-")
+        .or_else(|| rest.strip_prefix("pcs-"))?;
+    let hex = |t: &str| {
+        t.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let mut f = rest.splitn(3, '-');
+    let (id, end, fences) = (f.next()?, f.next()?, f.next()?);
+    let fenced = match fences.strip_prefix('=') {
+        Some(short) => short.len() == 16 && hex(short),
+        None => {
+            let (lo, hi) = fences.split_once('-')?;
+            lo.len().is_multiple_of(2) && hi.len().is_multiple_of(2) && hex(lo) && hex(hi)
+        }
+    };
+    numbered(end, 16)?;
+    fenced.then_some((Named::Segment, Some(numbered(id, 8)?)))
+}
 
 /// The fields of a partition's or a piece's name: its kind, id, sequence
 /// and fences, each fence as the name holds it, in hex, where the name's
@@ -2761,7 +2841,7 @@ mod store_format {
             Some(STORE_FORMAT_ONE + 1),
         );
         std::fs::write(d.join(slot_after(&m, m.seq + 1)), newer).unwrap();
-        std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
+        std::fs::write(d.join("seg-00000000-0000000000000000.sup"), b"an orphan").unwrap();
         let before = the_directory(&d);
         let e = Db::open(&d, Options::default())
             .err()
