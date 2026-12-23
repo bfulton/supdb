@@ -344,3 +344,7 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
+# A store's file is opened without following a link in its place, and so by an
+# open that takes flags: 26 instructions a file, in a function of its own.
++merge: supdb::bytes::MmapBytes::open_store 0.02
++land: supdb::bytes::MmapBytes::open_store 0.0105
