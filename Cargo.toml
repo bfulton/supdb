@@ -12,10 +12,11 @@ repository = "https://github.com/bfulton/supdb"
 # an upload to crates.io cannot be taken back, only yanked.
 publish = false
 
-# A wasm build gets the reader and nothing else. `cdylib` is what the browser
-# loads; `rlib` is what the bins and tests link.
+# A wasm build gets the reader and nothing else. The browser's module is this
+# library as a `cdylib`, which `web/build.sh` asks for, so that a program that
+# depends on the crate links none.
 [lib]
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 [dependencies]
 lz4_flex = { version = "0.11.7", default-features = false, features = ["std"] }

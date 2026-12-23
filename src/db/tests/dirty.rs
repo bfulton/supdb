@@ -292,3 +292,115 @@ fn a_dirty_read_does_not_wait_for_a_writer_that_panicked() {
     db.crash();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A cursor made after its handle took a snapshot from inside an operation
+/// is of the snapshot whole: every key it holds, of a table longer than the
+/// one the handle read before, and none the writer has staged and not
+/// committed, though the handle's own reads were under `Isolation::Dirty`
+/// and another cursor of theirs still stands.
+#[test]
+fn a_cursor_over_a_snapshot_taken_inside_a_dirty_read_is_the_snapshots() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let walked = |c: &mut Cursor<'_>| {
+        let mut keys = Vec::new();
+        while let Some((k, _)) = c.next_value().unwrap() {
+            keys.push(k.to_vec());
+        }
+        keys
+    };
+
+    // A table that grew past the one the handle's cursor is over.
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    for i in 0..10 {
+        db.put(&key(i), b"v");
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    r.set_isolation(Isolation::Dirty);
+    let c0 = r.cursor(b"", usize::MAX);
+    db.flush().unwrap();
+    for i in 10..3_010 {
+        db.put(&key(i), b"v");
+    }
+    db.commit().unwrap();
+    r.snapshot();
+    let keys = walked(&mut r.cursor(b"", usize::MAX));
+    assert_eq!(keys.len(), 3_010, "every key of the snapshot");
+    assert!(keys.iter().enumerate().all(|(i, k)| *k == key(i)));
+    drop(c0);
+    drop(r);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // A key staged at the snapshot, and one more once the cursor is made.
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"a", b"v");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    r.set_isolation(Isolation::Dirty);
+    let c0 = r.cursor(b"", usize::MAX);
+    db.put(b"b", b"staged");
+    let beside = db.reader().unwrap();
+    beside.set_isolation(Isolation::Dirty);
+    assert_eq!(beside.count(b"b").unwrap(), 1, "premise: staged");
+    drop(beside);
+    r.snapshot();
+    let mut c = r.cursor(b"", usize::MAX);
+    db.put(b"c", b"staged");
+    assert_eq!(walked(&mut c), [b"a"], "what was committed alone");
+    drop((c, c0));
+    drop(r);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A range under `Isolation::Dirty` walks its later pages by the order its
+/// first used, though a key was put since: over a table of many unsealed
+/// keys, ranges that each see a new key build a few orders between them and
+/// not one each.
+#[test]
+fn a_dirty_ranges_later_pages_sort_no_table_again() {
+    const KEYS: usize = 20_000;
+    const RANGES: usize = 50;
+    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-pages-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..KEYS {
+        db.put(format!("k{i:06}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    r.set_isolation(Isolation::Dirty);
+    r.scan(b"", 1, |_, _| {}).unwrap();
+    let built = db.snapshot_builds();
+    for i in 0..RANGES {
+        let mut n = 0;
+        r.scan_prefix(format!("k{:04}", 100 + i).as_bytes(), usize::MAX, |_, _| {
+            if n == 0 {
+                db.put(format!("n{i:06}").as_bytes(), b"v");
+            }
+            n += 1;
+        })
+        .unwrap();
+        assert_eq!(n, 100, "range {i}, of more pages than one");
+    }
+    {
+        let _op = db.op();
+        assert_eq!(db.r.mem_len(), KEYS + RANGES, "premise: none sealed");
+    }
+    let built = db.snapshot_builds() - built;
+    assert!(built <= 3, "{built} orders built in {RANGES} ranges");
+    drop(r);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

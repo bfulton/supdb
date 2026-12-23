@@ -86,17 +86,81 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
     }
 }
 
+/// The first rank of the piece `p` at or past `from` whose key is not below
+/// `bound`, in a store under a cipher: a bounds walk's step over it
+/// (`OrdIndex::advance_below`). The heads between are passed by the top
+/// level, which is in memory from the first seek on, so that a step reads a
+/// stride of them and the keys that tie however far it goes, with a rest
+/// before each key (`Reader::bounds_rest`).
+pub(super) fn advance_piece(p: &Seg, from: usize, bound: &[u8], rd: &Reader) -> usize {
+    let from = p.ord.stride_window(bound).map_or(from, |w| from.max(w.0));
+    p.ord.advance_below(from, bound, |r| {
+        rd.bounds_rest();
+        p.raw().key_at(r)
+    })
+}
+
+/// The bounds of the piece `p` against the partition `seg` in a store under
+/// a cipher: the walk a store in the clear makes, with a rest before each
+/// key it reads, `key_at` reading the partition's. Out of line, and asked
+/// for once a walk, so that a store in the clear walks as it would with no
+/// cipher in the build.
+#[cold]
+#[inline(never)]
+pub(super) fn piece_bounds_rested(
+    seg: &Seg,
+    p: &Seg,
+    by_heads: (bool, &AskCounts),
+    rd: &Reader,
+    key_at: &dyn Fn(usize, &mut Vec<u8>) -> bool,
+) -> Result<Vec<u32>> {
+    block_bounds_of(
+        seg,
+        seg.blocks(),
+        p.blob.keys(),
+        by_heads,
+        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+        |i, bound| advance_piece(p, i, bound, rd),
+        |r, out| {
+            rd.bounds_rest();
+            key_at(r, out)
+        },
+    )
+}
+
+/// `piece_bounds_rested` for the snapshot's keys (`BuildCtx::snap_bounds`),
+/// which are in memory.
+#[cold]
+#[inline(never)]
+fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec<u32>> {
+    block_bounds_of(
+        seg,
+        seg.blocks(),
+        unsealed.len(),
+        rd.bounds_by_heads(),
+        |k| unsealed.seek(k),
+        |i, bound| unsealed.advance_below(i, bound),
+        |r, out| {
+            rd.bounds_rest();
+            rd.cache_key_at(seg, r, out)
+        },
+    )
+}
+
 /// The bounds of every level-0 piece in `segs` against every partition
 /// whose range it meets, where the piece has none against that partition
 /// yet: the same walk `BuildCtx::table_bounds` makes when a table is made,
 /// and the same cache. With `ask`, out of core, each walk's heads are
 /// asked for first (`ask_bounds_heads`); `by_heads` is the walk's
-/// (`block_bounds_of`), and `walks` counts the walks made.
+/// (`block_bounds_of`), and `walks` counts the walks made. `rd` is the
+/// handle whose pin the walks read under, which rests as they go
+/// (`Reader::bounds_rest`).
 pub(super) fn bound_pieces_of(
     segs: &[std::sync::Arc<Seg>],
     ask: Option<&Shared>,
     by_heads: (bool, &AskCounts),
     walks: &AtomicU64,
+    rd: &Reader,
 ) -> Result<()> {
     for seg in segs.iter().filter(|s| s.level > 0) {
         let nblocks = seg.blocks();
@@ -123,15 +187,19 @@ pub(super) fn bound_pieces_of(
                 ask_bounds_heads(shared, seg, p);
             }
             walks.fetch_add(1, AtomicOrdering::Relaxed);
-            let at = block_bounds_of(
-                seg,
-                nblocks,
-                p.blob.keys(),
-                by_heads,
-                |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
-                |r, out| raw_key_into(seg, r, out),
-            )?;
+            let at = if rd.shared.pager.is_some() {
+                piece_bounds_rested(seg, p, by_heads, rd, &|r, out| raw_key_into(seg, r, out))?
+            } else {
+                block_bounds_of(
+                    seg,
+                    nblocks,
+                    p.blob.keys(),
+                    by_heads,
+                    |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                    |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                    |r, out| raw_key_into(seg, r, out),
+                )?
+            };
             p.bounds.put(against, std::sync::Arc::new(at));
         }
     }
@@ -286,15 +354,21 @@ impl<'s> BuildCtx<'s> {
                     if out_of_core(&self.rd.opts, self.rd.shared.zgate.load()) {
                         ask_bounds_heads(&self.rd.shared, seg, p);
                     }
-                    let at = std::sync::Arc::new(block_bounds_of(
-                        seg,
-                        nblocks,
-                        p.blob.keys(),
-                        self.rd.bounds_by_heads(),
-                        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                        |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
-                        |r, out| self.rd.cache_key_at(seg, r, out),
-                    )?);
+                    let by_heads = self.rd.bounds_by_heads();
+                    let at = std::sync::Arc::new(if self.rd.shared.pager.is_some() {
+                        let key_at = |r, out: &mut _| self.rd.cache_key_at(seg, r, out);
+                        piece_bounds_rested(seg, p, by_heads, self.rd, &key_at)?
+                    } else {
+                        block_bounds_of(
+                            seg,
+                            nblocks,
+                            p.blob.keys(),
+                            by_heads,
+                            |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                            |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                            |r, out| self.rd.cache_key_at(seg, r, out),
+                        )?
+                    });
                     p.bounds.put(against, at.clone());
                     at
                 }
@@ -335,7 +409,9 @@ impl<'s> BuildCtx<'s> {
         }
     }
     /// PROTOTYPE: where the snapshot's keys fall against the partition's
-    /// block boundaries.
+    /// block boundaries, resting as it goes (`Reader::bounds_rest`): a caller
+    /// with a cursor over the partition puts it down first
+    /// (`Reader::snap_ahead`).
     pub(super) fn snap_bounds(
         rd: &Reader,
         seg: &Seg,
@@ -346,15 +422,19 @@ impl<'s> BuildCtx<'s> {
         if let Some(at) = unsealed.bounds.get(against) {
             return Ok(at);
         }
-        let at = block_bounds_of(
-            seg,
-            nblocks,
-            unsealed.len(),
-            rd.bounds_by_heads(),
-            |k| unsealed.seek(k),
-            |i, bound| unsealed.advance_below(i, bound),
-            |r, out| rd.cache_key_at(seg, r, out),
-        )?;
+        let at = if rd.shared.pager.is_some() {
+            snap_bounds_rested(rd, seg, unsealed)?
+        } else {
+            block_bounds_of(
+                seg,
+                nblocks,
+                unsealed.len(),
+                rd.bounds_by_heads(),
+                |k| unsealed.seek(k),
+                |i, bound| unsealed.advance_below(i, bound),
+                |r, out| rd.cache_key_at(seg, r, out),
+            )?
+        };
         let sb = std::sync::Arc::new(SnapBounds::new(at));
         unsealed.bounds.put(against, sb.clone());
         Ok(sb)
@@ -941,11 +1021,11 @@ impl<'s> BuildCtx<'s> {
         unsealed: &'a Snapshot,
     ) -> Result<Overlay<'a>> {
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let snap = sb.at[b] as usize..sb.at[b + 1] as usize;
-        let cuts = sb.cuts_of(self.rd, b, src.seg, unsealed)?;
+        let snap = sb.live.at[b] as usize..sb.live.at[b + 1] as usize;
+        let cuts = sb.live.cuts_of(self.rd, b, src.seg, unsealed)?;
         let mut frozen: FrozenRuns<'_> = Default::default();
         for (i, (f, base)) in frozen.iter_mut().zip(&unsealed.bases).enumerate() {
-            *f = match table.fsnap_at(self.rd, i, src.seg, unsealed)? {
+            *f = match &sb.bases[i] {
                 Some(fb) => Some((
                     fb.at[b] as usize..fb.at[b + 1] as usize,
                     fb.cuts_of(self.rd, b, src.seg, base)?,
@@ -972,15 +1052,10 @@ impl<'s> BuildCtx<'s> {
     /// Every source's run over block `b`, summed: the entries a copy's
     /// merge reads (`Reader::wide_copy_pays`).
     pub(super) fn overlay_sum(table: &BlockTable, b: usize) -> usize {
-        let snap = table
-            .snap_at
-            .get()
-            .map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize);
-        let frozen: usize = table
-            .fsnap_at
-            .iter()
-            .map(|f| f.get().map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize))
-            .sum();
+        let bounds = table.snap_at.get();
+        let snap = bounds.map_or(0, |sb| sb.live.over(b));
+        let frozen: usize =
+            bounds.map_or(0, |sb| sb.bases.iter().flatten().map(|f| f.over(b)).sum());
         let pieces: usize = table
             .pieces
             .iter()
@@ -998,25 +1073,18 @@ impl<'s> BuildCtx<'s> {
     /// floor; a block can hold more than the floor, spread thin across
     /// its sources, and the merge at `l0_trigger` bounds how thin.
     pub(super) fn overlay_count(table: &BlockTable, b: usize) -> usize {
-        // A table without its bounds has built nothing, and the one
-        // caller that asks before a build unlists, which on an unbuilt
-        // block is nothing.
-        let snap = table
-            .snap_at
-            .get()
-            .map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize);
-        let frozen = table
-            .fsnap_at
-            .iter()
-            .map(|f| f.get().map_or(0, |sb| (sb.at[b + 1] - sb.at[b]) as usize))
-            .max()
-            .unwrap_or(0);
+        // Without the bounds the floor is under the filed keys and the
+        // pieces alone, which is what the settle asks of it: whoever asks
+        // whether a block is clean takes them first (`BlockTable::overlaid`).
+        let runs = table.snap_at.get().map_or(0, |sb| {
+            let bases = sb.bases.iter().flatten().map(|f| f.over(b));
+            bases.fold(sb.live.over(b), usize::max)
+        });
         let pieces = table
             .pieces
             .iter()
             .map(|(_, at)| (at[b + 1] - at[b]) as usize);
-        snap.max(frozen)
-            .max(table.added[b].len())
+        runs.max(table.added[b].len())
             .max(pieces.max().unwrap_or(0))
     }
     /// PROTOTYPE: a wide block's keys above the partition from `cursor`
@@ -1043,12 +1111,13 @@ impl<'s> BuildCtx<'s> {
             |s: &Snapshot, s0: usize, s1: usize| BuildCtx::window_of(s, s0, s1, cursor, limit);
         let mut frontier: Option<&[u8]> = None;
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let snap = window_of(unsealed, sb.at[b] as usize, sb.at[b + 1] as usize);
-        Self::snap_cut(&mut frontier, unsealed, &snap, sb.at[b + 1] as usize);
-        let cuts = sb.cuts_of(self.rd, b, src.seg, unsealed)?;
+        let live = &sb.live;
+        let snap = window_of(unsealed, live.at[b] as usize, live.at[b + 1] as usize);
+        Self::snap_cut(&mut frontier, unsealed, &snap, live.at[b + 1] as usize);
+        let cuts = live.cuts_of(self.rd, b, src.seg, unsealed)?;
         let mut frozen: FrozenRuns<'_> = Default::default();
         for (i, (f, base)) in frozen.iter_mut().zip(&unsealed.bases).enumerate() {
-            *f = match table.fsnap_at(self.rd, i, src.seg, unsealed)? {
+            *f = match &sb.bases[i] {
                 Some(fb) => {
                     let w = window_of(base, fb.at[b] as usize, fb.at[b + 1] as usize);
                     Self::snap_cut(&mut frontier, base, &w, fb.at[b + 1] as usize);
@@ -1408,15 +1477,13 @@ impl<'s> BuildCtx<'s> {
         let lo = b * CACHE_BLOCK;
         let hi = ((b + 1) * CACHE_BLOCK).min(keys);
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
-        let live = (sb.at[b + 1] - sb.at[b]) as usize;
+        let live = (sb.live.at[b + 1] - sb.live.at[b]) as usize;
         // Each base's entries over the block, and whether every base
         // with any carries its chains.
         let mut frozen = 0usize;
         let mut frozen_runs = true;
         for (i, base) in unsealed.bases.iter().enumerate() {
-            let n = table
-                .fsnap_at(self.rd, i, src.seg, unsealed)?
-                .map_or(0, |f| (f.at[b + 1] - f.at[b]) as usize);
+            let n = sb.bases[i].as_ref().map_or(0, |f| f.over(b));
             frozen += n;
             frozen_runs &= n == 0 || base.runs;
         }

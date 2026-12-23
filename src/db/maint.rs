@@ -256,7 +256,7 @@ impl Maint {
                 // turn's look; an unpark wakes the thread whichever slot
                 // named it. The ask is the segment work's own thread's
                 // alone: inline the writer builds each file itself
-                // (`Db::zpages_settle_with`). Where a seal's, a
+                // (`Db::zpages_settle`). Where a seal's, a
                 // merge's or the builder's thread has said its end and
                 // not yet exited, the landing's floor (`poll_floor`).
                 let shared = self.shared.clone();
@@ -1184,7 +1184,7 @@ impl Maint {
         retiring_wals: Vec<RetiringWal>,
         manifest_seq: u64,
         slot: SlotChoice,
-        needs_log: u64,
+        (needs_log, has_log): (u64, bool),
     ) -> Result<Maint> {
         let dir_held = vault::hold_dir(dir)?;
         let helper_dir = if r.opts.manifest_pending {
@@ -1230,6 +1230,7 @@ impl Maint {
             slot_covers: covered_seq,
             retiring_wals,
             needs_log,
+            has_log,
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             compacting: Vec::new(),
@@ -1571,6 +1572,10 @@ impl Maint {
         } = job;
         let t = std::time::Instant::now();
         let blocked = !handle.is_finished();
+        #[cfg(feature = "testing")]
+        self.shared
+            .seal_joins_begun
+            .fetch_add(1, AtomicOrdering::AcqRel);
         let joined = self
             .r
             .unlent(|| handle.join())
@@ -1723,7 +1728,7 @@ impl Maint {
                     .helper_dir
                     .take()
                     .ok_or_else(|| err("the manifest's sync thread has no directory"))?;
-                self.sync_helper = Some(SyncHelper::spawn(dir)?);
+                self.sync_helper = Some(SyncHelper::spawn(dir));
             }
             let helper = self.sync_helper.as_ref().expect("spawned above");
             let fail = self.shared.fail_slot_sync.load(AtomicOrdering::Relaxed)
@@ -1764,6 +1769,7 @@ impl Maint {
         // The live table that replaces a handed one, made before the
         // publish: a block the kernel or the allocator will not give fails
         // the landing here, as a failed rank does, with nothing published.
+        self.r.reads_pinned();
         // SAFETY: this handle is pinned for its operation, as the publish
         // below reads the state.
         let live = std::sync::Arc::ptr_eq(
@@ -1849,6 +1855,7 @@ impl Maint {
     /// Whether `table` is the one a landing retires next: the oldest frozen
     /// table, or with none frozen the live one.
     pub(super) fn lands_next(&self, table: &std::sync::Arc<MemTable>) -> bool {
+        self.r.reads_pinned();
         // SAFETY: this handle is pinned for its operation, and a state is
         // freed only past every pinned slot.
         let st = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
@@ -1955,7 +1962,7 @@ impl Maint {
             }
             let ask = out_of_core(&self.opts, self.shared.zgate.load()).then_some(&*self.shared);
             let by_heads = (self.opts.bounds_by_heads, &self.shared.asks);
-            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds)?;
+            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds, &self.r)?;
         }
         Ok(())
     }
@@ -2051,9 +2058,10 @@ impl Maint {
     }
 
     /// The WAL files and temp names a durable manifest covers, `covered`
-    /// being the sequence it covers up to, retired: one WAL kept as the
-    /// spare where the writer recycles one. A file the open found whose
-    /// records end past it waits for the landing that covers them: an open
+    /// being the sequence that manifest covers up to whichever slot an open
+    /// takes, retired: one WAL kept as the spare where the writer recycles
+    /// one. A file the open found whose records end past it
+    /// (`RetiringWal::end`) waits for the publish that covers them: an open
     /// that replayed into several tables (`Db::seal_replayed`) seals them
     /// one after another.
     pub(super) fn retire_covered(&mut self, covered: u64) {
@@ -2090,12 +2098,7 @@ impl Maint {
                     .load(AtomicOrdering::Acquire)
                     .is_null()
             {
-                let id = old
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_prefix("wal-"))
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .unwrap_or(0);
+                let id = Db::wal_id_of(&old).unwrap_or(0);
                 let spare = Db::spare_path(&self.dir, id);
                 if vault::rename(&old, &spare).is_ok() {
                     if hold_spare(&spare, self.opts.seal_bytes as u64).is_ok() {
@@ -2446,6 +2449,7 @@ impl Maint {
         landed: Option<&std::sync::Arc<MemTable>>,
         fresh: Option<std::sync::Arc<MemTable>>,
     ) {
+        self.r.reads_pinned();
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
@@ -2677,7 +2681,7 @@ impl Maint {
                     eprintln!(
                         "zretire t={:.1} {} form file unlinked with its segment",
                         self.z_epoch.elapsed().as_secs_f64(),
-                        name
+                        zfile::trace_name(name)
                     );
                 }
                 self.z_file_removed(&zfile::zpg_name(fields.0, fields.1));
@@ -3182,11 +3186,7 @@ impl Maint {
             if s.tombs {
                 return Ok(false);
             }
-            let pb = self
-                .opts
-                .partition_bytes
-                .unwrap_or(self.opts.seal_bytes)
-                .max(1) as u64;
+            let pb = self.opts.partition_limit() as u64;
             match vault::len(self.dir.join(&s.name)) {
                 Ok(len) if len <= pb => {}
                 _ => return Ok(false),
@@ -3254,7 +3254,7 @@ impl Maint {
     /// a promotion that fails before its publish leaves the store as it
     /// stood, its links taken back (`unlink_promoted`), and is not made
     /// again at once (`promotion_failed`). A link refused for good
-    /// (`takes_no_link`) is no failure: the merge does without one.
+    /// (`Linked::NoLinks`) is no failure: the merge does without one.
     pub(super) fn apply_promotion(
         &mut self,
         inputs: Vec<String>,
@@ -3301,14 +3301,19 @@ impl Maint {
     }
 
     /// `old` linked under `new` in the store's directory.
-    fn link_name(&self, old: &str, new: &str) -> Result<()> {
+    fn link_name(&self, old: &str, new: &str) -> Result<vault::Linked> {
         #[cfg(test)]
         {
             let (refused, asked) = &self.shared.refuse_links;
             let code = refused.load(AtomicOrdering::Acquire);
             if code != 0 {
                 asked.fetch_add(1, AtomicOrdering::AcqRel);
-                return Err(std::io::Error::from_raw_os_error(code));
+                let e = std::io::Error::from_raw_os_error(code);
+                return if vault::takes_no_link(&e) {
+                    Ok(vault::Linked::NoLinks(e))
+                } else {
+                    Err(e)
+                };
             }
         }
         vault::hard_link(self.dir.join(old), self.dir.join(new))
@@ -3327,8 +3332,10 @@ impl Maint {
         let mut segs = self.segs().to_vec();
         for (si, old, new) in named {
             let si = *si;
-            self.link_name(old, new)
-                .inspect_err(|e| *no_links = takes_no_link(e))?;
+            if let vault::Linked::NoLinks(e) = self.link_name(old, new)? {
+                *no_links = true;
+                return Err(e);
+            }
             *linked += 1;
             // A segment is immutable once open, so the promoted one is
             // opened again under its new name: the partition's fences and
@@ -3593,13 +3600,21 @@ impl Maint {
         }
         self.slot_covers = covered;
         let needs_log = self.slot_needs_log(&[], covered);
+        // The slot says a log stands (`MANIFEST_HAS_LOG`). Where the slot
+        // this life took did not, the live file's name may be behind no
+        // barrier yet, so one comes first, once.
+        if !self.has_log {
+            vault::sync_dir(&self.dir).map_err(|e| self.slot_failed(e))?;
+            self.has_log = true;
+        }
+        let says = self.parts_say() | MANIFEST_HAS_LOG;
         let f = manifest_write_slot_unsynced(
             &self.dir,
             to,
             self.manifest_seq,
             covered,
             needs_log,
-            self.parts_clean(),
+            says,
             names,
             pending,
             tear,
@@ -3736,24 +3751,31 @@ impl Maint {
     #[allow(clippy::disallowed_methods)]
     pub(super) fn checkpoint_into(&mut self, dest: &Path) -> Result<()> {
         let tmp = checkpoint_tmp(dest)?;
-        match std::fs::remove_dir_all(&tmp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        std::fs::create_dir(&tmp)?;
-        let made = self.checkpoint_fill(&tmp).and_then(|()| {
-            vault::rename(&tmp, dest)?;
-            // The name itself durable: the parent's entry.
-            let parent = match dest.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
-            vault::sync_dir(parent)
-        });
-        if made.is_err() {
+        let _held = checkpoint_claim(&tmp, dest)?;
+        let made = self
+            .checkpoint_fill(&tmp)
+            .and_then(|()| vault::rename(&tmp, dest));
+        if let Err(e) = made {
             let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
         }
-        made
+        // The name itself durable: the parent's entry. Where it cannot be
+        // made so the checkpoint is taken back, under its temp name first,
+        // so that `dest` is never part of a store.
+        let parent = parent_of(dest);
+        vault::sync_dir(parent).map_err(|e| {
+            if let Err(back) = vault::rename(dest, &tmp) {
+                let at = dest.display();
+                let what = format!(
+                    "{e}; the checkpoint stands at {at}, its name not known durable: it could not \
+                     be taken back: {back}"
+                );
+                return vault::reworded(&e, what);
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = vault::sync_dir(parent);
+            e
+        })
     }
 
     /// The checkpoint's files in `tmp`: every live segment with the
@@ -3783,7 +3805,7 @@ impl Maint {
             1,
             self.covered_seq,
             0,
-            self.parts_clean(),
+            self.parts_say(),
             &names,
             &[],
             false,

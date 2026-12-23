@@ -402,3 +402,46 @@ fn a_kept_list_keeps_no_end_from_the_census_or_the_ciphers_looks() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// A cursor is an operation in progress: a read beside it ends inside it and
+/// lets none of the handle's lists go, though the store has moved on, the
+/// cursor walks to its end what it began over, and the lists go once it is
+/// done.
+#[test]
+fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
+    let dir = scratch("kept-cursor");
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    for i in 0..3_000 {
+        db.put(&key(i), &key(i));
+    }
+    db.commit().unwrap();
+    let rd = db.reader().unwrap();
+    assert_eq!(rd.scan(b"", usize::MAX, |_, _| {}).unwrap(), 3_000);
+    let listed = || rd.fs().scan_keys.borrow().is_some();
+    assert!(listed(), "premise: a list");
+
+    let mut c = rd.cursor(b"", usize::MAX);
+    let mut n = 0;
+    while n < 10 {
+        let (k, v) = c.next_value().unwrap().expect("a key");
+        assert_eq!((k, v), (&key(n)[..], &key(n)[..]));
+        n += 1;
+    }
+    db.flush().unwrap();
+    db.put(&key(2_999), b"later");
+    db.commit().unwrap();
+    assert_eq!(values(&rd, &key(7)), [key(7)]);
+    assert!(listed(), "a read inside the cursor leaves the list");
+    while let Some((k, v)) = c.next_value().unwrap() {
+        assert_eq!((k, v), (&key(n)[..], &key(n)[..]), "of the cursor's state");
+        n += 1;
+    }
+    assert_eq!(n, 3_000);
+    drop(c);
+    assert_eq!(values(&rd, &key(2_999)), [b"later"]);
+    assert!(!listed(), "the list of a sealed table");
+    drop(rd);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
