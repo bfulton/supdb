@@ -163,8 +163,14 @@ pub(crate) fn big_maps() -> Vec<(&'static str, usize)> {
 /// and goes once per megabytes written, so the lock is nobody's wait.
 static LIVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LIVE` held, for a test of a child forked while another thread had it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hold_live() -> impl Sized {
+    live()
 }
 
 /// The stores' block pools, for the census to ask which blocks they hold
@@ -821,6 +827,12 @@ impl BlockPool {
             self.misses.load(Ordering::Relaxed),
             self.missed_bytes.load(Ordering::Relaxed),
         )
+    }
+
+    /// The pool's lock held, as `hold_live` holds the list's.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hold(&self) -> impl Sized + '_ {
+        self.held()
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Held> {
@@ -2073,6 +2085,7 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::litmus;
 
     /// The pool's held blocks by length (`Held`) answer every ask as the
     /// list they replaced did: the list kept here as the model, given and
@@ -2215,13 +2228,11 @@ mod tests {
     /// reads the bytes (`Charge::set_top`), the two started together round
     /// after round, the block taking the table from under the new top to
     /// past it. The outcome the ordering forbids is a table past its top
-    /// that neither marked full. A million rounds, or `secs` seconds where
-    /// the box is slow; the rounds run and those missed. `FENCED` false is
+    /// that neither marked full. Those missed of `rounds`. `FENCED` false is
     /// the pair relaxed (`Charge::add_in`, `Charge::set_top_in`).
-    fn charge_rounds<const FENCED: bool>(secs: u64) -> (usize, usize) {
+    fn charge_rounds<const FENCED: bool>(rounds: u64) -> u64 {
         use std::sync::atomic::AtomicPtr;
         use std::sync::Arc;
-        const ROUNDS: usize = 1_000_000;
         const STOP: usize = usize::MAX;
         let store = Arc::new(AtomicUsize::new(0));
         // A round's charge, made fresh by the round and read by both sides
@@ -2229,12 +2240,13 @@ mod tests {
         let cur: Arc<AtomicPtr<Charge>> = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
         let go = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicUsize::new(0));
-        let spin_to = |go: &AtomicUsize, r: usize| loop {
-            let g = go.load(Ordering::Acquire);
-            if g == r || g == STOP {
-                return g;
-            }
-            std::hint::spin_loop();
+        let spin_to = |go: &AtomicUsize, r: usize| {
+            let mut g = 0;
+            litmus::until(|| {
+                g = go.load(Ordering::Acquire);
+                g == r || g == STOP
+            });
+            g
         };
         let side = |adds: bool| {
             let (cur, go, done) = (cur.clone(), go.clone(), done.clone());
@@ -2256,38 +2268,33 @@ mod tests {
             })
         };
         let (adder, setter) = (side(true), side(false));
-        let (mut missed, mut rounds) = (0usize, 0usize);
-        let began = std::time::Instant::now();
-        for r in 1..=ROUNDS {
-            if began.elapsed() > std::time::Duration::from_secs(secs) {
-                break;
-            }
-            rounds = r;
+        let mut missed = 0;
+        for r in 1..=rounds as usize {
             let c = Box::into_raw(Box::new(Charge::new(&store)));
             cur.store(c, Ordering::Release);
             done.store(0, Ordering::Relaxed);
             go.store(r, Ordering::Release);
-            while done.load(Ordering::Acquire) < 2 {
-                std::hint::spin_loop();
-            }
+            litmus::until(|| done.load(Ordering::Acquire) >= 2);
             // SAFETY: made above, and both sides are done with it.
             let c = unsafe { Box::from_raw(c) };
             assert_eq!((c.bytes(), c.top()), (8, 8), "the round's premise");
-            missed += usize::from(!c.full());
+            missed += u64::from(!c.full());
             c.sub(8);
         }
         go.store(STOP, Ordering::Release);
         adder.join().unwrap();
         setter.join().unwrap();
-        (rounds, missed)
+        missed
     }
 
     #[test]
     fn a_block_past_a_top_set_beside_it_marks_the_table_full() {
-        let _alone = crate::db::spin_alone();
-        let (rounds, missed) = charge_rounds::<true>(3);
-        crate::db::litmus_line(&format!("charge: {rounds} rounds, {missed} missed"));
-        assert!(rounds > 1000, "the litmus ran {rounds} rounds");
+        let _alone = litmus::alone();
+        let missed = charge_rounds::<true>(litmus::ROUNDS);
+        litmus::line(&format!(
+            "charge: {} rounds, {missed} missed",
+            litmus::ROUNDS
+        ));
         // Not under qemu-user (`supdb_emulated`): it runs a guest's
         // sequentially consistent store as the host's plain one, with no
         // barrier before the load that follows, so on an x86 host the
@@ -2304,24 +2311,18 @@ mod tests {
         );
     }
 
-    /// The pair relaxed: the setter's write of the top a plain store and
-    /// its read of the count a plain load, which x86-64 and aarch64 both
-    /// let pass the store, so the processors show a table past its top
-    /// that neither side marked full. Runs of three seconds until one
-    /// shows it, twenty at most. Under qemu-user and the cover group's
-    /// instrumentation the outcome is not asked for (`supdb_emulated`,
-    /// `supdb_cover`), and the rounds still run.
+    /// The pair relaxed: the setter's write of the top a plain store and its
+    /// read of the count a plain load, which x86-64 and aarch64 both let pass
+    /// the store, so the processors show a table past its top that neither
+    /// side marked full. Rounds until some show it (`litmus::missed_of`).
+    /// Under qemu-user and the cover group's instrumentation the outcome is
+    /// not asked for (`supdb_emulated`, `supdb_cover`), and the rounds still
+    /// run.
     #[test]
     fn a_block_and_a_top_set_relaxed_can_miss_each_other() {
-        let _alone = crate::db::spin_alone();
-        let (mut ran, mut missed, mut runs) = (0, 0, 0);
-        while missed == 0 && runs < 20 {
-            let (r, m) = charge_rounds::<false>(3);
-            ran += r;
-            missed += m;
-            runs += 1;
-        }
-        crate::db::litmus_line(&format!("charge bare: {ran} rounds, {missed} missed"));
+        let _alone = litmus::alone();
+        let (ran, missed) = litmus::missed_of(20_000_000, charge_rounds::<false>);
+        litmus::line(&format!("charge bare: {ran} rounds, {missed} missed"));
         #[cfg(not(any(supdb_emulated, supdb_cover)))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }

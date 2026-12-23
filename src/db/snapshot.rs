@@ -196,8 +196,9 @@ pub(super) struct SnapArena {
     pub(super) tail: AtomicUsize,
     /// Whether the blocks are mapped from the kernel (`blocks::alloc`).
     pub(super) mapped: bool,
-    /// The blocks taken from the allocator for a mapping refused, one bit
-    /// a block, so each is freed as it was made (`make`).
+    /// The blocks the arena holds that came from the allocator for a
+    /// mapping refused, one bit a block, so each is freed as it was made:
+    /// set by the thread whose block the arena took (`reserve`).
     pub(super) heaped: AtomicU32,
     /// The store's pool, for a test's refusal (`blocks::Refusal`).
     pub(super) pool: Option<std::sync::Arc<blocks::BlockPool>>,
@@ -298,33 +299,41 @@ impl SnapArena {
                 // Not zeroed: a byte is read only past a write that
                 // covered it. Freed by `Drop`, or below when another
                 // thread's won.
-                let p = self.make(b, cap)?;
-                if self.blocks[b]
-                    .compare_exchange(
-                        std::ptr::null_mut(),
-                        p,
-                        AtomicOrdering::AcqRel,
-                        AtomicOrdering::Acquire,
-                    )
-                    .is_err()
-                {
+                let (p, mapped) = self.make(cap)?;
+                #[cfg(test)]
+                if let Some(f) = BEFORE_TAKEN.take() {
+                    f(self);
+                }
+                let won = self.blocks[b].compare_exchange(
+                    std::ptr::null_mut(),
+                    p,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                );
+                if won.is_err() {
                     // SAFETY: allocated just above with this length, and
-                    // published nowhere.
-                    unsafe { self.unmake(b, p, cap) };
+                    // published nowhere; freed as this thread made it, which
+                    // the winner's need not have been.
+                    unsafe { blocks::free(p, cap, mapped) };
+                } else if self.mapped && !mapped {
+                    // Read by `Drop` alone, which every reservation is over
+                    // before.
+                    self.heaped.fetch_or(1 << b, AtomicOrdering::Relaxed);
                 }
             }
             return Ok(off as u32);
         }
     }
 
-    /// Block `b`'s `cap` bytes: mapped where the arena maps, and where the
-    /// kernel refuses the mapping, the allocator's, marked so (`heaped`):
-    /// a snapshot is the scans' copy of the unsealed keys, and a refusal
-    /// costs it a block of the heap's, never the scan. A null of the
-    /// allocator's too is the error, the block left unmade.
+    /// A block of `cap` bytes, and whether it is mapped: mapped where the
+    /// arena maps, and where the kernel refuses the mapping, the
+    /// allocator's: a snapshot is the scans' copy of the unsealed keys, and
+    /// a refusal costs it a block of the heap's, never the scan. A null of
+    /// the allocator's too is the error, the block left unmade and nothing
+    /// said of it, since the next thread to ask may have it mapped.
     #[cold]
     #[inline(never)]
-    pub(super) fn make(&self, b: usize, cap: usize) -> std::io::Result<*mut u8> {
+    pub(super) fn make(&self, cap: usize) -> std::io::Result<(*mut u8, bool)> {
         let ask = |way| {
             self.pool
                 .as_ref()
@@ -332,22 +341,11 @@ impl SnapArena {
         };
         if self.mapped {
             if let Ok(p) = ask(blocks::BY_MAP).and_then(|()| blocks::alloc(cap, false, true)) {
-                return Ok(p);
+                return Ok((p, true));
             }
-            self.heaped.fetch_or(1 << b, AtomicOrdering::Relaxed);
         }
         ask(blocks::BY_HEAP)?;
-        blocks::alloc(cap, false, false)
-    }
-
-    /// Block `b` at `p`, `cap` bytes, given back as `make` made it.
-    ///
-    /// # Safety
-    /// `p` came from `make(b, cap)`, and nothing reads it after.
-    pub(super) unsafe fn unmake(&self, b: usize, p: *mut u8, cap: usize) {
-        let mapped = self.mapped && self.heaped.load(AtomicOrdering::Relaxed) & (1 << b) == 0;
-        // SAFETY: the caller's.
-        unsafe { blocks::free(p, cap, mapped) };
+        Ok((blocks::alloc(cap, false, false)?, false))
     }
 
     /// The block `len` bytes at `off` lie in, and the offset within it.
@@ -530,13 +528,25 @@ impl SnapArena {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: run once by this thread's next `reserve` that makes a
+    /// block, after the block is made and before the arena takes it, as
+    /// another thread's reservation may run there.
+    pub(super) static BEFORE_TAKEN: std::cell::Cell<Option<fn(&SnapArena)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Drop for SnapArena {
     fn drop(&mut self) {
+        let heaped = self.heaped.load(AtomicOrdering::Relaxed);
         for (b, slot) in self.blocks.iter().enumerate() {
             let p = slot.load(AtomicOrdering::Relaxed);
             if !p.is_null() {
-                // SAFETY: allocated by `reserve` with this length.
-                unsafe { self.unmake(b, p, self.cap(b)) };
+                let mapped = self.mapped && heaped & (1 << b) == 0;
+                // SAFETY: allocated by `reserve` with this length, and freed
+                // as it was made (`heaped`).
+                unsafe { blocks::free(p, self.cap(b), mapped) };
             }
         }
     }

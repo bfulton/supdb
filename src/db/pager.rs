@@ -189,6 +189,9 @@ impl Hold {
     pub(crate) fn took_idle(&self) -> bool {
         match *self {}
     }
+    pub(crate) fn wanted(&self) -> bool {
+        match *self {}
+    }
 }
 
 /// A thread's reads of a store's paged files protected for as long as this
@@ -208,6 +211,9 @@ pub(crate) struct Hold {
     /// holds nothing it was lent, after which a view read in order under
     /// this hold writes its buffer again (`Stream`).
     rests: Arc<AtomicU64>,
+    /// The bytes the hold's streams have been given buffers for since it
+    /// last rested (`Ring::take`).
+    streamed: Arc<AtomicU64>,
     /// The thread's own: the debug count of pins is the thread's.
     _thread: std::marker::PhantomData<*const ()>,
 }
@@ -236,7 +242,7 @@ impl Hold {
     /// whenever the evictor waited fifty milliseconds for some reader the
     /// merges beside it had read the store into the cache.
     pub(crate) fn rest(&self) {
-        self.rests.fetch_add(1, Ordering::Relaxed);
+        self.rested();
         if self.pager.crowded() {
             self.at.store(0, Ordering::SeqCst);
             self.pager.breathe();
@@ -256,7 +262,7 @@ impl Hold {
     /// `db::Reader::unlent`. What the holder was lent before it is asked
     /// for again after, which `took_idle` is for.
     pub(crate) fn idle<T>(&self, wait: impl FnOnce() -> T) -> T {
-        self.rests.fetch_add(1, Ordering::Relaxed);
+        self.rested();
         self.at.store(0, Ordering::SeqCst);
         debug_pinned(false);
         let r = wait();
@@ -264,6 +270,21 @@ impl Hold {
         debug_pinned(true);
         self.idled.set(true);
         r
+    }
+
+    fn rested(&self) {
+        self.rests.fetch_add(1, Ordering::Relaxed);
+        self.streamed.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether a rest is worth making now, whatever the holder has counted:
+    /// a pass of the evictor waits on this hold, having moved the era past
+    /// it, or the holder's streams have written `STREAM_REST` bytes since
+    /// it last rested. A count of keys alone bounds neither where the
+    /// values are wide.
+    pub(crate) fn wanted(&self) -> bool {
+        self.at.load(Ordering::Relaxed) < self.pager.era.load(Ordering::Relaxed)
+            || self.streamed.load(Ordering::Relaxed) >= STREAM_REST
     }
 
     /// Whether the hold has idled since this was last asked, for a walk
@@ -289,7 +310,14 @@ impl Hold {
         cached: Option<Arc<Paged>>,
         label: &str,
     ) -> Result<Arc<Stream>> {
-        Stream::new(&self.pager, back, cached, self.rests.clone(), label)
+        Stream::new(
+            &self.pager,
+            back,
+            cached,
+            self.rests.clone(),
+            self.streamed.clone(),
+            label,
+        )
     }
 }
 
@@ -587,6 +615,12 @@ impl NoPager {
     pub(crate) fn hold(&self) -> Hold {
         match *self {}
     }
+    pub(crate) fn enter(&self) {
+        match *self {}
+    }
+    pub(crate) fn leave(&self) {
+        match *self {}
+    }
     #[cfg(feature = "cipher")]
     pub(crate) fn stop(&self) {
         match *self {}
@@ -653,6 +687,19 @@ pub(crate) struct Pager {
     woken: Condvar,
     stop: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The system's refusal to make the evictor's thread, until the store
+    /// that would have it asks (`started`).
+    refused: Mutex<Option<Error>>,
+    /// Who reads through the cache: the open store, and each handle its
+    /// caller holds, which may outlive it. The evictor is stopped by the
+    /// last to go (`leave`).
+    users: AtomicUsize,
+    /// The forks in this process's line when the cache was made
+    /// (`forked::forks_now`).
+    forks: u64,
+    /// The process the evictor runs in: a child it forked has a copy of the
+    /// cache and no such thread (`leave`).
+    pid: u32,
     /// The evictor's thread id, from its first look; 0 before it, and off
     /// Linux.
     tid: AtomicI64,
@@ -736,20 +783,33 @@ impl Pager {
             woken: Condvar::new(),
             stop: AtomicBool::new(false),
             thread: Mutex::new(None),
+            refused: Mutex::new(None),
+            users: AtomicUsize::new(1),
+            pid: std::process::id(),
+            forks: super::forked::forks_now(),
             tid: AtomicI64::new(0),
             counts: Counts::default(),
         });
         p.set_budget(limit);
         let weak = Arc::downgrade(&p);
-        let t = std::thread::Builder::new()
-            .name("supdb-pager".into())
-            .spawn(move || Pager::run(weak));
-        // A thread the system will not make is a cache that gives nothing
-        // back, which is the store held in memory: said where it is asked.
-        if let Ok(t) = t {
-            *lock(&p.thread) = Some(t);
+        let builder = std::thread::Builder::new().name("supdb-pager".into());
+        #[cfg(test)]
+        let builder = match REFUSE_EVICTOR.take() {
+            true => builder.stack_size(usize::MAX / 4),
+            false => builder,
+        };
+        match builder.spawn(move || Pager::run(weak)) {
+            Ok(t) => *lock(&p.thread) = Some(t),
+            Err(e) => *lock(&p.refused) = Some(e),
         }
         p
+    }
+
+    /// The error the system refused the evictor's thread with, if it did: a
+    /// cache that gives nothing back is the store held in memory, which no
+    /// store is opened over.
+    pub(crate) fn started(&self) -> Result<()> {
+        lock(&self.refused).take().map_or(Ok(()), Err)
     }
 
     /// The budget and the two lines past it. A fixed budget's lines are
@@ -881,6 +941,7 @@ impl Pager {
             at,
             idled: Cell::new(false),
             rests: Arc::new(AtomicU64::new(0)),
+            streamed: Arc::new(AtomicU64::new(0)),
             _thread: std::marker::PhantomData,
         };
         h.pin();
@@ -1000,13 +1061,60 @@ impl Pager {
         self.era.load(Ordering::SeqCst)
     }
 
+    /// A test's: the era moved, as a pass that has marked its units and now
+    /// waits for the holds moves it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pass_marks(&self) {
+        era_moved::<true>(&self.era);
+    }
+
+    /// A test's: whether the evictor has been stopped and joined.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn ended(&self) -> bool {
+        self.stopped() && lock(&self.thread).is_none()
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn freed_era(&self) -> u64 {
         self.freed_era.load(Ordering::Relaxed)
     }
 
-    /// The evictor stopped and joined: for the store's close. What the
-    /// cache holds stays lent until its files go.
+    /// One more reader through the cache: a caller's handle, made from the
+    /// store or from another handle, so while one user stands.
+    pub(crate) fn enter(&self) {
+        self.users.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether anyone reads through the cache.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn used(&self) -> bool {
+        self.users.load(Ordering::Acquire) > 0
+    }
+
+    /// The store closed, or a caller's handle dropped: where it is the last
+    /// to read through the cache, the evictor is stopped and joined. A
+    /// handle that outlives its store reads within the budget as it did.
+    /// A handle calls it with its share of the store still held, so that the
+    /// evictor, which takes one for a moment (`PagerGrace`), is not the last
+    /// to let go of it. The store's own call comes after its share has gone
+    /// (`vault::Held`), and the evictor may be the last then: it lets go
+    /// before it is joined here. In a child the process forked there is no
+    /// evictor to stop, and its locks are as the fork found them.
+    pub(crate) fn leave(&self) {
+        if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if self.pid != std::process::id() {
+                if let Ok(mut t) = self.thread.try_lock() {
+                    std::mem::forget(t.take());
+                }
+                return;
+            }
+            self.stop();
+            self.set_grace(None);
+        }
+    }
+
+    /// The evictor stopped and joined. What the cache holds stays lent until
+    /// its files go.
     #[cfg(feature = "cipher")]
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -1027,11 +1135,22 @@ impl Pager {
         self.poisoned.store(true, Ordering::SeqCst);
     }
 
-    /// The failure a read met, if one has.
+    /// Whether this process is a child forked from the one the cache is of.
+    /// The two share the memory files the plaintext is in and nothing that
+    /// says what lies there: a chunk one of them gave back or filled, the
+    /// other still held to be as it was, and a child's fill of a unit the
+    /// parent had since given to nothing wrote over what the parent read.
+    #[inline(always)]
+    fn is_forked(&self) -> bool {
+        self.forks != super::forked::forks_now()
+    }
+
+    /// The failure a read met, if one has, and the refusal of every read in
+    /// a child the process forked (`is_forked`).
     #[cfg(feature = "cipher")]
     #[inline]
     pub(crate) fn check(&self) -> Result<()> {
-        if !self.poisoned.load(Ordering::Relaxed) {
+        if !self.poisoned.load(Ordering::Relaxed) && !self.is_forked() {
             return Ok(());
         }
         self.failed()
@@ -1040,6 +1159,14 @@ impl Pager {
     #[cfg(feature = "cipher")]
     #[cold]
     fn failed(&self) -> Result<()> {
+        if self.is_forked() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "refused: this store is under a cipher and was opened by the process this one \
+                 was forked from: a child reads it by an open of its own, once its parent has \
+                 closed it",
+            ));
+        }
         let what = lock(&self.poison).clone().unwrap_or_default();
         Err(Error::new(
             ErrorKind::InvalidData,
@@ -1130,7 +1257,7 @@ impl Pager {
     /// to be so no longer, or for a breath.
     #[cfg(feature = "cipher")]
     pub(crate) fn breathe_swamped(&self) {
-        if !self.swamped() {
+        if !self.swamped() || self.stopped() {
             return;
         }
         Counts::bump(&self.counts.breaths);
@@ -1160,7 +1287,7 @@ impl Pager {
     /// wait ends as well where `leave` says so, looked at between naps.
     #[cfg(feature = "cipher")]
     pub(crate) fn breathe_unless(&self, leave: impl Fn() -> bool) {
-        if !self.crowded() {
+        if !self.crowded() || self.stopped() {
             return;
         }
         Counts::bump(&self.counts.breaths);
@@ -1169,6 +1296,12 @@ impl Pager {
             self.nudge();
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+
+    /// Whether the evictor is gone, or going: a store left as a crash
+    /// leaves it (`vault::crash`). Nobody waits for it to give back.
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
     }
 
     // -- the evictor ---------------------------------------------------
@@ -1241,6 +1374,21 @@ impl Pager {
         }
         self.give(&marked);
         true
+    }
+
+    /// `p` among the files whose units a pass takes. The files gone since
+    /// leave the list where it would grow, so that it holds at most twice
+    /// the most that stood at once, in a store that never comes to its
+    /// budget as in one that is always past it.
+    #[cfg(feature = "cipher")]
+    fn list(&self, p: &Arc<Paged>) {
+        let mut files = lock(&self.files);
+        if files.len() == files.capacity() {
+            files.retain(|w| w.strong_count() > 0);
+            let live = files.len();
+            files.reserve_exact(live.max(16));
+        }
+        files.push(Arc::downgrade(p));
     }
 
     /// The units a drop asked to be given back (`Paged::forget`), whatever
@@ -1411,16 +1559,17 @@ pub(crate) struct Back {
 impl Back {
     /// The envelope at `path`, under `aead`, bound to `context`
     /// (`crypt::encrypt_for`): its header checked as an open of an envelope
-    /// checks it, and nothing decrypted.
+    /// checks it, and its first chunk decrypted, whose tag covers the
+    /// header.
     #[cfg(feature = "cipher")]
     pub(crate) fn open(path: &std::path::Path, aead: SecretAead, context: &[u8]) -> Result<Back> {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
-        let file = File::open(path)?;
+        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
-        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })?;
         Back::over(map, path, 0, None, aead, context)
     }
 
@@ -1577,6 +1726,14 @@ pub(crate) struct Paged {
     /// held.
     #[cfg(test)]
     pause: AtomicU8,
+    /// As `pause`, on a reader between its claim of an empty chunk and its
+    /// look at the unit.
+    #[cfg(test)]
+    pause_claim: AtomicU8,
+    /// As `pause`, on the evictor between a unit's pages going and its
+    /// chunks being said empty (`free`).
+    #[cfg(test)]
+    pause_sweep: AtomicU8,
     /// The memory file this is the one view of (`VIEWED`).
     #[cfg(debug_assertions)]
     viewed: Option<u64>,
@@ -1679,7 +1836,10 @@ pub(crate) fn memfile() -> Result<File> {
     // owned by nothing else.
     let fd = unsafe { libc::memfd_create(c"supdb".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
-        return Err(Error::last_os_error());
+        return Err(super::vault::wanted(
+            Error::last_os_error(),
+            "memory files (memfd_create) for what it holds decrypted",
+        ));
     }
     // SAFETY: a descriptor just made and owned here.
     Ok(unsafe { File::from_raw_fd(fd) })
@@ -1740,6 +1900,10 @@ impl Paged {
             given: AtomicU64::new(0),
             #[cfg(test)]
             pause: AtomicU8::new(0),
+            #[cfg(test)]
+            pause_claim: AtomicU8::new(0),
+            #[cfg(test)]
+            pause_sweep: AtomicU8::new(0),
             #[cfg(debug_assertions)]
             viewed,
         });
@@ -1748,7 +1912,7 @@ impl Paged {
             pager.unbacked.fetch_add(len, Ordering::Relaxed);
             pager.add(len);
         }
-        lock(&pager.files).push(Arc::downgrade(&p));
+        pager.list(&p);
         Ok(p)
     }
 
@@ -1812,6 +1976,12 @@ impl Paged {
             #[cfg(debug_assertions)]
             None,
         )?;
+        if p.mapped != 0 {
+            // Nothing is in it yet: pages the mapping came with, a locked
+            // one's, go now, since no chunk's going would take them.
+            // SAFETY: the whole of the mapping just made, lent to nobody.
+            unsafe { give_back(p.base, p.mapped) };
+        }
         trace_back(label, &back);
         let _ = p.back.set(back);
         Ok(p)
@@ -2041,26 +2211,29 @@ impl Paged {
                     {
                         continue;
                     }
+                    let claim = Claim(state);
+                    #[cfg(test)]
+                    stand_there(&self.pause_claim);
                     // A fill must not land in pages on their way out: the
                     // unit is taken back first, or waited for -- with the
                     // chunk put back before the wait, since the evictor
                     // waits in turn for no chunk of the unit to be `BUSY`
                     // before it lets the pages go.
                     if !self.rescue(unit) {
-                        state.store(EMPTY, Ordering::SeqCst);
+                        drop(claim);
                         self.gone(unit);
                         continue;
                     }
                     match self.fill(c) {
                         Ok(()) => {
                             self.present.fetch_add(1, Ordering::Relaxed);
-                            state.store(COLD, Ordering::SeqCst);
+                            claim.filled();
                             Counts::bump(&self.pager.counts.fills);
                             self.pager.add(self.chunk_len(c) as u64);
                             return true;
                         }
                         Err(e) => {
-                            state.store(EMPTY, Ordering::SeqCst);
+                            drop(claim);
                             if !self.regenerable {
                                 self.pager.poison(&e.to_string());
                             }
@@ -2078,15 +2251,7 @@ impl Paged {
     /// says its chunk is lent, until the test lets it go.
     #[cfg(test)]
     fn pause_after_rescue(&self) {
-        if self
-            .pause
-            .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            while self.pause.load(Ordering::SeqCst) == 2 {
-                std::thread::yield_now();
-            }
-        }
+        stand_there(&self.pause);
     }
 
     /// The unit lent from: true where it is `LIVE`, having been so or
@@ -2163,8 +2328,10 @@ impl Paged {
         }
         let lo = u * self.unit_chunks;
         let hi = (lo + self.unit_chunks).min(self.state.len());
-        // A reader that moved a chunk to `BUSY` and then found the unit
-        // going puts it back and waits; nothing fills here.
+        // The fills begun before the unit was going, waited out. A reader
+        // that moves a chunk to `BUSY` from here on finds the unit going,
+        // puts the chunk back and waits, or finds it lent from again and
+        // fills: the claim is its own, and `taken_back` leaves it.
         for s in &self.state[lo..hi] {
             while s.load(Ordering::SeqCst) == BUSY {
                 std::thread::yield_now();
@@ -2185,10 +2352,12 @@ impl Paged {
                 unsafe { libc::mprotect(self.base.add(a).cast(), b - a, libc::PROT_NONE) };
             }
         }
+        #[cfg(test)]
+        stand_there(&self.pause_sweep);
         let mut bytes = 0u64;
         let mut chunks = 0usize;
         for (i, s) in self.state[lo..hi].iter().enumerate() {
-            let was = s.swap(EMPTY, Ordering::SeqCst);
+            let was = taken_back(s);
             // Dying, as the mark left it: a chunk lent in a unit given
             // back is one a reader after the mark was reading.
             debug_assert!(
@@ -2245,7 +2414,7 @@ impl Paged {
             for s in &self.state[lo..hi] {
                 match s.load(Ordering::Relaxed) {
                     HOT => {
-                        let _ = s.compare_exchange(HOT, COLD, Ordering::SeqCst, Ordering::SeqCst);
+                        unread(s);
                         present = true;
                     }
                     COLD => present = true,
@@ -2278,6 +2447,28 @@ impl Paged {
             }
         }
         bytes
+    }
+}
+
+/// A chunk this thread moved to `BUSY` to fill: empty again unless the fill
+/// ends well, one ended by a panic of the caller's cipher included, which
+/// every later reader of the chunk and the evictor would wait on for ever.
+#[cfg(feature = "cipher")]
+struct Claim<'a>(&'a AtomicU8);
+
+#[cfg(feature = "cipher")]
+impl Claim<'_> {
+    /// The chunk's plaintext is in its place.
+    fn filled(self) {
+        self.0.store(COLD, Ordering::SeqCst);
+        std::mem::forget(self);
+    }
+}
+
+#[cfg(feature = "cipher")]
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.store(EMPTY, Ordering::SeqCst);
     }
 }
 
@@ -2346,6 +2537,9 @@ impl Paging for Paged {
             "{}: read with nothing pinned: the evictor would not wait for this thread",
             self.label
         );
+        if self.pager.is_forked() {
+            return false;
+        }
         // A chunk's length is a constant, so the divide is a multiply the
         // compiler writes. The loads are sequentially consistent, against
         // the pin before them and the evictor's mark: a chunk seen `HOT`
@@ -2381,7 +2575,7 @@ impl Paging for Paged {
 
     #[inline]
     fn piece_from(&self, off: u64) -> usize {
-        if off >= self.len {
+        if off >= self.len || self.pager.is_forked() {
             return 0;
         }
         let c = (off / CHUNK as u64) as usize;
@@ -2643,6 +2837,8 @@ pub(crate) struct Stream {
     mapped: usize,
     /// The holder's rests (`Hold::rests`).
     rests: Arc<AtomicU64>,
+    /// The holder's count of what its streams wrote (`Hold::streamed`).
+    streamed: Arc<AtomicU64>,
     ring: std::cell::UnsafeCell<Ring>,
     label: String,
     #[cfg(debug_assertions)]
@@ -2742,6 +2938,12 @@ const STREAM_RUNS: usize = 8;
 #[cfg(feature = "cipher")]
 const STREAM_BUF: usize = 64 << 10;
 
+/// What a holder's streams write before it is asked to rest
+/// (`Hold::wanted`): two stretches of it are what their buffers hold, and
+/// the widest record beside.
+#[cfg(feature = "cipher")]
+const STREAM_REST: u64 = 4 << 20;
+
 #[cfg(feature = "cipher")]
 impl Stream {
     #[cfg(feature = "cipher")]
@@ -2750,6 +2952,7 @@ impl Stream {
         back: Back,
         cached: Option<Arc<Paged>>,
         rests: Arc<AtomicU64>,
+        streamed: Arc<AtomicU64>,
         label: &str,
     ) -> Result<Arc<Stream>> {
         let len = back.plain_len();
@@ -2792,6 +2995,7 @@ impl Stream {
                 newest: 0,
             }),
             rests,
+            streamed,
             label: label.to_string(),
             #[cfg(debug_assertions)]
             owner: this_thread(),
@@ -2846,6 +3050,8 @@ impl Stream {
                     == s.at.wrapping_add(s.used).cast_const()
                     && s.used + (b + 1 - r.end) as usize * CHUNK <= s.cap
             });
+        let new = (b + 1 - if grows { r.end } else { a }) * CHUNK as u64;
+        self.streamed.fetch_add(new, Ordering::Relaxed);
         let (from, dst) = if grows {
             (r.end, ring.take((b + 1 - r.end) as usize * CHUNK))
         } else {
@@ -3214,7 +3420,11 @@ const fn pager_traced() -> bool {
     false
 }
 
-/// The pages at `at` and their store given back.
+/// The pages at `at` and their store given back. Locked pages the kernel
+/// refuses to take (`EINVAL`), as every page of a process under
+/// `mlockall(MCL_FUTURE)` is: they are unlocked for it and locked again as
+/// each comes back, so that the caller's lock holds for what is there and
+/// the budget holds too.
 ///
 /// # Safety
 /// `at..at + len` is whole pages of a shared, writable mapping of a memory
@@ -3224,7 +3434,11 @@ unsafe fn give_back(at: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     // SAFETY: the caller's.
     unsafe {
-        libc::madvise(at.cast(), len, libc::MADV_REMOVE);
+        if libc::madvise(at.cast(), len, libc::MADV_REMOVE) != 0 {
+            libc::munlock(at.cast(), len);
+            libc::madvise(at.cast(), len, libc::MADV_REMOVE);
+            libc::mlock2(at.cast(), len, libc::MLOCK_ONFAULT as _);
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (at, len);
@@ -3337,8 +3551,19 @@ pub(crate) mod secret {
         crate::bytes::os_page_size().max(4096)
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// A test's: this thread's next piece is refused, as a mapping for
+        /// it is where the process has no more to make.
+        pub(crate) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// A piece for `layout`, zeroed.
     fn alloc(layout: Layout) -> Result<NonNull<u8>> {
+        #[cfg(test)]
+        if REFUSED.take() {
+            return Err(Error::from_raw_os_error(libc::ENOMEM));
+        }
         let Some(c) = class(layout) else {
             let len = layout.size().div_ceil(page()) * page();
             return Ok(NonNull::new(map(len)?).expect("a mapping is not at null"));
@@ -3870,8 +4095,9 @@ fn held_past<const FENCED: bool>(at: &AtomicU64, era: u64) -> bool {
 
 /// A dying chunk lent again by the reader that took its unit back
 /// (`Paged::slow`): the chunk said lent, then the unit read again, and
-/// where the evictor has marked it since, the chunk put back to dying.
-/// Against the evictor's mark (`evicting`, then `dying`), the
+/// where the evictor has marked it since, the chunk put back to dying,
+/// out of either state it may be lent in: a drop asked for between the two
+/// leaves it `COLD` (`Paged::drop_units`). Against the evictor's mark (`evicting`, then `dying`), the
 /// store-buffering shape: either the reader reads the unit marked, or the
 /// mark reads the chunk lent and marks it dying again.
 #[cfg(feature = "cipher")]
@@ -3879,8 +4105,19 @@ fn held_past<const FENCED: bool>(at: &AtomicU64, era: u64) -> bool {
 fn lend_rescued<const FENCED: bool>(state: &AtomicU8, unit: &AtomicU8) {
     let o = pair_order::<FENCED>();
     if state.compare_exchange(DYING, HOT, o, o).is_ok() && unit.load(o) != LIVE {
-        let _ = state.compare_exchange(HOT, DYING, o, o);
+        while let was @ (HOT | COLD) = state.load(o) {
+            if state.compare_exchange(was, DYING, o, o).is_ok() {
+                break;
+            }
+        }
     }
+}
+
+/// A chunk marked unread, by a drop asked for (`Paged::drop_units`).
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn unread(state: &AtomicU8) {
+    let _ = state.compare_exchange(HOT, COLD, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// The evictor's mark of a unit (`Paged::mark`): true where it was `LIVE`
@@ -3910,6 +4147,46 @@ fn dying<const FENCED: bool>(s: &AtomicU8) -> bool {
                     return true;
                 }
             }
+        }
+    }
+}
+
+/// A chunk of a unit whose pages have gone (`Paged::free`) said to be
+/// empty, where the mark left it present: what it was. One a reader has
+/// claimed (`BUSY`) stays claimed. The reader puts it back itself where it
+/// finds the unit going, and fills it where it finds the unit lent from
+/// again; taken from it here, a second reader's claim stood beside its
+/// own, and one of the two wrote ciphertext over what the other had lent.
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn taken_back(s: &AtomicU8) -> u8 {
+    let mut was = s.load(Ordering::SeqCst);
+    while !matches!(was, EMPTY | BUSY) {
+        match s.compare_exchange(was, EMPTY, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(now) => was = now,
+        }
+    }
+    was
+}
+
+#[cfg(all(test, feature = "cipher"))]
+thread_local! {
+    /// A test's: the next cache this thread makes asks for an evictor whose
+    /// stack no system has the room for.
+    pub(crate) static REFUSE_EVICTOR: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A test's: the thread that comes here while `seam` is asked for (1)
+/// stands here (2) until the test lets it go (0).
+#[cfg(all(test, feature = "cipher"))]
+fn stand_there(seam: &AtomicU8) {
+    if seam
+        .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        while seam.load(Ordering::SeqCst) == 2 {
+            std::thread::yield_now();
         }
     }
 }
@@ -3992,6 +4269,7 @@ mod loom_models {
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 mod tests {
     use super::*;
+    use crate::bytes::wait_for;
     use crate::crypt::{EncryptOptions, NONCE};
     use std::io::Write;
 
@@ -4152,6 +4430,183 @@ mod tests {
         );
         assert_eq!(pager.counts().fills, 0, "and not as the cache's fills");
         assert!(pager.check().is_ok());
+    }
+
+    /// A child the process forked is lent nothing of a file, by either way a
+    /// reader asks, a chunk that was there at the fork included, and its
+    /// parent is lent it as before.
+    #[test]
+    fn a_forked_child_is_lent_nothing() {
+        use crate::bytes::Bytes;
+        let dir = scratch("forked");
+        let bytes = plain(4 * CHUNK, 6);
+        envelope(&dir.join("e"), &bytes, 2);
+        // As a store does before its cache is made.
+        super::super::forked::forks().unwrap();
+        let pager = Pager::new(u64::MAX);
+        let m = crate::bytes::MmapBytes::paged(sparse(&pager, &dir.join("e"), 2));
+        let _in = pager.hold();
+        assert!(m.slice_at(0, 1).is_some() && m.piece_at(0).is_some());
+        // SAFETY: the child asks of its copies and leaves by `_exit`.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let lent = u8::from(m.slice_at(0, 1).is_some())
+                | u8::from(m.slice_at(CHUNK as u64, 1).is_some())
+                | u8::from(m.piece_at(0).is_some()) << 1
+                | u8::from(pager.check().is_ok()) << 2;
+            // SAFETY: as above.
+            unsafe { libc::_exit(i32::from(lent)) };
+        }
+        assert!(child > 0, "no child");
+        let mut status = 0;
+        // SAFETY: a wait for the child just made.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0, "lent, by the bits of its status");
+        assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
+        assert!(pager.check().is_ok());
+    }
+
+    /// A hold is asked to rest by a pass that waits on it, and by what its
+    /// streams have written since it last rested, whatever its holder has
+    /// counted; and a rest answers both.
+    #[test]
+    fn a_hold_is_asked_to_rest_by_a_pass_and_by_what_its_streams_wrote() {
+        use crate::bytes::Bytes;
+        let dir = scratch("wanted");
+        let bytes = plain(STREAM_REST as usize + 4 * CHUNK, 6);
+        envelope(&dir.join("e"), &bytes, 2);
+        let pager = Pager::new(u64::MAX);
+        let hold = pager.hold();
+        assert!(!hold.wanted());
+        pager.pass_marks();
+        assert!(hold.wanted(), "a pass waits on it");
+        hold.rest();
+        assert!(!hold.wanted());
+        let m = stream_of(&hold, &dir.join("e"), 2);
+        for c in 0..STREAM_REST / CHUNK as u64 {
+            assert_eq!(hold.streamed.load(Ordering::Relaxed), c * CHUNK as u64);
+            assert!(!hold.wanted(), "asked at chunk {c}");
+            m.slice_at(c * CHUNK as u64, CHUNK).unwrap();
+        }
+        // Lent again from where it lies, which writes nothing.
+        let last = STREAM_REST / CHUNK as u64 * CHUNK as u64;
+        m.slice_at(last - CHUNK as u64, CHUNK).unwrap();
+        assert!(!hold.wanted());
+        m.slice_at(last, CHUNK).unwrap();
+        assert!(hold.wanted(), "a stretch's bytes written");
+        hold.rest();
+        assert!(!hold.wanted());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files gone leave the list a pass walks though no pass comes, and
+    /// those that stand stay in it.
+    #[test]
+    fn the_files_gone_leave_a_list_no_pass_walks() {
+        let dir = scratch("listed");
+        envelope(&dir.join("e"), &plain(3 * CHUNK, 9), 27);
+        let pager = Pager::new(1 << 40);
+        let kept: Vec<_> = (0..40)
+            .map(|_| sparse(&pager, &dir.join("e"), 27))
+            .collect();
+        for _ in 0..500 {
+            drop(sparse(&pager, &dir.join("e"), 27));
+        }
+        let list = lock(&pager.files);
+        assert!(list.len() <= 2 * (kept.len() + 1), "{} kept", list.len());
+        assert_eq!(
+            list.iter().filter(|w| w.strong_count() > 0).count(),
+            kept.len()
+        );
+        drop(list);
+        assert_eq!(pager.counts().passes, 0, "the premise");
+    }
+
+    /// Whether the kernel has `vm_flag` on the mapping that holds `at`.
+    fn has_flag(at: *const u8, vm_flag: &str) -> bool {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for l in smaps.lines() {
+            if let Some((a, b)) = l
+                .split_once(' ')
+                .and_then(|(r, _)| r.split_once('-'))
+                .and_then(|(a, b)| {
+                    Some((
+                        usize::from_str_radix(a, 16).ok()?,
+                        usize::from_str_radix(b, 16).ok()?,
+                    ))
+                })
+            {
+                inside = (a..b).contains(&(at as usize));
+            } else if let Some(flags) = l.strip_prefix("VmFlags:") {
+                if inside {
+                    return flags.split_whitespace().any(|f| f == vm_flag);
+                }
+            }
+        }
+        panic!("no mapping holds {at:?}");
+    }
+
+    const LOCKED: &str = "SUPDB_TEST_LOCKED";
+
+    /// The body of the test below, in a process of its own, since what it
+    /// asks for is every mapping's the process makes after it: a view of a
+    /// file takes no memory for being made, a unit given back is memory
+    /// given back, and the caller's lock stands on what is there.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn the_child_reads_through_a_cache_of_locked_pages() {
+        if std::env::var_os(LOCKED).is_none() {
+            return;
+        }
+        let dir = scratch("locked");
+        let bytes = plain(3 * unit_chunks() * CHUNK, 9);
+        envelope(&dir.join("e"), &bytes, 27);
+        let pager = Pager::new(1 << 40);
+        let resident = |p: &Paged| crate::db::blocks::resident_of(p.base, p.mapped);
+        // SAFETY: a setting of the process's own.
+        let rc = unsafe { libc::mlockall(libc::MCL_FUTURE) };
+        assert_eq!(rc, 0, "{}", Error::last_os_error());
+        let p = sparse(&pager, &dir.join("e"), 27);
+        assert!(has_flag(p.base, "lo"), "the premise: its pages are locked");
+        assert_eq!(resident(&p), 0, "made with its pages");
+        let h = pager.hold();
+        for c in 0..p.state.len() {
+            assert!(p.ensure((c * CHUNK) as u64, 1));
+        }
+        assert_eq!(resident(&p), p.mapped);
+        h.rest();
+        assert!(p.mark(1) > 0);
+        assert!(p.free(1) > 0);
+        let unit = unit_chunks() * CHUNK;
+        assert_eq!(resident(&p), p.mapped - unit, "the unit's stayed");
+        assert!(has_flag(p.base.wrapping_add(unit), "lo"));
+        assert_eq!(
+            read(&p, unit as u64, 100).as_deref(),
+            Some(&bytes[unit..unit + 100])
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Under `mlockall(MCL_FUTURE)` the cache gives back memory as it does
+    /// without it.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_process_that_locks_its_memory_gets_the_caches_back() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "db::pager::tests::the_child_reads_through_a_cache_of_locked_pages",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(LOCKED, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "the child ran no test: {said}");
     }
 
     /// What a stream lends stands until its holder rests or idles, however
@@ -5341,6 +5796,150 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A reader's claim of an empty chunk stands through the end of a pass
+    /// that gives the chunk's unit back. The claim comes before the look at
+    /// the unit, so a reader may claim while the pages go and look once the
+    /// unit is lent from again. The pass ends in between, by hand: the
+    /// chunk is claimed still, so a second reader of it waits for the first
+    /// one's fill, and the chunk is decrypted once and counted once.
+    #[test]
+    fn a_claim_made_while_a_unit_goes_stands_when_it_has_gone() {
+        let dir = scratch("claim");
+        let bytes = plain(4 * 1024 * 1024, 9);
+        envelope(&dir.join("e"), &bytes, 23);
+        // The marks are the test's, as above.
+        let pager = Pager::new(1 << 40);
+        let p = sparse(&pager, &dir.join("e"), 23);
+        let h = pager.hold();
+        assert!(p.ensure(0, 100));
+        assert_eq!(p.state[1].load(Ordering::SeqCst), EMPTY);
+        wait_for("the unit marked", || p.mark(0) > 0);
+        let fills = pager.counts().fills;
+        p.pause_sweep.store(1, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let evictor = scope.spawn(|| p.free(0));
+            wait_for("the pages gone", || {
+                p.pause_sweep.load(Ordering::SeqCst) == 2
+            });
+            assert_eq!(p.unit[0].load(Ordering::SeqCst), FREEING);
+            p.pause_claim.store(1, Ordering::SeqCst);
+            let read_one = || {
+                let _h = pager.hold();
+                read(&p, CHUNK as u64, 100)
+            };
+            let first = scope.spawn(read_one);
+            wait_for("the reader's claim", || {
+                p.pause_claim.load(Ordering::SeqCst) == 2
+            });
+            assert_eq!(p.state[1].load(Ordering::SeqCst), BUSY);
+            p.pause_sweep.store(0, Ordering::SeqCst);
+            let given = evictor.join().unwrap();
+            let (unit, claimed) = (
+                p.unit[0].load(Ordering::SeqCst),
+                p.state[1].load(Ordering::SeqCst),
+            );
+            let second = scope.spawn(read_one);
+            // Let go before anything is asserted, so that a failure ends.
+            p.pause_claim.store(0, Ordering::SeqCst);
+            let (first, second) = (first.join().unwrap(), second.join().unwrap());
+            assert_eq!(given, CHUNK as u64, "the one chunk that was present");
+            assert_eq!(unit, LIVE);
+            assert_eq!(claimed, BUSY, "the pass took a reader's claim from it");
+            assert_eq!(first.as_deref(), Some(&bytes[CHUNK..CHUNK + 100]));
+            assert_eq!(second, first);
+        });
+        assert_eq!(pager.counts().fills, fills + 1, "one chunk, one fill");
+        assert_eq!(p.present_chunks(), 1);
+        assert_eq!(pager.held(), CHUNK as u64);
+        drop(h);
+        drop(p);
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nobody waits for an evictor that is gone: past both lines of a cache
+    /// whose evictor was stopped, a read and the store's own work go on at
+    /// once.
+    #[test]
+    fn a_cache_with_no_evictor_is_not_waited_for() {
+        let dir = scratch("nobody");
+        let bytes = plain(16 * 1024 * 1024, 5);
+        envelope(&dir.join("e"), &bytes, 33);
+        let pager = Pager::new(0);
+        let p = sparse(&pager, &dir.join("e"), 33);
+        pager.stop();
+        let _h = pager.hold();
+        for c in 0..p.state.len() {
+            assert!(p.ensure((c * CHUNK) as u64, 1));
+        }
+        assert!(pager.swamped() && pager.crowded(), "the premise");
+        pager.breathe_swamped();
+        pager.breathe();
+        assert_eq!(pager.counts().breaths, 0);
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Toy`, panicking at a decryption while it is told to.
+    struct Trips(Toy, Arc<AtomicBool>);
+
+    impl Aead for Trips {
+        fn encrypt(&self, nonce: &[u8; NONCE], aad: &[u8], buf: &mut [u8]) -> [u8; TAG] {
+            self.0.encrypt(nonce, aad, buf)
+        }
+        fn decrypt(
+            &self,
+            nonce: &[u8; NONCE],
+            aad: &[u8],
+            buf: &mut [u8],
+            tag: &[u8; TAG],
+        ) -> bool {
+            let ok = self.0.decrypt(nonce, aad, buf, tag);
+            assert!(!self.1.load(Ordering::SeqCst), "a caller's cipher trips");
+            ok
+        }
+    }
+
+    /// A caller's cipher that panics leaves its chunk to the next reader:
+    /// the panic is its caller's, the chunk is empty and counted nowhere,
+    /// the next reader fills it, and the evictor, which waits for a chunk
+    /// being filled, has none to wait for.
+    #[test]
+    fn a_cipher_that_panics_leaves_its_chunk_to_the_next_reader() {
+        let dir = scratch("trips");
+        let bytes = plain(4 * 1024 * 1024, 9);
+        envelope(&dir.join("e"), &bytes, 27);
+        // The marks are the test's, as above.
+        let pager = Pager::new(1 << 40);
+        let trip = Arc::new(AtomicBool::new(false));
+        let aead = secret_aead(|| Trips(Toy(27), trip.clone())).unwrap();
+        let back = Back::open(&dir.join("e"), aead, b"").unwrap();
+        let p = Paged::sparse(&pager, back, "a file").unwrap();
+        let h = pager.hold();
+        assert!(p.ensure(0, 100));
+        trip.store(true, Ordering::SeqCst);
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.ensure(CHUNK as u64, 100)));
+        trip.store(false, Ordering::SeqCst);
+        assert!(panicked.is_err(), "the premise: the cipher panicked");
+        // Asserted before anything reads the chunk or marks its unit, either
+        // of which would wait for ever for a chunk left `BUSY`.
+        assert_eq!(p.state[1].load(Ordering::SeqCst), EMPTY);
+        assert_eq!((p.present_chunks(), pager.held()), (1, CHUNK as u64));
+        assert!(pager.check().is_ok(), "a panic is no damage");
+        assert_eq!(
+            read(&p, CHUNK as u64, 100).as_deref(),
+            Some(&bytes[CHUNK..CHUNK + 100])
+        );
+        assert_eq!(pager.held(), 2 * CHUNK as u64);
+        wait_for("the unit marked", || p.mark(0) > 0);
+        assert_eq!(p.free(0), 2 * CHUNK as u64);
+        drop(h);
+        drop(p);
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Threads reading at random under a budget a tenth of the file, each
     /// holding for a read: every read is the plaintext, whatever the
     /// evictor did between. Each waits first where the cache is far past
@@ -5643,49 +6242,24 @@ mod tests {
     mod pairs {
         use super::super::{
             around_then_back, back_then_around, clear_told, dying, era_moved, evicting, held_past,
-            lend_rescued, stand_at, tell, Flag, DYING, EVICTING, HOT, LIVE,
+            lend_rescued, stand_at, tell, unread, Flag, COLD, DYING, EVICTING, HOT, LIVE,
         };
+        use crate::litmus;
         use std::sync::atomic::{
             AtomicBool, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release},
         };
         use std::sync::{Arc, OnceLock};
 
-        /// `at` waited for until it reads `v`: spun, then yielded.
+        /// `at` waited for until it reads `v`.
         fn wait(at: &AtomicU64, v: u64) {
-            let mut spins = 0u32;
-            while at.load(Acquire) != v {
-                if spins < 256 {
-                    spins += 1;
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::yield_now();
-                }
-            }
+            litmus::until(|| at.load(Acquire) == v);
         }
 
         fn delay(n: u64) {
             for k in 0..n {
                 std::hint::black_box(k);
             }
-        }
-
-        /// These tests' spinning one at a time, as the engine's litmus
-        /// tests are (`db::spin_alone`, which the wall keeps this module
-        /// from naming): two at once on a box of four cores leave a round's
-        /// threads descheduled a quantum at a time.
-        fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
-            static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            ALONE.lock().unwrap_or_else(|p| p.into_inner())
-        }
-
-        /// A litmus's rounds and misses on the process's standard error,
-        /// past the test harness's capture, as the engine's are
-        /// (`db::litmus_line`, which the wall keeps this module from
-        /// naming): read from the hosted logs.
-        fn litmus_line(line: &str) {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr().lock(), "litmus {line}");
         }
 
         /// A round's delay for a side: 0 to 15 turns, from the round and
@@ -5815,30 +6389,30 @@ mod tests {
 
         #[test]
         fn a_fills_telling_and_the_evictors_look_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = telling::<true>(2_000_000);
-            litmus_line(&format!("cache telling: 2000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = telling::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache telling: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a telling and a look that missed each other");
         }
 
         /// Without the fence the processors show the pair's outcome: the
         /// evictor's clear is a release store and its look a relaxed load,
-        /// which x86-64 and aarch64 both let pass the store. Rounds of a
-        /// million until one shows it, twenty at most. Under qemu-user,
-        /// which orders the guest's accesses its own way, the outcome is
-        /// not asked for (`supdb_emulated`).
+        /// which x86-64 and aarch64 both let pass the store. Rounds until
+        /// some show it, twenty million at most (`litmus::missed_of`). Under
+        /// qemu-user, which orders the guest's accesses its own way, and under
+        /// the cover group's instrumentation the outcome is not asked for
+        /// (`supdb_emulated`, `supdb_cover`).
         #[test]
         fn a_fills_telling_and_a_look_without_the_fence_can_miss_each_other() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += telling::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!(
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(20_000_000, telling::<false>);
+            litmus::line(&format!(
                 "cache telling bare: {ran} rounds, {missed} missed"
             ));
-            #[cfg(not(supdb_emulated))]
+            #[cfg(not(any(supdb_emulated, supdb_cover)))]
             assert!(missed > 0, "the processors never showed the pair's outcome");
         }
 
@@ -5852,9 +6426,12 @@ mod tests {
         /// advice_reads_the_other`, `scripts/loom.sh`'s red input `set`).
         #[test]
         fn an_envelopes_set_and_an_advice_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = advice::<true>(1_000_000);
-            litmus_line(&format!("cache advice: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = advice::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache advice: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a set and an advice that missed each other");
         }
 
@@ -5928,8 +6505,10 @@ mod tests {
         }
 
         /// The rounds of `n` that left a chunk lent in a unit the evictor
-        /// marked: `lend_rescued` against `evicting` and `dying`, the chunk
-        /// dying and its unit taken back at each round's start.
+        /// marked: `lend_rescued` against `evicting` and `dying` and then a
+        /// drop's `unread`, the chunk dying and its unit taken back at each
+        /// round's start. Marked unread it is lent all the same: the next
+        /// reader takes it on its own state's word (`Paged::slow`).
         fn rescues<const FENCED: bool>(n: u64) -> u64 {
             let w = Arc::new((AtomicU8::new(DYING), AtomicU8::new(LIVE)));
             let (ws, wa, wb, wj) = (w.clone(), w.clone(), w.clone(), w.clone());
@@ -5943,44 +6522,52 @@ mod tests {
                     lend_rescued::<FENCED>(&wa.0, &wa.1);
                     0
                 },
-                move |_| u64::from(evicting::<FENCED>(&wb.1) && dying::<FENCED>(&wb.0)),
-                move |_, _, _| wj.0.load(Acquire) == HOT && wj.1.load(Acquire) == EVICTING,
+                move |_| {
+                    let marked = evicting::<FENCED>(&wb.1) && dying::<FENCED>(&wb.0);
+                    unread(&wb.0);
+                    u64::from(marked)
+                },
+                move |_, _, _| {
+                    matches!(wj.0.load(Acquire), HOT | COLD) && wj.1.load(Acquire) == EVICTING
+                },
             )
         }
 
         #[test]
         fn a_holds_stand_and_the_evictors_move_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = eras::<true>(1_000_000);
-            litmus_line(&format!("cache era: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = eras::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache era: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a hold stood at an era the evictor moved past");
         }
 
         /// Relaxed, the hold's store of its era is a plain store, which its
-        /// read of the era again may pass on x86-64 and aarch64 both, so
-        /// the processors show the evictor reading the hold empty while the
-        /// hold stands at the era before the move. Rounds of a million until
-        /// one shows it, twenty at most; under qemu-user and the cover
-        /// group's instrumentation the outcome is not asked for
+        /// read of the era again may pass on x86-64 and aarch64 both, so the
+        /// processors show the evictor reading the hold empty while the hold
+        /// stands at the era before the move. Rounds until some show it,
+        /// twenty million at most (`litmus::missed_of`); under qemu-user and
+        /// the cover group's instrumentation the outcome is not asked for
         /// (`supdb_emulated`, `supdb_cover`).
         #[test]
         fn a_holds_stand_and_the_evictors_move_relaxed_can_miss_each_other() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += eras::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!("cache era bare: {ran} rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(20_000_000, eras::<false>);
+            litmus::line(&format!("cache era bare: {ran} rounds, {missed} missed"));
             #[cfg(not(any(supdb_emulated, supdb_cover)))]
             assert!(missed > 0, "the processors never showed the pair's outcome");
         }
 
         #[test]
         fn a_rescue_and_a_mark_never_leave_a_chunk_lent_in_a_marked_unit() {
-            let _alone = spin_alone();
-            let missed = rescues::<true>(1_000_000);
-            litmus_line(&format!("cache rescue: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = rescues::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache rescue: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a chunk left lent in a unit the evictor marked");
         }
 
@@ -5989,18 +6576,22 @@ mod tests {
         /// cannot show, and nothing is asked there. On aarch64 a relaxed
         /// compare-and-swap is followed by no barrier, and the load after it
         /// passes its store: hosted ARM Linux showed 729,864 rounds of a
-        /// million. Rounds of a million until one shows it, twenty at most;
-        /// under qemu-user and the cover group's instrumentation the outcome
-        /// is not asked for (`supdb_emulated`, `supdb_cover`).
+        /// million. Rounds until some show it, twenty million at most, and on
+        /// x86-64 `litmus::ROUNDS` (`litmus::missed_of`); under qemu-user and the cover group's
+        /// instrumentation the outcome is not asked for (`supdb_emulated`,
+        /// `supdb_cover`).
         #[test]
         fn a_rescue_and_a_mark_relaxed_can_leave_a_chunk_lent_in_a_marked_unit() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += rescues::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!(
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(
+                if cfg!(target_arch = "x86_64") {
+                    litmus::ROUNDS
+                } else {
+                    20_000_000
+                },
+                rescues::<false>,
+            );
+            litmus::line(&format!(
                 "cache rescue bare: {ran} rounds, {missed} missed{}",
                 if cfg!(target_arch = "x86_64") {
                     " (x86-64 cannot show it: its read-modify-writes are full barriers)"
