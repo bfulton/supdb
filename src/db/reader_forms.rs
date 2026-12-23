@@ -1673,6 +1673,7 @@ impl Reader {
             walks: 0,
             rent_keys: 0,
             heavy: false,
+            short: false,
         }));
         // A mark is every reader's to build at any position, so its own
         // position is no reader's business.
@@ -3193,21 +3194,73 @@ impl Reader {
     }
 
     /// The block cache's budget: the one given (`scan_cache_bytes`), or
-    /// the store's own (`scan_cache_auto`), zero for none. A caller's
-    /// handle has of it what the other callers' handles leave
-    /// (`others_bytes`), and never nothing, which would read as no budget:
-    /// the block in hand stands whatever is left (`shed`).
+    /// the store's own (`scan_cache_auto`), zero for none; and of it, for a
+    /// caller's handle, its share (`share_of`).
     pub(super) fn cache_budget(&self) -> usize {
-        let budget = if self.opts.scan_cache_bytes > 0 {
-            self.opts.scan_cache_bytes
-        } else {
-            self.shared.auto_cache_bytes.max(self.fs().auto_grown.get())
-        };
+        let budget = self.whole_budget();
         if self.counted && budget > 0 {
-            budget.saturating_sub(self.others_bytes()).max(1)
+            self.share_of(budget)
         } else {
             budget
         }
+    }
+
+    fn whole_budget(&self) -> usize {
+        if self.opts.scan_cache_bytes > 0 {
+            self.opts.scan_cache_bytes
+        } else {
+            self.shared.auto_cache_bytes.max(self.fs().auto_grown.get())
+        }
+    }
+
+    /// A caller's handle's share of `budget`: what the other callers'
+    /// handles leave of it, or an even part of it where they leave less,
+    /// so that a handle that scans has room beside ones that filled the
+    /// cache and scan no more. Those keep what they built until they build
+    /// again, or drop, so the handles hold past the budget then: never past
+    /// twice it, since the even part is given out of the second only, and a
+    /// handle that comes to nothing of either merges (`no_room`). Without
+    /// that bound, handles that filled one after another each held its part
+    /// of the count at its time, whose sum has no bound. Never nothing,
+    /// which would read as no budget: the block in hand stands whatever is
+    /// left (`shed`).
+    #[cold]
+    #[inline(never)]
+    fn share_of(&self, budget: usize) -> usize {
+        let others = self.others_bytes();
+        let even = budget
+            / self
+                .shared
+                .table_handles
+                .load(AtomicOrdering::Relaxed)
+                .max(1);
+        let second = budget.saturating_mul(2).saturating_sub(others);
+        budget.saturating_sub(others).max(even.min(second)).max(1)
+    }
+
+    /// Whether the other handles leave this one room for fewer than
+    /// `SHARE_BLOCKS` blocks of the cache's budget, by what a block of the
+    /// store's keys takes. Forms built into that are shed before a scan
+    /// comes back to them, so none are: a block with keys over it is walked
+    /// in its sources (`WideBlock::short`), as with the cache off. A budget
+    /// that small with no other handle in it is the caller's own choice,
+    /// and holds the block in hand.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn no_room(&self) -> bool {
+        let short = || {
+            let budget = self.whole_budget();
+            let share = self.share_of(budget);
+            share < budget && share < SHARE_BLOCKS * CACHE_BLOCK * self.state().mean_key_bytes
+        };
+        // The store's own budget grows first where the memory has the room.
+        if self.whole_budget() == 0 || !short() || self.grow_auto_budget() && !short() {
+            return false;
+        }
+        if !self.cache_binds() {
+            self.bind_cache();
+        }
+        true
     }
 
     /// What the other callers' handles hold in built blocks, bytes; none
@@ -3218,29 +3271,20 @@ impl Reader {
             return 0;
         }
         self.shared
-            .handles_bytes
-            .load(AtomicOrdering::Relaxed)
+            .handles_bytes()
             .saturating_sub(self.fs().cache_bytes.get())
     }
 
-    /// The bytes of this handle's built blocks, and with them the count of
-    /// every caller's handle's (`Shared::handles_bytes`): moved where a
-    /// form is built, grown or shed, never by a walk.
+    /// The bytes of this handle's built blocks, and with them what a
+    /// caller's handle's slot says of it to the others (`WriteCount`).
     #[inline(never)]
     pub(super) fn set_cache_bytes(&self, now: usize) {
-        let was = self.fs().cache_bytes.replace(now);
-        if self.counted && now != was {
-            self.move_handles_bytes(was, now);
+        self.fs().cache_bytes.set(now);
+        if let (true, Some(slot)) = (self.counted, self.slot) {
+            self.shared.write_counts[slot]
+                .2
+                .store(now, AtomicOrdering::Relaxed);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn move_handles_bytes(&self, was: usize, now: usize) {
-        // One add of the difference, which wraps where it is a loss.
-        self.shared
-            .handles_bytes
-            .fetch_add(now.wrapping_sub(was), AtomicOrdering::Relaxed);
     }
 
     /// The page cache's budget as the cache's room is reckoned from it: a
@@ -3274,7 +3318,7 @@ impl Reader {
         let mem = self.shared.table_pool.1.as_ref();
         let mem = mem.map_or(0, |t| t.load(AtomicOrdering::Relaxed));
         writers as u64
-            + self.shared.handles_bytes.load(AtomicOrdering::Relaxed) as u64
+            + self.shared.handles_bytes() as u64
             + self.shared.tables_bytes.load(AtomicOrdering::Relaxed)
             + mem as u64
     }

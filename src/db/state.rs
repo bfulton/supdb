@@ -262,6 +262,7 @@ pub(super) static NEWER_FORM: Cached = Cached::Wide(WideBlock {
     walks: 0,
     rent_keys: 0,
     heavy: false,
+    short: false,
 });
 
 /// A block form the writer keeps current at every commit,
@@ -345,6 +346,7 @@ impl State {
                         walks: 0,
                         rent_keys: 0,
                         heavy: false,
+                        short: false,
                     }))
                 } else {
                     form.clone()
@@ -434,15 +436,25 @@ pub(super) const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 /// sequentially consistent on both sides, so a write the handle makes
 /// after its release pins after the freeze closed the table, and reads it
 /// closed. Here and not in the slot, whose four lines are full.
+///
+/// And the bytes a caller's handle in the slot holds in built blocks
+/// (`Reader::set_cache_bytes`), which the others read where one of them
+/// decides to build or shed (`Reader::others_bytes`): kept by the one that
+/// builds, so that handles building side by side write no line in common.
 #[repr(align(128))]
 pub(super) struct WriteCount(
     pub(super) AtomicU64,
     pub(super) std::sync::atomic::AtomicBool,
+    pub(super) AtomicUsize,
 );
 
 impl WriteCount {
     pub(super) fn new() -> WriteCount {
-        WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false))
+        WriteCount(
+            AtomicU64::new(0),
+            std::sync::atomic::AtomicBool::new(false),
+            AtomicUsize::new(0),
+        )
     }
 }
 
@@ -950,6 +962,11 @@ pub(super) struct Shared {
     /// Each reader slot's count of the shared writes its handles asked,
     /// by the slot's index (`WriteCount`).
     pub(super) write_counts: Grown<WriteCount>,
+    /// One past the highest slot a caller's handle has claimed, which the
+    /// sum over the handles' blocks walks to (`Shared::handles_bytes`): a
+    /// claim takes the lowest slot free, so it is about as many as the most
+    /// handles the caller held at once.
+    pub(super) slots_claimed: AtomicUsize,
     /// The writes of the handles that have left `writer_slots`, added
     /// under its lock as each leaves, so that what `handle_writes` sums
     /// never goes down.
@@ -1263,10 +1280,6 @@ pub(super) struct Shared {
     /// (`TableCharge`), which a caller's handle claimed past the cache's
     /// budget does not add to (`Reader::tables_refused`).
     pub(super) tables_bytes: std::sync::Arc<AtomicU64>,
-    /// The bytes every caller's handle holds in built blocks
-    /// (`Reader::set_cache_bytes`), which each one's budget is less the
-    /// others' part of (`Reader::cache_budget`).
-    pub(super) handles_bytes: AtomicUsize,
     /// Caller's handles claimed with no block tables (`tables_refused`).
     pub(super) tables_refusals: AtomicU64,
     /// The times a handle's automatic budget bound.
@@ -2205,6 +2218,15 @@ impl Shared {
             }
             _ => id,
         }
+    }
+
+    /// The bytes the callers' handles hold in built blocks, summed over
+    /// their slots.
+    pub(super) fn handles_bytes(&self) -> usize {
+        let n = self.slots_claimed.load(AtomicOrdering::Relaxed);
+        (ENGINE_SLOTS..n)
+            .map(|s| self.write_counts[s].2.load(AtomicOrdering::Relaxed))
+            .sum()
     }
 
     /// The writes every handle has asked of a shared live table, those

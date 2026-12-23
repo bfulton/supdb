@@ -341,13 +341,19 @@ impl Reader {
                 } else {
                     0
                 };
+                let mut room = false;
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     w.walks = w.walks.saturating_add(1);
+                    room = w.short && w.walks.is_power_of_two() && !self.no_room();
                     recopy = w.covered && w.walks >= 2;
                     if hot_wide && self.wide_copy_pays(w, entries) {
                         recopy = true;
                         wide_copy = true;
                     }
+                }
+                if room {
+                    self.unlist(pi, b, table);
+                    self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
                 if recopy {
                     self.unlist(pi, b, table);
@@ -1050,6 +1056,15 @@ impl Reader {
     pub fn cache_page(&self) -> Option<u64> {
         let _e = self.entered();
         self.cache_page_budget()
+    }
+
+    /// A test's: `Db::build_kinds` of this handle's own builds.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn build_kinds(&self) -> ([u64; 4], u64, u64) {
+        let _e = self.entered();
+        let fs = self.fs();
+        (fs.built_kinds.get(), fs.recopies.get(), fs.sheds.get())
     }
 
     /// The store's own cache budget as resolved at open, zero for none.

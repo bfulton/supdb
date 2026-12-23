@@ -208,6 +208,9 @@ impl Reader {
         self.shared.write_counts.reach(slot);
         if counted {
             self.shared
+                .slots_claimed
+                .fetch_max(slot + 1, AtomicOrdering::Relaxed);
+            self.shared
                 .live_handles
                 .fetch_add(1, AtomicOrdering::Relaxed);
             self.publish_for_handle();

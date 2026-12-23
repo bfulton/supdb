@@ -437,6 +437,8 @@ fn a_cursors_page_is_bounded_by_its_bytes() {
             most = most.max(c.page_bytes());
         }
         assert_eq!(n, 200, "{at}");
+        // Nor walks more than that ahead, from the first page on.
+        assert!(c.walked() <= 200 + 16, "{at}: {} keys walked", c.walked());
         assert!(
             most > PAGE / 2 && most <= PAGE + PAGE / 8,
             "{at}: a page of {most} bytes"
@@ -497,6 +499,10 @@ fn a_cursors_page_ends_at_the_key_that_fills_it() {
     for i in 0..60_000u32 {
         db.append(format!("e{i:06}").as_bytes(), b"s");
     }
+    // The store's last page is full before the walk is at its end.
+    for i in 0..20u32 {
+        db.append(format!("f{i:06}").as_bytes(), &big);
+    }
     db.commit().unwrap();
     for at in ["the live table", "a segment"] {
         let want = scan_all(&db, b"", usize::MAX);
@@ -539,8 +545,8 @@ fn a_cursors_page_ends_at_the_key_that_fills_it() {
             }
             // The first page is asked for the most keys one takes, by the
             // small ones' mean, and those after it for about what they hold.
-            let again = c.walked() - limit.min(60_065);
-            assert!(again <= 1024 + 64, "{at}: {again} keys walked twice");
+            let again = c.walked() - limit.min(60_085);
+            assert!(again <= 1024 + 128, "{at}: {again} keys walked twice");
         }
         db.flush().unwrap();
         db.settle().unwrap();
@@ -20496,10 +20502,10 @@ fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
 /// (`Options::scan_cache_bytes`): eight of them, claimed before any scans,
 /// so that none is refused its tables, and each scanning a store whose every
 /// block a write overlays, twice round. What the first hold leaves the last
-/// is a block, and a handle dropped gives its part back to the others.
+/// is an even part, and a handle dropped gives its part back to the others.
 #[test]
 fn the_handles_hold_the_caches_budget_together() {
-    const BUDGET: usize = 1 << 20;
+    const BUDGET: usize = 1 << 19;
     let mut db = Db::create(
         &scratch("handles-budget"),
         Options {
@@ -20534,11 +20540,18 @@ fn the_handles_hold_the_caches_budget_together() {
             largest = largest.max(handles[i].block_cache_largest());
             let held: usize = handles.iter().map(|h| h.block_cache_bytes()).sum();
             assert!(
-                held <= BUDGET + 8 * largest,
+                held <= 2 * BUDGET + 8 * largest,
                 "round {round}, handle {i}: {held} bytes held of {BUDGET}, a block {largest}"
             );
         }
     }
+    // The first filled the cache before the others came, and gave their
+    // parts back as it built again.
+    let held: usize = handles.iter().map(|h| h.block_cache_bytes()).sum();
+    assert!(
+        held <= BUDGET + 8 * largest,
+        "{held} bytes held of {BUDGET} once each has built beside the others"
+    );
     let last = handles.pop().unwrap();
     assert!(
         last.block_cache_bytes() <= BUDGET / 4,
@@ -20550,6 +20563,128 @@ fn the_handles_hold_the_caches_budget_together() {
     assert!(
         held > BUDGET / 2 && held <= BUDGET + largest,
         "alone, it has the budget: {held}"
+    );
+}
+
+/// A store of `keys` keys in partitions with a write over every block, for
+/// the tests of what the callers' handles hold of the block cache.
+fn overlaid(name: &str, keys: usize, budget: usize, cache: bool) -> Db {
+    let mut db = Db::create(
+        &scratch(name),
+        Options {
+            scan_cache_bytes: budget,
+            scan_block_cache: cache,
+            scan_cache_ahead: false,
+            upkeep: supdb::Upkeep::Inline,
+            seal_bytes: 64 << 20,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    for i in 0..keys {
+        db.append(format!("key-{i:06}").as_bytes(), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for i in (0..keys).step_by(10) {
+        db.append(format!("key-{i:06}").as_bytes(), &[b'w'; 100]);
+    }
+    db.commit().unwrap();
+    db
+}
+
+/// The forms a handle has built that copy a block's bytes, and the blocks
+/// its budget shed.
+fn copied(r: &Reader) -> (u64, u64) {
+    let ([copy, sparse, _, _], recopies, sheds) = r.build_kinds();
+    (copy + sparse + recopies, sheds)
+}
+
+/// A pool: two handles that filled the block cache and sit idle leave the
+/// two that scan an even part of the budget each, where a set of blocks that
+/// fits is built once and read from there on, and no more is held than
+/// twice the budget.
+#[test]
+fn a_handle_beside_idle_ones_has_an_even_part_of_the_cache() {
+    const BUDGET: usize = 1 << 19;
+    let db = overlaid("pool-even", 40_000, BUDGET, true);
+    let handles: Vec<_> = (0..4).map(|_| db.reader().unwrap()).collect();
+    for h in &handles[..2] {
+        h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    }
+    let idle: Vec<_> = handles[..2].iter().map(|h| h.block_cache_bytes()).collect();
+    assert!(
+        idle[0] > BUDGET - BUDGET / 8,
+        "the first filled it: {idle:?}"
+    );
+    assert!(idle[1] > BUDGET / 8, "and the second its part: {idle:?}");
+    for round in 0..4 {
+        for h in &handles[2..] {
+            let was = copied(h);
+            // Eight blocks, each with six keys written over it.
+            h.scan(b"key-020000", 512, kv(&mut |_, _| {})).unwrap();
+            let now = copied(h);
+            assert_eq!(now.1, 0, "round {round}: nothing shed");
+            if round == 0 {
+                assert!(now.0 >= 8, "the blocks are built: {now:?}");
+            } else {
+                assert_eq!(now.0, was.0, "round {round}: nothing is built again");
+            }
+        }
+    }
+    let held: usize = handles.iter().map(|h| h.block_cache_bytes()).sum();
+    assert!(held <= 2 * BUDGET, "{held} bytes held of {BUDGET}");
+}
+
+/// Handles claimed one after another, each filling its part before the next
+/// comes and idle from then on, hold twice the budget between them at the
+/// most, a block in hand each aside. What is left to the last is under a few
+/// blocks: it copies none, sheds none, and answers as a store with the cache
+/// off does; and builds again once the others are gone.
+#[test]
+fn a_handle_with_no_room_in_the_cache_copies_no_block() {
+    const BUDGET: usize = 1 << 19;
+    let db = overlaid("pool-full", 40_000, BUDGET, true);
+    let off = overlaid("pool-off", 40_000, BUDGET, false);
+    let mut idle = Vec::new();
+    let (mut held, mut largest) = (0, 0);
+    for i in 0..6 {
+        let h = db.reader().unwrap();
+        h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        held += h.block_cache_bytes();
+        largest = largest.max(h.block_cache_largest());
+        idle.push(h);
+        assert!(
+            held <= 2 * BUDGET + (i + 1) * largest,
+            "{held} bytes held of {BUDGET} by {} handles",
+            i + 1
+        );
+    }
+    assert!(held > BUDGET + BUDGET / 2, "the premise: {held} bytes idle");
+    let last = db.reader().unwrap();
+    assert_eq!(db.tables_held().1, 0, "every handle keeps tables");
+    for from in [&b""[..], b"key-020000", b"key-020000", b"key-020007"] {
+        assert!(
+            scan_all(&last, from, 5000) == scan_all(&off, from, 5000),
+            "a scan from {from:?}"
+        );
+    }
+    assert_eq!(
+        copied(&last).0,
+        0,
+        "no block is copied: {:?}",
+        copied(&last)
+    );
+    drop(idle);
+    for _ in 0..8 {
+        last.scan(b"key-020000", 512, kv(&mut |_, _| {})).unwrap();
+    }
+    let (built, _) = copied(&last);
+    assert!((8..=9).contains(&built), "alone, it builds them: {built}");
+    assert!(
+        scan_all(&last, b"", usize::MAX) == scan_all(&off, b"", usize::MAX),
+        "and answers by them"
     );
 }
 

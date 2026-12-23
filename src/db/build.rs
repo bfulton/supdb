@@ -223,6 +223,7 @@ impl<'s> BuildCtx<'s> {
             walks: 0,
             rent_keys: 0,
             heavy,
+            short: false,
         })
     }
     /// Whether the runs the overlay's keys hold in the level-0 pieces are
@@ -1449,6 +1450,13 @@ impl<'s> BuildCtx<'s> {
         // keys, a tenth of what the pass paid over the sealed walk.
         if over == 0 && floor == 0 && table.added.get(b).is_none_or(|l| l.is_empty()) {
             return Ok(Cached::Clean);
+        }
+        if self.rd.counted && self.rd.no_room() {
+            let mut wide = self.wide_form(table, b, false, true);
+            if let Cached::Wide(w) = &mut wide {
+                w.short = true;
+            }
+            return Ok(wide);
         }
         if (floor > WIDE && !self.wide_copy) || covered {
             return Ok(self.wide_form(table, b, floor <= WIDE, false));
