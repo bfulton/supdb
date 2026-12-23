@@ -41,19 +41,26 @@ pub const FIRST: [&str; 2] = ["supdb-v0", "supdb-v0held"];
 /// length, which the series does not take.
 pub const FIRST_RUNS: &str = "runs/first-version";
 
-/// The default with one of the choices it makes at run time held fixed,
-/// each an arm of the roster: how large its cache is, whether it advises
-/// the kernel, whether readers share snapshots, whether it keeps the page
-/// form, and whether a commit files its frames. What the default picked is
-/// read against the best of them (`siblings`).
-pub const SIBLINGS: [&str; 7] = [
-    "supdb-cache256",
-    "supdb-cache256tofit",
-    "supdb-noadvice",
-    "supdb-nocache",
-    "supdb-nosnap",
-    "supdb-nozpages",
-    "supdb-settle",
+/// The default with one of its choices held fixed: the arm, what it fixes,
+/// and whether that is a layout, which copy of the records a read goes
+/// through. The best fixed layout is of those alone (`best_fixed`). The
+/// others fix what is done beside a layout, and are counted apart.
+pub const FIXED: [(&str, &str, bool); 7] = [
+    ("supdb-nozpages", "no compressed copy of the records", true),
+    ("supdb-nocache", "no block cache", true),
+    ("supdb-cache256", "a block cache of 256 MB", true),
+    (
+        "supdb-cache256tofit",
+        "a block cache of 256 MB, or what fits the memory limit",
+        true,
+    ),
+    (
+        "supdb-noadvice",
+        "no advice to the kernel on its readahead",
+        false,
+    ),
+    ("supdb-nosnap", "a scan snapshot a handle", false),
+    ("supdb-settle", "writes filed at the commit", false),
 ];
 
 /// The encrypted roster's pairs (`bench run --arms enc`; ARMS.md, "The
@@ -452,24 +459,28 @@ pub fn between(class: &str, row: &Row, own: &str, others: &[&str]) -> Vec<Cell> 
     })
 }
 
-/// The row's durable times, `arm`'s against the best by median of the
-/// siblings it is not (`SIBLINGS`), one cell each. The best is chosen by
-/// the samples it is then read by, so noise leans against `arm`, and by
-/// more the more siblings a row holds: `render_siblings` prints each
-/// sibling read the same way beside the default. An amplification is no
-/// cell here, being what the design spends for a time.
-pub fn siblings(class: &str, row: &Row, arm: &str) -> Vec<Cell> {
-    each_cell(class, row, arm, |quantity, at| {
-        if AMPLIFICATIONS.contains(&base(quantity)) || read_amplification(quantity).is_some() {
+/// Whether a quantity is a time, a rate or a latency, and not an
+/// amplification, which is what the design spends for one.
+pub(crate) fn is_time(quantity: &str) -> bool {
+    !AMPLIFICATIONS.contains(&base(quantity)) && read_amplification(quantity).is_none()
+}
+
+/// The row's durable times, the default's against the best by median of the
+/// layouts held fixed (`FIXED`), one cell each. The best is chosen by the
+/// samples it is then read by, one for each cell and after the fact, which
+/// no fixed layout is: a stricter bar than any one of them.
+pub fn best_fixed(class: &str, row: &Row) -> Vec<Cell> {
+    each_cell(class, row, OWN[0], |quantity, at| {
+        if !is_time(quantity) {
             return None;
         }
-        let mine = at(arm)?;
+        let mine = at(OWN[0])?;
         let up = up(quantity);
         let median = |r: Reps| Samples::new(r.samples.to_vec()).median();
-        let (best, reps) = SIBLINGS
+        let (best, reps) = FIXED
             .iter()
-            .filter(|s| **s != arm)
-            .filter_map(|s| Some((*s, at(s)?)))
+            .filter(|f| f.2)
+            .filter_map(|f| Some((f.0, at(f.0)?)))
             .filter(|(_, r)| median(*r) > 0.0)
             .max_by(|a, b| {
                 let (a, b) = (median(a.1), median(b.1));
@@ -522,67 +533,86 @@ fn each_cell(
     cells
 }
 
-/// How far a choice stood from the best it could have made: the cells, the
-/// ones within five percent of the best by the medians, and the ones lost
-/// to it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Picks {
+/// What the default takes over what the best took, over `best_fixed`'s
+/// cells: the time of an operation, so over one is behind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Regret {
     pub cells: usize,
-    pub near: usize,
-    pub lost: usize,
+    pub median: f64,
+    /// The 90th percentile: a tenth of the cells are further behind.
+    pub p90: f64,
 }
 
-/// The count of `siblings`' cells.
-pub fn picks(cells: &[Cell]) -> Picks {
-    Picks {
+/// The regret of `best_fixed`'s cells, none where there is no cell.
+pub fn regret(cells: &[Cell]) -> Option<Regret> {
+    let over = Samples::new(cells.iter().map(|c| 1.0 / c.standing.factor).collect());
+    (!cells.is_empty()).then(|| Regret {
         cells: cells.len(),
-        near: cells
-            .iter()
-            .filter(|c| c.standing.factor * AHEAD >= 1.0)
-            .count(),
-        lost: cells
-            .iter()
-            .filter(|c| c.standing.verdict == Verdict::Lost)
-            .count(),
-    }
+        median: over.median(),
+        p90: over.quantile(0.9),
+    })
 }
 
-/// How many of the default's cells `render_siblings` lists, the furthest
-/// behind first.
-const WORST: usize = 10;
+/// A cell lost by more than a tenth on the rounds' mean, which
+/// `render_fixed` lists.
+fn far_behind(c: &Cell) -> bool {
+    c.standing.verdict == Verdict::Lost && c.standing.mean.unwrap_or(c.standing.factor) * 1.1 < 1.0
+}
 
-/// What the default picked against the best of its fixed siblings, over
-/// `rows`, as `bench cells --siblings` prints it: the default's count
-/// (`picks`), each sibling's read the same way, which is what the choosing
-/// of a best after the fact costs an arm, and the default's ten cells
-/// furthest behind.
-pub fn render_siblings(rows: &[(String, Row)]) -> String {
+/// The default against each arm that fixes one of its choices, over `rows`,
+/// as `bench cells --fixed` prints it: the times and the amplifications by
+/// the rule every cell is read by, then the regret against the best fixed
+/// layout, and with `list` every time lost to a fixed arm by more than a
+/// tenth, a class at a time, the furthest behind first.
+pub fn render_fixed(rows: &[(String, Row)], list: bool) -> String {
     let mut s = String::new();
-    let of = |arm: &str| -> Vec<Cell> {
+    let against = |arm: &str| -> Vec<Cell> {
         rows.iter()
-            .flat_map(|(class, r)| siblings(class, r, arm))
+            .flat_map(|(class, r)| between(class, r, OWN[0], &[arm]))
             .collect()
     };
-    for arm in [OWN[0]].iter().chain(&SIBLINGS) {
-        let p = picks(&of(arm));
-        if p.cells == 0 {
-            continue;
+    for layout in [true, false] {
+        for (arm, fixes, _) in FIXED.iter().filter(|f| f.2 == layout) {
+            let (times, spent): (Vec<Cell>, Vec<Cell>) =
+                against(arm).into_iter().partition(|c| is_time(&c.quantity));
+            if times.is_empty() && spent.is_empty() {
+                continue;
+            }
+            let kind = if layout { "" } else { "not a layout, " };
+            let _ = writeln!(s, "  {arm} ({kind}{fixes})");
+            let _ = writeln!(s, "    times: {}", tally(&times));
+            let _ = writeln!(s, "    amplifications: {}", tally(&spent));
         }
+    }
+    let best: Vec<Cell> = rows
+        .iter()
+        .flat_map(|(class, r)| best_fixed(class, r))
+        .collect();
+    if let Some(r) = regret(&best) {
         let _ = writeln!(
             s,
-            "  {arm:<20} within 5% of the best of the others in {} of {} cells, {}%, and lost \
-             to it in {}, {}%",
-            p.near,
-            p.cells,
-            percent(p.near, p.cells),
-            p.lost,
-            percent(p.lost, p.cells)
+            "  against the best fixed layout of each cell, chosen after the fact, over {} times: \
+             {:.2}x its time at the median, {:.2}x at the 90th percentile",
+            r.cells, r.median, r.p90
         );
     }
-    let mut own = of(OWN[0]);
-    own.sort_by(|a, b| a.standing.factor.total_cmp(&b.standing.factor));
-    for c in own.iter().take(WORST) {
-        s.push_str(&line(c));
+    if !list {
+        return s;
+    }
+    for (class, r) in rows {
+        let mut lost: Vec<Cell> = FIXED
+            .iter()
+            .flat_map(|f| between(class, r, OWN[0], &[f.0]))
+            .filter(|c| is_time(&c.quantity) && far_behind(c))
+            .collect();
+        lost.sort_by(|a, b| a.standing.mean.partial_cmp(&b.standing.mean).unwrap());
+        let _ = writeln!(
+            s,
+            "  {class} {}: {} times lost to a fixed arm by more than a tenth",
+            r.utc,
+            lost.len()
+        );
+        lost.iter().for_each(|c| s.push_str(&line(c)));
     }
     s
 }
@@ -1285,100 +1315,81 @@ mod tests {
         assert_eq!(kept(&[0.02; 3], &[0.01; 3]).verdict, Verdict::Lost);
     }
 
-    /// The default is read against the best of its fixed siblings in each
-    /// durable time, the best by the direction the quantity is good, and an
-    /// amplification, another guarantee and an arm that is no sibling are
-    /// in no such cell. A sibling is read against the others and never
-    /// itself.
+    /// The default against the arms that fix a choice of its: each by the
+    /// suite's rule, the times apart from the amplifications, and the best
+    /// layout of each cell by the regret, in the direction its quantity has.
+    /// An arm that fixes no layout is in no best, however fast.
     #[test]
-    fn the_default_is_read_against_the_best_of_its_fixed_siblings() {
-        let mut ms: Vec<M> = vec![
-            ("supdb", Durable, "read", "reads_per_s", 10_000, &[96.0; 3]),
-            (
-                "supdb-nocache",
+    fn the_default_is_read_against_its_fixed_arms_and_the_best_layout_of_them() {
+        let mut ms: Vec<M> = Vec::new();
+        for (arm, rate, tail, bytes) in [
+            ("supdb", &[96.0; 3], &[4.0; 3], &[2.0; 3]),
+            ("supdb-nocache", &[100.0; 3], &[8.0; 3], &[2.0; 3]),
+            ("supdb-nozpages", &[50.0; 3], &[1.0; 3], &[1.0; 3]),
+            ("supdb-settle", &[900.0; 3], &[0.1; 3], &[2.0; 3]),
+            ("lmdb", &[900.0; 3], &[0.1; 3], &[1.0; 3]),
+        ] {
+            ms.push((arm, Durable, "read", "reads_per_s", 10_000, rate));
+            ms.push((arm, Durable, "read", "p50_us", 10_000, tail));
+            ms.push((
+                arm,
                 Durable,
-                "read",
-                "reads_per_s",
-                10_000,
-                &[100.0; 3],
-            ),
-            (
-                "supdb-nosnap",
-                Durable,
-                "read",
-                "reads_per_s",
-                10_000,
-                &[50.0; 3],
-            ),
-            ("lmdb", Durable, "read", "reads_per_s", 10_000, &[900.0; 3]),
-            ("supdb", Durable, "read", "p50_us", 10_000, &[4.0; 3]),
-            (
-                "supdb-nocache",
-                Durable,
-                "read",
-                "p50_us",
-                10_000,
-                &[8.0; 3],
-            ),
-            ("supdb-nosnap", Durable, "read", "p50_us", 10_000, &[1.0; 3]),
-        ];
-        for arm in ["supdb", "supdb-nocache"] {
-            for q in [
+                "load",
                 "bytes_on_disk_per_byte",
-                "read_bytes_per_op",
-                "bg_read_bytes_per_op",
-            ] {
-                ms.push((arm, Durable, "load", q, 10_000, &[9.0; 3]));
-            }
+                10_000,
+                bytes,
+            ));
         }
         let r = row("20260101T000000Z", &ms);
-        let said = |arm: &str| -> Vec<String> {
-            siblings("c", &r, arm)
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{} {} {:.2} {}",
-                        c.quantity,
-                        c.comparator,
-                        c.standing.factor,
-                        c.standing.verdict.word()
-                    )
-                })
-                .collect()
-        };
+        let best = best_fixed("c", &r);
+        let said: Vec<(&str, &str, f64)> = best
+            .iter()
+            .map(|c| (&*c.quantity, &*c.comparator, c.standing.factor))
+            .collect();
         assert_eq!(
-            said("supdb"),
+            said,
             [
-                "p50_us supdb-nosnap 0.25 lost",
-                "reads_per_s supdb-nocache 0.96 level"
+                ("p50_us", "supdb-nozpages", 0.25),
+                ("reads_per_s", "supdb-nocache", 0.96)
             ]
         );
-        assert_eq!(
-            said("supdb-nocache"),
-            [
-                "p50_us supdb-nosnap 0.12 lost",
-                "reads_per_s supdb-nosnap 2.00 won"
-            ]
-        );
-        assert_eq!(
-            picks(&siblings("c", &r, "supdb")),
-            Picks {
-                cells: 2,
-                near: 1,
-                lost: 1
-            }
-        );
-        let text = render_siblings(&[("c".into(), r)]);
-        assert!(
-            text.starts_with(
-                "  supdb                within 5% of the best of the others in 1 of 2 cells, \
-                 50%, and lost to it in 1, 50%\n"
+        let g = regret(&best).unwrap();
+        let (fast, slow) = (1.0 / 0.96, 4.0);
+        assert_eq!(g.cells, 2);
+        assert!((g.median - (fast + slow) / 2.0).abs() < 1e-9, "{g:?}");
+        assert!((g.p90 - (fast + 0.9 * (slow - fast))).abs() < 1e-9, "{g:?}");
+        assert_eq!(regret(&[]), None);
+
+        let rows = [("c".to_string(), r)];
+        let text = render_fixed(&rows, true);
+        let none = "mixed win 0, level";
+        for want in [
+            format!(
+                "  supdb-nozpages (no compressed copy of the records)\n    \
+                 times: won 1, {none} 0, mixed loss 0, lost 1, unpaired 0, of 2 cells\n    \
+                 amplifications: won 0, {none} 0, mixed loss 0, lost 1, unpaired 0, of 1 cells\n"
             ),
-            "{text}"
+            format!(
+                "  supdb-nocache (no block cache)\n    \
+                 times: won 1, {none} 1, mixed loss 0, lost 0, unpaired 0, of 2 cells\n"
+            ),
+            "  supdb-settle (not a layout, writes filed at the commit)\n".to_string(),
+            "over 2 times: 2.52x its time at the median, 3.70x at the 90th percentile\n"
+                .to_string(),
+            "  c 20260101T000000Z: 3 times lost to a fixed arm by more than a tenth\n".to_string(),
+        ] {
+            assert!(text.contains(&want), "{want}\n{text}");
+        }
+        // The list is the times alone, the furthest behind first.
+        let list = text.split("more than a tenth\n").nth(1).unwrap();
+        assert_eq!(list.lines().count(), 3, "{list}");
+        assert!(!list.contains("bytes_on_disk"), "{list}");
+        assert!(list.lines().next().unwrap().contains("p50_us"), "{list}");
+        assert!(
+            list.lines().last().unwrap().contains("supdb-nozpages"),
+            "{list}"
         );
-        // The furthest behind is listed first.
-        let at = |q: &str| text.find(q).expect("the cell is listed");
-        assert!(at("read p50_us at") < at("read reads_per_s at"), "{text}");
+        assert!(!render_fixed(&rows, false).contains("more than a tenth"));
     }
 
     /// The encrypted roster's pairs are read by the one rule and the one

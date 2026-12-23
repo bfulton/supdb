@@ -71,7 +71,16 @@ Each layout and path below ships in some engine, where the application picks it.
 - **Read layout:** a hash index over uncompressed records while the store fits in memory, records compressed into pages when it does not, or a plain array of values when keys are consecutive numbers. The last two are extra copies of the same records. RocksDB ships the first two as its PlainTable and block-based formats, and [Berkeley DB](https://docs.oracle.com/database/bdb181/html/gsg/JAVA/accessmethods.html) the third as Recno, each picked by the application.
 - **Write path:** through the write-ahead log, or appended straight to a data file when keys arrive above the greatest key. LMDB appends this way only when the caller says the keys are in order.
 
-The suite also runs Supdb with one of its choices fixed at a time. Of 514 rates and latencies of the durable store, the default is within 5% of the best fixed choice in 143, or 28%, and loses 114 to it, or 22%.
+The suite also runs Supdb with one layout choice held fixed. These are the rates and latencies the default wins, holds level or on mixed rounds, and loses against each:
+
+| Held fixed | Won | Level or mixed | Lost |
+|---|---|---|---|
+| No compressed copy of the records | 90 | 380 | 43 |
+| No block cache | 79 | 355 | 79 |
+| A block cache of 256 MB | 27 | 306 | 11 |
+| A block cache of 256 MB, or what fits the memory limit | 35 | 96 | 37 |
+
+Against the best of these for each of 514 cells, chosen after the fact, the default takes 1.09x the time at the median and 1.48x at the 90th percentile.
 
 ## How it climbs
 

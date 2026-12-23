@@ -609,26 +609,46 @@ fn opening(by: &BTreeMap<&'static str, BTreeMap<Verdict, usize>>) -> Result<Stri
     ))
 }
 
-/// How the layouts the default picks stand against its own fixed ones
-/// (`cells::siblings`).
+/// How the default stands against itself with a layout held fixed: each by
+/// the rule every cell is read by, a mixed win or loss counted level, and
+/// the best of them after the fact by its regret (`cells::best_fixed`).
 fn selection(rows: &[Row]) -> Result<String, String> {
-    let of: Vec<Cell> = rows
-        .iter()
-        .flat_map(|r| cells::siblings(&r.class(), r, OWN[0]))
-        .collect();
-    let p = cells::picks(&of);
-    if p.cells == 0 {
-        return Err("the rows hold no fixed sibling of the default".into());
+    let mut each = Vec::new();
+    for (arm, fixes, _) in cells::FIXED.iter().filter(|f| f.2) {
+        let of: Vec<Cell> = rows
+            .iter()
+            .flat_map(|r| cells::between(&r.class(), r, OWN[0], &[arm]))
+            .filter(|c| cells::is_time(&c.quantity) && c.standing.verdict != Verdict::Unpaired)
+            .collect();
+        if of.is_empty() {
+            continue;
+        }
+        let n = |v: Verdict| of.iter().filter(|c| c.standing.verdict == v).count();
+        let (won, lost) = (n(Verdict::Won), n(Verdict::Lost));
+        each.push(format!(
+            "\n| {}{} | {} | {} | {} |",
+            fixes[..1].to_uppercase(),
+            &fixes[1..],
+            count(won),
+            count(of.len() - won - lost),
+            count(lost)
+        ));
     }
+    let best: Vec<Cell> = rows
+        .iter()
+        .flat_map(|r| cells::best_fixed(&r.class(), r))
+        .collect();
+    let r = cells::regret(&best).ok_or("the rows hold no arm that fixes a layout")?;
     Ok(format!(
-        "The suite also runs Supdb with one of its choices fixed at a time. Of {} rates and \
-         latencies of the durable store, the default is within 5% of the best fixed choice in {}, \
-         or {}%, and loses {} to it, or {}%.",
-        count(p.cells),
-        count(p.near),
-        percent(p.near, p.cells),
-        count(p.lost),
-        percent(p.lost, p.cells)
+        "The suite also runs Supdb with one layout choice held fixed. These are the rates and \
+         latencies the default wins, holds level or on mixed rounds, and loses against each:\n\n\
+         | Held fixed | Won | Level or mixed | Lost |\n|---|---|---|---|{}\n\n\
+         Against the best of these for each of {} cells, chosen after the fact, the default takes \
+         {:.2}x the time at the median and {:.2}x at the 90th percentile.",
+        each.concat(),
+        count(r.cells),
+        r.median,
+        r.p90
     ))
 }
 

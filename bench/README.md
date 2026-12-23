@@ -21,7 +21,7 @@ sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB b
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
 ./target/release/bench figures --scale quick    # every figure, from runs/
 ./target/release/bench cells --scale quick      # every cell against each comparator, from runs/
-./target/release/bench cells --siblings ROW...   # the default against the arms that fix its choices
+./target/release/bench cells --fixed ROW...      # the default against the arms that fix its choices
 ./target/release/bench cells --encrypted ROW     # a row of the encrypted roster
 ./target/release/bench readme --print ../README.md  # the README's results, from the rows it names
 ./target/release/bench machine                  # the host as a row records it

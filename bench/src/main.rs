@@ -26,7 +26,7 @@ usage:
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench cells [--runs DIR] [--scale quick|full|ooc] [--counts]
-  bench cells --siblings|--encrypted ROW.json... [--counts]
+  bench cells --fixed|--encrypted ROW.json... [--counts]
   bench readme [README.md] [--red|--print]
   bench machine
   bench stamp
@@ -140,9 +140,10 @@ cells  where the engine stands against each comparator, from the rows the figure
        and three amplifications (read, write, space); a bounded row's other counts an
        operation are diagnostics and are not listed. --counts for the counts alone. Reads
        the rows and writes nothing.
-       --siblings  of the rows named, the default's durable times against the best of its
-               fixed siblings (cells::SIBLINGS): the cells within 5% of the best, the cells
-               lost to it, each sibling read the same way, and the ten furthest behind
+       --fixed of the rows named, the default against each arm that fixes one of its choices
+               (cells::FIXED), times and amplifications apart, and against the best fixed
+               layout of each cell by its regret; then the times lost to a fixed arm by more
+               than a tenth, which --counts leaves out
        --encrypted of the rows named, which `run --arms enc` wrote: each store under a cipher
                against the encrypted comparators and its own plain twin, by the same rule
 readme holds README.md (default ../README.md) to the rows it names: every passage they give is
@@ -413,7 +414,7 @@ fn rows_named(a: &Args) -> Result<Vec<(String, row::Row)>, String> {
 }
 
 fn cmd_cells(a: Args) -> i32 {
-    if a.has("--siblings") || a.has("--encrypted") {
+    if a.has("--fixed") || a.has("--encrypted") {
         let rows = match rows_named(&a) {
             Ok(r) => r,
             Err(e) => {
@@ -421,8 +422,8 @@ fn cmd_cells(a: Args) -> i32 {
                 return 2;
             }
         };
-        let text = if a.has("--siblings") {
-            cells::render_siblings(&rows)
+        let text = if a.has("--fixed") {
+            cells::render_fixed(&rows, !a.has("--counts"))
         } else {
             rows.iter()
                 .map(|(class, r)| {

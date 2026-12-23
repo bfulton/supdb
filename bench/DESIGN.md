@@ -853,7 +853,7 @@ Benchmarking* (2020), with one CPU for their two.
   signs, clear where no run or no more than half of them grew by a hundredth,
   and otherwise not settled, as a rate is.
 - **The CPU** each operation took, over every thread of its process, is judged
-  as a rate is. The sides share a CPU, so a thread one of them runs beside its
+  as a rate is, of the workloads whose rate the test judges. The sides share a CPU, so a thread one of them runs beside its
   pass slows both alike, and the ratio of their rates does not see it. A
   burst's, and that of readers and writers together, is not judged.
 - **The order** is the tests that failed on GitHub most recently (each failed
@@ -935,11 +935,15 @@ size: a bar hides the knee, and the knee is the finding.
   shares are read from runs today's roster and both arms of the first
   version under a limit of five seconds on a mix, so it is no row of the
   series, and is kept beside it (`runs/first-version`, `cells::FIRST_RUNS`).
-- The default is held to its own fixed choices as well: `bench cells
-  --siblings ROW.json...` reads `supdb` against each arm that fixes one of
-  the choices it makes at run time (`cells::SIBLINGS`), over the times, and
-  counts the cells where the default is near the best of them and the ones it
-  loses to one. `bench cells --encrypted ROW.json` reads a row of the
+- The default is held to itself with a choice fixed as well: `bench cells
+  --fixed ROW.json...` reads `supdb` against each arm that fixes one
+  (`cells::FIXED`, with what each fixes), by the same rule, the times apart
+  from the amplifications, and lists the times it loses to one by more than a
+  tenth. It then reads the default against the best fixed layout of each cell,
+  chosen after the fact, as a regret: the time the default takes over the
+  best's, at the median and the 90th percentile. That is a stricter bar, since
+  no one arm is the best of every cell. An arm that fixes no layout is counted
+  and is in no best. `bench cells --encrypted ROW.json` reads a row of the
   encrypted roster, each store under a cipher against the encrypted
   comparators and its own plain twin.
 - The README's results are written by `bench readme --print` from the rows

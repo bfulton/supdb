@@ -153,7 +153,10 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                     raise DidNotRun(f"{test}: {('base', 'head')[side]} ended {end}: {f.read()[-1500:]}")
             rows = glob.glob(os.path.join(d, "**", "*.json"), recursive=True)
             ms = [m for r in rows for m in json.load(open(r))["measurements"]]
-            got.append({quantity(m): m["samples"] for m in ms if m["arm"] == arm and judged(quantity(m))})
+            of = {quantity(m): m["samples"] for m in ms if m["arm"] == arm and judged(quantity(m))}
+            # The CPU of a load that only makes the test's store is another test's.
+            timed = {q.split()[0] for q in of if RATE.search(q)}
+            got.append({q: v for q, v in of.items() if not CPU.search(q) or q.split()[0] in timed})
         if got[0].keys() != got[1].keys() or not got[0]:
             raise DidNotRun(f"{test}: the two builds measured {sorted(got[0])} and {sorted(got[1])}")
         out = {}
@@ -562,6 +565,7 @@ def self_test():
                     "assert os.environ['BENCH_DUET'] and len(os.sched_getaffinity(0)) == 1\n"
                     f"m = [dict(arm='supdb', workload='scan', quantity='entries_per_s', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
+                    f"if {cpu}: m += [dict(m[1], workload='load')]\n"
                     "json.dump({'measurements': m}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
                 )
             os.chmod(path, 0o755)
@@ -589,6 +593,7 @@ def self_test():
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)
         code, said = go(lean, busy, "supdb:scan:10000")
         assert code == 1 and "SLOWER supdb:scan:10000 scan cpu_us_per_op -9.1%" in said, said
+        assert "load cpu_us_per_op" not in said, said
         assert go(busy, lean, "supdb:scan:10000")[0] == 0
         code, said = go(a, broke, "supdb:scan:10000")
         assert code == 2 and "head ended" in said, said
