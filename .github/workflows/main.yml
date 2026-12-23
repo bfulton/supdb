@@ -154,7 +154,7 @@ jobs:
   perf:
     # The engine at the run's head against its base: every test of the
     # duet's order (bench/scripts/duet.py), shared by twelve machines, each
-    # building both. ci.yml runs the first twenty minutes of the same order.
+    # building both. ci.yml runs twenty minutes of the same order.
     # The base is the last commit this workflow passed at, or the dispatch's.
     runs-on: ubuntu-24.04
     # A share took 20 to 47 minutes of measuring, and the builds three.
@@ -390,7 +390,8 @@ jobs:
         run: sh scripts/check.sh asan
 
   miri:
-    # The library's tests of its unsafe code under Miri, a process a test:
+    # The tests of the key index, of the block decoder and of a segment's
+    # reads under Miri, a process a test:
     # an access the language does not allow passes a test wherever the
     # machine does what was meant. The red input, a read past an end, runs
     # first and has to be stopped.

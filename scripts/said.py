@@ -22,6 +22,9 @@ WIDTH = 300
 END = re.compile(r"^SUMMARY: |^error: aborting due to ")
 FAILED = re.compile(r"^test (\S.*) \.\.\. FAILED")
 PANIC = re.compile(r"panicked at |^PANIC on ")
+# An error's first line: at its start, or after the test's name, which libtest
+# writes with no newline before the test runs on its own thread.
+ERROR = re.compile(r"^(test \S.* \.\.\. )?error(\[|:)")
 # What stands after a panic's words.
 PAST = re.compile(r"^(note: |stack backtrace:|test |---- |failures:|thread ')|^\s*$")
 
@@ -68,7 +71,7 @@ def said(text, report=None):
     if not out:
         out = failures(lines)[:LINES]
     if not out:
-        at = next((i for i, line in enumerate(lines) if line.startswith("error")), None)
+        at = next((i for i, line in enumerate(lines) if ERROR.search(line)), None)
         out = lines[-LINES // 2 :] if at is None else lines[at : at + LINES]
     return [f"  | {line[:WIDTH]}" for line in out] or ["  | the log is empty"]
 
@@ -100,6 +103,8 @@ def self_test():
     assert go("a\nPANIC on the store's thread x: y\n") == ["PANIC on the store's thread x: y"]
     # No test: the build's error, or the log's end.
     assert go("a\nerror[E1]: x\n --> y\n") == ["error[E1]: x", " --> y"]
+    stopped = "test a ... error: unsupported operation: x\n --> f\nerror: aborting due to 1 previous error\n"
+    assert go("b\n" + stopped, "error: Undefined Behavior: ") == stopped.splitlines()
     assert go("a\n" * 200 + "b\n")[-1] == "b" and len(go("a\n" * 200)) == LINES // 2
     assert go("") == ["the log is empty"]
     assert len(go("x" * 999)[0]) == WIDTH

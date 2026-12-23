@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -140,11 +141,14 @@ def main():
         sys.exit(f"{group}: nothing to run")
     # Each said as it ends, so that a job's log shows where it stands.
     bad = []
+    # Two binaries run at a time, and a verdict is its lines and nothing between.
+    say = threading.Lock()
 
     def one(b):
         wrong, ended = run(b, bins[b], sorted(tests.get(b, {})), report, out)
-        # In one write: two binaries run at a time.
-        print(f"{group}: {wrong or ended}" + (said_of(out / f"{b}.log", report) if wrong else ""), flush=True)
+        text = f"{group}: {wrong or ended}" + (said_of(out / f"{b}.log", report) if wrong else "")
+        with say:
+            print(text, flush=True)
         if wrong:
             bad.append(wrong)
         return ended
