@@ -404,6 +404,7 @@ fn replayed_into_several(first: usize, n: usize, top: usize, filled: u64, live: 
     let joins = db.shared.seal_counts.joins.load(AtomicOrdering::Relaxed);
     assert_eq!(joins, filled, "a seal for each table the replay filled");
     assert!(db.open_replayed[1] >= ((n - 1 + first) * (3 << 20)) as u64);
+    assert!(db.mem_bytes < 10 << 20, "the live table's own bytes");
     {
         let _op = db.op();
         assert!(!db.segs().is_empty(), "the filled tables sealed");
