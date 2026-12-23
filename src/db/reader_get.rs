@@ -3018,6 +3018,13 @@ impl Reader {
         // the answer, four a key of the work probe's (`scripts/cost.sh`,
         // read by instruction).
         let entered = self.enter();
+        // In the library's own unit tests every callback through one
+        // pointer, so that they compile the scan once and not a copy for
+        // each closure of a test's.
+        #[cfg(test)]
+        let mut f = f;
+        #[cfg(test)]
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
         let r = entered.r.scan_in(from, limit, f);
         entered.finish(r).map_err(crate::Error::from)
     }

@@ -1739,3 +1739,63 @@ fn the_heads_of_the_log_files_are_known_to_the_slots() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A log file between the slot's place and the live file that a power cut
+/// left with nothing in it -- its first sector lost, its header torn, or the
+/// header of the file it was made from still in it -- is an empty log to the
+/// slots as it is to the replay: the open goes on past it, a slot that comes
+/// to need it says the head of the next, and the opens after hold every
+/// commit.
+#[test]
+fn a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next() {
+    for left in ["lost", "torn", "another's"] {
+        let dir = std::env::temp_dir().join(format!("supdb-next-no-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for c in 0..2 {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+            db.seal().unwrap();
+        }
+        db.settle().unwrap();
+        let (covered, first) = (db.wal.seq, db.wal_id);
+        for _ in 0..3 {
+            db.rotate_wal().unwrap();
+        }
+        let of = |db: &Db| vault::under(&db.dir).unwrap();
+        let from = of(&db).place_for(covered).unwrap();
+        assert_eq!(from.id, first, "the premise: the place is before them");
+        db.crash();
+        let path = |id| Db::wal_path(&dir, id);
+        let (file, before) = (path(first + 2), std::fs::read(path(first + 1)).unwrap());
+        let now = std::fs::read(&file).unwrap();
+        let bytes = match left {
+            "lost" => vec![0; now.len()],
+            "torn" => now[..5].to_vec(),
+            _ => before,
+        };
+        std::fs::write(&file, bytes).unwrap();
+        let last = Options {
+            l0_trigger: 2,
+            ..opts()
+        };
+        let mut db = Db::open(&dir, last).unwrap_or_else(|e| panic!("{left}: {e}"));
+        assert_eq!(db.wal_id, first + 3, "the premise: not the live one");
+        let said = |id| of(&db).place_of_slot(covered, id).unwrap();
+        let heads = [1, 2, 3].map(|n| said(first + n));
+        assert_eq!(
+            heads.each_ref().map(|p| (p.id - first, p.tag == from.tag)),
+            [(1, true), (3, true), (3, true)],
+            "{left}"
+        );
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.crash();
+        for _ in 0..2 {
+            let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("{left}, after: {e}"));
+            holds(&db, 2).unwrap();
+            db.crash();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

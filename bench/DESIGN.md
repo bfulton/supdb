@@ -921,7 +921,7 @@ two.
   of one in a hundred thousand, and has to hold by the runs' signs as well,
   which takes 18 runs. *Not slower* rules out a loss of three in a hundred, at
   one in a hundred. A rate that is neither after 40 runs is printed as not
-  settled, and fails nothing.
+  settled, with the least loss its runs do rule out, and fails nothing.
 - **A second sitting** follows a test that reads slower, a minute or more
   later and of runs of its own, and the test fails only if it reads slower
   there too, at one in a thousand. Something on a host now and then favours
@@ -946,7 +946,8 @@ two.
 - **The order** is the tests that failed on GitHub most recently, then a list
   of those that failed most before that record began (`scripts/duet-seed.txt`),
   then the rest, the smallest stores first. The clock ends a length of `perf`,
-  and the test it cuts has no verdict. `main` runs them all, a twelfth on each
+  and a test it cuts has no verdict, but the first runs to its end whatever the
+  clock says. `main` runs them all, a twelfth on each
   of twelve machines (`PERF_SHARD`).
 - **A loss that is meant** is a line of `scripts/slower.txt`, in the change
   that makes it: the test, the rate, the loss, and what it buys. The rate is

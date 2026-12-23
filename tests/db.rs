@@ -20810,7 +20810,7 @@ fn a_freeze_past_the_frozen_tables_bytes_waits_for_the_front_to_land() {
 #[test]
 fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     let d = scratch("frozen-bytes-auto");
-    let db = Db::create(&d, common::options()).unwrap();
+    let db = Db::create(&d, common::machine_options()).unwrap();
     let (_, bound) = db.frozen_bytes_held();
     let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
         let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
@@ -29386,9 +29386,12 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
                 asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
             });
         }
-        assert!(
+        // The controller runs on Linux alone (`z_auto_inert`): elsewhere no
+        // read wakes the loop, and it sleeps through all three scans.
+        assert_eq!(
             idle(&h).read_wakes > first.read_wakes,
-            "{what}: premise, a scan woke the loop"
+            cfg!(target_os = "linux"),
+            "{what}: premise, a scan woke the loop under the controller"
         );
         drop((h, db));
         let _ = std::fs::remove_dir_all(&d);
