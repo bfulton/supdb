@@ -427,7 +427,7 @@ impl Reader {
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
         let met = pieces_met(&self.segs()[..np], l0);
-        for ((pi, seg), met) in self.segs()[..np].iter().enumerate().zip(met) {
+        for ((pi, seg), met) in self.segs()[..np].iter().enumerate().zip(met.iter()) {
             // A partition whose pages the page cache does not hold is the
             // scans' to build from, block by block, not the builder's to
             // read whole from the device.

@@ -1956,17 +1956,49 @@ pub(super) fn fences_met<R: Ranged>(
 /// Each partition's pieces, by their places in `l0`, in its order: the
 /// pieces that meet its range. One walk of the pieces, each finding its
 /// partitions, for whoever asks it of every partition.
-pub(super) fn pieces_met(
-    parts: &[std::sync::Arc<Seg>],
-    l0: &[std::sync::Arc<Seg>],
-) -> Vec<Vec<usize>> {
-    let mut met = vec![Vec::new(); parts.len()];
-    for (j, p) in l0.iter().enumerate() {
-        for m in &mut met[fences_met(parts, &p.lo, &p.hi)] {
-            m.push(j);
+pub(super) fn pieces_met(parts: &[std::sync::Arc<Seg>], l0: &[std::sync::Arc<Seg>]) -> PiecesMet {
+    let over: Vec<_> = l0.iter().map(|p| fences_met(parts, &p.lo, &p.hi)).collect();
+    // Each partition's count, then where its places begin, then, as they
+    // are laid down, where they end.
+    let mut ends = vec![0u32; parts.len() + 1];
+    for met in &over {
+        for n in &mut ends[met.start + 1..met.end + 1] {
+            *n += 1;
         }
     }
-    met
+    let mut total = 0;
+    for n in &mut ends {
+        total += *n;
+        *n = total;
+    }
+    let mut places = vec![0u32; total as usize];
+    for (j, met) in over.into_iter().enumerate() {
+        for at in &mut ends[met] {
+            places[*at as usize] = j as u32;
+            *at += 1;
+        }
+    }
+    ends.pop();
+    PiecesMet { ends, places }
+}
+
+/// What `pieces_met` finds, in one run of places and not a list a partition.
+pub(super) struct PiecesMet {
+    /// Where each partition's places end, the next one's beginning there.
+    ends: Vec<u32>,
+    places: Vec<u32>,
+}
+
+impl PiecesMet {
+    /// Each partition's, in the partitions' order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = usize> + '_> + '_ {
+        let mut from = 0;
+        self.ends.iter().map(move |&to| {
+            let of = &self.places[from..to as usize];
+            from = to as usize;
+            of.iter().map(|&j| j as usize)
+        })
+    }
 }
 
 /// The partition of `parts` at exactly these fences, if one is: `parts`

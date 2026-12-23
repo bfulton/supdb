@@ -2347,7 +2347,7 @@ impl Db {
         let bounds: Option<Vec<_>> = {
             next.segs[..np]
                 .iter()
-                .zip(pieces_met(&next.segs[..np], l0))
+                .zip(pieces_met(&next.segs[..np], l0).iter())
                 .map(|(seg, met)| ctx.table_bounds(seg, l0, met).ok())
                 .collect()
         };

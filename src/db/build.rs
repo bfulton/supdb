@@ -163,10 +163,10 @@ pub(super) fn bound_pieces_of(
     rd: &Reader,
 ) -> Result<()> {
     let (parts, l0) = segs.split_at(segs.partition_point(|s| s.level > 0));
-    for (seg, met) in parts.iter().zip(pieces_met(parts, l0)) {
+    for (seg, met) in parts.iter().zip(pieces_met(parts, l0).iter()) {
         let nblocks = seg.blocks();
         let against = seg.blob.id();
-        for p in met.into_iter().map(|j| &l0[j]) {
+        for p in met.map(|j| &l0[j]) {
             if p.bounds.get(against).is_some() {
                 continue;
             }

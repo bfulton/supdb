@@ -185,7 +185,10 @@ impl Reader {
         let l0 = &st.segs[np..];
         let ctx = self.build_ctx();
         let mut bounds = Vec::with_capacity(np);
-        for (seg, met) in st.segs[..np].iter().zip(pieces_met(&st.segs[..np], l0)) {
+        for (seg, met) in st.segs[..np]
+            .iter()
+            .zip(pieces_met(&st.segs[..np], l0).iter())
+        {
             match ctx.table_bounds(seg, l0, met) {
                 Ok(b) => bounds.push(b),
                 Err(_) => return self.refuse_rebase(11),
@@ -283,18 +286,20 @@ impl Reader {
             .as_ref()
             .map(|(_, s)| s.clone());
 
-        let mut old = std::mem::take(&mut *self.fs().tables.borrow_mut());
+        let old = std::mem::take(&mut *self.fs().tables.borrow_mut());
         let tables = Db::tables_for(st.segs.len());
         // By the layout, which no two partitions of a state share.
-        let mut held: std::collections::HashMap<u64, BlockTable> = old
-            .drain(..)
-            .filter_map(|c| c.into_inner())
-            .map(|t| (t.layout, t))
-            .collect();
-        for (cell, want) in tables.iter().zip(&st.layout[..np]) {
-            *cell.borrow_mut() = held.remove(want);
+        let mut held: Vec<(u64, u32)> = Vec::with_capacity(old.len());
+        for (i, c) in old.iter().enumerate() {
+            held.extend(c.borrow().as_ref().map(|t| (t.layout, i as u32)));
         }
-        drop(held);
+        held.sort_unstable();
+        for (cell, want) in tables.iter().zip(&st.layout[..np]) {
+            if let Ok(i) = held.binary_search_by_key(want, |h| h.0) {
+                *cell.borrow_mut() = old[held[i].1 as usize].take();
+            }
+        }
+        drop(old);
 
         // Every overlaid block holds a form only where every partition has
         // a table: one a publish added -- a promotion's -- has none yet.
@@ -888,12 +893,13 @@ impl Reader {
         if tables.len() != st.segs.len() {
             *tables = Db::tables_for(st.segs.len());
         }
-        let mut now = std::collections::HashMap::new();
+        // In the order of the places the tables stood at.
+        let mut now: Vec<(u32, u32)> = Vec::with_capacity(held.len());
         for (mut t, (p, place)) in held.into_iter().zip(to) {
             let Some((at, pieces, ranks)) = place else {
                 continue;
             };
-            now.insert(p as u32, at as u32);
+            now.push((p as u32, at as u32));
             t.pieces = pieces;
             t.piece_ranks = ranks;
             t.unbuildable.clear();
@@ -912,7 +918,10 @@ impl Reader {
         let mut built = fs.built.borrow_mut();
         let mut kept = Vec::with_capacity(built.len());
         for &(p, b) in built.iter() {
-            let Some(&at) = now.get(&p) else { continue };
+            let Ok(i) = now.binary_search_by_key(&p, |n| n.0) else {
+                continue;
+            };
+            let at = now[i].1;
             if let Some(t) = tables[at as usize].borrow_mut().as_mut() {
                 t.listed[b as usize] = kept.len() as u32;
                 bytes += t.slots[b as usize].as_ref().map_or(0, |f| self.fbytes(f));

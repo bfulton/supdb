@@ -113,7 +113,11 @@ pub(super) fn found_right(st: &State) {
         st.part_totals.blocks,
         parts.iter().map(|p| p.blocks()).sum::<usize>()
     );
-    let met = pieces_met(parts, l0);
+    let met: Vec<Vec<usize>> = pieces_met(parts, l0)
+        .iter()
+        .map(Iterator::collect)
+        .collect();
+    assert_eq!(met.len(), parts.len());
     for (at, p) in parts.iter().enumerate() {
         let over: Vec<usize> = (0..l0.len())
             .filter(|&j| fences_overlap(&l0[j].lo, &l0[j].hi, &p.lo, &p.hi))
