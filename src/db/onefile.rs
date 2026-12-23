@@ -253,6 +253,17 @@ impl Space {
     }
 }
 
+/// Whether a file of `len` bytes placed at `base` by a manifest lies in a
+/// data file of `end` bytes, past its head and from a grain's start.
+/// Asked of the length first: rounded up, one near the largest number
+/// wraps to no room at all.
+fn within(base: u64, len: u64, end: u64) -> bool {
+    base >= HEAD
+        && base % GRAIN == 0
+        && len <= end
+        && base.checked_add(up(len, GRAIN)).is_some_and(|e| e <= end)
+}
+
 /// The free ranges of `space` less the ranges `named`, which may lie
 /// anywhere.
 fn unnamed(space: &Space, mut named: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
@@ -1540,10 +1551,7 @@ impl One {
                 names.insert(name.clone(), e.clone());
                 continue;
             }
-            let fits = *base >= HEAD
-                && base % GRAIN == 0
-                && base.checked_add(cap).is_some_and(|e| e <= end);
-            if !fits || (cap != 0 && !space.take_at(*base, cap)) {
+            if !within(*base, *len, end) || (cap != 0 && !space.take_at(*base, cap)) {
                 return Err(bad(format!(
                     "the manifest's place for {name} is outside the data file or another file's"
                 )));
@@ -1560,15 +1568,20 @@ impl One {
             }
             names.insert(name.clone(), e);
         }
-        let named: Vec<(u64, u64)> = other
-            .iter()
-            .filter(|r| r.1 >= HEAD && r.1 % GRAIN == 0 && r.2 <= end)
-            .map(|r| (r.1, up(r.2, GRAIN)))
-            .collect();
-        let held = self.still_held(&unnamed(&space, named));
-        for &(at, len) in &held {
-            let free = space.take_at(at, len);
-            debug_assert!(free, "a range held was free");
+        // The other slot's places held to the data file as the taken one's
+        // are. One that is not in it says that no place of that slot is to
+        // be believed, and so which free room it names is not known: none
+        // of the room is given out or written in this life.
+        let mut held = Vec::new();
+        if other.iter().all(|r| within(r.1, r.2, end)) {
+            let named = other.iter().map(|r| (r.1, up(r.2, GRAIN))).collect();
+            held = self.still_held(&unnamed(&space, named));
+            for &(at, len) in &held {
+                let free = space.take_at(at, len);
+                debug_assert!(free, "a range held was free");
+            }
+        } else {
+            space = Space::default();
         }
         s.names = names;
         s.space = space;
@@ -2513,6 +2526,51 @@ mod tests {
         assert_eq!(whole(), want, "the room held alone is zeroed");
         assert!(one.s().held.is_empty());
         assert!(one.s().space.take_at(at[2], len), "and is free");
+    }
+
+    /// A place of the slot not taken that is not in the data file, one near
+    /// the largest number among them: which free room that slot names is
+    /// not known, so none of it is given out, held to be zeroed, or changed.
+    #[test]
+    fn a_place_the_other_slot_has_outside_the_file_leaves_the_free_room_alone() {
+        let d = scratch("other-outside");
+        let one = One::create(&d).unwrap();
+        for (i, n) in ["seg-1.sup", "seg-2.sup"].iter().enumerate() {
+            put(&one, n, &bytes(1 << 20, i as u64 + 1));
+        }
+        one.sync().unwrap();
+        let (at, len) = one.place("seg-2.sup").unwrap();
+        let end = one.counts().end;
+        drop(one);
+        let path = d.join(NAME);
+        let was = std::fs::read(&path).unwrap();
+        let top = u64::MAX / GRAIN * GRAIN;
+        let outside = [
+            (top, GRAIN),
+            (top, u64::MAX),
+            (end, GRAIN),
+            (end - GRAIN, 2 * GRAIN),
+            (at, u64::MAX),
+            (at + 1, GRAIN),
+            (0, GRAIN),
+        ];
+        for (base, n) in outside {
+            let one = One::open(&d).unwrap();
+            let rows = [("a".into(), at, len, 0), ("b".into(), base, n, 0)];
+            one.adopt(3, &[], &rows).unwrap();
+            assert_eq!(one.counts().free, 0, "{base} {n}: room is given out");
+            assert_eq!(one.s().held, [], "{base} {n}");
+            one.zero_held();
+            put(&one, "seg-3.sup", &bytes(70_000, 9));
+            let (new, _) = one.place("seg-3.sup").unwrap();
+            assert!(new >= end, "{base} {n}: placed at {new} of {end}");
+            drop(one);
+            let now = std::fs::read(&path).unwrap();
+            assert!(now[..was.len()] == was, "{base} {n}: a byte changed");
+            // As long as it was, for the next.
+            let f = OsFile::options().write(true).open(&path).unwrap();
+            f.set_len(end).unwrap();
+        }
     }
 
     /// Room whose pages the kernel would not count is held whole, and of
