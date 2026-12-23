@@ -1154,8 +1154,8 @@ pub(super) struct Seg {
     /// the merge paths (`State::segs_bare`).
     pub(super) bare: bool,
     /// How many records here hold no value: what makes a range due by its
-    /// deletes (`dead_due`). For a piece whose open took its facts from its
-    /// ordered index, which say only whether there is one, every key.
+    /// deletes (`dead_due`). Every key, for a piece whose stored facts say
+    /// that there is one and not how many (`tombs_of`).
     pub(super) dels: usize,
     /// The key and value bytes the segment holds, as its writer recorded
     /// them; for a segment that recorded none, two thirds of its file,
@@ -1244,10 +1244,10 @@ pub(super) struct Seg {
 
 /// Whether `dels` deletes in the pieces over a partition of `keys` keys
 /// make it due a merge whatever the count of pieces: a quarter of the keys.
-/// The deletes of a queue or of a bulk delete come in one or two seals, so
-/// by the count alone the range was never merged and its values, and every
-/// step a scan takes over them, stood until a flush. At a quarter a merge
-/// writes at most four keys for each delete it settles.
+/// The deletes of a queue or of a bulk delete come in one or two seals,
+/// which are too few pieces to be due by, and their values stand, and are
+/// stepped over by every scan, until a merge. At a quarter a merge writes
+/// at most four keys for each delete it settles.
 pub(super) fn dead_due(dels: usize, keys: usize) -> bool {
     dels > 0 && dels >= keys / 4
 }

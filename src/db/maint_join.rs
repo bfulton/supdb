@@ -163,17 +163,25 @@ impl Maint {
         let held: u64 = segs[..np].iter().map(|p| p.data).sum();
         let least = most.min(SEAL_CAP_FLOOR as u64);
         let small = (held / JOIN_PARTS).clamp(least / JOIN_SMALL, most / JOIN_SMALL);
-        // Each partition's file's bytes where it may be joined, none for one
-        // of no key: what a merge's cut goes by, and not its keys and
-        // values, of which a file of short ones is many times the bytes.
-        let sizes: Vec<Option<u64>> = (0..np)
-            .map(|i| {
-                let p = &segs[i];
-                let empty = p.blob.keys() == 0;
-                if (!empty && p.data >= small) || !self.may_join(i, last, &out) {
+        // Whether each may be joined, by what is in memory.
+        let may: Vec<bool> = segs[..np]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.blob.keys() == 0 || p.data < small) && self.may_join(i, last, &out))
+            .collect();
+        // Each partition's file's bytes where it and a neighbour may be,
+        // none for one of no key: what a merge's cut goes by, and not its
+        // keys and values, of which a file of short ones is many times the
+        // bytes.
+        let sizes: Vec<Option<u64>> = segs[..np]
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let beside = (i > 0 && may[i - 1]) || may.get(i + 1) == Some(&true);
+                if !(may[i] && beside) {
                     return None;
                 }
-                if empty {
+                if p.blob.keys() == 0 {
                     return Some(0);
                 }
                 let bytes = vault::len(self.dir.join(&p.name)).ok()?;
@@ -183,20 +191,19 @@ impl Maint {
         // What one output holds: a partition's target, and the key section's
         // limit as a merge cuts at it, since a file holds its records.
         let cap = pb.min(self.opts.segment.max_recs() as u64 / 4 * 3);
-        let Some(run) = join_run(&sizes, cap) else {
-            return Ok(folded);
-        };
-        let (names, fences): (Vec<String>, Vec<Fence>) = self.segs()[run]
-            .iter()
-            .map(|s| (s.name.clone(), (s.lo.clone(), s.hi.clone())))
-            .unzip();
-        match self.start_compact(Some(fences), true) {
-            Err(e) if vault::is_sync_failure(&e) => return Err(e),
-            Err(_) => self.not_yet_again(names),
-            Ok(()) => {}
+        if let Some(run) = join_run(&sizes, cap) {
+            let (names, fences): (Vec<String>, Vec<Fence>) = self.segs()[run]
+                .iter()
+                .map(|s| (s.name.clone(), (s.lo.clone(), s.hi.clone())))
+                .unzip();
+            match self.start_compact(Some(fences), true) {
+                Err(e) if vault::is_sync_failure(&e) => return Err(e),
+                Err(_) => self.not_yet_again(names),
+                Ok(()) => {}
+            }
+            // A thread the system refused is asked for at a later landing.
+            self.merge_unstarted = None;
         }
-        // A thread the system refused is asked for at a later landing.
-        self.merge_unstarted = None;
         Ok(folded || !self.compacting.is_empty())
     }
 
@@ -1068,6 +1075,7 @@ impl Maint {
         let t = std::time::Instant::now();
         let ran = self.r.unlent(|| handle.join());
         let panicked = ran.is_err();
+        let ran = ran.unwrap_or_else(|_| Err(std::io::Error::other("compaction thread panicked")));
         let merged = match self.merged_set(ran, &inputs, began, why) {
             Ok(merged) => merged,
             Err(e) => {
@@ -1106,16 +1114,15 @@ impl Maint {
     #[inline(always)]
     pub(super) fn merged_set(
         &mut self,
-        ran: std::thread::Result<Result<MergeOut>>,
+        ran: Result<MergeOut>,
         inputs: &[String],
         began: Option<std::time::Instant>,
         why: (usize, bool),
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
-        let joined = ran.map_err(|_| std::io::Error::other("compaction thread panicked"))?;
         let MergeOut {
             names: outputs,
             kept_keys,
-        } = joined?;
+        } = ran?;
         if self.merge_trace {
             let bytes: u64 = outputs
                 .iter()
