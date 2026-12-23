@@ -321,12 +321,31 @@ impl Db {
             // The directory's own name behind a barrier, and each made for
             // it, before a slot can land in it: a store that opens stands
             // under a name a power cut keeps, whatever killed its creation.
-            // A directory found standing in one this process may not read
-            // is its caller's to have made durable.
+            // A directory found standing is its caller's to have made
+            // durable, where the one it is in is not this process's to read
+            // or is of a filesystem that syncs no directory. One made here
+            // in a directory this process may not read is synced through
+            // itself (`vault::sync_made`).
             for p in fresh.iter().rev() {
                 let over = parent_of(p);
                 match vault::sync_dir(over) {
-                    Err(e) if !made_dir && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                    Err(e)
+                        if !made_dir
+                            && matches!(
+                                e.kind(),
+                                std::io::ErrorKind::PermissionDenied
+                                    | std::io::ErrorKind::InvalidInput
+                            ) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        vault::sync_made(p, e).map_err(|e| {
+                            let what = format!(
+                                "the name {} is in a directory that cannot be read, \
+                                 and was not synced: {e}",
+                                p.display()
+                            );
+                            vault::reworded(&e, what)
+                        })?
+                    }
                     r => r.map_err(|e| {
                         let what = format!("{} could not be synced: {e}", over.display());
                         vault::reworded(&e, format!("the name {} in {what}", p.display()))

@@ -6897,6 +6897,35 @@ pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
+/// The name of a directory this process just made made durable where the
+/// one it is in may not be read, `refused` that directory's error: a sync of
+/// the whole filesystem, through a handle on the directory made. Linux
+/// alone has one that waits and answers; anywhere else the error stands.
+#[cold]
+#[inline(never)]
+pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
+    door("syncs a filesystem");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let d = OsFile::open(made)?;
+        // SAFETY: a call on a descriptor held here, and no memory of ours.
+        if unsafe { libc::syncfs(d.as_raw_fd()) } != 0 {
+            return Err(sync_failed(Error::last_os_error()));
+        }
+        if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
+            io_trace("syncfs", made);
+        }
+        let _ = refused;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = made;
+        Err(refused)
+    }
+}
+
 /// A file's bytes made durable: an fsync of the file, opened for it. The
 /// open's, for a pending segment it adopts and that segment's ordered
 /// index, before the slot that names them durable.

@@ -4454,6 +4454,131 @@ fn a_store_in_a_directory_the_creation_made_stands_after_a_cut() {
     }
 }
 
+/// This thread without root's rights over files that their modes refuse
+/// it, which a test run by root has and an owner does not.
+fn without_override() {
+    // SAFETY: `capget` and `capset` of this thread alone, on two words of a
+    // header and six of the sets, version 3's.
+    unsafe {
+        let (mut head, mut sets) = ([0x2008_0522u32, 0], [0u32; 6]);
+        assert_eq!(libc::syscall(libc::SYS_capget, &mut head, &mut sets), 0);
+        // CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH, of the effective set.
+        sets[0] &= !0b110;
+        assert_eq!(libc::syscall(libc::SYS_capset, &mut head, &sets), 0);
+    }
+}
+
+/// A creation whose directory's own name cannot be synced through the
+/// directory it is in: one found standing is made a store, its name its
+/// caller's, where that directory may not be read or syncs none; one made
+/// here is synced by its filesystem where it may not be read, and refused
+/// and taken back where the sync itself is.
+#[test]
+fn a_creation_in_a_directory_that_cannot_be_synced_is_made_where_its_name_can_be() {
+    use std::os::unix::fs::PermissionsExt;
+    let made = |d: &Path| -> supdb::Result<()> {
+        let mut db = Db::create(d, base())?;
+        db.put(b"k", b"v");
+        db.commit()?;
+        db.close()
+    };
+    let holds = |d: &Path| {
+        let db = Db::open(d, base()).unwrap();
+        assert_eq!(read_vec(&db, b"k"), [b"v".to_vec()]);
+    };
+    for standing in [false, true] {
+        let root = scratch(&format!("cut-over-unread-{standing}"));
+        let d = root.join("store");
+        std::fs::create_dir_all(if standing { &d } else { &root }).unwrap();
+        let mode = |m| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m));
+        mode(0o300).unwrap();
+        Db::trace_dir_io(&d, true);
+        let r = std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                without_override();
+                let e = std::fs::read_dir(&root).map(drop).unwrap_err();
+                assert_eq!(e.raw_os_error(), Some(libc::EACCES), "premise");
+                made(&d)
+            });
+            t.join().unwrap()
+        });
+        mode(0o700).unwrap();
+        r.unwrap();
+        let synced = Db::trace_dir_io(&d, false);
+        let whole = synced.iter().any(|(w, p)| *w == "syncfs" && *p == d);
+        assert_eq!(whole, !standing, "the name's sync: {synced:?}");
+        holds(&d);
+        let _ = std::fs::remove_dir_all(&root);
+
+        std::fs::create_dir_all(if standing { &d } else { &root }).unwrap();
+        let both: [&Path; 2] = [&root, &d];
+        let s = cutfs::watch(&both[..1 + usize::from(standing)]);
+        let at = std::fs::canonicalize(&root).unwrap();
+        s.fault(Box::new(move |w, p| {
+            (w == "fsync" && p == at).then_some(libc::EINVAL)
+        }));
+        let r = made(&d);
+        assert!(s.faults() > 0, "premise: the directory's sync failed");
+        drop(s);
+        if standing {
+            r.unwrap();
+            holds(&d);
+        } else {
+            let e = r.expect_err("a name made here and not synced");
+            assert!(e.to_string().contains("could not be synced"), "{e}");
+            assert!(!d.exists(), "taken back");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A store's first log file is named durably before a second is made, since
+/// an open reads the second with the first gone as the first retired
+/// (`Manifest::needs_log`): over a checkpoint, whose first open makes the
+/// file and leaves its name owed, a cut after a rotation no sync came
+/// before opens, whichever names the device kept.
+#[test]
+fn a_cut_after_the_first_rotation_of_a_checkpoint_opens() {
+    let opts = no_runs(Options {
+        run_spare: false,
+        seal_rotates_wal: false,
+        seal_bytes: 16 << 10,
+        l0_trigger: 1000,
+        ..common::files(every(u32::MAX))
+    });
+    for seed in 0..16 {
+        let root = scratch(&format!("cut-first-rotation-{seed}"));
+        let (d, c) = (root.join("store"), root.join("checkpoint"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        db.checkpoint(&c).unwrap();
+        drop(db);
+        let s = cutfs::watch(&[&c]);
+        let mut db = Db::open(&c, opts.clone()).unwrap();
+        // The seals held short of their syncs, the directory's among them.
+        db.hold_seal_durable(true);
+        let logs = || names(&c).iter().filter(|n| n.starts_with("wal-")).count();
+        for i in (0..400).rev() {
+            db.put(&key(i), &[b'v'; 100]);
+            db.commit().unwrap();
+            if logs() > 1 {
+                break;
+            }
+        }
+        assert_eq!(logs(), 2, "premise: the log rotated");
+        s.cut_now();
+        db.hold_seal_durable(false);
+        drop(db);
+        s.restore(Mode::Tear(seed * 2 + 1));
+        drop(s);
+        let db = Db::open(&c, opts.clone()).unwrap();
+        assert_eq!(read_vec(&db, b"k"), [b"v".to_vec()]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// A log file an open makes, or finds with nothing in it, has a name no
 /// barrier may have covered: the first commit an open's life acknowledges
 /// covers it. The first open of a checkpoint, which holds no log; the
