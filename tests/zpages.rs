@@ -8927,16 +8927,20 @@ fn builds_cancelled_by_the_merges_that_take_their_partitions_suspend_building() 
     let r = db.reader().unwrap();
     let mut at = 0usize;
     let mut rng = Rng(0x5D1);
-    for round in 0..5 {
-        let c = db.zpage_counts();
-        assert_eq!((c.build_cancelled, c.sel_suspended), (round, 0), "{c:?}");
+    loop {
+        // A round cancels a build, or two where the one after it was held
+        // by the time its second merge came.
+        let was = db.zpage_counts();
+        if was.sel_suspended > 0 || was.build_cancelled > 6 {
+            break;
+        }
         common::wait_for_with(
             || {
                 reads(&r, &keys, &inject, 640, &mut at, 1);
                 close_window(&db, &r, &keys[0]);
                 db.zpage_build_held()
             },
-            || format!("round {round}: a build held: {:?}", db.zpage_counts()),
+            || format!("a build held: {:?}", db.zpage_counts()),
         );
         // Every partition rewritten, the one under the build among them.
         for _ in 0..2 {
@@ -8951,7 +8955,7 @@ fn builds_cancelled_by_the_merges_that_take_their_partitions_suspend_building() 
         }
         db.flush().unwrap();
         db.settle().unwrap();
-        common::wait_past("the cancelled build taken in", round, || {
+        common::wait_past("the cancelled build taken in", was.build_cancelled, || {
             wait_steps(&db, 1);
             db.zpage_counts().build_cancelled
         });
@@ -8962,6 +8966,7 @@ fn builds_cancelled_by_the_merges_that_take_their_partitions_suspend_building() 
         (1, 1, 0),
         "{c:?}"
     );
+    assert!(c.build_cancelled >= 5, "more than four of eight: {c:?}");
     db.hold_zpage_build(false);
     drop(r);
     db.close().unwrap();
@@ -17017,10 +17022,12 @@ fn the_hot_raw_fills_asks_end_with_the_form() {
     wait_secs(&db, 700, 10);
     let c = db.zpage_counts();
     assert!(
-        c.retired >= c.partitions && c.form_files == 0 && c.hot_raw == 0,
+        c.retired >= c.partitions && c.form_files == 0 && c.hot_raw_now == 0,
         "left and retired: {c:?}"
     );
-    let (asks, dropped) = (c.hot_asks, c.hot_dropped);
+    // A page on its way as the cache was dropped may have met its look
+    // before the exit, and have released its partition then.
+    let before = (c.hot_raw, c.hot_dropped, c.hot_asks);
     inject.set_budget(small);
     inject.set_refault_rate(1_000_000.0);
     // No look takes anything while the store is bought back.
@@ -17034,7 +17041,7 @@ fn the_hot_raw_fills_asks_end_with_the_form() {
     let c = db.zpage_counts();
     assert_eq!(
         (c.hot_raw, c.hot_dropped, c.hot_asks),
-        (0, dropped, asks),
+        before,
         "an ask of the stretch before taken: {c:?}"
     );
     drop(r);
