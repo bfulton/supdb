@@ -1028,8 +1028,9 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                     std::panic::resume_unwind(p);
                 }
             }
-            if let Err(p) = seen {
-                std::panic::resume_unwind(p);
+            match seen {
+                Ok(n) => assert!(n > 0, "round {round}: the watcher read nothing"),
+                Err(p) => std::panic::resume_unwind(p),
             }
             for (k, v) in own {
                 model.insert(k, v);
