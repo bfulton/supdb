@@ -5961,6 +5961,9 @@ impl MemTable {
         }
         hole += LOGGED * (self.log_len() - log);
         self.hole_bytes.fetch_add(hole, AtomicOrdering::Relaxed);
+        // The words above may have begun a block of the log, which the next
+        // write then finds made (`log_block`).
+        self.note_records();
         self.commit(w);
         // The deletes it is sure of, and the rest from the puts while there
         // are any: a delete an append of its key followed at once lies as a
