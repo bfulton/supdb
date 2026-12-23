@@ -499,9 +499,15 @@ impl Reader {
         // yes in a build without the cipher, so that a scan there holds no
         // arm for it, whose call alone cost a scan nine instructions of
         // moves about its registers.
-        let slow = self.attn.get() != 0
-            && (self.attn_open.get() & !ATTN_LISTS != 0 || self.shared.zgate.word() != ZGATE_RAW);
-        slow && self.begin_slow::<CURSOR>(scan) && cfg!(feature = "cipher")
+        self.looks_at_start() && self.begin_slow::<CURSOR>(scan) && cfg!(feature = "cipher")
+    }
+
+    /// Whether an operation has anything to look at as it starts
+    /// (`begin_slow`): a kept list is its end's alone (`ATTN_LISTS`).
+    #[inline(always)]
+    pub(super) fn looks_at_start(&self) -> bool {
+        self.attn.get() & !ATTN_LISTS != 0
+            && (self.attn_open.get() & !ATTN_LISTS != 0 || self.shared.zgate.word() != ZGATE_RAW)
     }
 
     /// The slow half of an operation's start: the cipher's, whose answer

@@ -1431,6 +1431,11 @@ impl Reader {
                 s.census(&mut seen, &mut snaps[0]);
             }
         }
+        if let Some((_, s)) = fs.nested_keys.borrow().as_ref() {
+            if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
+                s.census(&mut seen, &mut snaps[0]);
+            }
+        }
         let sp = st.snap.load(AtomicOrdering::Acquire);
         if !sp.is_null() && seen.snaps.insert(sp as usize) {
             // SAFETY: published into the state, which this read holds,

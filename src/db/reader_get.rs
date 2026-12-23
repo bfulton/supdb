@@ -2028,10 +2028,7 @@ impl Reader {
         if !PAGED {
             self.advise(true);
             self.note_read(false);
-            if self.attn.get() != 0
-                && (self.attn_open.get() & !ATTN_LISTS != 0
-                    || self.shared.zgate.word() != ZGATE_RAW)
-            {
+            if self.looks_at_start() {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
                 if unsafe { std::ptr::read_volatile(self.attn.as_ptr()) } & (ATTN_PAGED | ATTN_LAZY)
@@ -3991,6 +3988,9 @@ impl Reader {
     /// are of: carried where they stand in it, dropped where they do not.
     #[inline(never)]
     pub(super) fn log_moved(&self, st: &State) {
+        // The keys kept for scans inside a scan are the old state's,
+        // whatever else is carried.
+        *self.fs().nested_keys.borrow_mut() = None;
         if self.rebase_tables(st) {
             return;
         }
@@ -4001,8 +4001,6 @@ impl Reader {
         // A new state counts its own scans from zero, so the count
         // this handle last maintained at belongs to the old one.
         self.fs().scans_seen.set(0);
-        // The keys kept for scans inside a scan are the old state's.
-        *self.fs().nested_keys.borrow_mut() = None;
         if !stands {
             self.fs().log_seen.set(0);
             self.fs().snap_entries.set(0);
@@ -4172,7 +4170,21 @@ impl Reader {
                     return false;
                 }
                 let retired = over.frozen.len() - st.frozen.len();
-                *snap = std::sync::Arc::new(snap.with_bases(snap.bases[retired..].to_vec()));
+                let bases = &snap.bases[retired..];
+                // The state's, where another handle was here first: this one
+                // without its landed bases, or a longer one, for which this
+                // one goes and which the next scan takes. Copied by each, a
+                // list of every unsealed key was held once a handle. One
+                // past this handle's commit is none it may take
+                // (`refresh_snapshot_to`).
+                let there = self
+                    .adopt_snapshot()
+                    .filter(|s| s.live_len <= self.mem_len() && s.rank() >= snap.rank_over(bases));
+                *snap = match there {
+                    Some(s) if s.live_as(snap) => s,
+                    Some(_) => return false,
+                    None => std::sync::Arc::new(snap.with_bases(bases.to_vec())),
+                };
             }
             *g = st.gen;
             snap.clone()

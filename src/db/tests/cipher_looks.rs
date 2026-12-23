@@ -76,13 +76,14 @@ fn a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher() {
             memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
-        let mut db = Db::create(&dir, opts).unwrap();
+        let mut db = Db::create(&dir, kept_memory::clock_stands(opts)).unwrap();
         for i in 0..2_000u32 {
             db.put(format!("k{i:08}").as_bytes(), b"v");
         }
         db.commit().unwrap();
         db.flush().unwrap();
         db.settle().unwrap();
+        kept_memory::first_step(&mut db);
         let h = db.reader().unwrap();
         assert_ne!(
             h.attn.get() & ATTN_CENSUS,
@@ -1469,14 +1470,21 @@ fn store_of_keys(name: &str, n: u32) -> Db {
 }
 
 fn store_of_keys_sealed_at(name: &str, n: u32, seal_bytes: usize) -> Db {
+    let opts = Options {
+        seal_bytes,
+        ..Options::default()
+    };
+    store_of_keys_with(name, n, opts)
+}
+
+fn store_of_keys_with(name: &str, n: u32, opts: Options) -> Db {
     let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
         Options {
             encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            seal_bytes,
-            ..Options::default()
+            ..opts
         },
     )
     .unwrap();
@@ -2162,8 +2170,9 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
 /// list it keeps spares none (`ends_beside_a_list`).
 #[test]
 fn a_kept_list_keeps_no_end_from_its_looks() {
-    let mut db = store_of_keys("kept-looks", 2_000);
-    super::kept_memory::ends_beside_a_list(&mut db, &rest_key(7), true);
+    let opts = kept_memory::clock_stands(Options::default());
+    let mut db = store_of_keys_with("kept-looks", 2_000, opts);
+    kept_memory::ends_beside_a_list(&mut db, &rest_key(7), true);
     drop(db);
     let dir = format!("supdb-next-keys-kept-looks-{}", std::process::id());
     std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();

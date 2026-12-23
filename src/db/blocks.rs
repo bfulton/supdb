@@ -883,8 +883,9 @@ impl BlockPool {
     /// in the place of longer blocks past an arena's own length, the
     /// longest first, which go back to the kernel; false, and nothing
     /// moved, where those held leave no room. A length past an arena's
-    /// block is one value's own, which the next table asks for only where
-    /// it is given a value of that very length, and the lengths every table
+    /// block that is no doubling, as an index's is, is one value's own, which
+    /// the next table asks for only where it is given a value of that very
+    /// length, and the lengths every table
     /// asks for are the shorter ones: with each kept in the order it came,
     /// a dozen such values were the pool's for the store's life and every
     /// table after them mapped its blocks fresh.
@@ -1099,12 +1100,12 @@ impl Held {
     }
 
     /// Blocks of `bytes` bytes or more together, taken from the lengths
-    /// above `len`, the longest first; `None`, and nothing taken, where
+    /// above `len` that are no power of two, the longest first; `None`, and nothing taken, where
     /// those hold fewer.
     fn take_longest(&mut self, len: usize, bytes: usize) -> Option<Vec<(usize, usize)>> {
         let mut lens: Vec<(usize, usize)> = self
             .lens()
-            .filter(|(n, q)| *n > len && !q.is_empty())
+            .filter(|(n, q)| *n > len && !n.is_power_of_two() && !q.is_empty())
             .map(|(n, q)| (*n, q.len()))
             .collect();
         if lens.iter().map(|&(n, k)| n * k).sum::<usize>() < bytes {
@@ -2153,6 +2154,26 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
 mod tests {
     use super::*;
     use crate::litmus;
+
+    /// An index's block, whose length is a doubling the next table of that
+    /// size asks for, keeps its place in a full pool.
+    #[test]
+    fn a_full_pool_keeps_an_indexs_block() {
+        const LEN: usize = 1 << 20;
+        let pool = std::sync::Arc::new(BlockPool::new(16 * LEN, true));
+        let src = Source::new(true, Some(pool.clone()));
+        let round = |n: usize| {
+            let p = src.alloc(n * LEN, false).unwrap();
+            // SAFETY: from this source's `alloc` with this length.
+            unsafe { src.free(p, n * LEN) };
+        };
+        round(16);
+        assert_eq!(pool.counts().0, 16 * LEN, "premise: the index's, held");
+        round(1);
+        let takes = pool.counts().1;
+        round(16);
+        assert_eq!(pool.counts().1, takes + 1, "the next index's, taken");
+    }
 
     /// A table's block finds room in a pool at its cap where longer blocks
     /// than an arena's stand, and as few of them as make it go, the longest first; a block
