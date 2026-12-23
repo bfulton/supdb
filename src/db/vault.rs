@@ -5635,6 +5635,13 @@ impl File {
     /// record of what it asked. `None` where the count cannot be made, and
     /// off Linux.
     pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
+        let pages = self.pages_cached(at, len)?;
+        Some(pages.iter().filter(|b| **b & 1 != 0).count() as u64)
+    }
+
+    /// `mincore`'s answer for each page of the range `cached_pages` counts:
+    /// the low bit set where the page cache holds it.
+    fn pages_cached(&self, at: u64, len: u64) -> Option<Vec<u8>> {
         #[cfg(target_os = "linux")]
         {
             let (fd, at, len) = self.fd_range(at, len)?;
@@ -5644,7 +5651,7 @@ impl File {
                 len
             };
             if len == 0 {
-                return Some(0);
+                return Some(Vec::new());
             }
             // SAFETY: `sysconf` reads a constant of the system.
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -5675,7 +5682,7 @@ impl File {
             // SAFETY: the mapping made above, of `span` bytes, which
             // nothing else holds.
             unsafe { libc::munmap(base, span) };
-            (rc == 0).then(|| vec.iter().filter(|b| **b & 1 != 0).count() as u64)
+            (rc == 0).then_some(vec)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -6381,6 +6388,45 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
         },
     };
     f.map(File::os)
+}
+
+/// The file at `path` as the device holds it, for an open that is about to
+/// trust what it reads there; none for a file that is not there.
+///
+/// A writeback that failed left its pages in the page cache clean: a read
+/// finds them, and an fsync finds nothing to write and answers `Ok`, over
+/// bytes the device never took. So the clean pages are given back, and a read
+/// after this takes the device's. What the kernel's count finds held after it
+/// -- a page dirty or mapped, every page where there is no such advice or no
+/// such count -- is written again where it lies, with the bytes it holds,
+/// which makes it dirty: the store's next sync of the file, whose policy says
+/// when, covers it. No sync is made here, and the answer is whether any was.
+pub(crate) fn from_device(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    let f = match open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        f => f?,
+    };
+    f.drop_all();
+    let len = f.len()?;
+    let held = f.pages_cached(0, 0);
+    let page = match &held {
+        Some(p) if p.iter().all(|b| b & 1 == 0) => return Ok(false),
+        Some(_) => crate::bytes::os_page_size() as u64,
+        None => 1 << 16,
+    };
+    let to = open_write(path)?;
+    let mut buf = Vec::new();
+    for at in (0..len).step_by(page as usize) {
+        let out = |p: &Vec<u8>| p.get((at / page) as usize).is_some_and(|b| b & 1 == 0);
+        if held.as_ref().is_some_and(out) {
+            continue;
+        }
+        buf.resize(page.min(len - at) as usize, 0);
+        f.read_exact_at(&mut buf, at)?;
+        to.write_all_at(&buf, at)?;
+    }
+    Ok(len > 0)
 }
 
 /// A manifest slot's bytes made durable as the page cache holds them: an

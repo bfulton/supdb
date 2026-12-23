@@ -528,17 +528,17 @@ version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses and leaves every
 file as found. Then it removes what the manifest does not name, and replays
 the log and the runs of ordered ingest as one history past the manifest's
-sequence. Under `SyncPolicy::Always` it makes what it replayed durable
-before it returns.
+sequence. It reads them as the device holds them, and under
+`SyncPolicy::Always` makes what it replayed durable.
 
 A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which it is not known what the device holds. A
+failed is a sync, after which what the device holds is not known. A
 failure of that kind is kept, never retried. Linux reports a writeback error
 once and marks the pages clean, so a second sync would answer `Ok` over
 bytes the device never took. A failed sync, a seal that fails, and a write
-that cannot be put back are all kept (`Db::lost`): no manifest is written
+that cannot be put back are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
-first failure until the store is reopened. Reads go on.
+first failure until a reopen; reads go on.
 
 The tests hold the store to this by cutting its history. A file layer under
 the whole test binary (`tests/cutfs`) keeps only what a sync covered, drops

@@ -1794,6 +1794,228 @@ fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
     }
 }
 
+/// The layer's own litmus: the pages a failed sync lost read back until they
+/// are asked given back, and then as the device holds them; one written again
+/// in place, with the same bytes, is covered by the next sync.
+#[test]
+fn the_pages_a_failed_sync_lost_read_as_the_device_holds_them_once_given_back() {
+    use std::os::unix::fs::FileExt;
+    for kept in [false, true] {
+        for again in [false, true] {
+            let d = scratch(&format!("lost-{kept}-{again}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let s = cutfs::watch(&[&d]);
+            let p = d.join("file");
+            let f = std::fs::File::create(&p).unwrap();
+            f.write_all_at(&[1; 8192], 0).unwrap();
+            f.sync_all().unwrap();
+            sync_dir(&d);
+            f.write_all_at(&[2; 8192], 4096).unwrap();
+            let mut armed = true;
+            s.fault(Box::new(move |w: &str, _: &Path| {
+                (w == "fdatasync" && std::mem::take(&mut armed)).then_some(libc::EIO)
+            }));
+            f.sync_data().expect_err("the device's error");
+            f.sync_data().expect("and nothing left to write");
+            let written = [vec![1; 4096], vec![2; 8192]].concat();
+            let device = [vec![1; 8192], vec![0; 4096]].concat();
+            assert_eq!(std::fs::read(&p).unwrap(), written, "the cache's");
+            if kept {
+                s.keep_pages();
+            }
+            if again {
+                f.write_all_at(&[2; 4096], 8192).unwrap();
+                f.sync_data().unwrap();
+            }
+            let f = std::fs::File::open(&p).unwrap();
+            // SAFETY: an advice on an open file.
+            let rc = unsafe {
+                use std::os::fd::AsRawFd;
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
+            };
+            assert_eq!(rc, 0);
+            let mut want = device.clone();
+            if again {
+                want[8192..].fill(2);
+            }
+            let read = std::fs::read(&p).unwrap();
+            assert_eq!(read, if kept { written } else { want.clone() });
+            s.cut_now();
+            s.restore(Mode::Drop);
+            assert_eq!(std::fs::read(&p).unwrap()[..8192], want[..8192]);
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// An open after a failed sync, with no reboot between, takes nothing as
+/// durable for having read it: what the page cache holds of the write the
+/// device refused reads back clean, an fdatasync answers `Ok` over it, and a
+/// commit behind it stood past a hole after a cut. Of the log, of a run of
+/// ordered ingest and of a manifest slot, in every form: what the open after
+/// the failure answers with, and what is committed after it, stands after a
+/// cut, whether or not the lost pages could be given back.
+#[test]
+fn an_open_after_a_failed_sync_takes_only_what_the_device_holds() {
+    let policies = [
+        ("always", SyncPolicy::Always),
+        ("one", SyncPolicy::EveryN(1)),
+        ("explicit", SyncPolicy::Explicit),
+    ];
+    for (form, o) in forms() {
+        for (policy, sync) in policies {
+            for what in ["wal-", "direct-", "manifest"] {
+                for (kept, more, crash) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+                    let tag = &format!("{form}-{policy}-{what}-{kept}-{more}-{crash}");
+                    let d = scratch(&format!("lost-{tag}"));
+                    let runs = what == "direct-";
+                    let opts = Options {
+                        sync,
+                        direct_ingest: runs,
+                        direct_puts: runs,
+                        ..o.clone()
+                    };
+                    let s = cutfs::watch(&[&d]);
+                    let mut db = Db::create(&d, opts.clone()).unwrap();
+                    let k = |b: usize, j: usize| format!("b{b:04}-{j:04}").into_bytes();
+                    let batch = |db: &mut Db, b: usize| {
+                        for j in 0..100 {
+                            let j = if runs { j } else { 99 - j };
+                            db.put(&k(b, j), &[b as u8; 100]);
+                        }
+                        db.commit().and_then(|()| db.sync())
+                    };
+                    batch(&mut db, 0).unwrap();
+                    batch(&mut db, 1).unwrap();
+                    let prefix = what.to_string();
+                    let mut armed = true;
+                    s.fault(Box::new(move |w: &str, p: &Path| {
+                        let hit = armed && w == "fdatasync" && named(p, &prefix);
+                        armed &= !hit;
+                        hit.then_some(libc::EIO)
+                    }));
+                    let failed = batch(&mut db, 2)
+                        .and_then(|()| db.flush())
+                        .and_then(|()| db.settle());
+                    if s.faults() == 0 {
+                        // Under a cipher a run's records go to the log.
+                        assert!(runs && form.contains("cipher"), "{tag}: premise");
+                    } else {
+                        failed.expect_err("the device's error is answered");
+                    }
+                    if crash {
+                        db.crash();
+                    } else {
+                        drop(db);
+                    }
+                    if kept {
+                        s.keep_pages();
+                    }
+                    let mut db = Db::open(&d, opts.clone())
+                        .unwrap_or_else(|e| panic!("{tag}: the open after the failure: {e}"));
+                    let has = |db: &Db, b: usize| {
+                        let n = (0..100).filter(|&j| read_vec(db, &k(b, j)) == [[b as u8; 100]]);
+                        n.count()
+                    };
+                    let third = has(&db, 2);
+                    assert!([0, 100].contains(&third), "{tag}: whole or gone: {third}");
+                    db.sync().unwrap();
+                    if more {
+                        batch(&mut db, 3).unwrap();
+                        batch(&mut db, 4).unwrap();
+                    }
+                    s.cut_now();
+                    gone(db, &opts);
+                    s.restore(Mode::Drop);
+                    drop(s);
+                    let db = Db::open(&d, opts.clone())
+                        .unwrap_or_else(|e| panic!("{tag}: the open after the cut: {e}"));
+                    let more = if more { 100 } else { 0 };
+                    let want = [100, 100, third, more, more];
+                    let got = [0, 1, 2, 3, 4].map(|b| has(&db, b));
+                    assert_eq!(got, want, "{tag}: what was answered stands");
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&d);
+                }
+            }
+        }
+    }
+}
+
+/// And of what an open or a seal leaves for the next open: the range a run
+/// was noted by, whose sync failed in the open that took the run, and a
+/// segment a slot names pending (`Options::manifest_pending`), whose fsync
+/// failed behind that slot.
+#[test]
+fn an_open_after_a_failed_sync_makes_the_range_and_the_pending_segment_again() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    for kept in [false, true] {
+        for what in ["range", "pending"] {
+            let tag = &format!("{what}-{kept}");
+            let d = scratch(&format!("lost-{tag}"));
+            let runs = what == "range";
+            let opts = Options {
+                direct_ingest: runs,
+                direct_puts: runs,
+                manifest_pending: !runs,
+                seal_bytes: 1 << 20,
+                ..common::files(base())
+            };
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            for i in 0..400 {
+                db.put(&key(if runs { i } else { 399 - i }), &[7; 100]);
+            }
+            db.commit().unwrap();
+            let mut armed = true;
+            s.fault(Box::new(move |w: &str, p: &Path| {
+                let hit = armed
+                    && match runs {
+                        true => w == "fdatasync" && named(p, "cov-"),
+                        false => w == "fsync" && (named(p, "seg-") || named(p, "seal-")),
+                    };
+                armed &= !hit;
+                hit.then_some(libc::EIO)
+            }));
+            if runs {
+                db.crash();
+                assert!(
+                    Db::open(&d, opts.clone()).is_err(),
+                    "{tag}: the range's sync"
+                );
+            } else {
+                let _ = db.flush().and_then(|()| db.settle());
+                db.crash();
+            }
+            assert_eq!(s.faults(), 1, "{tag}: premise");
+            if kept {
+                s.keep_pages();
+            }
+            let holds = |db: &Db| (0..400).all(|i| read_vec(db, &key(i)) == [[7; 100]]);
+            let mut db = Db::open(&d, opts.clone()).expect(tag);
+            assert!(holds(&db), "{tag}: after the failure");
+            db.sync().unwrap();
+            s.cut_now();
+            gone(db, &opts);
+            s.restore(Mode::Drop);
+            drop(s);
+            if runs {
+                let covs: Vec<String> = names(&d)
+                    .into_iter()
+                    .filter(|n| n.starts_with("cov-"))
+                    .collect();
+                assert_eq!(covs.len(), 1, "{tag}: {covs:?}");
+                assert_eq!(std::fs::read(d.join(&covs[0])).unwrap(), key(0), "{tag}");
+            }
+            let db = Db::open(&d, opts.clone()).expect(tag);
+            assert!(holds(&db), "{tag}: after the cut");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// The layer's own litmus: a sync of one description beside a failed sync
 /// of another description of the same file is before the failure on both
 /// counts or after it on both. Parked at its ticket while the other fails,
