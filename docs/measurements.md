@@ -25,6 +25,10 @@ commit's `bench`. In the commands:
   is printed under `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1`, one of the mixes
   under `SUPDB_MIX_KINDS=1 SUPDB_MIX_COUNTERS=1`, and the controller's steps
   under `SUPDB_ZPAGES_TRACE=1`.
+- A mix, A to F, is in the proportions of YCSB's workload of that letter and
+  commits a hundred writes at a time.
+- The *full rewrite* of the lag sweep is as many updates as the store has keys,
+  drawn with repeats at the commits cited here, which wrote 63% of them.
 - "Swapped" is the same command with its two arms the other way round.
 
 ## The segment
@@ -935,18 +939,18 @@ is the comparator's latency over ours.
 | Scans of 100, 1 thread | 1.46 | 1.60 | 1.52 | 1.21 | 1.34 | 1.37 |
 | Scans of 100, 2 threads | 1.80 | 1.85 | 1.82 | 2.54 | 2.59 | 2.74 |
 | Scans of 100, 3 threads | 1.79 | 1.82 | 1.79 | 2.35 | 2.49 | 2.46 |
-| YCSB A | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
-| YCSB B | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
-| YCSB C | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
-| YCSB D | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
-| YCSB E | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
-| YCSB F | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
-| YCSB A, scrambled | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
-| YCSB B, scrambled | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
-| YCSB C, scrambled | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
-| YCSB D, scrambled | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
-| YCSB E, scrambled | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
-| YCSB F, scrambled | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
+| Mix A | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
+| Mix B | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
+| Mix C | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
+| Mix D | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
+| Mix E | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
+| Mix F | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
+| Mix A, scrambled | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
+| Mix B, scrambled | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
+| Mix C, scrambled | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
+| Mix D, scrambled | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
+| Mix E, scrambled | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
+| Mix F, scrambled | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
 
 The first pass of reads runs beside the form builds the load left: at the
 suite's values supdb reads 260 to 320 MB in the background during its

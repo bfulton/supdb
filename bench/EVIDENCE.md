@@ -249,7 +249,7 @@ made over the seconds it ran, named in the row (`Row::cut`). Such a row goes
 under `<out>/limited/<scale>/` and fails the gate.
 
 Where no limit is set the loops are compiled without the check
-(`run::ycsb_in`'s `CUT`). With it, an operation of the two loops and what they
+(`run::mix_in`'s `CUT`). With it, an operation of the two loops and what they
 call is 5.9 instructions more, of about 1,965 (`valgrind --tool=callgrind
 --collect-atstart=no --toggle-collect='supdb_bench::run::ycsb_in*'
 --toggle-collect='supdb_bench::run::threaded_mix_in*'` around `bench run

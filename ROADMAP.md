@@ -105,9 +105,13 @@ commit named with it, which `git fetch origin
   designed in `docs/runs-form-design.md` at `6889cc8`. Done when it is built,
   and `multi` and random ids read level with LMDB under both bounds.
 - **A snapshot's hold against the comparators.** A snapshot held across a
-  rewrite keeps 2.6 to 5.2 bytes on disk a byte stored and up to 1.6 in
-  memory, where LMDB keeps up to 1.8 on disk, RocksDB about one, and neither
-  any in memory. A pin holds every state retired after it. Done when the cell
+  rewrite of a hundred thousand keys kept 5.4 bytes on disk and 5.0 anonymous
+  bytes a byte stored, where LMDB kept 1.8 and none and RocksDB 1.0 and none
+  (`bench run --scale quick --top 100000 --bottom 100000 --reps 1 --passes
+  load,lag --arms supdb,lmdb,rocksdb-tuned --out DIR`, at `93d53ea`). Of the
+  disk, 1.4 bytes a byte are the store as the snapshot sees it, and the rest is
+  what the rewrite's own seals and merges made and replaced since, which no
+  snapshot reads: a pin holds every state retired after it. Done when the cell
   is level at every rung, or the hold is stated as a price.
 
 ### Evidence
