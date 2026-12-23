@@ -553,6 +553,10 @@ impl Db {
                 finish_joining: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 finish_end_pause: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                ahead_gate: Default::default(),
+                #[cfg(test)]
+                trim_gate: Default::default(),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
                 z_finish_coded: std::sync::Mutex::new(Vec::new()),
                 z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2530,6 +2534,10 @@ impl Db {
             finish_joining: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             finish_end_pause: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ahead_gate: Default::default(),
+            #[cfg(test)]
+            trim_gate: Default::default(),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),

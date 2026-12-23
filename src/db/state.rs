@@ -768,6 +768,14 @@ pub(super) struct Shared {
     /// set: what the thread still holds past its word is then read.
     #[cfg(test)]
     pub(super) finish_end_pause: std::sync::atomic::AtomicBool,
+    /// A test's: a builder ahead passes this before it builds anything, so
+    /// that the scan that started it returns with it running while the test
+    /// holds it.
+    #[cfg(test)]
+    pub(super) ahead_gate: std::sync::Arc<std::sync::Mutex<()>>,
+    /// A test's: the trim's thread passes this as it ends.
+    #[cfg(test)]
+    pub(super) trim_gate: std::sync::Arc<std::sync::Mutex<()>>,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -1646,6 +1654,8 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         }
         std::thread::park();
     }
+    #[cfg(test)]
+    drop(shared.trim_gate.lock());
 }
 
 /// The trim thread in flight: its handle and the flag that stops it.

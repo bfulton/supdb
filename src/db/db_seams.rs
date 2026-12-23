@@ -621,6 +621,8 @@ impl Reader {
         let spawned = self.shared.life.thread(builder, move || {
             #[cfg(test)]
             r.shared.panics_here(PANIC_AHEAD);
+            #[cfg(test)]
+            drop(r.shared.ahead_gate.lock());
             let at = AtCommit {
                 gen,
                 wm,
@@ -2751,6 +2753,9 @@ impl Db {
     /// their headers: what the log held is in segments. A store dropped
     /// without its close is not closed: under `SyncPolicy::Explicit` what
     /// its log held goes to the file as it drops, unsynced.
+    ///
+    /// Every thread the store made is joined before close returns, and
+    /// before a drop does.
     ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
