@@ -9,7 +9,7 @@ the open, and refuses a newer one by its version.
 
 ### Store format
 
-- Version 4, and 5 for a store kept in one file. A store v0.1.0 wrote opens,
+- Version 4. A store v0.1.0 wrote opens,
   and from that open on v0.1.0 refuses it, whether or not anything was written:
   try this release on a copy. Do not call v0.1.0's `Db::create` on a store's
   directory, which it does not refuse and writes over.
@@ -45,7 +45,11 @@ the open, and refuses a newer one by its version.
 - `SegmentWriter::finish` refuses a segment that is not what its caller wrote:
   after a write or a sync that failed, after a value given with no key open, and
   where the inline limit, the head reserve or the marking changed after the
-  first key.
+  first key. `sync` and `mark` refuse one after a write that failed inside a
+  marked batch, where the call made again answered `Ok` over a batch written
+  twice.
+- `SyncPolicy::EveryN(0)` is refused at the create and the open. 0.1.0 took it
+  as `EveryN(1)`.
 - `Db::create` and `Db::open` remove nothing they did not make: a directory
   that is not a store is refused and left as found.
 - A `put` of a key above every key in the store is written as an append is,
@@ -87,6 +91,11 @@ the open, and refuses a newer one by its version.
   more.
 - A scan or a seal over 4 GiB of unsealed keys answers an error, where it
   panicked.
+- A `flush` whose keys fall in many partitions holds a bounded number of files
+  open. It held two or more for each, so a store of some five hundred
+  partitions could fail with too many open files.
+- A scan made inside another scan's callback, through the same handle, no longer
+  panics in a store larger than memory.
 
 ## 0.1.0 (2026-12-03)
 

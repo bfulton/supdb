@@ -21,7 +21,8 @@ commit follow at once, and a command, which is spans in backticks with the
 commit it ran at after them in the same paragraph. The commit is held to the
 same, the path to its tree, every arm a command names to the suite's roster
 in that tree (`bench/src/engines.rs`), and every script and every example it
-runs to a file of it.
+runs to a file of it. Every other commit in backticks, on its own, is held to
+being one that is reached.
 `pair.sh` is let off before the commit that brought it (`PAIR_SINCE`): the
 documents say to run today's over that commit's `bench`.
 
@@ -48,6 +49,10 @@ REACH = 200
 PATH_AT = re.compile(r"`([\w.-]+(?:/[\w.-]+)+/?)`,? at `([0-9a-f]{7,40})`")
 SPAN = re.compile(r"`([^`]+)`")
 COMMIT = re.compile(r"[0-9a-f]{7,40}")
+# A commit that stands alone: of the lengths the documents write one at, with
+# a digit and a letter, since a word may be spelled in the letters and a count
+# in the digits.
+ALONE = re.compile(r"`((?=[a-f]*[0-9])(?=[0-9]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40}))`")
 ARM = re.compile(r"(?<![\w./-])(?:supdb|lmdb|rocksdb|faster)(?:-[a-z0-9]+)+(?![\w./-])")
 EXAMPLE = re.compile(r"--example[ =]([\w-]+)")
 SCRIPT = re.compile(r"(?<![\w./-])((?:[\w-]+/)*[\w-]+\.(?:sh|py))(?![\w/])")
@@ -102,6 +107,13 @@ def commands(name, text):
     return out
 
 
+def alone(name, text):
+    """(file, None, commit) for each commit a Markdown file names in
+    backticks, wherever it stands."""
+    text = re.sub(r"^```[\s\S]*?^```", "", text, flags=re.M)
+    return [(name, None, c) for c in ALONE.findall(text)]
+
+
 @functools.lru_cache(None)
 def roster(commit):
     return git("show", f"{commit}:{ROSTER}").stdout
@@ -154,7 +166,7 @@ def tree_citations():
             continue
         out += citations(name, text)
         if name.endswith(".md"):
-            out += commands(name, text)
+            out += commands(name, text) + alone(name, text)
     return out
 
 
@@ -169,10 +181,10 @@ def check(cites, refs=("refs/remotes/pull", "refs/remotes/origin/main")):
         if commit is None:
             why = "carries no commit (`PATH` at `COMMIT`, in one sentence)"
         else:
-            why = reached(commit, tuple(refs)) or holds(commit, path)
+            why = reached(commit, tuple(refs)) or (path and holds(commit, path))
         if why:
             bad += 1
-            print(f"cited: {name}: {path} {why}", file=sys.stderr)
+            print(f"cited: {name}: {path or 'a commit'} {why}", file=sys.stderr)
     return 1 if bad else 0
 
 
@@ -206,6 +218,10 @@ def red():
         ("a command of the paragraph before", f"`bench ab --arms supdb-nosuch`\n\nThen, at `{head}`", 0, 0, None),
         ("a file at a commit no ref reaches", f"`docs/design.md` at `{orphan}`", 1, 1, None),
         ("two commands, each at its own commit", f"`pair.sh supdb-ingest lmdb 1` at `{head}`, `pair.sh faster lmdb 1` at `{head}`", 3, 0, None),
+        ("a commit alone that is no object", "", None, 1, alone("t", f"a trial (`{'0' * 39}a`)")),
+        ("a commit alone that no ref reaches", "", None, 1, alone("t", f"a trial (`{orphan}`)")),
+        ("a commit alone that a ref reaches", "", None, 0, alone("t", f"a trial (`{head}`)")),
+        ("a hash and a count, which are no commits", "", None, 0, alone("t", "`4e0db7c9257f9220`, `3000000`")),
         ("the directories named bare", f"notes under `{d}/` and `{DIRS[1]}/`", 0, 0, None),
     ]
     for what, text, found, want, cites in cases:

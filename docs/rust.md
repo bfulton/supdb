@@ -62,9 +62,10 @@ fn write() -> supdb::Result<()> {
 A key is up to 65,535 bytes and orders by its bytes. A key's values keep the
 order they were appended in.
 
-A write is staged until the next commit, and `sync`, `flush` and `close` each
-commit what is staged before they do anything else. Only `rollback`, or a
-crash, drops it.
+A write is staged until the next commit. `sync`, `flush`, `close` and
+`checkpoint` each commit what is staged before they do anything else.
+`rollback` drops it, and so do a `commit` that answers `Err`, a `Db` dropped
+without `close`, and a crash.
 
 ## Reads
 
@@ -139,16 +140,14 @@ may see part of a transaction that is still running.
 
 ### Format versions
 
-A store records its format version in its manifest: 4 for a
-store of files and 5 for a store kept in one file (`supdb::STORE_FORMAT`).
-[`docs/layout.md`](layout.md) gives every file of both, in the clear, to the
-byte.
-This release also opens a store of version 2, which v0.1.0 wrote, or 3, a v0.1.0
-store kept in one file, and rewrites both of its manifest slots in this
-release's version at open, so a release before this one then refuses the store:
-keep a copy if you may go back. A store of any other version, older or newer, is
-refused at open with an error that names its version and the versions this
-release reads, before anything in its directory is swept, replayed or written.
+A store records its format version in its manifest, 4 in this release
+(`supdb::STORE_FORMAT`). [`docs/layout.md`](layout.md) gives every file, in the
+clear, to the byte. This release also opens a store of version 2, which v0.1.0
+wrote, and rewrites both of its manifest slots in version 4 at the open, so
+v0.1.0 then refuses the store: keep a copy if you may go back. A store of any
+other version, older or newer, is refused at the open with an error that names
+its version and the versions this release reads, before anything in its
+directory is swept, replayed or written.
 Each file also carries a magic that moves whenever an older reader would
 misread it, so a reader refuses the file rather than serving wrong bytes.
 
@@ -225,6 +224,11 @@ linearizable. A read sees every commit that had returned when it began, and
 never an older state than one a read that had ended by then saw, through
 whichever handle. A read or a scan is of one state, and the next may be of a
 newer one. A snapshot is taken as a read is made, and stays there.
+
+One read is older. A read made inside another read's callback, or through a
+handle while one of its cursors stands, is part of that read or cursor and sees
+the state it began with, and no commit made since. A thread that keeps a cursor
+and wants the latest state reads through a second handle (`Db::reader`).
 
 ```rust,no_run
 use supdb::{Db, Isolation, Options};

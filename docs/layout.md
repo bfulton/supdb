@@ -1035,7 +1035,7 @@ Every byte of the page not named above is zero. A group's decoded bytes are its 
 |---|---|---|
 | stored | `stored` bit set | The images; `clen` equals the decoded length. |
 | LZ4 | bit clear, `D_CODED` clear | One LZ4 block of `clen` bytes (section 1.2). |
-| record-coded | `D_CODED` set | Below. A store writes it only under the raw-tails option. |
+| record-coded | `D_CODED` set | Below. A store writes it where the form fits the memory for file pages with its values left raw. |
 
 A record-coded group is `u16 off[count]` (each record's offset in the payload), then per record: `plen` uvarint, `slen` uvarint, `suffix[slen]`, `ulen_i` uvarint, `clen_i` uvarint, `tail[clen_i]`. The record's head (its 4 header bytes and key) is `head₀[0:plen] + suffix`, where `head₀` is record 0's head. It is zero-padded to `align4(len(head))`. The rest of the image is `ulen_i − align4(len(head))` bytes. If `clen_i` equals that, the tail is raw. Otherwise it is an LZ4 block decoded with record 0's raw tail as an external dictionary placed before the output. Record 0 has `plen` 0 and a raw tail. These uvarints accept at most 5 bytes.
 

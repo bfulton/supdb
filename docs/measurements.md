@@ -415,9 +415,9 @@ over random ids at ten million keys under 1 GiB is killed in every rep.
 ### The compact form, out of core and in core
 
 The compact form holds a partition's records in groups, LZ4-compressed into 4
-KiB pages, with a resident fence and filter. It is entered by the controller and
-never by default, because it wins every read cell out of core and loses every
-one in memory to the decode.
+KiB pages, with a resident fence and filter. A new store never starts in it. The
+controller enters it, because it wins every read cell out of core and loses
+every one in memory to the decode.
 
 - Ten million keys under 1 GiB: scans 6.1-10.4x, point reads 2.7-5.1x, C 4.3x, B
   and D 2.3-4.0x, A and F 1.4-1.6x, E 1.12x, the loads 0.74-0.79x. `pair.sh

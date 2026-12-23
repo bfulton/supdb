@@ -204,12 +204,6 @@ commit named with it, which `git fetch origin
   across the return. Done when that state is carried or the return waits for
   it, and the form tests of `tests/zpages.rs` pass with the check at first read
   as the default.
-- **A read-modify-write inside a read-modify-write's closure, through another
-  handle, leaves the thread waiting on its own hold.**
-  (`Options::shared_writers`, experimental.) The inner call clears the word
-  that says which stripe the thread holds (`STRIPE_MARK`), and the closure's
-  next write waits for good. Done when a second hold under a hold is refused
-  or kept beside the first, with a test that waits without the fix.
 - **A store's thread that gives up its count before the store.** Some of the
   store's threads drop their count (`Life`) before their `Shared`, so one can
   tear the store down after whoever waited for it has returned; under a cipher
@@ -665,10 +659,12 @@ commit named with it, which `git fetch origin
   table and the log and the bytes written, and the growth is bounded or stated
   as a price.
 - **The forms in the store's own memory.** Forms live in the host's allocator,
-  so the store trims the host's heap. A heap of the store's own (branch head
-  `f0fdefde`) met the bar on faults and peak memory and cost the conversions'
-  builds up to a fifth before its last change, which is unpriced. Done when
-  that is priced, and one of the two is chosen.
+  so the store trims the host's heap. A heap of the store's own, on no branch
+  now (`src/db/formheap.rs` at the commit
+  `git fetch origin f0fdefdef3f239d2a6405aa28e818170d00f3427` gets), met the bar
+  on faults and peak memory and cost the conversions' builds up to a fifth
+  before its last change, which is unpriced. Done when that is priced, and one
+  of the two is chosen.
 - **A cursor that lends in place from the mapped walk.** `Reader::cursor` copies
   each value where a callback is lent it, and after an ordered load it trails
   LMDB in cells the callback wins. Done when it reads at or above LMDB in every
@@ -702,6 +698,11 @@ commit named with it, which `git fetch origin
 
 ### Performance past memory
 
+- **The mappings of a flush over every partition.** Every merge's outputs are
+  opened before any of its inputs is let go, so such a flush holds about eight
+  mappings a partition at its peak, twelve under a cipher, against two and four
+  at rest. Done when merges land in groups, and a flush holds what rests and a
+  constant, with a test that counts them.
 - **One mapping a segment.** A segment's ordered index is a file and a mapping
   of its own, so a store meets the kernel's limit on mappings at half the
   segments it could hold. Done when a segment and its index take one mapping, or
@@ -832,16 +833,10 @@ Work on what holds the engine, not on the engine itself.
 
 ### First
 
-- **The fuzz stages the writer's writes over a shared table, which the engine
-  lands at once.** So a power cut can keep part of what the model holds as one
-  batch (seed 16015932 of `share`). Done when the model takes such a write as
-  it lands.
-- **The fuzz's held-drop reach fails a range that draws few held logs with
-  frames.** (`rollback` 16023100..16023200.) Done when the reach is asked for
-  only where the draws can give it.
-- **A fuzz run that answers ok over a store's thread that panicked.** Done when
-  a panic on any thread of a store fails the run that saw it, with a red
-  input.
+- **A test that answers ok over a store's thread that panicked.** The fuzz fails
+  a seed over which a thread of the store panicked (`common::panics::seen`); the other
+  tests' binaries print the panic and pass. Done when a panic on any thread of a
+  store fails the test binary that saw it, with a red input.
 
 ### Tests, checks and tools
 

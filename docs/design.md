@@ -88,16 +88,14 @@ buys.
 Keys and values are byte strings. `append` adds a value to a key's run, `put`
 replaces the run with one value, and `delete` removes it. Writes are staged
 until `commit`, which commits them as one batch: after a crash the batch is
-there whole or not at all. `sync`, `flush` and `close` commit what is staged
-first. `rollback` drops it. A `Txn` builds a batch apart and commits it the
-same way. `put_if` is a compare-and-set on a key's newest value.
+there whole or not at all. `sync`, `flush`, `close` and `checkpoint` commit what
+is staged first; `rollback`, and a `Db` dropped without `close`, drop it. A
+`Txn` builds a batch apart and commits it the same way. `put_if` is a
+compare-and-set on a key's newest value.
 
 `read_all` hands a key's values to a callback in the order they were
-written, `count` says how many there are without reading them, and `scan`
-hands over keys from a starting key in key order.
-
-`flush` makes every commit durable, as `sync` does, and writes it into
-segments.
+written, `count` counts them without reading them, and `scan` hands over keys from a starting key in key order. `flush` is a `sync` that also
+writes the commits into segments.
 
 **Isolation.** Writes are serial: there is one `Db`, and a `Txn` borrows it
 exclusively, so no two transactions that write overlap. The `Db` reads its
@@ -106,7 +104,7 @@ isolation is one of three:
 
 | `Isolation` | what a read sees | in standard terms |
 |---|---|---|
-| `Latest`, the default | every commit that returned before the read began, nothing staged; one read or scan sees one version throughout | linearizable beside one writer: a read or commit takes effect at one moment of its call |
+| `Latest`, the default | every commit that returned before the read began, nothing staged; one read or scan sees one version throughout, as does a read inside its callback or beside its cursor | linearizable beside one writer: a commit, or a read not so nested, takes effect at one moment of its call |
 | `Snapshot` | the store as of `Reader::snapshot`, until `Reader::release` | snapshot isolation; a prefix of the commit order, so a read-only transaction over it is serializable, and may be stale |
 | `Dirty` | the writer's staged batch as well, which may yet be rolled back | read uncommitted |
 
@@ -125,7 +123,7 @@ writer (`Reader::put`). Such a write is read as it lands and is part of no
 batch, so neither these levels nor `rollback` hold.
 
 **Limits.** A key is at most 65,535 bytes (`MAX_KEY_LEN`), and a value is a
-little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused at the write.
+little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused by its `commit`.
 One segment's index records are bounded at 4 GiB (`flatindex::MAX_RECS`),
 and seals and merges cut their output below that. A batch is at most what one
 memtable holds, 4 GiB of keys, 16 GiB of values and 2^28 writes, or 4 GiB in a
@@ -405,8 +403,10 @@ A **form** is a physical layout of a partition's records. The segment is the
 **raw form**. A second form holds the same records in another layout, is
 built from the segment, and can be dropped and built again. Two are built:
 
-- The **compact form** compresses records in groups of about two kilobytes with
-  [LZ4](https://github.com/lz4/lz4) and packs the groups into 4,096-byte pages.
+- The **compact form** packs records, in groups of about two kilobytes, into
+  4,096-byte pages. A group is compressed with
+  [LZ4](https://github.com/lz4/lz4), or, where the form still fits the memory
+  that way, only its keys are packed.
   The first key of each page and a Bloom filter over every key are held in
   memory, so a point read touches at most one page of the file and decodes one
   group. It spends CPU on each read to save page faults. It needs a partition
@@ -499,14 +499,13 @@ before it frees plaintext it lent them.
 The pin and the publisher's sweep are each a store and then a load of the other
 side's word, the store-buffering shape, ordered by sequentially consistent
 accesses. The code for the pins, the publish and a shared table's stripes is
-checked under [loom](https://github.com/tokio-rs/loom), a model checker, by the
-models in `src/db/loom_models.rs` (`sh scripts/check.sh loom`).
+model-checked with [loom](https://github.com/tokio-rs/loom)
+(`src/db/loom_models.rs`).
 
 Beside the caller's writer, a store has a thread for each seal and merge in
-flight, one that installs their output and hands on manifests to the one that
-syncs them, one that keeps the block cache current, and others that build,
-warm and sample forms, sync a segment as it is written, and check segments at
-an open. Under a cipher one more evicts plaintext.
+flight, one that installs their output, one that syncs manifests, one that keeps
+the block cache current, and others that build and sample forms and check
+segments at an open. Under a cipher one more evicts plaintext.
 
 ## Crashes
 
@@ -585,9 +584,8 @@ this store stands:
   says, once for each open and not each time the kernel reads a page in, so a
   page that the device returns wrong later, with no error, is not caught. An
   I/O error under a mapped read, or a file cut short by another process,
-  arrives as `SIGBUS` and ends the process. The store installs no signal
-  handler, which would be the host program's to do ([the Rust
-  guide](rust.md#a-stores-files) states the contract).
+  arrives as `SIGBUS` and ends the process ([the
+  contract](rust.md#a-stores-files)): a signal handler is the host program's.
 - **Performance out of core.** The kernel evicts pages on few threads, faults
   contend for the page table, and unmapping a page interrupts the other cores
   to clear their TLBs. The store pays all three when it is larger than memory.
@@ -597,10 +595,10 @@ this store stands:
   (`src/db/blocks.rs`). The suite does not measure this cost on machines of
   many cores.
 
-What the mapping buys is a hit with no buffer-pool lookup, no pin and no copy.
-A store under its own cipher decrypts from a mapping of the encrypted file
-into a cache it evicts itself (`src/db/pager.rs`): a stall and a `SIGBUS` are
-the same there, and a wrong byte fails authentication.
+What the mapping buys is a hit with no buffer-pool lookup, no pin of its page
+and no copy. A store under its own cipher decrypts from a mapping of the
+encrypted file into a cache it evicts itself (`src/db/pager.rs`): a stall and a
+`SIGBUS` are the same there, and a wrong byte fails authentication.
 
 ## Under a key
 

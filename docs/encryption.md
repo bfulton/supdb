@@ -255,10 +255,11 @@ An envelope names its version the same way, and is refused the same way.
 #### What it costs
 
 Beside the cipher's own time, an ordered load is written to the log as well as
-to its segment. Every option a store in the clear runs with, a store under a
-cipher runs with, but for two. The copy of the ordered index's heads is not
-made, and `Db::checkpoint` is refused, as it is under `Encryption::Kernel`,
-before it touches the store or the destination. `Db::cipher_counts` says what
+to its segment, and the copy of the ordered index's heads is not made. Every
+option means what it means in the clear but `Options::key_check`: each chunk is
+authenticated as it is decrypted, so no key index is checked apart.
+`Db::checkpoint` is refused, as it is under `Encryption::Kernel`, before it
+touches the store or the destination. `Db::cipher_counts` says what
 the cache holds, has decrypted and has given back.
 
 `cargo run --release --features cipher --example cipher_store` has the adapter

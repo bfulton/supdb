@@ -15,9 +15,10 @@ and what they get from it. A store or an input that shows it is best.
 
 - Memory unsafety reachable from the public API, from a store whose files
   were altered, or from an object handed to the browser reader. Accidental
-  damage in a store's files is answered with an error. Files altered by
-  someone who recomputes the checksums may be answered with other data, but
-  never with undefined behaviour. A store under a cipher refuses them.
+  damage in a store's files is answered with an error, within
+  [what is checked](#what-is-checked). Files altered by someone who recomputes
+  the checksums may be answered with other data, but never with undefined
+  behaviour. A store under a cipher never takes altered bytes as its own.
 - A store under a cipher that leaves plaintext on the device, reuses a
   nonce, or takes altered ciphertext as its own.
   [docs/encryption.md](docs/encryption.md) says what the envelope protects,
@@ -36,7 +37,7 @@ and what they get from it. A store or an input that shows it is best.
 
 | | someone who reads the files | someone who changes them |
 |---|---|---|
-| a store in the clear | reads everything | is caught where the change is an accident, not where the checksums were made again |
+| a store in the clear | reads everything | is caught where the change is an accident, but for damage to the last sync's commits, which reads as a torn write; not where the checksums were made again |
 | under the kernel's key | sees sizes, times and how many files there are; between two looks at the device, which blocks changed. Reads everything while the kernel holds the key | as in the clear: the kernel's encryption authenticates nothing |
 | under a cipher | sees sizes, times and how many files there are, the size of each commit, the store's id and the key's | is refused where the byte is decrypted; at the log's end, and with no mark, a cut is read as a torn write |
 | an encrypted segment | sees its length and its key's id | is refused; an older envelope of the same name is not |
@@ -47,7 +48,9 @@ and what they get from it. A store or an input that shows it is best.
   over each data block, at the first read that reaches it after an open and not
   each time the kernel reads its page in again; over each page of a form file;
   and over the log and the manifest. `KeyCheck::Never` leaves out the first and
-  `SegmentOptions::checksums` off the second.
+  `SegmentOptions::checksums` off the second. Damage among the commits of the last sync reads as the log's
+  end ([Damage](docs/rust.md#damage)), and a media error under a mapped read
+  ends the process with `SIGBUS`.
 - **Under a cipher:** a tag over every chunk of every file, checked where the
   chunk is decrypted, before anything reads it.
 - **In the browser:** the same checksums, and the tags of an encrypted object at
