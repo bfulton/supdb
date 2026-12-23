@@ -13,7 +13,9 @@
 //!   retires after it is freed, and everything retired is freed once the
 //!   last pin that held it has left (`a_pin_holds_*`, `two_publishers_*`);
 //! - a stripe's holds exclude each other, and a reader never keeps a copy
-//!   a hold overlapped (`a_stripe_*`).
+//!   a hold overlapped (`a_stripe_*`);
+//! - a read under a commit's mark finds what was stored in the table before
+//!   that mark (`a_read_beside_a_dropped_batch_*`).
 //!
 //! A state a model frees is not given back to the allocator until the
 //! model's run ends, so that a protocol the model breaks is reported by
@@ -25,13 +27,13 @@ use super::{
     asleep_seen, close_to_writes, look_lives, look_stands, publish_over, put_where_empty,
     raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
     seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists, take_waiting,
-    write_begins, write_is_out, write_nests, write_reads_closed, QuietEnd, QuietList, Readers,
-    RetireList,
+    write_begins, write_is_out, write_nests, write_reads_closed, CommitMarks, QuietEnd, QuietList,
+    Readers, RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 
 /// What readers follow: a payload whose cell is 1 while it stands and 0
 /// once a sweep has freed it.
@@ -688,5 +690,32 @@ fn a_stop_beside_an_error_that_waits_is_heard() {
             "a stopped queue that no commit hears of"
         );
         assert!(over.is_null() || over == merges);
+    });
+}
+
+/// A dropped batch taken out of a chain beside a read of its key
+/// (`MemTable::unlink_staged`): the head put back and then the mark moved
+/// past the batch's chunk, the next batch's commit behind it. The read
+/// takes its mark and then the head, and skips a chunk at or past its
+/// watermark (`MemTable::live_offs_into`), so it never reads the dropped
+/// one: at 12, over the one a commit wrote at 5.
+#[test]
+fn a_read_beside_a_dropped_batch_never_reads_its_chunk() {
+    model(2, || {
+        let marks = Arc::new(CommitMarks::new());
+        marks.put(1, 1, 10);
+        // As an entry keeps it: the chunk's offset and one.
+        let head = Arc::new(AtomicU64::new(12 + 1));
+        let (m, h) = (marks.clone(), head.clone());
+        let writer = loom::thread::spawn(move || {
+            h.store(5 + 1, Release);
+            m.put(3, 1, 20);
+            h.store(22 + 1, Release);
+            m.put(4, 1, 30);
+        });
+        let (_, _, wm) = marks.take();
+        let at = head.load(Acquire) - 1;
+        assert!(at != 12 || at >= wm, "a dropped chunk read as a commit's");
+        writer.join().unwrap();
     });
 }

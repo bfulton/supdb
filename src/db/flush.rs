@@ -175,6 +175,7 @@ impl Db {
         }
         if frozen.shared.is_some() {
             self.max_key_stale = true;
+            self.max_key_short = true;
             // A shared table's writes are in no log and took no number of
             // the store's sequence as they were made, so the table takes
             // one at its freeze: its seal then ends past every seal before
@@ -793,9 +794,10 @@ impl Db {
             // it holds every entry: an entry it lacked would be a key the
             // segment never wrote, so a short one is sorted past.
             let have = mem.snaps.best().filter(|h| {
-                let whole = h.ents.len() == mem.len() && h.side.is_empty() && h.fresh.is_empty();
+                let held = mem.entries_held();
+                let whole = h.ents.len() == held && h.side.is_empty() && h.fresh.is_empty();
                 debug_assert!(
-                    whole,
+                    whole || held < mem.len(),
                     "a frozen table's snapshot holds every entry of it once"
                 );
                 whole

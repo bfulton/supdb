@@ -1116,8 +1116,17 @@ impl Db {
     /// one opened under a key a handle wrote made a piece open above over
     /// keys the shared table's pieces held beside it: partitions promoted
     /// from them did not tile, and a merge refused its own key.
+    ///
+    /// One a dropped batch raised (`max_key_high`) is counted again whole,
+    /// and only over an empty live table, where a run could open.
     pub(super) fn refresh_max_key(&mut self) {
-        self.max_key_stale = false;
+        if self.max_key_high && self.mem().is_empty() {
+            return self.recount_max_key();
+        }
+        self.max_key_stale = self.max_key_high;
+        if !std::mem::take(&mut self.max_key_short) {
+            return;
+        }
         let st = self.state();
         let mut best = Db::max_seg_key(&st.segs);
         for t in st.frozen.iter().filter(|t| t.shared.is_some()) {
@@ -1425,10 +1434,7 @@ impl Db {
         ) {
             self.mem_bytes += std::mem::size_of::<u32>();
             self.puts_in_place += 1;
-            self.in_place_at = (
-                self.state().lives,
-                self.r.mem().mark.load(AtomicOrdering::Relaxed),
-            );
+            self.in_place_at = (self.state().lives, self.r.mem().marks.count());
             if self.undo.on && self.undo.at != self.in_place_at {
                 self.undo.begin(self.in_place_at);
             }
@@ -2288,20 +2294,28 @@ impl Db {
     }
 
     /// What is staged, dropped: the log's staging emptied
-    /// (`Wal::unstage`), and the live table left for one that holds what
-    /// its last commit covered and nothing else.
+    /// (`Wal::unstage`), and the live table holding what its last commit
+    /// covered and nothing else.
     ///
-    /// Left, not cut back: a table is never written again below what a
+    /// Nothing is cut back: a table is never written again below what a
     /// reader may hold of it (`Slab::truncate`), and a handle under
     /// `Isolation::Dirty` holds every staged entry and chunk, as a probe
     /// of the index under any isolation holds an entry before it is held
-    /// to its commit's count (`MemTable::get_with`). So a hashed table's
-    /// committed writes are made again in a fresh one
-    /// (`MemTable::copy_committed`), which is published in its place, the
-    /// writer's forms dropped with the table they were of; and an ordered
-    /// run's table is cut to its last commit and closed, as a write the
-    /// run cannot take closes it (`leave_direct`). Nothing where nothing
-    /// is staged in the table.
+    /// to its commit's count (`MemTable::get_with`). So the batch is taken
+    /// out of the chains and left where it lies, which costs what the batch
+    /// holds (`MemTable::unlink_staged`), every form of the table standing:
+    /// a pass of the upkeep's too that a commit whose sync then failed had
+    /// named the batch's own position (`hand_over_upkeep`), since the keys
+    /// put back are logged past it.
+    ///
+    /// Otherwise a hashed table's committed writes are made again in a
+    /// fresh one (`MemTable::copy_committed`), which is published in its
+    /// place, the writer's forms dropped with the table they were of: for a
+    /// batch that wrote over committed values where they lay, and where
+    /// what dropped batches have left outweighs what the table holds
+    /// (`MemTable::outweighed`). An ordered run's table is cut to its last
+    /// commit and closed, as a write the run cannot take closes it
+    /// (`leave_direct`). Nothing where nothing is staged in the table.
     ///
     /// `Err` where the batch cannot be dropped, with the failure kept
     /// (`Db::lost`): see `rollback`.
@@ -2339,6 +2353,20 @@ impl Db {
         if mem.log_len() == mem.committed_log() {
             return Ok(());
         }
+        let over = self.in_place_at == (self.state().lives, mem.marks.count());
+        if !over && !mem.outweighed(self.wkey.writing()) {
+            // A log that cannot be given room leaves the table as it was,
+            // for the copy, whose refusal is the answer.
+            if let Ok(greatest) = mem.unlink_staged(self.wkey.writing()) {
+                if greatest.is_some_and(|k| k == self.max_key.as_slice()) {
+                    self.max_key_stale = true;
+                    self.max_key_high = true;
+                }
+                self.note_dropped();
+                return Ok(());
+            }
+        }
+        SealCounts::add(&self.shared.seal_counts.tables_remade, 1);
         // The fresh table and its copy need blocks: one the kernel or the
         // allocator will not give leaves the batch where it is, and is
         // kept as any batch that cannot be dropped is (`rollback`).
@@ -2358,21 +2386,20 @@ impl Db {
         fresh
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
-        let bytes =
-            if self.in_place_at == (self.state().lives, mem.mark.load(AtomicOrdering::Relaxed)) {
-                if self.wal.frameless {
-                    debug_assert_eq!(
-                        self.undo.at, self.in_place_at,
-                        "the batch's overwrites kept"
-                    );
-                    mem.put_back(self.wkey.writing(), &self.undo);
-                    mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
-                } else {
-                    self.remake_live(&fresh)
-                }
-            } else {
+        let bytes = if over {
+            if self.wal.frameless {
+                debug_assert_eq!(
+                    self.undo.at, self.in_place_at,
+                    "the batch's overwrites kept"
+                );
+                mem.put_back(self.wkey.writing(), &self.undo);
                 mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
-            };
+            } else {
+                self.remake_live(&fresh)
+            }
+        } else {
+            mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
+        };
         let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(e) => return Err(self.keep_lost(e)),
@@ -2515,13 +2542,16 @@ impl Db {
         for t in st.frozen.iter().chain(std::iter::once(&st.mem)) {
             for e in (0..t.len()).map(|i| t.entry(i)) {
                 let k = t.key_of(e);
-                if k > best.as_slice() {
+                // A key only a dropped batch wrote is in no source.
+                if k > best.as_slice() && MemTable::head(e) != NO_CHUNK {
                     best = k.to_vec();
                 }
             }
         }
         self.max_key = best;
         self.max_key_stale = false;
+        self.max_key_high = false;
+        self.max_key_short = false;
     }
 
     /// The open run's table takes no write from here on: no value goes

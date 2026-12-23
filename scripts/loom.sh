@@ -71,6 +71,9 @@
 #                     unset, and the slot is empty behind it;
 #   the stop's order  the answer swapped in before the flag is raised: a
 #                     commit takes the answer and reads the flag unset;
+#   the mark          the count that names a commit's mark stored relaxed
+#                     (`CommitMarks::put`): a read under the mark a dropped
+#                     batch moved finds the head it had put back before;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
@@ -149,6 +152,7 @@ db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
+db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
@@ -387,6 +391,15 @@ red nests src/db.rs db::loom_models::a_write_inside_a_read_beside_a_freeze_reads
 }
 =>
 }
+EOF
+
+red mark src/db.rs db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk \
+  "a dropped chunk read as a commit's" <<'EOF'
+        m.wm.store(wm, AtomicOrdering::Release);
+        self.count.store(n, AtomicOrdering::Release);
+=>
+        m.wm.store(wm, AtomicOrdering::Relaxed);
+        self.count.store(n, AtomicOrdering::Relaxed);
 EOF
 
 red look src/db.rs db::loom_models::a_look_beside_a_publish_trims_what_it_read \

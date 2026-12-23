@@ -1166,12 +1166,20 @@ pub struct Db {
     /// staged behind it (`Db::share`, `Db::note_dropped`): the commit that
     /// looked answers that failure itself (`share_look_failed`).
     pub(super) look_dropped: bool,
+    /// `max_key` is to be looked at before a run of ordered ingest is
+    /// judged against it (`refresh_max_key`): it is short of the store's
+    /// greatest key (`max_key_short`) or may be past it (`max_key_high`).
+    pub(super) max_key_stale: bool,
+    /// The key that is `max_key` was a dropped batch's, and may be in no
+    /// source: counted again where a run could open next, since until then
+    /// a greatest key too high costs a put its tombstone and nothing else.
+    pub(super) max_key_high: bool,
     /// A shared table has been frozen since `max_key` was last brought up
-    /// to the store (`refresh_max_key`): a handle's write, and the
+    /// to the store: a handle's write, and the
     /// writer's own into a shared table, moves no `max_key`, so the keys
     /// such a table took are counted into it before the next run of
     /// ordered ingest is judged against it.
-    pub(super) max_key_stale: bool,
+    pub(super) max_key_short: bool,
     /// Whether the writer's last look found a shared table and no handle
     /// that writes, so that the work since it was done beside none
     /// (`share_look`): the rent is counted from the look that first finds

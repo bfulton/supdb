@@ -5,11 +5,67 @@ use super::*;
 
 /// One commit's write-log length, entry count and watermark, which a
 /// reader on another thread takes as one: see `MemTable::committed_at`.
-#[derive(Default)]
 pub(super) struct CommitMark {
-    pub(super) log: AtomicUsize,
-    pub(super) len: AtomicUsize,
-    pub(super) wm: AtomicU64,
+    pub(super) log: crate::sync::AtomicUsize,
+    pub(super) len: crate::sync::AtomicUsize,
+    pub(super) wm: crate::sync::AtomicU64,
+}
+
+/// The last commit's mark and the one before it, written in turn, and the
+/// count of the commits, which names the one written last. Of its own, for
+/// the model that holds its order (`loom_models`).
+pub(super) struct CommitMarks {
+    marks: [CommitMark; 2],
+    count: crate::sync::AtomicU64,
+}
+
+impl CommitMarks {
+    pub(super) fn new() -> CommitMarks {
+        let none = || CommitMark {
+            log: crate::sync::AtomicUsize::new(0),
+            len: crate::sync::AtomicUsize::new(0),
+            wm: crate::sync::AtomicU64::new(0),
+        };
+        CommitMarks {
+            marks: [none(), none()],
+            count: crate::sync::AtomicU64::new(0),
+        }
+    }
+
+    /// The commits marked so far.
+    #[inline(always)]
+    pub(super) fn count(&self) -> u64 {
+        self.count.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Writer: a commit's three quantities, into the mark the last commit
+    /// did not write, and only then named: whoever takes them finds in the
+    /// table all that was stored before this call.
+    #[inline(always)]
+    pub(super) fn put(&self, log: usize, len: usize, wm: u64) {
+        let n = self.count() + 1;
+        let m = &self.marks[(n & 1) as usize];
+        m.log.store(log, AtomicOrdering::Release);
+        m.len.store(len, AtomicOrdering::Release);
+        m.wm.store(wm, AtomicOrdering::Release);
+        self.count.store(n, AtomicOrdering::Release);
+    }
+
+    /// The last commit's three quantities, all of one commit
+    /// (`MemTable::committed_at`).
+    #[inline(always)]
+    pub(super) fn take(&self) -> (usize, usize, u64) {
+        loop {
+            let n = self.count.load(AtomicOrdering::Acquire);
+            let m = &self.marks[(n & 1) as usize];
+            let log = m.log.load(AtomicOrdering::Acquire);
+            let len = m.len.load(AtomicOrdering::Acquire);
+            let wm = m.wm.load(AtomicOrdering::Acquire);
+            if self.count.load(AtomicOrdering::Relaxed) == n {
+                return (log, len, wm);
+            }
+        }
+    }
 }
 
 /// The memtable, built so that an append allocates nothing per key or per
@@ -658,11 +714,14 @@ pub(super) struct MemTable {
     pub(super) tombs: AtomicUsize,
     /// The last commit's three quantities: the write log's length, the
     /// entry count, and the value arena's tail, a chunk at or past which
-    /// is a write no commit has covered. Two marks written in turn, and
-    /// `mark` counting the commits and so naming the one written last:
-    /// see `commit` and `committed_at`.
-    pub(super) marks: [CommitMark; 2],
-    pub(super) mark: AtomicU64,
+    /// is a write no commit has covered: see `commit` and `committed_at`.
+    pub(super) marks: CommitMarks,
+    /// Whether an entry may hold no chunk: a rollback put back the head of
+    /// a key its batch brought (`unlink_staged`).
+    pub(super) unwritten: std::sync::atomic::AtomicBool,
+    /// The bytes of keys and chunks rollbacks left in the arenas with
+    /// nothing naming them (`unlink_staged`).
+    pub(super) hole_bytes: AtomicUsize,
     /// Indexes a rebuild replaced, each with the epoch it was retired at,
     /// freed once no reader is pinned before that epoch. Writer-only.
     pub(super) retired: WriterOnly<Vec<(u64, Box<Index>)>>,
@@ -1565,7 +1624,8 @@ pub(super) struct MemEntry {
     pub(super) key_off: u32,
     pub(super) klen: u16,
     /// Offset+1 of this key's newest chunk in `vals`, stored after the
-    /// chunk's bytes; 0 = no chunk yet, which no published entry has.
+    /// chunk's bytes; 0 = no chunk, which of the published entries only a
+    /// key a dropped batch brought has (`MemTable::unlink_staged`).
     pub(super) head: AtomicU64,
     pub(super) count: AtomicU32,
 }
@@ -3208,6 +3268,21 @@ impl<T> Slab<T> {
         Ok(())
     }
 
+    /// Writer: room for the next `n` pushes, as `room` makes it for one.
+    pub(super) fn room_for(&self, _: Writing<'_>, n: usize) -> std::io::Result<()> {
+        let at = self.len.load(AtomicOrdering::Relaxed);
+        let last = (at + n.max(1) - 1) >> SLAB_SHIFT;
+        if last >= SLAB_BLOCKS {
+            return Err(past_a_table());
+        }
+        for b in at >> SLAB_SHIFT..=last {
+            if self.blocks[b].load(AtomicOrdering::Relaxed).is_null() {
+                self.grow(b)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writer: whether the next push begins a block the slab has not made,
     /// or cannot, the tests `room` makes: for a caller with something to do past the
     /// block's making, which it does out of its line (`MemTable::log_block`).
@@ -4495,8 +4570,9 @@ impl MemTable {
             keys: ByteArena::new(src(blocks::FOR_ARENA)).ending_at(1 << 32),
             vals: ByteArena::new(src(blocks::FOR_ARENA).huge(huge)),
             tombs: AtomicUsize::new(0),
-            marks: Default::default(),
-            mark: AtomicU64::new(0),
+            marks: CommitMarks::new(),
+            unwritten: std::sync::atomic::AtomicBool::new(false),
+            hole_bytes: AtomicUsize::new(0),
             from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             recs_bound: AtomicUsize::new(usize::MAX),
@@ -4744,8 +4820,9 @@ impl MemTable {
             keys: ByteArena::new(src(blocks::FOR_ARENA)).ending_at(KEYS_BIAS as usize),
             vals: ByteArena::with_shift(STREAM_SHIFT, src(blocks::FOR_ARENA)),
             tombs: AtomicUsize::new(0),
-            marks: Default::default(),
-            mark: AtomicU64::new(0),
+            marks: CommitMarks::new(),
+            unwritten: std::sync::atomic::AtomicBool::new(false),
+            hole_bytes: AtomicUsize::new(0),
             from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             recs_bound: AtomicUsize::new(usize::MAX),
@@ -5057,21 +5134,14 @@ impl MemTable {
         self.entries.truncate(w, n);
     }
 
-    /// Writer: what is written is committed. The quantities go into the
-    /// mark the last commit did not write, and only then does `mark` name
-    /// it.
+    /// Writer: what is written is committed.
     pub(super) fn commit(&self, w: Writing<'_>) {
         // A shared table's every write is visible as it lands: no mark.
         if self.shared.is_some() {
             return;
         }
         let (log, len, wm) = self.staged_at(w);
-        let n = self.mark.load(AtomicOrdering::Relaxed) + 1;
-        let m = &self.marks[(n & 1) as usize];
-        m.log.store(log, AtomicOrdering::Release);
-        m.len.store(len, AtomicOrdering::Release);
-        m.wm.store(wm, AtomicOrdering::Release);
-        self.mark.store(n, AtomicOrdering::Release);
+        self.marks.put(log, len, wm);
     }
 
     /// Writer: the three quantities a commit made now would mark
@@ -5101,10 +5171,10 @@ impl MemTable {
     /// them: a handle that took a commit's log length and the watermark
     /// before it settled that commit's writes into its blocks under a
     /// watermark that hid them, read on past them in the log, and kept
-    /// the old values for the rest of the state. The mark `mark` names
+    /// the old values for the rest of the state. The mark the count names
     /// was finished before it was named, and it is written again only
     /// by the commit after next, which names the other one first: so a
-    /// read that finds `mark` unmoved across its loads read one commit.
+    /// read that finds the count unmoved across its loads read one commit.
     /// A reader never waits on the writer; it goes round again only when
     /// two commits landed inside its three loads.
     pub(super) fn committed_at(&self) -> (usize, usize, u64) {
@@ -5120,16 +5190,7 @@ impl MemTable {
         if self.shared.is_some() {
             return (self.len(), usize::MAX, SEE_ALL);
         }
-        loop {
-            let n = self.mark.load(AtomicOrdering::Acquire);
-            let m = &self.marks[(n & 1) as usize];
-            let log = m.log.load(AtomicOrdering::Acquire);
-            let len = m.len.load(AtomicOrdering::Acquire);
-            let wm = m.wm.load(AtomicOrdering::Acquire);
-            if self.mark.load(AtomicOrdering::Relaxed) == n {
-                return (log, len, wm);
-            }
-        }
+        self.marks.take()
     }
 
     /// The write log's length at the last commit.
@@ -5392,11 +5453,8 @@ impl MemTable {
     /// writes are charged toward the seal as the store charges them
     /// (`Db::append_pinned`, `put_pinned`, `delete`): each entry the last
     /// commit counted, its chain below that commit's watermark, oldest
-    /// first. What a rollback leaves the store reading (`Db::drop_staged`):
-    /// a table is never written again below what a reader may hold of it
-    /// (`Slab::truncate`), and a handle under `Isolation::Dirty` holds
-    /// every staged entry and chunk, so the batch is dropped by leaving
-    /// the table that holds it and not by cutting it out.
+    /// first. What a dropped batch leaves the store reading where it is not
+    /// taken out of the table that holds it (`Db::drop_staged`).
     ///
     /// A put is made again as its delete and its append, which read as it
     /// does, and never through `put`: a second caller takes `put` out of
@@ -5433,7 +5491,7 @@ impl MemTable {
                 at = self.chunk_prev(at);
             }
             debug_assert!(
-                !offs.is_empty(),
+                !offs.is_empty() || self.unwritten.load(AtomicOrdering::Relaxed),
                 "an entry a commit counted holds a chunk of it"
             );
             let hash = fresh.hash(key);
@@ -5458,6 +5516,113 @@ impl MemTable {
         // the next drop would copy nothing.
         fresh.commit(w);
         Ok(bytes)
+    }
+
+    /// Writer: every write past the last commit's mark taken out of the
+    /// chains where it lies, and the mark moved past what it leaves
+    /// (`Db::drop_staged`). For each entry the log names past the mark, the
+    /// head goes back to the newest chunk below the commit's watermark, and
+    /// the count of its values with it, which a count of a frozen table's
+    /// key takes from the entry. Nothing is written over: a handle under
+    /// `Isolation::Dirty` may hold any of the entries and chunks, and they
+    /// stay as they are, a hole in the arenas the next batch begins past.
+    ///
+    /// The entries put back are then logged again, as writes are: every
+    /// form, snapshot and list made of the table is current to a position
+    /// of the log and reads again the keys logged past it, so one that
+    /// took a staged value -- the writer's own, or a copy of the chains
+    /// under a handle that reads what is staged -- is corrected as it is
+    /// for any write.
+    ///
+    /// The heads first, then the log's length, then the mark, each stored
+    /// with a release. A read takes its commit's mark before a head: under
+    /// a mark from before this one the hole's chunks are at or past its
+    /// watermark, and under this one or a later one the head it finds is
+    /// one put back, or a later write's over it. So no read asks anything
+    /// more.
+    ///
+    /// An entry the batch made keeps its number and its place in the index,
+    /// with no chunk: the table says nothing of its key, neither a value
+    /// nor a tombstone, and the older sources answer. A later write of the
+    /// key finds it. What takes the table's entries for keys it holds asks
+    /// `unwritten` (`entries_held`, `slots_in_key_order`).
+    ///
+    /// The greatest key the batch brought, for the caller's own greatest;
+    /// `Err`, with nothing changed, where the log cannot be given room.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unlink_staged(&self, mut w: Writing<'_>) -> std::io::Result<Option<&[u8]>> {
+        debug_assert!(
+            !self.ordered && !self.stream && self.shared.is_none() && !self.log_range,
+            "the one writer's hashed table"
+        );
+        let (log, len, wm) = self.committed_at();
+        let end = self.log_len();
+        self.log.room_for(w.by_ref(), end - log)?;
+        let mut greatest: Option<&[u8]> = None;
+        let mut hole = self.vals.tail(w.by_ref()) - wm as usize;
+        for i in log..end {
+            let (id, _) = self.log_at(i);
+            let e = self.fat(id);
+            let mut at = e.chain_head();
+            if at == NO_CHUNK || at < wm {
+                // Put back at an earlier write of the batch.
+                continue;
+            }
+            let (mut values, mut ended) = (0, false);
+            while at != NO_CHUNK && at >= wm {
+                ended |= self.is_tomb(at);
+                values += u32::from(!ended);
+                at = self.chunk_prev(at);
+            }
+            let count = if ended {
+                // The batch ended the key's values, so the entry's count is
+                // of the batch's alone.
+                let (mut n, mut c) = (0, at);
+                while c != NO_CHUNK && !self.is_tomb(c) {
+                    n += 1;
+                    c = self.chunk_prev(c);
+                }
+                n
+            } else {
+                e.count.load(AtomicOrdering::Relaxed) - values
+            };
+            e.count.store(count, AtomicOrdering::Relaxed);
+            e.head.store(at.wrapping_add(1), AtomicOrdering::Release);
+            if id >= len {
+                debug_assert_eq!(at, NO_CHUNK, "a key no commit wrote");
+                let key = self.key_of(Entry::fat(e));
+                hole += key.len();
+                greatest = greatest.max(Some(key));
+                self.unwritten.store(true, AtomicOrdering::Release);
+            }
+            self.log_write(w.by_ref(), id, false);
+        }
+        self.hole_bytes.fetch_add(hole, AtomicOrdering::Relaxed);
+        self.commit(w);
+        Ok(greatest)
+    }
+
+    /// Whether the hole a rollback would leave (`unlink_staged`), with the
+    /// ones before it, would outweigh what the last commit left written:
+    /// the table is made again instead (`copy_committed`), which costs no
+    /// more than the batches that left the holes did.
+    pub(super) fn outweighed(&self, w: Writing<'_>) -> bool {
+        let wm = self.committed_at().2 as usize;
+        let holes = self.hole_bytes.load(AtomicOrdering::Relaxed);
+        self.vals.tail(w) - wm + holes > wm.saturating_sub(holes)
+    }
+
+    /// The entries that hold a chunk, which are all of them but where a
+    /// rollback left one without (`unwritten`). For a frozen table.
+    pub(super) fn entries_held(&self) -> usize {
+        let n = self.len();
+        if !self.unwritten.load(AtomicOrdering::Acquire) {
+            return n;
+        }
+        (0..n)
+            .filter(|&i| MemTable::head(self.entry(i)) != NO_CHUNK)
+            .count()
     }
 
     /// Writer: a new entry, its key and first chunk written, published by
@@ -6204,7 +6369,12 @@ impl MemTable {
         let n = self.len();
         let mut recs: blocks::BigVec<(u64, u64, u32)> =
             blocks::BigVec::with_capacity(n, blocks::Site::SortRecs, mapped);
+        // A key only a dropped batch wrote is none of the table's.
+        let unwritten = self.unwritten.load(AtomicOrdering::Acquire);
         for i in 0..n {
+            if unwritten && MemTable::head(self.entry(i)) == NO_CHUNK {
+                continue;
+            }
             let (a, b) = key_prefix(self.key_of(self.entry(i)));
             recs.push((a, b, i as u32));
         }
