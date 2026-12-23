@@ -52,7 +52,13 @@
 //!   what it read, as the device took it;
 //! - every other description open on the file at the failure is owed the
 //!   error, once, at its next sync, and one opened after it is owed nothing
-//!   (`errseq_sample` at the open).
+//!   (`errseq_sample` at the open);
+//! - the lost pages stay in the cache, clean, and a read finds them, until
+//!   the file's pages are asked given back (`POSIX_FADV_DONTNEED`): from
+//!   then a read finds what the device holds. A session may answer that ask
+//!   and give back none (`Session::keep_pages`), as a file another process
+//!   maps does. A lost page written again, whatever with, is covered by the
+//!   next sync.
 //!
 //! What it does not model: a write through an open descriptor of a file
 //! whose last name has gone, whose bytes are kept as they were then; a
@@ -232,6 +238,8 @@ struct Sess {
     /// bytes when the sync failed, the pages that differ between them lost
     /// unless written again since.
     lossy: HashMap<Id, (u64, Vec<u8>, Vec<u8>)>,
+    /// Whether an ask for a file's pages gives back none.
+    keeps: bool,
     /// The bytes each sync in flight read as it began, by file, with its
     /// ticket: a sync that began before a failure covers what it read.
     inflight: HashMap<Id, Vec<(u64, Vec<u8>)>>,
@@ -267,6 +275,7 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// The writeback errors recorded on files and not yet dropped, across
 /// sessions: what `close` asks before anything else.
 static WB_LIVE: AtomicUsize = AtomicUsize::new(0);
+
 static STATE: Mutex<State> = Mutex::new(State {
     sessions: Vec::new(),
 });
@@ -1462,6 +1471,9 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
         enter(|| {
             for s in state().sessions.iter_mut().flatten() {
                 s.owed.retain(|&(o, _, _)| o != fd);
+                for r in s.wb.values_mut() {
+                    r.open_at.retain(|&o| o != fd);
+                }
             }
         });
     }
@@ -1609,9 +1621,78 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const libc::iovec, n: c_int) ->
 #[no_mangle]
 pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, n: usize, at: i64) -> isize {
     // SAFETY: as `fsync`.
-    on_fd_over(fd, "pwrite", Some((Some(at), n)), || unsafe {
+    let r = on_fd_over(fd, "pwrite", Some((Some(at), n)), || unsafe {
         libc::syscall(libc::SYS_pwrite64, fd, buf, n, at)
-    }) as isize
+    }) as isize;
+    if r > 0 && ACTIVE.load(Ordering::Acquire) != 0 {
+        written_again(fd, at as usize, r as usize);
+    }
+    r
+}
+
+/// The pages of `[at, at + n)` a failed sync lost, just written: dirty
+/// again, whatever they were written with, so the next sync covers them.
+fn written_again(fd: c_int, at: usize, n: usize) {
+    enter(|| {
+        let (Some(p), Some(id)) = (fd_path(fd), id_of_fd(fd)) else {
+            return;
+        };
+        let mut st = state();
+        let Some(sid) = session_of(&st, &p) else {
+            return;
+        };
+        let Some(s) = st.sessions.get_mut(sid).and_then(|s| s.as_mut()) else {
+            return;
+        };
+        if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
+            let from = at / 4096 * 4096;
+            let to = (at + n).next_multiple_of(4096).min(lost.len());
+            if from < to {
+                if synced.len() < to {
+                    synced.resize(to, 0);
+                }
+                synced[from..to].copy_from_slice(&lost[from..to]);
+            }
+        }
+    });
+}
+
+/// # Safety
+/// libc's `posix_fadvise`: an ask for a file's pages (`DONTNEED`) is a step,
+/// and gives a file a failed sync lost pages of the device's bytes there.
+#[no_mangle]
+pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_int) -> c_int {
+    // SAFETY: the system call of the function's own contract.
+    let real = || unsafe { libc::syscall(libc::SYS_fadvise64, fd, at, len, advice) } as c_int;
+    let real = || if real() == 0 { 0 } else { libc::EINVAL };
+    if advice != libc::POSIX_FADV_DONTNEED || ACTIVE.load(Ordering::Acquire) == 0 {
+        return real();
+    }
+    let kept = enter(|| {
+        let (p, id) = (fd_path(fd)?, id_of_fd(fd)?);
+        let sid = find(&p)?;
+        step(sid, "dropped", &p);
+        let mut st = state();
+        let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
+        if s.keeps {
+            return Some(true);
+        }
+        if let Some((_, synced, lost)) = s.lossy.get(&id) {
+            let now = own_read_fd("an ask for its pages", fd);
+            let device = past_loss(synced, lost, now.clone());
+            if device != now {
+                std::fs::write(format!("/proc/self/fd/{fd}"), &device)
+                    .expect("cutfs: the device's bytes laid back");
+                s.lossy.remove(&id);
+            }
+        }
+        Some(false)
+    })
+    .flatten();
+    if kept == Some(true) {
+        return 0;
+    }
+    real()
 }
 
 /// # Safety
@@ -1878,6 +1959,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             after_sync: None,
             torn: Vec::new(),
             lossy: HashMap::new(),
+            keeps: false,
             inflight: HashMap::new(),
             owed: Vec::new(),
             syncs: 0,
@@ -2027,6 +2109,11 @@ impl Session {
     /// A rule naming syncs to take as not made, for a control.
     pub fn skip(&self, f: Skip) {
         self.with(|s| s.skip = Some(f));
+    }
+
+    /// From here an ask for a file's pages gives back none.
+    pub fn keep_pages(&self) {
+        self.with(|s| s.keeps = true);
     }
 
     /// A rule naming calls to fail as a device would.

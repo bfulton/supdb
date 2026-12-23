@@ -766,14 +766,17 @@ pub(super) fn put_back(
 /// it is not: a name in it is another's, made since.
 fn remove_empty(dir: &Path) -> Result<()> {
     match vault::remove_dir(dir) {
-        Ok(()) => match dir.parent() {
-            Some(p) if !p.as_os_str().is_empty() => vault::sync_dir(p),
-            // A name of one component, in the working directory.
-            Some(_) => vault::sync_dir("."),
-            None => Ok(()),
-        },
+        Ok(()) => vault::sync_dir(parent_of(dir)),
         Err(_) if !vault::names(dir)?.is_empty() => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+/// The directory `path`'s own name is in.
+pub(super) fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 
@@ -990,8 +993,8 @@ pub(super) fn manifest_encode_as(
 }
 
 /// `manifest_encode_as` with the log file the slot needs behind the format
-/// word (`Manifest::needs_log`), where a format is recorded: zero says
-/// nothing is known of it. A reader from before the word stops at the
+/// word (`Manifest::needs_log`), where a format is recorded: zero is
+/// the store's first. A reader from before the word stops at the
 /// format and never reads it. Behind it the slot's checks
 /// (`MANIFEST_CLEAN` where `clean`), which a reader from before them never
 /// reads and a release from before them never writes.
@@ -1217,12 +1220,21 @@ pub(super) fn manifest_names_v4(body: &mut Vec<u8>, names: &[String], pending: &
     }
 }
 
+/// The bytes a slot's fences may come to before each further name has to
+/// be a file of the store. A fence is written as what it shares with the
+/// one before it, so a few bytes of a slot can stand for a name of a
+/// quarter of a megabyte: a store whose keys are that long holds a file for
+/// each such name, and a slot made up to exhaust the open does not.
+const FENCES_FREE: usize = 16 << 20;
+
 /// The `n` names of a version-4 body from `at` (`manifest_names_v4`), the
-/// pending ones beside them, and where the names end.
+/// pending ones beside them, and where the names end. `there` says whether
+/// a name is a file of the store, asked past `FENCES_FREE`.
 pub(super) fn manifest_names_v4_parse(
     body: &[u8],
     mut at: usize,
     n: usize,
+    there: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(Vec<String>, Vec<String>, usize)> {
     let short = || err("manifest is truncated");
     let take = |at: &mut usize, k: usize| -> Result<&[u8]> {
@@ -1240,6 +1252,7 @@ pub(super) fn manifest_names_v4_parse(
     }
     let mut pending = Vec::new();
     let mut prev: Vec<u8> = Vec::new();
+    let mut fences = 0usize;
     for _ in 0..n {
         let k = take(&mut at, 1)?[0];
         let name = match k & !NAME_PENDING_BIT {
@@ -1268,7 +1281,14 @@ pub(super) fn manifest_names_v4_parse(
                     1 => Some(fence(&mut at)?),
                     _ => return Err(err("manifest fence's tag is neither none nor one")),
                 };
-                fenced_name(kind, id, seq, &lo, hi.as_deref())
+                fences += lo.len() + hi.as_ref().map_or(0, Vec::len);
+                let name = fenced_name(kind, id, seq, &lo, hi.as_deref());
+                if fences > FENCES_FREE && !there(&name) {
+                    return Err(err(&format!(
+                        "manifest names {name:.60}.., which is missing from the directory"
+                    )));
+                }
+                name
             }
             _ => return Err(err("manifest name's kind is unknown")),
         };
@@ -1367,7 +1387,14 @@ pub(super) fn manifest_image(
 pub(super) fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
     let Some(v) = vault::under(dir) else {
         manifest_of_version_1(dir, buf)?;
-        return manifest_parse(buf);
+        // A name of the directory, or of the table behind the manifest.
+        let mut table: Option<std::collections::HashSet<String>> = None;
+        return manifest_parse_with(buf, &mut |name| {
+            vault::exists(dir.join(name))
+                || table
+                    .get_or_insert_with(|| manifest_table_names(buf))
+                    .contains(name)
+        });
     };
     #[cfg(not(feature = "cipher"))]
     match v {}
@@ -1508,8 +1535,10 @@ pub(super) struct Manifest {
     /// durable that covers it, so where the slot an open takes needs a
     /// log file the directory lacks, a newer slot had retired it and the
     /// open has fallen back past that slot's writes (`Db::open_refusals`).
-    /// Zero where nothing is known: a slot from before the word, a store
-    /// that has retired nothing, a checkpoint, which holds no log.
+    /// Zero where none has retired: the slot needs the store's first log
+    /// file, 0, which a checkpoint's or a creation's slot is written before.
+    /// In a slot of a format before this release's (`STORE_FORMAT`), zero
+    /// may be of a store that had retired some, and says nothing.
     pub(super) needs_log: u64,
     /// Whether the slot says that no partition it names holds a record with
     /// no value (`MANIFEST_CLEAN`): what a release that keeps the rule
@@ -1543,13 +1572,37 @@ thread_local! {
     pub(super) static NAMES_SIZED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// The names the table of extents behind the manifest in `buf` lists; none
+/// where there is no whole one.
+#[cold]
+fn manifest_table_names(buf: &[u8]) -> std::collections::HashSet<String> {
+    let rows = (|| {
+        let seq = u64::from_le_bytes(buf.get(9..17)?.try_into().ok()?);
+        let len = u32::from_le_bytes(buf.get(17..21)?.try_into().ok()?) as usize;
+        let rest = buf.get(25 + len..)?;
+        let n = onefile::One::section_len(rest)?;
+        onefile::One::parse(seq, &rest[..n]).ok()
+    })();
+    rows.into_iter().flatten().map(|r| r.0).collect()
+}
+
+/// One manifest parsed whose names are asked of nothing: a sealed slot's,
+/// which its cipher's tag says the store wrote, and a test's.
+#[cfg(any(test, feature = "cipher"))]
+pub(super) fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
+    manifest_parse_with(buf, &mut |_| true)
+}
+
 /// One manifest file parsed, of version 4 or 3. A file that fails its CRC
 /// is a torn write and is refused. Out of line: in a build without the
 /// `cipher` feature its sealed caller is gone, and the parse was inlined
 /// into `Db::open`, where the count by function holds it apart (`cost`,
 /// the `merge` probe).
 #[inline(never)]
-pub(super) fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
+pub(super) fn manifest_parse_with(
+    buf: &[u8],
+    there: &mut dyn FnMut(&str) -> bool,
+) -> Result<Manifest> {
     let version = if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC {
         4u8
     } else if buf.len() >= 25 && &buf[..9] == MANIFEST_MAGIC_V3 {
@@ -1582,7 +1635,7 @@ pub(super) fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     let covered = u64::from_le_bytes(body[..8].try_into().unwrap());
     let n = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
     let (mut names, mut pending, mut p) = if version >= 4 {
-        manifest_names_v4_parse(body, 12, n)?
+        manifest_names_v4_parse(body, 12, n, there)?
     } else {
         (names_for(n, body.len()), Vec::new(), 12usize)
     };
@@ -1633,6 +1686,11 @@ pub(super) fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
         Some(w) => u32::from_le_bytes(w.try_into().unwrap()),
         _ => 0,
     };
+    // A log file with no number after it is none the store can have
+    // (`Db::log_refusal`).
+    if seq >= NUMBER_END || covered >= NUMBER_END {
+        return Err(err("manifest holds a number no store counts to"));
+    }
     // A store kept in one file: the table of its files' places, behind the
     // manifest and under the manifest's sequence, so a slot whose write was
     // torn between the two is a torn slot.
@@ -1660,6 +1718,37 @@ pub(super) fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
     })
 }
 
+/// Where a store's own numbers -- a commit's sequence, a slot's, a log
+/// file's id -- end: each counts one at a time from zero, so one at or past
+/// it in a file is damage, and the number after any below it does not wrap.
+pub(super) const NUMBER_END: u64 = 1 << 62;
+
+/// A slot's bytes read from `f` into `buf`: as many as its own words say it
+/// holds, the manifest's and then the table of extents behind it, and not
+/// what stands past them, which is an older manifest's tail or anything at
+/// all. The lengths are not checked here: a slot cut short is read to its
+/// end, and refused by its parse.
+fn manifest_read(f: &mut vault::File, buf: &mut Vec<u8>) -> Result<()> {
+    let mut upto = |buf: &mut Vec<u8>, n: usize| -> Result<bool> {
+        let more = n.saturating_sub(buf.len()) as u64;
+        Read::by_ref(f).take(more).read_to_end(buf)?;
+        Ok(buf.len() >= n)
+    };
+    let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) as usize;
+    // Magic, sequence and length, as a manifest's own head and a sealed
+    // slot's both begin; a manifest's own has its checksum behind them.
+    if !upto(buf, 21)? {
+        return Ok(());
+    }
+    let own = &buf[..MANIFEST_HEAD.len()] == MANIFEST_HEAD;
+    let end = if own { 25 } else { 21 } + word(&buf[17..21]);
+    if upto(buf, end + 16)? && onefile::One::is_section(&buf[end..]) {
+        let n = word(&buf[end + 8..end + 12]);
+        upto(buf, end + 16 + n)?;
+    }
+    Ok(())
+}
+
 /// Every valid slot, newest first by publish sequence; empty when neither
 /// exists -- a store that has never sealed, or one written before
 /// manifests. An empty slot is one made and never written. A slot that
@@ -1681,7 +1770,7 @@ pub(super) fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<va
         let mut buf = Vec::new();
         match vault::open(dir.join(slot)) {
             Ok(mut f) => {
-                f.read_to_end(&mut buf)?;
+                manifest_read(&mut f, &mut buf)?;
                 vault::note_file("read_slot", dir.join(slot), &f);
                 files[i] = Some(f);
             }
@@ -2969,6 +3058,63 @@ mod store_format {
             .to_string();
         assert!(e.contains("not a plain file"), "{e}");
         assert_eq!(the_directory(&d), before, "the directory is left as found");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A number no store counts to, in a slot under a checksum made for it
+    /// or in the name of a file, is damage: the next one after it would wrap
+    /// to the first. Each open answers an error that says so, and leaves
+    /// the directory as found.
+    #[test]
+    fn a_sequence_or_an_id_with_none_after_it_is_refused_and_left_as_found() {
+        let (d, m) = a_store("manifest-last-number");
+        let slot = |seq, covered, needs| {
+            manifest_encode_with(seq, covered, &m.names, &[], Some(m.format), needs, m.clean)
+        };
+        let was: Vec<_> = MANIFEST_SLOTS
+            .iter()
+            .map(|s| std::fs::read(d.join(s)).ok())
+            .collect();
+        for (what, forged) in [
+            ("the slot's own", slot(u64::MAX, m.covered, m.needs_log)),
+            ("covered", slot(m.seq + 2, u64::MAX, m.needs_log)),
+            ("the log's", slot(m.seq + 2, m.covered, u64::MAX)),
+            ("a segment's", {
+                let name = format!("seg-{}-{:016}.sup", u64::MAX, m.covered);
+                std::fs::write(d.join(&name), b"").unwrap();
+                let names = [name];
+                manifest_encode_with(m.seq + 2, m.covered, &names, &[], Some(m.format), 0, false)
+            }),
+        ] {
+            for s in MANIFEST_SLOTS {
+                std::fs::write(d.join(s), &forged).unwrap();
+            }
+            let before = the_directory(&d);
+            let e = Db::open(&d, Options::default()).err().expect(what);
+            assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{what}: {e}");
+            assert_eq!(the_directory(&d), before, "{what}: left as found");
+        }
+        std::fs::remove_file(d.join(format!("seg-{}-{:016}.sup", u64::MAX, m.covered))).unwrap();
+        for (s, was) in MANIFEST_SLOTS.iter().zip(was) {
+            match was {
+                Some(b) => std::fs::write(d.join(s), b).unwrap(),
+                None => std::fs::remove_file(d.join(s)).unwrap(),
+            }
+        }
+        for name in [
+            format!("wal-{}", u64::MAX),
+            format!("direct-{}.tmp", u64::MAX),
+            format!("cov-{:016}-{}", 1, u64::MAX),
+        ] {
+            std::fs::write(d.join(&name), b"").unwrap();
+            let before = the_directory(&d);
+            let e = Db::open(&d, Options::default()).err().expect(&name);
+            assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{name}: {e}");
+            assert!(e.to_string().contains("no store counts to"), "{name}: {e}");
+            assert_eq!(the_directory(&d), before, "{name}: left as found");
+            std::fs::remove_file(d.join(&name)).unwrap();
+        }
+        Db::open(&d, Options::default()).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

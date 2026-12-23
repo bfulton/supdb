@@ -1239,6 +1239,8 @@ pub(super) struct Shared {
     /// An error of the segment work's, for the writer's next commit to
     /// return: one slot, the first error kept.
     pub(super) maint_err: crate::sync::AtomicPtr<std::io::Error>,
+    /// Whether a `fork` left the store to this process's parent.
+    pub(super) forked: forked::Forked,
     /// The store is closing: the segment work's thread joins what is in
     /// flight and lands nothing more, as a writer dropped mid-seal did.
     pub(super) maint_stop: std::sync::atomic::AtomicBool,
@@ -2204,6 +2206,7 @@ unsafe impl Send for RetiredZ {}
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        self.unlist();
         let p = self.state.load(AtomicOrdering::Relaxed);
         if !p.is_null() {
             // SAFETY: published by the writer, owned here.
@@ -2461,6 +2464,10 @@ impl Shared {
     #[cold]
     #[inline(never)]
     pub(super) fn kept_err(&self) -> std::io::Error {
+        // Before the lock, which a thread of the parent's may have held.
+        if self.forked.here() {
+            return forked::refusal();
+        }
         let cause = self.wedge_cause.lock().unwrap_or_else(|p| p.into_inner());
         match cause.as_ref() {
             Some((what, e)) => kept_answer(what, e),

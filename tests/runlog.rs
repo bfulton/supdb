@@ -392,6 +392,80 @@ fn runs_and_frames_come_back_whole_and_stay_so() {
     }
 }
 
+/// What a range's note holds decides nothing about the log's deletes: with
+/// the key in it another of the store's, the keys written over and deleted
+/// before the run read as they were left, or the open is refused.
+#[test]
+fn a_damaged_note_of_a_runs_range_brings_no_deleted_key_back() {
+    let opts = || Options {
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let d = scratch("note-damaged");
+    let mut db = Db::create(&d, opts()).unwrap();
+    for i in [900u64, 800, 700] {
+        db.put(&key(i), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.hold_seal_landing(true);
+    db.put(&key(800), b"new");
+    db.delete(&key(900));
+    db.commit().unwrap();
+    db.seal().unwrap();
+    ordered_batch(&mut db, 1);
+    db.crash();
+    let left = |db: &Db, what: &str| {
+        assert_eq!(values(db, &key(700)), [b"old".to_vec()], "{what}");
+        assert_eq!(values(db, &key(800)), [b"new".to_vec()], "{what}");
+        assert!(values(db, &key(900)).is_empty(), "{what}: deleted");
+        assert!(holds(db, 1), "{what}: the run");
+    };
+    let db = Db::open(&d, inline(opts())).unwrap();
+    left(&db, "the first open");
+    db.crash();
+    let notes = names(&d, "cov-");
+    assert_eq!(notes.len(), 1, "premise: the range noted");
+    let whole = std::fs::read(d.join(&notes[0])).unwrap();
+    let first = key(BATCH).to_vec();
+    assert!(whole.ends_with(&first), "premise: by the run's first key");
+    let head = whole.len() - first.len();
+    let other = [&whole[..head], &key(700)[..]].concat();
+    let mut opened = 0;
+    let mut cases = vec![
+        ("whole".to_string(), whole.clone()),
+        ("as v0.1.0 wrote it".to_string(), first),
+        ("another key".to_string(), other),
+        ("zeroes".to_string(), vec![0; whole.len()]),
+    ];
+    cases.extend((0..whole.len()).map(|n| (format!("cut to {n}"), whole[..n].to_vec())));
+    for at in 0..whole.len() {
+        let mut b = whole.clone();
+        b[at] ^= 1;
+        cases.push((format!("byte {at} changed"), b));
+    }
+    for (what, bytes) in &cases {
+        let c = copy_of(&d, &format!("note-{}", what.replace(' ', "-")));
+        std::fs::write(c.join(&notes[0]), bytes).unwrap();
+        match Db::open(&c, inline(opts())) {
+            Ok(db) => {
+                opened += 1;
+                left(&db, what);
+            }
+            Err(e) => {
+                let e = e.to_string();
+                assert!(
+                    e.contains(&notes[0]) && e.contains("damaged"),
+                    "{what}: {e}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&c);
+    }
+    assert_eq!(opened, 3, "whole, as v0.1.0 wrote it, and empty");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run every commit of which was synced, frames behind it, and the run's
 /// file gone: not a tail a crash may take, since the policy promised every
 /// one of those commits, so the open refuses as it refuses a log with a

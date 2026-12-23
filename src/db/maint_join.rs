@@ -293,11 +293,7 @@ impl Maint {
                 fences.as_ref().map_or(0, |f| f.len())
             );
         }
-        let pb = self
-            .opts
-            .partition_bytes
-            .unwrap_or(self.opts.seal_bytes)
-            .max(1);
+        let pb = self.opts.partition_limit();
         // The inputs' files together, read once for the count of parts and
         // the records cut, and a length that cannot be read answered here:
         // counted as no bytes, it left the cut off and the merge met the
@@ -929,6 +925,9 @@ impl Maint {
 /// it is `Db::crash`'s.
 impl Drop for Db {
     fn drop(&mut self) {
+        if self.shared.forked.here() {
+            return self.drop_in_child();
+        }
         let _op = self.op();
         self.end_writes();
         // A test's holds on the seal thread, on the form's builder, on the

@@ -3152,23 +3152,22 @@ impl Reader {
                 let want = left.min(page);
                 // Advised as `scan_below`'s pages are.
                 let span = seen.saturating_add(want);
-                let (_, on) =
-                    self.scan_walk(&at, (want, left), span, since, |k, v| {
-                        if ended {
+                let (_, on) = self.scan_walk(&at, (want, left), span, since, |k, v| {
+                    if ended {
+                        return;
+                    }
+                    if first || last.as_slice() != k {
+                        if !within(k) {
+                            ended = true;
                             return;
                         }
-                        if first || last.as_slice() != k {
-                            if !within(k) {
-                                ended = true;
-                                return;
-                            }
-                            first = false;
-                            kept += 1;
-                            last.clear();
-                            last.extend_from_slice(k);
-                        }
-                        f(k, v)
-                    })?;
+                        first = false;
+                        kept += 1;
+                        last.clear();
+                        last.extend_from_slice(k);
+                    }
+                    f(k, v)
+                })?;
                 seen += kept;
                 next = on.filter(|k| !ended && within(&k[..k.len() - 1]));
                 if next.is_some() && slot.is_some() {

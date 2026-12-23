@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The magic a range's note begins with (`Db::write_cov`), the CRC of the
+/// key behind it and the key following.
+const COV_MAGIC: &[u8; 8] = b"SUPDBCOV";
+
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
     /// which is the read-your-writes contract `Store::read_all` set.
@@ -257,18 +261,51 @@ impl Db {
         Ok(())
     }
 
-    /// The open's refusals of the slot it takes, made before it removes
-    /// or writes anything, so that a store it cannot read as the slot says
-    /// is left as it was found. Every segment the slot names is in the
-    /// directory, since a slot names only what is durable and a landing
-    /// removes nothing until the slot that stops naming it is: in the clear by the open's listing
-    /// (`listed`, sorted), under a cipher by each envelope looked for,
-    /// since the listing there is of the names a slot gave the store.
+    /// The ids of the log files among a directory's names.
+    pub(super) fn log_ids(listed: &[String]) -> impl Iterator<Item = u64> + '_ {
+        listed
+            .iter()
+            .filter_map(|n| n.strip_prefix("wal-")?.parse().ok())
+    }
+
+    /// The names of a store held to the numbers one counts to
+    /// (`NUMBER_END`), those the slot taken gives (`names`) and those of the
+    /// log files and runs in the directory (`listed`): the next of each
+    /// takes the number after the greatest there is.
+    pub(super) fn number_refusal(names: &[String], listed: &[String]) -> Result<()> {
+        let past = |n: &&String| {
+            let id = Db::name_id(n).or_else(|| {
+                let run = n
+                    .strip_prefix("direct-")
+                    .and_then(|r| r.strip_suffix(".tmp"));
+                run.or_else(|| n.strip_prefix("wal-"))?.parse().ok()
+            });
+            let ends = [id, Db::name_end_seq(n), Db::cov_range(n).map(|r| r.1)];
+            ends.into_iter().flatten().any(|i| i >= NUMBER_END)
+        };
+        let logs = listed
+            .iter()
+            .filter(|n| ["wal-", "direct-", "cov-"].iter().any(|p| n.starts_with(p)));
+        match names.iter().chain(logs).find(past) {
+            Some(n) => Err(err(&format!(
+                "refused: {n} has a number no store counts to; nothing was removed"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// The slot taken held to the log file it needs (`Manifest::needs_log`):
     /// a log file retires only behind a slot known durable that covers it,
     /// and that slot needs a later one, so where the file is gone a newer
     /// slot retired it and the open is falling back past that slot's
     /// writes, which no log holds now. Refused with every file as found.
+    ///
+    /// Zero, where it says that none had retired (`told`), needs the
+    /// store's first log file once there is a second: the first is named
+    /// durably before a second is made, by the creation or by the
+    /// rotation (`Db::rotate_wal_as`), so a later one listed (`listed`)
+    /// with the first gone says a newer slot retired the first.
+    ///
     /// Under a cipher, where the slot says a `place`, the same of the file
     /// that is in and every file after it: with none of them there the log
     /// from the place on is gone. And where that file is the last, with
@@ -278,12 +315,12 @@ impl Db {
     pub(super) fn log_refusal(
         dir: &Path,
         slot: &str,
+        told: bool,
         needs_log: u64,
         place: Option<vault::Place>,
         listed: &[String],
     ) -> Result<()> {
-        let id_of = |n: &String| n.strip_prefix("wal-")?.parse::<u64>().ok();
-        let last = listed.iter().filter_map(id_of).max();
+        let last = Db::log_ids(listed).max();
         let needs_log = match place {
             Some(p) if last < Some(p.id) => p.id,
             _ => needs_log,
@@ -293,7 +330,8 @@ impl Db {
                 return Err(Wal::header_gone(slot, p.id));
             }
         }
-        if needs_log == 0 && place.is_none() {
+        let first_gone = told && Db::log_ids(listed).any(|i| i > 0);
+        if needs_log == 0 && place.is_none() && !first_gone {
             return Ok(());
         }
         let name = format!("wal-{needs_log:08}");
@@ -362,6 +400,14 @@ impl Db {
         Ok(check_store_format(named, 1).expect_err("version 1 is refused"))
     }
 
+    /// The open's refusals of the slot it takes, made before it removes
+    /// or writes anything, so that a store it cannot read as the slot says
+    /// is left as it was found. Every segment the slot names is in the
+    /// directory, since a slot names only what is durable and a landing
+    /// removes nothing until the slot that stops naming it is: in the clear
+    /// by the open's listing (`listed`, sorted), under a cipher by each
+    /// envelope looked for, since the listing there is of the names a slot
+    /// gave the store.
     pub(super) fn open_refusals(
         dir: &Path,
         slot: &str,
@@ -483,16 +529,17 @@ impl Db {
             let (Some(id), Some(end)) = (Db::name_id(u), Db::name_end_seq(u)) else {
                 continue;
             };
-            // What a segment past what the slot covers says it is, in its
-            // first page: a run's piece, a merge's output, or neither -- a
-            // seal's. Read only there, where both questions are asked; one
-            // that cannot be read says nothing.
-            let head = if end > sealed {
+            // What a segment that may hold writes past what the slot covers
+            // says it is, in its first page: a run's piece, a merge's
+            // output, or neither -- a seal's. Read only there, where the
+            // questions are asked; one that cannot be read says nothing.
+            let head = if end >= sealed {
                 SegmentWriter::head_of(&dir.join(u)).unwrap_or_default()
             } else {
                 Vec::new()
             };
-            let run = run_note_start(&head).is_some();
+            let run_start = run_note_start(&head).map(|(start, _)| start);
+            let run = run_start.is_some();
             let merge = merge_note_end(&head).is_some();
             // A run's piece past what the slot covers holds records no log
             // does, and its temp name is what holds them until a manifest
@@ -521,8 +568,13 @@ impl Db {
             // fell back past the one that named it, and with that slot's
             // landing the output's inputs, the run's temp names among
             // them, may have retired. Its id may stand below the slot's
-            // highest, as a run's may.
-            let past = end > sealed && merge;
+            // highest, as a run's may. And so is the piece an open made of
+            // a run it took (`finish_run`): named by what the slot covered
+            // and not by where the run ends, it starts there or past there,
+            // and its temp name goes once the slot that names it is on the
+            // device.
+            let recovered = end == sealed && run_start.is_some_and(|s| s >= sealed);
+            let past = end > sealed && merge || recovered;
             if id < next_id && !past {
                 continue;
             }
@@ -566,6 +618,38 @@ impl Db {
         Ok(())
     }
 
+    /// Every file of `dir` whose bytes an open trusts because it reads them,
+    /// and syncs or builds on, taken from the device (`vault::from_device`):
+    /// the manifest's slots, the log's files, the runs of ordered ingest and
+    /// the ranges an open noted. A sync of any may have failed in a life
+    /// before this one. A segment a slot names is none of them: it was named
+    /// once its fsync had returned, and one named before
+    /// (`Options::manifest_pending`) is asked where it is read back
+    /// (`Db::pending_whole`).
+    pub(super) fn from_device(dir: &Path) -> Result<()> {
+        for name in vault::names(dir)? {
+            let log = name.starts_with("wal-") && !name.ends_with(".aside");
+            let run = name.starts_with("direct-") && name.ends_with(".tmp");
+            let slot = MANIFEST_SLOTS.contains(&name.as_str());
+            let range = Db::cov_range(&name).is_some();
+            if log || run || slot || range {
+                let p = dir.join(&name);
+                let taken = vault::from_device(&p).and_then(|written| match written {
+                    // Which no step after this syncs.
+                    true if range => vault::open(&p)?.sync_data(),
+                    _ => Ok(()),
+                });
+                taken.map_err(|e| {
+                    vault::reworded(
+                        &e,
+                        format!("the open could not take {name} from the device: {e}"),
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether every segment in `names` reads back whole: its superblock
     /// and key section's checksum row at the open, and every block's
     /// checksum over a walk of every record (`Options::manifest_pending`).
@@ -577,6 +661,11 @@ impl Db {
     /// or in the segments a slot names.
     pub(super) fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> Result<bool> {
         let mut whole = true;
+        // Not their ordered indexes, which an open makes again from the
+        // segments' keys where they do not check out.
+        for name in names {
+            vault::from_device(dir.join(name))?;
+        }
         for name in names {
             let seg = match Seg::open(
                 dir,
@@ -628,9 +717,9 @@ impl Db {
         Ok(whole)
     }
 
-    /// The name of the empty file that says a piece holds the sequence
-    /// numbers `[a, b)` of a run an open took (`Db::open`), and the range
-    /// out of such a name.
+    /// The name of the file that says a piece holds the sequence numbers
+    /// `[a, b)` of a run an open took (`Db::open`), and the range out of
+    /// such a name.
     pub(super) fn cov_name(a: u64, b: u64) -> String {
         format!("cov-{a:016}-{b:016}")
     }
@@ -644,17 +733,108 @@ impl Db {
     /// The range `[a, b)` a run this open took holds noted (`cov_name`),
     /// with the run's first key in the file: the next open reads the run's
     /// place from it where the temp name is gone, for the replay's order of
-    /// a delete before the run (`Db::open`, `stale_deletes`).
+    /// a delete before the run (`Db::open`, `stale_deletes`). The key stands
+    /// behind a magic and a CRC (`Db::cov_first`). The file is made under
+    /// its own name: the run's temp name stands until this returns, and an
+    /// open that finds the file cut short takes the run from there.
     pub(super) fn write_cov(dir: &Path, a: u64, b: u64, first: &[u8]) -> Result<()> {
         if a < b {
             let mut f = vault::create(dir.join(Db::cov_name(a, b)))?;
             if !first.is_empty() {
-                f.write_all(first)?;
+                let mut note = COV_MAGIC.to_vec();
+                note.extend_from_slice(&crc32(first).to_le_bytes());
+                note.extend_from_slice(first);
+                f.write_all(&note)?;
                 f.sync_data()?;
             }
             vault::sync_dir(dir)?;
         }
         Ok(())
+    }
+
+    /// The run's first key out of a range's note, `None` where its CRC does
+    /// not hold. Bytes with no magic are a key alone, as the release v0.1.0
+    /// wrote it, or a magic damaged, which is no key of the store
+    /// (`Db::ranges_held` asks).
+    fn cov_first(note: &[u8]) -> Option<&[u8]> {
+        let Some(rest) = note.strip_prefix(COV_MAGIC) else {
+            return Some(note);
+        };
+        let (crc, first) = rest.split_first_chunk()?;
+        (!first.is_empty() && crc32(first) == u32::from_le_bytes(*crc)).then_some(first)
+    }
+
+    /// The ranges of runs an earlier open took (`cov_name`) that a segment
+    /// the slot taken names (`live`) holds, each with the run's first key:
+    /// the one answer to whether a run's numbers are held, for every step of
+    /// the open that asks. The file alone does not say it: the slot that
+    /// named the piece may be the one passed over, and the slot taken is
+    /// from before it. Such a run is taken again from its temp name, which a
+    /// crash may have kept or brought back, and whose range is then none
+    /// here; and the open is refused, before it changes anything, where that
+    /// name is gone or holds less than the range says.
+    ///
+    /// A run's keys stood above every key of the store as it was written,
+    /// so its first is in no segment but its piece and what a merge made of
+    /// that. A file that holds no key was cut short before the temp name
+    /// went, where there is one.
+    pub(super) fn ranges_held(
+        dir: &Path,
+        listed: &[String],
+        sealed: u64,
+        live: &[String],
+    ) -> Result<Vec<(u64, u64, Vec<u8>)>> {
+        let mut held = Vec::new();
+        for name in listed {
+            let Some((a, b)) = Db::cov_range(name).filter(|&(_, b)| b > sealed) else {
+                continue;
+            };
+            let mut note = Vec::new();
+            vault::open(dir.join(name))?.read_to_end(&mut note)?;
+            let first = Db::cov_first(&note);
+            let mut tmp = None;
+            for n in listed {
+                let p = dir.join(n);
+                if n.starts_with("direct-")
+                    && n.ends_with(".tmp")
+                    && vault::len(&p)? > 0
+                    && SegmentWriter::run_start_of(&p)?.is_some_and(|(start, _)| start == a)
+                {
+                    tmp = Some(p);
+                }
+            }
+            let mut there = first.is_some_and(<[u8]>::is_empty) && tmp.is_none();
+            let key = first.filter(|k| !k.is_empty());
+            for n in live {
+                let Some(key) = key.filter(|k| !there && Db::name_takes(n, k)) else {
+                    continue;
+                };
+                there = Blob::open(vault::map(dir.join(n))?)?.lookup(key).is_some();
+            }
+            if there {
+                held.push((a, b, key.unwrap_or_default().to_vec()));
+                continue;
+            }
+            let again = match &tmp {
+                Some(p) => SegmentWriter::walk_run(p)?.len() as u64,
+                None => 0,
+            };
+            if again < b - a {
+                return Err(err(&format!(
+                    "refused: {name} says a run of ordered ingest was taken into a segment, \
+                     which {}, and the run's temp name holds {again} of its {} records; \
+                     nothing was removed",
+                    match first {
+                        Some(_) =>
+                            "the manifest slot taken does not name: a newer slot was \
+                             passed over, or the file is damaged",
+                        None => "it does not say, being damaged",
+                    },
+                    b - a
+                )));
+            }
+        }
+        Ok(held)
     }
 
     /// The run `id` an open recovered, made a piece where it lies and
@@ -681,18 +861,12 @@ impl Db {
         facts: &mut Vec<(String, (BlockedBloom, Tombs))>,
         slots: &mut OpenSlots,
     ) -> Result<()> {
-        let last_lo: Option<Vec<u8>> = live
-            .iter()
-            .filter(|n| n.starts_with("par-"))
-            .filter_map(|n| {
-                let f: Vec<&str> = n.trim_end_matches(".sup").split('-').collect();
-                (f.len() == 4 && f[3].is_empty())
-                    .then(|| unhex(f[2]))
-                    .flatten()
-            })
-            .next();
+        let last_lo = live.iter().find_map(|n| match fenced_fields(n) {
+            Some((NAME_PAR, _, _, lo, None)) => Some(lo.to_string()),
+            _ => None,
+        });
         let name = match &last_lo {
-            Some(lo) => format!("pcs-{id:08}-{sealed:016}-{}-.sup", fence_hex(lo)),
+            Some(lo) => format!("pcs-{id:08}-{sealed:016}-{lo}-.sup"),
             None => Db::seg_name(id, sealed),
         };
         let w = PieceWriter::resume_run(tmp, &Db::segment_opts(opts), run, run_start)?;
@@ -756,6 +930,7 @@ impl Db {
         listed: &[String],
         sealed: u64,
         live: &[String],
+        covs: &[(u64, u64, Vec<u8>)],
     ) -> Result<RunWalks> {
         let mut walks = RunWalks::new();
         // Each numbered run's start and its records, and the damaged runs
@@ -777,11 +952,7 @@ impl Db {
             match SegmentWriter::run_start_of(&tmp)? {
                 None if live.iter().any(|n| Db::name_id(n) == Some(id)) => continue,
                 Some((start, _))
-                    if start < sealed
-                        || listed
-                            .iter()
-                            .filter_map(|n| Db::cov_range(n))
-                            .any(|(a, b)| b > sealed && a <= start && start < b) =>
+                    if start < sealed || covs.iter().any(|&(a, b, _)| a <= start && start < b) =>
                 {
                     continue
                 }
@@ -819,7 +990,7 @@ impl Db {
             walks.insert(id, run);
         }
         if !damaged.is_empty() {
-            let reach = Db::history_reach(dir, listed, sealed, &starts)?;
+            let reach = Db::history_reach(dir, listed, sealed, covs, &starts)?;
             if let Some((_, e)) = damaged.into_iter().find(|(start, _)| *start <= reach) {
                 return Err(e);
             }
@@ -836,16 +1007,12 @@ impl Db {
         dir: &Path,
         listed: &[String],
         sealed: u64,
+        covs: &[(u64, u64, Vec<u8>)],
         starts: &std::collections::BTreeMap<u64, u64>,
     ) -> Result<u64> {
-        let covs: Vec<(u64, u64)> = listed
-            .iter()
-            .filter_map(|n| Db::cov_range(n))
-            .filter(|&(_, b)| b > sealed)
-            .collect();
         let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
             while next < upto {
-                if let Some(&(_, b)) = covs.iter().find(|&&(a, b)| a <= next && next < b) {
+                if let Some(&(_, b, _)) = covs.iter().find(|&&(a, b, _)| a <= next && next < b) {
                     next = b;
                 } else if let Some(&n) = starts.get(&next).filter(|&&n| n > 0) {
                     next += n;
@@ -939,6 +1106,7 @@ impl Db {
         listed: &[String],
         sealed: u64,
         live: &[String],
+        covs: &[(u64, u64, Vec<u8>)],
         walks: &RunWalks,
         sealed_floor: bool,
         acts: bool,
@@ -967,18 +1135,15 @@ impl Db {
         // With no header past the slot, nothing to refuse for a header;
         // and nothing for two histories in the clear, where the replay
         // asks no record of it (`Wal::overlap`). But where the open has
-        // something to remove or to write (`acts`) and syncs what it
-        // replays (`replays`), the walk is made for what it finds the
-        // replay will apply, which is synced before that
-        // (`Wal::sync_replayed`).
-        if named <= sealed && !sealed_floor && !(acts && replays.is_some()) {
+        // something to remove or to write (`acts`), the walk is made for
+        // the gap in the log the replay would refuse, which is refused
+        // before that, and for the files it finds the replay will apply,
+        // which an open that syncs what it replays (`replays`) syncs
+        // before that (`Wal::sync_replayed`).
+        if named <= sealed && !sealed_floor && !acts {
             return Ok(false);
         }
-        let mut covs: Vec<(u64, u64)> = listed
-            .iter()
-            .filter_map(|n| Db::cov_range(n))
-            .filter(|&(_, b)| b > sealed)
-            .collect();
+        let mut covs: Vec<(u64, u64)> = covs.iter().map(|&(a, b, _)| (a, b)).collect();
         let mut runs: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         for name in listed {
             let Some(id) = name
@@ -2346,6 +2511,12 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn drop_staged(&mut self) -> Result<()> {
+        // In a child the store's process forked nothing is dropped: the
+        // upkeep the drop touches may be out with a thread that is not
+        // here, and the batch goes with the store.
+        if self.shared.forked.here() {
+            return Ok(());
+        }
         let r = self.drop_staged_now();
         let mem = self.mem();
         let left = mem.shared.is_none() && mem.log_len() > mem.committed_log();

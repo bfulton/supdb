@@ -153,7 +153,8 @@ pub(super) struct Wal {
     /// The page headers this file has laid, a count.
     pub(super) pages: u64,
     /// The page the file's end is in and what its header names on the
-    /// file (`Wal::ride`).
+    /// file (`Wal::ride`); no page's number where that is not known, beside
+    /// the most a header may name.
     pub(super) named: (u64, u64),
     /// The bytes of that page on the file, from its header to the file's
     /// end -- a page's, or page 0's after the file's own header -- for a
@@ -1694,11 +1695,14 @@ impl Wal {
             id,
             paged,
             durable,
-            handed: durable,
+            // What the walk ended at: this process has synced none of it,
+            // and its first sync of the log covers all of it.
+            handed: seq,
             #[cfg(feature = "cipher")]
             laid: Vec::new(),
             pages: 0,
-            named: (u64::MAX, 0),
+            // What the walk found named, whichever page names it.
+            named: (u64::MAX, durable),
             tail,
             seq,
             pending: Vec::new(),
@@ -2547,6 +2551,47 @@ impl Wal {
         Some((from, wal_page_header(self.id, at / WAL_PAGE, self.durable)))
     }
 
+    /// The header of the file's last page written again to name `covered`,
+    /// the sequence a slot on the device covers (`Shared::log_covered`), or
+    /// what it names already where that is past it: the commits below it whose frames this log dropped or never took are in segments that
+    /// slot names, and an open that passes the slot over, damaged, finds
+    /// here that they were on the device (`Wal::durable_named`). The header
+    /// alone, over itself, as a write that rides lays it (`Wal::ride`), and
+    /// behind no sync of its own: it is written once the slot is durable,
+    /// and a power cut that takes it back leaves one that names less. What the
+    /// log's own syncs covered past it is the next write's to name
+    /// (`Wal::ride`).
+    ///
+    /// A write that fails changes nothing the log holds but the header,
+    /// which it may leave part written and so naming nothing: the error is
+    /// the call's alone and not kept, the next call lays the header again,
+    /// and so does the next write into the page.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn name_covered(&mut self, covered: u64) -> Result<()> {
+        let covered = covered.max(self.named.1);
+        let page = (self.written - 1) / WAL_PAGE;
+        if self.paged {
+            let h = wal_page_header(self.id, page, covered);
+            let from = wal_page_from(page * WAL_PAGE, self.head);
+            let r = if self.fail_next.is_some() {
+                Err(self.fail_injected(from, &h, 0))
+            } else {
+                self.file.write_all_at(&h, from)
+            };
+            if let Err(e) = r {
+                self.named.0 = u64::MAX;
+                return Err(e);
+            }
+            if !self.written.is_multiple_of(WAL_PAGE) {
+                self.tail[..WAL_PAGE_HEAD].copy_from_slice(&h);
+            }
+        }
+        self.named = (page, covered);
+        self.durable = self.durable.max(covered);
+        Ok(())
+    }
+
     /// The page of the file's end read from the file, after a failed write
     /// cut it back past what `keep_tail` kept; what its header names not
     /// known, so the next write names it again.
@@ -2555,7 +2600,7 @@ impl Wal {
     #[inline(never)]
     pub(super) fn load_tail(&mut self) -> Result<()> {
         self.tail.clear();
-        self.named = (u64::MAX, 0);
+        self.named.0 = u64::MAX;
         if self.paged && !self.written.is_multiple_of(WAL_PAGE) {
             let from = wal_page_from(self.written, self.head);
             self.tail.resize((self.written - from) as usize, 0);

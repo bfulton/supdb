@@ -242,7 +242,7 @@ impl Maint {
                 // turn's look; an unpark wakes the thread whichever slot
                 // named it. The ask is the segment work's own thread's
                 // alone: inline the writer builds each file itself
-                // (`Db::zpages_settle_with`). Where a seal's, a
+                // (`Db::zpages_settle`). Where a seal's, a
                 // merge's or the builder's thread has said its end and
                 // not yet exited, the landing's floor (`poll_floor`).
                 let shared = self.shared.clone();
@@ -1708,7 +1708,7 @@ impl Maint {
                     .helper_dir
                     .take()
                     .ok_or_else(|| err("the manifest's sync thread has no directory"))?;
-                self.sync_helper = Some(SyncHelper::spawn(dir)?);
+                self.sync_helper = Some(SyncHelper::spawn(dir));
             }
             let helper = self.sync_helper.as_ref().expect("spawned above");
             let fail = self.shared.fail_slot_sync.load(AtomicOrdering::Relaxed)
@@ -1804,7 +1804,7 @@ impl Maint {
             // what is covered whichever the open takes is what stood
             // before this landing.
             self.note_covered(covered_before);
-            self.retire_covered();
+            self.retire_covered(covered_before);
             SealCounts::add(
                 &self.shared.seal_counts.publish_ns,
                 tp.elapsed().as_nanos() as u64,
@@ -2026,7 +2026,7 @@ impl Maint {
             }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
-            self.retire_covered();
+            self.retire_covered(self.covered_seq);
         }
         SealCounts::add(
             &self.shared.seal_counts.seal_ns,
@@ -2036,8 +2036,11 @@ impl Maint {
     }
 
     /// The WAL files and temp names a durable manifest covers, retired:
-    /// one WAL kept as the spare where the writer recycles one.
-    pub(super) fn retire_covered(&mut self) {
+    /// one WAL kept as the spare where the writer recycles one. `upto` is
+    /// the sequence that manifest covers whichever slot an open takes: a
+    /// file whose records end past it (`RetiringWal::end`) stays for the
+    /// publish that covers it.
+    pub(super) fn retire_covered(&mut self, upto: u64) {
         let _io = self.r.unlend();
         for RetiringWal {
             path: old,
@@ -2045,6 +2048,14 @@ impl Maint {
             found,
         } in std::mem::take(&mut self.retiring_wals)
         {
+            if end > upto {
+                self.retiring_wals.push(RetiringWal {
+                    path: old,
+                    end,
+                    found,
+                });
+                continue;
+            }
             debug_assert!(
                 end <= self.covered_seq,
                 "a log file retires ahead of the seal that covers it: {} ends at {end}, the live set covers {}",
@@ -2652,7 +2663,7 @@ impl Maint {
                     eprintln!(
                         "zretire t={:.1} {} form file unlinked with its segment",
                         self.z_epoch.elapsed().as_secs_f64(),
-                        name
+                        zfile::trace_name(name)
                     );
                 }
                 self.z_file_removed(&zfile::zpg_name(fields.0, fields.1));
@@ -3157,11 +3168,7 @@ impl Maint {
             if s.tombs {
                 return Ok(false);
             }
-            let pb = self
-                .opts
-                .partition_bytes
-                .unwrap_or(self.opts.seal_bytes)
-                .max(1) as u64;
+            let pb = self.opts.partition_limit() as u64;
             match vault::len(self.dir.join(&s.name)) {
                 Ok(len) if len <= pb => {}
                 _ => return Ok(false),
@@ -3518,7 +3525,7 @@ impl Maint {
             self.slot.landed(slot);
             self.slot_unsynced = false;
             self.slot_synced(slot, self.manifest_seq);
-            self.retire_covered();
+            self.retire_covered(self.covered_seq);
         }
         Ok(())
     }
@@ -3710,24 +3717,31 @@ impl Maint {
     #[allow(clippy::disallowed_methods)]
     pub(super) fn checkpoint_into(&mut self, dest: &Path) -> Result<()> {
         let tmp = checkpoint_tmp(dest)?;
-        match std::fs::remove_dir_all(&tmp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        std::fs::create_dir(&tmp)?;
-        let made = self.checkpoint_fill(&tmp).and_then(|()| {
-            vault::rename(&tmp, dest)?;
-            // The name itself durable: the parent's entry.
-            let parent = match dest.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
-            vault::sync_dir(parent)
-        });
-        if made.is_err() {
+        let _held = checkpoint_claim(&tmp, dest)?;
+        let made = self
+            .checkpoint_fill(&tmp)
+            .and_then(|()| vault::rename(&tmp, dest));
+        if let Err(e) = made {
             let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
         }
-        made
+        // The name itself durable: the parent's entry. Where it cannot be
+        // made so the checkpoint is taken back, under its temp name first,
+        // so that `dest` is never part of a store.
+        let parent = parent_of(dest);
+        vault::sync_dir(parent).map_err(|e| {
+            if let Err(back) = vault::rename(dest, &tmp) {
+                let at = dest.display();
+                let what = format!(
+                    "{e}; the checkpoint stands at {at}, its name not known durable: it could not \
+                     be taken back: {back}"
+                );
+                return vault::reworded(&e, what);
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = vault::sync_dir(parent);
+            e
+        })
     }
 
     /// The checkpoint's files in `tmp`: every live segment with the
@@ -3813,7 +3827,7 @@ impl Maint {
             // Every name durable now, on the device: what waited for
             // it retires.
             self.pending.clear();
-            self.retire_covered();
+            self.retire_covered(self.covered_seq);
         }
         Ok(())
     }

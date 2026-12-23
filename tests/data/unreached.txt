@@ -157,7 +157,7 @@ src/db.rs	impl Reader::fn scan_blocks	18	untested
 src/db.rs	impl Db::fn create	17	untested
 src/db.rs	impl Db::fn open	18	untested
 src/db.rs	impl AlignedWriter::fn read_section	16	untested
-src/db.rs	impl Db::fn zpages_settle_with	16	untested
+src/db.rs	impl Db::fn zpages_settle	16	untested
 src/db.rs	impl MemTable::fn stream_rec_off_of	16	untested
 src/db.rs	impl Maint::fn z_prebuild_next	15	untested
 src/db.rs	impl Reader::fn rebase_tables	15	untested

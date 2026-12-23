@@ -695,7 +695,7 @@ pub(crate) struct Pager {
     /// last to go (`leave`).
     users: AtomicUsize,
     /// The forks in this process's line when the cache was made
-    /// (`vault::forks_now`).
+    /// (`forked::forks_now`).
     forks: u64,
     /// The process the evictor runs in: a child it forked has a copy of the
     /// cache and no such thread (`leave`).
@@ -786,7 +786,7 @@ impl Pager {
             refused: Mutex::new(None),
             users: AtomicUsize::new(1),
             pid: std::process::id(),
-            forks: super::vault::forks_now(),
+            forks: super::forked::forks_now(),
             tid: AtomicI64::new(0),
             counts: Counts::default(),
         });
@@ -1142,7 +1142,7 @@ impl Pager {
     /// parent had since given to nothing wrote over what the parent read.
     #[inline(always)]
     fn is_forked(&self) -> bool {
-        self.forks != super::vault::forks_now()
+        self.forks != super::forked::forks_now()
     }
 
     /// The failure a read met, if one has, and the refusal of every read in
@@ -1566,7 +1566,7 @@ impl Back {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
-        let file = File::open(path)?;
+        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
         let map = unsafe { memmap2::Mmap::map(&file)? };
@@ -4439,7 +4439,7 @@ mod tests {
         let bytes = plain(4 * CHUNK, 6);
         envelope(&dir.join("e"), &bytes, 2);
         // As a store does before its cache is made.
-        super::super::vault::forks().unwrap();
+        super::super::forked::forks().unwrap();
         let pager = Pager::new(u64::MAX);
         let m = crate::bytes::MmapBytes::paged(sparse(&pager, &dir.join("e"), 2));
         let _in = pager.hold();

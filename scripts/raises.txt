@@ -538,6 +538,9 @@ tests/data/couplings.txt	src/db.rs vault::tests test	20	31	tests of the encrypti
 tests/data/couplings.txt	src/db.rs vault::under test	3	8	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
 tests/data/couplings.txt	src/db/pager.rs path out of the encryption modules test	0	1	the test of a locked cache counts its mapping's resident bytes by the blocks module's count (blocks::resident_of)
 tests/data/couplings.txt	src/db/vault.rs log record test	32	36	a test's seam that begins a log file in the sealed form with no link
+tests/data/door.txt	thread src/db/vault.rs *	1	2	a writer of a cipher store's marker tries the directory's lock for a bounded time, asleep between its tries, where it waited for good on whoever held it
+tests/data/door.txt	allow src/db.rs checkpoint_claim	0	1	a checkpoint's directory is claimed by one call, which makes it or takes over what a crash left there: the caller's destination, which is no store's file, by the system's own calls
+tests/data/unreached.txt	src/db.rs impl Db::fn zpages_settle	0	16	the lines Db::zpages_settle_with held, moved with its body into the one function that called it
 tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam (testing) that keeps a builder ahead waiting with the forms it has built in hand (tests/settle.rs, src/db/tests/race_held.rs), at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs unlent/unlend code	27	29	a failed merge's outputs and a failed promotion's names are removed on the segment work's thread, each a file's work done holding nothing of the cache
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists

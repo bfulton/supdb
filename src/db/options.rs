@@ -175,6 +175,9 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
+/// The least a partition's bytes are taken as (`Options::partition_bytes`).
+pub(super) const PARTITION_LEAST: usize = 1 << 10;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -1163,7 +1166,9 @@ pub struct Options {
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
     /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`.
+    /// default; `None` takes `seal_bytes`. Taken as 1 KiB where it is less:
+    /// a partition is a file, and a store of partitions of a few bytes is
+    /// one of a file for every key.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
@@ -4184,6 +4189,13 @@ impl Options {
 }
 
 impl Options {
+    /// The most bytes a partition's file is to hold (`partition_bytes`).
+    pub(super) fn partition_limit(&self) -> usize {
+        self.partition_bytes
+            .unwrap_or(self.seal_bytes)
+            .max(PARTITION_LEAST)
+    }
+
     /// The store's kept mappings for its pieces' own buffers, where it
     /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store
