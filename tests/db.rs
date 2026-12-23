@@ -20970,7 +20970,7 @@ fn a_set_that_moves_over_blocks_walked_short_is_built() {
     other.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
     h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
     for from in ["key-010000", "key-020000", "key-030000"] {
-        let mut set = || h.scan(from.as_bytes(), SET as usize * 64, kv(&mut |_, _| {}));
+        let set = || h.scan(from.as_bytes(), SET as usize * 64, kv(&mut |_, _| {}));
         set().unwrap();
         let was = copied(&h).0;
         for _ in 0..32 {
