@@ -8704,6 +8704,88 @@ fn a_seal_whose_fsync_failed_is_not_named_durable_by_the_close() {
     ss_pending_close("inline", true);
 }
 
+/// Under `Options::manifest_pending` the log files an open found stand until
+/// a slot that names their records' segment durable is on the device: the
+/// pending slot is passed over by an open that finds the segment torn, and
+/// the slot before it needs them.
+#[test]
+fn a_pending_slot_retires_no_log_file_its_own_seal_is_the_first_to_cover() {
+    let d = scratch("dur-ss-pending-found");
+    let cut = scratch("dur-ss-pending-found-cut");
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        manifest_pending: true,
+        direct_ingest: false,
+        ..common::files(base())
+    };
+    let logs = |d: &Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("wal-"))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut model = SsModel::new();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    let long = "v".repeat(400);
+    let mut k = 90_000u32;
+    while logs(&d).len() < 2 {
+        for _ in 0..200 {
+            k -= 1;
+            ss_put(&mut db, &mut model, &ss_key(k), &long);
+        }
+        db.commit().unwrap();
+        assert!(k > 80_000, "the premise, a log that rotates at a seal");
+    }
+    db.crash();
+    let found = logs(&d);
+    assert_eq!(found.len(), 2, "the premise, a file behind the live one");
+
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    db.hold_seal_durable(true);
+    ss_put(&mut db, &mut model, &ss_key(5), "v");
+    db.commit().unwrap();
+    // Counted once the pending slot's landing has retired what it may.
+    let before = db.seal_waits().publish_ns;
+    db.seal().unwrap();
+    wait_for("the pending slot's landing", || {
+        ss_newest(&d).is_some_and(|(_, _, n)| n.iter().any(|(_, p)| *p))
+            && db.seal_waits().publish_ns > before
+    });
+    assert!(found[0].exists(), "retired by a slot that is pending");
+    copy_held(&d, &cut);
+    let torn = ss_newest(&cut)
+        .unwrap()
+        .2
+        .into_iter()
+        .find(|(_, p)| *p)
+        .unwrap()
+        .0;
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(cut.join(&torn))
+            .unwrap();
+        f.write_all_at(&[0u8; 4096], 8192).unwrap();
+    }
+    let c = Db::open(&cut, opts).unwrap_or_else(|e| panic!("the cut store refused: {e}"));
+    ss_check(&c, &model, "a cut with the pending segment torn");
+    drop(c);
+
+    db.hold_seal_durable(false);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(!found[0].exists(), "and gone once a slot covers it");
+    drop(db);
+    for p in [&d, &cut] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
 /// A run's commit whose sync fails and is kept (`Db::lost`) -- the run's
 /// fdatasync, or under a cipher the log's, which is the run's durability
 /// there -- then a write the run cannot take: the run closes into a seal

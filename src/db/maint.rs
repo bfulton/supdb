@@ -1703,7 +1703,7 @@ impl Maint {
             // what is covered whichever the open takes is what stood
             // before this landing.
             self.note_covered(covered_before);
-            self.retire_covered();
+            self.retire_covered(covered_before);
             SealCounts::add(
                 &self.shared.seal_counts.publish_ns,
                 tp.elapsed().as_nanos() as u64,
@@ -1916,7 +1916,7 @@ impl Maint {
             }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
-            self.retire_covered();
+            self.retire_covered(self.covered_seq);
         }
         SealCounts::add(
             &self.shared.seal_counts.seal_ns,
@@ -1926,8 +1926,11 @@ impl Maint {
     }
 
     /// The WAL files and temp names a durable manifest covers, retired:
-    /// one WAL kept as the spare where the writer recycles one.
-    pub(super) fn retire_covered(&mut self) {
+    /// one WAL kept as the spare where the writer recycles one. `upto` is
+    /// the sequence that manifest covers whichever slot an open takes: a
+    /// file whose records end past it (`RetiringWal::end`) stays for the
+    /// publish that covers it.
+    pub(super) fn retire_covered(&mut self, upto: u64) {
         let _io = self.r.unlend();
         for RetiringWal {
             path: old,
@@ -1935,6 +1938,14 @@ impl Maint {
             found,
         } in std::mem::take(&mut self.retiring_wals)
         {
+            if end > upto {
+                self.retiring_wals.push(RetiringWal {
+                    path: old,
+                    end,
+                    found,
+                });
+                continue;
+            }
             debug_assert!(
                 end <= self.covered_seq,
                 "a log file retires ahead of the seal that covers it: {} ends at {end}, the live set covers {}",
@@ -3253,7 +3264,7 @@ impl Maint {
             self.slot.landed(slot);
             self.slot_unsynced = false;
             self.slot_synced(slot, self.manifest_seq);
-            self.retire_covered();
+            self.retire_covered(self.covered_seq);
         }
         Ok(())
     }
@@ -3548,7 +3559,7 @@ impl Maint {
             // Every name durable now, on the device: what waited for
             // it retires.
             self.pending.clear();
-            self.retire_covered();
+            self.retire_covered(self.covered_seq);
         }
         Ok(())
     }
