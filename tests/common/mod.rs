@@ -97,6 +97,29 @@ pub fn kv(f: &mut dyn FnMut(&[u8], &[u8])) -> &mut dyn FnMut(&[u8], &[u8]) {
     f
 }
 
+/// Every read by range of `r` asked for no key, from before every key,
+/// from `mid` and from past them all, and one from inside a scan's
+/// callback: each answers that it read none and hands none over.
+#[allow(dead_code)]
+pub fn scans_of_no_key(r: &supdb::Reader, mid: &[u8], what: &str) {
+    let none = |k: &[u8], _: &[u8]| panic!("{what}: handed {k:?}");
+    for from in [b"".as_slice(), mid, &[0xff; 4]] {
+        assert_eq!(r.scan(from, 0, kv(&mut { none })).unwrap(), 0, "{what}");
+        let n = r.scan_range(from, &[0xff; 5], 0, kv(&mut { none }));
+        assert_eq!(n.unwrap(), 0, "{what}: a range");
+        let n = r.scan_prefix(from, 0, kv(&mut { none }));
+        assert_eq!(n.unwrap(), 0, "{what}: a prefix");
+        assert!(r.cursor(from, 0).next_value().unwrap().is_none(), "{what}");
+    }
+    let mut inside = 0;
+    let mut nested = |_: &[u8], _: &[u8]| {
+        inside += 1;
+        assert_eq!(r.scan(b"", 0, kv(&mut { none })).unwrap(), 0, "{what}");
+    };
+    assert_eq!(r.scan(b"", 1, kv(&mut nested)).unwrap(), 1, "{what}");
+    assert!(inside > 0, "{what}: premise: a scan inside a scan");
+}
+
 /// A point read's callback as a trait object, as `kv` is a scan's.
 pub fn vf(f: &mut dyn FnMut(&[u8])) -> &mut dyn FnMut(&[u8]) {
     f

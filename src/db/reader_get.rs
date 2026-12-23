@@ -224,15 +224,16 @@ impl Reader {
     /// a quarter on the shape measured. It does not need to be tight. The
     /// crossing it is compared against is flat for a factor of three either
     /// side, and a quarter is well inside that.
-    pub(super) fn scan_wants_readahead(&self, limit: usize) -> bool {
-        let mean = self.state().mean_key_bytes;
-        if mean == 0 {
-            // Nothing sealed: the scan is answered from the memtable and
-            // touches no mapping, so the advice is moot. Say no and leave the
-            // segments as they are rather than switching them for nothing.
-            return false;
+    ///
+    /// `None` where the span is nought, which one test asks of both: the
+    /// scan is of no key, or nothing is sealed, and a scan answered from the
+    /// memtable touches no mapping, so the segments are left as they are.
+    #[inline(always)]
+    pub(super) fn scan_wants_readahead(&self, limit: usize) -> Option<bool> {
+        match limit.saturating_mul(self.state().mean_key_bytes) {
+            0 => None,
+            n => Some(n >= self.opts.scan_readahead_bytes),
         }
-        limit.saturating_mul(mean) >= self.opts.scan_readahead_bytes
     }
 
     /// A read, scan or point, for the read mode the idle seals follow
@@ -3377,7 +3378,12 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<usize> {
-        let long = self.scan_wants_readahead(span);
+        let long = match self.scan_wants_readahead(span) {
+            Some(long) => long,
+            // The walks below are of one key at the least.
+            None if span == 0 => return Ok(0),
+            None => false,
+        };
         if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
             self.advise_scan(long, from);
         }

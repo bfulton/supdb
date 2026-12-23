@@ -220,7 +220,7 @@ impl Reader {
         // may reach the start is found by binary search and every one
         // after it may; filtering each in turn was a fence compare per
         // partition below the start, on every scan. No scan is of no key
-        // (`Reader::scan`), so the limit is asked of as a partition is
+        // (`Reader::scan_body`), so the limit is asked of as a partition is
         // left, and a scan of one is asked nothing about the next.
         debug_assert!(limit > 0);
         let first = self.first_reaching(np, from);

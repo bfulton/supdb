@@ -6792,6 +6792,27 @@ fn deleted_every_other(d: &std::path::Path, o: Options, shape: DelShape) -> (Db,
     (db, m)
 }
 
+/// A scan of no key answers none, over every place a store keeps its
+/// keys and through every scan path, on the writer and on a handle.
+#[test]
+fn a_scan_of_no_key_answers_none() {
+    use DelShape::*;
+    for (arm, o) in scan_path_arms() {
+        for shape in [Unsealed, Piece, OverPartitions, PieceOverPartitions] {
+            let what = format!("{arm} {shape:?}");
+            let d = scratch(&format!("no-key-{arm}-{shape:?}"));
+            let (db, m) = deleted_every_other(&d, o.clone(), shape);
+            let r = db.reader().unwrap();
+            for src in [&*db, &r] {
+                common::scans_of_no_key(src, b"key-00009", &what);
+            }
+            drop(r);
+            drop((db, m));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+}
+
 /// A scan's limit counts the keys it answers, wherever the deletes and the
 /// values they took lie: with eight of the first sixteen keys deleted, a
 /// scan of ten hands over ten keys' values, through every scan path

@@ -184,6 +184,44 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// A scan of no key answers none under a cipher: with nothing sealed, over
+/// partitions, and with a piece and unsealed keys over them.
+#[test]
+fn a_scan_of_no_key_answers_none() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-nokey-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, under(7)).unwrap();
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let read = |db: &Db, what: &str| {
+        let r = db.reader().unwrap();
+        for src in [&**db, &r] {
+            common::scans_of_no_key(src, &key(3_000), what);
+        }
+    };
+    let write = |db: &mut Db, step: usize| {
+        for i in (0..6_000).step_by(step) {
+            db.append(&key(i), &[step as u8; 200]);
+        }
+        db.commit().unwrap();
+    };
+    write(&mut db, 100);
+    read(&db, "nothing sealed");
+    write(&mut db, 1);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 1, "premise: {:?}", db.levels());
+    read(&db, "partitions");
+    db.hold_merge_start(true);
+    write(&mut db, 7);
+    db.seal().unwrap();
+    write(&mut db, 11);
+    assert!(db.levels().1 > 0, "premise: {:?}", db.levels());
+    read(&db, "pieces and unsealed keys");
+    db.hold_merge_start(false);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Checked as it is read (`KeyCheck::AtFirstRead`), a store under a cipher
 /// opens as one checked at its open does: every chunk it decrypts is held
 /// to its tag (`Bytes::authenticated`), so the open leaves no section's
