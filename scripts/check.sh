@@ -51,8 +51,10 @@
 #            ranges
 #   modes    the tests of each other shape a store is kept in, once: under
 #            a cipher, with the stride form forced and in one file, and a
-#            range of the fuzz in each. The stride, onefile and cipher groups run
-#            everything in each, after a merge
+#            range of the fuzz in each, and the library's unit tests on the
+#            build with its cipher, some of which only that build has. The
+#            stride, onefile and cipher groups run everything in each, after
+#            a merge
 #   stride   on the library built with its cipher (`cipher`), where with
 #            onefile the tests of a store under a cipher run, each group
 #            held to having run three of tests/cipher.rs's by name: the
@@ -312,6 +314,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
 DEV="unit perf=5m"
 UNIT_SECONDS=60
+UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
 CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
 tier() { # name minutes its-groups [group...]
@@ -495,7 +498,8 @@ for g in $groups; do
       # A minute at most, of the tests and not of the build before them.
       cargo test --profile checked --lib --no-run
       began=$(date +%s)
-      cargo test --profile checked --lib -- --skip db::quiet_litmus:: --skip db::room_order::
+      # shellcheck disable=SC2086
+      cargo test --profile checked --lib -- $UNIT_BUT
       took=$(($(date +%s) - began))
       echo "unit: $took s of $UNIT_SECONDS"
       [ "$took" -le "$UNIT_SECONDS" ] || {
@@ -528,6 +532,10 @@ for g in $groups; do
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
         --test cipher --test cipher_fds --test crypt --test dirkey
+      # The library's own tests, those only its cipher's build has among
+      # them, less what the unit group leaves out as well.
+      # shellcheck disable=SC2086
+      cargo test --profile checked --features cipher --lib -- $UNIT_BUT
       cipher_ran modes ""
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --test db --test zpages
