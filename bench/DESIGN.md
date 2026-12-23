@@ -414,11 +414,23 @@ no gate judges them, and they are in no count of cells.
 
 A second is its operations, its slowest call, and the p99 of its reads and of
 its commits. A call that spans seconds is counted in the second it ended in,
-so a stall is seconds with nothing in them. The clock is read around every
-call, which each arm pays alike, so a rate here is not a row's. A run is said
+so a stall is seconds with nothing in them. A second is of the run's own
+clock, from its first operation, and the last part of one is dropped. Every
+commit is timed and one read in sixteen (`line::READS`), alike for every arm,
+so the slowest read of a second is the slowest of those. A run is said
 by its median second, its worst, the share of its seconds under half the
-median, the device's bytes, the bytes the engine still wrote after the pass
-until it was settled, and the time that took.
+median, and the device's bytes.
+
+What an engine owes at the end is measured one way: the bytes the device took
+from the stop until the engine has nothing left to do by its own rules, and
+the time that took. For supdb that is its `sync` and `settle`, for RocksDB
+`WaitForCompact` after a flush, for LMDB its `sync` alone. FASTER has a
+checkpoint, which the suite asks for and its arm's promise does not: what it
+writes is what a user who asked would wait for. The engine's own word of what
+stood over it at the stop is in the row beside it (`Engine::standing`).
+
+A tenth of the way in, a run whose store has grown at a rate the disk has no
+room for stops and says how much it would need.
 
 Beside each second are the engine's own counts, as marks:
 
@@ -434,9 +446,10 @@ LMDB and FASTER start no work in the background, so they have no mark.
 Each run is a process of its own, in a group of its own where it is under a
 limit. The runs are drawn apart and never averaged, and the figure says how
 many a line stands on. The limited sitting is at a quarter of the store's
-records. FASTER is in none at ten million keys, where the index its keys are
-given is most of the limit, and in no scan. An arm that cannot run a workload
-is named with why.
+records. FASTER is in none at ten million keys: with no index at all, its first
+overflow page and its smallest log are the limit less a few megabytes. An arm
+that cannot run a workload is named in the row and has an empty panel in the
+figure, each with why.
 
 `moves` prices the choice of layout. One store grows past the limit, turns
 from point reads to scans and back, and shrinks by deletes, in phases kept to
@@ -445,6 +458,18 @@ It runs under the default and under each layout held from the start
 ([`ARMS.md`](ARMS.md)). A held layout's sum is the time it would need for the
 operations the default made in each phase, over the time the default took:
 under one it was the better choice in advance, and over one the worse.
+
+What each phase is expected to favour, written before its first run under a
+limit was read:
+
+| phase | expected | because |
+|---|---|---|
+| `small-reads` | the stride form | the fifth fits in memory in every form, and the stride form finds a value by arithmetic with the fewest bytes touched |
+| `grow` | the raw form | it builds nothing beside the segments the inserts already write |
+| `reads`, `reads-again` | a compact form | the store is past the limit, a read is a fault or it is not, and the smallest form keeps the most of it resident |
+| `scans` | the compact form | a page read from the device holds the most entries |
+| `shrink` | the raw form | as `grow`, the deletes being writes |
+| `small-again` | the stride form | as `small-reads`, once the deleted keys are merged away |
 
 `bench long --show ROW --figures DIR` prints a row's tables and draws its
 figures.

@@ -7,8 +7,10 @@
 //! `Timed` is an engine that stands before another: the suite's own loops
 //! drive it as they drive any engine, so a long pass draws the keys and
 //! commits the batches the suite's does. It reads the clock on both sides
-//! of every call, for every arm alike, which is what makes a rate here a
-//! little less than the suite's.
+//! of every commit and of one read in so many (`READS`), for every arm
+//! alike, so that the clock is little of a read that is served from memory
+//! (DESIGN.md, *Long passes*, has its price). The slowest read of a second is
+//! the slowest of those timed.
 //!
 //! An operation belongs to the second it ends in. A second in which nothing
 //! ended is there with none, so a stall is a gap in the line and not a line
@@ -23,6 +25,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// The reads for each one timed.
+pub const READS: u32 = 16;
 
 /// A pass by the second. The first five lists have an element a second; the
 /// device's bytes and the engine's counts are as read, at the pass's start
@@ -59,6 +64,13 @@ pub struct Timed<'a> {
     /// The free bytes under which the pass stops: an engine that appends
     /// its updates fills a disk in a long enough pass.
     floor: u64,
+    /// The seconds the pass is to last, at a tenth of which the disk is
+    /// asked to have room for the rest, and the free bytes it began with.
+    secs: f64,
+    free: Option<u64>,
+    /// The reads for each one timed, and those since the last.
+    every: u32,
+    untimed: u32,
     start: Instant,
     line: Line,
     /// The second being filled.
@@ -77,13 +89,24 @@ enum Call {
 }
 
 impl<'a> Timed<'a> {
-    /// The line starts now, over the store at `dir`.
-    pub fn begin(e: &'a mut dyn Engine, dir: &Path, floor: u64) -> Timed<'a> {
+    /// The line starts now, over the store at `dir`, for `secs` seconds,
+    /// with one read in `every` timed.
+    pub fn begin(
+        e: &'a mut dyn Engine,
+        dir: &Path,
+        floor: u64,
+        secs: f64,
+        every: u32,
+    ) -> Timed<'a> {
         let mut t = Timed {
             device: DeviceWrites::of(dir),
             e,
             dir: dir.to_path_buf(),
             floor,
+            secs,
+            free: free_bytes(dir),
+            every: every.max(1),
+            untimed: 0,
             start: Instant::now(),
             line: Line::default(),
             ops: 0,
@@ -139,12 +162,18 @@ impl<'a> Timed<'a> {
             self.reads = Hist::new();
             self.commits = Hist::new();
             self.sample();
-            if let Some(free) = free_bytes(&self.dir).filter(|f| *f < self.floor) {
+            let at = self.line.ops.len();
+            let Some(free) = free_bytes(&self.dir) else {
+                continue;
+            };
+            if free < self.floor {
                 self.stopped = Some(format!(
-                    "stopped at second {}: {free} bytes of the disk left, under {}",
-                    self.line.ops.len(),
+                    "stopped at second {at}: {free} bytes of the disk left, under {}",
                     self.floor
                 ));
+            } else if at == (self.secs / 10.0) as usize {
+                let began = self.free.unwrap_or(free);
+                self.stopped = short(began, free, at as f64, self.secs, self.floor);
             }
         }
     }
@@ -157,6 +186,15 @@ impl<'a> Timed<'a> {
     ) -> Res<T> {
         if let Some(why) = &self.stopped {
             return Err(why.clone());
+        }
+        if call == Call::Read {
+            self.untimed += 1;
+            if self.untimed < self.every {
+                self.ops += ops;
+                self.line.total_ops += ops;
+                return f(self.e);
+            }
+            self.untimed = 0;
         }
         let t0 = Instant::now();
         let got = f(self.e)?;
@@ -178,6 +216,21 @@ impl<'a> Timed<'a> {
         }
         Ok(got)
     }
+}
+
+/// Why a pass of `secs` cannot end over a disk that had `began` bytes free
+/// and has `free` after `at` seconds, where at that rate it would be left
+/// under `floor`.
+fn short(began: u64, free: u64, at: f64, secs: f64, floor: u64) -> Option<String> {
+    let took = began.saturating_sub(free) as f64;
+    let rest = (took / at * (secs - at)) as u64;
+    (free < rest.saturating_add(floor)).then(|| {
+        format!(
+            "stopped at second {at:.0}: the store grew {took:.0} bytes in it, so the rest of a \
+             pass of {secs:.0} s needs {rest} and leaves {floor}, and {free} bytes of the disk \
+             are left"
+        )
+    })
 }
 
 impl Engine for Timed<'_> {
@@ -280,7 +333,7 @@ mod tests {
     #[test]
     fn a_stall_is_seconds_with_nothing_in_them() {
         let mut slow = Slow(0);
-        let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0);
+        let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 1);
         // Three calls in the first second, one of a commit of two records,
         // then one that begins in it and ends in the fourth.
         t.get(&[1]).unwrap();
@@ -303,12 +356,43 @@ mod tests {
         assert!(line.secs >= 3.0 && line.sampling_secs < 1.0);
     }
 
+    /// Every operation is counted and one read in so many timed, every
+    /// commit among them.
+    #[test]
+    fn one_read_in_so_many_is_timed_and_all_are_counted() {
+        let mut slow = Slow(0);
+        let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 4);
+        for n in 1..=8 {
+            t.get(&[if n % 4 == 0 { 2 } else { 9 }]).unwrap();
+        }
+        t.write_batch(&[(b"a", b"1")]).unwrap();
+        assert_eq!((t.reads.len(), t.commits.len()), (2, 1));
+        t.get(&[60]).unwrap();
+        t.get(&[0]).unwrap();
+        let line = t.finish();
+        assert_eq!((line.total_ops, line.total_written), (11, 1));
+        // The nines were not timed, and the twos were.
+        assert!((2e4..8e4).contains(&line.slowest_us[0]), "{line:?}");
+    }
+
+    /// A pass whose store is growing past the disk is refused a tenth of
+    /// the way in, with what it would need.
+    #[test]
+    fn a_pass_is_refused_once_its_growth_says_it_will_not_fit() {
+        // Ten bytes a second, ninety seconds to go: nine hundred, and fifty
+        // to leave.
+        assert_eq!(short(1_050, 950, 10.0, 100.0, 50), None);
+        let why = short(1_049, 949, 10.0, 100.0, 50).unwrap();
+        assert!(why.contains("needs 900 and leaves 50"), "{why}");
+        assert_eq!(short(100, 200, 10.0, 100.0, 50), None, "it shrank");
+    }
+
     /// A pass that would fill the disk is stopped, and says so.
     #[test]
     fn a_pass_stops_before_the_disk_is_full() {
         assert!(free_bytes(&std::env::temp_dir()).unwrap() > 0);
         let mut slow = Slow(0);
-        let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), u64::MAX);
+        let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), u64::MAX, 1e3, 1);
         t.get(&[110]).unwrap();
         let why = t.get(&[0]).unwrap_err();
         assert!(why.contains("of the disk left"), "{why}");

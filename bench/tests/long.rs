@@ -50,7 +50,9 @@ fn every_workload_is_a_line_by_the_second() {
     let dir = Dir::new("lines");
     let out = dir.0.join("runs");
     let out = out.to_str().unwrap();
-    let base = ["--size", "20000", "--secs", "2", "--out", out];
+    let base = [
+        "--size", "20000", "--secs", "2", "--runs", "1", "--out", out,
+    ];
     let (code, stdout, err) = bench(&[&base[..], &["--arms", "supdb,lmdb"]].concat(), &dir.0);
     assert_eq!(code, Some(0), "{err}");
     let (path, row) = row_at(&stdout);
@@ -114,6 +116,8 @@ fn the_moving_store_is_the_same_for_every_layout() {
             "--size",
             "200000",
             "--secs",
+            "1",
+            "--runs",
             "1",
             "--out",
             out.to_str().unwrap(),

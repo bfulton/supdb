@@ -9079,10 +9079,33 @@ fn shared_table_bytes() -> usize {
     (keys * record * 2) as usize
 }
 
+/// FASTER's pieces under a bound: the bytes of an index bucket, of the
+/// index's first overflow page and of a page of its log, and the log's
+/// read-only pages, which stand beside two mutable ones at the least.
+const BUCKET: u64 = 64;
+const OVERFLOW_PAGE: u64 = (1 << 20) * BUCKET;
+const PAGE: u64 = 32 << 20;
+const HEAD_PAGES: u64 = 4;
+
+/// The buckets of FASTER's index under a bound: one to two keys, down to a
+/// power of two.
+fn faster_table(keys: u64) -> u64 {
+    let half = (keys / 2).max(1024);
+    if half.is_power_of_two() {
+        half
+    } else {
+        half.next_power_of_two() / 2
+    }
+}
+
+/// The bytes of FASTER's index for `keys` under a bound, and the least it
+/// takes whatever its index: its first overflow page and its smallest log.
+pub fn faster_least(keys: u64) -> (u64, u64) {
+    let least = OVERFLOW_PAGE + (HEAD_PAGES + 2) * PAGE;
+    (faster_table(keys) * BUCKET, least)
+}
+
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
-    const BUCKET: u64 = 64;
-    const PAGE: u64 = 32 << 20;
-    const HEAD_PAGES: u64 = 4;
     const FRACTION: f64 = 0.9;
     let Some(bound) = bound else {
         let table = (keys / 2).max(1024).next_power_of_two();
@@ -9093,13 +9116,7 @@ pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
         let log = (keys * record * 4).div_ceil(gib).max(1) * gib;
         return Ok((table, log, FRACTION));
     };
-    let half = (keys / 2).max(1024);
-    let table = if half.is_power_of_two() {
-        half
-    } else {
-        half.next_power_of_two() / 2
-    };
-    const OVERFLOW_PAGE: u64 = (1 << 20) * BUCKET;
+    let table = faster_table(keys);
     let left = bound
         .checked_sub(table * BUCKET + OVERFLOW_PAGE + bound / 4)
         .ok_or_else(|| format!("a bound of {bound} bytes leaves FASTER no log beside its index"))?;

@@ -82,6 +82,8 @@ pub struct LongRow {
     pub compress: f64,
     /// The seconds of a pass, `moves`' a phase.
     pub secs: f64,
+    /// The reads for each one timed (`line::READS`).
+    pub every: u32,
     pub runs: Vec<LongRun>,
     /// The runs an arm cannot make, each with why: arm, workload, reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -101,6 +103,7 @@ impl LongRow {
                 format!("{} keys, {}", r.size, r.keys.name()),
                 format!("values of {} bytes at {}", r.value_size, r.compress),
                 format!("passes of {} s", r.secs),
+                format!("one read in {} timed", r.every),
             ]
         };
         match of(self).iter().zip(&of(other)).find(|(a, b)| a != b) {
@@ -158,6 +161,7 @@ struct Spec {
     run: u32,
     size: u64,
     secs: f64,
+    every: u32,
     plan: Plan,
     dir: PathBuf,
     out: PathBuf,
@@ -175,7 +179,15 @@ pub fn cannot(arm: &str, workload: &str, size: u64, limit: Option<u64>) -> Optio
         moves::MOVES => return Some("FASTER has no ordered scan, which a phase is".into()),
         _ => {}
     }
-    engines::faster_sizes(size, limit).err()
+    let why = engines::faster_sizes(size, limit).err()?;
+    let least = engines::faster_least(size);
+    Some(format!(
+        "{why}: its index at a bucket to two keys is {} MiB, and with none at all its first \
+         overflow page and its smallest log are {} MiB of the limit's {}",
+        least.0 >> 20,
+        least.1 >> 20,
+        limit.unwrap_or(0) >> 20
+    ))
 }
 
 /// Runs `arms` over `workloads`, `runs` times, each a process of its own,
@@ -222,6 +234,7 @@ pub fn sitting(
                         run: before(row, arm) + 1,
                         size: row.size,
                         secs: row.secs,
+                        every: row.every,
                         plan: plan.clone(),
                         dir: root.join(format!("{arm}-{n}")),
                         out: root.join(format!("{arm}-{n}.json")),
@@ -393,7 +406,7 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         ycsb::Store::load(e, arm, size, spec.plan.batch, &payload)?;
         env::sync_filesystem(&spec.dir)?;
         done.end.device_start = written();
-        let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR);
+        let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, spec.secs, spec.every);
         let mut s = ycsb::Store::over(&mut timed, arm, size, &payload);
         let ran = s.run(mix, 0, spec.secs, spec.secs)?;
         done.line = timed.finish();
@@ -407,7 +420,11 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         }
         env::sync_filesystem(&spec.dir)?;
         done.end.device_start = written();
-        let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR);
+        let whole = match spec.workload.as_str() {
+            moves::MOVES => spec.secs * moves::PHASES.len() as f64,
+            _ => spec.secs,
+        };
+        let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, whole, spec.every);
         let made = if spec.workload == moves::MOVES {
             let made = moves::run(&mut timed, size, &km, spec.secs, &payload)?;
             done.phases = made.1;
@@ -611,6 +628,7 @@ pub(crate) mod tests {
             value_size: 100,
             compress: 0.5,
             secs: 4.0,
+            every: 1,
             runs,
             left_out: Vec::new(),
         }
@@ -623,6 +641,7 @@ pub(crate) mod tests {
             run: r.run,
             size: 1_000,
             secs,
+            every: 1,
             plan: Plan::new(Scale::Full, vec![r.arm.clone()], 1_000, 1),
             dir: PathBuf::new(),
             out: PathBuf::new(),
@@ -701,7 +720,13 @@ pub(crate) mod tests {
         // A quarter of the store's records is under FASTER's index of it.
         let quarter = 10_000_000 * 116 / 4;
         let why = cannot("faster", MIX_A, 10_000_000, Some(quarter)).unwrap();
-        assert!(why.contains("beside its index"), "{why}");
+        for said in [
+            "beside its index",
+            "is 256 MiB",
+            "are 256 MiB of the limit's 276",
+        ] {
+            assert!(why.contains(said), "{why}");
+        }
     }
 
     /// A second sitting's runs go in a row only where they are of the same
@@ -711,7 +736,7 @@ pub(crate) mod tests {
         let row = row_of(Vec::new());
         assert_eq!(row.takes(&row.clone()), Ok(()));
         type Moves = fn(&mut LongRow);
-        let moves: [Moves; 8] = [
+        let moves: [Moves; 9] = [
             |r| r.sha = "f".into(),
             |r| r.build = "f".into(),
             |r| r.size += 1,
@@ -719,6 +744,7 @@ pub(crate) mod tests {
             |r| r.value_size += 1,
             |r| r.compress = 0.0,
             |r| r.secs += 1.0,
+            |r| r.every += 1,
             |r| r.machine.mem_limit_bytes = Some(1 << 28),
         ];
         for (i, m) in moves.iter().enumerate() {

@@ -6,7 +6,8 @@ use supdb_bench::bound::Bound;
 use supdb_bench::ledger::{self, Ledger};
 use supdb_bench::workload::KeyShape;
 use supdb_bench::{
-    cells, engines, env, figures, gate, long, long_figures, memory, moves, readme, row, run, Scale,
+    cells, engines, env, figures, gate, line, long, long_figures, memory, moves, readme, row, run,
+    Scale,
 };
 
 /// Every allocation counted by its thread (`alloc_census`), in a build
@@ -26,7 +27,7 @@ usage:
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
            [--ops-div N] [--compress FRACTION] [--keys numbered|ids|long] [--fresh-process|--one-process]
            [--min-pass-ms MS]
-  bench long [--workloads a,b,...] [--arms a,b,...] [--size KEYS] [--secs SECS] [--runs N]
+  bench long [--workloads a,b,...] [--arms a,b,...] [--size KEYS] [--secs SECS] [--runs N] [--every N]
              [--bound BYTES|--quarter] [--keys numbered|ids] [--value-size BYTES] [--out DIR|--row ROW.json]
   bench long --show ROW.json [--figures DIR]
   bench gate ROW.json [--runs DIR]
@@ -137,7 +138,8 @@ long   passes of minutes, read by the second (DESIGN.md, Long passes), each a pr
                alone: a store that outgrows its limit, is scanned, and shrinks, under the default
                and under each layout held
        --secs  of a pass (default 600), or of each of the seven phases of moves (default 180)
-       --size  keys (default 10000000)   --runs  of each arm and workload (default 1)
+       --size  keys (default 10000000)   --runs  of each arm and workload, drawn apart (default 3)
+       --every reads for each one timed (default 16)
        --bound as for run, --quarter a quarter of the store's records
        --show  print a row's tables, and with --figures draw its figures into DIR
        --row   add the runs to this row, which the same binary wrote on the same machine
@@ -715,6 +717,11 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
     if !(1.0..=86_400.0).contains(&secs) {
         return Err(format!("--secs {secs}: from a second to a day"));
     }
+    // A price of the clock and never a row's: one read in so many timed.
+    let every = match a.num("--every") {
+        Some(n) => u32::try_from(n.max(1)).map_err(|_| format!("--every {n}"))?,
+        None => line::READS,
+    };
     let bound = limit.map(enter_bound).transpose()?;
     let mut machine = env::capture();
     machine.mem_limit_bytes = bound.as_ref().map(Bound::limit);
@@ -729,6 +736,7 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
         value_size,
         compress: run::COMPRESS,
         secs,
+        every,
         runs: Vec::new(),
         left_out: Vec::new(),
     };
@@ -746,7 +754,7 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
             out.join(long::DIR).join(format!("{}-{sha7}.json", row.utc))
         }
     };
-    let runs = a.num("--runs").unwrap_or(1).max(1) as u32;
+    let runs = a.num("--runs").unwrap_or(3).max(1) as u32;
     long::sitting(&mut row, &path, &arms, &workloads, runs, bound.as_ref())?;
     println!("{}", path.display());
     print!("{}", long_figures::tables(&row));

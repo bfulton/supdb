@@ -52,14 +52,14 @@ const COMMIT: usize = 1_000;
 const STEP: u64 = 8;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Does {
+pub(crate) enum Does {
     Reads,
     Scans,
     Grows,
     Shrinks,
 }
 
-const PHASES: [(&str, Does); 7] = [
+pub(crate) const PHASES: [(&str, Does); 7] = [
     ("small-reads", Does::Reads),
     ("grow", Does::Grows),
     ("reads", Does::Reads),

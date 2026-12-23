@@ -25,6 +25,10 @@ const RIGHT: f64 = 170.0;
 const TOP: f64 = 84.0;
 const PANEL: f64 = 84.0;
 const GAP: f64 = 40.0;
+/// The height of a line of marks under a panel, and the ticks past which a
+/// line of them is a band with their count.
+const MARK: f64 = 12.0;
+const TICKS: usize = 120;
 const PLOT: f64 = W - LEFT - RIGHT;
 /// A panel's top, in medians of the arm's own seconds.
 const TALL: f64 = 2.0;
@@ -125,6 +129,45 @@ pub fn moved(l: &Line, count: &str) -> Vec<usize> {
         .collect()
 }
 
+/// A mark's count over the line, where it moved: how often it came, in the
+/// mark's own unit.
+fn grew(l: &Line, count: &str) -> Option<u64> {
+    let read = l.marks.get(count)?;
+    let n = read.last()?.saturating_sub(*read.first()?);
+    (n > 0).then_some(n)
+}
+
+/// The marks of a run under its panel, a line a mark: a tick for each second
+/// it came in, or a band from the first to the last where the ticks would
+/// run together, and its count beside it.
+fn marks(s: &mut String, l: &Line, base: f64, secs: f64) {
+    let x = |t: usize| LEFT + (t as f64 + 0.5) / secs * PLOT;
+    let there = MARKS.iter().filter(|(count, _)| grew(l, count).is_some());
+    for (row, (count, name)) in there.enumerate() {
+        let (at, n) = (moved(l, count), grew(l, count).unwrap_or(0));
+        let y = base + 4.0 + row as f64 * MARK;
+        let how = match *count {
+            "stall_us" => format!("{name}, {:.1} s in all", n as f64 / 1e6),
+            _ => format!("{name}, {n}"),
+        };
+        if at.len() > TICKS {
+            let (from, to) = (x(at[0]), x(at[at.len() - 1]));
+            let _ = writeln!(
+                s,
+                r#"<rect x="{from:.1}" y="{y:.1}" width="{:.1}" height="7" fill="{RULE}"/>"#,
+                to - from
+            );
+        } else {
+            let mut d = String::new();
+            for t in at {
+                let _ = write!(d, "M{:.1},{y:.1}v7 ", x(t));
+            }
+            curve(s, &d, INK, 1.0, "");
+        }
+        text(s, LEFT + PLOT + 8.0, y + 8.0, "start", MUTED, &how);
+    }
+}
+
 fn arms_of<'a>(row: &'a LongRow, workload: &str) -> Vec<&'a str> {
     let mut arms: Vec<&str> = Vec::new();
     for r in row
@@ -167,38 +210,45 @@ fn runs_said(n: usize) -> String {
     }
 }
 
-/// The figure of one workload: how steady each arm was.
+/// The figure of one workload: how steady each arm was, and an empty panel
+/// for each that cannot run it, with why.
 pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
     let arms = arms_of(row, workload);
     if arms.is_empty() {
         return None;
     }
-    let h = TOP + arms.len() as f64 * (PANEL + GAP) + 24.0;
+    let without: Vec<_> = row.left_out.iter().filter(|l| l.1 == workload).collect();
+    let under = |arm: &str| {
+        let l = &runs_of(row, workload, arm)[0].line;
+        MARKS.iter().filter(|(c, _)| grew(l, c).is_some()).count() as f64 * MARK
+    };
+    let panels: f64 = arms.iter().map(|a| PANEL + GAP + under(a)).sum();
+    let h = TOP + panels + without.len() as f64 * (PANEL + GAP) + 24.0;
     let all = || {
         row.runs
             .iter()
             .filter(|r| r.workload == workload && !r.killed)
     };
-    let secs = all().map(|r| r.line.ops.len()).max().unwrap_or(1).max(1) as f64;
-    // The title says the arm whose worst seconds were the most.
+    let secs = all().map(|r| r.line.ops.len()).max()?.max(1) as f64;
     let share = |arm: &str| {
         let runs = runs_of(row, workload, arm);
-        let sum: f64 = runs.iter().map(|r| Whole::of(&r.line).under_half).sum();
-        sum / runs.len().max(1) as f64
+        let of = runs.iter().map(|r| Whole::of(&r.line).under_half * 100.0);
+        of.fold(0.0f64, f64::max)
     };
-    let said = |arm: &str| format!("{} {:.1}%", pretty(arm), share(arm) * 100.0);
-    let title = format!(
-        "{workload}: seconds under half an engine's own median, {}",
-        said(arms[0])
-    );
+    let steady: Vec<String> = (arms.iter())
+        .map(|a| format!("{} {:.1}%", pretty(a), share(a)))
+        .collect();
+    let title = format!("{workload}: each engine's rate, second by second");
     let context = format!(
-        "Operations each second over the run's median second, {}",
-        store_said(row)
+        "Seconds under half their own median, at most: {}",
+        steady.join(", ")
     );
     let mut s = String::new();
     head(&mut s, h, &title, &context, row);
-    for (i, arm) in arms.iter().enumerate() {
-        let top = TOP + i as f64 * (PANEL + GAP);
+    text(&mut s, LEFT, TOP - 5.0, "start", MUTED, &store_said(row));
+    let mut top = TOP + 10.0;
+    let mut foot = top;
+    for arm in &arms {
         let base = top + PANEL;
         let y = |v: f64| base - v.min(TALL) / TALL * PANEL;
         rule(&mut s, LEFT, base, LEFT + PLOT, base, RULE);
@@ -219,33 +269,7 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
         }
         // The marks of the first run: a run's marks beside another's line
         // would be read as its own.
-        let mut row_of = 0;
-        for (count, name) in MARKS {
-            let at = moved(&runs[0].line, count);
-            if at.is_empty() {
-                continue;
-            }
-            let yy = base + 5.0 + row_of as f64 * 6.0;
-            let mut d = String::new();
-            for t in &at {
-                let x = LEFT + (*t as f64 + 0.5) / secs * PLOT;
-                let _ = write!(d, "M{x:.1},{yy:.1}v4 ");
-            }
-            curve(
-                &mut s,
-                &d,
-                if row_of % 2 == 0 { INK } else { MUTED },
-                1.0,
-                "",
-            );
-            let _ = writeln!(
-                s,
-                r#"<text x="{:.1}" y="{:.1}" font-size="7" text-anchor="end" fill="{MUTED}">{name}</text>"#,
-                LEFT - 4.0,
-                yy + 4.5
-            );
-            row_of += 1;
-        }
+        marks(&mut s, &runs[0].line, base, secs);
         let lx = LEFT + PLOT + 8.0;
         text(&mut s, lx, top + 10.0, "start", col, pretty(arm));
         for (j, r) in runs.iter().take(4).enumerate() {
@@ -266,11 +290,55 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
         }
         let y = top + 25.0 + 13.0 * runs.len().min(4) as f64;
         text(&mut s, lx, y, "start", MUTED, &runs_said(runs.len()));
+        foot = base + under(arm);
+        top = foot + GAP;
     }
-    let foot = TOP + arms.len() as f64 * (PANEL + GAP) - GAP + 26.0;
-    time_axis(&mut s, foot.max(h - 30.0), secs);
+    time_axis(&mut s, foot + 6.0, secs);
+    for (arm, _, why) in without {
+        top += 10.0;
+        rule(&mut s, LEFT, top + PANEL, LEFT + PLOT, top + PANEL, RULE);
+        rule(&mut s, LEFT, top, LEFT, top + PANEL, RULE);
+        text(
+            &mut s,
+            LEFT + PLOT + 8.0,
+            top + 10.0,
+            "start",
+            style(arm).0,
+            pretty(arm),
+        );
+        text(
+            &mut s,
+            LEFT + PLOT + 8.0,
+            top + 25.0,
+            "start",
+            MUTED,
+            "does not run here",
+        );
+        for (i, line) in wrapped(why, 84).iter().enumerate() {
+            let y = top + 14.0 + 14.0 * i as f64;
+            text(&mut s, LEFT + 8.0, y, "start", MUTED, line);
+        }
+        top += PANEL + GAP - 10.0;
+    }
     s.push_str("</svg>\n");
     Some(s)
+}
+
+/// Text in lines of at most `wide` characters, broken at spaces.
+fn wrapped(what: &str, wide: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in what.split(' ') {
+        let last = lines.last_mut().expect("a line");
+        if last.is_empty() {
+            *last = word.into();
+        } else if last.len() + 1 + word.len() <= wide {
+            last.push(' ');
+            last.push_str(word);
+        } else {
+            lines.push(word.into());
+        }
+    }
+    lines
 }
 
 /// The figure of `moves`: the default over each layout held from the start.
@@ -512,4 +580,65 @@ pub fn render(row: &LongRow, out: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::long::tests::{row_of, run_of};
+
+    /// A mark that came in few seconds is a tick each, one that came in more
+    /// than can be told apart is a band, and each has its whole count.
+    #[test]
+    fn a_mark_is_ticks_until_they_run_together() {
+        let mut r = run_of("supdb", "mix100s-A", 1, &vec![10; 300]);
+        let counts = |step: u64| (0..=300u64).map(|t| t / step * 2).collect::<Vec<_>>();
+        r.line.marks.insert("merges".into(), counts(100));
+        r.line.marks.insert("flushes".into(), counts(1));
+        r.line.marks.insert("to_raw".into(), vec![7; 301]);
+        assert_eq!(moved(&r.line, "merges"), [99, 199, 299]);
+        let svg = steadiness(&row_of(vec![r]), "mix100s-A").unwrap();
+        assert!(svg.contains(">merge, 6<") && svg.contains(">flush, 600<"));
+        assert!(
+            !svg.contains("to raw"),
+            "a count that never moved is no mark"
+        );
+        assert_eq!(svg.matches("v7 ").count(), 3, "a tick a merge's second");
+        assert_eq!(svg.matches("height=\"7\"").count(), 1, "a band of flushes");
+    }
+
+    /// An arm that cannot run the workload has a panel that says why.
+    #[test]
+    fn an_arm_that_cannot_run_has_an_empty_panel_with_why() {
+        let mut row = row_of(vec![run_of("supdb", "mix100s-E", 1, &[1, 2])]);
+        let out = |w: &str| ("faster".to_string(), w.to_string(), "no scan".to_string());
+        row.left_out = vec![out("mix100s-E"), out("mix100s-A")];
+        let svg = steadiness(&row, "mix100s-E").unwrap();
+        assert_eq!(svg.matches("does not run here").count(), 1);
+        assert!(svg.contains(">no scan<") && svg.contains(">FASTER<"));
+        assert_eq!(wrapped("a bb ccc d", 4), ["a bb", "ccc", "d"]);
+    }
+
+    /// The figure of the moving store says the best held layout and by how
+    /// much, and its table each one's.
+    #[test]
+    fn the_best_held_layout_is_named() {
+        let of = |arm: &str, ops: &[u64]| {
+            let mut r = run_of(arm, moves::MOVES, 1, ops);
+            r.phases = vec![("reads".into(), 0), ("scans".into(), 1)];
+            r
+        };
+        let mut row = row_of(vec![
+            of("supdb", &[1_000, 10]),
+            of("supdb-nozpages", &[500, 10]),
+            of("supdb-zpages", &[2_000, 20]),
+        ]);
+        let svg = moving(&row).unwrap();
+        assert!(svg.contains("behind the compact form") && svg.contains("50% of the time"));
+        assert!(tables(&row).contains("| supdb-nozpages | 1 | 500 | 10 | 1.50x |"));
+        row.runs.pop();
+        assert!(moving(&row).unwrap().contains("ahead of every layout held"));
+        row.runs.remove(0);
+        assert_eq!(moving(&row), None, "nothing to stand against");
+    }
 }
