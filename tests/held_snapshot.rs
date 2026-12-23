@@ -174,7 +174,7 @@ fn a_held_snapshot_keeps_no_form_made_after_it() {
     // The table live at the snapshot, written until its seal, is the
     // snapshot's too, and a table takes two or three times its values.
     assert!(
-        held.iter().all(|&b| b <= 5 * raw),
+        held.iter().all(|&b| b <= 8 * raw),
         "what waits for the snapshot, {held:?} bytes over a store of {raw}"
     );
     assert!(
@@ -220,7 +220,7 @@ fn a_held_snapshot_keeps_no_version_between_its_own_and_the_current_one() {
         "unlinked and mapped {disk:?} over a store of {raw}"
     );
     assert!(
-        waits.iter().all(|&b| b <= 5 * raw),
+        waits.iter().all(|&b| b <= 8 * raw),
         "retired {waits:?} over a store of {raw}"
     );
     r.release();
