@@ -745,16 +745,20 @@ impl StrideSteer {
     }
 }
 
+/// One write, made to a store.
+fn make(op: &Op, d: &mut Db) {
+    match op {
+        Op::Append(k, v) => d.append(k, v),
+        Op::Delete(k) => d.delete(k),
+        Op::Put(k, v) => d.put(k, v),
+    }
+}
+
 /// One write, staged for the model, made to both stores and noted in the
 /// seed's record.
 fn write(op: Op, staged: &mut Vec<Op>, z: &mut Db, r: &mut Db) {
-    for d in [z, r] {
-        match &op {
-            Op::Append(k, v) => d.append(k, v),
-            Op::Delete(k) => d.delete(k),
-            Op::Put(k, v) => d.put(k, v),
-        }
-    }
+    make(&op, z);
+    make(&op, r);
     note(Rec::Write {
         step: STEP.get(),
         op: op.clone(),
@@ -1955,11 +1959,6 @@ fn drop_batch(
 ) -> Result<(), String> {
     let dropped = |z: &Db, r: &Db| z.seal_waits().batches_dropped + r.seal_waits().batches_dropped;
     let was = dropped(z, r);
-    let stage = |d: &mut Db, op: &Op| match op {
-        Op::Append(k, v) => d.append(k, v),
-        Op::Delete(k) => d.delete(k),
-        Op::Put(k, v) => d.put(k, v),
-    };
     match rng.below(if always { 4 } else { 3 }) {
         0 => {
             z.rollback().map_err(|e| format!("rollback z: {e}"))?;
@@ -2007,7 +2006,7 @@ fn drop_batch(
                         // time.
                         if !armed {
                             for op in staged.iter() {
-                                stage(d, op);
+                                make(op, d);
                             }
                             match d.commit() {
                                 Err(e) if e.to_string().contains("injected") => {}
@@ -2027,7 +2026,7 @@ fn drop_batch(
                 for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
                     if !ok[i] {
                         for op in staged.iter() {
-                            stage(d, op);
+                            make(op, d);
                         }
                         d.commit().map_err(|e| {
                             format!("the batch staged again after a failed commit: {e}")
@@ -2252,8 +2251,8 @@ struct SealStep {
     back: [bool; 2],
     /// The model at the flush ahead.
     durable: Model,
-    /// The step's batch: a put alone.
-    put: Op,
+    /// The step's batch: a delete of a key and a put of it.
+    batch: [Op; 2],
 }
 
 /// One step of the segment work failed on `z` and on `r`, of a kind drawn,
@@ -2315,9 +2314,12 @@ fn seal_step(
         })));
     }
     let before = [z.next_seq(), r.next_seq()];
-    // A put, which a seal takes from the table and no run holds.
+    // A key deleted and then put, which a seal takes from the table and no
+    // run holds: a put alone of a key above the store's greatest would go to
+    // a run's file, which the reopen finds whatever step a seal failed at.
     let k = pool[rng.below(pool.len())].clone();
-    let put = Op::Put(k, format!("seal step {}", STEP.get()).into_bytes());
+    let v = format!("seal step {}", STEP.get()).into_bytes();
+    let batch = [Op::Delete(k.clone()), Op::Put(k, v)];
     // The batch's seal, on either store, is held before it writes anything
     // until the failure is armed on both: committed with the arm after it
     // and no hold, a background seal of the batch passed the step on one
@@ -2340,12 +2342,20 @@ fn seal_step(
             )),
         }
     };
-    write(put.clone(), staged, z, r);
+    for op in &batch {
+        write(op.clone(), staged, z, r);
+    }
     if let Err(e) = commit_both(z, r, model, staged) {
         let_go(z, r)?;
         return Err(e);
     }
     let after = [z.next_seq(), r.next_seq()];
+    for (name, d) in [("z", &*z), ("r", &*r)] {
+        if d.runs_unsynced().0.is_some() {
+            let_go(z, r)?;
+            return Err(format!("{name}: a run holds a seal step's batch"));
+        }
+    }
     // The premise, by the counts: no frozen table stood when the batch was
     // written, so its commit froze at most one; only the writer hands a
     // seal, so what is in flight once the commit returned is the batch's
@@ -2533,7 +2543,7 @@ fn seal_step(
         reached,
         back,
         durable,
-        put,
+        batch,
     })
 }
 
@@ -4052,7 +4062,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 reached,
                 back,
                 durable,
-                put,
+                batch,
             } = seal_step(
                 &mut seal_rng,
                 (&mut z, &mut r),
@@ -4107,9 +4117,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
             } else {
                 for (b, d, name) in [(back[0], &mut z, "z"), (back[1], &mut r, "r")] {
                     if b {
-                        match &put {
-                            Op::Put(k, v) => d.put(k, v),
-                            _ => unreachable!("a seal step's batch is a put"),
+                        for op in &batch {
+                            make(op, d);
                         }
                         d.commit()
                             .map_err(|e| format!("{name}: the batch again after {what}: {e}"))?;
