@@ -3379,10 +3379,22 @@ pub(super) struct Slot {
     pub(super) zcskeys: AtomicU64,
     /// The distinct compact pages this handle has touched while the form
     /// served under the controller (E2's footprint), posted at each
-    /// window's close and cleared when the form stops serving: a count and
-    /// not a sum, so the tick sums the slots for an upper bound on the
-    /// union.
+    /// window's close with the stretch of the form serving it is of
+    /// (`FOOTPRINT_STRETCH`), and cleared when the handle next reads with
+    /// the form not serving or is dropped: a count and not a sum, so the
+    /// tick sums the slots of the stretch in progress for an upper bound on
+    /// the union (`Readers::footprint`).
     pub(super) zcpages: AtomicU64,
+}
+
+/// Where a slot's `zcpages` has its stretch: the bits from here up, over
+/// the count of pages.
+const FOOTPRINT_STRETCH: u32 = 48;
+
+/// `pages` touched in `stretch`, as a slot's one word holds them, so the
+/// tick never takes one without the other.
+pub(super) fn footprint_word(stretch: u64, pages: u64) -> u64 {
+    stretch << FOOTPRINT_STRETCH | pages.min((1 << FOOTPRINT_STRETCH) - 1)
 }
 
 impl Slot {
@@ -4056,6 +4068,18 @@ impl Readers {
     pub(super) fn release(&self, slot: usize) {
         self.slots[slot].page.store(0, AtomicOrdering::SeqCst);
         self.slots[slot].epoch.store(0, AtomicOrdering::SeqCst);
+    }
+
+    /// The distinct compact pages the handles have touched in the
+    /// `stretch` of the form serving, summed: a handle idle since an
+    /// earlier one left its count of that one's.
+    pub(super) fn footprint(&self, stretch: u64) -> u64 {
+        self.slots
+            .iter()
+            .map(|s| s.zcpages.load(AtomicOrdering::Relaxed))
+            .filter(|w| w >> FOOTPRINT_STRETCH == footprint_word(stretch, 0) >> FOOTPRINT_STRETCH)
+            .map(|w| w & ((1 << FOOTPRINT_STRETCH) - 1))
+            .sum()
     }
 
     /// One handle statistic, summed over the slots.

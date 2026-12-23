@@ -1960,7 +1960,7 @@ impl Db {
         (!sharing && opts.commit_forms() && opts.scan_block_cache && !opts.freeze_settles()).then(
             || Keep {
                 from: look_lives(&shared.upkeep_lives),
-                bytes: shared.keep_bytes,
+                bytes: shared.keep_bytes.load(AtomicOrdering::Relaxed),
             },
         )
     }
@@ -2013,7 +2013,8 @@ impl Db {
 
     /// `Options::scan_cache_auto` resolved: zero where the store has a
     /// budget of its own or none at all, else as given or an eighth of the
-    /// memory available, and zero where that cannot be read.
+    /// memory available, and zero, which is no budget, where that cannot be
+    /// read and nowhere else.
     pub(super) fn resolve_auto_cache(opts: &Options, platform: Platform<'_>) -> usize {
         if !opts.scan_cache_auto() || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
             return 0;
@@ -2021,7 +2022,9 @@ impl Db {
         if opts.scan_cache_auto_bytes() > 0 {
             return opts.scan_cache_auto_bytes();
         }
-        platform.budget(opts).map_or(0, |b| (b.limit / 8) as usize)
+        platform
+            .budget(opts)
+            .map_or(0, |b| ((b.limit / 8) as usize).max(1))
     }
 
     /// `Options::upkeep_keep_bytes` resolved: as given, or an eighth of
@@ -2036,6 +2039,35 @@ impl Db {
     /// `Options::frozen_bytes` resolved against the memory available.
     pub(super) fn resolve_frozen_bytes(opts: &Options, platform: Platform<'_>) -> u64 {
         Db::frozen_bytes_of(opts.frozen_bytes, platform.budget(opts).map(|b| b.limit))
+    }
+
+    /// The controller's look, or a landing's, has read `limit` where the store was sized by
+    /// another: what an option leaves to the memory available is resolved
+    /// again, and the room is read at the next freeze or landing, whose
+    /// top the old limit gave. A group's limit moves while its processes
+    /// run, and a store that kept the open's eighths under a smaller one
+    /// was killed at its next burst.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn limit_moved(opts: &Options, shared: &Shared, limit: u64) {
+        let reading = Some(zselect::Budget::of(limit, 0, None));
+        let platform = Platform::Read(&reading);
+        shared.keep_bytes.store(
+            Db::resolve_keep_bytes(opts, platform),
+            AtomicOrdering::Relaxed,
+        );
+        shared.frozen_bytes.store(
+            Db::resolve_frozen_bytes(opts, platform),
+            AtomicOrdering::Relaxed,
+        );
+        shared.auto_cache_bytes.store(
+            Db::resolve_auto_cache(opts, platform),
+            AtomicOrdering::Relaxed,
+        );
+        if let Some(room) = &shared.table_pool.2 {
+            room.reach.store(0, AtomicOrdering::Relaxed);
+        }
+        shared.mem_limit.store(limit, AtomicOrdering::Relaxed);
     }
 
     /// `Shared::seal_div` for these options.

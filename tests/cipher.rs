@@ -2784,6 +2784,81 @@ fn a_stride_build_holds_its_cache_and_not_its_partition() {
     form_build_rests("striderests", true);
 }
 
+/// The memory a caller states (`Options::memory_budget`) is the plaintext
+/// cache's too, where the cipher names no size: the cache holds what the
+/// statement leaves, and less as the store's tables fill. The same store
+/// with nothing stated reads the platform, and holds every value.
+#[test]
+fn a_stated_memory_budget_holds_the_plaintext_cache() {
+    let _quiet = one_at_a_time();
+    const STATED: u64 = 24 << 20;
+    let opts = |stated: Option<u64>| Options {
+        memory_budget: stated,
+        seal_bytes: 64 << 20,
+        ..under(53)
+    };
+    let dir = common::scratch_name("stated");
+    let key = |i: u32| format!("k{i:06}").into_bytes();
+    let value = |i: u32| -> Vec<u8> {
+        let mut x = u64::from(i) + 1;
+        (0..8 << 10)
+            .map(|_| {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                (x >> 40) as u8
+            })
+            .collect()
+    };
+    let n = ((3 * STATED) >> 13) as u32;
+    {
+        let mut db = Db::create(&dir, opts(None)).unwrap();
+        for i in 0..n {
+            db.append(&key(i), &value(i));
+            if i % 64 == 63 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+    let read_all = |db: &Db| {
+        for i in 0..n {
+            let mut got = Vec::new();
+            db.read_all(&key(i), common::vf(&mut |v| got.push(v.to_vec())))
+                .unwrap();
+            assert_eq!(got, [value(i)], "key {i}");
+        }
+        db.cipher_counts().unwrap().cache
+    };
+    let db = Db::open(&dir, opts(None)).unwrap();
+    let c = read_all(&db);
+    assert!(
+        c.budget > STATED && c.held > STATED,
+        "the platform's room is past the statement: {c:?}"
+    );
+    db.close().unwrap();
+
+    let mut db = Db::open(&dir, opts(Some(STATED))).unwrap();
+    let c = read_all(&db);
+    assert!(
+        c.budget <= STATED * 7 / 8 && c.budget > STATED / 2,
+        "what {STATED} leaves: {c:?}"
+    );
+    common::wait_for("the cache within what was stated", || {
+        db.cipher_counts().unwrap().cache.held <= STATED
+    });
+    for i in 0..1000 {
+        db.append(&key(n + i), &value(i));
+    }
+    db.commit().unwrap();
+    common::wait_for("the cache gave way to the table", || {
+        let now = db.cipher_counts().unwrap().cache;
+        now.budget + (7 << 20) <= c.budget && now.held <= now.budget + (4 << 20)
+    });
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store whose cipher names no size for its cache follows its room as
 /// the room moves under it: it holds what the room allows, gives back with
 /// nobody reading when the room falls and reads right through what is

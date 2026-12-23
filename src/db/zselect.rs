@@ -2682,6 +2682,20 @@ impl Budget {
         }
     }
 
+    /// The budget of a caller who states the memory
+    /// (`Options::memory_budget`), nothing charged against it: a twentieth
+    /// left for the kernel's own and none of the margin's least, which is
+    /// for a limit the process shares with what the store does not see and
+    /// would leave a small statement no page. No statement is past what a
+    /// signed count holds, which the rooms are taken in.
+    pub fn stated(limit: u64) -> Budget {
+        let limit = limit.min(i64::MAX as u64);
+        Budget {
+            budget: limit - limit / 20,
+            ..Budget::of(limit, 0, None)
+        }
+    }
+
     /// The budget with the group's file pages read beside it.
     pub fn with_cache(self, cache: Option<u64>) -> Budget {
         Budget { cache, ..self }
@@ -2829,31 +2843,95 @@ pub fn parse_cgroup_v2_path(text: &str) -> Option<String> {
     None
 }
 
-/// Where a cgroup mount of `kind` (`cgroup` with the `memory` option, or
-/// `cgroup2`) is, from `/proc/mounts` text: the mount point is the second
-/// field, as the text has it.
-pub fn parse_mount(text: &str, kind: &str) -> Option<String> {
+/// Where the group `path` names (`/proc/self/cgroup`'s) stands under a
+/// cgroup mount of `kind` (`cgroup` with the `memory` option, or
+/// `cgroup2`), from `/proc/self/mountinfo` text: the mount point, and the
+/// group's directory at or under it. A mount shows a hierarchy from its
+/// `root` down, which in a container is often the container's own group, so
+/// the directory is what `path` has past the root, by whole components. A
+/// mount whose root `path` is not under is taken only where no other is,
+/// and the whole path is then looked for under it.
+pub fn parse_mount(text: &str, kind: &str, path: &str) -> Option<(String, String)> {
+    let mut other = None;
     for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 || f[2] != kind {
+        // `id parent dev root point options [optional ...] - type source
+        // super-options`: how many optional fields there are varies.
+        let Some((mount, fs)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fs = fs.split_whitespace();
+        if fs.next() != Some(kind) {
             continue;
         }
-        if kind == "cgroup" && !f[3].split(',').any(|o| o == "memory") {
+        if kind == "cgroup"
+            && !fs
+                .nth(1)
+                .is_some_and(|o| o.split(',').any(|o| o == "memory"))
+        {
             continue;
         }
-        return Some(f[1].to_string());
+        let mut mount = mount.split_whitespace().skip(3);
+        let (Some(root), Some(point)) = (mount.next(), mount.next()) else {
+            continue;
+        };
+        let (root, point) = (unescaped(root), unescaped(point));
+        let under = |rest: &str| {
+            let rest = rest.trim_matches('/');
+            if rest.is_empty() {
+                point.clone()
+            } else {
+                format!("{}/{rest}", point.trim_end_matches('/'))
+            }
+        };
+        // A hierarchy's own root is `/`, which every path is under.
+        let rest = path
+            .strip_prefix(root.trim_end_matches('/'))
+            .filter(|r| r.is_empty() || r.starts_with('/'));
+        if let Some(rest) = rest {
+            let dir = under(rest);
+            return Some((point, dir));
+        }
+        if other.is_none() {
+            let dir = under(path);
+            other = Some((point, dir));
+        }
     }
-    None
+    other
+}
+
+/// A path as `/proc/self/mountinfo` writes it, with the characters it
+/// escapes put back: a space, a tab, a newline and a backslash stand there
+/// as a backslash and three octal digits, and a systemd unit's group often
+/// has a backslash in its name.
+fn unescaped(field: &str) -> String {
+    let mut parts = field.split('\\');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        match p.get(..3).and_then(|d| u8::from_str_radix(d, 8).ok()) {
+            Some(c) => {
+                out.push(char::from(c));
+                out.push_str(&p[3..]);
+            }
+            None => {
+                out.push('\\');
+                out.push_str(p);
+            }
+        }
+    }
+    out
 }
 
 /// What a v1 group's `memory.stat` says: the limit in effect through the
-/// hierarchy, the anonymous memory (`rss` and `rss_huge`) and the file
-/// refaults, each `None` where the key is absent.
+/// hierarchy, the anonymous memory (`rss`, which has the huge pages of
+/// `rss_huge` in it) and the file refaults, each `None` where the key is
+/// absent. The memory is the group's with the groups under it (`total_rss`
+/// and its like), which is what a limit is held against and what the
+/// group's usage counts, and the group's own where the kernel says no
+/// total.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatV1 {
     pub limit: Option<u64>,
     pub rss: u64,
-    pub rss_huge: u64,
     pub refaults: Option<u64>,
     /// The page cache the group holds (`cache`), `None` where absent.
     pub cache: Option<u64>,
@@ -2863,6 +2941,7 @@ pub struct StatV1 {
 
 pub fn parse_stat_v1(text: &str) -> StatV1 {
     let mut s = StatV1::default();
+    let (mut rss, mut cache, mut shmem) = (None, None, None);
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let (Some(k), Some(v)) = (it.next(), it.next()) else {
@@ -2872,13 +2951,18 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
         match k {
             "hierarchical_memory_limit" => s.limit = Some(v),
             "rss" => s.rss = v,
-            "rss_huge" => s.rss_huge = v,
             "cache" => s.cache = Some(v),
             "shmem" => s.shmem = Some(v),
+            "total_rss" => rss = Some(v),
+            "total_cache" => cache = Some(v),
+            "total_shmem" => shmem = Some(v),
             "workingset_refault_file" | "workingset_refault" => s.refaults = Some(v),
             _ => {}
         }
     }
+    s.rss = rss.unwrap_or(s.rss);
+    s.cache = cache.or(s.cache);
+    s.shmem = shmem.or(s.shmem);
     s
 }
 
@@ -3086,33 +3170,48 @@ mod tests {
             parse_cgroup_v2_path(v2only).as_deref(),
             Some("/user.slice/s")
         );
-        let mounts = "sysfs /sys sysfs rw 0 0\n\
-                      cgroup /sys/fs/cgroup/cpu cgroup rw,cpu 0 0\n\
-                      cgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\n\
-                      cgroup2 /sys/fs/cgroup/unified cgroup2 rw,nsdelegate 0 0\n";
+        let mounts = "24 1 0:22 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n\
+                      42 41 0:30 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu\n\
+                      45 41 0:33 / /sys/fs/cgroup/memory rw shared:9 master:2 - cgroup cgroup rw,memory\n\
+                      51 41 0:39 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw,nsdelegate\n";
+        let at = |point: &str, dir: &str| Some((point.to_string(), dir.to_string()));
         assert_eq!(
-            parse_mount(mounts, "cgroup").as_deref(),
-            Some("/sys/fs/cgroup/memory")
+            parse_mount(mounts, "cgroup", "/a/b"),
+            at("/sys/fs/cgroup/memory", "/sys/fs/cgroup/memory/a/b")
         );
         assert_eq!(
-            parse_mount(mounts, "cgroup2").as_deref(),
-            Some("/sys/fs/cgroup/unified")
+            parse_mount(mounts, "cgroup2", "/"),
+            at("/sys/fs/cgroup/unified", "/sys/fs/cgroup/unified")
         );
-        assert_eq!(parse_mount("none /x tmpfs rw 0 0\n", "cgroup"), None);
-        let stat = "cache 1024\nrss 2048\nrss_huge 4096\nshmem 512\nmapped_file 7\n\
+        assert_eq!(
+            parse_mount("9 1 0:5 / /x rw - tmpfs none rw\n", "cgroup", "/a"),
+            None
+        );
+        assert_eq!(
+            unescaped("/a\\040b\\134x2d\\12"),
+            "/a b\\x2d\\12",
+            "three octal digits, and anything else as it stands"
+        );
+        let stat = "cache 1024\nrss 4096\nrss_huge 2048\nshmem 512\nmapped_file 7\n\
                     workingset_refault_file 99\nhierarchical_memory_limit 1073741824\n";
         assert_eq!(
             parse_stat_v1(stat),
             StatV1 {
                 limit: Some(1 << 30),
-                rss: 2048,
-                rss_huge: 4096,
+                rss: 4096,
                 refaults: Some(99),
                 cache: Some(1024),
                 shmem: Some(512),
             }
         );
         assert_eq!(parse_stat_v1("rss 5\n").refaults, None);
+        let under =
+            parse_stat_v1("total_rss 9\ntotal_cache 8\ntotal_shmem 7\nrss 5\ncache 4\nshmem 3\n");
+        assert_eq!(
+            (under.rss, under.cache, under.shmem),
+            (9, Some(8), Some(7)),
+            "with the groups under it, where the kernel says"
+        );
         assert_eq!(
             parse_stat_v2("anon 123\nfile 9\nshmem 3\nworkingset_refault_file 4\n"),
             StatV2 {
@@ -3144,6 +3243,23 @@ mod tests {
             Some(4096 * 1024)
         );
         assert_eq!(parse_status_rss_anon("Name:\tx\n"), None);
+    }
+
+    /// A stated budget leaves room at both ends of what can be stated: the
+    /// rooms are signed differences, which a budget past a signed count
+    /// turned negative, and a statement under the margin's least left none.
+    #[test]
+    fn a_stated_budget_leaves_room_however_large_or_small() {
+        for stated in [u64::MAX, i64::MAX as u64, 1 << 40, 64 << 20, 10 << 20, 100] {
+            let b = Budget::stated(stated);
+            assert!(
+                i64::try_from(b.budget).is_ok_and(|n| n > 0),
+                "{stated}: {b:?}"
+            );
+            assert!(b.budget >= b.limit / 20 * 19 && b.budget < b.limit, "{b:?}");
+            assert_eq!((b.anon, b.refaults, b.slack()), (0, None, None));
+        }
+        assert_eq!(Budget::stated(0).budget, 0);
     }
 
     #[test]

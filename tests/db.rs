@@ -8497,6 +8497,42 @@ fn a_cache_bound_after_its_tables_were_complete_reads_no_shed_block_as_clean() {
     );
 }
 
+/// With no size and no memory stated the block cache has a budget from the
+/// machine's: none is a cache that grows until the process is killed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_block_cache_is_budgeted_from_the_machines_memory() {
+    let dir = scratch("machine-cache");
+    let db = Db::create(&dir, common::options()).unwrap();
+    let budget = db.auto_cache_bytes() as u64;
+    assert!(budget >= 1 << 20, "{budget}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The block cache's own budget is an eighth of the memory stated
+/// (`Options::memory_budget`), and a budget at the least statement too: an
+/// eighth that came to nothing read as no budget at all. The largest is
+/// what a signed count holds, which the store's rooms are taken in.
+#[test]
+fn the_least_and_the_most_memory_stated_budget_the_block_cache() {
+    let most = i64::MAX as usize / 8;
+    for (stated, budget) in [(0, 1), (7, 1), (1 << 20, 1 << 17), (u64::MAX, most)] {
+        let dir = scratch("stated-cache");
+        let db = Db::create(
+            &dir,
+            Options {
+                memory_budget: Some(stated),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.auto_cache_bytes(), budget, "{stated} stated");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The store's own budget, crossed, grows into the room the partitions
 /// leave of the page cache's budget instead of binding
 /// (`Options::scan_cache_auto_room`): with a page-cache budget past the

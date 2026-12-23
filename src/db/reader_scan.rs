@@ -1044,7 +1044,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn auto_cache_bytes(&self) -> usize {
-        self.shared.auto_cache_bytes
+        self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether the writer's block tables claim a form for every overlaid

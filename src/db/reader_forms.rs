@@ -708,7 +708,8 @@ impl Reader {
     /// The pass's own pin's ask (`abandon_asked`).
     #[inline(always)]
     pub(super) fn abandon_by_pin(&self, now: u64) -> bool {
-        if self.shared.keep_bytes == u64::MAX {
+        let keep = self.shared.keep_bytes.load(AtomicOrdering::Relaxed);
+        if keep == u64::MAX {
             return false;
         }
         let landed = self
@@ -723,7 +724,7 @@ impl Reader {
         if unit == 0 {
             unit = self.pass_unit_measured();
         }
-        if landed.saturating_mul(unit) > self.shared.keep_bytes {
+        if landed.saturating_mul(unit) > keep {
             self.fs().abandoned.set(now);
             self.fs().abandon_pinned.set(true);
             return true;
@@ -3094,7 +3095,28 @@ impl Reader {
         if self.opts.scan_cache_bytes > 0 {
             self.opts.scan_cache_bytes
         } else {
-            self.shared.auto_cache_bytes.max(self.fs().auto_grown.get())
+            let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+            if own < self.fs().auto_own.get() {
+                self.auto_shrunk(own);
+            }
+            own.max(self.fs().auto_grown.get())
+        }
+    }
+
+    /// The store's own budget is under what this handle's grew from, the
+    /// memory limit having come down (`Db::limit_moved`): what it grew into
+    /// was room of the old limit, and goes with the grant taken from it.
+    #[cold]
+    #[inline(never)]
+    fn auto_shrunk(&self, own: usize) {
+        let fs = self.fs();
+        fs.auto_own.set(own);
+        fs.auto_grown.set(0);
+        fs.auto_base.set(0);
+        if fs.auto_credit.replace(false) {
+            self.shared
+                .copies_stand
+                .store(false, AtomicOrdering::Release);
         }
     }
 
@@ -3128,7 +3150,7 @@ impl Reader {
     pub(super) fn grow_auto_budget(&self) -> bool {
         if !self.opts.scan_cache_auto_room()
             || self.opts.scan_cache_bytes > 0
-            || self.shared.auto_cache_bytes == 0
+            || self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) == 0
             || self.cache_binds()
         {
             return false;
@@ -3159,6 +3181,9 @@ impl Reader {
             self.fs().auto_base.set(grown);
         }
         self.fs().auto_grown.set(grown);
+        self.fs()
+            .auto_own
+            .set(self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed));
         self.shared
             .cache_growths
             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -3194,6 +3219,8 @@ impl Reader {
             fs.auto_base.set(now);
         }
         fs.auto_grown.set(place);
+        fs.auto_own
+            .set(self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed));
         self.shared
             .copies_stand
             .store(true, AtomicOrdering::Release);
@@ -3267,6 +3294,8 @@ impl Reader {
             .max(fs.auto_base.get());
         if place != fs.auto_grown.get() {
             fs.auto_grown.set(place);
+            fs.auto_own
+                .set(self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed));
         }
     }
 

@@ -283,7 +283,9 @@ pub struct Options {
     /// refaults where it counts them, at the open and again as the store
     /// runs. Stated, the store reads none of it: every quantity it sizes by
     /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget) is sized by this, with no
+    /// tables' bound, the compact form's budget, and under a cipher the
+    /// cache of its files' plaintext where `StoreCipher::cache_bytes` is
+    /// not set) is sized by this, with no
     /// anonymous memory charged against it and no refaults counted. For a
     /// caller that knows its memory better than the platform says, and for
     /// a measurement that has to read the same in two runs.
@@ -987,7 +989,8 @@ pub struct Options {
     /// taken in with the store past the selector's line. A build ahead
     /// begun under the line writes its output back and drops it, so that
     /// a raw form that fits keeps its cache (`zpages_land_pct`); the
-    /// crossing asks for every such file on disk and drops its records
+    /// crossing drops the records of every such file on disk and asks
+    /// for the files the budget holds
     /// (`Maint::z_cross`), and a build in flight at the crossing is
     /// not on disk yet. Taken in after it, its file was attached with none
     /// of its pages in the cache, and under the random advice each came by
@@ -4103,7 +4106,7 @@ impl Options {
     /// platform's reading otherwise.
     pub(super) fn platform_budget(&self, usage: zfile::Usage) -> Option<zselect::Budget> {
         match self.memory_budget {
-            Some(bytes) => Some(zselect::Budget::of(bytes, 0, None)),
+            Some(bytes) => Some(zselect::Budget::stated(bytes)),
             None => zfile::read_budget(usage),
         }
     }

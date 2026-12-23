@@ -597,6 +597,38 @@ fn a_third_threads_stop_while_a_settle_joins_a_merge_writes_no_slot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A build of the builder's that panics is said ended as it unwinds
+/// (`ZJobEnd`), is collected as a failure, and the store goes on and closes.
+#[test]
+fn a_builders_build_that_panics_is_said_ended() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-zbuild-panic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            zpages: ZPages::Always,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    db.shared.panic_zbuild.store(true, AtomicOrdering::Release);
+    for i in 0..5_000u32 {
+        db.append(format!("key-{i:06}").as_bytes(), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(
+        !db.shared.panic_zbuild.load(AtomicOrdering::Acquire),
+        "a build took the panic"
+    );
+    let c = db.zpage_counts();
+    assert!(c.build_collected >= 1, "{c:?}");
+    assert_eq!(c.job_ends, c.build_starts + c.warm_starts, "{c:?}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A build at a merge's finish that panics gives its slot back as it
 /// unwinds (`ZFinishEnd`): the count of builds in flight is back to
 /// nothing, its name off the list, the wait for every build ends, and

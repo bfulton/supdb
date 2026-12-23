@@ -2066,9 +2066,57 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
     panic!("no mapping holds {p:?}");
 }
 
+/// The machine's memory and what the process holds of it that the kernel
+/// cannot take back (its footprint: anonymous and compressed pages, and no
+/// clean page of a file), in bytes; `None` where either is refused.
+#[cfg(target_os = "macos")]
+pub(crate) fn machine_memory() -> Option<(u64, u64)> {
+    let mut total = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: the name is a C string, `total` has the `len` bytes the call
+    // may write, and nothing is set.
+    let said = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            std::ptr::from_mut(&mut total).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if said != 0 || len != std::mem::size_of::<u64>() || total == 0 {
+        return None;
+    }
+    // SAFETY: a structure of integers, for which zeroes are a value.
+    let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: the flavour names the structure `usage` is, which the call
+    // fills for this process.
+    let said = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            std::ptr::from_mut(&mut usage).cast(),
+        )
+    };
+    (said == 0).then_some((total, usage.ri_phys_footprint))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The machine's reading moves with what the process writes, and is
+    /// under the machine's memory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_machines_memory_and_the_footprint_are_read() {
+        let (total, before) = machine_memory().expect("both are read");
+        let held = std::hint::black_box(vec![1u8; 64 << 20]);
+        let (_, after) = machine_memory().expect("both are read");
+        assert!(after >= before + (32 << 20), "{before} then {after}");
+        assert!(after < total, "{after} of {total}");
+        drop(held);
+    }
 
     /// The pool's held blocks by length (`Held`) answer every ask as the
     /// list they replaced did: the list kept here as the model, given and

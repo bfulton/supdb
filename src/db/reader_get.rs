@@ -674,6 +674,7 @@ impl Reader {
             convert_ask_unmoved: get(&ev.convert_ask_unmoved),
             job_end_drives: get(&ev.job_end_drives),
             cross_raw_asks: get(&ev.cross_raw_asks),
+            cross_ask_bytes: get(&ev.cross_ask_bytes),
             buy_crosses: get(&ev.buy_crosses),
             land_budget_reads: get(&ev.land_budget_reads),
             raw_redrops: get(&ev.raw_redrops),
