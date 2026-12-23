@@ -540,7 +540,9 @@ the rest (`tests/cutfs`), and `tests/kill.rs` kills a child that commits.
 
 One case is given up for speed: damage among the commits of the last sync
 before a crash reads as a torn tail, since nothing durable names them yet
-([acceptable losses](../bench/DESIGN.md#acceptable-losses)).
+([acceptable losses](../bench/DESIGN.md#acceptable-losses)). Damage that takes
+earlier commits with everything written after them [reads the
+same](rust.md#damage).
 
 ## Memory
 

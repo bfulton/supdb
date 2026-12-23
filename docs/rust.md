@@ -139,6 +139,11 @@ may see part of a transaction that is still running.
 - Damage to a commit that a later write to the log knew was durable is refused
   at the `open`, with the directory as found. Damage among the commits of the
   last sync reads as the log's end, as a torn write does.
+- Damage that takes a commit together with everything written after it, such as a
+  file cut short or its end zeroed, reads as the end as well: the open answers
+  `Ok` without those commits, acknowledged ones among them, since nothing left on
+  the disk says they were there. This holds for the log and for the file an
+  ordered load writes.
 - A store's data blocks and key index are checksummed: a damaged key index fails
   the open, and a damaged block fails the read that reaches it.
 
