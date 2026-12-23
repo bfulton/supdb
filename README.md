@@ -34,6 +34,16 @@ The [usage guide](docs/rust.md) covers transactions, reader threads, snapshots, 
 
 The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and macOS. Choosing a layout at run time and encrypting a live store need Linux. The reader alone also runs in a browser. C, Python, and JavaScript bindings are on the [roadmap](ROADMAP.md).
 
+## When not to use it
+
+Look elsewhere, or read [the design](docs/design.md) first:
+
+- For random writes into a store well past 10 GiB: every new byte is [written again](docs/design.md#amplification) as the store grows, more often the larger it is.
+- For many threads or several processes writing: a store has [one writer and one process](docs/design.md#the-data-model-and-the-api).
+- Where a restart must be quick: an open reads [every key section](docs/design.md#the-segment).
+- Where disk space matters more than reads.
+- Where the tail of reads must hold on a store several times the size of memory.
+
 ## Results
 
 ![Supdb, LMDB and RocksDB from ten thousand to a million keys: loads, point reads, scans, three mixes of reads and updates and the open after a crash](docs/figures/full/latest/full-overview.svg)
