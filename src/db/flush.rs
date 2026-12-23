@@ -1241,7 +1241,7 @@ impl Db {
     /// is not known, so the first `sync` after an open writes the word.
     pub(super) fn name_covered(&mut self) -> crate::Result<()> {
         let covered = self.shared.log_covered.load(AtomicOrdering::Acquire);
-        if covered > self.wal.named.1 {
+        if covered > self.wal.named.1 || self.wal.named.0 == u64::MAX {
             self.wal.name_covered(covered)?;
         }
         Ok(())
@@ -1528,7 +1528,8 @@ impl Db {
     /// `dest` must not exist, and its parent must. It is absent or a whole
     /// store at every instant: a crash before the rename leaves a
     /// directory named `<dest>.checkpoint-tmp`, which the next checkpoint
-    /// to `dest` removes. A checkpoint that fails leaves neither. One to a
+    /// to `dest` removes. A checkpoint that fails leaves neither, or says in
+    /// its error that `dest` stands and could not be taken back. One to a
     /// `dest` another checkpoint is being made at is refused with
     /// `ErrorKind::Locked`.
     ///

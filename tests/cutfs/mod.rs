@@ -252,6 +252,10 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// The writeback errors recorded on files and not yet dropped, across
 /// sessions: what `close` asks before anything else.
 static WB_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a descriptor of any session was ever owed an error: asked by
+/// `close` as `WB_LIVE` is.
+static OWING: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State {
     sessions: Vec::new(),
 });
@@ -681,6 +685,7 @@ fn dir_writeback_failed(s: &mut Sess, name: &Path, what: &str) {
         .collect();
     for &o in &open_at {
         s.owed.push((o, id, libc::EIO));
+        OWING.store(true, Ordering::Release);
     }
     s.trail.push(format!(
         "   (the layer fails the writeback of {} at this {what}: told to the descriptors {open_at:?})",
@@ -774,6 +779,7 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
     s.lossy.entry(id).or_insert((t, synced, now));
     for &o in &open_at {
         s.owed.push((o, id, e));
+        OWING.store(true, Ordering::Release);
     }
     s.trail.push(format!(
         "   (the layer fails the writeback of this {what}: told to the descriptors {open_at:?})"
@@ -823,6 +829,7 @@ fn lose(sid: usize, fd: c_int, e: i32) {
             s.lossy.entry(id).or_insert((t, synced, now));
             for o in others {
                 s.owed.push((o, id, e));
+                OWING.store(true, Ordering::Release);
             }
         }
     });
@@ -1280,9 +1287,21 @@ fn on_names(what: &str, paths: &[Option<PathBuf>], real: impl FnOnce() -> c_long
 
 /// # Safety
 /// libc's `close`. Where a writeback error is recorded on the file and this
-/// is its last description, the record goes with it (`WbFault`, line 4).
+/// is its last description, the record goes with it (`WbFault`, line 4). What
+/// the descriptor is owed goes with it always: the next open given its number
+/// is another description.
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
+    if OWING.load(Ordering::Acquire) {
+        enter(|| {
+            for s in state().sessions.iter_mut().flatten() {
+                s.owed.retain(|&(o, _, _)| o != fd);
+                for r in s.wb.values_mut() {
+                    r.open_at.retain(|&o| o != fd);
+                }
+            }
+        });
+    }
     if WB_LIVE.load(Ordering::Acquire) != 0 {
         enter(|| {
             let id = id_of_fd(fd)?;

@@ -3464,11 +3464,18 @@ impl Maint {
         // made so the checkpoint is taken back, under its temp name first,
         // so that `dest` is never part of a store.
         let parent = parent_of(dest);
-        vault::sync_dir(parent).inspect_err(|_| {
-            if vault::rename(dest, &tmp).is_ok() {
-                let _ = std::fs::remove_dir_all(&tmp);
-                let _ = vault::sync_dir(parent);
+        vault::sync_dir(parent).map_err(|e| {
+            if let Err(back) = vault::rename(dest, &tmp) {
+                let at = dest.display();
+                let what = format!(
+                    "{e}; the checkpoint stands at {at}, its name not known durable: it could not \
+                     be taken back: {back}"
+                );
+                return vault::reworded(&e, what);
             }
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = vault::sync_dir(parent);
+            e
         })
     }
 

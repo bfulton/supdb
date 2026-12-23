@@ -1794,6 +1794,46 @@ fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
     }
 }
 
+/// The layer's own litmus: the error a failed sync leaves another description
+/// owed goes with that one's close, and a file opened after it under the same
+/// number is told nothing.
+#[test]
+fn an_error_owed_to_a_closed_descriptor_is_not_the_next_ones() {
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+    for closed in [true, false] {
+        let d = scratch(&format!("owed-{closed}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = cutfs::watch(&[&d]);
+        let p = d.join("file");
+        let f = std::fs::File::create(&p).unwrap();
+        f.sync_all().unwrap();
+        // A number no other thread's open is given.
+        let high = |f: std::fs::File| {
+            let fd = f.into_raw_fd();
+            // SAFETY: a descriptor of this test's own, handed on once.
+            unsafe {
+                assert_eq!(libc::dup3(fd, 900, libc::O_CLOEXEC), 900);
+                libc::close(fd);
+                std::fs::File::from_raw_fd(900)
+            }
+        };
+        let mut other = high(std::fs::File::open(&p).unwrap());
+        let mut armed = true;
+        s.fault(Box::new(move |w: &str, _: &Path| {
+            (w == "fsync" && std::mem::take(&mut armed)).then_some(libc::EIO)
+        }));
+        f.sync_all().expect_err("the device's error");
+        if closed {
+            drop(other);
+            other = high(std::fs::File::open(&p).unwrap());
+        }
+        assert_eq!(other.as_raw_fd(), 900, "premise: the same number");
+        assert_eq!(other.sync_all().is_ok(), closed, "closed {closed}");
+        drop((f, other, s));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The layer's own litmus: the pages a failed sync lost read back until they
 /// are asked given back, and then as the device holds them; one written again
 /// in place, with the same bytes, is covered by the next sync.
@@ -5606,6 +5646,39 @@ fn a_checkpoint_whose_parents_sync_fails_is_taken_back() {
     drop(s);
     let ck = Db::open(&c, base()).unwrap();
     assert_eq!(read_vec(&ck, b"k2"), [b"v2".to_vec()]);
+    drop(ck);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// And where it cannot be taken back either, the answer says that the
+/// directory stands, which the caller's next checkpoint there is refused for.
+#[test]
+fn a_checkpoint_that_cannot_be_taken_back_says_it_stands() {
+    let root = scratch("cut-checkpoint-stands");
+    let (d, c) = (root.join("store"), root.join("checkpoint"));
+    std::fs::create_dir(&d).unwrap();
+    let s = cutfs::watch(&[&root, &d]);
+    let mut db = Db::create(&d, base()).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let (at, to) = (root.clone(), c.clone());
+    s.fault(Box::new(move |w: &str, p: &Path| {
+        // The parent's sync, and the rename back.
+        let last = w == "fsync" && p == at || w == "rename" && p == to;
+        (last && to.exists()).then_some(libc::EIO)
+    }));
+    let e = db.checkpoint(&c).unwrap_err();
+    assert_eq!(
+        s.faults(),
+        2,
+        "premise: the sync and the rename back failed"
+    );
+    assert_eq!(names(&root), ["checkpoint", "store"], "premise: it stands");
+    assert!(e.to_string().contains("could not be taken back"), "{e}");
+    assert!(e.to_string().contains(&*c.to_string_lossy()), "{e}");
+    drop((db, s));
+    let ck = Db::open(&c, base()).unwrap();
+    assert_eq!(read_vec(&ck, b"k"), [b"v".to_vec()]);
     drop(ck);
     let _ = std::fs::remove_dir_all(&root);
 }
