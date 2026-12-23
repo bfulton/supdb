@@ -908,7 +908,7 @@ pub struct Part {
 /// so the read decodes as far as its record and no further: a group read
 /// for one key and not again is the common read of a store larger than its
 /// caches, and a decode's cost is its tokens, a branch or two each that the
-/// predictor has never seen (`CLAUDE.md`, a decoder timed on one input).
+/// predictor has never seen.
 ///
 /// `dst` is the same buffer at every call for one block, and `st` the
 /// state the last call left: a state from another block or another buffer
@@ -1305,7 +1305,7 @@ const FLAT_OUT: usize = 128;
 /// at which path its lengths take -- the fast loop's tests of a run under
 /// fifteen, a match under nineteen and one over thirty-two, which a group
 /// of the form's records answers at random, a miss a sequence on a cold
-/// group (`CLAUDE.md`, a decoder timed on one input). A sequence outside
+/// group. A sequence outside
 /// that shape -- a run or a match over sixty-four, which a second length
 /// byte would make, or a match from under thirty-two back -- and any
 /// sequence that is not a block's is one turn of `fast_loop`, which

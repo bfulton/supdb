@@ -1,7 +1,7 @@
 //! What a read's checksum switch can reach in the suite's shape.
 //!
 //! The supdb arms write their blocks with no CRC and RocksDB's read with
-//! `verify_checksums` off (`bench/DESIGN.md`, what each engine verifies).
+//! `verify_checksums` off (`bench/ARMS.md`, what each engine verifies).
 //! A block CRC is read only where a read reaches a value block, and a
 //! RocksDB block checksum only where a read fetches a block from a table
 //! file, so what each switch reaches is a count: every block the supdb

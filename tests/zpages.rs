@@ -4325,6 +4325,8 @@ fn the_injected_clock_waits_for_a_rewarm_on_its_thread() {
         "every file attached and warmed: {:?}",
         db.zpage_counts()
     );
+    // Room for the form files together, which the store alone is past.
+    inject.set_budget(FORMS_FIT);
     for p in form_files(&dir) {
         unmap_pages(&p);
         evict(&p);
@@ -4414,6 +4416,8 @@ fn a_rewarm_held_at_a_crash_ends_and_says_so() {
         "every file attached and warmed: {:?}",
         db.zpage_counts()
     );
+    // Room for the form files together, which the store alone is past.
+    inject.set_budget(FORMS_FIT);
     for p in form_files(&dir) {
         unmap_pages(&p);
         evict(&p);
@@ -6644,6 +6648,37 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         assert_eq!(db.zpage_counts().reads, 300);
         db.zpages_settle().unwrap();
         assert_eq!(db.zpage_counts().warms, 1, "once per process");
+        db.close().unwrap();
+    }
+    // Files the page cache cannot hold are not read: at a budget a byte
+    // under the file the warm runs and reads nothing, counted.
+    evict(&file);
+    {
+        let len = std::fs::metadata(&file).unwrap().len();
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        inject.set_budget(len - 1);
+        let mut db = Db::open(
+            &dir,
+            forced_files(|o| {
+                wide(o);
+                o.zpages_eager = false;
+                o.zpages_inject = Some(inject);
+            }),
+        )
+        .unwrap();
+        let before = resident(&file);
+        assert!(before.0 < before.1, "the attach left pages cold");
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.warms, c.warms_unfit, c.warm_bytes, c.warm_skipped),
+            (1, 1, 0, len),
+            "{c:?}"
+        );
+        let after = resident(&file);
+        witness.holds("the file the warm left");
+        assert_eq!(after, before, "nothing read of a file past the budget");
+        check(&db, &model, &keys[..300], "unwarmed");
         db.close().unwrap();
     }
     evict(&file);
@@ -11367,7 +11402,8 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
 /// count. And the wait's bound, through the seam that holds its looks
 /// (`ZInject::hold_asked`): with every look reading nothing resident it
 /// asks again as often as it may and gives up at the looks a stall is after
-/// the last. A settle before any ask and a settle after the wait look at
+/// the last, and files the budget cannot hold together it asks for no more
+/// (`Case::Unfit`). A settle before any ask and a settle after the wait look at
 /// nothing, and the store reads as it did throughout.
 ///
 /// The test's own drop is advice too, and skips a page dirty, locked by a
@@ -11383,8 +11419,9 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         Evicted,
         Short,
         Held,
+        Unfit,
     }
-    for case in [Case::Evicted, Case::Short, Case::Held] {
+    for case in [Case::Evicted, Case::Short, Case::Held, Case::Unfit] {
         let what = format!("settle joins asks, {case:?}");
         let (dir, mut db, model, inject, raw) =
             land_store_with(&format!("auto-join-asks-{case:?}"), 50, |o| {
@@ -11478,8 +11515,11 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             by_file(),
             form_files(&dir)
         );
-        if case == Case::Held {
+        if matches!(case, Case::Held | Case::Unfit) {
             inject.hold_asked(100);
+        }
+        if case == Case::Unfit {
+            inject.set_budget(size - 1);
         }
         db.settle().unwrap();
         let c = db.zpage_counts();
@@ -11505,6 +11545,15 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
                     (c.ask_joins, c.ask_join_reasks, c.ask_join_polls),
                     (1, 3, 16),
                     "{what}: the asks again and the stall's looks: {c:?}"
+                );
+            }
+            Case::Unfit => {
+                // More than the page cache can hold: nothing is asked for
+                // again, and the wait is the looks a stall is.
+                assert_eq!(
+                    (c.ask_joins, c.ask_join_reasks, c.ask_join_polls),
+                    (1, 0, 10),
+                    "{what}: the stall's looks alone: {c:?}"
                 );
             }
         }
@@ -14609,6 +14658,86 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
     }
 }
 
+/// A budget `auto_store_with`'s form files fit in together and its raw form
+/// does not: the page cache of a store out of core whose forms can be asked
+/// back whole.
+#[cfg(target_os = "linux")]
+const FORMS_FIT: u64 = 2 << 20;
+
+/// Form files the page cache cannot hold together are not asked for when the
+/// scans come back (`Maint::z_cache_holds`): asked whole, each pushes out the
+/// one before it, and a store of thirty million keys under 256 MiB asked for
+/// 2.2 GB, stalled its scans past `REWARM_QUIET` by it and took the stall for
+/// the next quiet stretch. The same stretch and scan twice, every form file
+/// out of the cache: at a budget one byte short of the files the look counts
+/// itself and asks for nothing, and at their size it asks for them.
+#[cfg(target_os = "linux")]
+#[test]
+fn form_files_the_cache_cannot_hold_are_not_asked_for() {
+    let ms = std::time::Duration::from_millis;
+    let (dir, db, model, inject) = auto_store_with(
+        "auto-rewarm-unfit",
+        1 << 20,
+        1_000_000.0,
+        FAULT_1MS,
+        |o| {
+            o.zpages_hot_raw = false;
+            o.zpages_memo = false;
+            o.partition_bytes = Some(400 << 10);
+        },
+        |_| {},
+    );
+    inject.set_slack(1 << 30);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 3, 400),
+        "COMPACT: {:?}",
+        db.zpage_counts()
+    );
+    assert!(
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
+        "every file attached and warmed: {:?}",
+        db.zpage_counts()
+    );
+    let bytes = db.zpage_counts().file_bytes;
+    assert!(
+        bytes > 1 << 20,
+        "past the budget the store runs at: {bytes}"
+    );
+    let quiet_then_a_scan = |budget: u64| {
+        inject.set_budget(budget);
+        for p in form_files(&dir) {
+            unmap_pages(&p);
+            evict(&p);
+        }
+        let (size, cold) = resident_under(&dir, "zpg-");
+        assert!(
+            cold * 10 < size,
+            "the form files out of the cache: {cold} of {size}"
+        );
+        for _ in 0..5 {
+            advance_tick(&db, ms(300));
+        }
+        let mut one = 0usize;
+        db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
+        assert_eq!(one, 1, "the scan");
+        advance_tick(&db, ms(200));
+        advance_tick(&db, ms(200));
+        let c = db.zpage_counts();
+        (c.rewarms, c.rewarms_unfit)
+    };
+    assert_eq!(quiet_then_a_scan(bytes - 1), (0, 1), "one byte short");
+    let (size, cold) = resident_under(&dir, "zpg-");
+    assert!(cold * 4 < size, "nothing asked for: {cold} of {size}");
+    assert_eq!(quiet_then_a_scan(bytes), (1, 1), "at their size");
+    check(&r, &model, &keys, "after");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Out of core with the form installed, the scans that come back after a
 /// stretch without one have the form files the page cache has lost asked
 /// for whole: every form file dropped from
@@ -14652,6 +14781,8 @@ fn scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for() {
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
+        // Room for the form files together, which the store alone is past.
+        inject.set_budget(FORMS_FIT);
         let n = db.zpage_counts().form_files;
         assert!(n >= 5, "{what}: form files: {:?}", db.zpage_counts());
         // Every form file out of the cache: this process's mappings of it
@@ -15181,6 +15312,8 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
+        // Room for the form files together, which the store alone is past.
+        inject.set_budget(FORMS_FIT);
         let n = db.zpage_counts().form_files;
         assert!(n >= 5, "{what}: form files: {:?}", db.zpage_counts());
         // A merge of the first partition, held in flight: its lowest keys
@@ -15296,6 +15429,8 @@ fn a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step() {
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
+        // Room for the form files together, which the store alone is past.
+        inject.set_budget(FORMS_FIT);
         let n = db.zpage_counts().form_files;
         assert!(n >= 5, "{what}: form files: {:?}", db.zpage_counts());
         // Keys written and committed and left unsealed, as a burst leaves
@@ -17099,6 +17234,33 @@ fn numbered_load(db: &mut Db, n: usize, w: usize, seed: u64) -> Model {
     for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
         for &i in chunk {
             let v: Vec<u8> = (0..w).map(|_| (rng.next() >> 24) as u8).collect();
+            let k = numbered_key(i);
+            db.append(&k, &v);
+            model.insert(k, vec![v]);
+        }
+        db.commit().unwrap();
+    }
+    db.flush().unwrap();
+    model
+}
+
+/// A value of `w` bytes, half random and half one byte repeated, as the
+/// suite's values are half a repeated phrase: the block form compresses it.
+#[cfg(target_os = "linux")]
+fn compressible_value(rng: &mut Rng, w: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = (0..w / 2).map(|_| (rng.next() >> 24) as u8).collect();
+    v.resize(w, b'x');
+    v
+}
+
+/// `numbered_load` with values that compress (`compressible_value`).
+#[cfg(target_os = "linux")]
+fn compressible_load(db: &mut Db, n: usize, w: usize, seed: u64) -> Model {
+    let mut rng = Rng(seed);
+    let mut model = Model::new();
+    for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
+        for &i in chunk {
+            let v = compressible_value(&mut rng, w);
             let k = numbered_key(i);
             db.append(&k, &v);
             model.insert(k, vec![v]);
@@ -19449,6 +19611,11 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     const KEYS: usize = 6000;
     const WIDTH: usize = 100;
     let values = (KEYS * WIDTH) as u64;
+    // Values that compress, so that the block form is the smaller and the
+    // room says which to build; over values that do not, the stride form
+    // is built whatever the room
+    // (`a_store_whose_values_do_not_compress_is_built_in_the_stride_form`).
+    let load = compressible_load;
     let room = |budget: u64| {
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_budget(budget);
@@ -19473,7 +19640,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
                 },
             )
             .unwrap();
-            let model = numbered_load(&mut db, KEYS, WIDTH, 0x5EA7);
+            let model = load(&mut db, KEYS, WIDTH, 0x5EA7);
             db.settle().unwrap();
             db.close().unwrap();
             model
@@ -19523,7 +19690,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     let dir = scratch("stride-room-moved");
     let (opts, inject) = room(u64::MAX);
     let mut db = Db::create(&dir, opts).unwrap();
-    let mut model = numbered_load(&mut db, KEYS / 2, WIDTH, 0x5EA8);
+    let mut model = load(&mut db, KEYS / 2, WIDTH, 0x5EA8);
     db.zpages_settle().unwrap();
     let first = db.zpage_counts();
     assert!(
@@ -19533,7 +19700,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     inject.set_budget(1);
     let mut rng = Rng(0x5EA9);
     for i in KEYS / 2..KEYS {
-        let v: Vec<u8> = (0..WIDTH).map(|_| (rng.next() >> 24) as u8).collect();
+        let v = compressible_value(&mut rng, WIDTH);
         let k = numbered_key(i);
         db.append(&k, &v);
         model.insert(k, vec![v]);
@@ -19557,6 +19724,62 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
         c.stride_reads > 0 && c.reads > c.stride_reads && c.fallbacks == 0,
         "{what}: reads through both files: {c:?}"
     );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Over values that do not compress the block form is no smaller than the
+/// stride form, so the room does not say which to build
+/// (`Maint::z_block_no_smaller`): at a budget a byte under the stride form of
+/// the store, the builds after the first block ones ask for the stride form.
+/// The store is the test above's, its values random.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_whose_values_do_not_compress_is_built_in_the_stride_form() {
+    const KEYS: usize = 6000;
+    const WIDTH: usize = 100;
+    let dir = scratch("stride-incompressible");
+    let model = {
+        let mut db = Db::create(
+            &dir,
+            Options {
+                partition_bytes: Some(160 << 10),
+                ..off()
+            },
+        )
+        .unwrap();
+        let model = numbered_load(&mut db, KEYS, WIDTH, 0x5EA7);
+        db.settle().unwrap();
+        db.close().unwrap();
+        model
+    };
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_budget((KEYS * WIDTH) as u64 - 1);
+    let mut db = Db::open(
+        &dir,
+        stride_forced(move |o| {
+            o.partition_bytes = Some(160 << 10);
+            o.publish_in_background = true;
+            o.zpages_stride_room = true;
+            o.zpages_inject = Some(inject);
+        }),
+    )
+    .unwrap();
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert!(c.partitions > 2, "several partitions: {c:?}");
+    assert_eq!(c.form_files, c.partitions, "a form file each: {c:?}");
+    // The first block build is what says so; one more may have begun beside
+    // it before it was collected.
+    assert!(
+        (1..=2).contains(&c.stride_no_room) && c.stride_files + 2 >= c.partitions,
+        "the block form until one is built, the stride form after: {c:?}"
+    );
+    assert!(c.stride_files > 0, "{c:?}");
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    check(&db, &model, &keys, "incompressible");
+    let c = db.zpage_counts();
+    assert!(c.stride_reads > 0 && c.fallbacks == 0, "{c:?}");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

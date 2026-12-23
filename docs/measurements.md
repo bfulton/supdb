@@ -132,6 +132,23 @@ way.
 `pair.sh supdb supdb-nopool 300000 --reps 6 --passes
 load,read,read-threaded,mixes,mixes-scrambled`, at `1ef6f05`.
 
+### A put above every key is written as an append
+
+A put of a key the store does not hold needs no delete ahead of it, and a
+key above the store's greatest is one it does not hold, by one compare
+(`Options::direct_puts`). The put then goes where an append goes: into the
+run of ordered ingest, never through the log. A load of a hundred-byte
+values by put, in key order, reads 1.5x and 1.6x the load that logs each put at
+three hundred thousand keys, in fourteen pairs of fourteen over both
+orders, and 1.4x and 1.6x at a million in ten of ten, with the
+ninety-ninth percentile of a commit at a third to a half. The load by
+append in the same sittings, which the option does not reach, read
+0.97-1.07x. Beside the comparators at three hundred thousand keys the load
+by put reads 1.5x RocksDB's and 1.1x and 1.2x LMDB's, ten pairs of ten
+each. `bench/scripts/pair.sh supdb supdb-putlog 300000 --passes
+load,load-put --reps 7`, and `1000000 --reps 5`, and `supdb rocksdb-tuned`
+and `supdb lmdb` at `300000 --reps 5`, at `650e6be1`.
+
 ### The seal lays runs a batch at a time
 
 A seal piece of keys that each hold one inline value is laid 64 KiB of
@@ -1149,6 +1166,18 @@ supdb,supdb-passyield --size 3000000 --bound 1342177280 --passes load,lag
 
 ## Crashes
 
+### An open reads its segments on every core
+
+An open under `KeyCheck::AtOpen` reads and checks each segment's key
+section, most of the store, and the segments are independent, so they go to
+a thread a core. At three million shuffled keys, cold, the open reads its
+462 MB in 163-199 ms against 253-268 ms held to one core, and warm in 15 ms
+in two of three against 43-57, in three alternated sittings; the first
+thousand point reads after it cost the same 0.6 ms. The rest of the cold
+open is the device's. `RESTART_SHUFFLED=1 cargo run --release --example
+restart -- DIR 3000000 2 supdb:open`, and the same under `taskset -c 0`, at
+`650e6be1`.
+
 ### A run finished in place at the open
 
 A run of ordered ingest left under its temporary name is finished in place
@@ -1461,8 +1490,9 @@ Out of core the comparison is LMDB with its readahead off
 (`lmdb-nordahead`), the configuration its documentation gives for a store
 larger than memory.
 
-At ten million keys every cell reads ahead of LMDB in both orders at both
-bounds, the loads among them. Under 1.25 GiB: E 1.65x and
+At ten million keys every cell of these pairings read ahead of LMDB in both
+orders at both bounds, the loads among them; the banked bounded rows say
+where a cell stands now (`bench cells`). Under 1.25 GiB: E 1.65x and
 1.50x, the scrambled D and E 1.8-2.2x, scans 2.1-3.0x, C 2.6x and 3.1x,
 one-thread reads 3.4x and 3.3x, threaded 5.4-5.9x, B and D 3.3-3.7x, A, F
 and their scrambled forms 9-17x. Under 1 GiB: E 2.2x and 1.7x, the scrambled D and E 2.6-3.3x, C 3.3x and 3.4x,
@@ -1480,6 +1510,49 @@ Under 1 GiB every lag cell reads ahead, the pass after the full rewrite
 1.26x and 1.11x.
 `pair.sh supdb lmdb-nordahead 10000000 --bound 1073741824 --passes load,lag
 --reps 2 --ops-div 10`, at `4fbfe69`.
+
+### Beside LMDB and RocksDB at four times the bound
+
+Ten million keys of 116 bytes are 1.16 GB, 4.3 times a bound of 256 MiB. The
+suite's values are half a repeated phrase, which the compact form compresses,
+so the comparison is made twice: at those values, and at values that do not
+compress (`--compress 0`). Each cell is supdb over the comparator, the
+geometric mean of three rounds, above one where supdb is ahead; for the p99 it
+is the comparator's latency over ours.
+
+| | LMDB | RocksDB | RocksDB, LZ4 | LMDB, `--compress 0` | RocksDB, `--compress 0` | RocksDB, LZ4, `--compress 0` |
+|---|---|---|---|---|---|---|
+| Point reads, 1 thread | 0.94 | 1.02 | 1.03 | 1.02 | 1.16 | 1.17 |
+| Point reads, 2 threads | 1.01 | 1.18 | 1.14 | 1.03 | 1.20 | 1.26 |
+| Point reads, 3 threads | 1.06 | 1.32 | 1.27 | 1.02 | 1.25 | 1.27 |
+| Point read p99 | 0.85 | 0.72 | 0.87 | 0.96 | 0.83 | 0.85 |
+| Scans of 100, 1 thread | 1.46 | 1.60 | 1.52 | 1.21 | 1.34 | 1.37 |
+| Scans of 100, 2 threads | 1.80 | 1.85 | 1.82 | 2.54 | 2.59 | 2.74 |
+| Scans of 100, 3 threads | 1.79 | 1.82 | 1.79 | 2.35 | 2.49 | 2.46 |
+| YCSB A | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
+| YCSB B | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
+| YCSB C | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
+| YCSB D | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
+| YCSB E | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
+| YCSB F | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
+| YCSB A, scrambled | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
+| YCSB B, scrambled | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
+| YCSB C, scrambled | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
+| YCSB D, scrambled | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
+| YCSB E, scrambled | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
+| YCSB F, scrambled | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
+
+The first pass of reads runs beside the form builds the load left: at the
+suite's values supdb reads 260 to 320 MB in the background during its
+one-thread pass, and its faults wait 56 to 64 µs against LMDB's 38 to 48. That
+pass's p99, and its rate beside LMDB at the suite's values, are behind for it
+(`ROADMAP.md`). A read takes fewer major faults than LMDB's at either value,
+0.78 and 0.81 against 0.84.
+
+`sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000 --reps 3
+--arms supdb,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4 --passes
+read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and with
+`--compress 0`, at `f4ea9119`.
 
 ### Beside LMDB over random ids
 

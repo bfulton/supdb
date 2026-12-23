@@ -1097,7 +1097,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Superblock fields 10, 11 | 0 | ignored, under a checksum |
 | segment | Superblock fields 13, 14 | 0 | checked zero: when field 14 ≥ 4, the 4 bytes at field 13's offset |
 | segment | Superblock field 15 `index_gen` | = generation | ignored, under a checksum |
-| segment | Superblock field 9 bits 1-63 | 0 | refused if set |
+| segment | Superblock field 9 bits 1-7 and 16-63 | 0 | refused if set |
 | segment | Superblock fields 5, 8 | = fields 4, 7 | checked equal to fields 4 and 7 |
 | segment | Slot B | Copy of slot A | used only when slot A is invalid; a damaged slot A is therefore silent damage |
 | segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..3072, 3104..4096 | 0 | ignored, under the rule below |

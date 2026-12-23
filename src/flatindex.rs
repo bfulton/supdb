@@ -1283,11 +1283,6 @@ impl<B: ?Sized> Clone for Pieces<'_, B> {
 }
 impl<B: ?Sized> Copy for Pieces<'_, B> {}
 
-/// The most a record's window grows to before the record is taken for
-/// damage: a key is at most 64 KiB and a record's extents at most a few
-/// hundred, so a record that has not parsed in this much is not one.
-const RECORD_WINDOW: usize = 16 << 20;
-
 impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
     /// `len` bytes of `src` at `off`, as a section.
     pub fn new(src: &'a B, off: u64, len: usize) -> Pieces<'a, B> {
@@ -1300,8 +1295,9 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
     /// piece more, then twice as much each time. `f` answers `None` for a
     /// window too short, since every byte of what it parses is a byte it
     /// asked the window for; it answers `None` for damage too, which is
-    /// found when the window has grown to the section's end or to more
-    /// than any record is.
+    /// found when the window has grown to the section's end. The window
+    /// stops nowhere short of that: a record that holds its values inline
+    /// is as long as they are (`Options::inline_bytes`).
     #[inline]
     fn window<R>(self, off: usize, f: impl Fn(&'a [u8]) -> Option<R>) -> Option<R> {
         if off >= self.len {
@@ -1328,7 +1324,7 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
             if let Some(r) = f(self.src.slice_at(at, want)?) {
                 return Some(r);
             }
-            if want >= room || want >= RECORD_WINDOW {
+            if want >= room {
                 return None;
             }
             // A piece more was the first try past the offset's own, for a
@@ -3017,10 +3013,7 @@ impl FlatIndex {
     /// returned: a compact record's extent is rebuilt on this frame and
     /// lent, as `with_record_at` lends it to a scan, where `lookup_full`
     /// returns it by value through every layer above. The point read is
-    /// the most frequent call this index takes, and the shape that
-    /// returned the rebuilt extent read the C mix at about 0.85x of the
-    /// shape before compact records (`docs/measurements.md`,
-    /// "The segment").
+    /// the most frequent call this index takes.
     #[inline]
     pub fn with_lookup<'a, R, S: Sect<'a>>(
         &self,

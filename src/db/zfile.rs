@@ -61,9 +61,9 @@ use std::sync::Arc;
 
 /// The token the stride form's two borrows of a mapping take, made in this
 /// module alone (its constructor is `pub(in crate::db::zfile)`), so that
-/// the compiler refuses either in any other module (forms.md R2). A
-/// mapping as it lies (`MmapBytes::lend_whole_map`): all of a mapped file,
-/// which a page's first check is made over, and nothing of a mapping that
+/// the compiler refuses either in any other module (`docs/design.md`, *Under a
+/// key*). A mapping as it lies (`MmapBytes::lend_whole_map`): all of a mapped
+/// file, which a page's first check is made over, and nothing of a mapping that
 /// lends by the piece. And a mapping's whole range
 /// (`MmapBytes::lend_asked_map`): what a stride file's readers index at
 /// their offsets, each page of it after the page's check, which for a file
@@ -6541,6 +6541,7 @@ pub(super) struct ZEvents {
     /// The rewarms' threads ended, counted by the thread as a build's end
     /// is: `rewarms` less this is the one still asking.
     pub rewarm_ends: AtomicU64,
+    pub rewarms_unfit: AtomicU64,
     /// A settle's waits for the form files the store asked the kernel for: the waits, their looks at the
     /// files' residency, the asks made again, and their milliseconds.
     pub ask_joins: AtomicU64,
@@ -6671,6 +6672,7 @@ pub(super) struct ZEvents {
     pub warms: AtomicU64,
     pub warm_bytes: AtomicU64,
     pub warm_skipped: AtomicU64,
+    pub warms_unfit: AtomicU64,
     pub warm_us: AtomicU64,
     /// Partitions declined, by reason, and the record bytes of the ones
     /// declined for their size.
@@ -7228,14 +7230,19 @@ pub(super) struct Warm {
 /// it asked for and is not read: a read would decrypt it into the store's
 /// cache, where the warm is for the kernel's. `cancel`, looked at between
 /// chunks, stops it where it is; what was read stays read.
-pub(super) fn warm_file(path: &Path, cancel: Option<&AtomicBool>) -> Result<Warm> {
+pub(super) fn warm_file(path: &Path, cancel: Option<&AtomicBool>, read: bool) -> Result<Warm> {
     let start = std::time::Instant::now();
     let map = super::vault::map(path)?;
     let len = map.len() as usize;
     let page = crate::bytes::os_page_size();
     let mut w = Warm::default();
     let mut sum = 0u64;
+    // Where not to read, the whole file is left alone and counted so.
     let mut off = 0usize;
+    if !read {
+        w.skipped = len as u64;
+        off = len;
+    }
     while off < len {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             break;
@@ -15035,7 +15042,7 @@ mod tests {
         evict(&fx.out);
         let (res, all) = pages(&fx.out);
         assert!(res < all / 4, "{res} of {all} resident after the eviction");
-        let w = warm_file(&fx.out, None).unwrap();
+        let w = warm_file(&fx.out, None, true).unwrap();
         assert_eq!(
             (w.bytes, w.skipped),
             (b.file_bytes - (res * page) as u64, 0),
@@ -15043,7 +15050,7 @@ mod tests {
         );
         let (res, all) = pages(&fx.out);
         assert_eq!(res, all, "resident after the warm");
-        let again = warm_file(&fx.out, None).unwrap();
+        let again = warm_file(&fx.out, None, true).unwrap();
         assert_eq!((again.bytes, again.skipped), (0, b.file_bytes), "{again:?}");
         // Three quarters of the file read back, with no readahead past
         // what is read: a chunk most of whose pages are in the cache is
@@ -15063,7 +15070,7 @@ mod tests {
                 res * 2 > all && res < all,
                 "{res} of {all} resident after the partial read"
             );
-            let w = warm_file(&fx.out, None).unwrap();
+            let w = warm_file(&fx.out, None, true).unwrap();
             assert_eq!(
                 (w.bytes, w.skipped),
                 (b.file_bytes - (res * page) as u64, 0),
@@ -15071,9 +15078,18 @@ mod tests {
             );
             assert_eq!(pages(&fx.out).0, all, "resident after the warm");
         }
+        // Told not to read, it reads nothing and counts the file left alone.
+        evict(&fx.out);
+        let left = warm_file(&fx.out, None, false).unwrap();
+        assert_eq!((left.bytes, left.skipped), (0, b.file_bytes), "{left:?}");
+        let (res, all) = pages(&fx.out);
+        assert!(
+            res < all / 4,
+            "{res} of {all} resident after a warm told not to read"
+        );
         evict(&fx.out);
         let cancel = AtomicBool::new(true);
-        let none = warm_file(&fx.out, Some(&cancel)).unwrap();
+        let none = warm_file(&fx.out, Some(&cancel), true).unwrap();
         assert_eq!((none.bytes, none.skipped), (0, 0), "{none:?}");
         let (res, all) = pages(&fx.out);
         assert!(

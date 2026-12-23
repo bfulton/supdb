@@ -21,7 +21,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 ENG = (HERE / "src" / "engines.rs").read_text().split("\n")
-DB = (HERE.parent / "src" / "db.rs").read_text().split("\n")
+DB = (HERE.parent / "src" / "db" / "options.rs").read_text().split("\n")
 
 
 def block(lines, start):

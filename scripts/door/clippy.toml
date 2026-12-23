@@ -1,4 +1,4 @@
-# The door (forms.md R1, gate test G-door), by symbol.
+# The door (`CLAUDE.md`, *The door and the wall*), by symbol.
 #
 # Files, mappings, advice, syncs and process reads go through the door's
 # modules: crate::db::vault, crate::bytes, crate::db::pager, crate::crypt,

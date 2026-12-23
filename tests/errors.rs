@@ -249,6 +249,88 @@ fn each_kind_is_answered_where_its_failure_is_made() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What `k` holds.
+fn value(db: &Db) -> Vec<u8> {
+    let mut v = Vec::new();
+    db.read_all(b"k", vf(&mut |b| v.extend_from_slice(b)))
+        .unwrap();
+    v
+}
+
+/// A call the store does not take is `Refused` and a combination of options
+/// it does not make `Unsupported`, neither of them damage: a caller who acts
+/// on `Damaged` restores a backup, and nothing here is wrong with the store.
+#[test]
+fn a_misuse_is_not_damage() {
+    let dir = scratch("misuse");
+    let mut db = Db::create(&dir, plain()).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let e = r
+        .put(b"k", b"w")
+        .expect_err("a handle of one writer's store");
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    assert!(e.to_string().contains("shared_writers"), "{e}");
+    drop(r);
+    assert_eq!(value(&db), b"v", "and nothing written");
+    drop(db);
+
+    // Each refusal of `check_options`, by the options its words name.
+    let bad: [(&str, Options); 5] = [
+        (
+            "inline_bytes",
+            Options {
+                inline_bytes: usize::MAX / 2,
+                ..plain()
+            },
+        ),
+        (
+            "held_frames",
+            Options {
+                held_frames: false,
+                ..plain()
+            },
+        ),
+        (
+            "put_in_place",
+            Options {
+                put_in_place: true,
+                ..plain()
+            },
+        ),
+        (
+            "one_file",
+            Options {
+                one_file: true,
+                manifest_pending: true,
+                ..plain()
+            },
+        ),
+        (
+            "shared_writers",
+            Options {
+                shared_writers: true,
+                ..plain()
+            },
+        ),
+    ];
+    for (names, opts) in bad {
+        let e = Db::open(&dir, opts.clone()).err().expect(names);
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{names}: {e}");
+        assert!(e.to_string().contains(names), "{names}: {e}");
+        let to = scratch("misuse-new");
+        let _ = std::fs::remove_dir_all(&to);
+        let e = Db::create(&to, opts).err().expect(names);
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{names}: {e}");
+        assert!(!to.exists(), "{names}: a refused creation makes nothing");
+    }
+    let db = Db::open(&dir, plain()).unwrap();
+    assert_eq!(value(&db), b"v", "the store as it was");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn dir_is_empty(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir).unwrap().next().is_none()
 }

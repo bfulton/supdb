@@ -1,0 +1,781 @@
+use super::*;
+
+/// A stream laid into a paged file in writes of every size, from every
+/// place, reads back as the stream, and each write's end and each
+/// place's offset in the stream are the ones the walk maps between
+/// (`wal_stream_at`, `wal_file_end`), for both lengths of a file's
+/// own header; and every page the writes begin holds a header that
+/// checks out as that page's, of that file, naming what the write
+/// named, and as no other page's or file's.
+#[test]
+fn a_stream_laid_in_pages_reads_back_and_maps_both_ways() {
+    let mut seed = 0x51u64;
+    for head in [WAL_MAGIC.len(), WAL_SEALED_LEN] {
+        // Writes that end at a page's end, page 0's and the pages
+        // after it, and one that begins the next page.
+        let room0 = WAL_PAGE as usize - head - WAL_PAGE_HEAD;
+        let to_ends = [room0, 4_080, 4_080, 1];
+        let mut ends_seen = 0;
+        for sizes in [
+            &[1usize][..],
+            &[7, 4_000, 81, 1],
+            &[4_080],
+            &[9_000, 3],
+            &[13; 700],
+            &to_ends,
+            &[room0 + 4_080 * 2],
+        ] {
+            let mut file = vec![0xEEu8; head];
+            file.extend_from_slice(&wal_page_header(9, 0, 1));
+            let mut stream = vec![0xEEu8; head];
+            let mut at = file.len() as u64;
+            for (i, &n) in sizes.iter().enumerate() {
+                let bytes: Vec<u8> = (0..n)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 56) as u8
+                    })
+                    .collect();
+                assert_eq!(
+                    wal_stream_at(at),
+                    stream.len() as u64,
+                    "head {head}, write {i}"
+                );
+                let mut out = Vec::new();
+                let (end, _) = wal_lay(&mut out, at, &bytes, 9, 2 + i as u64);
+                file.extend_from_slice(&out);
+                stream.extend_from_slice(&bytes);
+                assert_eq!(end, file.len() as u64);
+                assert_eq!(wal_file_end(stream.len() as u64, head as u64), end);
+                ends_seen += u64::from(end % WAL_PAGE == 0 && end > WAL_PAGE);
+                at = end;
+            }
+            assert_eq!(
+                wal_unlay(&file, head),
+                stream,
+                "head {head}, sizes {sizes:?}"
+            );
+            let pages = file.len().div_ceil(WAL_PAGE as usize) as u64;
+            for k in 1..pages {
+                let h = &file[(k * WAL_PAGE) as usize..];
+                assert!(
+                    wal_page_durable(h, 9, k).is_some(),
+                    "page {k} has its header"
+                );
+                assert_eq!(wal_page_durable(h, 9, k + 1), None);
+                assert_eq!(wal_page_durable(h, 10, k), None);
+            }
+            assert_eq!(wal_page_durable(&file[head..], 9, 0), Some(1));
+            assert_eq!(wal_page_durable(&[0u8; WAL_PAGE_HEAD], 0, 0), None);
+        }
+        assert!(
+            ends_seen >= 3,
+            "head {head}: writes ended at a later page's end {ends_seen} times"
+        );
+    }
+}
+
+/// What a walk of a log applied, record by record, and what it
+/// answered.
+type Frames = (
+    std::result::Result<(u64, u64, bool), String>,
+    Vec<(u8, u64, Vec<u8>, Vec<u8>)>,
+);
+
+fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
+    let mut got = Vec::new();
+    let r = Wal::replay_frames(
+        buf,
+        paged,
+        id,
+        0,
+        0,
+        true,
+        |k, q, key, v| got.push((k, q, key.to_vec(), v.to_vec())),
+        |a, _| Ok(a),
+    );
+    (r.map_err(|e| e.to_string()), got)
+}
+
+/// The walk of a paged file's stream copied out whole (`wal_unlay`),
+/// its length answered in the file's bytes.
+fn frames_as_stream(file: &[u8], head: usize, id: u64) -> Frames {
+    let (r, got) = frames_of(&wal_unlay(file, head), false, id);
+    (
+        r.map(|(next, valid, ended)| (next, wal_file_end(valid, head as u64), ended)),
+        got,
+    )
+}
+
+/// The walk of a paged file where it lies (`Wal::replay_frames`,
+/// `Laid`) is the walk of its stream copied out whole (`wal_unlay`):
+/// the same records applied in the same order and the same answer,
+/// over logs of batches from one record to pages of them, with the
+/// empty key, the empty value and deletes, frames that cross a page's
+/// end in their bodies and in their headers, and batches whose commit
+/// ends a page, each log whole, cut at every length of its last pages
+/// and at lengths across it, and with a bit of it changed. And the
+/// walk of a whole log copies the headers and the bodies that cross a
+/// page's end, and no other.
+#[test]
+fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
+    let id = 7u64;
+    let seed = wal_seed(id);
+    let head = WAL_MAGIC.len();
+    let room = WAL_PAGE as usize - WAL_PAGE_HEAD;
+    let mut rng = 0x9e37_79b9u64;
+    let mut draw = |n: u64| {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (rng >> 33) % n
+    };
+    // Each log: its batches' record counts, the most a value holds,
+    // and whether each batch's last record is sized so that its commit
+    // frame ends at a page's end.
+    let shapes: [(&[usize], u64, bool); 7] = [
+        (&[1], 4, false),
+        (&[1, 1, 1, 2, 1], 40, false),
+        (&[3, 40, 1, 7, 300, 2], 120, false),
+        (&[2, 5, 1, 3], 9_000, false),
+        (&[600, 600, 1], 30, false),
+        (&[20; 120], 60, false),
+        (&[3, 1, 4, 2], 50, true),
+    ];
+    let (mut applied, mut cuts, mut damaged, mut refused) = (0usize, 0usize, 0usize, 0usize);
+    // Frames whose body crosses a page's end, whose header does, and
+    // that end at one.
+    let (mut crossing, mut heads_crossing, mut at_ends) = (0usize, 0usize, 0usize);
+    let mut commits_at_ends = 0usize;
+    // What the walk of a whole log copies: a header that crosses a
+    // page's end, and a body that does.
+    let mut to_gather;
+    for (batches, value_most, to_end) in shapes {
+        let mut stream = wal_header(WAL_MAGIC[7] | WAL_PAGED).to_vec();
+        let mut seq = 0u64;
+        to_gather = 0usize;
+        let mut frame = |stream: &Vec<u8>, a: usize| {
+            let b = stream.len();
+            crossing += usize::from(a / room != (b - 1) / room);
+            heads_crossing += usize::from(a / room != (a + FRAME_HEADER - 1) / room);
+            at_ends += usize::from(b.is_multiple_of(room));
+            to_gather += usize::from(a / room != (a + FRAME_HEADER - 1) / room)
+                + usize::from((a + FRAME_HEADER) / room != (b - 1) / room);
+        };
+        for &records in batches {
+            let at = stream.len();
+            for r in 0..records {
+                let key: Vec<u8> = match draw(8) {
+                    0 => Vec::new(),
+                    1 => vec![0xff; 1 + draw(40) as usize],
+                    _ => (0..1 + draw(200)).map(|_| draw(256) as u8).collect(),
+                };
+                let value: Vec<u8> = (0..draw(value_most + 1)).map(|_| draw(256) as u8).collect();
+                let a = stream.len();
+                if to_end && r + 1 == records {
+                    // A put of a four-byte key, its value as long as
+                    // leaves the commit frame behind it ending the page.
+                    let put = FRAME_HEADER + 8 + 1 + 1 + 4;
+                    let commit = FRAME_HEADER + WAL_COMMIT_BODY;
+                    let v = (room - (a + put + commit) % room) % room;
+                    wal_record(&mut stream, seq, WAL_PUT, b"last", &vec![0x5a; v]);
+                } else if draw(5) == 0 {
+                    wal_record(&mut stream, seq, WAL_DEL, &key, &[]);
+                } else {
+                    wal_record(&mut stream, seq, WAL_PUT, &key, &value);
+                }
+                frame(&stream, a);
+                seq += 1;
+            }
+            let a = stream.len();
+            wal_frame(&mut stream, at, seq, seed, WAL_COMMIT, &[], &[]);
+            frame(&stream, a);
+            commits_at_ends += usize::from(stream.len().is_multiple_of(room));
+            seq += 1;
+        }
+        let mut file = stream[..head].to_vec();
+        file.extend_from_slice(&wal_page_header(id, 0, 0));
+        let mut laid = Vec::new();
+        let at = file.len() as u64;
+        wal_lay(&mut laid, at, &stream[head..], id, seq);
+        file.extend_from_slice(&laid);
+        assert_eq!(
+            wal_unlay(&file, head),
+            stream,
+            "premise: the file is the stream's"
+        );
+
+        GATHERED.with(|g| g.set(0));
+        let whole = frames_of(&file, true, id);
+        assert_eq!(
+            GATHERED.with(|g| g.get()),
+            to_gather,
+            "the walk copied what crosses a page's end and nothing else, batches {batches:?}"
+        );
+        assert_eq!(
+            whole,
+            frames_as_stream(&file, head, id),
+            "the whole log, batches {batches:?}"
+        );
+        assert_eq!(
+            whole.0,
+            Ok((seq, file.len() as u64, false)),
+            "premise: every batch applies"
+        );
+        applied += whole.1.len();
+
+        // Cut: every length of the last two pages, and lengths across
+        // the rest.
+        let last = file.len().saturating_sub(2 * WAL_PAGE as usize);
+        let step = if file.len() > 100_000 { 331 } else { 97 };
+        for cut in (0..last).step_by(step).chain(last..file.len()) {
+            let f = &file[..cut];
+            let at = Laid {
+                buf: f,
+                paged: true,
+            };
+            assert_eq!(
+                at.left(head + WAL_PAGE_HEAD),
+                wal_unlay(f, head).len().saturating_sub(head),
+                "cut at {cut}: the stream left behind the headers"
+            );
+            if cut < head {
+                continue;
+            }
+            assert_eq!(
+                frames_of(f, true, id),
+                frames_as_stream(f, head, id),
+                "cut at {cut} of {}, batches {batches:?}",
+                file.len()
+            );
+            cuts += 1;
+        }
+        // A bit changed: in a frame, a length, a page header.
+        for _ in 0..400 {
+            let at = head + draw((file.len() - head) as u64) as usize;
+            let mut bad = file.clone();
+            bad[at] ^= 1 << draw(8);
+            let got = frames_of(&bad, true, id);
+            assert_eq!(
+                got,
+                frames_as_stream(&bad, head, id),
+                "a bit of byte {at} of {} changed, batches {batches:?}",
+                file.len()
+            );
+            damaged += usize::from(got != whole);
+            refused += usize::from(got.0.is_err());
+        }
+    }
+    assert!(
+        crossing > 100 && heads_crossing > 0 && at_ends > 0 && commits_at_ends >= 4,
+        "premise: {crossing} frames cross a page's end, {heads_crossing} in their \
+             headers, {at_ends} end at one, {commits_at_ends} of them commits"
+    );
+    assert!(
+        applied > 1_500 && cuts > 8_000 && damaged > 1_000,
+        "premise: {applied} records applied, {cuts} cuts, {damaged} changes that moved \
+             the walk ({refused} refused)"
+    );
+}
+
+/// An open under a cipher cuts the frames it holds back to their last
+/// whole batch (`wal_whole_end`), a pass of checksums over every one of
+/// them, only where a record may stand past where the log's records
+/// stopped: none over a log that ends where its records do, as a
+/// killed store's does, and one over a log with a record changed
+/// behind others.
+#[test]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-walcut-{}", std::process::id()));
+    let opts = || Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(3)),
+        direct_ingest: false,
+        ..Options::default()
+    };
+    // The store's files as they stand after a synced commit, which is
+    // what a kill then would leave: a store under a cipher stays this
+    // process's past `Db::crash`, so the killed store is a copy.
+    let copy = |tag: &str| {
+        let to = dir.with_extension(tag);
+        let _ = std::fs::remove_dir_all(&to);
+        std::fs::create_dir_all(&to).unwrap();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_file() {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+        to
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for i in 0..60u32 {
+        db.put(format!("key-{i:04}").as_bytes(), &[i as u8; 300]);
+        db.commit().unwrap();
+    }
+    let (_, _, written) = db.wal_durable();
+    assert!(
+        written > 3 * WAL_PAGE,
+        "premise: a log past three pages: {written}"
+    );
+    let whole = copy("whole");
+    let changed = copy("changed");
+    drop(db);
+
+    WHOLE_ENDS.with(|n| n.set(0));
+    let db = Db::open(&whole, opts()).unwrap();
+    assert_eq!(
+        WHOLE_ENDS.with(|n| n.get()),
+        0,
+        "a log that ends where its records do, cut for nothing"
+    );
+    let mut held = 0;
+    for i in 0..60u32 {
+        held += db
+            .read_all(format!("key-{i:04}").as_bytes(), |_| {})
+            .unwrap();
+    }
+    assert_eq!(held, 60, "premise: every commit replayed");
+    drop(db);
+
+    // A byte of a record in the middle of the log: records stand past
+    // it, and the open looks for them, whatever it then answers.
+    let log = std::fs::read_dir(&changed)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with("wal-") && !n.contains('.')
+        })
+        .max_by_key(|p| std::fs::metadata(p).unwrap().len())
+        .expect("premise: a log file in the copy");
+    let mut bytes = std::fs::read(&log).unwrap();
+    assert!(
+        bytes.len() as u64 > 3 * WAL_PAGE,
+        "premise: the log on the device past three pages: {}",
+        bytes.len()
+    );
+    // Half way through what was written, and inside a page's records
+    // and not its header.
+    let mut at = (written / 2) as usize;
+    if at % (WAL_PAGE as usize) < WAL_PAGE_HEAD {
+        at += WAL_PAGE_HEAD;
+    }
+    assert!(
+        (at as u64) < written - WAL_PAGE && bytes.len() as u64 >= written,
+        "premise: the changed byte with a page of the log past it: {at} of {written} \
+             written, {} in the file",
+        bytes.len()
+    );
+    bytes[at] ^= 1;
+    std::fs::write(&log, &bytes).unwrap();
+    WHOLE_ENDS.with(|n| n.set(0));
+    let opened = Db::open(&changed, opts());
+    if std::env::var_os("SUPDB_TEST_SAY").is_some() {
+        eprintln!(
+            "walcut: {at} of {written} changed, {} cuts, the open answered {:?}",
+            WHOLE_ENDS.with(|n| n.get()),
+            opened.as_ref().map(|_| ()).map_err(|e| e.to_string())
+        );
+    }
+    assert!(
+        WHOLE_ENDS.with(|n| n.get()) >= 1,
+        "a log with a record changed behind others, not cut before the look past it: \
+             the open answered {:?}",
+        opened.as_ref().map(|_| ()).map_err(|e| e.to_string())
+    );
+    drop(opened);
+    for d in [&dir, &whole, &changed] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A record frame written in one reservation (`wal_record`) is the
+/// frame `wal_frame` grows, byte for byte, for a put and for a delete,
+/// over keys whose length's uvarint is one byte, two and three, the
+/// empty key and the empty value, appended after frames already in
+/// the buffer and under any sequence number.
+#[test]
+fn a_record_written_in_one_reservation_is_the_frame_grown() {
+    let key_lens = [0usize, 1, 16, 127, 128, 129, 300, 16_383, 16_384, 20_000];
+    let val_lens = [0usize, 1, 100, 4_096];
+    let (mut grown, mut once) = (Vec::new(), Vec::new());
+    let mut seq = 0xfedc_ba98_7654_3210u64;
+    for &kl in &key_lens {
+        let key: Vec<u8> = (0..kl).map(|i| (i * 7 + kl) as u8).collect();
+        for &vl in &val_lens {
+            let value: Vec<u8> = (0..vl).map(|i| (i * 13 + vl) as u8).collect();
+            wal_frame(&mut grown, 0, seq, 0x5eed, WAL_PUT, &key, &value);
+            wal_record(&mut once, seq, WAL_PUT, &key, &value);
+            seq = seq.wrapping_add(1);
+            assert_eq!(
+                grown, once,
+                "a put of a {kl}-byte key and a {vl}-byte value"
+            );
+        }
+        wal_frame(&mut grown, 0, seq, 0x5eed, WAL_DEL, &key, &[]);
+        wal_record(&mut once, seq, WAL_DEL, &key, &[]);
+        seq = seq.wrapping_add(1);
+        assert_eq!(grown, once, "a delete of a {kl}-byte key");
+    }
+    assert!(grown.len() > 100_000, "the frames compared were written");
+}
+
+fn held_log(name: &str) -> (PathBuf, Wal) {
+    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wal-00000007");
+    let mut w = Wal::create(&path, 7, WAL_CHAINED, 0, [0; vault::TAG_LEN]).unwrap();
+    w.set_hold(16 << 20, true);
+    (path, w)
+}
+
+/// What a replay of `path` applies from `from`, as `key=value` and
+/// `-key` for a delete, or the open's refusal.
+fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
+    let mut got = Vec::new();
+    let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    Wal::replay(
+        path,
+        7,
+        from,
+        from,
+        true,
+        None,
+        &mut None,
+        |kind, _, k, v| {
+            got.push(match kind {
+                WAL_PUT => format!("{}={}", s(k), s(v)),
+                _ => format!("-{}", s(k)),
+            })
+        },
+        |next, _| Ok(next),
+    )?;
+    Ok(got)
+}
+
+/// A log file whose header names a log of a kind this release does not
+/// read -- a newer release's, here, which any kind past this release's
+/// could be -- is refused as unsupported in words that allow the newer
+/// release, where they told a store's owner the log was from an older
+/// format; and a file whose header is no log's is refused as not a log.
+/// Each kind after the ones this release writes, paged or not.
+#[test]
+fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releases() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-wal-unread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wal-00000007");
+    let mut refused = 0;
+    for kind in (0u8..=255).filter(|k| wal_kind_named(WAL_HEAD, &wal_header(*k)).is_none()) {
+        let mut bytes = wal_header(kind).to_vec();
+        bytes.extend_from_slice(&[0u8; 64]);
+        std::fs::write(&path, &bytes).unwrap();
+        let e = replayed(&path, 0).expect_err("a log of a kind this release does not read");
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::Unsupported,
+            "kind {kind}: {e}"
+        );
+        assert!(
+            e.to_string().contains(&format!("header is of kind {kind}"))
+                && e.to_string()
+                    .contains("an older format or a newer release's"),
+            "kind {kind}: in words: {e}"
+        );
+        refused += 1;
+    }
+    assert_eq!(
+        refused,
+        256 - 6,
+        "every kind but the three and their paged three"
+    );
+    std::fs::write(&path, b"NOTALOG!and more bytes behind it").unwrap();
+    let e = replayed(&path, 0).expect_err("bytes that are no log's");
+    assert!(e.to_string().contains("not a supdb WAL"), "in words: {e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A frame as a test lays it: kind, key and value.
+type Frame<'a> = (u8, &'a [u8], &'a [u8]);
+
+/// A log file of id 7 at `path` holding `batches`, each its frames as
+/// `(kind, key, value)` and its commit frame, numbered from zero.
+fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
+    let seed = wal_seed(7);
+    let mut buf = WAL_MAGIC.to_vec();
+    let mut seq = 0;
+    for b in batches {
+        let at = buf.len();
+        for &(kind, k, v) in b.iter() {
+            wal_frame(&mut buf, at, seq, seed, kind, k, v);
+            seq += 1;
+        }
+        wal_frame(&mut buf, at, seq, seed, WAL_COMMIT, &[], &[]);
+        seq += 1;
+    }
+    std::fs::write(path, &buf).unwrap();
+    buf
+}
+
+/// A frame of a kind this release does not read is walked past by its
+/// length and judged by its batch: in a batch whose commit frame and CRC
+/// verify it is a newer release's frame, refused as one, in words,
+/// wherever the batch stands -- read
+/// as the log's end, the batch and every acknowledged one behind it
+/// were dropped with nothing said. In a batch that does not verify it
+/// is the log's end, as any byte there is.
+#[test]
+fn a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-wal-kind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wal-00000007");
+    let put = |k: &'static [u8]| (WAL_PUT, k, b"v".as_slice());
+    let newer: Frame = (7, b"n", b"");
+    let (a, b, e) = ([put(b"a")], [put(b"b")], [put(b"e")]);
+    for last in [false, true] {
+        let middle = [put(b"c"), newer, put(b"d")];
+        let mut batches: Vec<&[Frame]> = vec![&a, &b, &middle];
+        if !last {
+            batches.push(&e);
+        }
+        log_of(&path, &batches);
+        match replayed(&path, 0) {
+            Ok(got) => panic!("last={last}: a newer release's frame read as {got:?}"),
+            Err(e) => {
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported,
+                    "last={last}: {e}"
+                );
+                assert!(
+                    e.to_string()
+                        .contains("holds a frame of kind 7 that this release does not read"),
+                    "last={last}: in words: {e}"
+                );
+            }
+        }
+    }
+    // The same frame in a batch that does not verify: the log's end.
+    let middle = [put(b"c"), newer, put(b"d")];
+    let mut buf = log_of(&path, &[&a, &middle, &e]);
+    // The newer frame's key: behind the header, the first batch (a
+    // put's frame of twenty bytes and its commit frame) and the put
+    // before it in its own batch, past its length, CRC word, sequence,
+    // kind and key length.
+    let key = WAL_MAGIC.len() + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
+    assert_eq!(buf[key], b'n', "premise: the newer frame's key");
+    buf[key] ^= 1;
+    std::fs::write(&path, &buf).unwrap();
+    assert_eq!(
+        replayed(&path, 0).unwrap(),
+        ["a=v"],
+        "read to the batch before"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log that holds its commits (`SyncPolicy::Explicit`) writes none of
+/// them until it spills, each batch under a CRC of its own frames and
+/// no other batch's; a batch dropped as covered is in the file never,
+/// and the batches after it are, behind a gap a replay from the
+/// covered sequence reads past and a replay from below it refuses; and
+/// a batch still being staged when the held ones spill stays staged,
+/// to commit behind them.
+#[test]
+fn a_holding_log_writes_what_it_was_not_told_was_covered() {
+    let (path, mut w) = held_log("wal-hold");
+    // The file's header and page 0's (`Wal::head`).
+    let header = w.head;
+    let mut ends = Vec::new();
+    for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
+        w.delete(k.as_bytes());
+        w.append(k.as_bytes(), v.as_bytes());
+        w.mark_commit();
+        w.write().unwrap();
+        ends.push(w.seq);
+    }
+    assert_eq!(w.marks.len(), 3, "a mark a batch");
+    assert!(!w.staged() && w.batch_at == w.pending.len());
+    assert!(w.frames_unsynced(), "held frames are frames no sync covers");
+    assert!(!w.holds_no_frame());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        header,
+        "a held batch reached the file"
+    );
+    assert!(replayed(&path, 0).unwrap().is_empty());
+
+    // Nothing is covered below the first batch's end.
+    assert_eq!(w.drop_covered(ends[0] - 1), 0);
+    assert_eq!(w.marks.len(), 3);
+    // The first batch covered: dropped, the two after it kept.
+    let held = w.batch_at;
+    let cut = w.drop_covered(ends[0]);
+    assert!(cut > 0 && w.batch_at == held - cut && w.pending.len() == held - cut);
+    assert_eq!(w.marks.len(), 2);
+    assert_eq!(
+        w.marks.back().unwrap().1,
+        w.batch_at,
+        "the marks moved with the bytes"
+    );
+    assert_eq!((w.held_dropped, w.held_spilled), (cut as u64, 0));
+
+    // A batch being staged as the held ones spill.
+    w.append(b"d", b"4");
+    assert!(w.staged());
+    w.spill().unwrap();
+    assert_eq!((w.batch_at, w.marks.len(), w.spills), (0, 0, 1));
+    assert!(w.staged(), "the staged batch went with the spill");
+    assert_eq!(w.held_spilled, (held - cut) as u64);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), w.written);
+    assert_eq!(
+        replayed(&path, ends[0]).unwrap(),
+        ["-b", "b=2", "-c", "c=3"],
+        "the batches behind the dropped one, each under its own CRC"
+    );
+    // The staged batch commits behind them, held, and a sync writes it.
+    w.mark_commit();
+    w.write().unwrap();
+    assert_eq!(w.marks.len(), 1);
+    assert_eq!(
+        replayed(&path, ends[0]).unwrap().len(),
+        4,
+        "held, not written"
+    );
+    // Written, then synced, as a sync of the store's makes it
+    // (`Db::sync_wal`).
+    w.spill().unwrap();
+    w.sync().unwrap();
+    assert!(!w.frames_unsynced());
+    assert_eq!(
+        replayed(&path, ends[0]).unwrap(),
+        ["-b", "b=2", "-c", "c=3", "d=4"]
+    );
+    // From the covered sequence on, as above; from inside what was
+    // dropped, the gap is a record lost.
+    assert_eq!(replayed(&path, ends[1]).unwrap(), ["-c", "c=3", "d=4"]);
+    assert!(
+        replayed(&path, 0).is_err(),
+        "a replay from below the dropped batch read past the gap"
+    );
+    drop(w);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A holding log spills once it holds more than its cap, at the commit
+/// that crosses it and with that commit's batch; and what it holds as
+/// it is dropped goes to its file, where a log left as a crash leaves
+/// it takes what it held with it.
+#[test]
+fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
+    let (path, mut w) = held_log("wal-cap");
+    let header = WAL_MAGIC.len() as u64;
+    w.set_hold(64, true);
+    w.append(b"a", b"1");
+    w.mark_commit();
+    w.write().unwrap();
+    assert!(
+        w.batch_at > 0 && w.batch_at <= 64,
+        "one small batch is under the cap"
+    );
+    assert_eq!(w.spills, 0);
+    w.append(b"b", &[b'2'; 64]);
+    w.mark_commit();
+    w.write().unwrap();
+    assert_eq!(
+        (w.spills, w.batch_at),
+        (1, 0),
+        "the commit that crossed the cap"
+    );
+    assert_eq!(replayed(&path, 0).unwrap().len(), 2);
+    assert!(w.written > header && w.synced == 0, "a spill syncs nothing");
+    // Held at the drop: written. Held at a crash: gone.
+    w.append(b"c", b"3");
+    w.mark_commit();
+    w.write().unwrap();
+    assert_eq!(replayed(&path, 0).unwrap().len(), 2);
+    let seq = w.seq;
+    drop(w);
+    assert_eq!(
+        replayed(&path, 0).unwrap().len(),
+        3,
+        "the drop wrote what was held"
+    );
+    let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false, 0, None).unwrap();
+    w.set_hold(16 << 20, true);
+    w.append(b"d", b"4");
+    w.mark_commit();
+    w.write().unwrap();
+    std::mem::forget(w);
+    assert_eq!(
+        replayed(&path, 0).unwrap().len(),
+        3,
+        "a crashed log wrote what it held"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A drop that leaves no more held behind it than it dropped moves
+/// what is held to the buffer's head, whatever its size, so the commits after it write over
+/// pages the dropped batches touched; one that leaves more holds it
+/// where it lay. The marks, the batch and the
+/// counts follow the move, the spill writes exactly the held batches,
+/// and a replay reads them, the buffer never reallocated.
+#[test]
+fn a_holding_log_moves_what_it_holds_behind_a_larger_drop() {
+    let (path, mut w) = held_log("wal-reuse");
+    let header = WAL_MAGIC.len() as u64;
+    let at = w.pending.as_ptr();
+    // Each batch more than the rule before moved.
+    let big = vec![b'v'; HOLD_COMPACT];
+    let mut ends = Vec::new();
+    for k in [b"a", b"b", b"c"] {
+        w.append(k, &big);
+        w.mark_commit();
+        w.write().unwrap();
+        ends.push((w.seq, w.batch_at));
+    }
+    let (held, len) = (w.batch_at, w.pending.len());
+    let (one, two) = (ends[0].1, ends[1].1);
+    // One batch dropped, two behind it: they stay.
+    assert_eq!(w.drop_covered(ends[0].0), one);
+    assert_eq!(
+        (w.held_from, w.batch_at, w.pending.len()),
+        (one, held, len),
+        "more held behind the drop than it dropped: left where it lay"
+    );
+    // Two dropped, one behind: the one goes to the head.
+    assert_eq!(w.drop_covered(ends[1].0), two - one);
+    assert_eq!(
+        (w.held_from, w.batch_at, w.pending.len()),
+        (0, held - two, len - two),
+        "no more held behind the drop than it dropped: moved"
+    );
+    assert_eq!(
+        w.marks.iter().map(|m| m.1).collect::<Vec<_>>(),
+        vec![held - two],
+        "the held batch's mark moved with it"
+    );
+    assert_eq!(w.held_dropped, two as u64, "the drops counted once");
+    assert!(w.frames_unsynced() && !w.holds_no_frame());
+    // A batch staged behind it, and the spill: the third batch alone
+    // reaches the file, from the head.
+    w.append(b"d", &big);
+    let staged = w.pending.len() - (len - two);
+    w.spill().unwrap();
+    // In the log's stream: the file's header, then the frames, laid
+    // around the page headers in the file (`wal_stream_at`).
+    assert_eq!(
+        wal_stream_at(std::fs::metadata(&path).unwrap().len()),
+        header + (held - two) as u64,
+        "a spill wrote the held batch and nothing dropped"
+    );
+    assert!(w.staged() && w.pending.len() == staged);
+    assert_eq!(replayed(&path, ends[1].0).unwrap().len(), 1);
+    assert_eq!(w.pending.as_ptr(), at, "the buffer never reallocated");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

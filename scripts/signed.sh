@@ -1,7 +1,7 @@
 #!/bin/sh
 # Every commit a change adds carries a signature: the main line takes only
 # commits with verified signatures, every commit of a pull request and not
-# its head alone (CLAUDE.md, the main line takes only signed commits).
+# its head alone.
 #
 #   sh scripts/signed.sh [TIP]
 #

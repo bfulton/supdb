@@ -5,7 +5,7 @@
 # and nothing else. Out of core a rate is the faults an operation takes
 # times the device's answer to one: about 40 µs on this fleet's disk and
 # about 4 on zram, with the kernel's reclaim under the bound and the
-# engine's page touches the same on both (bench/CLAUDE.md). So a pairing
+# engine's page touches the same on both. So a pairing
 # here reads the disk's faults, refaults and bytes per operation, the
 # `zpage_*` counters and the group's memory, in a fraction of the time,
 # and its rates are nobody's: `bench ab` says so at the table's head and

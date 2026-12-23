@@ -3680,6 +3680,8 @@ fn a_rewrap_writes_over_the_marker_it_read_and_no_other() {
     *svc.at_unwrap.lock().unwrap() = Some(Box::new(move || {
         let opts = Options {
             seal_rotates_wal: true,
+            // A put above every key is the log's, for the seal to rotate it.
+            direct_puts: false,
             ..under(8)
         };
         let mut db = Db::open(&d, opts).expect("the open beside the rewrap");

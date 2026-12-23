@@ -79,7 +79,7 @@ use supdb_bench::workload::{db_key_into, Payload, Rng};
 
 /// The page cache the cell's 1 GiB bound left, in bytes: the limit less the
 /// process's own anonymous memory, as the suite's out-of-core rung printed it
-/// (`docs/measurements.md`, "Forms": 0.94 GB of cache at ten million keys).
+/// at ten million keys.
 /// The occupancy printed is a model against this figure and not a
 /// measurement of any cache; a different bound, or a different resident set
 /// in the process, moves it.
@@ -87,10 +87,9 @@ const CACHE_B: f64 = 937e6;
 /// Records a page on the suite's shape under which the form cannot beat the
 /// comparator the cell is read against, and the example exits 2.
 ///
-/// The comparator is LMDB with readahead off, the fastest the cell is read
-/// (`docs/measurements.md`, "Beside LMDB out of core, numbered keys": 82
-/// thousand reads a second on one thread, 12.2 us a read). A read of the form costs its work in memory,
-/// 4.0 us as estimated when the threshold was set (the raw read's fixed
+/// The comparator is LMDB with readahead off, the fastest the cell is read:
+/// 12.2 us a read on one thread when the threshold was set. A read of the
+/// form costs its work in memory, 4.0 us as estimated when the threshold was set (the raw read's fixed
 /// 0.7 us, a page's decode 2.8, the walk to the key 0.5), and a major fault,
 /// 41.5 us (a read's time less its in-memory work, over its faults, for the
 /// two arms there: 40 and 43), for the share `phi` of reads whose page is not

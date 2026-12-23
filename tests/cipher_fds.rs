@@ -2,9 +2,7 @@
 //! it, in a binary of its own: the test holds the process's descriptors
 //! to the store's (`/proc/self/fd`), a count of the whole process, and in
 //! `tests/cipher.rs` beside other tests' stores it counted theirs -- an
-//! envelope of another test's store, and memory files no path tells apart
-//! (`CLAUDE.md`: a test that counts a process-wide effect gets a binary of
-//! its own).
+//! envelope of another test's store, and memory files no path tells apart.
 //!
 //! Linux only, as the store under a cipher is: elsewhere the binary holds
 //! no test.

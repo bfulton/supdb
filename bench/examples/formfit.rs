@@ -35,8 +35,8 @@
 //! scans seek the ordered index's heads, eight bytes a key) and the process
 //! memory its read path grows. So a capacity solved from one store's
 //! faults is not another store's: the two-form stores it priced at the
-//! stride arm's capacity faulted where it gave none (`docs/measurements.md`, "The stride form"). A key a mix has written is read from the memtable
-//! and touches no page of a form (`--no-overlay` reads it through the form);
+//! stride arm's capacity faulted where it gave none. A key a mix has written is read from the
+//! memtable and touches no page of a form (`--no-overlay` reads it through the form);
 //! a scan touches its pages whatever was written under it.
 //!
 //! ```text

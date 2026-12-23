@@ -83,7 +83,7 @@ impl ErrorKind {
     }
 
     /// The kind as a number across an interface that takes one, the
-    /// browser's (`wasmapi::supdb_error_kind`): its place in the list
+    /// browser's: its place in the list
     /// above, which only grows at its end.
     pub fn code(self) -> u32 {
         self as u32

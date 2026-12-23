@@ -100,7 +100,7 @@ for g in $groups; do
     profile)
       say profile
       # This guest's kernel has no linux-tools package of its own, and the
-      # 6.8 binary samples fine against it (CLAUDE.md, Profiling).
+      # 6.8 binary samples fine against it.
       perf=/usr/lib/linux-tools-6.8.0-31/perf
       [ -x "$perf" ] || apt_install linux-tools-6.8.0-31
       command -v valgrind >/dev/null || apt_install valgrind

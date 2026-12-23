@@ -254,7 +254,6 @@ src/db.rs	impl SlotSet::fn contains	4	untested
 src/db.rs	impl SnapBounds::fn cuts_of	4	untested
 src/db.rs	impl Wal::fn put_out	4	untested
 src/db.rs	impl Wal::fn replay_view	4	untested
-src/db.rs	impl std::fmt::Debug for PieceKept::fn fmt	4	untested
 src/db.rs	impl<'a>PartReader<'a>::fn cut	4	untested
 src/db.rs	impl<'a>PartReader<'a>::fn scan	4	untested
 src/db.rs	fn check_options	3	untested
@@ -332,12 +331,10 @@ src/db.rs	impl Db::fn freeze_table_under	2	untested
 src/db.rs	impl Db::fn fresh_table	2	untested
 src/db.rs	impl Db::fn live_table_bytes	2	untested
 src/db.rs	impl Db::fn log_named_past_runs	2	untested
-src/db.rs	impl Db::fn maint_cpu_us	2	untested
 src/db.rs	impl Db::fn mapped_by_length	2	untested
 src/db.rs	impl Db::fn mapped_by_site	2	untested
 src/db.rs	impl Db::fn name_takes	2	untested
 src/db.rs	impl Db::fn one_read	2	untested
-src/db.rs	impl Db::fn open_replayed	2	untested
 src/db.rs	impl Db::fn open_verdict	2	untested
 src/db.rs	impl Db::fn put_batch	2	untested
 src/db.rs	impl Db::fn put_pinned	2	untested
@@ -371,12 +368,9 @@ src/db.rs	impl Reader::fn build_rest_unless	2	untested
 src/db.rs	impl Reader::fn build_settled	2	untested
 src/db.rs	impl Reader::fn cache_seek_exact	2	untested
 src/db.rs	impl Reader::fn convert_settled	2	untested
-src/db.rs	impl Reader::fn forms_trim_looks	2	untested
-src/db.rs	impl Reader::fn forms_trim_us	2	untested
 src/db.rs	impl Reader::fn may_write_shared	2	untested
 src/db.rs	impl Reader::fn memory_census	2	untested
 src/db.rs	impl Reader::fn merge_helpers	2	untested
-src/db.rs	impl Reader::fn merge_syncs	2	untested
 src/db.rs	impl Reader::fn part_count_z	2	untested
 src/db.rs	impl Reader::fn part_read_z	2	untested
 src/db.rs	impl Reader::fn patch_block	2	untested
@@ -390,10 +384,8 @@ src/db.rs	impl Reader::fn read_placed	2	untested
 src/db.rs	impl Reader::fn scan_body	2	untested
 src/db.rs	impl Reader::fn scan_partitions	2	untested
 src/db.rs	impl Reader::fn set_isolation	2	untested
-src/db.rs	impl Reader::fn settle_density	2	untested
 src/db.rs	impl Reader::fn signal_scan	2	untested
 src/db.rs	impl Readers::fn sync_pins	2	untested
-src/db.rs	impl RunWalk::fn by_lengths	2	untested
 src/db.rs	impl RunWalk::fn names_a_sync	2	untested
 src/db.rs	impl Seg::fn own_heads	2	untested
 src/db.rs	impl SegmentWriter::fn begin	2	untested

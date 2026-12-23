@@ -132,6 +132,40 @@ py "a file never run" "no line of src/index.rs was reached"
 printf 'SF:%s/src/index.rs\nDA:%s,1\nDA:999999,0\nend_of_record\n' "$PWD" "$a" >"$work/in.lcov"
 py "another tree" "past its end"
 
+# The engine's parts are one module: a function of any part is under
+# `src/db.rs`, one in two parts is one row, and the tests' modules, which only
+# a test build compiles, are no part of the count.
+python3 - "$work" <<'EOF'
+import os, sys
+sys.path.insert(0, "scripts")
+import cover
+
+root = os.path.join(os.path.realpath(sys.argv[1]), "parts")
+os.makedirs(os.path.join(root, "src/db/tests"))
+for path, text in {
+    "src/db.rs": 'use x;\n// The engine, by part.\nmod a;\nmod b;\n\nuse a::*;\nmod c;\nfn root() {\n    1;\n}\n#[cfg(test)]\n#[path = "db/tests/t.rs"]\nmod t;\n',
+    "src/db/a.rs": "impl Db {\n    fn f() {\n        1;\n    }\n}\n",
+    "src/db/b.rs": "impl Db {\n    fn f() {\n        1;\n        2;\n    }\n}\n",
+    "src/db/c.rs": "fn g() {\n    1;\n    2;\n}\n",
+    "src/db/tests/t.rs": "fn t() {\n    1;\n}\n",
+}.items():
+    with open(os.path.join(root, path), "w") as f:
+        f.write(text)
+lcov = os.path.join(root, "in.lcov")
+with open(lcov, "w") as f:
+    for rel, lines in {
+        "src/db.rs": {9: 1}, "src/db/a.rs": {2: 1, 3: 0}, "src/db/b.rs": {2: 1, 3: 0, 4: 0},
+        "src/db/c.rs": {2: 1, 3: 0}, "src/db/tests/t.rs": {2: 0},
+    }.items():
+        f.write(f"SF:{root}/{rel}\n" + "".join(f"DA:{n},{c}\n" for n, c in lines.items()) + "end_of_record\n")
+rows, _ = cover.report(root, lcov)
+want = [("src/db.rs", "impl Db::fn f", 3, 5, "a.rs:3 b.rs:3-4"), ("src/db/c.rs", "fn g", 1, 2, "3")]
+if rows != want:
+    print(f"cover-red: the engine's parts: {rows}, not {want}", file=sys.stderr)
+    sys.exit(1)
+print("cover-red: the engine's parts: one module")
+EOF
+
 python3 - <<'EOF'
 import sys
 sys.path.insert(0, "scripts")

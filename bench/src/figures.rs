@@ -6,14 +6,12 @@
 //! never a bar; two axes and nothing else; direct labels, no legend; the
 //! CI as a light band; one typeface, two sizes; black on white.
 //!
-//! Colour was computed, not eyeballed. An all-grey ladder failed the
-//! normal-vision separation check between its two lightest greys (ΔE 13.4,
-//! floor 15). Ink for the default, one accent for the shipping option, and
-//! one grey for the comparators passes it (17.1) and the colour-blind check
-//! (14.3) with every mark at 3:1 against the surface; the two comparators
-//! share the grey and differ by dash and by their label. The validator also
-//! reports that the palette is not a saturated categorical one, which is
-//! true and intended.
+//! An engine has one colour in every figure: blue for Supdb, orange for
+//! LMDB, green for RocksDB and magenta for FASTER. Every pair of the first
+//! three stands apart to a reader with normal vision and to a colour-blind
+//! one, and every curve carries its name or a dash of its own besides. The
+//! engine's arms that price one of its own mechanisms are cells of the row
+//! (`bench cells`) and no curve: a figure compares engines.
 
 use crate::cells::{
     at_rung, diagnostic, standing, Reps, Standing, Verdict, READ_AMPLIFICATION, READ_PARTS,
@@ -28,7 +26,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const INK: &str = "#1b1b1b";
-const ACCENT: &str = "#2b6cb0";
+const BLUE: &str = "#1f5fa8";
+const ORANGE: &str = "#d9730d";
+const GREEN: &str = "#12a085";
+const MAGENTA: &str = "#b8327a";
 const GREY: &str = "#8c8c8c";
 const RULE: &str = "#c8c8c8";
 const MUTED: &str = "#6b6b6b";
@@ -41,27 +42,26 @@ const RIGHT: f64 = 150.0;
 const TOP: f64 = 88.0;
 const BOTTOM: f64 = 48.0;
 
-/// How an arm is drawn: colour and dash. The default in ink, the shipping
-/// options in the accent with the second dashed, comparators in grey with
-/// the second dashed.
+/// How an arm is drawn: its engine's colour, and a dash.
 fn style(arm: &str) -> (&'static str, &'static str) {
     match arm {
         "supdb" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes" | "supdb-heldpart" => {
-            (INK, "")
+            (BLUE, "")
         }
-        "supdb-noadvice" => (ACCENT, ""),
-        "supdb-nocache" => (ACCENT, "7,4"),
-        // Out of the rosters; its banked rows still draw.
-        "supdb-forms" => (ACCENT, "4,2"),
-        "supdb-nosnap" => (ACCENT, "6,2"),
-        "supdb-settle" => (ACCENT, "8,2"),
-        "supdb-cache256" => (ACCENT, "2,3"),
-        "lmdb" | "lmdb-nosync" | "faster" => (GREY, ""),
-        "lmdb-nordahead" => (GREY, "4,2"),
-        "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREY, "7,4"),
-        "rocksdb-tuned-lz4" => (GREY, "1,3"),
+        "lmdb" | "lmdb-nosync" | "lmdb-nordahead" => (ORANGE, "7,3"),
+        "lmdb-writemap" => (ORANGE, "1,3"),
+        "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREEN, "2,3"),
+        "rocksdb-tuned-lz4" => (GREEN, "7,3,2,3"),
+        "rocksdb-plain" => (GREEN, "7,3"),
+        "faster" => (MAGENTA, "7,3"),
         _ => (GREY, "2,3"),
     }
+}
+
+/// Whether an arm is the engine with one of its own mechanisms changed: a
+/// cell of the row, read by `bench cells`, and no curve of a figure.
+fn prices_a_mechanism(arm: &str) -> bool {
+    arm.starts_with("supdb") && style(arm).0 != BLUE
 }
 
 /// The comparator's name as a reader knows it.
@@ -86,6 +86,8 @@ fn pretty(arm: &str) -> &'static str {
         "rocksdb-tuned" => "RocksDB",
         "rocksdb-tuned-nosync" => "RocksDB (nosync)",
         "rocksdb-tuned-lz4" => "RocksDB (LZ4)",
+        "rocksdb-plain" => "RocksDB (PlainTable)",
+        "lmdb-writemap" => "LMDB (writemap)",
         "rocksdb-nosync" => "RocksDB (untuned, nosync)",
         "faster" => "FASTER",
         _ => "?",
@@ -96,6 +98,7 @@ fn workload_noun(w: &str) -> &'static str {
     match w {
         "load" => "Ordered load",
         "load-shuffled" => "Shuffled load",
+        "load-put" => "Ordered load, each key put",
         "read" => "Point reads",
         "read-cold" => "Point reads, cold: every core's caches walked over before each 256 gets, each key read once",
         "scan" => "Ordered scans",
@@ -146,7 +149,7 @@ fn floor_for(
     record: usize,
 ) -> Option<(f64, &'static str)> {
     match (workload, quantity, guarantee) {
-        ("load" | "load-shuffled", "ops_per_s", Guarantee::Durable) => {
+        ("load" | "load-shuffled" | "load-put", "ops_per_s", Guarantee::Durable) => {
             floors.wal_ops_s.map(|f| (f, "one-barrier floor"))
         }
         ("scan", "entries_per_s", _) => floors
@@ -316,6 +319,7 @@ pub fn render_all(runs: &Path, out: &Path, scale: Scale) -> io::Result<Vec<Rende
             }
         }
     }
+    written.extend(render_overview(runs, scale, out)?);
     if scale == Scale::Ooc {
         // The ratio figure reads the rows a bound killed beside the banked
         // ones: a ratio the roster did not fit is drawn as the kill it is.
@@ -410,6 +414,224 @@ pub(crate) fn newest_rows(
     Ok(latest)
 }
 
+/// The name of the figure of the three durable engines over the ladder
+/// (`render_overview`).
+pub const OVERVIEW_FIGURE: &str = "overview";
+
+/// The overview's arms, in the order its key names them.
+const OVERVIEW_ARMS: [&str; 3] = ["supdb", "lmdb", "rocksdb-tuned"];
+
+/// The overview's panels: workload, quantity and the panel's words.
+const OVERVIEW: [(&str, &str, &str); 8] = [
+    ("load", "ops_per_s", "Load in key order, keys/s"),
+    ("load-shuffled", "ops_per_s", "Load shuffled, keys/s"),
+    ("read", "reads_per_s", "Point reads, reads/s"),
+    ("scan", "entries_per_s", "Ordered scans, entries/s"),
+    ("ycsb-A", "ops_per_s", "YCSB A, half updates, ops/s"),
+    ("ycsb-B", "ops_per_s", "YCSB B, 5% updates, ops/s"),
+    ("ycsb-F", "ops_per_s", "YCSB F, half RMW, ops/s"),
+    (
+        "recover-shuffled",
+        "open_ms",
+        "Open after a crash, ms (less is better)",
+    ),
+];
+
+/// Small multiples of the durable engines over the ladder, from the newest
+/// row of the suite's shape that holds every panel for every arm over the
+/// scale's whole ladder, into `LATEST`: one panel a workload, one machine,
+/// one sitting. Nothing where no row holds it.
+fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rendered>> {
+    let Ok(rd) = std::fs::read_dir(runs.join(scale.as_str())) else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    // A row's file is named by when it was measured.
+    files.sort();
+    for p in files.iter().rev() {
+        let row = Row::read(p)?;
+        if !row.suite_shape() {
+            continue;
+        }
+        let Some(svg) = overview(&row) else { continue };
+        let to = out.join(LATEST);
+        std::fs::create_dir_all(&to)?;
+        let path = to.join(format!("{}-{OVERVIEW_FIGURE}.svg", scale.as_str()));
+        std::fs::write(&path, svg)?;
+        return Ok(vec![Rendered {
+            path,
+            title: OVERVIEW_FIGURE.into(),
+            guarantee: Guarantee::Durable,
+            utc: row.utc,
+        }]);
+    }
+    Ok(Vec::new())
+}
+
+/// The overview of one row, or `None` where a panel lacks an arm or a rung
+/// of the row's ladder.
+fn overview(row: &Row) -> Option<String> {
+    let (comparisons, _) = comparisons(row, &[]);
+    let mut panels: Vec<Vec<&Curve>> = Vec::new();
+    for (workload, quantity, _) in OVERVIEW {
+        let c = comparisons.iter().find(|c| {
+            c.workload == workload && c.quantity == quantity && c.guarantee == Guarantee::Durable
+        })?;
+        panels.push(
+            OVERVIEW_ARMS
+                .iter()
+                .map(|a| c.curves.iter().find(|k| k.arm == *a))
+                .collect::<Option<_>>()?,
+        );
+    }
+    let sizes: Vec<u64> = panels[0][0].points.iter().map(|p| p.size).collect();
+    let same = |c: &Curve| c.points.iter().map(|p| p.size).eq(sizes.iter().copied());
+    // A curve wants three rungs, and a panel wants its arms at the same.
+    if sizes.len() < 3 || !panels.iter().flatten().all(|c| same(c)) {
+        return None;
+    }
+    let (smin, smax) = (sizes[0], sizes[sizes.len() - 1]);
+
+    const COLS: usize = 4;
+    const PW: f64 = 228.0;
+    const PH: f64 = 200.0;
+    const TOP_AT: f64 = 78.0;
+    // Inside a panel: the plot's place and its size.
+    const PL: f64 = 44.0;
+    const PT: f64 = 30.0;
+    const PLOT_W: f64 = 170.0;
+    const PLOT_H: f64 = 130.0;
+    let width = 12.0 + COLS as f64 * PW;
+    let height = TOP_AT + (panels.len().div_ceil(COLS)) as f64 * PH + 4.0;
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" font-family="{FONT}" fill="{INK}">
+<title>Supdb, LMDB and RocksDB over the ladder of store sizes, every commit durable</title>
+<rect width="{width}" height="{height}" fill="white"/>"#,
+    );
+    // The key: a stroke as each curve has it, and the engine's name.
+    let mut kx = 12.0;
+    for arm in OVERVIEW_ARMS {
+        let (col, dash) = style(arm);
+        let _ = writeln!(
+            s,
+            r#"<line x1="{kx}" y1="20" x2="{}" y2="20" stroke="{col}" stroke-width="2.2"{}/>
+<text x="{}" y="24.5" font-size="13" font-weight="600">{}</text>"#,
+            kx + 30.0,
+            dash_attr(dash),
+            kx + 37.0,
+            if arm == "supdb" { "Supdb" } else { pretty(arm) }
+        );
+        kx += 118.0;
+    }
+    let reps = panels[0][0].points[0].samples.len();
+    let _ = writeln!(
+        s,
+        r#"<text x="12" y="46" font-size="11" fill="{MUTED}">{}</text>
+<text x="12" y="61" font-size="11" fill="{MUTED}">{}</text>"#,
+        esc(&format!(
+            "One thread, {}-byte values, every commit durable. Across: keys in the store. Median of {reps} rounds; the band is its interval.",
+            row.value_size
+        )),
+        esc(&format!(
+            "{} · {} · {}-{}-{}",
+            row.class(),
+            &row.sha[..row.sha.len().min(7)],
+            &row.utc[..4],
+            &row.utc[4..6],
+            &row.utc[6..8]
+        ))
+    );
+    let (lx0, lx1) = ((smin as f64).log10(), (smax as f64).log10());
+    for (i, (curves, (_, _, words))) in panels.iter().zip(OVERVIEW).enumerate() {
+        let ox = 12.0 + (i % COLS) as f64 * PW + PL;
+        let oy = TOP_AT + (i / COLS) as f64 * PH + PT;
+        let ymax = curves
+            .iter()
+            .flat_map(|c| c.points.iter().map(|p| p.hi))
+            .fold(1e-9, f64::max);
+        let (ytop, yticks) = nice_axis(ymax);
+        let x = |size: u64| ox + 4.0 + ((size as f64).log10() - lx0) / (lx1 - lx0) * PLOT_W;
+        let y = |v: f64| oy + PLOT_H - v / ytop * PLOT_H;
+        let _ = writeln!(
+            s,
+            r#"<text x="{}" y="{}" font-size="12" font-weight="600">{}</text>"#,
+            ox - PL,
+            oy - 14.0,
+            esc(words)
+        );
+        for t in &yticks {
+            let yy = oy + PLOT_H - t / ytop * PLOT_H;
+            let _ = writeln!(
+                s,
+                r#"<line x1="{ox}" y1="{yy:.1}" x2="{}" y2="{yy:.1}" stroke="{}" stroke-width="1"/>
+<text x="{}" y="{:.1}" font-size="10" text-anchor="end" fill="{MUTED}">{}</text>"#,
+                ox + PLOT_W + 8.0,
+                if *t == 0.0 { RULE } else { "#ececec" },
+                ox - 5.0,
+                yy + 3.5,
+                si(*t)
+            );
+        }
+        let mut decade = 10u64.pow(lx0.ceil() as u32);
+        while decade <= smax {
+            let _ = writeln!(
+                s,
+                r#"<text x="{:.1}" y="{}" font-size="10" text-anchor="middle" fill="{MUTED}">{}</text>"#,
+                x(decade),
+                oy + PLOT_H + 14.0,
+                pow_label(decade)
+            );
+            decade *= 10;
+        }
+        for c in curves {
+            let mut d = String::new();
+            for (i, p) in c.points.iter().enumerate() {
+                let op = if i == 0 { "M" } else { "L" };
+                let _ = write!(d, "{op}{:.1},{:.1} ", x(p.size), y(p.hi));
+            }
+            for p in c.points.iter().rev() {
+                let _ = write!(d, "L{:.1},{:.1} ", x(p.size), y(p.lo));
+            }
+            let _ = writeln!(
+                s,
+                r#"<path d="{d}Z" fill="{}" fill-opacity="0.12"/>"#,
+                style(&c.arm).0
+            );
+        }
+        // Supdb's curve last, over the others.
+        for c in curves.iter().rev() {
+            let (col, dash) = style(&c.arm);
+            let mut d = String::new();
+            for (i, p) in c.points.iter().enumerate() {
+                let op = if i == 0 { "M" } else { "L" };
+                let _ = write!(d, "{op}{:.1},{:.1} ", x(p.size), y(p.median));
+            }
+            let _ = writeln!(
+                s,
+                r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round"{}/>"#,
+                dash_attr(dash)
+            );
+        }
+    }
+    s.push_str("</svg>\n");
+    Some(s)
+}
+
+/// A stroke's dash as an attribute, or nothing for a whole line.
+fn dash_attr(dash: &str) -> String {
+    if dash.is_empty() {
+        String::new()
+    } else {
+        format!(r#" stroke-dasharray="{dash}""#)
+    }
+}
+
 /// The name of the figure of a bounded read against the store's ratio to
 /// its bound, and of its copy under `LATEST` (`render_ratios`).
 pub const RATIO_FIGURE: &str = "ooc-read-reads_per_s-by-ratio";
@@ -469,6 +691,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
                 m.workload == "read"
                     && m.quantity == "reads_per_s"
                     && m.guarantee == Guarantee::Durable
+                    && !prices_a_mechanism(&m.arm)
             }) {
                 let Some(size) = m.size else { continue };
                 let ratio = store_to_bound(r, size);
@@ -643,7 +866,7 @@ fn ratio_figure(
         format!(" · counts divided by {}", list(&divisors))
     };
     let provenance = format!(
-        "{group} · {} · bounds {} MiB{divided} · {} · {}-{}-{} · median and its order statistics' interval",
+        "{group} · {} · bounds {} MiB{divided} · {} · {}-{}-{}",
         if rows == 1 {
             "1 row".to_string()
         } else {
@@ -662,9 +885,10 @@ fn ratio_figure(
 <rect width="{W}" height="{H}" fill="white"/>
 <text x="{LEFT}" y="28" font-size="15" font-weight="600">{}</text>
 <text x="{LEFT}" y="47" font-size="12">{}</text>
-<text x="{LEFT}" y="64" font-size="11" fill="{MUTED}">{}</text>"#,
+<text x="{}" y="64" font-size="11" fill="{MUTED}">{}</text>"#,
         esc(&title),
         esc(context),
+        LEFT - 62.0,
         esc(&provenance)
     );
     let _ = writeln!(
@@ -758,11 +982,7 @@ fn ratio_figure(
                 y(p.median)
             );
         }
-        let dash_attr = if dash.is_empty() {
-            String::new()
-        } else {
-            format!(r#" stroke-dasharray="{dash}""#)
-        };
+        let dash_attr = dash_attr(dash);
         let width = if arm.starts_with("supdb") { 2.0 } else { 1.6 };
         let _ = writeln!(
             s,
@@ -1025,9 +1245,13 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
         quantity,
         unit,
         guarantee,
-        curves,
+        mut curves,
     } in comparisons
     {
+        curves.retain(|c| !prices_a_mechanism(&c.arm));
+        if curves.is_empty() {
+            continue;
+        }
         let g = match guarantee {
             Guarantee::Durable => "durable",
             Guarantee::Buffered => "buffered",
@@ -1242,16 +1466,21 @@ fn figure(
                 y(p.median)
             );
         }
-        let dash_attr = if dash.is_empty() {
-            String::new()
-        } else {
-            format!(r#" stroke-dasharray="{dash}""#)
-        };
+        let dash_attr = dash_attr(dash);
         let width = if c.arm.starts_with("supdb") { 2.0 } else { 1.6 };
         let _ = writeln!(
             s,
             r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"{dash_attr}/>"#
         );
+        // A curve of one rung is a point.
+        if let [only] = &c.points[..] {
+            let _ = writeln!(
+                s,
+                r#"<circle cx="{:.1}" cy="{:.1}" r="4" fill="{col}"/>"#,
+                x(only.size),
+                y(only.median)
+            );
+        }
         if let Some(last) = c.points.last() {
             labels.push((y(last.median), pretty(&c.arm).to_string(), col));
         }
@@ -2225,6 +2454,70 @@ mod tests {
             "the rung whose count cannot hold it"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The overview is of a row that holds every panel for every engine at
+    /// every rung, and an arm that prices one mechanism is on no figure.
+    #[test]
+    fn the_overview_is_of_a_whole_row_and_no_figure_draws_a_mechanisms_arm() {
+        let whole = |leave: Option<(&str, &str, u64)>| {
+            let mut ms = Vec::new();
+            for (workload, quantity, _) in OVERVIEW {
+                for (i, arm) in OVERVIEW_ARMS.iter().enumerate() {
+                    for size in [10_000, 30_000, 100_000] {
+                        if leave == Some((workload, *arm, size)) {
+                            continue;
+                        }
+                        let v = 1.0e6 / (i + 1) as f64;
+                        ms.push(crate::row::Measurement {
+                            workload: workload.to_string(),
+                            arm: arm.to_string(),
+                            guarantee: Guarantee::Durable,
+                            size: Some(size),
+                            quantity: quantity.to_string(),
+                            unit: "x/s".to_string(),
+                            samples: vec![v, v * 1.1, v * 0.9],
+                        });
+                    }
+                }
+            }
+            Row {
+                utc: "20260101T000000Z".to_string(),
+                sha: "0123456".to_string(),
+                rustc: "test".to_string(),
+                scale: Scale::Quick,
+                machine: crate::env::capture(),
+                killed: vec![],
+                cold_refused: vec![],
+                cut: vec![],
+                pass_limit_secs: None,
+                resumptions: vec![],
+                keys: Default::default(),
+                value_size: crate::run::VALUE_SIZE,
+                compress: crate::run::COMPRESS,
+                build: String::new(),
+                left_out: Vec::new(),
+                measurements: ms,
+            }
+        };
+        let svg = overview(&whole(None)).expect("a whole row has its overview");
+        for (_, _, words) in OVERVIEW {
+            assert!(svg.contains(&esc(words)), "a panel says {words:?}");
+        }
+        // A band and a curve an engine a panel.
+        assert_eq!(svg.matches("<path").count(), 2 * 3 * OVERVIEW.len());
+        for (workload, _, _) in OVERVIEW {
+            assert!(
+                overview(&whole(Some((workload, "lmdb", 30_000)))).is_none(),
+                "{workload} without a rung of one engine"
+            );
+        }
+        // One curve of the engine's a guarantee.
+        let drawn: Vec<&str> = crate::engines::ARMS_EVERYWHERE
+            .into_iter()
+            .filter(|a| a.starts_with("supdb") && !prices_a_mechanism(a))
+            .collect();
+        assert_eq!(drawn, ["supdb", "supdb-ingest", "supdb-heldnoframes"]);
     }
 
     #[test]

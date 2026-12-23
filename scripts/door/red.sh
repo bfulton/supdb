@@ -1,5 +1,5 @@
 #!/bin/sh
-# The door's red input (forms.md G-door), run by `sh scripts/check.sh lint`
+# The door's red input (`CLAUDE.md`, *The door and the wall*), run by `sh scripts/check.sh lint`
 # beside the door itself. A lint that is not running reports green, so the
 # door is trusted only where it fails on calls past it: this copies the
 # crate to a temporary directory (under $TMPDIR, which run.sh points inside

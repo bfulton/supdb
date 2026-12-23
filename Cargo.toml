@@ -1,6 +1,6 @@
 [package]
 name = "supdb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # The newest thing the code asks of the standard library is the atomics'
 # `try_update`; clippy holds the code to this floor (`incompatible_msrv`).

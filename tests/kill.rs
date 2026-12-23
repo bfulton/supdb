@@ -30,6 +30,7 @@ mod common;
 use common::vf;
 
 const ENV: &str = "SUPDB_KILL_CHILD";
+const ROUND: &str = "SUPDB_KILL_ROUND";
 const BATCH: u32 = 100;
 const ROUNDS: u32 = 10;
 const TEST: &str = "a_killed_writers_acknowledged_batches_are_all_there";
@@ -38,11 +39,21 @@ fn key(batch: u32, j: u32) -> Vec<u8> {
     format!("b{batch:08}-{j:04}").into_bytes()
 }
 
+/// The store of round `round`: its puts through the log in the even rounds,
+/// and in the odd ones, being in key order, into runs of ordered ingest.
+fn options(round: u32) -> Options {
+    Options {
+        direct_puts: round % 2 == 1,
+        ..common::options()
+    }
+}
+
 /// The child: a durable store, batches committed without end, each
 /// acknowledged on stdout once its commit has returned. Killed from
 /// outside; never returns.
 fn child(dir: &Path) -> ! {
-    let mut db = Db::create(dir, common::options()).unwrap();
+    let round = std::env::var(ROUND).unwrap().parse().unwrap();
+    let mut db = Db::create(dir, options(round)).unwrap();
     let out = std::io::stdout();
     let mut i = 0u32;
     loop {
@@ -76,6 +87,7 @@ fn a_killed_writers_acknowledged_batches_are_all_there() {
         let mut c = Command::new(&exe)
             .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
             .env(ENV, &d)
+            .env(ROUND, round.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -113,7 +125,18 @@ fn a_killed_writers_acknowledged_batches_are_all_there() {
             }
         }
         let last = last.expect("no batch acknowledged");
-        let db = Db::open(&d, common::options()).unwrap();
+        // The premise: the log holds the batches of the even rounds, and a
+        // run of ordered ingest the odd ones'.
+        let logged = std::fs::read_dir(&d).unwrap().any(|f| {
+            let f = f.unwrap();
+            f.file_name().to_string_lossy().starts_with("wal-")
+                && std::fs::read(f.path())
+                    .unwrap()
+                    .windows(key(0, 0).len())
+                    .any(|w| w == key(0, 0))
+        });
+        assert_eq!(logged, round % 2 == 0, "round {round}: in the log");
+        let db = Db::open(&d, options(round)).unwrap();
         for i in 0..=last {
             for j in 0..BATCH {
                 assert_eq!(

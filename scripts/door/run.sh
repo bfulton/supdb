@@ -1,5 +1,5 @@
 #!/bin/sh
-# The door, by symbol (forms.md R1, gate test G-door), as the lint group of
+# The door, by symbol (`CLAUDE.md`, *The door and the wall*), as the lint group of
 # scripts/check.sh runs it: no file, mapping, advice, sync or process read in
 # the library outside the modules that carry its allow, with
 # tests/source.rs holding where an allow may stand.

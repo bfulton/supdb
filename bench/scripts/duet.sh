@@ -1,6 +1,7 @@
 #!/bin/sh
 # `scripts/check.sh perf`, or `perf 5m`: the engine as it stands against its base, one
-# suite over both, run as duets (scripts/duet.py), all of it or for that long.
+# suite over both (scripts/pair-gate.sh, `one_suite`), run as duets
+# (scripts/duet.py), all of it or for that long.
 #
 #   PERF_BASE=SHA sh scripts/duet.sh MINUTES|all [TEST...]
 #
@@ -14,8 +15,9 @@
 # optimisation a slowdown planted in the scan read as a gain. The base's
 # build is kept in target-duet by the commits it is made of, so an edit
 # builds the head alone. Exit 1 where a test is slower, 2 where one did not
-# run. Linux on x86-64 alone: the order is an option of the linker rustc
-# brings there.
+# run, or where no one suite compiles over both engines: a duet has no
+# comparator to tell a change of the suite's from one of the engine's. Linux
+# on x86-64 alone: the order is an option of the linker rustc brings there.
 set -eu
 cd "$(dirname "$0")/.."
 minutes=$1
@@ -51,24 +53,39 @@ options="--no-default-features --config $here/scripts/duet.toml"
 fresh() {
   rm -rf "$here/$bin/$1" && mkdir "$here/$bin/$1" && echo "$here/$bin/$1"
 }
+# Which suite both run, asked every time: it refuses one with changes not
+# committed, and is seconds where the two commits' suites differ.
+suite=$(PAIR_CARGO=$options sh scripts/pair-gate.sh --suite "$base") || exit 2
+if [ "$suite" = neither ]; then
+  echo "perf: neither suite compiles over both engines, so there is none to time them with alike: keep what the base's suite calls ($base) in this change, and take it out in the next" >&2
+  exit 2
+fi
 before() {
   [ -d "$bin/base-$key" ] && return 0
   rm -rf "$bin"/base-*
   LAYOUTS_DIR=$(fresh base.new) LAYOUTS_FROM=1 PAIR_CARGO=$options \
-    sh scripts/pair-gate.sh --build-base "$base" > /dev/null || return 2
+    sh scripts/pair-gate.sh --build-base "$base" "$suite" > /dev/null || return 2
   mv "$bin/base.new" "$bin/base-$key"
+}
+after() {
+  if [ "$suite" = base ]; then
+    LAYOUTS_DIR=$(fresh head) LAYOUTS_FROM=1001 PAIR_CARGO=$options \
+      sh scripts/pair-gate.sh --build-head "$base" target-duet > /dev/null
+  else
+    touch src/main.rs
+    # shellcheck disable=SC2086
+    LAYOUTS_DIR=$(fresh head) LAYOUTS_FROM=1001 CARGO_TARGET_DIR=target-duet \
+      cargo build --release $options --bin bench
+  fi
 }
 at=$(date +%s)
 before &
 pid=$!
 head=0
-touch src/main.rs
-# shellcheck disable=SC2086
-LAYOUTS_DIR=$(fresh head) LAYOUTS_FROM=1001 CARGO_TARGET_DIR=target-duet \
-  cargo build --release $options --bin bench || head=2
+after || head=2
 wait "$pid" || head=2
 [ "$head" = 0 ] || exit 2
-echo "perf: both builds in $(($(date +%s) - at)) s; the base is $base"
+echo "perf: both builds in $(($(date +%s) - at)) s, under the $suite's suite; the base is $base"
 # The lines the base has: an ask git refuses is no empty file.
 had=$(git ls-tree "$base" -- scripts/slower.txt)
 : > "$bin/spent"
