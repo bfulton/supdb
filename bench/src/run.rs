@@ -23,7 +23,9 @@ use crate::gate;
 use crate::hist::Hist;
 use crate::ledger::{Head, Ledger, RepState};
 use crate::multi::{self, Multi, HELDOUT_WORKLOAD, MULTI_WORKLOAD};
-use crate::row::{ColdRefused, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row};
+use crate::row::{
+    ColdRefused, Commits, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row,
+};
 use crate::workload::{KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
 use crate::ycsb;
 use crate::{ladder_from, Scale};
@@ -161,6 +163,28 @@ pub fn is_secs(quantity: &str) -> bool {
     quantity
         .strip_prefix("secs")
         .is_some_and(|rest| rest.is_empty() || is_ops(&format!("ops{rest}")))
+}
+
+/// The CPU a phase took an operation, in microseconds, over every thread of
+/// the process, the engine's own background ones among them
+/// (`Counting::end`), under the phase's thread or lag suffix.
+pub const CPU_PER_OP: &str = "cpu_us_per_op";
+
+/// Whether a quantity is a phase's CPU an operation (`CPU_PER_OP`). Its
+/// wall is what the rate is; this is what of it, and of the threads beside
+/// it, was work, which a rate alone does not say where another core paid.
+pub fn is_cpu(quantity: &str) -> bool {
+    quantity
+        .strip_prefix(CPU_PER_OP)
+        .is_some_and(|rest| rest.is_empty() || is_ops(&format!("ops{rest}")))
+}
+
+/// Whether a phase's CPU is its operations' to divide: every phase's but
+/// two. The cold reads walk every core's caches over before each round and
+/// read rounds of a control between them, and the rewrite beside reads is
+/// two kinds of operation at once, in shares that move with the rates.
+fn cpu_is_of_ops(workload: &str) -> bool {
+    workload != COLD_WORKLOAD && workload != BESIDE_WORKLOAD
 }
 
 /// The phase a lag point's burst is timed under (`lag_sweep`): its rate is
@@ -969,8 +993,7 @@ const SCAN_THREADED_SEED: u64 = 0x5CA0;
 const SCAN_MIXED_SEED: u64 = 0x5CA1;
 
 /// A workload's operation count at a rung: a sixth of the keys, so the six
-/// mixes together cost about one read pass. At a third, `quick` took twice
-/// the two minutes it is meant to take.
+/// mixes together cost about one read pass.
 fn mix_ops_of(size: u64) -> u64 {
     (size / 6).max(1_000)
 }
@@ -1769,6 +1792,21 @@ pub fn build() -> &'static str {
     option_env!("SUPDB_BUILD").unwrap_or("unknown")
 }
 
+/// What a run of `arms` is built from, the row's `build` and its ledger's:
+/// the binary's own (`build`), and for a run with an arm of the first
+/// version the stamp of the library it opens for them, which is built
+/// apart and by another compiler (`v0::stamp`).
+pub fn build_of(arms: &[String]) -> Result<String, String> {
+    if !arms
+        .iter()
+        .any(|a| crate::cells::FIRST.contains(&a.as_str()))
+    {
+        return Ok(build().to_string());
+    }
+    let first = crate::v0::stamp()?;
+    Ok(format!("{}; the first version: {first}", build()))
+}
+
 /// A run taken up from its ledger (`bench run --resume DIR`): the ledger
 /// and its head, and whether a cut rep keeps the passes it holds
 /// (`--resume-passes`) rather than being taken again whole.
@@ -2272,6 +2310,10 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         let q = format!("secs{suffix}");
         s.push(workload, sz, arm, g, (q.as_str(), "s"), *x);
     }
+    for (workload, suffix, x) in &one.phase_cpu {
+        let q = format!("{CPU_PER_OP}{suffix}");
+        s.push(workload, sz, arm, g, (q.as_str(), "µs/op"), *x);
+    }
     // The counts around each phase, a bounded row's only.
     for (workload, suffix, c) in &one.phase_counts {
         for (base, v) in c.each() {
@@ -2361,7 +2403,7 @@ pub fn run(
                         utc: utc.clone(),
                         sha: sha().to_string(),
                         rustc: rustc().to_string(),
-                        build: build().to_string(),
+                        build: build_of(&plan.arms)?,
                         machine: machine.clone(),
                         plan: plan.clone(),
                         resumptions: Vec::new(),
@@ -2459,7 +2501,7 @@ pub fn run(
                     utc: utc.clone(),
                     sha: sha.clone(),
                     rustc: rustc.clone(),
-                    build: build().to_string(),
+                    build: build_of(&plan.arms)?,
                     machine: machine.clone(),
                     plan: plan.clone(),
                     resumptions: resumptions.clone(),
@@ -2894,8 +2936,15 @@ fn row_of(
         keys: plan.keys,
         value_size: plan.value_size,
         compress: plan.compress,
-        build: build().to_string(),
+        // The run stopped at its ledger's head where this is an error.
+        build: build_of(&plan.arms).unwrap_or_else(|e| format!("{}; {e}", build())),
         left_out: [left_out(plan), left.to_vec()].concat(),
+        commits: Commits {
+            load: plan.batch as u64,
+            mix: MIX_BATCH as u64,
+            ycsb: 1,
+        },
+        fresh_process: Some(plan.fresh_process),
     }
 }
 
@@ -3062,6 +3111,11 @@ pub struct OnePass {
     /// pass made before it.
     #[serde(default)]
     phase_secs: Vec<(String, String, f64)>,
+    /// Every timed phase's CPU an operation (`Counting::cpu`), in the row
+    /// under the phase's workload as `CPU_PER_OP` with the phase's suffix.
+    /// Absent from a pass made before it.
+    #[serde(default)]
+    phase_cpu: Vec<(String, String, f64)>,
     /// Under a bound, what the pass's group held at its start and the
     /// pass's own resident bytes then, read by its process before anything
     /// else (`one_pass_child`): the audit that the pass was given its bound
@@ -3625,6 +3679,9 @@ impl OnePass {
         for (workload, suffix, x) in &self.phase_secs {
             v.push((format!("{workload} secs{suffix}"), *x));
         }
+        for (workload, suffix, x) in &self.phase_cpu {
+            v.push((format!("{workload} {CPU_PER_OP}{suffix}"), *x));
+        }
         v
     }
 
@@ -3791,6 +3848,14 @@ struct Counting<'a> {
     /// Every timed phase's seconds, bounded or not: what the gate holds to
     /// the minimum a pass lasts (`MIN_PASS_SECS`).
     secs: Vec<(String, String, f64)>,
+    /// Every timed phase's CPU an operation (`CPU_PER_OP`), bounded or not.
+    cpu: Vec<(String, String, f64)>,
+    /// The process's CPU where the phase in hand began (`start_cpu`), taken
+    /// by its end.
+    cpu_at: std::cell::Cell<Option<u64>>,
+    /// The CPU spent in the timed parts of the phase in hand (`spent`),
+    /// where it named any.
+    cpu_in: std::cell::Cell<Option<u64>>,
     trace: Option<PhaseTrace>,
 }
 
@@ -3820,6 +3885,9 @@ impl<'a> Counting<'a> {
             out: Vec::new(),
             ops: Vec::new(),
             secs: Vec::new(),
+            cpu: Vec::new(),
+            cpu_at: std::cell::Cell::new(None),
+            cpu_in: std::cell::Cell::new(None),
             trace,
         })
     }
@@ -3844,10 +3912,37 @@ impl<'a> Counting<'a> {
         }
     }
 
+    /// The process's CPU so far, in microseconds, less what a duet's sides
+    /// spun waiting for each other.
+    fn cpu_now() -> u64 {
+        process_cpu_us().saturating_sub(crate::duet::spun_us())
+    }
+
+    /// Starts the phase's CPU: what `begin` does, for a phase no count is
+    /// read around.
+    fn start_cpu(&self) {
+        self.cpu_in.set(None);
+        self.cpu_at.set(Some(Self::cpu_now()));
+    }
+
+    /// `work`, a timed part of the phase in hand: the phase's CPU is what
+    /// its parts spent, together, and nothing between them. A phase that
+    /// builds a store primes a pool, opens the store and drops the one
+    /// before it beside every build (`repeat_until_min`), none of it in the
+    /// phase's seconds.
+    fn spent<T>(&self, work: impl FnOnce() -> T) -> T {
+        let at = Self::cpu_now();
+        let got = work();
+        let us = Self::cpu_now().saturating_sub(at);
+        self.cpu_in.set(Some(self.cpu_in.get().unwrap_or(0) + us));
+        got
+    }
+
     /// The readings before a phase's first operation, or none unbounded.
     /// A counter that cannot be read after the probe leaves the phase
     /// uncounted, never counted as zero.
     fn begin(&self) -> Option<CountSnap> {
+        self.start_cpu();
         let bound = self.bound?;
         Some(CountSnap {
             process: IoCounters::read_now(),
@@ -3872,6 +3967,18 @@ impl<'a> Counting<'a> {
         ops: u64,
         secs: f64,
     ) {
+        // First, so that nothing read or written below is the phase's.
+        if let (Some(at), true) = (self.cpu_at.take(), ops > 0 && cpu_is_of_ops(workload)) {
+            let us = self
+                .cpu_in
+                .get()
+                .unwrap_or_else(|| Self::cpu_now().saturating_sub(at));
+            self.cpu.push((
+                workload.to_string(),
+                suffix.to_string(),
+                us as f64 / ops as f64,
+            ));
+        }
         self.mark(workload, suffix);
         self.ops
             .push((workload.to_string(), suffix.to_string(), ops));
@@ -4394,7 +4501,7 @@ fn ordered_load(
 ) -> Result<Loaded, String> {
     let ((secs, _, commits), device) = device_window(e, arm, size, counting, false, |e| {
         e.ordered_load(true)?;
-        let got = load(e, size, plan, payload, Batch::flush, |i| i)?;
+        let got = counting.spent(|| load(e, size, plan, payload, Batch::flush, |i| i))?;
         e.ordered_load(false)?;
         Ok(got)
     })?;
@@ -4544,7 +4651,7 @@ fn shuffled_load(
 ) -> Result<Loaded, String> {
     let perm = Permutation::new(size, 0x5EED);
     let ((secs, _, commits), device) = device_window(e, arm, size, counting, true, |e| {
-        load(e, size, plan, payload, Batch::flush, |i| perm.at(i))
+        counting.spent(|| load(e, size, plan, payload, Batch::flush, |i| perm.at(i)))
     })?;
     zpages_refusal(arm, size, ZStage::Shuffled, e.zpages_state())?;
     Ok(Loaded {
@@ -5785,6 +5892,7 @@ fn one_pass(
             for threads in std::iter::once(1).chain(plan.threads.iter().copied()) {
                 let ops = per_thread * threads as u64;
                 let seed = THREADED_MIX_SEED ^ ((i as u64) << 8) ^ threads as u64;
+                counting.start_cpu();
                 let got = threaded_mix(
                     e.as_mut(),
                     &format!("threads-{name}"),
@@ -5798,8 +5906,9 @@ fn one_pass(
                     payload,
                     plan.min_pass_secs,
                 )?;
-                // No count is read around them, but their operations and
-                // seconds are recorded as every timed phase's are.
+                // No count is read around them, but their operations, their
+                // seconds and their CPU are recorded as every timed phase's
+                // are.
                 counting.end(
                     None,
                     &format!("threads-{name}"),
@@ -5879,14 +5988,16 @@ fn one_pass(
         let (mut e, (form, values, append_s), _) =
             repeat_until_min(dir, plan, size, plan.min_pass_secs, |dir| {
                 let mut e = engines::open_sized(arm, dir, &sizing)?;
-                let got = multi::append(
-                    e.as_mut(),
-                    arm,
-                    size,
-                    plan,
-                    &shape,
-                    engines::multimap_form(arm),
-                )?;
+                let got = counting.spent(|| {
+                    multi::append(
+                        e.as_mut(),
+                        arm,
+                        size,
+                        plan,
+                        &shape,
+                        engines::multimap_form(arm),
+                    )
+                })?;
                 Ok((e, got))
             })?;
         counting.end(c0, &append_phase(workload), "", None, values, append_s);
@@ -5933,8 +6044,8 @@ fn one_pass(
                 dir,
                 &pass_sizing(plan, size, map_gb, plan.value_size as u64),
             )?;
-            let (secs, _, commits) =
-                load(e.as_mut(), size, plan, payload, Batch::flush_updates, |i| i)?;
+            let (secs, _, commits) = counting
+                .spent(|| load(e.as_mut(), size, plan, payload, Batch::flush_updates, |i| i))?;
             let got = Loaded {
                 loads: 1,
                 secs,
@@ -6104,6 +6215,7 @@ fn one_pass(
         phase_counts: counting.out,
         phase_ops: counting.ops,
         phase_secs: counting.secs,
+        phase_cpu: counting.cpu,
     })
 }
 
@@ -11087,6 +11199,59 @@ mod tests {
         }
     }
 
+    /// A phase's CPU an operation is every thread's of the process: a thread
+    /// that works beside the timed one is in it, and a phase with no
+    /// operation, or one that never began, has none.
+    #[test]
+    fn a_phases_cpu_is_every_threads_work_inside_it() {
+        let spin = |ms: u64| {
+            std::thread::spawn(move || {
+                let t = thread_cpu_us();
+                while thread_cpu_us() - t < ms * 1_000 {
+                    std::hint::spin_loop();
+                }
+            })
+            .join()
+            .unwrap()
+        };
+        let mut c = Counting::new(None, Path::new("."), None).unwrap();
+        spin(40);
+        let b = c.begin();
+        spin(40);
+        c.end(b, "scan", "", None, 10, 1.0);
+        c.start_cpu();
+        c.end(None, "load", "_3t", None, 0, 1.0);
+        c.end(None, "read", "", None, 5, 1.0);
+        // A phase of timed parts is what they spent together, whatever runs
+        // between them, and the phase after it has none of it. Each part's
+        // reading is set by hand, where the other tests of this process
+        // cannot move it.
+        let b = c.begin();
+        c.spent(|| spin(1));
+        c.cpu_in.set(Some(1 << 40));
+        c.spent(|| spin(1));
+        assert!(c.cpu_in.get() >= Some((1 << 40) + 1_000));
+        c.cpu_in.set(Some(300));
+        spin(40);
+        c.end(b, "load", "", None, 100, 1.0);
+        let b = c.begin();
+        c.spent(|| ());
+        c.end(b, COLD_WORKLOAD, "", None, 5, 1.0);
+        let b = c.begin();
+        c.end(b, BESIDE_WORKLOAD, "", None, 5, 1.0);
+        let b = c.begin();
+        spin(40);
+        c.end(b, "multi", "", None, 10, 1.0);
+        let named: Vec<_> = c.cpu.iter().map(|(w, s, _)| (&w[..], &s[..])).collect();
+        assert_eq!(named, [("scan", ""), ("load", ""), ("multi", "")]);
+        // Forty milliseconds over ten operations, beside whatever the other
+        // tests of this process did meanwhile.
+        for i in [0, 2] {
+            assert!(c.cpu[i].2 >= 4_000.0, "{:?}", c.cpu);
+        }
+        assert_eq!(c.cpu[1].2, 3.0);
+    }
+
     /// What a pass had no value for comes back with it from the run's
     /// ledger, for the row of the run that resumed it.
     #[test]
@@ -11130,6 +11295,8 @@ mod tests {
         for keys in [KeyShape::Numbered, KeyShape::Ids] {
             let mut plan = Plan::new(Scale::Quick, vec!["supdb".into()], 10_000, 4);
             plan.keys = keys;
+            // Either way of running a pass, each with one of the shapes.
+            plan.fresh_process = keys == KeyShape::Ids;
             let row = row_of(
                 "20260101T000000Z",
                 "0123456789abcdef",
@@ -11144,6 +11311,7 @@ mod tests {
                 &[],
             );
             assert_eq!(row.keys, keys);
+            assert_eq!(row.fresh_process, Some(keys == KeyShape::Ids));
             let left = row.left_out.iter().filter(|l| l.1 == "a cell: why");
             assert_eq!(left.count(), 1, "what the passes left out is the row's");
             assert_eq!(row.class().ends_with("/kids"), keys == KeyShape::Ids);
@@ -11155,6 +11323,27 @@ mod tests {
                 row.build
             );
             assert_eq!(row.build, build());
+            // And of what a commit of it holds.
+            assert_eq!(row.commits.load, plan.batch as u64);
+            assert_eq!(row.commits.mix, MIX_BATCH as u64);
+        }
+    }
+
+    /// A row of the first version's arms says which library it opened, and
+    /// a row without them is of this binary alone.
+    #[test]
+    fn a_row_of_the_first_version_carries_its_librarys_stamp() {
+        let arms = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(build_of(&arms(&["supdb", "lmdb"])).unwrap(), build());
+        for first in crate::cells::FIRST {
+            match (build_of(&arms(&["supdb", first])), crate::v0::stamp()) {
+                (Ok(b), Ok(s)) => {
+                    assert_eq!(b, format!("{}; the first version: {s}", build()));
+                    assert!(!s.is_empty());
+                }
+                // Where its library is not built, no row of it is begun.
+                (b, s) => assert_eq!(b.unwrap_err(), s.unwrap_err()),
+            }
         }
     }
 
@@ -11194,6 +11383,9 @@ mod tests {
             "commits",
             "reads",
             "rewrites",
+            "cpu_us_per_op",
+            "cpu_us_per_op_3t",
+            "cpu_us_per_op_lag10pct",
         ] {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }
@@ -13360,6 +13552,8 @@ mod tests {
             compress: COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: ms,
         };
         assert_eq!(crate::gate::short_passes(&row), Vec::<String>::new());

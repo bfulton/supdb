@@ -1221,7 +1221,10 @@ fn a_place_holding_another_files_first_page_is_refused_by_its_row_in(
 /// commit, sync, flush and settle answers it until the store is reopened,
 /// reads go on, and the store a kill
 /// then leaves reopens with every commit, from its log; so does one whose
-/// failed seal's room a power cut took back, its bytes zeroes.
+/// failed seal's room a power cut took back, its bytes zeroes. Under a
+/// cipher the failed seal's file is the envelope whose sync failed, which is
+/// removed with the failure and leaves no room to cut: what may be left is
+/// an envelope that landed before it and that no manifest came to name.
 #[test]
 fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest() {
     a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(small, "");
@@ -1311,10 +1314,10 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
         .filter(|(n, _, _)| !kept.contains(n))
         .collect();
     assert!(
-        !unnamed.is_empty(),
+        !unnamed.is_empty() || !tag.is_empty(),
         "{tag}: the failed seal's room: {places:?}"
     );
-    // The power cut: the failed seal's room never reached the device.
+    // The power cut: the room no manifest names never reached the device.
     {
         use std::os::unix::fs::FileExt;
         let f = std::fs::OpenOptions::new()

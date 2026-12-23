@@ -1283,11 +1283,6 @@ impl<B: ?Sized> Clone for Pieces<'_, B> {
 }
 impl<B: ?Sized> Copy for Pieces<'_, B> {}
 
-/// The most a record's window grows to before the record is taken for
-/// damage: a key is at most 64 KiB and a record's extents at most a few
-/// hundred, so a record that has not parsed in this much is not one.
-const RECORD_WINDOW: usize = 16 << 20;
-
 impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
     /// `len` bytes of `src` at `off`, as a section.
     pub fn new(src: &'a B, off: u64, len: usize) -> Pieces<'a, B> {
@@ -1300,8 +1295,9 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
     /// piece more, then twice as much each time. `f` answers `None` for a
     /// window too short, since every byte of what it parses is a byte it
     /// asked the window for; it answers `None` for damage too, which is
-    /// found when the window has grown to the section's end or to more
-    /// than any record is.
+    /// found when the window has grown to the section's end. The window
+    /// stops nowhere short of that: a record that holds its values inline
+    /// is as long as they are (`Options::inline_bytes`).
     #[inline]
     fn window<R>(self, off: usize, f: impl Fn(&'a [u8]) -> Option<R>) -> Option<R> {
         if off >= self.len {
@@ -1328,7 +1324,7 @@ impl<'a, B: crate::bytes::Bytes + ?Sized> Pieces<'a, B> {
             if let Some(r) = f(self.src.slice_at(at, want)?) {
                 return Some(r);
             }
-            if want >= room || want >= RECORD_WINDOW {
+            if want >= room {
                 return None;
             }
             // A piece more was the first try past the offset's own, for a
@@ -2180,6 +2176,51 @@ pub fn section_layout(
     })
 }
 
+/// `work` of each of `parts`, each on a thread of its own, or on this one
+/// where the system refuses the thread: the threads are for speed alone.
+fn on_threads<T: Send>(parts: Vec<T>, work: impl Fn(T) + Sync) {
+    let parts: Vec<_> = parts
+        .into_iter()
+        .map(|p| std::sync::Mutex::new(Some(p)))
+        .collect();
+    let run = |i: usize| {
+        let part = parts[i].lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(p) = part {
+            work(p);
+        }
+    };
+    let run = &run;
+    std::thread::scope(|sc| {
+        for i in 0..parts.len() {
+            let builder = std::thread::Builder::new();
+            #[cfg(test)]
+            let builder = refused_thread::builder(builder, i);
+            if builder.spawn_scoped(sc, move || run(i)).is_err() {
+                run(i);
+            }
+        }
+    });
+}
+
+/// A test's: the shares of `on_threads` past `KEEP` whose threads the
+/// system refuses, asked for on a stack no address space holds, and how
+/// many were.
+#[cfg(test)]
+mod refused_thread {
+    use std::cell::Cell;
+    thread_local! {
+        pub(super) static KEEP: Cell<usize> = const { Cell::new(usize::MAX) };
+        pub(super) static REFUSED: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn builder(b: std::thread::Builder, share: usize) -> std::thread::Builder {
+        if share < KEEP.get() {
+            return b;
+        }
+        REFUSED.set(REFUSED.get() + 1);
+        b.stack_size(1 << 50)
+    }
+}
+
 /// Serialize the index. `all` must be sorted by key.
 ///
 /// `seed` keys the hash (`Seed::hash`), and goes into the header, from
@@ -2368,12 +2409,7 @@ pub fn encode_inline(
             dir = drest;
             from = upto;
         }
-        std::thread::scope(|sc| {
-            for (r, d, a, b) in parts {
-                let f = &write_records;
-                sc.spawn(move || f(r, d, a, b));
-            }
-        });
+        on_threads(parts, |(r, d, a, b)| write_records(r, d, a, b));
     }
 
     // `store` is cfg'd off the wasm build; the timing hook goes with it.
@@ -2445,36 +2481,31 @@ pub fn encode_inline(
             p.hash_cap,
         );
         let per = all.len().div_ceil(threads);
-        std::thread::scope(|sc| {
-            for t in 0..threads {
-                let from = t * per;
-                let upto = ((t + 1) * per).min(all.len());
-                if from >= upto {
-                    break;
-                }
-                let slots = &slots;
-                let rec_offs = &p.rec_offs;
-                sc.spawn(move || {
-                    for (i, (k, _)) in all.iter().enumerate().take(upto).skip(from) {
-                        let h = seed.hash(k);
-                        let tag = ((h >> 56) | 1) & 0xff;
-                        let packed = (tag << 56) | rec_offs[i] as u64;
-                        let mut s = first_slot(h, mask);
-                        loop {
-                            debug_assert!(s < slots.1);
-                            // SAFETY: `s` is masked to the table size.
-                            let cell = unsafe { &*slots.0.add(s) };
-                            if cell
-                                .compare_exchange(0, packed, Ordering::Relaxed, Ordering::Relaxed)
-                                .is_ok()
-                            {
-                                break;
-                            }
-                            s = (s + 1) & mask;
-                            crate::flatindex::count_step(crate::flatindex::Steps::Fill);
-                        }
+        let parts = (0..threads)
+            .map(|t| (t * per, ((t + 1) * per).min(all.len())))
+            .filter(|&(from, upto)| from < upto)
+            .collect();
+        let slots = &slots;
+        let rec_offs = &p.rec_offs;
+        on_threads(parts, |(from, upto): (usize, usize)| {
+            for (i, (k, _)) in all.iter().enumerate().take(upto).skip(from) {
+                let h = seed.hash(k);
+                let tag = ((h >> 56) | 1) & 0xff;
+                let packed = (tag << 56) | rec_offs[i] as u64;
+                let mut s = first_slot(h, mask);
+                loop {
+                    debug_assert!(s < slots.1);
+                    // SAFETY: `s` is masked to the table size.
+                    let cell = unsafe { &*slots.0.add(s) };
+                    if cell
+                        .compare_exchange(0, packed, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        break;
                     }
-                });
+                    s = (s + 1) & mask;
+                    crate::flatindex::count_step(crate::flatindex::Steps::Fill);
+                }
             }
         });
     }
@@ -4050,6 +4081,41 @@ mod tests {
         for (k, e) in &all {
             let got = ix.lookup(&sec[..], k).expect("present");
             assert_eq!(got, e.as_slice(), "extents differ for {k:?}");
+        }
+    }
+
+    /// An encoder whose threads the system refuses, some or all, fills their
+    /// shares itself: the records and the directory are the one-thread
+    /// encoder's bytes, and every key is found.
+    #[test]
+    fn an_encoder_refused_its_threads_encodes_alone() {
+        let all = corpus(70_000);
+        let alone = padded(encode(&refs(&all), 7, None, H, 0, false).expect("encode"));
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |t| t.get())
+            .min(8);
+        for keep in [0, 1] {
+            refused_thread::REFUSED.set(0);
+            refused_thread::KEEP.set(keep);
+            let got = encode(&refs(&all), 7, None, H, 0, true);
+            refused_thread::KEEP.set(usize::MAX);
+            if threads >= 2 {
+                // The records' shares and the slots'.
+                assert_eq!(refused_thread::REFUSED.get(), 2 * (threads - keep));
+            }
+            let sec = padded(got.expect("encode"));
+            let ix = FlatIndex::parse(&sec).expect("parse");
+            assert_eq!(sec.len(), alone.len());
+            // The slots' order is the threads' own; all else is the bytes.
+            let rest = HEADER + ix.hash_cap * SLOT;
+            assert!(sec[rest..] == alone[rest..], "{keep} threads kept");
+            for (k, e) in &all {
+                assert_eq!(
+                    ix.lookup(&sec[..], k).expect("present"),
+                    e.as_slice(),
+                    "{k:?}"
+                );
+            }
         }
     }
 

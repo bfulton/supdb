@@ -54,10 +54,31 @@ pub fn capture() -> MachineInfo {
             .as_deref()
             .and_then(|d| trimmed(&format!("/sys/block/{d}/queue/write_cache"))),
         device: dev,
+        filesystem: filesystem_of(&std::env::temp_dir()),
     }
 }
 
-/// The RAM-backed block device under `path`, by name, or none: zram, a
+/// What stores in memory are on: a filesystem that keeps its files there,
+/// or a block device that does, each by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RamBacked {
+    Filesystem(&'static str),
+    Device(String),
+}
+
+impl RamBacked {
+    /// The thing itself, for a line that names it.
+    pub fn what(&self) -> String {
+        match self {
+            RamBacked::Filesystem(name) => format!("{name}, a filesystem in memory"),
+            RamBacked::Device(name) => format!("{name}, a RAM-backed block device"),
+        }
+    }
+}
+
+/// What is in memory under `path`, or none. First the filesystem: a tmpfs
+/// or a ramfs has no block device to ask, and a sync on it waits for
+/// nothing. Then the device: zram, a
 /// loop device, brd, anything the kernel files under
 /// `/sys/devices/virtual/block/`, where a disk's entry names its bus,
 /// that is not a mapping over a disk (`virtual_block_device`).
@@ -65,13 +86,120 @@ pub fn capture() -> MachineInfo {
 /// disk takes tens, with the kernel's reclaim and the engine's page
 /// touches the same, so a pairing on one reads the disk's counts at a
 /// price no user pays: `scripts/zram.sh` runs `ab` on one for the
-/// counts, `run` refuses it, and `ab` names it on its table. One
-/// definition for every platform: off Linux `block_device_of` finds no
-/// device, so nothing is RAM-backed there, and the helper below is used
-/// on every target rather than dead code on all but one.
-pub fn ram_backed_device(path: &std::path::Path) -> Option<String> {
+/// counts, `run` refuses both, and `ab` names it on its table. One
+/// definition for every platform: off Linux neither is found, so nothing
+/// is RAM-backed there, and the helper below is used on every target
+/// rather than dead code on all but one.
+pub fn ram_backed(path: &std::path::Path) -> Option<RamBacked> {
+    if let Some(fs) = memory_filesystem(path) {
+        return Some(RamBacked::Filesystem(fs));
+    }
     let dev = block_device_of(path)?;
-    virtual_block_device(std::path::Path::new("/sys/block"), &dev).then_some(dev)
+    virtual_block_device(std::path::Path::new("/sys/block"), &dev).then_some(RamBacked::Device(dev))
+}
+
+/// The filesystem that keeps `path` in memory, by name, or none: by the
+/// magic number `statfs` answers (`include/uapi/linux/magic.h`).
+#[cfg(target_os = "linux")]
+fn memory_filesystem(path: &std::path::Path) -> Option<&'static str> {
+    use std::os::unix::ffi::OsStrExt as _;
+    const TMPFS_MAGIC: u32 = 0x0102_1994;
+    const RAMFS_MAGIC: u32 = 0x8584_58f6;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: an all-zero `statfs` is a valid value of the type.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a buffer of the type.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    // The magic is 32 bits, in a field whose width and sign are the
+    // target's.
+    match st.f_type as u32 {
+        TMPFS_MAGIC => Some("tmpfs"),
+        RAMFS_MAGIC => Some("ramfs"),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn memory_filesystem(_path: &std::path::Path) -> Option<&'static str> {
+    None
+}
+
+/// The filesystem holding `path` and the options it is mounted with, as
+/// the kernel lists them (`ext4 rw,relatime,discard`), or none where the
+/// listing names none.
+#[cfg(target_os = "linux")]
+fn filesystem_of(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::fs::canonicalize(path).ok()?;
+    let dev = std::fs::metadata(&path).ok()?.dev();
+    let number = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    mounted(&read("/proc/self/mountinfo")?, &path, &number)
+}
+
+/// Off Linux the type alone, by `statfs`'s name for it.
+#[cfg(target_os = "macos")]
+fn filesystem_of(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: an all-zero `statfs` is a valid value of the type.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a buffer of the type.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    // SAFETY: the kernel NUL-terminates the name within the array.
+    let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) };
+    Some(name.to_str().ok()?.to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn filesystem_of(_path: &std::path::Path) -> Option<String> {
+    None
+}
+
+/// The mount of `mountinfo` (`Documentation/filesystems/proc.rst`, 3.5)
+/// that holds `path`: of the mounts whose point `path` is under, the
+/// deepest, and of one point's the last, which covers the ones before it.
+/// Its type, then its options and the superblock's, each said once. One of
+/// the device `number` (`254:0`) is taken over any other, since a mount
+/// made in another namespace may list a point `path` does not reach.
+#[cfg(target_os = "linux")]
+fn mounted(mountinfo: &str, path: &std::path::Path, number: &str) -> Option<String> {
+    let mut best: Option<((bool, usize), String)> = None;
+    for line in mountinfo.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let head: Vec<&str> = head.split(' ').collect();
+        let tail: Vec<&str> = tail.split(' ').collect();
+        let (Some(dev), Some(point), Some(options)) = (head.get(2), head.get(4), head.get(5))
+        else {
+            continue;
+        };
+        // A space in a mount point is written as its octal escape.
+        let point = point.replace("\\040", " ");
+        if !path.starts_with(&point) {
+            continue;
+        }
+        let depth = std::path::Path::new(&point).components().count();
+        let rank = (*dev == number, depth);
+        if best.as_ref().is_some_and(|(b, _)| *b > rank) {
+            continue;
+        }
+        let mut said: Vec<&str> = Vec::new();
+        for o in options
+            .split(',')
+            .chain(tail.get(2).unwrap_or(&"").split(','))
+        {
+            if !o.is_empty() && !said.contains(&o) {
+                said.push(o);
+            }
+        }
+        best = Some((rank, format!("{} {}", tail[0], said.join(","))));
+    }
+    best.map(|(_, fs)| fs)
 }
 
 /// Whether `sys_block/<dev>` is a device with no disk under it: one the
@@ -136,6 +264,63 @@ mod tests {
         assert!(!virtual_block_device(&root, "vda"));
         assert!(!virtual_block_device(&root, "nvme0n1"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A tmpfs has no block device to be virtual, and its files are in
+    /// memory all the same: it is found by its own number, under a path
+    /// that is one, and a directory on a disk is not one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_filesystem_in_memory_is_ram_backed_with_no_device_under_it() {
+        let shm = std::path::Path::new("/dev/shm");
+        assert_eq!(block_device_of(shm), None, "the premise: no device");
+        assert_eq!(ram_backed(shm), Some(RamBacked::Filesystem("tmpfs")));
+        assert_eq!(
+            ram_backed(shm).unwrap().what(),
+            "tmpfs, a filesystem in memory"
+        );
+        assert_eq!(memory_filesystem(std::path::Path::new("/proc")), None);
+        assert_eq!(memory_filesystem(std::path::Path::new("/no/such")), None);
+    }
+
+    /// The filesystem a row names is the deepest mount over the stores, by
+    /// the device their directory is on, its options and its superblock's
+    /// each once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rows_filesystem_is_the_mount_its_stores_are_on() {
+        let info = "\
+28 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw,discard,errors=remount-ro\n\
+26 24 0:24 / /dev/shm rw,relatime - tmpfs tmpfs rw,size=16473164k\n\
+40 28 254:16 / /mnt/a\\040b rw,noatime - xfs /dev/vdb rw,attr2\n\
+41 28 254:32 / /mnt rw - btrfs /dev/vdc rw,ssd\n\
+42 28 254:48 / /mnt rw,nodev - f2fs /dev/vdd rw\n";
+        let at = |p: &str, dev: &str| mounted(info, std::path::Path::new(p), dev);
+        assert_eq!(
+            at("/tmp/x", "254:0").as_deref(),
+            Some("ext4 rw,relatime,discard,errors=remount-ro")
+        );
+        assert_eq!(
+            at("/mnt/a b/x", "254:16").as_deref(),
+            Some("xfs rw,noatime,attr2")
+        );
+        // A number no mount is listed under, as a btrfs subvolume's is not:
+        // the deepest, whatever is listed after it.
+        assert_eq!(
+            at("/mnt/a b/x", "0:99").as_deref(),
+            Some("xfs rw,noatime,attr2")
+        );
+        // Two mounts of one point: the later covers the earlier.
+        assert_eq!(at("/mnt/x", "254:48").as_deref(), Some("f2fs rw,nodev"));
+        // A point listed that the path does not reach: the device says so.
+        assert_eq!(at("/mnt/x", "254:32").as_deref(), Some("btrfs rw,ssd"));
+        assert_eq!(
+            at("/dev/shm", "0:24").as_deref(),
+            Some("tmpfs rw,relatime,size=16473164k")
+        );
+        // And of this host, a row carries one.
+        let fs = capture().filesystem.expect("the temp directory is mounted");
+        assert!(fs.contains(" rw"), "{fs}");
     }
 
     /// A mapped volume is what it maps. The tree is sysfs's shape: the

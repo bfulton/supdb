@@ -1132,6 +1132,49 @@ pub(super) struct RetiringWal {
     pub(super) found: bool,
 }
 
+/// What came of a promotion asked for (`Maint::promote`).
+#[derive(PartialEq)]
+pub(super) enum Promotion {
+    Made,
+    /// Not made, for a reason of these segments' own.
+    Left,
+    /// Not made, a link refused as the filesystem refuses every one
+    /// (`takes_no_link`).
+    NoLinks,
+}
+
+/// Whether a link's refusal says the filesystem, or the file, takes none
+/// at all, so that the same link asked again is refused again.
+#[cold]
+#[inline(never)]
+pub(super) fn takes_no_link(e: &std::io::Error) -> bool {
+    let never = [
+        libc::EPERM,
+        libc::EOPNOTSUPP,
+        libc::ENOTSUP,
+        libc::ENOSYS,
+        libc::EMLINK,
+        libc::EXDEV,
+    ];
+    e.raw_os_error().is_some_and(|c| never.contains(&c))
+}
+
+/// A merge, or a promotion, that failed and may be made yet: its inputs,
+/// a promotion's the partition and the pieces it renames, none planned
+/// again before `until`, and the span that was waited, doubled at each
+/// failure that meets one of them (`Maint::merge_failed`). A flush, which
+/// is asked for the merge, waits for none.
+pub(super) struct FailedMerge {
+    pub(super) inputs: Vec<String>,
+    pub(super) until: std::time::Instant,
+    pub(super) span: std::time::Duration,
+}
+
+/// The wait before a merge that failed is planned again, at its first
+/// failure and at most.
+pub(super) const MERGE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const MERGE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(64);
+
 pub(super) struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
@@ -1290,7 +1333,28 @@ pub(super) struct Maint {
     /// refusal, so none is planned again until its inputs change. Pruned
     /// of a set an input of which is no longer live.
     pub(super) merges_refused: Vec<Vec<String>>,
-    /// The inputs a merge's own open refused as damaged, with the
+    /// The system's refusal of the last merge's thread
+    /// (`start_compact`): nothing was started or marked, so the ranges
+    /// stay due for the next plan, and nobody is told, since the merge is
+    /// owed to nobody yet -- but a drain, whose round promised it
+    /// (`drain_rounds`).
+    pub(super) merge_unstarted: Option<std::io::Error>,
+    /// The merges that failed for what may pass, a full device or a
+    /// limit of the system's, and when each is planned again
+    /// (`FailedMerge`).
+    pub(super) failing: Vec<FailedMerge>,
+    /// The kept refusal of the last plan that found a range due over a
+    /// refused input (`past_kept_out`), or a store with no partitions due
+    /// over one (`plan_once`), and nothing it could start:
+    /// answered by the seal's landing that planned it
+    /// (`landed_decisions`).
+    pub(super) refused_due: Option<std::io::Error>,
+    /// The failure of a promotion that may be made yet
+    /// (`Maint::promotion_failed`), until a seal's landing or a flush
+    /// answers it, once. The first, where several failed since.
+    pub(super) promotion_due: Option<std::io::Error>,
+    /// The inputs a merge refused as damaged, at its open or as it read
+    /// their values, or a promotion at its open, with the
     /// refusal's words (`InputDamage`): the failure is kept, the store's
     /// damage (`StoreChecks::keep`), and a merge planned over one of them
     /// answers it without reading the input again (`start_compact`).

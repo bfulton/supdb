@@ -7623,6 +7623,7 @@ thread_local! {
 /// cache be of the memory budget, where supdb sizes its own from the group
 /// it runs in. In core, and with no bound said, a third of the machine's
 /// memory.
+#[cfg(feature = "rocksdb")]
 fn rocks_block_cache(bound: u64) -> Res<u64> {
     match bound {
         0 => Ok(crate::env::memory_bytes()? / 3),

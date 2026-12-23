@@ -3531,7 +3531,10 @@ impl Maint {
     /// taken into the record the builds ahead keep (`z_ahead_coding`), and
     /// the record held to the live partitions' names once it outgrows them
     /// by a factor, since a file whose partition a merge retired never
-    /// reaches the attach that takes its entry out.
+    /// reaches the attach that takes its entry out. A file no segment has
+    /// by now, live or of a merge in flight, is removed: its output was
+    /// retired, or its merge failed, while the file was being built, and
+    /// the removal of either found no file yet.
     pub(super) fn z_take_finish_codings(&mut self) {
         let coded = std::mem::take(
             &mut *self
@@ -3541,6 +3544,10 @@ impl Maint {
                 .unwrap_or_else(|e| e.into_inner()),
         );
         for (name, coded, stride) in coded {
+            if !self.z_claimed(&name) {
+                self.z_file_removed(&name);
+                continue;
+            }
             match stride {
                 Some(code) => self.z_finish_stride.insert(name.clone(), code),
                 None => self.z_finish_stride.remove(&name),
@@ -3578,6 +3585,21 @@ impl Maint {
             self.z_finish_stride.retain(|n, _| names.contains(n));
             seals.retain(|n, _| names.contains(n));
         }
+    }
+
+    /// Whether the form file named `name` is a live segment's or one a
+    /// merge in flight may hand over: its id is the live segment's, or one
+    /// a merge took.
+    pub(super) fn z_claimed(&self, name: &str) -> bool {
+        let _op = self.op();
+        let live = self
+            .segs()
+            .iter()
+            .any(|s| zfile::zpg_name_for(&s.name).as_deref() == Some(name));
+        live || self.compacting.iter().any(|m| {
+            let taken = m.taken.lock().unwrap_or_else(|e| e.into_inner());
+            zfile::zpg_id(name).is_some_and(|id| taken.contains(&id))
+        })
     }
 
     /// Whether the form file named `name` is on record in the coding the
