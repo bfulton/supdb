@@ -119,7 +119,8 @@ impl Reader {
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
         }
-        if self.slot.is_some() {
+        debug_assert!(moves || self.slot.is_none(), "the writer's own handle");
+        if moves && self.slot.is_some() {
             match self.isolation.get() {
                 // The state was pinned when the snapshot was taken, and
                 // stays so. What a read through it may be lent of the
@@ -153,14 +154,8 @@ impl Reader {
                     self.len_bound.set(len);
                     self.wm.set(wm);
                 }
-                Isolation::Dirty => {
-                    self.shared.readers.pin_at(self.own());
-                    let p = self.shared.state.load(AtomicOrdering::Acquire);
-                    self.held.store(p, AtomicOrdering::Relaxed);
-                    self.log_bound.set(usize::MAX);
-                    self.len_bound.set(usize::MAX);
-                    self.wm.set(SEE_ALL);
-                }
+                // A jump, and nothing kept across it (`entered`).
+                Isolation::Dirty => return self.enter_dirty(),
             }
         }
         Entered { r: self }
@@ -954,18 +949,13 @@ impl Reader {
     /// next read of the log, which reads the log again from its start
     /// (`log_behind`).
     ///
-    /// A read under `Dirty` reads the log once, at its start, and walks
-    /// on under no watermark: a block it builds after that holds every
-    /// write made by then, past the position the forms name, and nothing
-    /// says which -- a write made inside the read's callback, or by a
-    /// writer on another thread, whose write is seen before it is logged.
-    /// A page under `Dirty` built the rest of its blocks after its
-    /// callback had taken a snapshot and the writer committed past it,
-    /// and the snapshot's reads, which found the log where the forms said
-    /// they were, answered the writes after it out of those blocks. Read
-    /// to the log's end, as a scan under `Dirty` with a batch staged
-    /// reads it, the forms said so, and the next read found them ahead
-    /// of it; read short of a write the walk saw, they said nothing.
+    /// A read under `Dirty` is held to the last write logged where it
+    /// begins (`MemTable::written_at`), and its watermark may take in the
+    /// write after that one where both are of one key: a block it builds
+    /// then holds a write past the position the forms name, and a commit
+    /// that comes to end at that position does not hold it. Over a shared
+    /// table it is held to nothing, and a block it builds after its
+    /// callback holds every write made by then.
     ///
     /// Said where the isolation changes, outside every read's walk, and
     /// taken at the log's read (`sync_log`), which finds the forms ahead
@@ -1006,12 +996,12 @@ impl Reader {
         // from the operation's start, or from the snapshot it began under,
         // before this state was published: not freed under this handle.
         let mem = &unsafe { &*p }.mem;
-        let (log, len, wm) = match isolation {
-            Isolation::Dirty => (usize::MAX, usize::MAX, SEE_ALL),
+        let (p, (log, len, wm)) = match isolation {
+            Isolation::Dirty => self.dirty_at(),
             Isolation::Latest if mem.shared.as_deref().is_some_and(|st| st.lazy_len) => {
-                (usize::MAX, usize::MAX, SEE_ALL)
+                (p, (usize::MAX, usize::MAX, SEE_ALL))
             }
-            Isolation::Latest | Isolation::Snapshot => mem.committed_at(),
+            Isolation::Latest | Isolation::Snapshot => (p, mem.committed_at()),
         };
         self.moved.set(Some(View {
             isolation,
@@ -1022,6 +1012,54 @@ impl Reader {
         }));
         self.asked.set(isolation);
         self.depth.set(self.depth.get() | MOVED);
+    }
+
+    /// The state a read under `Isolation::Dirty` begins at and where the
+    /// writes made so far end in its live table (`MemTable::written_at`),
+    /// for a handle whose slot is pinned.
+    ///
+    /// A run the writer is leaving has its staged writes cut from it
+    /// before the table that has them is live (`MemTable::leaving`), so a
+    /// position taken in it may be short of them: the state is read again
+    /// until that table is, which is the writer's own few steps to its
+    /// publish, none of which can fail or wait for a reader. The length is
+    /// loaded first, and the writer sets the word before the cut, so a
+    /// length that is short is met with the word set.
+    #[cold]
+    #[inline(never)]
+    fn dirty_at(&self) -> (*mut State, (usize, usize, u64)) {
+        loop {
+            let p = self.shared.state.load(AtomicOrdering::Acquire);
+            // SAFETY: the handle's slot is pinned, from before this load,
+            // so the state is not freed under it.
+            let mem = &unsafe { &*p }.mem;
+            let at = mem.written_at();
+            if !mem.leaving.load(AtomicOrdering::Acquire) {
+                return (p, at);
+            }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::RunLeaving);
+            crate::sync::spin_loop();
+        }
+    }
+
+    /// An operation's start under `Isolation::Dirty`: held to the writes
+    /// made so far for its whole length, so that a page, a cursor's next
+    /// page and a chain looked at twice all read to the one position
+    /// (`MemTable::written_at`).
+    #[cold]
+    #[inline(never)]
+    fn enter_dirty(&self) -> Entered<'_> {
+        self.shared.readers.pin_at(self.own());
+        let (p, (log, len, wm)) = self.dirty_at();
+        self.held.store(p, AtomicOrdering::Relaxed);
+        self.log_bound.set(log);
+        self.len_bound.set(len);
+        self.wm.set(wm);
+        // Through `black_box`, as `enter_moved` answers.
+        Entered {
+            r: std::hint::black_box(self),
+        }
     }
 
     /// An operation begun inside another after the handle's caller moved
@@ -1661,7 +1699,8 @@ impl Reader {
     }
 
     /// Whether a write may land in what this read sees while it reads: a
-    /// handle's under `Isolation::Dirty`, and any of a shared table.
+    /// handle's of a run under `Isolation::Dirty`, whose entries alone are
+    /// bounded, and any of a shared table.
     #[inline]
     pub(super) fn unbounded(&self) -> bool {
         self.mem().shared.is_some() || (self.wm() == SEE_ALL && self.slot.is_some())

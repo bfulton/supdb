@@ -455,7 +455,7 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u8) {
 }
 
 /// A test's: a seal thread counted as waiting at a hold of
-/// `SEAL_HOLD_LANDING` for as long as it is (`Db::seals_at_landing_hold`).
+/// `SEAL_HOLD_LANDING` for as long as it is (`Reader::seals_at_landing_hold`).
 #[cfg(feature = "testing")]
 pub(super) struct AtLandingHold<'a>(pub(super) &'a Shared);
 
@@ -1311,6 +1311,10 @@ pub(super) struct Maint {
     /// the model oracle as "wal sequence gap: a durable record is missing"
     /// on the reopen after a merge. A durability bound may only ever rise.
     pub(super) covered_seq: u64,
+    /// The sequence the last slot written covers up to: what may retire once
+    /// it is durable (`Maint::retire_covered`), where `covered_seq` can
+    /// already stand past it.
+    pub(super) slot_covers: u64,
     /// The sequence of the last manifest written, every publish one past
     /// it; the open reads it from the manifest it took and hands it here
     /// with the manifests it wrote itself counted.

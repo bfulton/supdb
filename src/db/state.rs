@@ -1135,7 +1135,7 @@ pub(super) struct Shared {
     #[cfg(feature = "testing")]
     pub(super) seal_landing_bound: std::sync::Mutex<(Option<std::time::Instant>, bool)>,
     /// A test's: the seal threads waiting at a hold of `SEAL_HOLD_LANDING`
-    /// (`Db::seals_at_landing_hold`).
+    /// (`Reader::seals_at_landing_hold`).
     #[cfg(feature = "testing")]
     pub(super) seals_at_landing: AtomicUsize,
     /// A test's: the slots drains left owed while `SEAL_HOLD_OWED_SLOT`
