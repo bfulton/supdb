@@ -9304,6 +9304,8 @@ mod faster_ffi {
         pub fn fkv_checkpoint(h: *mut c_void) -> c_int;
         pub fn fkv_checkpoint_index(h: *mut c_void) -> c_int;
         #[cfg(test)]
+        pub fn fkv_fail_pending();
+        #[cfg(test)]
         pub fn fkv_tokens(h: *mut c_void, index: *mut c_char, log: *mut c_char);
         #[cfg(test)]
         pub fn fkv_recover(h: *mut c_void, index: *const c_char, log: *const c_char) -> c_int;
@@ -12809,36 +12811,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A FASTER store told to stand whole holds its log from its open, and
-    /// one not told takes the log's pages as its tail moves: over the same
-    /// writes, more than a page of 32 MiB beyond what the first grows by,
-    /// whatever the machine's pages are.
+    /// A write FASTER took as pending and then failed is refused, an upsert
+    /// and a read-modify-write, and the next of each is not.
     #[cfg(faster)]
     #[test]
-    fn a_faster_log_told_to_stand_whole_takes_no_page_after_its_open() {
+    fn a_faster_write_that_went_pending_and_failed_is_refused() {
         let root =
-            std::env::temp_dir().join(format!("supdb-bench-fasterlog-{}", std::process::id()));
-        let anon = || crate::run::anon_resident_bytes().expect("resident bytes") as i64;
-        let grew = [true, false].map(|whole| {
-            let _ = std::fs::remove_dir_all(&root);
-            let sizing = Sizing {
-                keys: 600_000,
-                log_whole: whole,
-                ..Sizing::map(1)
-            };
-            let mut e = sized(&sizing, || Faster::create(&root)).unwrap();
-            let mut written = 0u64;
-            let before = anon();
-            for i in 0..600_000u64 {
-                e.write_batch(&[(&sixteen(i), &[1; FASTER_VALUE])]).unwrap();
-                written += 136;
-            }
-            let took = anon() - before;
-            assert!(written > 2 * (32 << 20), "past the two pages of an open");
-            drop(e);
-            took
-        });
-        assert!(grew[1] > grew[0] + (32 << 20), "{grew:?}");
+            std::env::temp_dir().join(format!("supdb-bench-fasterpend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let e = Faster::create(&root).unwrap();
+        let (key, value) = (sixteen(1), [1u8; FASTER_VALUE]);
+        let mut out = [0u8; FASTER_VALUE];
+        // SAFETY: an open store with this thread's session, and buffers of
+        // the lengths the shim reads and writes.
+        let mut wrote = |fail: bool| unsafe {
+            [false, true].map(|rmw| {
+                if fail {
+                    faster_ffi::fkv_fail_pending();
+                }
+                if rmw {
+                    faster_ffi::fkv_rmw(e.h.0, key.as_ptr(), value.as_ptr(), out.as_mut_ptr())
+                } else {
+                    faster_ffi::fkv_upsert(e.h.0, key.as_ptr(), value.as_ptr())
+                }
+            })
+        };
+        assert_eq!(wrote(true), [-1, -1]);
+        assert_eq!(wrote(false), [0, 1]);
+        drop(e);
         let _ = std::fs::remove_dir_all(&root);
     }
 

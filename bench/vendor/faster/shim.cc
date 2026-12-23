@@ -249,6 +249,27 @@ static inline void tick(store_t* s) {
   }
 }
 
+#ifdef FKV_TESTING
+/// Whether this thread's next write goes pending and then fails, which no
+/// store a test can make in memory does.
+static thread_local bool tl_fail_pending = false;
+#endif
+
+/// How a write ended that FASTER answered `r`: where that is pending, what
+/// its callback leaves in `pending` once it is completed.
+static inline Status ended(store_t* s, Status r, const Status& pending) {
+#ifdef FKV_TESTING
+  if (tl_fail_pending) {
+    tl_fail_pending = false;
+    const_cast<Status&>(pending) = Status::IOError;
+    r = Status::Pending;
+  }
+#endif
+  if (r != Status::Pending) return r;
+  s->CompletePending(true);
+  return pending;
+}
+
 /// FASTER's checkpoint callbacks carry no context, so one checkpoint runs at
 /// a time whatever the stores.
 static std::mutex g_checkpoint;
@@ -300,11 +321,7 @@ int fkv_upsert(void* h, const uint8_t* key, const uint8_t* value) {
     CallbackContext<UpsertContext> context{ ctxt };
     pending = result;
   };
-  Status r = s->Upsert(ctx, cb, ++tl_serial);
-  if (r == Status::Pending) {
-    s->CompletePending(true);
-    r = pending;
-  }
+  Status r = ended(s, s->Upsert(ctx, cb, ++tl_serial), pending);
   tick(s);
   return r == Status::Ok ? 0 : -1;
 }
@@ -350,11 +367,7 @@ int fkv_rmw(void* h, const uint8_t* key, const uint8_t* value, uint8_t* out) {
     CallbackContext<RmwContext> context{ ctxt };
     pending = result;
   };
-  Status r = s->Rmw(ctx, cb, ++tl_serial);
-  if (r == Status::Pending) {
-    s->CompletePending(true);
-    r = pending;
-  }
+  Status r = ended(s, s->Rmw(ctx, cb, ++tl_serial), pending);
   tick(s);
   return r == Status::Ok ? found : -1;
 }
@@ -400,6 +413,11 @@ int fkv_checkpoint(void* h) {
   }
   return checkpointed(s, true, !log_only);
 }
+
+#ifdef FKV_TESTING
+/// This thread's next write goes pending and then fails.
+void fkv_fail_pending() { tl_fail_pending = true; }
+#endif
 
 /// The tokens of the last checkpoint `fkv_checkpoint` took, as text of 37
 /// bytes each, the index's and the log's.

@@ -39,11 +39,15 @@ better packing during sequential inserts."). Every LMDB arm's ordered load
 takes it, and the row's audit says it fired (`appended_per_record`, one),
 counted by LMDB's own answer to each append, which refuses a key not above
 its tree's last before it changes anything; a row whose audit has no such
-count loaded LMDB by plain puts. Every engine's own wait for its background
-work is in one phase, the load's: `load` times the arm's `sync` inside the
-load's window, and that `sync` is where supdb's drain joins the merges its
-seals handed on and where RocksDB waits for the flushes and compactions its
-writes queued; LMDB has no background work to wait for.
+count loaded LMDB by plain puts.
+
+`load` times the arm's `sync` inside its window, and the engines' do not
+wait for the same work there. RocksDB's flushes its memtables and waits for
+the compactions its writes queued. Supdb's waits for its seals: `supdb`
+partitions what it sealed before it answers (`Options::partition_on_flush`),
+and `supdb-ingest` does not, and leaves a merge in flight whose work is after
+the window. LMDB has no background work. Each pass at an offered rate begins
+once an engine has nothing in flight (`Engine::settle`).
 
 RocksDB stores its blocks uncompressed in every arm but
 `rocksdb-tuned-lz4`, the tuned durable arm with
@@ -131,7 +135,13 @@ buffered pair at three million keys agrees: loads 1.10x-1.16x in order and
 GiB at ten million keys small buffers read no cell but the shuffled load,
 1.04x and 1.22x, better in both sittings, and scans worse in one (`--bound
 1073741824 --ops-div 10 --passes load,read,scan --reps 2`, at `11082119`),
-so they are no arm of the bounded roster. Each is the worse somewhere, so
+so they are no arm of the bounded roster. Small buffers also read YCSB's E
+faster at the small rungs: 1.54x and 1.81x zipfian and 4.56x and 1.36x
+scrambled at ten thousand keys, in every round of two sittings, 2.81x and
+split at a hundred thousand zipfian, and at three hundred thousand scrambled
+0.69x in the one sitting run (`bench ab --arms
+rocksdb-tuned,rocksdb-tuned-smallbuffers --size N --passes
+mixes,mixes-scrambled`, at `92e93ad8`). Each is the worse somewhere, so
 the tuned arms keep RocksDB's default, and the arms of small buffers stand
 beside them in every in-core row, where a load is read against both.
 
