@@ -67,7 +67,7 @@ impl Db {
     /// handed back, so that the append beside it keeps nothing for a
     /// return from here: an answer to branch on is a register kept in its
     /// frame, an instruction of every append of the hashed way
-    /// (`scripts/cost-hot.txt`, the `work` probe's bound).
+    /// (`scripts/cost.sh`, the `work` probe).
     #[cold]
     #[inline(never)]
     pub(super) fn append_opening(&mut self, key: &[u8], value: &[u8]) {
@@ -1374,8 +1374,10 @@ impl Db {
         }
         // Above every key the store holds there is nothing to replace, and
         // a put is an append: with no tombstone to log, and into a run of
-        // ordered ingest where one is open or may open.
-        if key > self.max_key.as_slice() && self.opts.direct_puts && self.nothing_at(key) {
+        // ordered ingest where one is open or may open. A put that is not
+        // above is compared once: `max_key` only rises until this returns.
+        let above = key > self.max_key.as_slice();
+        if above && self.opts.direct_puts && self.nothing_at(key) {
             return self.append_pinned(key, value);
         }
         if self.mem().ordered && !self.leave_direct() {
@@ -1391,7 +1393,11 @@ impl Db {
         ) {
             return self.refuse_write(e);
         }
-        if key > self.max_key.as_slice() {
+        debug_assert!(
+            above || key <= self.max_key.as_slice(),
+            "the greatest key fell inside a put"
+        );
+        if above && key > self.max_key.as_slice() {
             self.max_key.clear();
             self.max_key.extend_from_slice(key);
         }
