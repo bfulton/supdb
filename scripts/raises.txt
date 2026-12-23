@@ -523,4 +523,4 @@ tests/data/cost-entries.txt	Db::drop_forms	0	1	a test seam of the writer's forms
 tests/data/cost-entries.txt	Db::forget_forms_unretracted	0	1	a test seam of the writer's forms, which was `Reader`'s while a Db lent its Reader mutably, at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs vault::plain_name code	0	1	the manifest parse holds each name to the door's plain-name test before it is joined to the store's directory, so a slot cannot name a file outside the store
 tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-file store's table of extents holds each name the same way before it is joined to the store's directory
-tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam that holds the builder ahead before it builds a block, read by tests/settle.rs and the lib's race_held: one load a builder, on its own thread, before its first block
+tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam (testing) that keeps a builder ahead waiting with the forms it has built in hand (tests/settle.rs, src/db/tests/race_held.rs), at no key, entry, block or step of an operation

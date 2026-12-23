@@ -632,9 +632,6 @@ impl Reader {
             .name("supdb-ahead".into())
             .spawn(move || {
                 let _live = live.on_thread();
-                if r.shared.plan_hold.load(AtomicOrdering::Relaxed) & AHEAD_HOLD != 0 {
-                    cond_hold_wait(&r.shared.plan_hold, AHEAD_HOLD);
-                }
                 let at = AtCommit {
                     gen,
                     wm,
@@ -670,6 +667,16 @@ impl Reader {
         word == AHEAD_STOP
             || self
                 .build_rest_unless(|| stop.load(std::sync::atomic::Ordering::Relaxed) == AHEAD_STOP)
+    }
+
+    /// The builder's wait under a test's hold (`Db::hold_ahead`).
+    #[cfg(feature = "testing")]
+    pub(super) fn ahead_held(&self, stop: &std::sync::atomic::AtomicU8) {
+        hold_wait(|| {
+            self.shared.ahead_hold.load(AtomicOrdering::Acquire)
+                && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP
+                && !self.shared.life.dead()
+        });
     }
 
     /// PROTOTYPE: the builder told to stop and joined, its forms dropped.
@@ -2116,6 +2123,16 @@ impl Db {
             .store(on, AtomicOrdering::Release);
     }
 
+    /// A test's: while `on`, a builder ahead waits with the first forms it
+    /// has built in hand and none sent, so that the scan that started it
+    /// returns with none of them installed, whichever thread runs first. A
+    /// builder that is stopped or whose store is crashed waits no longer.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_ahead(&self, on: bool) {
+        self.shared.ahead_hold.store(on, AtomicOrdering::Release);
+    }
+
     /// A test's: the store's segment work stopped where it stands until
     /// the answer is dropped. On a thread of its own
     /// (`Options::publish_in_background`), the thread takes this as its
@@ -2332,14 +2349,6 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_merge_plan(&self, on: bool) {
         Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, on);
-    }
-    /// A test's: while `on`, a builder ahead waits before it builds a
-    /// block, so that the scan that starts it returns with nothing of the
-    /// builder's to install, however soon the thread runs.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn hold_ahead(&self, on: bool) {
-        Db::set_hold(&self.shared.plan_hold, AHEAD_HOLD, on);
     }
     /// A test's: whether the segment work waits at `hold_merge_plan`.
     #[cfg(feature = "testing")]
