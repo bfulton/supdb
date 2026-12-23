@@ -32,5 +32,12 @@ for kind in files onefile; do
         rm -rf "$tmp"
     done
 done
+tmp="${TMPDIR:-/tmp}/supdb-v4-runs-$$"
+"$bin" "$tmp" runs
+for d in runs-unread runs-named runs-noted; do
+    rm -rf "${here:?}/$d"
+    mv "$tmp/$d" "$here/$d"
+done
+rm -rf "$tmp"
 git -C "$work" rev-parse HEAD > "$here/COMMIT"
 du -sh "$here"

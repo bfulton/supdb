@@ -147,8 +147,8 @@
 #            resolving to a file of the tree, and to a heading where it
 #            names one (scripts/links.py); and the glossary's and the
 #            design's names held to the source (scripts/named.py); and the
-#            stores of tests/data/v4 read by a second reader written from
-#            docs/layout.md alone (scripts/layout.py). Needs the
+#            checked-in stores in the clear, of every format an open reads,
+#            read by a second reader written from docs/layout.md alone (scripts/layout.py). Needs the
 #            history back to the base (no shallow clone), the pull
 #            requests' refs (git fetch origin
 #            '+refs/pull/*/head:refs/remotes/pull/*') and python3
@@ -826,11 +826,11 @@ for g in $groups; do
       python3 scripts/named.py --red || exit 1
       python3 scripts/named.py || exit 1
       # The second reader, written from docs/layout.md alone, reads every
-      # store of tests/data/v4 to what its expected.txt says, its red input
-      # (a byte of a key section flipped) first (scripts/layout.py).
-      for f in files-clean files-crashed onefile-clean onefile-crashed; do
-        python3 scripts/layout.py --red "tests/data/v4/$f" || exit 1
-        python3 scripts/layout.py "tests/data/v4/$f" || exit 1
+      # checked-in store in the clear to what its expected.txt says, its red
+      # input (a byte of a key section flipped) first (scripts/layout.py).
+      for f in tests/data/v4/*/ tests/data/v0.1.0/*-clear/; do
+        python3 scripts/layout.py --red "$f" || exit 1
+        python3 scripts/layout.py "$f" || exit 1
       done
       # The script the prune workflow runs (.github/workflows/prune.yml)
       # deletes branches, and no change's check runs it: its red input, a

@@ -605,7 +605,7 @@ impl Db {
         Ok(whole)
     }
 
-    /// The name of the empty file that says a piece holds the sequence
+    /// The name of the file that says a piece holds the sequence
     /// numbers `[a, b)` of a run an open took (`Db::open`), and the range
     /// out of such a name.
     pub(super) fn cov_name(a: u64, b: u64) -> String {

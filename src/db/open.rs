@@ -1569,8 +1569,8 @@ impl Db {
         // replay below cuts as it cuts a loose file's.
         //
         // A run taken is in a piece from here on, and its numbers are a
-        // gap in the log for as long as the manifest covers less: an
-        // empty file named by the range (`cov_name`) says the gap is held,
+        // gap in the log for as long as the manifest covers less: a
+        // file named by the range (`cov_name`) says the gap is held,
         // made before the temp name goes and removed once the manifest
         // covers it.
         // The page headers held to where the history ends before anything

@@ -20,6 +20,14 @@
 //!
 //! Clean: the child commits the same batches and `ACKS` batches of
 //! ordered ingest, then closes the store.
+//!
+//! `gen.rs <out> runs` makes three small stores of files, `runs-unread`,
+//! `runs-named` and `runs-noted`, of one history: a run of ordered ingest,
+//! then log frames that delete a key of the run and add to another. In
+//! the first a crash found the run under its temporary name alone. In the
+//! second a crash cut the open that took the run after the slot named its
+//! segment and before the `cov-` file said so. The third has the `cov-`
+//! file. One `expected.txt` is all three's.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -329,9 +337,103 @@ fn segments(dir: &Path, out: &Path) {
     }
 }
 
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap() {
+        let f = f.unwrap();
+        std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+    }
+}
+
+fn names(dir: &Path, prefix: &str) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(prefix))
+        .collect()
+}
+
+/// The three states a run of ordered ingest is met in with log frames
+/// after it.
+fn runs(out: &Path) {
+    let key = |i: usize| format!("k{i:03}").into_bytes();
+    let opts = || Options {
+        zpages: ZPages::Off,
+        seal_bytes: 1 << 20,
+        ..Options::default()
+    };
+    let unread = out.join("runs-unread/store");
+    std::fs::create_dir_all(&unread).unwrap();
+    let mut m = Model::default();
+    let mut db = Db::create(&unread, opts()).unwrap();
+    for i in [3usize, 1, 2, 0] {
+        m.apply(&mut db, Op::Append(key(i), val("base", i)));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Nothing the writer hands over lands from here on. The seal leaves
+    // the live table empty, which a run needs to begin.
+    m.apply(&mut db, Op::Append(key(0), val("before", 0)));
+    db.commit().unwrap();
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    for b in 0..3 {
+        for j in 0..2 {
+            let i = 10 + 2 * b + j;
+            m.apply(&mut db, Op::Append(key(i), val("run", i)));
+        }
+        db.commit().unwrap();
+    }
+    m.apply(&mut db, Op::Delete(key(10)));
+    m.apply(&mut db, Op::Append(key(11), val("after", 11)));
+    m.apply(&mut db, Op::Append(key(0), val("after", 0)));
+    db.commit().unwrap();
+    db.crash();
+    let tmp: Vec<String> = names(&unread, "direct-")
+        .into_iter()
+        .filter(|n| std::fs::metadata(unread.join(n)).unwrap().len() > 0)
+        .collect();
+    assert_eq!(tmp.len(), 1, "one run: {tmp:?}");
+
+    let noted = out.join("runs-noted/store");
+    copy(&unread, &noted);
+    let before = [names(&noted, "seg-"), names(&noted, "pcs-")].concat();
+    let db = Db::open(&noted, opts()).unwrap();
+    db.crash();
+    let cov = names(&noted, "cov-");
+    assert_eq!(cov.len(), 1, "the run's range: {cov:?}");
+
+    let named = out.join("runs-named/store");
+    copy(&noted, &named);
+    std::fs::remove_file(named.join(&cov[0])).unwrap();
+    let made: Vec<String> = [names(&named, "seg-"), names(&named, "pcs-")]
+        .concat()
+        .into_iter()
+        .filter(|n| !before.contains(n))
+        .collect();
+    assert_eq!(made.len(), 1, "the run's segment: {made:?}");
+    std::fs::copy(named.join(&made[0]), named.join(&tmp[0])).unwrap();
+
+    for d in ["runs-unread", "runs-named", "runs-noted"] {
+        let mut f = std::fs::File::create(out.join(d).join("expected.txt")).unwrap();
+        writeln!(f, "# key <hex> then its values in order").unwrap();
+        writeln!(f, "cipher 0").unwrap();
+        for (k, vs) in &m.0 {
+            let vs: Vec<String> = vs.iter().map(|v| hex(v)).collect();
+            writeln!(f, "key {} {}", hex(k), vs.join(" ")).unwrap();
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = PathBuf::from(&args[1]);
+    if args[2] == "runs" {
+        let _ = std::fs::remove_dir_all(&out);
+        runs(&out);
+        return;
+    }
     let one_file = match args[2].as_str() {
         "files" => false,
         "onefile" => true,

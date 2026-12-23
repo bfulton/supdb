@@ -201,9 +201,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **run note.** 32 bytes in a run's superblock page, written twice, that say
   the sequence the run starts at, its seed, and whether everything before it
   was synced as it began (`run_note`).
-- **coverage file.** An empty file, `cov-<a>-<b>`, that says a piece an open
-  made from a run holds the sequences from `a` to below `b`
-  (`Db::cov_name`).
+- **coverage file.** A file, `cov-<a>-<b>`, that says a piece an open made
+  from a run holds the sequences from `a` to below `b`. It holds the run's
+  first key (`Db::cov_name`, `Db::write_cov`).
 - **greatest key.** The largest key the store has been written, deletes
   included. A key must be above it to join a run (`Db::max_key`).
 - **replay.** Log recovery: at open, applying every batch no manifest covers
@@ -435,7 +435,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **fixture.** A store checked in under `tests/data` to be read by each
   release (`tests/data/v0.1.0`, `tests/data/v4`).
 - **second reader.** A reader of a store written from `docs/layout.md`
-  alone, which reads the fixtures (`scripts/layout.py`).
+  alone, which reads the fixtures in the clear (`scripts/layout.py`).
 
 ## The suite
 

@@ -656,7 +656,7 @@ reader would refuse it anyway or skip what is new.
 
 - **The gate**, `sh scripts/check.sh`, runs every test, then again with a
   form file serving the store and again with the store in one file, and
-  reads the checked-in stores of every format with a second reader written
+  reads every checked-in store in the clear with a second reader written
   from [the file layout](layout.md) alone.
 - **The suite**, under `bench/`, measures the engine against
   [LMDB](https://github.com/LMDB/lmdb),
