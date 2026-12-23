@@ -439,6 +439,7 @@ Db::put_if	-	a write on condition: a point read, which the read probes count thr
 Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, which work counts
 Blob::key_row_crc	-	the row an ordered index is bound to, read at a segment's open and a merge input's, once a segment, at no key or step of an operation
 Reader::merge_cap_cuts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::writer_turns	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::set_merge_cut_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Blob::check_as_read	-	an opened segment's source made the checked one in place (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 Blob::open_checked_as_read	-	an open of a segment checked at a read's first touch (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation

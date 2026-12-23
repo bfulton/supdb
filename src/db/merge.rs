@@ -1333,9 +1333,7 @@ impl<R: MergeRest> Emitter<'_, R> {
         // helper syncs behind those writes until the finish stops it.
         let flushes = w.helper_flushes();
         self.helpers += u64::from(w.helper_started());
-        self.ids
-            .writer_held
-            .fetch_max(w.held_most() as u64, AtomicOrdering::Relaxed);
+        w.count_held_in(self.ids);
         let p = &self.pieces[self.pi];
         let id = p.id.ok_or_else(|| err("merge piece not opened"))?;
         let tmp = merge_output_tmp(self.dir, id);

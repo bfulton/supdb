@@ -74,7 +74,7 @@ fn written(path: &Path, o: &SegmentOptions, rows: &Rows, bounded: bool, lz4: boo
         }
         was = w.0.mode;
     }
-    let held = w.held_most();
+    let held = w.0.held_most;
     w.finish().unwrap();
     (held, turns)
 }
@@ -292,7 +292,7 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
             turned += u64::from(was.is_some() && was != w.0.mode);
             was = w.0.mode;
         }
-        let held = w.held_most();
+        let held = w.0.held_most;
         w.finish().unwrap();
         let (blocks, recs) = parts(&path);
         assert!(

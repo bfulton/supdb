@@ -454,7 +454,7 @@ A segment (`seg-`, `par-` and `pcs-` files, and a finished run) is one file:
 | Block table | `blk_off` | `16 + 96·nblocks` |
 | End of file | superblock field 12 | |
 
-Every segment a store writes has this order. `m` is 0, and `key_off` 4096, in a run and in a segment whose blocks never outweighed its records by more than sixteen blocks' bytes as it was written: this order is called *records first*. No field names `m`: a reader takes each region from its offset. Section 6.13 gives the other shapes a reader accepts.
+Every segment a store writes has this order. `m` is 0, and `key_off` 4096, in a run and in a segment whose blocks, as it was written, never came to more than both its records and sixteen times the block size: this order is called *records first*. No field names `m`: a reader takes each region from its offset. Section 6.13 gives the other shapes a reader accepts.
 
 ### 6.1 Superblock page
 

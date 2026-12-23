@@ -1864,15 +1864,21 @@ pub struct SegmentWriter {
     pub(super) pending_blocks: Vec<Vec<u8>>,
     pub(super) pending_len: usize,
     /// Records-held mode: the records so far, as the section will have
-    /// them.
+    /// them, counted in `pos` ahead of their being written.
     pub(super) held_recs: blocks::BigVec<u8>,
+    /// Whether a record encoded is kept here and not written: in
+    /// `batch_buf` for a marking writer, in `held_recs` in the
+    /// records-held layout.
+    pub(super) staged: bool,
     /// The stored bytes of every block, held and written.
     pub(super) blocks_len: usize,
     /// Whether the writer changes which of the two it holds as their
     /// bytes come (`HELD_BLOCKS`): a seal's and a merge's.
     pub(super) bounded: bool,
-    /// The most bytes held at once, of blocks and records together.
+    /// The most bytes held at once, of blocks and records together, and
+    /// the times the writer went from holding the one to the other.
     pub(super) held_most: usize,
+    pub(super) turns: u64,
     /// Where the last record's value bytes land in the file, and their
     /// length, for a one-value inline record in the records-first layout.
     pub(super) last_value: (u64, u32),
@@ -2154,9 +2160,11 @@ impl SegmentWriter {
             pending_blocks: Vec::new(),
             pending_len: 0,
             held_recs: blocks::BigVec::new(blocks::Site::WriterRecs, opts.maps()),
+            staged: false,
             blocks_len: 0,
             bounded: false,
             held_most: 0,
+            turns: 0,
         }
     }
 
@@ -2901,6 +2909,7 @@ impl SegmentWriter {
         w.mark_start = w.recs_len;
         w.mark_synced = w.recs_len as u32;
         w.marks = true;
+        w.staged = true;
         w.deferred = Some(run.len());
         w.last_key = run.key(run.len() - 1).to_vec();
         w.payload = run.payload;
@@ -2919,6 +2928,7 @@ impl SegmentWriter {
     pub fn set_marks(&mut self, on: bool) {
         self.late |= self.mode.is_some() && on != self.marks;
         self.marks = on;
+        self.staged = on;
         // A marking writer hashes every record for its markers and folds
         // the row's pieces out of the same pass, so the helper only syncs;
         // where the row is left to the close, the helper hashes as before.
@@ -3181,14 +3191,16 @@ impl SegmentWriter {
         let recs = (self.pos - from) as usize;
         debug_assert_eq!(recs, self.recs_len, "the section is its records so far");
         let (tail, ended) = self.out.take_back(self.section_at)?;
-        self.pos = self.section_at;
         self.mode = Some(Layout::RecordsHeld);
+        self.staged = true;
+        self.turns += 1;
         self.held_recs.reserve(recs);
         let mut part = Vec::new();
         let mut held = std::mem::take(&mut self.pending_blocks)
             .into_iter()
             .peekable();
         let mut at = self.blocks.len() - held.len();
+        let mut to = self.section_at;
         let mut read = from;
         loop {
             if read < ended {
@@ -3199,11 +3211,11 @@ impl SegmentWriter {
             }
             self.count_held(tail.len());
             let whole = read >= ended;
-            while let Some(b) = held.next_if(|b| whole || self.pos + b.len() as u64 <= read) {
-                self.blocks[at].off = self.pos;
+            while let Some(b) = held.next_if(|b| whole || to + b.len() as u64 <= read) {
+                self.blocks[at].off = to;
                 at += 1;
                 self.out.write_all(&b)?;
-                self.pos += b.len() as u64;
+                to += b.len() as u64;
                 self.pending_len -= b.len();
             }
             if whole {
@@ -3215,6 +3227,7 @@ impl SegmentWriter {
         let tail_at = ended.max(self.section_at);
         self.held_recs
             .extend_from_slice(&tail[from.saturating_sub(tail_at) as usize..]);
+        self.pos = to + self.held_recs.len() as u64;
         debug_assert_eq!(self.held_recs.len(), self.recs_len);
         debug_assert_eq!(self.pending_len, 0);
         Ok(())
@@ -3225,49 +3238,34 @@ impl SegmentWriter {
     #[cold]
     #[inline(never)]
     fn stream_records(&mut self) -> Result<()> {
-        self.pad_to(8)?;
-        self.start_records()?;
         let recs = std::mem::replace(
             &mut self.held_recs,
             blocks::BigVec::new(blocks::Site::WriterRecs, self.buffers_mapped),
         );
+        self.pos -= recs.len() as u64;
+        self.pad_to(8)?;
+        self.start_records()?;
         self.out.write_all(&recs)?;
         self.pos += recs.len() as u64;
         self.mode = Some(Layout::RecordsFirst);
+        self.staged = false;
         Ok(())
     }
 
-    /// `end_with`'s last step in the records-held layout: the record of the
-    /// key at `start`, encoded as the records-first layout encodes it, and
-    /// the records streamed once they outweigh the blocks.
+    /// The record just encoded into `rec_buf`, held; or, once those held
+    /// outweigh the blocks, streamed behind them.
     #[inline(never)]
-    fn put_held(&mut self, start: usize, len: usize, exts: &[Ext], inline: bool) -> Result<()> {
-        let key = &self.key_arena[start..start + len];
-        let tail: &[u8] = if inline { &self.run } else { &[] };
-        self.rec_buf.clear();
-        let (wrote, _) = flatindex::stream_record_tail_at(
-            &mut self.rec_buf,
-            key,
-            exts,
-            tail,
-            self.compact_records,
-        )
-        .ok_or_else(|| misuse("segment writer: record exceeds the flat index's limits"))?;
-        self.held_recs.extend_from_slice(&self.rec_buf);
-        self.last_value = (0, 0);
-        self.rec_offs.push(self.recs_len as u32);
-        self.recs_len += wrote;
-        self.hashes.push(self.seed.hash(key));
-        if self.recs_len > flatindex::MAX_RECS {
-            return Err(misuse(RECS_REFUSED));
-        }
-        self.count_held(0);
+    fn hold_record(&mut self) -> Result<()> {
         if self.held_recs.len() > self.blocks_len.max(self.held_least()) {
+            self.turns += 1;
             if let Err(e) = self.stream_records() {
                 self.out.fault |= RUN_ATTN_SHORT;
                 return Err(e);
             }
+            return self.out.write_all(&self.rec_buf);
         }
+        self.held_recs.extend_from_slice(&self.rec_buf);
+        self.count_held(0);
         Ok(())
     }
 
@@ -3379,7 +3377,7 @@ impl SegmentWriter {
             )));
         }
         let count = records as u32 | flag | if tombstone { Ext::TOMBSTONE } else { 0 };
-        let mut layout = self.layout()?;
+        let layout = self.layout()?;
         let inline = inlines(self.inline_max, n);
         let ext = if inline {
             // Into the record: a read of this key never touches a block.
@@ -3410,12 +3408,12 @@ impl SegmentWriter {
             if self.builder.len() >= self.block_size {
                 self.flush_block()?;
             }
-            // A block may have changed what is held.
-            layout = self.layout()?;
             ext
         };
+        // Either of the two that keep the records' form, which a block just
+        // flushed may have changed: `staged` says where the record goes.
         match layout {
-            Layout::RecordsFirst => {
+            Layout::RecordsFirst | Layout::RecordsHeld => {
                 let key = &self.key_arena[start..start + len];
                 let tail: &[u8] = if inline { &self.run } else { &[] };
                 self.rec_buf.clear();
@@ -3427,15 +3425,20 @@ impl SegmentWriter {
                     self.compact_records,
                 )
                 .ok_or_else(|| misuse("segment writer: record exceeds the flat index's limits"))?;
-                if self.marks {
+                let key = if !self.staged {
+                    self.out.write_all(&self.rec_buf)?;
+                    key
+                } else if self.marks {
                     // Held to the marker, where the batch is hashed and
                     // written as one: a CRC call and a write a record, over
                     // records of a hundred and thirty bytes, were a tenth
                     // of the writer's time over an ordered load.
                     self.batch_buf.extend_from_slice(&self.rec_buf);
+                    key
                 } else {
-                    self.out.write_all(&self.rec_buf)?;
-                }
+                    self.hold_record()?;
+                    &self.key_arena[start..start + len]
+                };
                 // The value is the last `value_len` bytes of the tail in
                 // either record form, a one-value run being the value
                 // itself or a length and the value; the record is padded
@@ -3473,7 +3476,6 @@ impl SegmentWriter {
                 // layout as they reach the records-first one.
                 self.recs_len += flatindex::record_len_tail(len, 1, if inline { n } else { 0 });
             }
-            Layout::RecordsHeld => self.put_held(start, len, &[ext], inline)?,
         }
         self.spans.push((start, len));
         Ok(())
@@ -3511,7 +3513,7 @@ impl SegmentWriter {
             (len * self.lens.len() + self.raw.len() + if tombstone { len + 16 } else { 0 }) as u64;
         let raw = std::mem::take(&mut self.raw);
         let lens = std::mem::take(&mut self.lens);
-        self.layout()?;
+        let layout = self.layout()?;
         let uvarint = |l: u32| (64 - (u64::from(l) | 1).leading_zeros() as usize).div_ceil(7);
         let tomb = if tombstone { Ext::TOMBSTONE } else { 0 };
         let mut exts = Vec::new();
@@ -3578,9 +3580,8 @@ impl SegmentWriter {
         self.lens = lens;
         self.lens.clear();
         self.run.clear();
-        // Asked after its blocks, which may have changed what is held.
-        match self.layout()? {
-            Layout::RecordsFirst => {
+        match layout {
+            Layout::RecordsFirst | Layout::RecordsHeld => {
                 let key = &self.key_arena[start..start + len];
                 // The full form, the one a record of several extents takes,
                 // and the bytes `stream_record_tail_at` writes for it.
@@ -3595,11 +3596,16 @@ impl SegmentWriter {
                 let wrote = rec.len();
                 self.rec_buf.clear();
                 self.rec_buf.extend_from_slice(&rec);
-                if self.marks {
-                    self.batch_buf.extend_from_slice(&self.rec_buf);
-                } else {
+                let key = if !self.staged {
                     self.out.write_all(&self.rec_buf)?;
-                }
+                    key
+                } else if self.marks {
+                    self.batch_buf.extend_from_slice(&self.rec_buf);
+                    key
+                } else {
+                    self.hold_record()?;
+                    &self.key_arena[start..start + len]
+                };
                 self.last_value = (0, 0);
                 self.pos += wrote as u64;
                 self.rec_offs.push(self.recs_len as u32);
@@ -3613,14 +3619,6 @@ impl SegmentWriter {
                 self.tail_spans.push((0, 0));
                 self.recs_len += flatindex::record_len_tail(len, exts.len(), 0);
                 self.exts.push(Extents::Many(exts));
-            }
-            Layout::RecordsHeld => {
-                if exts.len() >= usize::from(flatindex::COMPACT) {
-                    return Err(misuse(
-                        "segment writer: record exceeds the flat index's limits",
-                    ));
-                }
-                self.put_held(start, len, &exts, false)?;
             }
         }
         self.spans.push((start, len));
@@ -3818,7 +3816,8 @@ impl SegmentWriter {
         };
         let crc = if self.checksums { crc32(&bytes) } else { 0 };
         self.blocks.push(BlockLoc {
-            off: self.pos,
+            // The held records, which `pos` counts, lie behind it.
+            off: self.pos - self.held_recs.len() as u64,
             stored: len,
             uncompressed,
             cap: len,
@@ -4136,7 +4135,9 @@ impl SegmentWriter {
         // no other: a write that failed part way through a record or a block
         // leaves the two apart, and every offset past it wrong.
         if self.out.fault & RUN_ATTN_SHORT != 0
-            || self.out.pos() + (self.out.buf.len() + self.batch_buf.len()) as u64 != self.pos
+            || self.out.pos()
+                + (self.out.buf.len() + self.batch_buf.len() + self.held_recs.len()) as u64
+                != self.pos
         {
             return Err(cut_short());
         }
@@ -5195,9 +5196,16 @@ impl PieceWriter {
         self.0.recs_full(klen)
     }
 
-    /// `SegmentWriter::held_most`.
-    pub(super) fn held_most(&self) -> usize {
-        self.0.held_most
+    /// What the writer held at the most and its turns, into the store's
+    /// (`Shared::writer_held`, `writer_turns`): once an output, ahead of its
+    /// finish.
+    pub(super) fn count_held_in(&self, shared: &Shared) {
+        shared
+            .writer_held
+            .fetch_max(self.0.held_most as u64, AtomicOrdering::Relaxed);
+        shared
+            .writer_turns
+            .fetch_add(self.0.turns, AtomicOrdering::Relaxed);
     }
 
     /// `SegmentWriter::last_key`.

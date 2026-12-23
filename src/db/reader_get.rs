@@ -406,6 +406,15 @@ impl Reader {
         self.shared.merge_cap_cuts.load(AtomicOrdering::Relaxed)
     }
 
+    /// The times the writers of seals and merges went from holding their
+    /// blocks to holding their records, or back, over the store's life
+    /// (`SegmentWriter::hold_records`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn writer_turns(&self) -> u64 {
+        self.shared.writer_turns.load(AtomicOrdering::Relaxed)
+    }
+
     /// A test's: each merge started from here on ends its outputs ahead
     /// of a key once their records pass `at` bytes, short of the key
     /// section's limit, which it leaves alone (`Emitter::cut`; the table's
