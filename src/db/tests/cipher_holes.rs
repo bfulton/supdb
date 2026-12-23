@@ -611,6 +611,7 @@ fn a_file_begun_after_a_covered_record_a_cut_took_ends_the_log() {
                 id == 4,
                 walk.place(),
                 &mut link,
+                &Default::default(),
                 |_, _, _, _| applied += 1,
                 |next, _| Ok(next),
             )
@@ -946,6 +947,7 @@ fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
             gone.is_some(),
             None,
             &mut link,
+            &Default::default(),
             |_, _, _, _| applied += 1,
             |next, _| Ok(next),
         );
@@ -1191,6 +1193,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             false,
             place,
             link,
+            &Default::default(),
             |_, _, _, _| applied += 1,
             |next, _| Ok(next),
         );
@@ -1214,6 +1217,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         false,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| applied += 1,
         |next, _| Ok(next),
     )
@@ -1255,6 +1259,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             false,
             None,
             &mut link,
+            &Default::default(),
             |_, _, _, _| applied += 1,
             |next, _| Ok(next),
         )
@@ -1281,6 +1286,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         false,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| panic!("no record is there"),
         |next, _| Ok(next),
     )
@@ -1323,6 +1329,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         false,
         of.place(),
         &mut link,
+        &Default::default(),
         |_, _, _, _| (),
         |next, _| Ok(next),
     )
@@ -1349,6 +1356,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         false,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| (),
         |next, _| Ok(next),
     );
@@ -1404,6 +1412,7 @@ fn a_sealed_log_with_no_record_walked_first_hands_on_its_own_link() {
         None,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| applied += 1,
         |next, _| Ok(next),
     )
@@ -1423,4 +1432,31 @@ fn a_sealed_log_with_no_record_walked_first_hands_on_its_own_link() {
 #[test]
 fn a_failed_commit_of_a_logged_run_gives_up_no_block_of_its_batch() {
     streaming_writes::a_failed_commit_gives_up_no_block(opts(), true);
+}
+
+/// The logs of a store under a cipher that hold more than a table replay
+/// into several, and each open after a crash behind them finds the log: the
+/// slot that covers a table the replay filled says a place in a file that
+/// stands, which the seal of that table does not retire.
+#[test]
+fn a_log_replayed_into_several_tables_is_found_from_each_ones_slot() {
+    for (first, n, top, filled, live) in [
+        (1, 7, 5, 2, 1),
+        (2, 6, 6, 1, 2),
+        (2, 6, 5, 2, 1),
+        (1, 7, 3, 6, 1),
+    ] {
+        let of = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(9)),
+            ..Options::default()
+        };
+        table_ends::replayed_into_several(of, "-sealed", (first, n, top), filled, live, |db| {
+            db.put(b"a", b"covered");
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            let v = vault::under(&db.dir).unwrap();
+            assert!(v.place_for(u64::MAX).is_some(), "premise: a place is said");
+        });
+    }
 }

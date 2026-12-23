@@ -2502,6 +2502,40 @@ impl Wal {
         }
     }
 
+    /// Under a cipher, the log's place where a table an open's replay filled
+    /// ends, at `seq`, a record of the log file `id`: the file's head, which
+    /// every record ahead of holds a sequence below. The slot that covers the
+    /// table and no more says it, and leaves the file standing, whose records
+    /// end past it; the place the open began from may be in a file the slot
+    /// retires. None for a file of v0.1.0's form, which is read whole and past
+    /// a hole only under a slot that says no place (`Wal::replay_view`).
+    #[cfg(feature = "cipher")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_head(dir: &Path, id: u64, seq: u64) -> Result<()> {
+        let Some(v) = vault::under(dir) else {
+            return Ok(());
+        };
+        let mut head = Vec::new();
+        vault::open(Db::wal_path(dir, id))?
+            .take(WAL_SEALED_LEN as u64)
+            .read_to_end(&mut head)?;
+        if let Sealed::Open(enc, _) = Wal::sealed(&v, id, &head)? {
+            if let Some(link) = enc.link() {
+                let place = vault::Place {
+                    id,
+                    own: Some(link),
+                    at: wal_sealed_len(&enc) as u64,
+                    tag: link,
+                    exact: false,
+                    synced: false,
+                };
+                v.note_place(seq, place);
+            }
+        }
+        Ok(())
+    }
+
     /// The file synced, its held batches written first by the caller
     /// (`Db::sync_wal`, which spills them and answers a failed write apart
     /// from a failed sync): a sync acknowledges every commit before it,
@@ -2772,6 +2806,11 @@ impl Wal {
     /// would sit in front of the next batch's commit frame and be adopted by
     /// it on the following replay.
     ///
+    /// `batch_bytes` holds, as a batch's records are handed over, the bytes
+    /// its frames take in the file, which are more than its keys and values:
+    /// what the open asks of its table before the batch's first record goes
+    /// in (`MemTable::takes`).
+    ///
     /// `first` says whether this file heads the chain the open replays.
     /// The third answer is whether the log ended at this file's start: a
     /// gap between the file before and this one's first record to apply,
@@ -2824,6 +2863,7 @@ impl Wal {
         place: Option<vault::Place>,
         named: Option<&mut u64>,
         link: &mut Option<After>,
+        batch_bytes: &std::cell::Cell<usize>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -2851,7 +2891,19 @@ impl Wal {
         #[cfg(unix)]
         let _ = mapped.advise(memmap2::Advice::Sequential);
         let buf: &[u8] = &mapped;
-        let walked = Wal::replay_view(path, buf, id, from, floor, first, place, link, apply, fill)?;
+        let walked = Wal::replay_view(
+            path,
+            buf,
+            id,
+            from,
+            floor,
+            first,
+            place,
+            link,
+            batch_bytes,
+            apply,
+            fill,
+        )?;
         // What the file's page headers name, for the caller that holds
         // them to where the history ends: read through this view and
         // behind the walk, which has been over every page the log's
@@ -2875,6 +2927,7 @@ impl Wal {
         first: bool,
         place: Option<vault::Place>,
         link: &mut Option<After>,
+        batch_bytes: &std::cell::Cell<usize>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -2898,7 +2951,17 @@ impl Wal {
             if !paged && buf.len() >= WAL_MAGIC.len() && wal_kind(buf).is_some() {
                 return Err(wal_kind_unread(id, buf));
             }
-            return Wal::replay_frames(buf, paged, id, from, floor, first, apply, fill);
+            return Wal::replay_frames(
+                buf,
+                paged,
+                id,
+                from,
+                floor,
+                first,
+                batch_bytes,
+                apply,
+                fill,
+            );
         };
         #[cfg(not(feature = "cipher"))]
         {
@@ -3060,8 +3123,17 @@ impl Wal {
                     Err(e) => return Err(e),
                 }
             }
-            let (next, valid, ended) =
-                Wal::replay_frames(&frames, false, id, from, floor, first, apply, fill)?;
+            let (next, valid, ended) = Wal::replay_frames(
+                &frames,
+                false,
+                id,
+                from,
+                floor,
+                first,
+                batch_bytes,
+                apply,
+                fill,
+            )?;
             // The file's link held to the history it is walked after, where
             // the walk goes on past it: a file of another history of the store
             // -- put back from a copy taken before a cut, or written after one
@@ -3368,6 +3440,7 @@ impl Wal {
         from: u64,
         floor: u64,
         first: bool,
+        batch_bytes: &std::cell::Cell<usize>,
         mut apply: impl FnMut(u8, u64, &[u8], &[u8]),
         mut fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -3541,6 +3614,7 @@ impl Wal {
                         }
                         next_seq = seq + 1;
                     }
+                    batch_bytes.set(p - batch_start);
                     for &(k, s, g, ks, ke, ve) in &batch {
                         if s >= from {
                             let src: &[u8] = if g { &spill } else { buf };

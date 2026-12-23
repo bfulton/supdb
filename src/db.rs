@@ -582,6 +582,9 @@ mod shared_table;
 mod put_index;
 
 #[cfg(test)]
+#[path = "db/tests/dirty.rs"]
+mod dirty;
+#[cfg(test)]
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;
 

@@ -33,10 +33,16 @@ impl Reader {
         // The store's size over `4 * l0_trigger`, through the divisor the
         // open made of the two (`Shared::seal_div`).
         let grown = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / self.shared.seal_div;
-        let base = self
-            .opts
-            .seal_bytes
-            .max(usize::try_from(grown).unwrap_or(usize::MAX));
+        // Held to what a table's records are held to, as the option is at
+        // the open (`hold_seal_under_recs`): a table past it is full at the
+        // next look at its records whatever this says, and the look comes
+        // once in a log block's writes, which of large values are more than
+        // the value arena addresses.
+        let base = self.opts.seal_bytes.max(
+            usize::try_from(grown)
+                .unwrap_or(usize::MAX)
+                .min(recs_bound(&self.opts)),
+        );
         // What a bound gives the tables is not a threshold of this: a
         // table is sealed once its blocks reach the room the platform read
         // as it was made (`Options::room_top`, `Db::room_floor`).
@@ -3681,14 +3687,19 @@ impl Reader {
     }
 
     /// Where a scan of several walks begins to read, for a handle under
-    /// `Isolation::Dirty`, whose reads no commit bounds: the live table's log,
-    /// entries and values as they stand. Nothing for any other handle, whose
-    /// bounds are its operation's, nor for the writer's own, beside whose
-    /// reads nothing writes.
+    /// `Isolation::Dirty` over a shared table, whose operation bounds nothing
+    /// (`MemTable::written_at`): the table's log, entries and values as they
+    /// stand. Nothing for any other handle, whose bounds are its
+    /// operation's, nor for the writer's own, beside whose reads nothing
+    /// writes.
     #[inline(always)]
     pub(super) fn since(&self) -> Option<Begun> {
-        (self.isolation.get() == Isolation::Dirty && self.slot.is_some())
-            .then(|| self.mem().written_at())
+        if self.isolation.get() != Isolation::Dirty || self.slot.is_none() {
+            return None;
+        }
+        let mem = self.mem();
+        let shared = mem.shared.is_some();
+        shared.then(|| (mem.log_end(usize::MAX), mem.len_written(), SEE_ALL))
     }
 
     /// Whether the live table was written to after `since`.
@@ -3697,14 +3708,15 @@ impl Reader {
         self.mem().log_end(usize::MAX) != since.0
     }
 
-    /// A walk of a scan under `Isolation::Dirty` whose store was written to
-    /// after the scan began, in its callback or on the writer's thread:
+    /// A walk of a scan under `Isolation::Dirty` whose shared table was
+    /// written to after the scan began, in its callback or on another thread:
     /// bounded where it began, so that every walk after the one a write is
     /// made in reads the state the scan began in. That walk itself is bounded
-    /// by nothing, as the reads of a handle under `Isolation::Dirty` are, and
-    /// may hand over what was written during it. The handle's snapshot and tables may hold what was written, so
-    /// it is walked as a scan inside a scan is (`scan_nested`), and what the
-    /// callback reads through the handle it reads unbounded, as elsewhere.
+    /// by nothing, as every read of a shared table is, and may hand over what
+    /// was written during it. The handle's snapshot and tables may hold what
+    /// was written, so it is walked as a scan inside a scan is
+    /// (`scan_nested`), and what the callback reads through the handle it
+    /// reads unbounded, as elsewhere.
     #[cold]
     #[inline(never)]
     pub(super) fn scan_since(
