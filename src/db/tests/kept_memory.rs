@@ -9,6 +9,30 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// `opts` with a clock that stands, for a test that sets the gate by hand:
+/// past the controller's first step (`first_step`) no other comes, which
+/// would set the gate again.
+pub(super) fn clock_stands(opts: Options) -> Options {
+    let inject = std::sync::Arc::new(zfile::ZInject::new());
+    inject.advance(std::time::Duration::from_secs(1));
+    Options {
+        zpages_inject: Some(inject),
+        ..opts
+    }
+}
+
+/// Wait out the first step of a store made under `clock_stands`, and what
+/// it handed out.
+pub(super) fn first_step(db: &mut Db) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while db.shared.z.sel_steps.load(AtomicOrdering::Acquire) == 0 {
+        assert!(std::time::Instant::now() < end, "premise: a first step");
+        db.settle().unwrap();
+        std::thread::yield_now();
+    }
+    db.settle().unwrap();
+}
+
 fn values(r: &Reader, key: &[u8]) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
     r.read_all(key, |v| got.push(v.to_vec())).unwrap();
@@ -85,7 +109,11 @@ fn the_unsealed_keys_cuts_are_one_a_key_however_many_partitions() {
 #[test]
 fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
     let dir = scratch("kept-lists");
-    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let opts = Options {
+        memory_budget: Some(256 << 20),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
     let key = |i: usize| format!("k{i:06}").into_bytes();
     let walk = |r: &Reader| {
         let mut n = 0;
@@ -344,7 +372,7 @@ fn a_spare_is_cut_past_twice_the_seals_size_and_not_before() {
 #[test]
 fn a_kept_list_keeps_no_end_from_the_census() {
     let dir = scratch("kept-census");
-    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let mut db = Db::create(&dir, clock_stands(Options::default())).unwrap();
     for i in 0..2_000u32 {
         db.put(format!("k{i:08}").as_bytes(), b"v");
     }
@@ -360,6 +388,9 @@ fn a_kept_list_keeps_no_end_from_the_census() {
 /// counted by the census: what each end leaves the next to compare with,
 /// which is no state where `looks` says that every end has more to look at.
 pub(super) fn ends_beside_a_list(db: &mut Db, sealed: &[u8], looks: bool) {
+    first_step(db);
+    let steps = db.shared.z.sel_steps.load(AtomicOrdering::Acquire);
+    assert_eq!(steps, 1, "premise: the clock stands");
     db.put(b"unsealed", b"v");
     db.commit().unwrap();
     let rd = db.reader().unwrap();
