@@ -689,6 +689,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn holders_of(&self, key: &[u8]) -> [bool; 3] {
+        self.await_landing();
         let _e = self.entered();
         let unsealed = self.mem().slot_of(key, usize::MAX).is_some()
             || self
@@ -712,6 +713,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn debug_key(&self, key: &[u8]) -> String {
+        self.await_landing();
         use std::fmt::Write as _;
         let _e = self.entered();
         let mut out = String::new();
@@ -1012,6 +1014,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_mapped_share(&self) -> Option<(f64, f64)> {
+        self.await_landing();
         let _e = self.entered();
         let (mut recs_at, mut recs_of) = (0f64, 0f64);
         let (mut ord_at, mut ord_of) = (0f64, 0f64);
@@ -1169,6 +1172,7 @@ impl Reader {
     /// as the census does, so it is read where a pass is not timed, or
     /// where the pass it precedes is a probe's.
     pub fn forms_by_partition(&self) -> Vec<String> {
+        self.await_landing();
         let _e = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
@@ -2307,13 +2311,18 @@ impl Reader {
     }
 
     /// Keys held by the unsealed sources: the live memtable and, while a
-    /// seal is in flight, the frozen one. A key in both counts twice.
+    /// seal is in flight, the frozen one. A key in both counts twice. Waits
+    /// for the segment of a flush already answered (`Db::flush`).
     pub fn unsealed_keys(&self) -> usize {
+        self.await_landing();
         let _entered = self.entered();
         self.mem().len() + self.frozen().iter().map(|f| f.len()).sum::<usize>()
     }
 
+    /// The partitions and the level-0 pieces, once the segment of a flush
+    /// already answered is among them (`Db::flush`).
     pub fn levels(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         (self.segs().len() - self.l0_len(), self.l0_len())
     }
@@ -2509,6 +2518,7 @@ impl Reader {
             seal: sh.seal_wakers.counts(),
             room: sh.room_wakers.counts(),
             merge: sh.merge_wakers.counts(),
+            owed: sh.owed_wakers.counts(),
             z_finish: sh.z_finish_wakers.counts(),
             z_job: sh.z_job_wakers.counts(),
         }

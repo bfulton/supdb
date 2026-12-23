@@ -259,6 +259,12 @@ pub struct Reader {
     /// verified (`Reader::lazy_end`), where the handle's reads return to
     /// the code of a store that verified at its open.
     pub(super) attn: std::cell::Cell<u8>,
+    /// The generation of a state at which an outermost operation of this
+    /// handle ends with nothing to do behind the two bytes: under
+    /// `ATTN_LISTS` alone, the one it last looked over its orders of the
+    /// unsealed keys at. `LISTS_LOOK`, no state's, where there is anything
+    /// else (`Reader::lists_looked`), so that the end asks this and no more.
+    pub(super) lists_at: std::cell::Cell<u64>,
 }
 
 /// `Reader::attn`'s census bit, and `Reader::attn_open`'s open window.
@@ -270,6 +276,10 @@ pub(super) const ATTN_OPEN: u8 = 1;
 /// is under one: every test of it reads a constant there, and the branch
 /// behind it is removed.
 pub(super) const ATTN_PAGED: u8 = 2;
+
+/// What the end of an outermost operation has work for beside the lists
+/// (`ATTN_LISTS`): a census window that counts it, and the cache's looks.
+pub(super) const ATTN_ENDS: u8 = ATTN_COUNTING | ATTN_PAGED;
 
 /// Whether `attn` holds `ATTN_PAGED`: never in a build without the cipher
 /// (`cipher`), where no store is paged and the question folds away.
@@ -287,6 +297,17 @@ pub(super) const ATTN_COUNTING: u8 = 4;
 /// open verified every section, or that was created, has neither bit, and
 /// pays nothing for the check at first read.
 pub(super) const ATTN_LAZY: u8 = 8;
+/// The handle keeps an order of unsealed keys (`FormsState::scan_keys`,
+/// `FormsState::nested_keys`), in both, from the scan that makes the first
+/// (`Reader::keeps_list`), which every scan inside a scan is inside. Its
+/// operations begin as they did, and the outermost ends with a compare of
+/// two generations (`Reader::lists_stand`), which says whether the store has
+/// moved on: then a list of the state it left goes (`Reader::lists_end`). A
+/// handle's with a slot alone, since the writer's own is kept current by its
+/// commits; one that keeps none has neither bit and pays nothing.
+pub(super) const ATTN_LISTS: u8 = 16;
+/// `Reader::lists_at` of no state: the end looks (`Reader::leave_slow`).
+pub(super) const LISTS_LOOK: u64 = u64::MAX;
 
 /// How long a turn of the segment work verifies pieces ahead of the reads
 /// (`Maint::key_check_step`), a batch of `KEY_CHECK_BATCH` at a time: short
@@ -1080,14 +1101,16 @@ pub struct Db {
     /// its durable landing's manifest covers them.
     pub(super) closed_wals: Vec<PathBuf>,
     /// The files size rotations closed with frames the policy had not
-    /// synced (`rotate_wal`): synced by the first sync by policy after
-    /// them, ahead of the live file, unless a landing retires them first.
+    /// synced (`rotate_wal`), which is all that ever puts one here: an open
+    /// leaves none, having synced what it replayed. Synced by the first
+    /// sync by policy after them, ahead of the live file, unless a landing
+    /// retires them first.
     pub(super) loose_wals: Vec<PathBuf>,
     /// The description each loose file of this process's was written
     /// through, kept to its sync (`sync_wal`): a writeback error recorded
     /// on the file is told once to the descriptions open then, and one
-    /// opened after the last of them closed may be told nothing. Files a
-    /// previous process left (the open's) have none, and are opened.
+    /// opened after the last of them closed may be told nothing. One whose
+    /// description could not be kept, the process out of them, is opened.
     pub(super) loose_wal_files: Vec<(PathBuf, vault::File)>,
     /// The runs of ordered ingest that closed with commits no sync had
     /// covered (`LooseRun`), oldest first: synced by the first sync by
@@ -1252,14 +1275,14 @@ pub struct Db {
     /// with no run open.
     pub(super) run_fault_open: u8,
     /// A rotated WAL whose directory entry has not been made durable: owed
-    /// by a loose rotation to the first sync by policy, so nothing is
+    /// by a loose rotation, and by nothing an open found, to the first sync
+    /// by policy, so nothing is
     /// acknowledged into a file a crash could lose the name of
     /// (`Db::wal_dir_barrier`); a barrier that failed is kept
     /// (`Db::lost`) and not retried.
     pub(super) wal_dir_unsynced: bool,
     /// Commits written since the last barrier, for `SyncPolicy::EveryN`,
-    /// and before the first the commits the open replayed from files of
-    /// the log it did not sync (`Db::open`): read back is not synced.
+    /// or since the open, which leaves none it replayed unsynced.
     pub(super) unsynced: u32,
     /// The sequence below which every commit was durable when a `flush` or
     /// a `sync` last returned, and before the first the caller's own word
@@ -1300,10 +1323,13 @@ pub struct Db {
     /// The seal `hand_seal` hands next is a drain's whose answer will be
     /// asked early (`SealJob::early_hint`), read and cleared by it.
     pub(super) hand_early: bool,
+    /// The drain under way may be answered with its segments' sync owed
+    /// (`Options::drain_answers_readable`): read while `draining` alone.
+    pub(super) drain_early: bool,
     /// The drain's own seal of a hashed table was named the store's first
     /// partition (`seals_first_partition`), so that nothing stands beside
     /// it once it lands -- no piece, no merge -- and the drain can be
-    /// answered at its readable landing (`Options::drain_syncs_beside`).
+    /// answered early (`Options::drain_syncs_beside`).
     pub(super) drain_first: bool,
     /// The upkeep thread, once a commit has had something
     /// for it; see `Upkeep::Background`.
@@ -2045,7 +2071,7 @@ impl<'a> Entered<'a> {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0
-            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY) != 0
+            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY | ATTN_LISTS) != 0
         {
             rd.end_slow(r)
         } else {

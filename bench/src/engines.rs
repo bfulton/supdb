@@ -1039,7 +1039,7 @@ pub struct Supdb {
     /// for the seal's fsync.
     drainreadable: Option<bool>,
     /// A flush over writes no sync has covered pays the sync it owes
-    /// beside its seal and is answered at the seal's readable landing
+    /// beside its seal and is answered once the seal's files are written
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
     /// `supdb-ingestsyncbeside` pins it on.
     syncbeside: Option<bool>,
@@ -1628,7 +1628,7 @@ struct Policy {
     /// for the seal's fsync.
     drainreadable: Option<bool>,
     /// A flush over writes no sync has covered pays the sync it owes
-    /// beside its seal and is answered at the seal's readable landing
+    /// beside its seal and is answered once the seal's files are written
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
     /// `supdb-ingestsyncbeside` pins it on.
     syncbeside: Option<bool>,
@@ -3783,7 +3783,7 @@ impl Supdb {
     /// `supdb-ingest` with the drain's sync beside its seal pinned on
     /// (`Options::drain_syncs_beside`, the engine's default): the buffered
     /// drain, whose writes no sync has covered, pays its log's sync beside
-    /// its seal and is answered at the readable landing, where it waited
+    /// its seal and is answered once the seal's files are written, where it waited
     /// for its slot's fdatasync. `supdb-ingestsyncbeside`, the arm it was
     /// priced as; no arm turns the option off.
     pub fn create_ingest_syncbeside(path: &Path) -> Res<Supdb> {
@@ -4934,10 +4934,11 @@ impl Supdb {
         // for it.
         let mut opts = opts;
         // The count's pins (scripts/cost.sh), from the environment it runs
-        // the probes under: every seed the store draws, and its threads kept
-        // from sleeping with no deadline.
+        // the probes under: every seed the store draws, its threads kept
+        // from sleeping with no deadline, and the memory it is sized by.
         opts.hash_seed = hash_seed_env();
         opts.idle_sleep = idle_sleep_env();
+        opts.memory_budget = memory_budget_env().or(opts.memory_budget);
         // The shapes a store under a cipher is priced against itself in:
         // an ordered load through the log with no run, the shape before,
         // and the compact form's controller on, the shape not shipped.
@@ -6668,7 +6669,7 @@ impl Engine for Supdb {
             // Seals the room's top made due under the threshold
             // (`Options::room_top`).
             ("seals_room", db.seal_waits().room_seals as f64),
-            // Flushes answered at their seal's readable landing
+            // Flushes answered once their seal's files are written
             // (`Options::drain_answers_readable`).
             ("drains_early", db.seal_waits().drains_early as f64),
             // Of them, the drains that paid the sync they owed beside their
@@ -6749,6 +6750,8 @@ impl Engine for Supdb {
             ("merge_ahead_asks", db.merge_ahead().0 as f64),
             ("merge_ahead_mb", db.merge_ahead().1 as f64 / 1048576.0),
             ("unsealed_keys", db.unsealed_keys() as f64),
+            // The states a publish replaced and a reader still holds.
+            ("retired_states", db.retired_states() as f64),
             // The writer's point reads by the path that answered them: the
             // partition and the live table alone, and the layered read of
             // every source (`Reader::point_lean_reads`); the rest took the
@@ -8895,14 +8898,15 @@ fn shared_index_slots() -> usize {
 /// values: at twice the records it is twice the bytes of FASTER's index for
 /// the same store (32 MiB against 16 at three hundred thousand keys), and
 /// at four times it would be four. A store whose size the pass did not say
-/// takes the default of a million keys, as FASTER's arm does.
+/// takes the default of a million keys, as FASTER's arm does, and one whose
+/// records come to more takes the most the option may be.
 fn shared_table_bytes() -> usize {
     let keys = match sizing().keys {
         0 => 1 << 20,
         n => n,
     };
     let record = (8 + 16 + 8 + FASTER_VALUE as u64).div_ceil(8) * 8;
-    (keys * record * 2) as usize
+    (keys * record * 2).min(u32::MAX as u64 - 1) as usize
 }
 
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
@@ -9930,6 +9934,14 @@ pub fn hash_seed_env() -> Option<[u64; 2]> {
 /// `SUPDB_IDLE_SLEEP=off` (`Options::idle_sleep`, scripts/cost.sh).
 pub fn idle_sleep_env() -> bool {
     std::env::var_os("SUPDB_IDLE_SLEEP").is_none_or(|v| v != "off")
+}
+
+/// The memory every store of the process is sized by, stated in bytes, from
+/// `SUPDB_MEMORY_BUDGET` (`Options::memory_budget`, scripts/cost.sh). `None`
+/// where unset, and each store reads the platform's.
+pub fn memory_budget_env() -> Option<u64> {
+    let v = std::env::var("SUPDB_MEMORY_BUDGET").ok()?;
+    Some(v.parse().expect("SUPDB_MEMORY_BUDGET is a count of bytes"))
 }
 
 /// The reads a light form takes before its conversion for
@@ -11268,6 +11280,23 @@ mod tests {
             "no arm turns Options::drain_syncs_beside off; the pin names the option the buffered drain pays",
         ),
     ];
+
+    /// The two counts the probes wait for a landing by
+    /// (`examples/read_only.rs`, `examples/lag0_probe.rs`, which read a name
+    /// that is not there as none) are among the engine's counters.
+    #[test]
+    fn the_counts_the_probes_wait_by_are_the_engines() {
+        let d = std::env::temp_dir().join(format!("supdb-next-landed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = open("supdb", &d, 1).unwrap();
+        let counts = e.counters();
+        for name in ["unsealed_keys", "retired_states"] {
+            assert!(counts.iter().any(|c| c.0 == name), "no counter {name}");
+        }
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// No two arms are one shape: an arm the suite prices is a policy no
     /// other arm has, so that a pairing of two arms is a pairing of two
@@ -14017,7 +14046,7 @@ mod tests {
                     assert!(z.db.as_ref().unwrap().options().one_file);
                 }
                 // The strict flush, differing from the default, which is
-                // answered at its seal's readable landing, by that alone.
+                // answered once its seal's files are written, by that alone.
                 {
                     let z = Supdb::create_drainstrict(&dir("drainstrict")).unwrap();
                     assert_eq!(z.name(), "supdb-drainstrict");

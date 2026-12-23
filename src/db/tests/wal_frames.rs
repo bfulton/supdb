@@ -365,6 +365,36 @@ fn a_recycled_file_is_headed_before_it_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file begun while an older one is still loose says so, though the one
+/// closed for it held nothing a sync had not covered: a power cut that
+/// takes the older file's tail leaves a gap before the new one.
+#[test]
+fn a_file_begun_past_an_older_loose_one_is_loose() {
+    let dir = std::env::temp_dir().join(format!(
+        "supdb-next-loose-past-empty-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        direct_ingest: false,
+        ..Default::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    db.rotate_wal().unwrap();
+    assert!(!db.log_unsynced() && db.loose_wals.len() == 1, "premise");
+    db.rotate_wal().unwrap();
+    assert!(db.wal.loose, "the third file, the first unsynced");
+    db.sync().unwrap();
+    assert!(!db.wal.loose, "the sync covered every file before it");
+    db.rotate_wal().unwrap();
+    assert!(!db.wal.loose, "and nothing is loose after it");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An open of v0.1.0's sealed log cuts the frames it holds back to their
 /// last whole batch (`wal_whole_end`), a pass of checksums over every one
 /// of them, only where a record may stand past where the log's records
@@ -824,11 +854,11 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
     }
 }
 
-/// A sync after an open covers what the open replayed, which the log's file
-/// was handed by a process before: the next write's page says so, and a
-/// loss of any of it is then refused and not read as the log's end.
+/// An open syncs what it replayed, which the log's file was handed by a
+/// process before, and names it: the next write's page says so, and a loss
+/// of any of it is then refused and not read as the log's end.
 #[test]
-fn a_sync_after_an_open_covers_what_it_replayed() {
+fn an_open_knows_durable_what_it_replayed() {
     let d = std::env::temp_dir().join(format!("supdb-next-wal-replayed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = || Options {
@@ -843,7 +873,8 @@ fn a_sync_after_an_open_covers_what_it_replayed() {
     }
     db.crash();
     let mut db = Db::open(&d, opts()).unwrap();
-    assert!(db.wal.durable < db.wal.seq, "premise: no sync covers them");
+    assert!(db.wal.seq > 0, "premise: it replayed the commits");
+    assert_eq!(db.wal.durable, db.wal.seq);
     db.sync().unwrap();
     assert_eq!(db.wal.durable, db.wal.seq);
     db.close().unwrap();
@@ -889,7 +920,7 @@ fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
         3,
         "the drop wrote what was held"
     );
-    let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false, 0, None, 0).unwrap();
+    let mut w = Wal::open_append(&path, 7, seq, 0, None, 0).unwrap();
     w.set_hold(16 << 20, true);
     w.append(b"d", b"4");
     w.mark_commit();
@@ -962,4 +993,66 @@ fn a_holding_log_moves_what_it_holds_behind_a_larger_drop() {
     assert_eq!(replayed(&path, ends[1].0).unwrap().len(), 1);
     assert_eq!(w.pending.as_ptr(), at, "the buffer never reallocated");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A run release v0.1.0 wrote, whose note carries no seed, closed and its
+/// piece linked, killed before the landing took its temp name away, and the
+/// note unread since: the open places it by the piece's name, and the walk
+/// ahead of it as the open does, so that frames of the log chained behind
+/// the run follow it.
+#[test]
+fn a_run_with_no_seed_and_no_note_is_placed_by_its_piece_before_chained_frames() {
+    let d = std::env::temp_dir().join(format!("supdb-next-unseeded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_durable(true);
+    for b in 1..4u32 {
+        for j in 0..200 {
+            db.append(format!("k{:06}", b * 1_000 + j).as_bytes(), b"ordered");
+        }
+        db.commit().unwrap();
+    }
+    db.put(b"a", b"behind the run");
+    db.commit().unwrap();
+    let begins = |p: &str| {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|n| n.starts_with(p) && std::fs::metadata(d.join(n)).unwrap().len() > 0)
+    };
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while begins("seg-00000000-")
+        .or(begins("pcs-00000000-"))
+        .is_none()
+    {
+        assert!(std::time::Instant::now() < end, "the run's piece links");
+        std::thread::yield_now();
+    }
+    db.crash();
+    let run = d.join(begins("direct-").expect("premise: the run's temp name stands"));
+    let mut bytes = std::fs::read(&run).unwrap();
+    let (_, _, seed) = seeded_note_of(&bytes).expect("premise: a seeded note");
+    let marks: Vec<usize> = (RunWalk::BASE..bytes.len() - DIRECT_MARK_LEN)
+        .filter(|&q| bytes[q..q + 4] == [0; 4] && bytes[q + 4..q + 8] == DIRECT_MARK_NAMED)
+        .collect();
+    assert_eq!(marks.len(), 3, "premise: a marker a commit");
+    for q in marks {
+        let crc = u32::from_le_bytes(bytes[q + 8..q + 12].try_into().unwrap()) ^ seed_crc(seed);
+        bytes[q + 8..q + 12].copy_from_slice(&crc.to_le_bytes());
+    }
+    for at in [RUN_NOTE_OFF, RUN_SYNCED_OFF, RUN_NOTE_COPY] {
+        bytes[at..at + RUN_NOTE_BYTES].fill(0);
+    }
+    std::fs::write(&run, &bytes).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    let mut n = 0;
+    db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| n += 1)
+        .unwrap();
+    assert_eq!(n, 601, "every commit of the run, and the one behind it");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }

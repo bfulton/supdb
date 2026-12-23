@@ -579,6 +579,18 @@ such citation to its commit.
   the key section's headers and leaves the rest to a verify paced behind the
   reads. Done when the open is level with the comparators with the passes
   after it no slower.
+- [ ] **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one
+  run in twenty-eight of three million keys is killed in `beside-rewrite`,
+  the group's anonymous memory going from 83 to 252 MB in 0.58 s (`sh
+  bench/scripts/ooc.sh 268435456 --arms supdb --top 3000000 --bottom
+  3000000 --reps 1` at `bfec7abd5`). No segment writer held a byte of
+  records or blocks there, over the 328 outputs of one run that finished.
+  The pass alone is not killed, in twenty-five runs. The kill at thirty
+  million keys under 332 MiB (*The bounded figure across what it turns
+  on*) is in the same pass. Candidates: the tables standing frozen; the
+  cached blocks an upkeep pass copies under a reader's pin, counted once it
+  publishes. Done when the owner is named by count and fifty runs in a row
+  end.
 - [ ] **The first read pass past memory beside the load's builds.** At 4.3
   times the bound the first pass of reads runs while the store finishes the
   form builds its load left, reading 260 to 900 MB in the background: its
@@ -1006,6 +1018,12 @@ such citation to its commit.
   and keeps the failure only where that fails too (`Db::guard_names`);
   `docs/design.md`, "Crashes", says so. Done when the owner's rule
   and the source say the same.
+- [ ] **A seal refused for want of a resource ends the store's writes.** A
+  seal whose step is refused a mapping or a descriptor before anything of it
+  is published is kept as a failed sync is, though nothing on the device is
+  in doubt. It could stay at the front of the queue, its table and log
+  standing, and be tried again at the next commit. The steps past the first
+  publish must go on being kept.
 
 ### Encryption
 
@@ -1511,6 +1529,23 @@ such citation to its commit.
 
 ### Performance past memory
 
+- [ ] **The commit that syncs under `SyncPolicy::EveryN` syncs every log
+  file since the last sync, one after another.** `Db::sync_wal` pays for
+  the directory, then for each file a rotation closed unsynced
+  (`Db::loose_wals`), then for the live one, all inside one commit. On a
+  device that is slow for each request that commit waits many times as
+  long as any other, and some of the files it waits for are given up
+  while it waits: a seal has landed, its manifest slot is synced, and the
+  file is renamed to a spare or removed, while the sync goes on through
+  the description kept for it. Two levers. A closed file's writeback
+  started as the file closes, with no wait and no promise, so that the
+  sync finds little left to write. And a file the segment work has retired
+  (`Shared::covered_retired`), which it marks only behind a slot sync that
+  returned `Ok`, passed over at its turn, as one no longer found by its
+  name already is. Done when a load under `EveryN` on a device slow for
+  each request, a test or script of the tree, reads its longest commit
+  with each lever and without, and what helps is in, with a power cut at
+  each step of the changed sync.
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.

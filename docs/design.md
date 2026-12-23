@@ -237,12 +237,13 @@ When the live table reaches the **seal threshold**, the commit freezes it,
 starts a new one, and hands the **frozen table**, an immutable memtable, to
 a thread that flushes it. This is a **seal**. Its output is cut at the
 partitions' boundaries into one level-0 file for each partition its keys
-touch, called a **piece**. The new files are then installed in the published
-version, a **landing**, in the order the seals were handed out and in two
-steps: readable, when readers see them and the frozen table is let go, and
-durable, when their syncs have returned and a manifest names them. Commits
-go on while seals run. At most three frozen tables stand at once
-(`FROZEN_CAP`), and the writer waits when that list is full.
+touch, called a **piece**. Pieces are installed in the published
+version, a **landing**, in the order the seals were handed out, in two
+steps: readable, once synced, when readers see them and the frozen table
+goes, and durable, when a manifest names them. A flush of writes durable in
+the log is answered once the files are written. Commits go on while seals
+run. At most three frozen tables stand at once (`FROZEN_CAP`),
+then the writer waits.
 
 The log is rotated by size, not by a seal. A log file is retired once a
 durable manifest covers every record in it, and is kept to be written over
@@ -517,10 +518,10 @@ leaves a state the open understands.
 - **A commit** is a log append and one sync, or in a run of ordered ingest
   an append and a sync of the run's file. The batch is durable whole, or its
   frames fail their check and replay stops before it.
-- **A seal** writes its segment under a temporary name, renames it,
-  publishes it, syncs it, and only then writes a manifest that names it. A
-  crash before the manifest leaves a file no manifest names beside a log
-  that holds its writes: the open removes one and replays the other.
+- **A seal** writes its segment under a temporary name, renames it, syncs
+  it, gives it to readers, and only then writes a manifest that names it:
+  a failed sync leaves the table answering. A crash before the
+  manifest leaves a file none names, and the open replays the log.
 - **A manifest** is written into whichever slot does not hold the newest
   manifest known durable, and synced. A crash tears at most that slot, and
   the open takes the other.
@@ -533,8 +534,7 @@ anything. Where the slot cannot be the store, it refuses, every file
 left as found. Then it removes what the manifest does not name, and replays
 log and runs as one history past the manifest's sequence, under a cipher
 from the place the slot names. It reads them from the device, since the page
-cache keeps what a failed writeback lost, and under `SyncPolicy::Always`
-syncs them.
+cache keeps what a failed writeback lost, and syncs them before it returns.
 
 A commit that returns `Err` has committed none of its batch, unless what
 failed is a sync, after which what the device holds is not known. Such a
@@ -716,7 +716,7 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/crypt.rs` | the envelope |
 | `src/wasmapi.rs` | the interface the browser calls |
 | `src/db.rs` | the engine's module, its parts in the files below |
-| `src/db/options.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with, and what it counts |
+| `src/db/options.rs`, `src/db/bounds.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with and counts |
 | `src/db/wal.rs`, `src/db/db_log.rs` | the log |
 | `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
 | `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |

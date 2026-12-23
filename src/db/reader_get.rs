@@ -345,6 +345,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_ranked(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut ranked, mut n) = (0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
@@ -363,6 +364,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_with_ranks(&self) -> (usize, usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut ranked, mut bounded, mut n) = (0, 0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
@@ -406,6 +408,15 @@ impl Reader {
         self.shared.merge_cap_cuts.load(AtomicOrdering::Relaxed)
     }
 
+    /// The times the writers of seals and merges went from holding their
+    /// blocks to holding their records, or back, over the store's life
+    /// (`SegmentWriter::hold_records`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn writer_turns(&self) -> u64 {
+        self.shared.writer_turns.load(AtomicOrdering::Relaxed)
+    }
+
     /// A test's: each merge started from here on ends its outputs ahead
     /// of a key once their records pass `at` bytes, short of the key
     /// section's limit, which it leaves alone (`Emitter::cut`; the table's
@@ -440,6 +451,7 @@ impl Reader {
     /// nothing anywhere said so -- the only symptom was a scan that lost 12%
     /// out of core. A check needs to be able to ask.
     pub fn ords_advised(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         (
             self.segs().iter().filter(|s| s.ord.advised()).count(),
@@ -462,6 +474,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_advised(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut advised, mut total) = (0, 0);
         for z in self.segs().iter().filter_map(|s| s.z.get()) {
@@ -493,6 +506,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_touches(&self) -> u64 {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -514,6 +528,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_raw_heat(&self) -> Vec<(Vec<u8>, u64)> {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -534,6 +549,7 @@ impl Reader {
     /// partitions the reads go to, which allocates and pins the state for
     /// its walk, so it is read between passes and not inside one.
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
+        self.await_landing();
         let _entered = self.entered();
         let mut out = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
@@ -571,6 +587,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_bounds(&self) -> Vec<(usize, usize, Vec<u32>)> {
+        self.await_landing();
         let _entered = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
@@ -586,6 +603,7 @@ impl Reader {
     }
 
     pub fn zpage_counts(&self) -> ZCounts {
+        self.await_landing();
         let _entered = self.entered();
         let rd = &self.shared.readers;
         let ev = &self.shared.z;
@@ -2021,7 +2039,8 @@ impl Reader {
             self.advise(true);
             self.note_read(false);
             if self.attn.get() != 0
-                && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
+                && (self.attn_open.get() & !ATTN_LISTS != 0
+                    || self.shared.zgate.word() != ZGATE_RAW)
             {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
@@ -3258,6 +3277,18 @@ impl Reader {
             .fold(page_of(self.state().mean_key_bytes, 1), usize::min)
     }
 
+    /// `Shared::await_owed_landing` for a look by this handle, unless the
+    /// look is made inside a read of the handle's own -- its callback, or
+    /// while a cursor of it stands. Such a look is of the state the read
+    /// holds, which the landing does not change: a wait would keep the
+    /// read's pin, and what the pin holds, for nothing.
+    #[inline]
+    pub(super) fn await_landing(&self) {
+        if self.depth.get() == 0 {
+            self.shared.await_owed_landing();
+        }
+    }
+
     /// `wait` run with nothing of the store's files lent to this handle's
     /// operation, as far as the store's cache of plaintext is to know
     /// (`Slot::page`): for a wait on another thread inside an operation
@@ -3958,6 +3989,37 @@ impl Reader {
         Ok(snap)
     }
 
+    /// This handle's note, its log position and what it keeps over the
+    /// state's sources moved to `st`, a state published since the one they
+    /// are of: carried where they stand in it, dropped where they do not.
+    #[inline(never)]
+    pub(super) fn log_moved(&self, st: &State) {
+        if self.rebase_tables(st) {
+            return;
+        }
+        // Asked of the note before the note moves to `st`.
+        let stands = self.snapshot_stands(st);
+        self.note_over(st);
+        self.fs().log_gen.set(st.gen);
+        // A new state counts its own scans from zero, so the count
+        // this handle last maintained at belongs to the old one.
+        self.fs().scans_seen.set(0);
+        // The keys kept for scans inside a scan are the old state's.
+        *self.fs().nested_keys.borrow_mut() = None;
+        if !stands {
+            self.fs().log_seen.set(0);
+            self.fs().snap_entries.set(0);
+            *self.fs().scan_keys.borrow_mut() = None;
+            self.fs().snap_added.borrow_mut().clear();
+            self.fs().snap_stale.borrow_mut().clear();
+        }
+        self.fs().pending.borrow_mut().clear();
+        self.drop_blocks_for(1);
+        if self.fs().tables.borrow().len() != st.segs.len() {
+            *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
+        }
+    }
+
     /// PROTOTYPE: every cached block dropped, and the flag that says a
     /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
@@ -3974,31 +4036,9 @@ impl Reader {
     pub(super) fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
-        if self.fs().log_gen.get() != st.gen && self.rebase_tables(st) {
+        if self.fs().log_gen.get() != st.gen {
+            self.log_moved(st);
             moved = true;
-        } else if self.fs().log_gen.get() != st.gen {
-            moved = true;
-            // Asked of the note before the note moves to `st`.
-            let stands = self.snapshot_stands(st);
-            self.note_over(st);
-            self.fs().log_gen.set(st.gen);
-            // A new state counts its own scans from zero, so the count
-            // this handle last maintained at belongs to the old one.
-            self.fs().scans_seen.set(0);
-            // The keys kept for scans inside a scan are the old state's.
-            *self.fs().nested_keys.borrow_mut() = None;
-            if !stands {
-                self.fs().log_seen.set(0);
-                self.fs().snap_entries.set(0);
-                *self.fs().scan_keys.borrow_mut() = None;
-                self.fs().snap_added.borrow_mut().clear();
-                self.fs().snap_stale.borrow_mut().clear();
-            }
-            self.fs().pending.borrow_mut().clear();
-            self.drop_blocks_for(1);
-            if self.fs().tables.borrow().len() != st.segs.len() {
-                *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
-            }
         }
         let mem = &st.mem;
         let mut n = mem.log_end(self.log_bound.get());

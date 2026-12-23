@@ -22,16 +22,16 @@
 //! memory.
 
 use super::{
-    asleep_seen, close_to_writes, look_lives, look_stands, publish_over, put_where_empty,
-    raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
-    seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists, take_waiting,
-    write_begins, write_is_out, write_nests, write_reads_closed, QuietEnd, QuietList, Readers,
-    RetireList,
+    asleep_seen, close_to_writes, cut_leaving, look_lives, look_stands, publish_over,
+    put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin,
+    seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over,
+    sweep_quiet_lists, take_waiting, unless_leaving, write_begins, write_is_out, write_nests,
+    write_reads_closed, QuietEnd, QuietList, Readers, RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 
 /// What readers follow: a payload whose cell is 1 while it stands and 0
 /// once a sweep has freed it.
@@ -264,7 +264,11 @@ impl Drop for World {
 
 fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
     let mut b = loom::model::Builder::new();
-    b.preemption_bound = Some(threads_preempted);
+    // A red input is explored under a smaller bound first (`scripts/loom.sh`):
+    // what fails there is an interleaving this bound has as well.
+    let most = std::env::var("SUPDB_LOOM_PREEMPTIONS").ok();
+    let most = most.map_or(threads_preempted, |m| m.parse().expect("a count"));
+    b.preemption_bound = Some(threads_preempted.min(most));
     b.max_branches = 100_000;
     b.check(f);
 }
@@ -471,6 +475,16 @@ impl Stripe {
         shared_release(&self.lock, v);
     }
 
+    /// A writer that changes nothing (`MemTable::chain_shared_if` refused):
+    /// the hold, what it covers read as it lies, the word given back as it
+    /// was. How many holds changed the value before this one.
+    fn look(&self) -> u32 {
+        let v = shared_lock(&self.lock);
+        let n = self.held.with(|n| unsafe { *n });
+        shared_unlock(&self.lock, v);
+        n
+    }
+
     /// A reader's copy (`MemTable::lean_read`): the two words by relaxed
     /// loads (`racy_copy_out`'s) inside the sequence lock's read.
     fn copy(&self) -> (u64, u64) {
@@ -527,6 +541,42 @@ fn a_stripe_hold_excludes_another() {
         );
         let (lo, hi) = (s.lo.load(Acquire), s.hi.load(Acquire));
         assert_eq!(lo, hi, "the value as one hold left it");
+    });
+}
+
+/// A stripe given back with nothing changed, beside a writer: what the
+/// hold read lies before the write of the hold after it, which the release
+/// of the unchanged word orders and nothing else does.
+#[test]
+fn a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes() {
+    model(3, || {
+        let s = stripe();
+        let a = s.clone();
+        let wa = loom::thread::spawn(move || a.rewrite(1));
+        let n = s.look();
+        assert!(n <= 1);
+        wa.join().unwrap();
+        assert_eq!(s.look(), 1);
+        assert_eq!(s.lock.load(Acquire), 2, "one hold of the two changed it");
+    });
+}
+
+/// A stripe changed and then held again with nothing changed, beside a
+/// reader: the unchanged word is the change's own number, and a reader that
+/// takes it from the second hold keeps the change.
+#[test]
+fn a_stripe_given_back_unchanged_still_says_what_changed_before_it() {
+    model(3, || {
+        let s = stripe();
+        let r = s.clone();
+        let reader = loom::thread::spawn(move || (seq_begin(&r.lock), r.lo.load(Relaxed)));
+        s.rewrite(1);
+        s.look();
+        let (v, lo) = reader.join().unwrap();
+        assert!(
+            v == 0 || lo == 1,
+            "the word of a change, and the value before it"
+        );
     });
 }
 
@@ -688,5 +738,24 @@ fn a_stop_beside_an_error_that_waits_is_heard() {
             "a stopped queue that no commit hears of"
         );
         assert!(over.is_null() || over == merges);
+    });
+}
+
+/// A read under `Isolation::Dirty` beside the writer that leaves a run
+/// (`cut_leaving`, `unless_leaving`, as `Db::close_direct_under` and
+/// `Reader::dirty_at` make them), the run of one committed entry and one
+/// staged: the read waits, or its position has both.
+#[test]
+fn a_read_beside_a_runs_cut_is_not_short() {
+    model(2, || {
+        let leaving = Arc::new(AtomicBool::new(false));
+        let len = Arc::new(AtomicU64::new(2));
+        let (l, n) = (leaving.clone(), len.clone());
+        let writer = loom::thread::spawn(move || {
+            cut_leaving(&l, || n.store(1, Release));
+        });
+        let at = unless_leaving(&leaving, || len.load(Acquire));
+        assert!(at != Some(1), "a position short of the staged entry");
+        writer.join().unwrap();
     });
 }

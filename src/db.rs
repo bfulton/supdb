@@ -98,6 +98,7 @@ pub mod vault;
 // one module.
 mod ahead;
 mod block_cache;
+mod bounds;
 mod build;
 mod db_log;
 mod db_seams;
@@ -546,6 +547,10 @@ mod panics;
 mod streaming_writes;
 
 #[cfg(test)]
+#[path = "db/tests/held_part.rs"]
+mod held_part;
+
+#[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;
 
@@ -584,6 +589,9 @@ mod put_index;
 #[cfg(test)]
 #[path = "db/tests/dirty.rs"]
 mod dirty;
+#[cfg(test)]
+#[path = "db/tests/kept_memory.rs"]
+mod kept_memory;
 #[cfg(test)]
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;

@@ -29,6 +29,14 @@ impl KeysWithin {
 }
 
 impl Seg {
+    /// What `old`, the same file's reader before this one, learned of its
+    /// records as it was opened or published, carried over: the file may
+    /// have been damaged since, and this open read it unverified.
+    pub(super) fn learned_from(&mut self, old: &Seg) {
+        self.bare = old.bare;
+        self.last.clone_from(&old.last);
+    }
+
     /// What this segment's values alone come to where its keys are of its
     /// first key's width: its payload, keys and values, less a key of that
     /// width for each of its keys. The stride form's size for a partition
@@ -435,7 +443,7 @@ impl Seg {
         // apart (`pager::Back::open`), so it is given the default here
         // (`Bytes::advise_default`, nothing for a mapped file), as
         // `Db::advise` gives it every segment at a switch, and kept for
-        // the envelope where a seal's segment lands readable before it
+        // the envelope where a seal's segment is opened before it
         // has one (`pager::Paged::advise`). Left random, a segment
         // landed in a phase of long scans was read a page a fault where
         // the plain store's was read a window a fault, until the next
@@ -462,6 +470,12 @@ impl Seg {
             ord.learn_prefix(first);
             key0_len = first.len() as u32;
         }
+        let last = blob
+            .keys()
+            .checked_sub(1)
+            .and_then(|i| blob.key_at(i))
+            .unwrap_or_default()
+            .into();
         // Taken from the POLICY, not from the phase the store is in. The
         // segment's advice follows the workload and `Db::advise` flips it;
         // the companion is binary-searched in either phase, so a segment
@@ -528,6 +542,7 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
+                last,
                 slot_ask,
                 key_hash,
                 bloom: Some(bloom),
@@ -582,6 +597,7 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
+                last,
                 slot_ask,
                 key_hash,
                 bloom: None,
@@ -629,6 +645,7 @@ impl Seg {
             z_drop_noted: std::sync::atomic::AtomicBool::new(false),
             z_stride_no: std::sync::atomic::AtomicU8::new(0),
             key0_len,
+            last,
             slot_ask,
             key_hash,
             bloom: Some(bloom),
@@ -900,6 +917,18 @@ impl Seg {
                     let why = match checks.as_ref().and_then(|c| c.failed()) {
                         Some(p) => format!("key index checksum mismatch in piece {p}"),
                         None => "its first key does not read".to_string(),
+                    };
+                    return Err(Seg::refused(dir, name, err(&why)));
+                }
+            }
+            // The last key again too, through the checks: the store counts
+            // its greatest key from it (`Seg::last`).
+            match seg.blob.0.key_at(seg.blob.0.keys() - 1) {
+                Some(last) => seg.last = last.into(),
+                None => {
+                    let why = match checks.as_ref().and_then(|c| c.failed()) {
+                        Some(p) => format!("key index checksum mismatch in piece {p}"),
+                        None => "its last key does not read".to_string(),
                     };
                     return Err(Seg::refused(dir, name, err(&why)));
                 }

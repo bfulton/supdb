@@ -238,8 +238,14 @@ struct Sess {
     /// Called outside the layer's lock as a sync begins, before its step
     /// is counted or its fault asked (`Session::before_sync`).
     before_sync: Option<Hook>,
+    /// The roots stand as an overlay mount's (`Session::overlay`).
+    overlay: bool,
     /// The writes whose writeback fails, and the errors recorded on files.
     writeback: Option<WbFault>,
+    /// The pages a failure loses leave memory at the failure
+    /// (`Session::evict_lost`), and the files whose pages did.
+    evict: bool,
+    evicted: u64,
     wb: HashMap<Id, WbRecord>,
     /// Called outside the layer's lock with a sync's answer, before it
     /// returns to its caller (`Session::after_sync`).
@@ -858,6 +864,47 @@ fn covered(s: &Sess, id: Id) -> Vec<u8> {
     }
 }
 
+/// The files in `d` itself, one path a file: a second name of one is the
+/// first's bytes laid again, which changes nothing.
+fn list_files(d: &Path) -> Vec<PathBuf> {
+    list(d)
+        .into_iter()
+        .filter(|(_, e)| !e.dir)
+        .map(|(n, _)| d.join(n))
+        .collect()
+}
+
+/// The pages of `fd`'s file a failure lost, gone from memory: each page
+/// of `now` that differs from what the device holds laid back to it, in
+/// place, so that every mapping of the file reads it. The length stays,
+/// as the kernel's does, which the inode in memory holds.
+fn evict(s: &mut Sess, fd: c_int, synced: &[u8], now: &[u8]) {
+    if s.evict {
+        let by_fd = PathBuf::from(format!("/proc/self/fd/{fd}"));
+        s.evicted += u64::from(lay_lost(&by_fd, synced, now, now));
+    }
+}
+
+/// The pages of `p`'s file that are lost, `at` its bytes at the failure and
+/// `now` its bytes as they stand, laid back to what the device holds:
+/// whether any was.
+fn lay_lost(p: &Path, synced: &[u8], at: &[u8], now: &[u8]) -> bool {
+    use std::os::unix::fs::FileExt;
+    let laid = past_loss(synced, at, now.to_vec(), false);
+    if laid == now {
+        return false;
+    }
+    // By an open of its own: the caller's may be one that only reads, or
+    // appends.
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(p)
+        .expect("the layer's own open of a file whose pages are lost");
+    f.write_all_at(&laid, 0)
+        .expect("the layer's own write of what the device holds");
+    true
+}
+
 /// A write the session's rule names: its writeback fails, recorded on the
 /// file as `WbFault` says.
 fn writeback_failed(fd: c_int, what: &str) {
@@ -897,6 +944,7 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
     let synced = covered(s, id);
     s.tick += 1;
     let t = s.tick;
+    evict(s, fd, &synced, &now);
     s.lossy.entry(id).or_insert((t, synced, now));
     for &o in &open_at {
         s.owed.push((o, id, e));
@@ -946,6 +994,7 @@ fn lose(sid: usize, fd: c_int, e: i32) {
             let synced = covered(s, id);
             s.tick += 1;
             let t = s.tick;
+            evict(s, fd, &synced, &now);
             s.lossy.entry(id).or_insert((t, synced, now));
             for o in others {
                 s.owed.push((o, id, e));
@@ -984,6 +1033,22 @@ fn owed_error(s: &mut Sess, fd: c_int, id: Id, what: &str) -> Option<i32> {
     Some(libc::EIO)
 }
 
+/// The session's hook called as the sync `what` of `fd` begins
+/// (`Session::before_sync`).
+fn begins(fd: c_int, what: &str) {
+    let early = enter(|| {
+        let p = fd_path(fd)?;
+        let sid = find(&p)?;
+        let st = state();
+        let h = st.sessions.get(sid)?.as_ref()?.before_sync.clone()?;
+        Some((h, p))
+    })
+    .flatten();
+    if let Some((h, p)) = early {
+        h(what, &p);
+    }
+}
+
 /// A `sync_file_range`. With a wait (`SYNC_FILE_RANGE_WAIT_BEFORE` or
 /// `_AFTER`) it is a step named `sync_file_range` that reads the file's
 /// writeback error as an `fsync` does: a rule's failure of it loses what a
@@ -1004,6 +1069,9 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
     } else {
         "writeback"
     };
+    if waits {
+        begins(fd, what);
+    }
     let at = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
@@ -1014,9 +1082,18 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
     let Some((sid, fault)) = at else {
         return real();
     };
+    let overlay = |s: &mut Sess| s.overlay;
+    if waits
+        && enter(|| state().sessions.get_mut(sid)?.as_mut().map(overlay)).flatten() == Some(true)
+    {
+        return 0;
+    }
     if let Some(e) = fault {
         if waits {
-            lose(sid, fd, e);
+            // A system without the call says so and touches nothing.
+            if e != libc::ENOSYS && e != libc::EINVAL {
+                lose(sid, fd, e);
+            }
             return failed(e);
         }
         enter(|| {
@@ -1072,17 +1149,7 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
 
 /// `on_sync` up to the answer the call returns with.
 fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
-    let early = enter(|| {
-        let p = fd_path(fd)?;
-        let sid = find(&p)?;
-        let st = state();
-        let h = st.sessions.get(sid)?.as_ref()?.before_sync.clone()?;
-        Some((h, p))
-    })
-    .flatten();
-    if let Some((h, p)) = early {
-        h(what, &p);
-    }
+    begins(fd, what);
     let at = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
@@ -1582,21 +1649,6 @@ pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
 }
 
 /// # Safety
-/// libc's `fstatfs`: a watched file stands on a device, whatever the
-/// filesystem the test's directory is on.
-#[no_mangle]
-pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
-    // SAFETY: the system call of the function's own contract.
-    let rc = unsafe { libc::syscall(libc::SYS_fstatfs, fd, st) } as c_int;
-    let watched = || enter(|| find(&fd_path(fd)?)).flatten().is_some();
-    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 && watched() {
-        // SAFETY: the caller's buffer, which the call filled.
-        unsafe { (*st).f_type = libc::EXT4_SUPER_MAGIC };
-    }
-    rc
-}
-
-/// # Safety
 /// libc's `syncfs`: a sync of the directory it is asked through, and of
 /// nothing else here, which is less than the call promises.
 #[no_mangle]
@@ -1615,6 +1667,32 @@ pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_
     ret_int(on_range(fd, flags, || unsafe {
         libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags)
     }))
+}
+
+/// # Safety
+/// libc's `fstatfs`: a watched file stands on a device, whatever the
+/// filesystem the test's directory is on, or on an overlay mount
+/// (`Session::overlay`).
+#[no_mangle]
+pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
+    // SAFETY: the system call of the function's own contract.
+    let rc = unsafe { libc::syscall(libc::SYS_fstatfs, fd, st) } as c_int;
+    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 {
+        let on = enter(|| {
+            let sid = find(&fd_path(fd)?)?;
+            state().sessions.get_mut(sid)?.as_ref().map(|s| s.overlay)
+        });
+        if let Some(overlay) = on.flatten() {
+            let stands_on = if overlay {
+                libc::OVERLAYFS_SUPER_MAGIC
+            } else {
+                libc::EXT4_SUPER_MAGIC
+            };
+            // SAFETY: the caller's buffer, which the call filled.
+            unsafe { (*st).f_type = stands_on };
+        }
+    }
+    rc
 }
 
 /// # Safety
@@ -1830,13 +1908,34 @@ pub unsafe extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
 }
 
 /// # Safety
-/// libc's `fallocate`.
+/// libc's `fallocate`, the call "zero_range" where that is what it asks. A
+/// range zeroed is of blocks the file has as if none had been written,
+/// whatever a failed sync left of its pages.
 #[no_mangle]
 pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, at: i64, len: i64) -> c_int {
+    let zeroes = mode & libc::FALLOC_FL_ZERO_RANGE != 0;
+    let what = if zeroes { "zero_range" } else { "fallocate" };
     // SAFETY: as `fsync`.
-    ret_int(on_fd(fd, "fallocate", || unsafe {
+    let r = ret_int(on_fd(fd, what, || unsafe {
         libc::syscall(libc::SYS_fallocate, fd, mode, at, len)
-    }))
+    }));
+    if r == 0 && zeroes && ACTIVE.load(Ordering::Acquire) != 0 {
+        enter(|| {
+            let id = id_of_fd(fd)?;
+            for s in state().sessions.iter_mut().flatten() {
+                if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
+                    let end = ((at + len) as usize).min(lost.len());
+                    if synced.len() < end {
+                        synced.resize(end, 0);
+                    }
+                    let zeroed = (at as usize).min(end)..end;
+                    lost[zeroed.clone()].copy_from_slice(&synced[zeroed]);
+                }
+            }
+            Some(())
+        });
+    }
+    r
 }
 
 /// # Safety
@@ -2050,7 +2149,10 @@ pub fn watch(roots: &[&Path]) -> Session {
             in_flight: None,
             returned: None,
             before_sync: None,
+            overlay: false,
             writeback: None,
+            evict: false,
+            evicted: 0,
             wb: HashMap::new(),
             after_sync: None,
             torn: Vec::new(),
@@ -2215,6 +2317,13 @@ impl Session {
         self.with(|s| s.skip = Some(f));
     }
 
+    /// The session's files as an overlay mount gives them: `fstatfs` names
+    /// the filesystem, and a waited `sync_file_range` answers `0` with
+    /// nothing written, since the pages are another inode's.
+    pub fn overlay(&self) {
+        self.with(|s| s.overlay = true);
+    }
+
     /// From here an ask for a file's pages gives back none.
     pub fn keep_pages(&self) {
         self.with(|s| s.keeps = true);
@@ -2269,6 +2378,32 @@ impl Session {
     /// A rule naming writes whose writeback fails (`WbFault`).
     pub fn fail_writeback(&self, f: WbFault) {
         self.with(|s| s.writeback = Some(f));
+    }
+
+    /// From here the pages a failed sync or writeback loses leave memory
+    /// at the failure, and a read through any mapping or description of
+    /// the file has what the device holds; so do, at the call, those lost
+    /// before it. Linux marks such a page clean and may take it back at any
+    /// moment after: a test chooses the moment.
+    pub fn evict_lost(&self) {
+        enter(|| {
+            self.with(|s| {
+                s.evict = true;
+                for p in s.roots.iter().flat_map(|r| list_files(r)) {
+                    let Some(id) = id_of(&p) else { continue };
+                    let Some((_, synced, at)) = s.lossy.get(&id) else {
+                        continue;
+                    };
+                    let now = own_read("the pages lost", &p, false).unwrap_or_default();
+                    s.evicted += u64::from(lay_lost(&p, synced, at, &now));
+                }
+            });
+        });
+    }
+
+    /// The failures whose lost pages left memory (`evict_lost`).
+    pub fn evicted(&self) -> u64 {
+        self.with(|s| s.evicted)
     }
 
     /// The calls the rule failed.

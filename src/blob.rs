@@ -1627,6 +1627,16 @@ impl<B: Bytes> Blob<B> {
         self.blocks.len()
     }
 
+    /// The file's bytes outside its key section, the most its blocks take;
+    /// zero for a file with none.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn block_region_most(&self) -> u64 {
+        if self.blocks() == 0 {
+            return 0;
+        }
+        self.src.len().saturating_sub(self.index_bytes() as u64)
+    }
+
     /// The generation of the checkpoint this reader opened, and when it was
     /// written, in seconds since the Unix epoch.
     pub fn version(&self) -> (u64, u64) {

@@ -87,17 +87,19 @@ impl Bytes for Copying {
 
 type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 
-/// A segment in each of the audit's six shapes: the default; every value in
-/// blocks; compressed; 512-byte blocks; checksums off; compact records off.
+/// A segment in each of seven shapes: the default; every value in blocks;
+/// compressed; 512-byte blocks; checksums off; compact records off; and
+/// 512-byte blocks as a seal's writer lays them, most ahead of the
+/// key section.
 /// Each holds the empty key and a run of `0xff`, runs of none, a few and
 /// thirty values, fixed-width runs, and empty and 3,000-byte values.
 fn shapes() -> Vec<(Vec<u8>, Model)> {
     let dir = common::scratch("shapes");
     let mut out = Vec::new();
-    for shape in 0..6u64 {
+    for shape in 0..7u64 {
         let path = dir.join(format!("seg-{shape}.sup"));
         let opts = SegmentOptions {
-            block_size: if shape == 3 { 512 } else { 4096 },
+            block_size: if matches!(shape, 3 | 6) { 512 } else { 4096 },
             checksums: shape != 4,
             compact_records: shape != 5,
             ..SegmentOptions::default()
@@ -105,6 +107,9 @@ fn shapes() -> Vec<(Vec<u8>, Model)> {
         let mut w = SegmentWriter::create(&path, &opts).unwrap();
         w.set_inline_max(if shape == 1 { 0 } else { 64 });
         w.set_compress(shape == 2);
+        if shape == 6 {
+            w.hold_the_smaller();
+        }
         let mut r = 0x5eed ^ shape;
         let mut keys: Vec<Vec<u8>> = (0..300)
             .map(|i| {
@@ -140,7 +145,13 @@ fn shapes() -> Vec<(Vec<u8>, Model)> {
             m.insert(k, vs);
         }
         w.finish(1).unwrap();
-        out.push((std::fs::read(&path).unwrap(), m));
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(
+            key_section(&b).0 > 4096,
+            matches!(shape, 1 | 6),
+            "premise: whether shape {shape} has blocks ahead of its key section"
+        );
+        out.push((b, m));
     }
     let _ = std::fs::remove_dir_all(&dir);
     out
