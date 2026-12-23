@@ -178,6 +178,20 @@ impl Maint {
         }
     }
 
+    /// The builds at the merges' finishes and the crossing's rewarm waited
+    /// out, holding nothing the cache may be asked for (`Reader::unlent`):
+    /// a build reads its segment through the cache and rests for it to be
+    /// given back, which is a wait for this thread's pin.
+    fn join_z_finishes(&mut self) {
+        let rewarm = self.z_rewarm.take();
+        self.r.unlent(|| {
+            z_finish_wait(&self.shared);
+            if let Some(h) = rewarm {
+                let _ = h.join();
+            }
+        });
+    }
+
     /// What the writer waits for; see `MaintAsk`.
     pub(super) fn answer(&mut self, ask: MaintAsk) -> Result<()> {
         match ask {
@@ -203,8 +217,7 @@ impl Maint {
                         break;
                     }
                 }
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
                 self.sync_owed_slot(true)
@@ -228,8 +241,7 @@ impl Maint {
             MaintAsk::ZSettle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 // Every partition given its form file or its reason, one
                 // build at a time, with whatever lands meanwhile landed:

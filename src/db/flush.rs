@@ -1312,7 +1312,7 @@ impl Db {
         // upkeep, and a touch takes it back from the thread untouched.
         self.join_upkeep();
         self.maint_request(MaintAsk::Settle)?;
-        self.join_ahead();
+        self.r.unlent(|| self.join_ahead());
         // A store under a cipher whose read met a changed byte answers
         // every operation after it, a settle's among them, whatever this
         // one read (`Pager::check`).
