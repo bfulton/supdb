@@ -156,16 +156,22 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     scan_s) echo "1000|$SCAN|lag0_probe|supdb-nocachezstride 100000 1" ;;
     scan_long_s) echo "1000|$SCAN|lag0_probe|supdb-nocachezstride 100000 1 2000" ;;
     load_durable) echo "100000||load_only|supdb 100000 1" ;;
-    # The buffered arm's load ends before 8 MiB of its run's file stand
-    # unsynced (`SegmentOptions::sync_ahead`), where the writer's helper
-    # thread begins to sync it. A block leaves memory once a sync has covered
-    # it, so past that the device says at which commit each block goes, which
-    # block the next takes and which records are read from the file: at
-    # 100,000 keys one tree counted against itself was red. The durable arm
-    # syncs every commit itself, and counts the blocks' leaving.
-    load_buffered) echo "60000||load_only|supdb-ingest 60000 1" ;;
+    # A run whose commits are not synced is synced by the writer's helper
+    # thread, which starts once so much of its file is written: 8 MiB
+    # (`SegmentOptions::sync_ahead`), or two of the run's table's 1 MiB blocks
+    # where the table gives each up behind its writeback. A block leaves
+    # memory once the device has it, so past that the device says at which
+    # commit each goes, which block the next takes and which records are read
+    # from the file, and one tree counted against itself is red. So a store of
+    # the buffered arm's takes 15,000 keys here, 1.5 MiB of records, under the
+    # lower of the two, and `run` refuses a count in which the helper started.
+    # The load is of four such stores, for its slack; the commits' is of one,
+    # whose count is the same to the instruction, where a second store meets
+    # the heap the first one left. The durable arm syncs every commit itself,
+    # and counts the blocks' leaving.
+    load_buffered) echo "60000||load_only|supdb-ingest 15000 4" ;;
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
-    commit_buffered) echo "60000|$WB|load_only|supdb-ingest 60000 1" ;;
+    commit_buffered) echo "15000|$WB|load_only|supdb-ingest 15000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
     # Two probes of keys behind a namespace of forty-eight bytes, whose
     # partitions' names carry fences past what a directory takes: the point
@@ -515,6 +521,18 @@ run() { # side name
     # workspace's from a library's.
     (cd "$SRC" && callgrind_annotate --auto=no --inclusive=no --threshold=100 "$W/out/$side.$name.out") \
         >"$W/out/$side.$name.self"
+    # The writer's helper thread, by its start: none in the buffered load,
+    # whose count is the device's from there on (`probe`), and one in the
+    # durable load, or the name looked for here is no longer the thread's.
+    helper=$(grep -c 'WriterHelper>::spawn' "$W/out/$side.$name.self" || true)
+    if [ "$name" = load_buffered ] && [ "$helper" != 0 ]; then
+        echo "cost: $side load_buffered started the segment writer's helper thread, so its count follows the device: load fewer keys a store, here and in commit_buffered"
+        exit 2
+    fi
+    if [ "$name" = load_durable ] && [ "$helper" = 0 ]; then
+        echo "cost: $side load_durable names no start of the segment writer's helper thread (WriterHelper::spawn), by which load_buffered is held to none"
+        exit 2
+    fi
 }
 side() { # side [cargo option ...]: build the build directory, then count every probe on its copies
     faster_for "$SRC"
