@@ -1479,8 +1479,12 @@ mod taken_over_tests {
     /// The partition of the store that starts where `old` does.
     fn at(db: &Db, old: &Seg) -> Arc<Seg> {
         let _entered = db.entered();
-        let seg = db.segs().iter().find(|s| s.level > 0 && s.lo == old.lo);
-        seg.expect("the partition").clone()
+        at_state(db.segs(), old).clone()
+    }
+
+    fn at_state<'a>(segs: &'a [Arc<Seg>], old: &Seg) -> &'a Arc<Seg> {
+        let seg = segs.iter().find(|s| s.level > 0 && s.lo == old.lo);
+        seg.expect("the partition")
     }
 
     /// The build in flight, one told to fail (`Db::fail_next_zpage_build`),
@@ -1570,6 +1574,7 @@ mod taken_over_tests {
         let d = scratch("form");
         let o = Options {
             zpages_hold_build: false,
+            zpages_drop_raw: true,
             ..building(opts())
         };
         let mut db = Db::create(&d, o.clone()).unwrap();
@@ -1591,12 +1596,25 @@ mod taken_over_tests {
         })
         .unwrap();
         assert_eq!(serving(&db), (z, false, name.clone()), "returned");
+        at(&db, &first)
+            .z_drop_noted
+            .store(false, AtomicOrdering::Release);
         let before = db.promotions().0;
         load(&mut db, 3000..6000);
         assert!(db.promotions().0 > before, "premise: the piece promoted");
         let (now, _, closed) = serving(&db);
         assert_ne!(closed, name, "premise: closed under another name");
         assert_eq!(now, z, "the partition's form file through a promotion");
+        // The promotion's open read the ordered index, whose pages the
+        // attach had dropped: the drop is owed again.
+        db.with_maint(|m| {
+            let owed = at_state(m.segs(), &first)
+                .z_drop_noted
+                .load(AtomicOrdering::Acquire);
+            assert!(owed || m.z_redrop.iter().any(|(n, _, _)| *n == closed));
+            Ok(())
+        })
+        .unwrap();
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
