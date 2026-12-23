@@ -434,6 +434,13 @@ impl Db {
         })
     }
 
+    /// Whether `b` holds the segments of `a`, each by its reader's identity
+    /// (`Blob::id`) and in its place: what is made of the one's records is
+    /// what is made of the other's.
+    pub(super) fn same_blobs(a: &[std::sync::Arc<Seg>], b: &[std::sync::Arc<Seg>]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.blob.id() == b.blob.id())
+    }
+
     pub(super) fn store_bytes_of(dir: &Path, segs: &[std::sync::Arc<Seg>]) -> u64 {
         segs.iter()
             .filter(|s| s.level > 0)
@@ -540,7 +547,7 @@ impl Reader {
         if blocks < self.opts.scan_cache_ahead_min_blocks() {
             return;
         }
-        let gen = self.state().gen;
+        let gen = self.state().forms_gen;
         // Nothing to build: with no piece and no unsealed key every block
         // is clean, and the job would spawn a thread to find so -- 60 us
         // of the first scan over a store just flushed, a third of that
@@ -583,7 +590,7 @@ impl Reader {
         // scans see -- are filed now; the log is read on from where it
         // was, so nothing is filed twice.
         let mut since = Since::default();
-        if self.fs().log_gen.get() == gen {
+        if self.fs().log_gen.get() == self.state().gen {
             for i in from..self.fs().log_seen.get() {
                 let (id, _) = mem.log_at(i);
                 since.file(mem, id as u32);
@@ -662,7 +669,7 @@ impl Reader {
     pub(super) fn spend_ahead(&self) {
         let (_tx, rx) = std::sync::mpsc::channel();
         *self.fs().ahead.borrow_mut() = Some(Ahead {
-            gen: self.state().gen,
+            gen: self.state().forms_gen,
             handle: None,
             rx,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AHEAD_STOP)),

@@ -2514,6 +2514,11 @@ impl Maint {
                 mem,
                 frozen,
                 gen: cur.gen + 1,
+                forms_gen: if landed.is_none() && Db::same_blobs(&cur.segs, &segs) {
+                    cur.forms_gen
+                } else {
+                    cur.gen + 1
+                },
                 lives: cur.lives + u64::from(swapped_live),
                 replaced: std::sync::Mutex::new(
                     cur.replaced_after(swapped_live.then_some(&cur.mem), from),

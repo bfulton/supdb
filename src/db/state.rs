@@ -112,6 +112,12 @@ pub(super) struct State {
     /// are keyed by, so either is rebuilt when the segments or the
     /// memtables change under it.
     pub(super) gen: u64,
+    /// The generation of the last publish that changed what a block's form
+    /// is made of, the partitions, the pieces or the tables: every publish
+    /// but one of the segment work's over the segments that stood, by
+    /// identity and in their places, as a return to the plain mapping is
+    /// (`Maint::key_check_return`). What the builder ahead's forms are held to (`Ahead::gen`).
+    pub(super) forms_gen: u64,
     /// The live tables before `mem` over the store's life: bumped by
     /// every publish that replaces the live table -- a freeze, a switch,
     /// a landing that empties a handed one -- so the writer's upkeep can

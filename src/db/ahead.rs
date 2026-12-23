@@ -208,7 +208,8 @@ pub(super) struct Ahead {
     pub(super) rx: std::sync::mpsc::Receiver<Built>,
     /// The builder's word: zero to go on, `AHEAD_STOP`, or `AHEAD_REST`.
     pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    /// The generation it builds over: its forms are of that state alone.
+    /// What it builds over (`State::forms_gen`): its forms are of the states
+    /// under that mark alone.
     pub(super) gen: u64,
     /// The write log's length at the commit the builder took its
     /// watermark from: every write logged from here on is one its forms
@@ -335,8 +336,8 @@ impl Since {
     }
 }
 
-/// PROTOTYPE: one form built ahead: the state's generation it was built
-/// at, the partition by name, the block, and the form.
+/// PROTOTYPE: one form built ahead: the mark of the state it was built
+/// over (`State::forms_gen`), the partition by name, the block, and the form.
 pub(super) struct Built {
     pub(super) gen: u64,
     pub(super) name: String,
@@ -367,8 +368,8 @@ pub(super) type BlockBounds = (Option<Vec<u8>>, Option<Vec<u8>>);
 /// PROTOTYPE: forms the builder sends in one message.
 pub(super) const AHEAD_BATCH: usize = 64;
 
-/// PROTOTYPE: a commit as the builder ahead holds it: the state's
-/// generation, the watermark, the write log's length and the entry
+/// PROTOTYPE: a commit as the builder ahead holds it: the state's mark
+/// (`State::forms_gen`), the watermark, the write log's length and the entry
 /// count, all of one commit.
 pub(super) struct AtCommit {
     pub(super) gen: u64,
@@ -379,7 +380,7 @@ pub(super) struct AtCommit {
 
 impl Reader {
     /// PROTOTYPE: the builder ahead of the reader, on a handle of its
-    /// own: the state of generation `gen` held under the last commit's
+    /// own: a state under the mark `gen` (`State::forms_gen`) held under the last commit's
     /// watermark `wm`, a snapshot of the `live_len` entries that commit
     /// covers, and every block a piece or an unsealed key overlays built
     /// from the partitions, the pieces and the memtables, each form sent

@@ -1432,6 +1432,57 @@ mod taken_over_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A builder ahead that reaches its state after a return holds the one
+    /// the return published, which is made of what the commit it was named
+    /// is; one that reaches it after a publish that changed the pieces holds
+    /// none (`Reader::pin_at`).
+    #[test]
+    fn a_builder_pins_past_a_return_and_not_past_a_landing() {
+        let d = scratch("pin-at");
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, 0..3000);
+        drop(db);
+        let mut db = Db::open(&d, opts()).unwrap();
+        let mark = |db: &Db| {
+            let _entered = db.entered();
+            (db.state().gen, db.state().forms_gen)
+        };
+        let named = mark(&db);
+        let (log, len, wm) = {
+            let _entered = db.entered();
+            db.commit_at()
+        };
+        let at = AtCommit {
+            gen: named.1,
+            wm,
+            log,
+            len,
+        };
+        let r = db.reader().unwrap();
+        db.settle().unwrap();
+        let returned = mark(&db);
+        assert!(returned.0 > named.0, "premise: a return published");
+        assert_eq!(returned.1, named.1, "what a form is made of moved");
+        assert!(r.pin_at(&at), "refused over a return");
+        r.release();
+        db.append(b"key-00001x", b"more");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert!(mark(&db).1 > named.1, "a landing left the mark");
+        assert!(!r.pin_at(&at), "pinned over other pieces");
+        // A merge lands no table: the pieces go and the partitions are new.
+        let landed = mark(&db);
+        assert!(db.levels().1 > 0, "premise: a piece to merge");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.levels().1, 0, "premise: merged");
+        assert!(mark(&db).1 > landed.1, "a merge left the mark");
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A segment of one piece, which its open verified whole as it read the
     /// first key, is returned to the plain mapping as one of more is: a
     /// settle leaves neither on its checks.

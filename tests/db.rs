@@ -11566,6 +11566,95 @@ fn a_builder_ahead_of_the_reader_fills_the_cache() {
     std::hint::black_box(sink);
 }
 
+/// The forms a builder ahead has made stand across a return of the store's
+/// segments to the plain mapping (`KeyCheck::AtFirstRead`), which changes
+/// nothing a form is made of: a builder held with its first forms in hand
+/// at the scan that starts it, the segments returned while it runs, and the
+/// next scan installs every form and starts no builder of its own.
+#[test]
+fn a_builders_forms_stand_across_a_return() {
+    let d = scratch("ahead-return");
+    let opts = || Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(2 << 10),
+        l0_trigger: 64,
+        scan_block_cache: true,
+        scan_cache_ahead: true,
+        scan_cache_ahead_min_blocks: 0,
+        ahead_in_core_scans_div: 0,
+        zpages: supdb::ZPages::Off,
+        // Returned by the calls here and by no thread beside them.
+        publish_in_background: false,
+        key_check: supdb::db::KeyCheck::AtFirstRead,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    let mut m = ScanModel::default();
+    let key = |k: u32| format!("key-{k:05}");
+    for round in ["p", "r"] {
+        for k in (0..1200).step_by(3) {
+            m.append(&mut db, &key(k), round);
+        }
+        db.commit().unwrap();
+        if round == "p" {
+            db.flush().unwrap();
+            m.flushed();
+        } else {
+            db.seal().unwrap();
+        }
+    }
+    db.settle().unwrap();
+    let parts = db.levels().0;
+    assert!(
+        parts > 1 && db.levels().1 == parts,
+        "a piece over every range"
+    );
+    drop(db);
+    let db = &mut Db::open(&d, opts()).unwrap();
+    assert!(
+        db.segments_checked_as_read() > 0,
+        "premise: segments on their checks"
+    );
+    // Builders started, forms installed, and forms dropped as made of other
+    // sources than the state's (`Db::forms_events`).
+    let seen = |db: &Db| {
+        let e = db.forms_events();
+        (e[2], e[4], e[11])
+    };
+    let was = seen(db);
+    let mut sink = 0usize;
+    db.hold_ahead(true);
+    db.scan(key(0).as_bytes(), 3, kv(&mut |_k, v| sink += v.len()))
+        .unwrap();
+    assert_eq!(
+        seen(db),
+        (was.0 + 1, was.1, was.2),
+        "premise: a builder started, and none of its forms installed"
+    );
+    assert!(
+        db.segments_checked_as_read() > 0,
+        "premise: no segment returned yet"
+    );
+    db.hold_ahead(false);
+    db.settle().unwrap();
+    assert_eq!(
+        db.segments_checked_as_read(),
+        0,
+        "premise: every segment returned"
+    );
+    db.scan(key(0).as_bytes(), 3, kv(&mut |_k, v| sink += v.len()))
+        .unwrap();
+    let now = seen(db);
+    assert_eq!(now.2, was.2, "forms dropped over a return");
+    assert_eq!(now.0, was.0 + 1, "a second builder over the same sources");
+    assert!(
+        now.1 > was.1 && db.block_cache_size().0 >= parts,
+        "every partition's blocks built, the first scan's own beside the builder's: {now:?} from {was:?} over {parts}"
+    );
+    m.check(db, "the forms built before the return");
+    std::hint::black_box(sink);
+}
+
 /// A key updated in every seal is in every piece over its range, and it
 /// is one key above the partition: a block whose every key sits in
 /// sixteen pieces holds a block's worth, not sixteen, and is built rather

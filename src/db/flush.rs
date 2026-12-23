@@ -328,6 +328,7 @@ impl Db {
                 .cloned()
                 .collect(),
             gen: cur.gen + 1,
+            forms_gen: cur.gen + 1,
             lives: cur.lives,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes: cur.mean_key_bytes,
@@ -1941,6 +1942,7 @@ impl Db {
                 .chain(std::iter::once(cur.mem.clone()))
                 .collect(),
             gen: cur.gen + 1,
+            forms_gen: cur.gen + 1,
             lives: cur.lives + 1,
             replaced: std::sync::Mutex::new(cur.replaced_after(Some(&cur.mem), from)),
             mean_key_bytes: cur.mean_key_bytes,
@@ -2234,6 +2236,7 @@ impl Db {
                 mem: mem.clone(),
                 frozen: cur.frozen.clone(),
                 gen: cur.gen + 1,
+                forms_gen: cur.gen + 1,
                 lives: cur.lives + 1,
                 replaced: std::sync::Mutex::new(cur.replaced_after(Some(&cur.mem), from)),
                 mean_key_bytes: cur.mean_key_bytes,
