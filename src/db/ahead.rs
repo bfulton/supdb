@@ -447,6 +447,7 @@ impl Reader {
                 added: (0..nblocks).map(|_| Vec::new()).collect(),
                 filed: 0,
                 dirty: vec![false; nblocks],
+                unbuildable: Vec::new(),
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,

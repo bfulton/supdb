@@ -2017,9 +2017,10 @@ impl Drop for Reader {
         // segment work, gone quiet with only snapshots' pins holding what
         // waits, sleeps with no deadline on that sweep.
         self.release();
-        // Its forms go with it, and leave the count of the handles'. The
-        // engine's go with the store, and the upkeep's thread, whose handle
-        // this may be, has given back those it was lent.
+        // A caller's handle's forms go with it, and leave the count of the
+        // handles'. The engine's go with the store, and the upkeep thread's
+        // own hold their tables only while the writer's upkeep is lent
+        // (`FormsCell`).
         if self.counted {
             self.set_cache_bytes(0);
         }
@@ -2760,12 +2761,52 @@ impl Reader {
 
     #[cold]
     pub(super) fn take_back_fs(&self) -> &FormsState {
-        let fs = self.shared.upkeep.take_back();
-        // SAFETY: as in `fs`: the cell is empty, so nothing borrows it.
-        unsafe {
-            *self.fs.0.get() = Some(fs);
-            (*self.fs.0.get()).as_ref().expect("just put back")
+        if let Some(p) = self.bring_fs_home() {
+            // Not beside a panic this thread is unwinding with, where a
+            // second one aborts.
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(p);
+            }
         }
+        // SAFETY: as in `fs`: filled above.
+        unsafe { (*self.fs.0.get()).as_ref().expect("just put back") }
+    }
+
+    /// This handle's upkeep taken back from the upkeep thread, which has
+    /// it, and the panic of a pass that unwound.
+    pub(super) fn bring_fs_home(&self) -> Option<ThreadPanic> {
+        let (fs, unwound) = self.shared.upkeep.take_back();
+        if unwound.is_some() {
+            self.upkeep_unwound(fs);
+            return unwound;
+        }
+        // SAFETY: as in `fs`: the cell is empty, so nothing borrows it.
+        unsafe { *self.fs.0.get() = Some(fs) };
+        None
+    }
+
+    /// The upkeep a pass that panicked left, `half` done, given up for
+    /// one with no forms and no keys, as an open's is: a write the pass
+    /// had taken off the log and not filed is in none of what it holds.
+    /// The forms it published are marked as every reader's own to build
+    /// (`forms_drop_all`), and its builder ahead, whose list of the writes
+    /// since it began may lack the same ones, is ended. Whether the forms
+    /// are given up on the scans' reading stays as it was, since the state
+    /// and the writer's own flag say it too.
+    #[cold]
+    #[inline(never)]
+    fn upkeep_unwound(&self, half: FormsState) {
+        let fs = FormsState::new();
+        fs.forms_off.set(half.forms_off.get());
+        // SAFETY: as in `fs`: the cell is empty, so nothing borrows it.
+        unsafe { *self.fs.0.get() = Some(fs) };
+        if let Some(a) = half.ahead.borrow_mut().take() {
+            // Its own panic, if it had one, gives way to the pass's.
+            let _ = self.end_builder(a);
+        }
+        drop(half);
+        let _e = self.entered();
+        self.forms_drop_all();
     }
 
     /// Whether this handle holds its upkeep: false only for the writer's
