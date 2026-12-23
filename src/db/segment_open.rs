@@ -1509,6 +1509,38 @@ mod taken_over_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A return is counted before a reader can see it: with its publish held
+    /// before the swap, the count says every segment and the store none.
+    #[test]
+    fn a_return_is_counted_before_it_is_seen() {
+        let d = scratch("counted-first");
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, 0..3000);
+        drop(db);
+        let held = Options {
+            publish_in_background: false,
+            ..opts()
+        };
+        let mut db = Db::open(&d, held).unwrap();
+        let on_checks = db.segments_checked_as_read();
+        assert!(on_checks > 0, "premise: opened on its checks");
+        let shared = db.shared.clone();
+        shared.kept_hold.fetch_or(1, AtomicOrdering::AcqRel);
+        let seen = std::thread::spawn(move || {
+            crate::bytes::wait_for("the return at its publish", || {
+                shared.kept_holding.load(AtomicOrdering::Acquire) & 1 != 0
+            });
+            let counted = shared.key_returns[0].load(AtomicOrdering::Relaxed);
+            shared.kept_hold.fetch_and(!1, AtomicOrdering::AcqRel);
+            counted
+        });
+        db.settle().unwrap();
+        assert_eq!(seen.join().unwrap(), on_checks);
+        assert_eq!(db.segments_checked_as_read(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A segment of one piece, which its open verified whole as it read the
     /// first key, is returned to the plain mapping as one of more is: a
     /// settle leaves neither on its checks.

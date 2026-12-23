@@ -283,11 +283,13 @@ impl Maint {
             }
             return false;
         }
+        // Counted before a reader can see it: whoever finds the segments
+        // returned finds them counted.
+        self.shared.key_returns[0].fetch_add(returned.len() as u64, AtomicOrdering::Relaxed);
         self.publish_segs(segs);
         for (old, new) in &returned {
             self.builds_follow(old, new);
         }
-        self.shared.key_returns[0].fetch_add(returned.len() as u64, AtomicOrdering::Relaxed);
         true
     }
 
