@@ -14,8 +14,10 @@ and what they get from it. A store or an input that shows it is best.
 ## What is in scope
 
 - Memory unsafety reachable from the public API, from a store whose files
-  were altered, or from an object handed to the browser reader. Damage in a
-  store's files is answered with an error, never with undefined behaviour.
+  were altered, or from an object handed to the browser reader. Accidental
+  damage in a store's files is answered with an error. Files altered by
+  someone who recomputes the checksums may be answered with other data, but
+  never with undefined behaviour. A store under a cipher refuses them.
 - A store under a cipher that leaves plaintext on the device, reuses a
   nonce, or takes altered ciphertext as its own.
   [docs/encryption.md](docs/encryption.md) says what the envelope protects,

@@ -1,8 +1,20 @@
 # Encryption
 
-A published segment is encrypted by its envelope, and a live store is kept
-under a key by the kernel or by a cipher the caller supplies. Supdb ships no
-cipher. [The usage guide](rust.md) covers everything else.
+Supdb keeps data under a key in three ways, and ships no cipher: the kernel
+or the caller supplies it. [The usage guide](rust.md) covers everything else.
+
+| | a published segment | a live store, `Encryption::Kernel` | a live store, `Encryption::Cipher` |
+|---|---|---|---|
+| encrypts | one finished file, in an envelope | the store's directory, by Linux's file encryption | every file of the store, by a cipher of yours |
+| authenticates | yes | no | yes |
+| hides file names | the name is yours | yes | those that would show keys |
+| hides file sizes | no | no | no |
+| plaintext in memory | what a reader has read, bounded by `ReadOptions::keep_bytes` | the kernel's page cache | a cache the store bounds |
+| a copy of the files | stays ciphertext | is plaintext while the kernel holds the key | stays ciphertext |
+| needs | nothing | Linux, and ext4 or f2fs with `encrypt` on | Linux, and the `cipher` feature |
+
+A live store takes one of the last two, and is refused when it is opened the
+other way.
 
 ## An encrypted segment
 
@@ -49,9 +61,8 @@ docs have the layout and how many files one key should be used for.
 
 ## An encrypted store
 
-A live store is kept under a key one of two ways, and `Options::encryption`
-says which: `Encryption::None`, the default, `Encryption::Kernel` or
-`Encryption::Cipher`. Under the kernel's:
+`Options::encryption` says how: `Encryption::None`, the default,
+`Encryption::Kernel` or `Encryption::Cipher`.
 
 ### Under the kernel's encryption
 
@@ -79,7 +90,7 @@ the rest.
 
 ### Under a cipher you supply
 
-Under a cipher you supply, which needs the crate's `cipher` feature:
+It needs the crate's `cipher` feature:
 
 ```toml
 [dependencies]
@@ -103,48 +114,53 @@ let mut db = Db::create(std::path::Path::new("./store"), opts)?;
 ```
 
 Everything the store writes to its directory is sealed and authenticated:
-the segments, the log and the manifest. What that hides is the store's
-contents, not its files' names or their sizes; a segment's file goes under
-a name of the store's own making, where a plain store's carries the first
-bytes of keys. Your cipher wraps one key, the
-store's own, at `create` and unwraps it at each `open`, so your key can be
-slow to reach or kept elsewhere: it is a `supdb::crypt::KeyWrap`, which
-any `Aead` is, and which a key service implements with a wrap of its own
-form. A wrap or unwrap your service fails is the `create`'s, `open`'s or
-`cipher_rewrap`'s error, naming the step, with the directory as found. The
-store draws a key for each file and makes their ciphers with your
-constructor. It needs no filesystem feature and no
-privilege. `open` refuses a store that
-is not under the cipher it was given, and a store under a cipher is refused
-where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
-directory without the key, and `supdb::cipher_rewrap` hands a store from
-one of your keys to another by rewriting that one wrapped key. That is not
-a revocation: the store's own key does not change, so whoever holds the old
-key and an earlier copy of the marker (a backup, a snapshot) can still read
-the store, what it writes later included.
+the segments and what is built from them, the log and the manifest. A
+segment's name in the clear would carry the first bytes of keys, so a
+segment, its ordered index and its form file go under a token instead. The
+log, the manifest's slots, the lock and the marker (`supdb.cipher`) keep
+their names, so a listing shows how many files there are, their sizes and
+how far the log has rotated.
 
-The cipher is in your process, so the kernel's page cache cannot hold the
-store's plaintext, and the store keeps a cache of its own: a chunk of a
-file is decrypted where it is first read, borrowed from in place as a
-plain store borrows from the page cache, and given back once the cache is
-past `cache_bytes` and the chunk has not been read lately. A store runs in
-the cache it is given whatever its size, at the rate of its misses, and an
-`open` decrypts what an open reads of each file, not the store. Unset, the
-cache follows the room: the memory the process may use, less what the
+**Keys.** Your cipher wraps one key, the store's own, at `create` and
+unwraps it at each `open`, so your key can be slow to reach or kept
+elsewhere: it is a `supdb::crypt::KeyWrap`, which any `Aead` is, and which a
+key service implements with a wrap of its own form. A wrap or unwrap your
+service fails is the `create`'s, `open`'s or `cipher_rewrap`'s error, naming
+the step, with the directory as found. The store draws a key for each file
+and makes their ciphers with your constructor.
+
+`open` refuses a store that is not under the cipher it was given, and a
+store under a cipher is refused where none is given. `supdb::cipher_key_id`
+reads back the `key_id` of a directory without the key.
+
+**Changing your key.** `supdb::cipher_rewrap` hands a store from one of your
+keys to another by rewriting that one wrapped key. That is not a revocation:
+the store's own key does not change, so whoever holds the old key and an
+earlier copy of the marker (a backup, a snapshot) can still read the store,
+what it writes later included.
+
+**The cache.** The cipher is in your process, so the kernel's page cache
+cannot hold the store's plaintext, and the store keeps a cache of its own: a
+chunk of a file is decrypted where it is first read, borrowed from in place
+as a plain store borrows from the page cache, and given back once the cache
+is past `cache_bytes` and the chunk has not been read lately. A store runs
+in the cache it is given whatever its size, at the rate of its misses, and
+an `open` decrypts what an open reads of each file, not the store. Unset,
+the cache follows the room: the memory the process may use, less what the
 process itself holds and a margin, read again as the store runs. What the
 store holds in plaintext is memory the kernel cannot take back, as it can
 take back a plain store's page cache, so the store gives way itself as the
 process grows. A size you set is held whatever the process does beside it,
 except while one read holds more than it: what a read is lent stays until
 the read ends or rests, and a key's values are read in one piece, so a key
-whose values outrun the cache holds it past its size for that read.
-A file being written is in memory whole until it is sealed into the
-directory, so beside the cache the store holds what it has in flight, a
-seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
-store's own work waits for a cache that has run past its budget, and a read
-of yours waits only for one further past it. What the cache does not count is what any store holds
-in the process: its unsealed writes and the block cache, which has a bound
-of its own (`Options::scan_cache_bytes`).
+whose values outrun the cache holds it past its size for that read. A file
+being written is in memory whole until it is sealed into the directory, so
+beside the cache the store holds what it has in flight, a seal's or a
+merge's output (`Options::seal_bytes`, `partition_bytes`). The store's own
+work waits for a cache that has run past its budget, and a read of yours
+waits only for one further past it. What the cache does not count is what
+any store holds in the process: its unsealed writes and the block cache,
+which has a bound of its own (`Options::scan_cache_bytes`).
 
 The store's keys, and the ciphers made of them, yours included, are held
 in memory left out of a core file and locked out of swap, and zeroed where
@@ -220,8 +236,6 @@ reads the id without the key.
 
 #### What is not detected
 
-What is not detected:
-
 - without a mark, the store taken back to an earlier state of itself: the
   directory put back from an older copy, or the log cut at a record's end.
   A log page's header names what was durable under a checksum anyone can
@@ -249,8 +263,8 @@ An envelope names its version the same way, and is refused the same way.
 
 #### What it costs
 
-What it costs beside the cipher: an ordered load is written to the log as
-well as to its segment, and it is Linux only. Every option a store in the
+Beside the cipher's own time, an ordered load is written to the log as well
+as to its segment. Every option a store in the
 clear runs with, a store under a cipher runs with, the compact form's
 controller under `ZPages::Auto` among them; `ZPages::Always` builds the
 compact form there as anywhere, in either of its layouts. One mechanism
@@ -262,15 +276,3 @@ the cache holds, has decrypted and has given back. `cargo run --release
 --features cipher --example cipher_store` has the adapter and opens a store under a cache
 smaller than it, and the `supdb::db::vault` module docs have the layout,
 the keys and what is and is not refused.
-
-### Which of the two
-
-Which of the two a store wants: `Encryption::Kernel` keeps the kernel's
-page cache and every read path as it is, on ext4 or f2fs with `encrypt`
-on; it does not authenticate, and the files read as plaintext to whatever
-can read them while the kernel holds the key. `Encryption::Cipher` goes
-wherever Linux does, authenticates, leaves files that are ciphertext
-wherever they are copied, and reads through a cache you size. It is one or
-the other: a store under both would encrypt every byte twice for nothing,
-so the option takes one, and a store kept one way is refused when it is
-opened the other.
