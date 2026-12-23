@@ -1326,7 +1326,8 @@ pub struct Options {
     /// A block wide by its count of keys above the partition -- the last
     /// block, where every insert past the store's greatest key lands --
     /// copied once its walks have paid for the copy, and the copy kept past
-    /// the wide bound, the settle appending each later insert to it: every
+    /// the wide bound, the settle appending each later insert to it, for as
+    /// long as it takes no more than a part of the cache's budget: every
     /// scan that started among the inserts merged a window of the block's
     /// sources, about 50,000 instructions where a copy's walk takes a tenth
     /// of that, 385 such walks in the scrambled E at a hundred thousand

@@ -624,7 +624,7 @@ impl Reader {
                         // A hot wide block's walk pays the keys it merged
                         // toward the copy (`Reader::wide_copy_pays`).
                         let priced = self.opts.forms_copy_hot_wide() && !w.covered;
-                        let window = (from_key, limit - seen);
+                        let window = (from_key, (limit - seen).min(WIDE_WINDOW));
                         let ov = ctx.overlay_window(src, table, b, unsealed, w, window)?;
                         let merged = ov.over.len() as u64;
                         seen += ctx

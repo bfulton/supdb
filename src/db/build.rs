@@ -1468,7 +1468,10 @@ impl<'s> BuildCtx<'s> {
                 None => self.wide_form(table, b, false, true),
             });
         }
-        let room = form_room(hi - lo + ov.over.len());
+        let mut room = form_room(hi - lo + ov.over.len());
+        if self.wide_copy {
+            room = room.min(self.rd.copy_part());
+        }
         let Some(mut cb) = self.copy_block(src, pr, lo..hi, &ov, room)? else {
             return Ok(self.wide_form(table, b, false, true));
         };

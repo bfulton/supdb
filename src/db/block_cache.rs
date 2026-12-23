@@ -1176,11 +1176,32 @@ pub(super) fn form_room(entries: usize) -> usize {
         .saturating_mul(1 << 10)
         .clamp(FORM_BYTES_MIN, FORM_BYTES_MAX)
 }
-const FORM_BYTES_MIN: usize = 2 << 20;
+pub(super) const FORM_BYTES_MIN: usize = 2 << 20;
 const FORM_BYTES_MAX: usize = 1 << 30;
 // Twice the bound, and the length word a value gains where a packed copy is
 // unpacked beside at least a byte of its record, stay under 4 GiB.
 const _: () = assert!(FORM_BYTES_MAX as u64 * 2 + FORM_RUN_MAX as u64 <= u32::MAX as u64);
+
+/// Of the block cache's budget, the one part in this many a block past the
+/// wide bound may take: its copy with the lists the copy is merged through,
+/// and the copy as patches grow it (`Reader::copy_part`).
+pub(super) const COPY_PART: usize = 8;
+
+/// What a wide block's copy takes an entry it merges while it is built
+/// (`BuildCtx::materialize`): the pieces' keys as they are read and as they
+/// are merged, each source's list of keys and the two they are folded into,
+/// and the room its buffers are made with (`BuildCtx::copy_block`).
+pub(super) const COPY_ENTRY_PEAK: usize = 2 * size_of::<(&[u8], usize, usize, u32)>()
+    + size_of::<(u64, u64)>()
+    + 3 * size_of::<Over<'_>>()
+    + 16
+    + 128
+    + size_of::<[u32; 4]>();
+
+/// The most keys of a wide block a scan's walk assembles at once: a scan
+/// of more goes on from the last of them, as past any window cut short
+/// (`Overlay::cut`).
+pub(super) const WIDE_WINDOW: usize = 4096;
 
 /// The headroom, in bytes, a sparse form's values are given for runs still
 /// to come: sixteen of a long run is room no form will fill.

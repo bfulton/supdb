@@ -4933,7 +4933,7 @@ impl Reader {
     /// fits, appended where it does not, inserted where the form lacks the
     /// key; a clean block becomes the one-delta sparse form. The form's
     /// bytes are re-counted, a form grown past twice its live bytes, or
-    /// past twice what one is built to hold (`form_room`), is unlisted for
+    /// past the most one may grow to (`most_grown`), is unlisted for
     /// a rebuild, and a sparse form grown dense asks the fill
     /// to convert it.
     ///
@@ -4956,7 +4956,8 @@ impl Reader {
             .settle_run_bytes
             .fetch_add(run.len() as u64, AtomicOrdering::Relaxed);
         let (ents, held) = table.slots[b].as_deref().map_or((0, 0), Cached::copied);
-        if held + key.len() + run.len() > 2 * form_room(ents) {
+        let grown = held + key.len() + run.len();
+        if grown > 2 * FORM_BYTES_MIN && grown > self.most_grown(ents) {
             self.unlist(at, b, table);
             return Ok(());
         }
@@ -5352,7 +5353,37 @@ impl Reader {
     /// fifty, bought at a third of the copy's price; paired against it the
     /// scrambled E read 0.95-1.07x over four sittings with the unscrambled E,
     /// which walks nothing wide, leaning as far.
+    ///
+    /// And whether the copy is one the cache can hold: what its build takes
+    /// is known by its entries before the first of its lists is made
+    /// (`COPY_ENTRY_PEAK`), and past a block's part of the budget the block
+    /// is walked a window at a time for as long as it stands so.
     pub(super) fn wide_copy_pays(&self, w: &WideBlock, entries: usize) -> bool {
-        w.walks >= 2 && w.rent_keys >= entries as u64
+        w.walks >= 2
+            && w.rent_keys >= entries as u64
+            && entries.saturating_mul(COPY_ENTRY_PEAK) <= self.copy_part()
+    }
+
+    /// The most bytes one block past the wide bound takes of the block
+    /// cache, its copy's build included: a part of the budget (`COPY_PART`),
+    /// a caller's handle's of its share, and no bound where there is no
+    /// budget.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn copy_part(&self) -> usize {
+        match self.cache_budget() {
+            0 => usize::MAX,
+            budget => budget / COPY_PART,
+        }
+    }
+
+    /// The most bytes of keys and values patches grow a form of `entries`
+    /// keys to, asked of one past twice the least room a form is given:
+    /// twice what it is built to hold (`form_room`), and no more than a
+    /// block's part of the budget (`copy_part`).
+    #[cold]
+    #[inline(never)]
+    fn most_grown(&self, entries: usize) -> usize {
+        (2 * form_room(entries)).min(self.copy_part())
     }
 }
