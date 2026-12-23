@@ -20767,7 +20767,7 @@ fn a_freeze_past_the_frozen_tables_bytes_waits_for_the_front_to_land() {
 #[test]
 fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     let d = scratch("frozen-bytes-auto");
-    let db = Db::create(&d, common::options()).unwrap();
+    let db = Db::create(&d, common::machine_options()).unwrap();
     let (_, bound) = db.frozen_bytes_held();
     let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
         let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
