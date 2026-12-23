@@ -20518,11 +20518,13 @@ fn a_writer_freezes_into_room_while_three_seals_are_held() {
     let key = |k: u32| format!("key-{k:05}");
     for (name, base) in scan_path_arms() {
         let (mut db, mut m, _) = partitions_under_a_piece(&format!("three-held-{name}"), base);
-        let watch = Watchdog::arm("a freeze waited for a held seal: the list had no room");
         let w0 = db.seal_waits();
         db.hold_seal_landing(true);
         for f in 0..3u32 {
+            // The freeze alone is watched: nothing else here waits.
+            let watch = Watchdog::arm("a freeze waited for a held seal: the list had no room");
             freeze_one_of_three(&mut db, &mut m, f);
+            drop(watch);
             assert_eq!(
                 db.frozen_tables(),
                 f as usize + 1,
@@ -20530,7 +20532,6 @@ fn a_writer_freezes_into_room_while_three_seals_are_held() {
             );
             m.check(&db, &format!("{name}: the writer over {} frozen", f + 1));
         }
-        drop(watch);
         let w = db.seal_waits();
         assert_eq!(
             (
