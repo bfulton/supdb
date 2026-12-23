@@ -620,22 +620,29 @@ impl Db {
 
     /// Every file of `dir` whose bytes an open trusts because it reads them,
     /// and syncs or builds on, taken from the device (`vault::from_device`):
-    /// the manifest's slots, the log's files, the runs of ordered ingest and
-    /// the ranges an open noted. A sync of any may have failed in a life
-    /// before this one. A segment a slot names is none of them: it was named
-    /// once its fsync had returned, and one named before
-    /// (`Options::manifest_pending`) is asked where it is read back
-    /// (`Db::pending_whole`).
+    /// the manifest's slots, the log's files, the runs of ordered ingest, the
+    /// ranges an open noted and, in the clear, the segments' ordered indexes,
+    /// which are written unsynced (`Options::ord_durable`) and held to their
+    /// checksum once, where the open maps them. A sync or a writeback of any
+    /// may have failed in a life before this one. A segment a slot names is
+    /// none of them: it was named once its fsync had returned, and one named
+    /// before (`Options::manifest_pending`) is asked where it is read back
+    /// (`Db::pending_whole`). Nor is a form file, synced before it has its
+    /// name, or any file of a store in one data file, which a slot lists once
+    /// a sync has covered it. Under a cipher an index is its envelope, and
+    /// each chunk read of it is held to its tag.
     pub(super) fn from_device(dir: &Path) -> Result<()> {
+        let clear = vault::under(dir).is_none();
         for name in vault::names(dir)? {
             let log = name.starts_with("wal-") && !name.ends_with(".aside");
             let run = name.starts_with("direct-") && name.ends_with(".tmp");
             let slot = MANIFEST_SLOTS.contains(&name.as_str());
             let range = Db::cov_range(&name).is_some();
-            if log || run || slot || range {
+            let index = clear && name.starts_with("ord-");
+            if log || run || slot || range || index {
                 let p = dir.join(&name);
                 let taken = vault::from_device(&p).and_then(|written| match written {
-                    // Which no step after this syncs.
+                    // Which no step after this syncs, written where it lies.
                     true if range => vault::open(&p)?.sync_data(),
                     _ => Ok(()),
                 });

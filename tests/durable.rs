@@ -23077,3 +23077,57 @@ fn a_kept_slot_failure_with_no_frames(merge: bool) {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A creation asks the system which directories above the store's are there,
+/// once each at most, and answers the system's error where it says nothing:
+/// read as "not there", every answer refused sent the walk above the root
+/// and round again until the memory was gone. Nothing is made.
+#[test]
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+fn a_creation_that_may_not_ask_what_is_there_is_refused() {
+    let root = scratch("may-not-ask");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = root.join("a").join("store");
+    let refused = std::thread::scope(|s| {
+        s.spawn(|| {
+            // Every ask of a path's attributes answers `EACCES`, on this
+            // thread and those it starts.
+            let op = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
+            let (answer, eacces) = (0x06, 0x0005_0000 | libc::EACCES as u32);
+            let mut filter = [
+                op(0x20, 0, 0, 0),
+                op(0x15, libc::SYS_statx as u32, 1, 0),
+                op(0x15, libc::SYS_newfstatat as u32, 0, 1),
+                op(answer, eacces, 0, 0),
+                op(answer, 0x7fff_0000, 0, 0),
+            ];
+            let prog = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            // SAFETY: the two calls read `prog` and the filter it points at,
+            // which stand while they run, and change what this thread may
+            // ask.
+            unsafe {
+                assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+                let rc = libc::syscall(libc::SYS_seccomp, 1, 0, &prog);
+                assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            }
+            std::fs::metadata("/").expect_err("premise: the ask is refused");
+            Db::create(&d, base()).map(drop)
+        })
+        .join()
+        .unwrap()
+    });
+    let e = refused.expect_err("the system said nothing of the path");
+    let mut under = std::error::Error::source(&e);
+    let mut said = format!("{e}");
+    while let Some(u) = under {
+        said += &format!(": {u}");
+        under = u.source();
+    }
+    assert!(said.contains("Permission denied"), "{said}");
+    assert!(!root.join("a").exists(), "nothing made");
+    drop(Db::create(&d, base()).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+}

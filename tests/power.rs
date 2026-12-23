@@ -1989,7 +1989,7 @@ fn the_pages_a_failed_sync_lost_read_as_the_device_holds_them_once_given_back() 
             };
             assert_eq!(rc, 0);
             let mut want = device.clone();
-            if again {
+            if again && !kept {
                 want[8192..].fill(2);
             }
             let read = std::fs::read(&p).unwrap();
@@ -1997,6 +1997,14 @@ fn the_pages_a_failed_sync_lost_read_as_the_device_holds_them_once_given_back() 
             s.cut_now();
             s.restore(Mode::Drop);
             assert_eq!(std::fs::read(&p).unwrap()[..8192], want[..8192]);
+            if again {
+                let last = std::fs::read(&p).unwrap().split_off(8192);
+                assert_eq!(
+                    last,
+                    want[8192..],
+                    "a page kept past its failed first write"
+                );
+            }
             drop(s);
             let _ = std::fs::remove_dir_all(&d);
         }
@@ -2094,6 +2102,216 @@ fn an_open_after_a_failed_sync_takes_only_what_the_device_holds() {
                 }
             }
         }
+    }
+}
+
+/// A log whose pages an open could not give back is copied, synced and named
+/// before the open trusts it, and no step of that loses a commit: a cut
+/// before each of the open's steps, and each of the copy's calls refused,
+/// leave a store that opens with every commit a sync had covered, and the
+/// open that comes through sweeps the copy's temp name.
+#[test]
+fn a_held_log_is_copied_with_no_step_that_loses_a_commit() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let temp = |d: &Path| names(d).into_iter().any(|n| n.ends_with("held.tmp"));
+    let mut left = 0;
+    for (form, opts) in forms() {
+        // A store closed with two commits durable in its log, its pages
+        // held: the count finds each of a clean file's.
+        let make = |tag: &str| {
+            let d = scratch(&format!("held-{form}-{tag}"));
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            for b in 0..2 {
+                for i in (b * 10..b * 10 + 10).rev() {
+                    db.put(&key(i), &[7; 100]);
+                }
+                db.commit().unwrap();
+            }
+            db.crash();
+            s.keep_pages();
+            (d, s)
+        };
+        let whole = |d: &Path, tag: &str| {
+            let db = Db::open(d, opts.clone()).unwrap_or_else(|e| panic!("{form} {tag}: {e}"));
+            for i in 0..20 {
+                assert_eq!(read_vec(&db, &key(i)), [[7; 100]], "{form} {tag}: {i}");
+            }
+            drop(db);
+            assert!(!temp(d), "{form} {tag}: the temp name swept");
+        };
+        // Its steps, and that a copy of the log is among them.
+        let (d, s) = make("count");
+        let from = s.steps();
+        let db = Db::open(&d, opts.clone()).unwrap();
+        let steps = s.steps() - from;
+        drop(db);
+        let trail = s.trail().join("\n");
+        assert!(trail.contains("held.tmp"), "{form}: premise: {trail}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        for n in 1..=steps {
+            for mode in [Mode::Drop, Mode::Tear(n), Mode::Tear(n + 1000)] {
+                let tag = format!("cut-{n}-{mode:?}");
+                let (d, s) = make("cut");
+                s.cut_at(s.steps() + n);
+                let db = Db::open(&d, opts.clone()).unwrap();
+                s.cut_now();
+                drop(db);
+                s.restore(mode);
+                drop(s);
+                left += usize::from(temp(&d));
+                whole(&d, &tag);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+        for call in ["fsync", "rename", "fsync the directory"] {
+            for nth in 0.. {
+                let tag = format!("{call} {nth} refused");
+                let (d, s) = make("refused");
+                let (mut at, mut copied) = (0, false);
+                let real = d.clone();
+                s.fault(Box::new(move |w: &str, p: &Path| {
+                    let held = p.to_string_lossy().ends_with("held.tmp");
+                    let hit = match call {
+                        "fsync the directory" => w == "fsync" && copied && p == real,
+                        _ => w == call && held,
+                    };
+                    copied |= w == "rename" && held;
+                    at += usize::from(hit);
+                    (hit && at == nth + 1).then_some(libc::EIO)
+                }));
+                let opened = Db::open(&d, opts.clone());
+                let fired = s.faults() > 0;
+                assert_eq!(opened.is_err(), fired, "{form} {tag}");
+                assert!(!temp(&d), "{form} {tag}: no copy left");
+                drop(opened);
+                s.cut_now();
+                s.restore(Mode::Drop);
+                drop(s);
+                whole(&d, &tag);
+                let _ = std::fs::remove_dir_all(&d);
+                if !fired {
+                    assert!(nth > 0, "{form} {tag}: premise");
+                    break;
+                }
+            }
+        }
+    }
+    assert!(left > 0, "premise: a cut left the copy under its temp name");
+}
+
+/// What a killed process left written and not synced is in the page cache
+/// dirty: the open has it written back and takes it from there, with no copy
+/// of the file and no sync the policy did not ask for.
+#[test]
+fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
+    for (form, o) in forms() {
+        let d = scratch(&format!("dirty-{form}"));
+        let opts = Options {
+            sync: SyncPolicy::EveryN(1000),
+            ..o
+        };
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in (0..10).rev() {
+            db.put(format!("k{i}").as_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+        db.crash();
+        let from = s.trail().len();
+        let db = Db::open(&d, opts).unwrap();
+        for i in 0..10 {
+            assert_eq!(read_vec(&db, format!("k{i}").as_bytes()), [[7; 100]]);
+        }
+        let did = s.trail().split_off(from);
+        let of = |what: &str, name: &str| did.iter().any(|t| t.contains(what) && t.contains(name));
+        assert!(of("sync_file_range", "wal-"), "{form}: premise: {did:#?}");
+        assert!(!of("", "held.tmp"), "{form}: {did:#?}");
+        assert!(!of("fdatasync", "wal-"), "{form}: {did:#?}");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// An ordered index is written unsynced and held to its checksum once, where
+/// an open maps it, so the open takes it from the device: one whose
+/// writeback failed is found whole in the page cache, and once the kernel
+/// gave its pages back a scan from a key went to where the device's bytes
+/// said, with no error. One that does not check is made again, synced.
+#[test]
+fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
+    let key = |i: usize| format!("k{:06}", i * 7).into_bytes();
+    const N: usize = 3000;
+    for kept in [false, true] {
+        let tag = format!("kept {kept}");
+        let d = scratch(&format!("lost-ord-{kept}"));
+        let opts = Options {
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(128 << 10),
+            l0_trigger: 1,
+            direct_puts: false,
+            ..common::files(base())
+        };
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in (0..N).rev() {
+            db.put(&key(i), &(i as u32).to_le_bytes());
+        }
+        db.commit().unwrap();
+        db.flush().and_then(|()| db.settle()).unwrap();
+        db.close().unwrap();
+        // Each index as a life whose device refused its writeback
+        // leaves it: whole in the cache, and nothing on the device.
+        s.fail_writeback(Box::new(|_, p| named(p, "ord-")));
+        let ords: Vec<String> = names(&d)
+            .into_iter()
+            .filter(|n| n.starts_with("ord-"))
+            .collect();
+        assert!(!ords.is_empty(), "{tag}: premise");
+        for n in &ords {
+            let bytes = std::fs::read(d.join(n)).unwrap();
+            std::fs::remove_file(d.join(n)).unwrap();
+            std::fs::write(d.join(n), bytes).unwrap();
+        }
+        s.fail_writeback(Box::new(|_, _| false));
+        if kept {
+            s.keep_pages();
+        }
+        let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let right = |db: &Db, when: &str| {
+            for i in 0..N {
+                let mut got = None;
+                db.scan(
+                    &key(i),
+                    1,
+                    common::kv(&mut |k: &[u8], _: &[u8]| got = Some(k.to_vec())),
+                )
+                .unwrap();
+                assert_eq!(got, Some(key(i)), "{tag}: {when}: the scan from key {i}");
+            }
+        };
+        right(&db, "as opened");
+        // The kernel takes the pages back, as it may at any time.
+        for n in &ords {
+            let f = std::fs::File::open(d.join(n)).unwrap();
+            // SAFETY: an advice on an open file.
+            let rc = unsafe {
+                use std::os::fd::AsRawFd;
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
+            };
+            assert_eq!(rc, 0);
+        }
+        right(&db, "with its pages given back");
+        drop(db);
+        s.cut_now();
+        s.restore(Mode::Drop);
+        drop(s);
+        let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        right(&db, "after a cut");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

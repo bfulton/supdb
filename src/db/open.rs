@@ -222,30 +222,33 @@ impl Db {
         let dir = &std::path::absolute(dir)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
+        // Whether something is at `p`; where the system does not say, that,
+        // and never that nothing is there.
+        let there = |p: &Path| {
+            vault::try_exists(p)
+                .map_err(|e| vault::wanted(e, "the attributes of its directory (statx)"))
+        };
         // The directories whose names the creation makes durable below:
         // the store's, whoever made it, since a creation killed before its
         // barrier leaves one the next finds standing, and each missing one
-        // above it, which this makes.
+        // above it, which this makes: at most the path's own, however the
+        // system answers of them.
         let mut fresh: Vec<&Path> = vec![dir];
-        fresh.extend(dir.ancestors().skip(1).take_while(|p| !vault::exists(p)));
+        for p in dir.ancestors().skip(1) {
+            if there(p)? {
+                break;
+            }
+            fresh.push(p);
+        }
         // Whether the creation makes the directory itself, which a refusal
         // then takes back (`put_back`).
         let made_dir = std::cell::Cell::new(false);
         let make_dir = || -> Result<()> {
-            made_dir.set(!vault::exists(dir));
+            made_dir.set(!there(dir)?);
             // The door (tests/data/door.txt): the store's real directory, which holds the marker
             // before any vault exists.
             #[allow(clippy::disallowed_methods)]
-            std::fs::create_dir_all(dir).map_err(|e| {
-                // A directory that is there and cannot be asked after is
-                // answered as something else in its place.
-                match vault::dir_exists(dir) {
-                    Err(why) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        vault::wanted(why, "the attributes of its directory (statx)")
-                    }
-                    _ => e,
-                }
-            })
+            std::fs::create_dir_all(dir)
         };
         make_dir()?;
         // A step up to the store's lock, taken again from the directory's
@@ -253,9 +256,7 @@ impl Db {
         // under it: once the `LOCK` is made nobody else removes it.
         let standing = |step: &dyn Fn() -> Result<StoreLock>| loop {
             match step() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !vault::exists(dir) => {
-                    make_dir()?
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !there(dir)? => make_dir()?,
                 r => return r,
             }
         };

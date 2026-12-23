@@ -6735,13 +6735,25 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// A writeback that failed left its pages in the page cache clean: a read
 /// finds them, and an fsync finds nothing to write and answers `Ok`, over
 /// bytes the device never took. So the clean pages are given back, and a read
-/// after this takes the device's. What the kernel's count finds held after it
-/// -- a page dirty or mapped, every page where there is no such advice or no
-/// such count -- is written again where it lies, with the bytes it holds,
-/// which makes it dirty: the store's next sync of the file, whose policy says
-/// when, covers it. No sync is made here, and the answer is whether any page
-/// was written. A page the device took may still be in the device's own cache,
-/// so that sync is owed where none was.
+/// after this takes the device's. Where the kernel's count finds pages held
+/// after it, those a process that died left dirty are written back and waited
+/// for, which is no sync, and the ask is made again (`DROP_ASKS`). A
+/// writeback that fails there answers nothing here: its pages are clean then,
+/// and go with the rest.
+///
+/// Pages still held -- mapped by another process, or on a filesystem with no
+/// device under it -- are copied (`copied_anew`), never written again where
+/// they lie: ext4 leaves a block whose first write failed marked unwritten
+/// while its page counts as mapped, and the same bytes written there and
+/// fsynced with an `Ok` read as zeroes once the cache is dropped. The copy is
+/// synced whatever the policy: a file made anew is no file of the store's
+/// until its bytes are on the device. Off Linux, where there is neither the
+/// advice nor the count, every page is written again where it lies, for the
+/// store's next sync of the file to cover, and the answer says so: `true`
+/// where the file was written and not synced.
+///
+/// A page the device took may still be in the device's own cache, so the
+/// policy's sync is owed as before.
 ///
 /// The length is the kernel's, which a failed append may leave past what the
 /// device holds: the pages there, given back, read as zeroes, which end a
@@ -6754,35 +6766,76 @@ pub(crate) fn from_device(path: impl AsRef<Path>) -> Result<bool> {
     let path = path.as_ref();
     #[cfg(feature = "cipher")]
     if let Behind::Vault(v, name) = behind(path) {
-        if !passes(&name) {
-            return v.envelope(&name).map_or(Ok(false), from_device);
-        }
+        let at = match passes(&name) {
+            true => Some(v.real().join(&name)),
+            false => v.envelope(&name),
+        };
+        return at.map_or(Ok(false), |p| taken(&p, HELD_ENVELOPE));
     }
+    taken(path, HELD)
+}
+
+/// The temp names a held file is copied under (`copied_anew`): of a seal's
+/// form, and of an envelope's under a cipher, which an open sweeps.
+const HELD: &str = "seal-held.tmp";
+#[cfg(feature = "cipher")]
+const HELD_ENVELOPE: &str = "x-held.tmp";
+
+/// `from_device` of a file of the directory's own, a copy of it made under
+/// the name `tmp` beside it.
+fn taken(path: &Path, tmp: &str) -> Result<bool> {
     let f = match open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         f => f?,
     };
-    f.drop_all();
-    let len = f.len()?;
-    let held = f.pages_cached(0, 0);
-    let page = match &held {
-        Some(p) if p.iter().all(|b| b & 1 == 0) => return Ok(false),
-        Some(_) => crate::bytes::os_page_size() as u64,
-        None => 1 << 16,
-    };
-    let to = open_write(path)?;
-    let mut buf = Vec::new();
-    for at in (0..len).step_by(page as usize) {
-        let out = |p: &Vec<u8>| p.get((at / page) as usize).is_some_and(|b| b & 1 == 0);
-        if held.as_ref().is_some_and(out) {
-            continue;
+    if cfg!(target_os = "linux") {
+        for ask in 0..=DROP_ASKS {
+            if ask > 0 {
+                let _ = f.written_back(0, 0);
+            }
+            f.drop_all();
+            if f.cached_pages(0, 0) == Some(0) {
+                return Ok(false);
+            }
         }
-        buf.resize(page.min(len - at) as usize, 0);
+        let tmp = path.with_file_name(tmp);
+        return copied_anew(&f, path, &tmp)
+            .map(|()| false)
+            .inspect_err(|_| {
+                let _ = remove_file(&tmp);
+            });
+    }
+    copy_bytes(&f, &open_write(path)?)?;
+    Ok(f.len()? > 0)
+}
+
+/// `f`, the file at `path`, made anew: its bytes copied to `tmp`, that file
+/// synced and renamed over `path`, and the directory synced, so that a crash
+/// at any step leaves `path` naming one of the two whole.
+#[cold]
+#[inline(never)]
+fn copied_anew(f: &File, path: &Path, tmp: &Path) -> Result<()> {
+    let to = create(tmp)?;
+    copy_bytes(f, &to)?;
+    to.sync_all().map_err(sync_failed)?;
+    rename(tmp, path)?;
+    sync_dir(path.parent().unwrap_or(path))
+}
+
+/// Every byte `f` reads as, written to `to` at its place.
+fn copy_bytes(f: &File, to: &File) -> Result<()> {
+    let len = f.len()?;
+    let mut buf = Vec::new();
+    for at in (0..len).step_by(COPY_STEP) {
+        buf.resize((COPY_STEP as u64).min(len - at) as usize, 0);
         f.read_exact_at(&mut buf, at)?;
         to.write_all_at(&buf, at)?;
     }
-    Ok(len > 0)
+    Ok(())
 }
+
+/// What `copy_bytes` reads and writes at once.
+const COPY_STEP: usize = 1 << 20;
 
 /// A manifest slot's bytes made durable as the page cache holds them: an
 /// fdatasync of `f`, the file at `path` as the open read it, recorded once
@@ -7296,6 +7349,12 @@ pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
         Behind::Vault(v, name) => v.files().contains_key(&name),
         Behind::One(o, name) => o.holds(&name) || path.exists(),
     }
+}
+
+/// Whether something is at `path`, a path of no store of this process's; an
+/// error where the system does not say, which `exists` reads as nothing there.
+pub(crate) fn try_exists(path: &Path) -> Result<bool> {
+    path.try_exists()
 }
 
 /// Whether `path`'s bytes are in the directory: the file, or under a
