@@ -6880,8 +6880,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// file that can be made again from others, and is held to a checksum of its
 /// own at each open, needs none. Off Linux, where there is neither the
 /// advice nor the count, every page is written again where it lies, for the
-/// store's next sync of the file to cover, and the answer says so: `true`
-/// where the file was written and not synced.
+/// store's next sync of the file to cover, and the answer says so.
 ///
 /// A page the device took may still be in the device's own cache, so the
 /// policy's sync is owed as before.
@@ -6893,7 +6892,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// does not find is out of the cache or not filled, and is read again.
 ///
 /// Under a cipher a segment is its envelope, the file on the device.
-pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
+pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<Taken> {
     from_device_but(path, synced, 0, 0)
 }
 
@@ -6907,7 +6906,7 @@ pub(crate) fn from_device_but(
     synced: bool,
     head: u64,
     from: u64,
-) -> Result<bool> {
+) -> Result<Taken> {
     let path = path.as_ref();
     #[cfg(feature = "cipher")]
     if let Behind::Vault(v, name) = behind(path) {
@@ -6915,11 +6914,22 @@ pub(crate) fn from_device_but(
             true => Some(v.real().join(&name)),
             false => v.envelope(&name),
         };
-        return at.map_or(Ok(false), |p| {
+        return at.map_or(Ok(Taken::Dropped), |p| {
             taken(&p, HELD_ENVELOPE, synced, (head, from))
         });
     }
     taken(path, HELD, synced, (head, from))
+}
+
+/// What became of a file an open took from the device (`from_device`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    /// Its pages given back, or none there to give.
+    Dropped,
+    /// Another file under its name, durable.
+    Copied,
+    /// Written again where it lies, and not synced.
+    Written,
 }
 
 /// The temp names a held file is copied under (`copied_anew`): of a seal's
@@ -6930,9 +6940,9 @@ const HELD_ENVELOPE: &str = "x-held.tmp";
 
 /// `from_device_but` of a file of the directory's own, a copy of it made under
 /// the name `tmp` beside it.
-fn taken(path: &Path, tmp: &str, synced: bool, (head, from): (u64, u64)) -> Result<bool> {
+fn taken(path: &Path, tmp: &str, synced: bool, (head, from): (u64, u64)) -> Result<Taken> {
     let f = match open(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Taken::Dropped),
         f => f?,
     };
     if cfg!(target_os = "linux") {
@@ -6964,18 +6974,18 @@ fn taken(path: &Path, tmp: &str, synced: bool, (head, from): (u64, u64)) -> Resu
                 }
             }
             if out || f.in_memory() {
-                return Ok(false);
+                return Ok(Taken::Dropped);
             }
         }
         let tmp = path.with_file_name(tmp);
         return copied_anew(&f, path, &tmp, synced)
-            .map(|()| false)
+            .map(|()| Taken::Copied)
             .inspect_err(|_| {
                 let _ = remove_file(&tmp);
             });
     }
     copy_bytes(&f, &open_write(path)?)?;
-    Ok(f.len()? > 0)
+    Ok(Taken::Written)
 }
 
 /// `f`, the file at `path`, made anew: its bytes copied to `tmp`, that file
@@ -8768,7 +8778,12 @@ pub(crate) mod tests {
             // it is mapped.
             let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
             assert_eq!(m[..], bytes[..], "premise: every page mapped");
-            assert!(!from_device(&p, true).unwrap());
+            let want = if device {
+                Taken::Copied
+            } else {
+                Taken::Dropped
+            };
+            assert_eq!(from_device(&p, true).unwrap(), want);
             let made = std::fs::metadata(&p).unwrap().ino() != before;
             assert_eq!(made, device, "{}", d.display());
             assert_eq!(std::fs::read(&p).unwrap(), bytes);

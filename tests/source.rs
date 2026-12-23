@@ -206,6 +206,7 @@ const DOOR: &[&str] = &[
     "sync_made",
     "from_device",
     "from_device_but",
+    "Taken",
     "try_exists",
     "hold_one",
     "one_under",

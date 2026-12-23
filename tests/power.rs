@@ -8324,3 +8324,156 @@ fn a_run_cut_before_at_and_past_its_last_syncs_end_is_read_to_its_last_marker() 
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A run of ordered ingest a killed process left whose pages the kernel
+/// loses after an open has given them back, another party told of it: a sync
+/// of the store's that answers `Ok`, the open's or the one after, covers what
+/// the open read of it, and one that cannot says so. And a run the open made
+/// a copy of is finished in the copy.
+#[test]
+fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let mut answers = [0; 3];
+    for (form, o) in forms() {
+        for policy in [SyncPolicy::EveryN(1 << 30), SyncPolicy::Always] {
+            for (lost, inside) in [("run", true), ("run copied", false)] {
+                // A run under a cipher is memory until it closes.
+                let run = lost.starts_with("run");
+                if run && form.contains("cipher") {
+                    continue;
+                }
+                let tag = format!("{form} {policy:?} {lost} inside {inside}");
+                let d = scratch("told-elsewhere");
+                let opts = Options {
+                    sync: SyncPolicy::EveryN(1 << 30),
+                    direct_ingest: run,
+                    direct_puts: run,
+                    seal_bytes: if run { 8 << 10 } else { 24 << 10 },
+                    ..o.clone()
+                };
+                let s = std::sync::Arc::new(cutfs::watch(&[&d]));
+                let mut db = Db::create(&d, opts.clone()).unwrap();
+                db.hold_seal_landing(true);
+                let k =
+                    |i: usize| format!("k{:06}", if run { i } else { 999_999 - i }).into_bytes();
+                // A run takes a value its record holds, and its bytes reach
+                // its file as it closes.
+                let v = |i: usize| vec![i as u8; if run { 200 } else { 700 }];
+                for i in 0..60 {
+                    db.put(&k(i), &v(i));
+                    // A run is begun by a commit of ascending keys, several.
+                    if !run || i % 20 == 19 {
+                        db.commit().unwrap();
+                    }
+                }
+                db.crash();
+                let mut logs: Vec<String> = names(&d)
+                    .into_iter()
+                    .filter(|n| {
+                        n.starts_with(if run { "direct-" } else { "wal-" })
+                            && !n.ends_with(".guard")
+                    })
+                    .collect();
+                logs.sort();
+                assert!(logs.len() > usize::from(!run), "{tag}: premise: {logs:?}");
+                let long = |n: &String| std::fs::metadata(d.join(n)).unwrap().len() > 7000;
+                assert!(
+                    !run || long(&logs[0]),
+                    "{tag}: premise: a run of records: {:?}",
+                    names(&d)
+                        .iter()
+                        .map(|n| (n.clone(), std::fs::metadata(d.join(n)).unwrap().len()))
+                        .collect::<Vec<_>>()
+                );
+                match lost {
+                    "older" => drop(logs.pop()),
+                    "live" | "torn" => drop(logs.drain(..logs.len() - 1)),
+                    _ => {}
+                }
+                // A tail behind the last commit, which the open cuts.
+                if lost == "torn" {
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(d.join(&logs[0]))
+                        .unwrap();
+                    std::io::Write::write_all(&mut f, &[7; 40]).unwrap();
+                }
+                // Another party's sync, told the failure.
+                let mine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let party = mine.clone();
+                s.fault(Box::new(move |w: &str, _: &Path| {
+                    (party.load(SeqCst) && w == "fdatasync").then_some(libc::EIO)
+                }));
+                let told = std::sync::Arc::new(AtomicU32::new(0));
+                let (heard, dir) = (told.clone(), d.clone());
+                let tell = move || {
+                    mine.store(true, SeqCst);
+                    for l in &logs {
+                        let f = std::fs::File::open(dir.join(l)).unwrap();
+                        heard.fetch_add(u32::from(f.sync_data().is_err()), SeqCst);
+                    }
+                    mine.store(false, SeqCst);
+                };
+                if inside {
+                    let (tell, once) = (tell.clone(), AtomicU32::new(0));
+                    s.before_sync(std::sync::Arc::new(move |_: &str, p: &Path| {
+                        if named(p, "manifest") && once.fetch_add(1, SeqCst) == 0 {
+                            tell();
+                        }
+                    }));
+                }
+                if lost == "run copied" {
+                    s.keep_pages();
+                }
+                let again = Options {
+                    sync: policy,
+                    ..opts.clone()
+                };
+                let opened = inside && policy == SyncPolicy::Always;
+                let ok = match Db::open(&d, again.clone()) {
+                    Err(e) => {
+                        assert!(inside, "{tag}: {e}");
+                        answers[0] += 1;
+                        false
+                    }
+                    Ok(mut db) => {
+                        db.hold_seal_landing(true);
+                        // The run a copy was made of is finished, and gone.
+                        if !inside && !run {
+                            tell();
+                        }
+                        // Under `Always` the open's own answer says that
+                        // what it read is durable; under the other a sync's
+                        // after it does.
+                        let r = if opened {
+                            Ok(())
+                        } else {
+                            for i in 60..64 {
+                                db.put(&k(i), &v(i));
+                            }
+                            db.commit().and_then(|()| db.sync())
+                        };
+                        answers[if r.is_ok() { 1 } else { 2 }] += 1;
+                        db.crash();
+                        r.is_ok()
+                    }
+                };
+                let premise = told.load(SeqCst) > 0 || lost == "run copied";
+                assert!(premise, "{tag}: premise: somebody is told");
+                if ok {
+                    s.cut_now();
+                    s.restore(cutfs::Mode::Drop);
+                    let db = Db::open(&d, again)
+                        .unwrap_or_else(|e| panic!("{tag}: the sync answered Ok: {e}"));
+                    for i in 0..if opened { 60 } else { 64 } {
+                        let there = read_vec(&db, &k(i)) == [v(i)];
+                        assert!(there, "{tag}: the sync answered Ok, and {i} is lost");
+                    }
+                }
+                drop(s);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+    assert!(answers[0] > 0 && answers[1] > 0, "premise: {answers:?}");
+}
