@@ -6492,12 +6492,6 @@ fn the_coverage_run_is_the_test_groups_with_the_cipher() {
     let test = of(&check[from..from + len], "fuzz_seeds fuzz_range ");
     assert_eq!(test.len(), 4, "{test:?}");
     assert_eq!(of(&cover, "range "), test);
-    for held in [
-        "none=$(empty \"$target/run.log\")",
-        "python3 scripts/cover.py --entered \"$dir/functions.txt\" \"$dir/cover.lcov\" || return 1",
-    ] {
-        assert!(cover.iter().any(|l| l == held), "{held}");
-    }
 }
 
 /// The oldest Rust the crate builds with, as a reader of the usage guide

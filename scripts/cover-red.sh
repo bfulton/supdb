@@ -4,7 +4,7 @@
 # report): a report that has not said "could not read" of counts that are
 # missing or wrong has earned no "lines unreached" of the run's.
 #
-#   sh scripts/cover-red.sh DIR      # DIR: a run's, with raw/ and objects.txt
+#   sh scripts/cover-red.sh DIR      # DIR: a run's, with raw/, objects.txt and runs.log
 #
 # Each case is the run's directory with one thing wrong, and must end with
 # exit 1 and its own words; the last line is `cover-red: every case red`.
@@ -17,6 +17,8 @@
 #                      (the shell, in place of the run's binaries)
 #   a stranger's       the run's binaries all but one: the profile holds the
 #                      counts of a binary the run does not name
+#   a binary idle      the run's log has a binary in which no test passed
+#   counts dropped     llvm-cov's report reads each function as never entered
 # and of the profile's functions against the report's, by hand, each exit 1:
 #   counts dropped     a function counted reads as never entered, or is gone
 #   counts of nothing  no function is counted
@@ -35,7 +37,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 dir=${1:?the run directory}
-[ -d "$dir/raw" ] && [ -s "$dir/objects.txt" ] || {
+[ -d "$dir/raw" ] && [ -s "$dir/objects.txt" ] && [ -s "$dir/runs.log" ] || {
   echo "cover-red: $dir is no run's directory" >&2
   exit 2
 }
@@ -51,7 +53,7 @@ fresh() {
   for f in "$dir"/raw/*.profraw; do
     ln -s "$f" "$work/case/raw/"
   done
-  cp "$dir/objects.txt" "$work/case/objects.txt"
+  cp "$dir/objects.txt" "$dir/runs.log" "$work/case/"
 }
 
 # The case must fail, with the words it is for.
@@ -186,6 +188,26 @@ red "another build's" "left no counts"
 fresh
 sed '$d' "$dir/objects.txt" >"$work/case/objects.txt"
 red "a stranger's" "the counts of a binary the run does not name"
+
+fresh
+printf '     Running tests/idle.rs (idle-1)\ntest result: ok. 0 passed; 0 failed; 2 ignored\n' >>"$work/case/runs.log"
+red "a binary idle" "no test of the binaries above passed"
+
+# A python3 that takes every entry out of the report before it is compared.
+fresh
+mkdir "$work/bin"
+cat >"$work/bin/python3" <<EOF
+#!/bin/sh
+if [ "\$2" = --entered ]; then
+  sed 's/^FNDA:[0-9]*,/FNDA:0,/' "\$4" >"\$4.none" && mv "\$4.none" "\$4" || exit 9
+fi
+exec $(command -v python3) "\$@"
+EOF
+chmod +x "$work/bin/python3"
+path=$PATH
+PATH="$work/bin:$PATH"
+red "counts dropped" "functions it counts read as never entered"
+PATH=$path
 
 # scripts/cover.py alone, over lcov files made by hand.
 py() {
