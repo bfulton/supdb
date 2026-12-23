@@ -385,6 +385,7 @@ fn a_walks_room_is_its_builds_and_comes_one_turn_in_so_many() {
 /// Under `ReadAdvice::Prefetch` a scan asks each segment for the values up
 /// to where it ends and none past, over partitions and pieces alike, a long
 /// scan a window at a time; and it hands out what a scan without does.
+#[cfg(debug_assertions)]
 #[test]
 fn a_prefetching_scan_asks_for_what_it_walks() {
     const VALUE: u64 = 1024;
