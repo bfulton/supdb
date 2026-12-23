@@ -4078,6 +4078,13 @@ impl Vault {
         Ok(false)
     }
 
+    /// The path of `name`'s envelope in a store of files, where a slot read
+    /// or a landing gave it one.
+    fn envelope(&self, name: &str) -> Option<PathBuf> {
+        let disk = self.files().get(name)?.disk.clone()?;
+        self.one().is_none().then(|| self.real.join(disk.name()))
+    }
+
     /// Whether `name`'s envelope -- the one a slot read named for it -- is
     /// in the directory.
     fn on_device(&self, name: &str) -> bool {
@@ -6400,9 +6407,25 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// -- a page dirty or mapped, every page where there is no such advice or no
 /// such count -- is written again where it lies, with the bytes it holds,
 /// which makes it dirty: the store's next sync of the file, whose policy says
-/// when, covers it. No sync is made here, and the answer is whether any was.
+/// when, covers it. No sync is made here, and the answer is whether any page
+/// was written. A page the device took may still be in the device's own cache,
+/// so that sync is owed where none was.
+///
+/// The length is the kernel's, which a failed append may leave past what the
+/// device holds: the pages there, given back, read as zeroes, which end a
+/// log's walk, and the open cuts the file at that end. The count misses no
+/// page a read would find: it finds held a page under writeback, and one it
+/// does not find is out of the cache or not filled, and is read again.
+///
+/// Under a cipher a segment is its envelope, the file on the device.
 pub(crate) fn from_device(path: impl AsRef<Path>) -> Result<bool> {
     let path = path.as_ref();
+    #[cfg(feature = "cipher")]
+    if let Behind::Vault(v, name) = behind(path) {
+        if !passes(&name) {
+            return v.envelope(&name).map_or(Ok(false), from_device);
+        }
+    }
     let f = match open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         f => f?,
