@@ -1,6 +1,7 @@
 # Supdb roadmap
 
-Open work, by priority and then by area. An item is what is open, why it
+Open work on the engine, by priority and then by area, and after it the
+[chores](#chores) of its tests, tools and source. An item is what is open, why it
 matters and when it is done. High priority is a wrong answer, an interface or
 format that is harder to change later, a number not yet fair to publish, a
 store the memory bound kills, or a cell a comparator wins by more than a
@@ -33,45 +34,50 @@ commit named with it, which `git fetch origin
   and a hundredth of `supdb-nocache`'s, and under 1.25 GiB they do in some
   reps. Done when they read level with `supdb-nocache` in every rep.
 - **An open that reads what it needs.** An open after a crash is slower than
-  LMDB's at every size, by hundreds of times at three million keys, and slower
-  than RocksDB's from 100,000. The cold open of a closed store is the same
-  against both, because it checks every key section
-  (`Options::key_check`). Done when the open's time no longer grows with the
-  store, or grows with what the log holds alone, and both opens read level
-  with RocksDB's.
-- **An open after a crash, priced by its parts.** An open that finds a merge
-  held at its landing costs half again one that does not, and no test bounds
-  an open's time or its reads. Done when its phases are stamped, a recovery is
-  in a bounded row, and the check of an unnamed segment reads what it needs
-  and not the whole file.
+  LMDB's at every size, by about a hundred times at three million keys after
+  an ordered load and three hundred after a shuffled one, and slower than
+  RocksDB's from 100,000 keys, or 30,000 after a shuffled load. A cold open of
+  a closed store trails LMDB's at every size and RocksDB's from 30,000,
+  because it checks every key section (`Options::key_check`). A merge held at
+  its landing by the crash adds half again, and no test bounds an open's time
+  or its reads. Done when its phases are stamped, a recovery is in a bounded
+  row, the check of an unnamed segment reads what it needs and not the whole
+  file, and both opens read level with RocksDB's, growing with what the log
+  holds and not with the store.
 - **The forms stood down through point operations.** On one thread FASTER
-  leads A and F at most sizes in memory, and the smaller sizes of B and D,
-  because the scans' forms are kept current beside every commit. Done when the
-  mixes read level with `supdb-heldinplace` in both orders at 100,000 and
-  300,000 keys, with E and the scans no slower. Design:
+  leads F, the plain A and the scrambled D at every size in memory, and the
+  smaller sizes of the rest but E, because the scans' forms are kept current
+  beside every commit. Done when the mixes read level with `supdb-heldinplace`
+  in both orders at 100,000 and 300,000 keys, with E and the scans no slower.
+  Design:
   [`docs/measurements.md`](docs/measurements.md#beside-faster-in-memory).
 - **The one writer's get beside FASTER's.** A get makes three dependent loads
   to a value where the shared table makes two, which is what is left of F's
   loss once the forms stand down. Done when F's gets read level or ahead in
   both orders at 100,000 keys.
 - **The held arm under a bound beside FASTER.** FASTER leads the shuffled load
-  by two to two and a half times, the full rewrite's burst at ten million
-  keys, most mixes at three million, and the p99 of a read at three million.
-  The load's part is the partitioning at the flush, an [acceptable
-  loss](bench/DESIGN.md#acceptable-losses) for what it buys; the bursts and
-  the mixes are not decomposed. Done when each reads level or ahead under both
-  bounds, or is stated as a price.
+  by two to two and a half times, where the ordered load leads it by two; and
+  the full rewrite's burst at ten million keys, most mixes at three million,
+  and the p99 of a read at three million. The load's part is the partitioning
+  at the flush, an [acceptable loss](bench/DESIGN.md#acceptable-losses) for
+  what it buys; the bursts and the mixes are not decomposed. Done when each
+  reads level or ahead under both bounds, or is stated as a price.
 - **The held log's small bursts.** FASTER takes the one-percent burst at
   10,000 keys at twice the rate. Done when it reads level in both orders.
 - **Buffered bursts.** RocksDB without a sync leads all three update bursts at
   nearly every size in memory, by up to two and a half times. The durable
   arm's are level or ahead. Done when the buffered arm's are.
 - **The buffered arm against LMDB without sync.** LMDB leads the ordered load
-  below a million keys, the tails of its commits, and over random ids the
-  scrambled E mix. Done when each is won in both orders.
-- **The durable ordered load at small sizes.** LMDB leads it on average at
-  10,000 to 30,000 keys and at 300,000, by up to a fifth. Part is the
-  [drain](bench/DESIGN.md#acceptable-losses). Done when it reads level.
+  below a million keys, by up to a quarter, and the tail of its commits at
+  every size; Supdb leads the shuffled load and its tail at every size. Over
+  random ids LMDB leads the scrambled E mix. Done when each is won in both
+  orders.
+- **The durable ordered load.** LMDB leads it on average at 10,000 to 30,000
+  keys and at 300,000, by up to a fifth, and leads the p99 of its commits at
+  ten million under both bounds, by more than half again. The shuffled load
+  leads LMDB's at every size, its p99 with it. Part of the small sizes' is the
+  [drain](bench/DESIGN.md#acceptable-losses). Done when the rate and the p99
+  read level.
 - **The first read pass past memory beside the load's builds.** At four times
   the bound the first pass of reads runs while the store finishes the form
   builds its load left. Its p99 is behind RocksDB's at either value and LMDB's
@@ -91,10 +97,17 @@ commit named with it, which `git fetch origin
   the arm without advice to the kernel (`supdb-noadvice`) reads it several
   times faster. Done when the two engines are paired on one host, and it is
   ahead in both orders with the burst no slower.
-- **Keys of several values past memory.** LMDB reads keys of eight values
-  (`multi`) at about twice the rate at ten million keys under both bounds, and
-  with a shorter tail. Done when it reads level. The form for it is *A form
-  for keys with gaps and runs of several values*, below.
+- **Keys of several values, and keys with gaps.** LMDB reads keys of eight
+  values (`multi`) at about twice the rate at ten million keys under both
+  bounds, and with a shorter tail. The stride form holds one value of one
+  width a key, so everything else reads raw or compact. A form for these is
+  designed in `docs/runs-form-design.md` at `6889cc8`. Done when it is built,
+  and `multi` and random ids read level with LMDB under both bounds.
+- **A snapshot's hold against the comparators.** A snapshot held across a
+  rewrite keeps 2.6 to 5.2 bytes on disk a byte stored and up to 1.6 in
+  memory, where LMDB keeps up to 1.8 on disk, RocksDB about one, and neither
+  any in memory. A pin holds every state retired after it. Done when the cell
+  is level at every rung, or the hold is stated as a price.
 
 ### Evidence
 
@@ -102,15 +115,16 @@ commit named with it, which `git fetch origin
   are of consecutive numbers, which Supdb has a layout for, and of one
   100-byte value a key. Done when a full row and both bounded rows of random
   ids, a row of 1 KB values and a release's held-out row are committed at the
-  engine the README quotes, and its results say what they read.
+  engine the README quotes, its results say what they read, and the rows of
+  ids carry the counts that show RocksDB is a tree of levels (`sst_levels`,
+  `appended_per_record`).
 - **A row from one dedicated machine.** The rows come from virtual machines of
-  three CPU models, with no hardware counters, and most of their stores in
-  memory are smaller than the host's shared cache. Done when a full row is
-  taken on one dedicated machine, over a ladder that passes its last-level
+  three CPU models, with no hardware counters and no more than three reader
+  threads. Most of their stores in memory are smaller than the host's shared
+  cache, and `full`, specified to reach 1.5 times the machine's memory, stops
+  at three million keys. Done when a full row is taken on one dedicated
+  machine of sixteen cores or more, over a ladder that passes its last-level
   cache and its memory.
-- **The full ladder past memory.** `full` is specified to reach 1.5 times the
-  machine's memory, and its rows stop at three million keys. Done when one
-  reaches it.
 - **The bounded figure across what it turns on.** The bounded rows hold stores
   of 0.26 to 1.08 times their bound, of values that compress by half. Done
   when the bounded roster is committed at twice the bound at ten million keys
@@ -132,18 +146,12 @@ commit named with it, which `git fetch origin
 - **A larger-than-memory B-tree in the roster.** LMDB is the only B-tree here,
   and it reads through a mapping. Done when one with a buffer pool of its own,
   such as WiredTiger, is a bounded comparator, or the owner turns it down.
-- **RocksDB read as a tree of levels.** The full rows of numbered keys carry
-  the counts that show it is one (`sst_levels`, `appended_per_record`). Done
-  when a full row of ids does too.
-- **The shuffled load's bytes written.** The suite counts them
-  (`load-shuffled device_bytes_per_byte`), no committed row holds them, and
-  [`docs/design.md`](docs/design.md) gives a model of them alone. Done when a
-  full row has them for every engine and the model stands beside them.
-- **Sizes after a shuffled load.** Bytes on disk are read after the ordered
-  load alone, where LMDB fills its pages. Done when the shuffled load records
-  them too.
-- **More than three readers.** No row has more than three reader threads. Done
-  when one from a machine of sixteen cores or more is committed.
+- **The shuffled load's bytes, written and kept.** The suite counts the bytes
+  the shuffled load writes (`load-shuffled device_bytes_per_byte`) and no
+  committed row holds them; [`docs/design.md`](docs/design.md) gives a model
+  of them alone. Bytes on disk are read after the ordered load alone, where
+  LMDB fills its pages. Done when a full row has both for every engine, the
+  model beside the first.
 - **Latency past one quantity.** The full rows carry the p50, p99 and p99.9 of
   a read and the p99 and p99.9 of a commit beside a rewrite. Done when they
   are drawn as figures.
@@ -162,11 +170,11 @@ commit named with it, which `git fetch origin
   that says which stripe the thread holds (`STRIPE_MARK`), and the closure's
   next write waits for good. Done when a second hold under a hold is refused
   or kept beside the first, with a test that waits without the fix.
-- **A store's thread that gives up its count before the store.** The finish
-  build's thread (`ZFinish::build`) drops its count (`Life`) before its
-  `Shared`, so it can tear the store down after whoever waited for it has
-  returned; under a cipher that panics the thread. Done when the store's state
-  goes while the thread is counted, at every such closure.
+- **A store's thread that gives up its count before the store.** Some of the
+  store's threads drop their count (`Life`) before their `Shared`, so one can
+  tear the store down after whoever waited for it has returned; under a cipher
+  that panics the thread. The form builders do not: they drop what they hold
+  under the count. Done when every such closure does as they do.
 - **An open tells a synced run's damaged note from an unsynced run's.** A run
   of one synced commit whose note is damaged is dropped as an unsynced run is:
   damage read as absence. Done when the open has a witness that a sync covered
@@ -222,11 +230,12 @@ commit named with it, which `git fetch origin
   crate. Done when a store opens with a key and nothing else, the contract is
   on the trait with known answers to test an adapter by, and the suite has an
   arm of it.
-- **An export and an import in a standard format.** A store under a cipher
-  keeps no reader of an earlier layout, so crossing a release is the caller's
-  own scan and load. Wanted: every key and its values as JSON Lines, streamed,
-  with the first line saying how each column is encoded. Done when a file one
-  release exported is imported to an equal store by every later one.
+- **An export and an import in a standard format.** A release reads the store
+  formats back to `STORE_FORMAT_OLDEST`, and past that, or to another engine,
+  crossing is the caller's own scan and load. Wanted: every key and its values
+  as JSON Lines, streamed, with the first line saying how each column is
+  encoded. Done when a file one release exported is imported to an equal store
+  by every later one.
 - **The page layer.** A cipher reaches the engine as an envelope a file, a
   memory file while it is written and a sealed record in the log, each a
   special case. Wanted: one module that stores a page of plaintext as one
@@ -288,9 +297,11 @@ commit named with it, which `git fetch origin
   keys in a partition take its scans off the bulk walk, a fifth to a quarter
   slower. Done when they read level with the scans of a settled store, over
   ids and numbered keys.
-- **The ordered load beside the builds ahead.** They cost it about a tenth.
-  Done when it reads level, or the [price](bench/DESIGN.md#acceptable-losses)
-  is chosen again beside `supdb-noland` in the roster.
+- **The ordered load beside the builds ahead.** They cost it 0.85-0.89x at
+  five million keys under 640 MiB, where the shuffled load reads 0.99-1.04x
+  ([measured](docs/measurements.md#builds-ahead-at-the-landings)). Done when
+  it reads level, or the [price](bench/DESIGN.md#acceptable-losses) is chosen
+  again beside `supdb-noland` in the roster.
 - **A build's flush left to the next commit.** A form build that keeps its file
   in the page cache leaves up to 146 MB for the next commit's sync, which then
   takes a tenth of a second ([the
@@ -340,22 +351,6 @@ commit named with it, which `git fetch origin
 - **`flatindex`'s in-place variants out of the public API.** `plan`,
   `plan_inline`, `encode` and `encode_inline` take slack for updates in place
   that no engine path writes. Done when they are the crate's own.
-
-### Tests, checks and tools
-
-- **The fuzz stages the writer's writes over a shared table, which the engine
-  lands at once.** So a power cut can keep part of what the model holds as one
-  batch (seed 16015932 of `share`). Done when the model takes such a write as
-  it lands.
-- **The fuzz's held-drop reach fails a range that draws few held logs with
-  frames.** (`rollback` 16023100..16023200.) Done when the reach is asked for
-  only where the draws can give it.
-- **A race test that finds the builder ahead already installed.**
-  `an_install_that_finds_the_builder_ended_joins_it` never asserts that the
-  builder still runs when its scan returns. Done when a seam holds it.
-- **A fuzz run that answers ok over a store's thread that panicked.** Done when
-  a panic on any thread of a store fails the run that saw it, with a red
-  input.
 
 ## Low priority
 
@@ -627,10 +622,6 @@ commit named with it, which `git fetch origin
   pairing of each with RocksDB's group commit.
 - **Seals below 32 MB.** Done when a smaller seal is paired at the row's rungs
   and the threshold is chosen by it.
-- **A form for keys with gaps and runs of several values.** The stride form holds
-  one value of one width a key, so everything else reads raw or compact.
-  Designed in `docs/runs-form-design.md` at `6889cc8`. Done when it is built
-  and paired against LMDB over random ids and over keys of eight values.
 - **The hash table at an exact load.** It is sized to a power of two. An exact
   size costs fewer bytes a key and longer misses, and changes the format. Done
   when both are priced.
@@ -698,11 +689,6 @@ commit named with it, which `git fetch origin
   when four busy loops raise the refusals by nothing, what makes a control dear
   on a quiet machine is named by a count, and a refused cell is an absence in
   its row with the run going on.
-- **A snapshot's hold against the comparators.** What a snapshot held across a
-  rewrite keeps is about five bytes on disk and five in memory a byte stored,
-  where LMDB and RocksDB keep about one on disk and none in memory. A pin holds
-  every state retired after it. Done when the cell is level at every rung, or
-  the hold is stated as a price.
 
 ### API and bindings
 
@@ -724,21 +710,14 @@ commit named with it, which `git fetch origin
 - **The browser's reader says whether it verified a file's blocks.**
   `Blob::block_checksums` has no export in the module. Done when it has, and
   `web/` tests a file written without checksums.
-- **Concurrent writers with conflict detection.** Transactions from several
-  threads that commit or are refused on a conflict.
-- **Reverse scans.** Every scan runs forward.
-- **Range delete.** Deleting a range without a tombstone a key.
-- **Batched point reads (`MultiGet`).** Several keys in one call, and a workload
-  in which each comparator uses its own form of the same.
-- **Column families.** Independent key spaces that share a log and commit
-  together.
-- **Wide columns.** Named columns within a key's value, read and written apart.
-- **User-defined timestamps.** A version a caller supplies, readable as of a
-  timestamp.
-- **TTL and compaction filters.** Values that expire, and a hook that drops or
-  rewrites records as merges pass over them.
-- **Tracing and replay.** A store's operations recorded and replayed against
-  another store or engine.
+- **Features not built.** Transactions from several threads that commit or are
+  refused on a conflict; reverse scans; range deletes without a tombstone a
+  key; batched point reads (`MultiGet`), with a workload in which each
+  comparator uses its own form; column families that share a log and commit
+  together; wide columns; user-defined timestamps, readable as of one; TTL and
+  compaction filters; and tracing a store's operations and replaying them
+  against another. Done for each when the owner has turned it down here, or it
+  is built with a test, a section of the guide and a cell in the suite.
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.
@@ -746,9 +725,9 @@ commit named with it, which `git fetch origin
   still running after a store is dropped. Done when `close` and `Drop` join
   both, or each is called detached where it is spawned.
 - **What a publish ships.** `publish = false` stands until the owner says
-  otherwise. Before one: an `include` that leaves out the suite and the
-  documents, the `cdylib` that every dependent now links moved to a crate of
-  its own, and `cargo audit` in a workflow.
+  otherwise. Done when `cargo package` leaves out the suite and the documents,
+  the `cdylib` that every dependent now links is a crate of its own, and
+  `cargo audit` runs in a workflow.
 - **An S3 key outside the plain characters.** `web/s3.mjs` signs the path encoded
   and fetches it raw, so a key with `?`, `#` or `%` does not reach its object.
   Done when the path fetched is the path signed, held by a test.
@@ -762,14 +741,43 @@ commit named with it, which `git fetch origin
   keeps the segment work polling. Done when a count says so for each and both
   sleep, held by tests.
 
+## Chores
+
+Work on what holds the engine, not on the engine itself.
+
+### First
+
+- **The fuzz stages the writer's writes over a shared table, which the engine
+  lands at once.** So a power cut can keep part of what the model holds as one
+  batch (seed 16015932 of `share`). Done when the model takes such a write as
+  it lands.
+- **The fuzz's held-drop reach fails a range that draws few held logs with
+  frames.** (`rollback` 16023100..16023200.) Done when the reach is asked for
+  only where the draws can give it.
+- **A race test that finds the builder ahead already installed.**
+  `an_install_that_finds_the_builder_ended_joins_it` never asserts that the
+  builder still runs when its scan returns. Done when a seam holds it.
+- **A fuzz run that answers ok over a store's thread that panicked.** Done when
+  a panic on any thread of a store fails the run that saw it, with a red
+  input.
+
 ### Tests, checks and tools
 
-- **One rule for what holds a change, read from one place.** Three gates judge a
-  change's speed (the duet, the pairing gate, the series'), each with its own
-  verdict, and `supdev` runs one of them. Done when `supdev` holds a change by
-  one rule at a changed default, a request and a merge, chooses the cells by
-  what was lost and what they cost to run, and the documents name the command
-  and restate none of it.
+- **One rule for what holds a change, read from one place.** Three gates judge
+  a change's speed (the duet, the pairing gate, the series'), each with its
+  own verdict, and `supdev` runs one of them. The pairing gate has four faults
+  besides. It has no floor on a resolved loss, and two builds that differ in
+  nothing on a scan's path read cells worse by half a percent to six. Every
+  round takes the arms in the plan's order, so what one arm leaves behind
+  reads as the next arm's loss. A phase that did nothing in a minority of reps
+  is not refused, nor is a base that is the head until the red input has run.
+  And three of a read's paths take the table's word whether or not a table
+  will ask for it. Done when `supdev` holds a change by one rule at a changed
+  default, a request and a merge, and the documents name the command and
+  restate none of it; a count taken in both binaries names what moves between
+  identical code, and the rule allows what that reads at; a sitting gives each
+  arm every predecessor (`run::rep_order`); and each of the rest has a test
+  that fails without it, a planted loss's among them.
 - **A check that has run answers from its record.** Whether a tree was checked
   under another commit's name is read by hand. Done when each group is keyed by
   a hash of what it reads and exits with the recorded code where that key has
@@ -779,25 +787,10 @@ commit named with it, which `git fetch origin
   Python, the gates' verdicts included. Done when only what installs the
   toolchain is, with `scripts/layout.py` still linking nothing of the crate.
 - **What a duet cannot time.** `perf` runs both builds on one CPU ([The
-  duet](bench/DESIGN.md#the-duet)), so nothing fails a merge that slows threads
-  that contend, a cold read, readers beside a writer, or a wait on the device.
-  Done when each has a check that has caught a planted slowdown and passes on
-  code that did not move.
-- **Cells that move between two builds of one engine source.** The pairing gate
-  has no floor on a resolved loss, and two builds that differ in nothing on a
-  scan's path read cells worse by half a percent to six. Done when a count
-  taken in both binaries names what moves, and the rule allows what identical
-  code reads at, with a red input that still fails a planted loss.
-- **A pairing's arms have one predecessor each.** Every round of the pairing gate
-  takes the arms in the plan's order, so a change to what one arm leaves behind
-  reads as the next arm's loss. Done when a sitting's rounds give each arm every
-  predecessor (`run::rep_order`).
-- **Four places the pairing's checks stop short.** Above one rep, a phase that
-  did nothing in a minority of reps is not refused; the self-test does not hold
-  that the base is built through the check of its tree; a base that is the head
-  is refused only after the red input has run; and three of a read's paths take
-  the table's word whether or not a table will ask for it. Done when each has a
-  test that fails without it.
+  duet](bench/DESIGN.md#the-duet)), so nothing fails a merge that slows
+  threads that contend, a cold read, readers beside a writer, or a wait on the
+  device. Done when each has a check that has caught a planted slowdown and
+  passes on code that did not move.
 - **The scales are named for their size.** `bench run --scale quick` takes most
   of an hour, and `full` is also a length of `perf`. Done when they are `small`
   and `large`, and rows saved under the old names still read.
@@ -843,9 +836,10 @@ commit named with it, which `git fetch origin
 - **A creation's steps that are not syncs failed by a test.** The power-cut layer
   fails syncs alone. Done when it can fail a name change, and the test fails
   every step of a creation.
-- **The crash seam's threads with no hold.** A piece merge, the builder ahead,
-  the sampler and a form file's warm cannot be held in flight at a crash. Done
-  when each can, and its mutant fails.
+- **The crash seam's threads with no hold.** A piece merge and the builder
+  ahead cannot be held in flight at a crash, as the sampler and a form file's
+  warm can (`Reader::hold_zpage_thread`, `hold_zpage_warm`). Done when each
+  can, and its mutant fails.
 - **Two states of the settle no test builds.** A frozen batch cut by a budget,
   and the cache's bind at the fill's check; and no test fails a
   `State::keeps_short` that reads the position before the kept list. Done when
@@ -864,10 +858,11 @@ commit named with it, which `git fetch origin
 - **Miri in a gate.** It found the memtable's index freed under a live borrow
   and runs in no gate. Done when a group outside the default set runs the
   library's tests under it and is green.
-- **Formal checks beyond the loom models.** In the order of their cost: a loom
-  model of the upkeep word's hand-over; Kani harnesses that no decode panics or
-  reads out of range and no flipped byte is an answer; and a model of the
-  commit, the seal and the manifest over the kernel's crash states.
+- **Formal checks beyond the loom models.** Done when a loom model holds the
+  upkeep word's hand-over; Kani harnesses hold that no decode panics or reads
+  out of range and no flipped byte is an answer; and a model of the commit,
+  the seal and the manifest runs over the kernel's crash states. Each fails on
+  a planted defect. They stand in the order of their cost.
 - **What no second reader has read.** The last repairs of the encryption work
   were read by whoever launched them. Done when `git diff 99d44af 09cadec --
   src tests/source.rs scripts` has been reviewed by someone else.
@@ -881,13 +876,13 @@ commit named with it, which `git fetch origin
   other build inlined a function, on loop-head padding, and on a renamed type.
   Done when declared groups are held to their net and padding is left out, each
   with a red input, and a tree that pays nothing reads green.
-- **A count that moves with its source unchanged.** `Reader::patch_block` counts
-  one instruction a call more in `land` with its source and its callees' the
-  same. Done when a bisect of the branch against `283d193e` names the hunk.
-- **A library function's count that moves with its placement.** `memcmp` takes a
-  longer path near the end of a page, so the length of the environment moves a
-  count past its allowance. Done when placement cannot move a verdict, with one
-  binary under two environments green and an added compare red.
+- **A count that moves with its source unchanged.** `Reader::patch_block`
+  counts one instruction a call more in `land` with its source and its
+  callees' the same. And `memcmp` takes a longer path near the end of a page,
+  so the length of the environment moves a count past its allowance. Done when
+  a bisect of the branch against `283d193e` names the hunk, and placement
+  cannot move a verdict, with one binary under two environments green and an
+  added compare red.
 - **A cost bound written once a function.** `scripts/cost-hot.txt` names some
   functions on several lines and the largest bound holds. Done when each is on
   one line and a second is refused.
@@ -902,7 +897,7 @@ commit named with it, which `git fetch origin
 - **A budget for the wasm module's size.** Done when `web/build.sh` fails past a
   declared size.
 
-### Code and its documentation
+### The source
 
 - **The stride readers' borrow held by its type.** Under a cipher they index a
   borrow of the whole cache, sound because each page is asked for first and not
@@ -916,11 +911,10 @@ commit named with it, which `git fetch origin
   cache counts no advice; three red inputs outside the tree run nowhere. Done
   when each is fixed or run.
 - **Unsafe code's contracts in types and checks.** `prefetch_lines` forms
-  addresses outside its allocation; `MmapBytes::open` is safe, and a file
-  changed under it is not; five types that own raw pointers are built in safe
-  code; nine invariants are held by `debug_assert!` alone. Done when the first
-  wraps, the second's contract is stated, the third take an `unsafe fn` or a
-  `Box`, and the fourth are asserts off the hot path or say what holds them.
+  addresses outside its allocation; five types that own raw pointers are built
+  in safe code; nine invariants are held by `debug_assert!` alone. Done when
+  the first wraps, the second take an `unsafe fn` or a `Box`, and the third
+  are asserts off the hot path or say what holds them.
 - **Structures nothing fills, and a field nothing reads.** Nothing fills
   `Seg.ranks` and `BlockTable.dense`, and their readers stand;
   `SegmentWriter::last_value` is set and never read. Done when each is out.
