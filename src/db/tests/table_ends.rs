@@ -145,6 +145,56 @@ fn a_tables_ends_refuse_and_take_nothing() {
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
 }
 
+/// A run's entry names a key its record holds across two blocks by a copy,
+/// marked by the bit the copies' arena ends at: the last copy below it
+/// reads back as the key it is, and the next is refused with nothing taken.
+#[test]
+fn a_runs_copied_keys_end_at_the_bit_that_marks_them() {
+    let run = MemTable::new_ordered(
+        BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        },
+        false,
+    );
+    // SAFETY: the table is this test's own, written on its thread.
+    let writing = || unsafe { Writing::for_test() };
+    let key = |i: usize| format!("{i:03}{:k<4000}", "").into_bytes();
+    // A value that leaves less of the stream's block than the next key.
+    let value = vec![1u8; (1 << STREAM_SHIFT) - 6000];
+    run.append_ordered(writing(), &key(0), &value).unwrap();
+    let copied = |i: usize| run.entry(i).key_off & KEYS_BIAS != 0;
+    assert!(!copied(0), "the first key is read in its record");
+    // The arena's last block, with nothing laid in the ones before it.
+    run.keys
+        .tail
+        .with(writing(), |t| t.next_block = run.keys.top - 1);
+    run.append_ordered(writing(), &key(1), &value).unwrap();
+    assert!(copied(1), "the premise: a key over two blocks");
+    let off = (run.entry(1).key_off & !KEYS_BIAS) as usize;
+    assert_eq!(off, KEYS_BIAS as usize - (1 << ARENA_SHIFT));
+    run.keys.tail.with(writing(), |t| t.at = t.block_end);
+    let (stream, len) = (run.vals.tail(writing()), run.len());
+    let mut refused = None;
+    for i in 2..6 {
+        if let Err(e) = run.append_ordered(writing(), &key(i), &value) {
+            refused = Some((i, e));
+            break;
+        }
+    }
+    let (i, e) = refused.expect("a copy past the bit was taken");
+    assert!(e.to_string().contains("addresses"), "{e}");
+    assert_eq!(run.len(), i);
+    if i == len {
+        assert_eq!(run.vals.tail(writing()), stream, "the stream is put back");
+    }
+    for i in 0..run.len() {
+        assert_eq!(run.key_of(run.entry(i)), &key(i)[..], "{i}");
+    }
+}
+
 /// A batch that an arena takes (`ByteArena::takes`) finds room for each of
 /// its ranges, whatever their lengths and wherever the tail stands: a range
 /// of over a block behind one that leaves its block near empty, pairs that
