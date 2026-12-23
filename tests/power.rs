@@ -2155,7 +2155,8 @@ fn an_open_after_a_failed_sync_makes_the_range_and_the_pending_segment_again() {
                     .filter(|n| n.starts_with("cov-"))
                     .collect();
                 assert_eq!(covs.len(), 1, "{tag}: {covs:?}");
-                assert_eq!(std::fs::read(d.join(&covs[0])).unwrap(), key(0), "{tag}");
+                let note = std::fs::read(d.join(&covs[0])).unwrap();
+                assert!(note.ends_with(&key(0)), "{tag}: {note:?}");
             }
             let db = Db::open(&d, opts.clone()).expect(tag);
             assert!(holds(&db), "{tag}: after the cut");

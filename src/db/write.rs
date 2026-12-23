@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The magic a range's note begins with (`Db::write_cov`), the CRC of the
+/// key behind it and the key following.
+const COV_MAGIC: &[u8; 8] = b"SUPDBCOV";
+
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
     /// which is the read-your-writes contract `Store::read_all` set.
@@ -694,9 +698,9 @@ impl Db {
         Ok(whole)
     }
 
-    /// The name of the empty file that says a piece holds the sequence
-    /// numbers `[a, b)` of a run an open took (`Db::open`), and the range
-    /// out of such a name.
+    /// The name of the file that says a piece holds the sequence numbers
+    /// `[a, b)` of a run an open took (`Db::open`), and the range out of
+    /// such a name.
     pub(super) fn cov_name(a: u64, b: u64) -> String {
         format!("cov-{a:016}-{b:016}")
     }
@@ -710,17 +714,35 @@ impl Db {
     /// The range `[a, b)` a run this open took holds noted (`cov_name`),
     /// with the run's first key in the file: the next open reads the run's
     /// place from it where the temp name is gone, for the replay's order of
-    /// a delete before the run (`Db::open`, `stale_deletes`).
+    /// a delete before the run (`Db::open`, `stale_deletes`). The key stands
+    /// behind a magic and a CRC (`Db::cov_first`). The file is made under
+    /// its own name: the run's temp name stands until this returns, and an
+    /// open that finds the file cut short takes the run from there.
     pub(super) fn write_cov(dir: &Path, a: u64, b: u64, first: &[u8]) -> Result<()> {
         if a < b {
             let mut f = vault::create(dir.join(Db::cov_name(a, b)))?;
             if !first.is_empty() {
-                f.write_all(first)?;
+                let mut note = COV_MAGIC.to_vec();
+                note.extend_from_slice(&crc32(first).to_le_bytes());
+                note.extend_from_slice(first);
+                f.write_all(&note)?;
                 f.sync_data()?;
             }
             vault::sync_dir(dir)?;
         }
         Ok(())
+    }
+
+    /// The run's first key out of a range's note, `None` where its CRC does
+    /// not hold. Bytes with no magic are a key alone, as the release v0.1.0
+    /// wrote it, or a magic damaged, which is no key of the store
+    /// (`Db::ranges_held` asks).
+    fn cov_first(note: &[u8]) -> Option<&[u8]> {
+        let Some(rest) = note.strip_prefix(COV_MAGIC) else {
+            return Some(note);
+        };
+        let (crc, first) = rest.split_first_chunk()?;
+        (!first.is_empty() && crc32(first) == u32::from_le_bytes(*crc)).then_some(first)
     }
 
     /// The ranges of runs an earlier open took (`cov_name`) that a segment
@@ -748,8 +770,9 @@ impl Db {
             let Some((a, b)) = Db::cov_range(name).filter(|&(_, b)| b > sealed) else {
                 continue;
             };
-            let mut first = Vec::new();
-            vault::open(dir.join(name))?.read_to_end(&mut first)?;
+            let mut note = Vec::new();
+            vault::open(dir.join(name))?.read_to_end(&mut note)?;
+            let first = Db::cov_first(&note);
             let mut tmp = None;
             for n in listed {
                 let p = dir.join(n);
@@ -761,17 +784,16 @@ impl Db {
                     tmp = Some(p);
                 }
             }
-            let mut there = first.is_empty() && tmp.is_none();
+            let mut there = first.is_some_and(<[u8]>::is_empty) && tmp.is_none();
+            let key = first.filter(|k| !k.is_empty());
             for n in live {
-                if there || first.is_empty() || !Db::name_takes(n, &first) {
+                let Some(key) = key.filter(|k| !there && Db::name_takes(n, k)) else {
                     continue;
-                }
-                there = Blob::open(vault::map(dir.join(n))?)?
-                    .lookup(&first)
-                    .is_some();
+                };
+                there = Blob::open(vault::map(dir.join(n))?)?.lookup(key).is_some();
             }
             if there {
-                held.push((a, b, first));
+                held.push((a, b, key.unwrap_or_default().to_vec()));
                 continue;
             }
             let again = match &tmp {
@@ -781,9 +803,14 @@ impl Db {
             if again < b - a {
                 return Err(err(&format!(
                     "refused: {name} says a run of ordered ingest was taken into a segment, \
-                     which the manifest slot taken does not name, and the run's temp name \
-                     holds {again} of its {} records: a newer slot was passed over; nothing \
-                     was removed",
+                     which {}, and the run's temp name holds {again} of its {} records; \
+                     nothing was removed",
+                    match first {
+                        Some(_) =>
+                            "the manifest slot taken does not name: a newer slot was \
+                             passed over, or the file is damaged",
+                        None => "it does not say, being damaged",
+                    },
                     b - a
                 )));
             }

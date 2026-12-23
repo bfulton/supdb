@@ -119,7 +119,7 @@ The last sequence has literals only and no offset. The container always gives th
 | `ord-<id>-<end>.oidx` | `ord-{id:08}-{end:016}.oidx` | The ordered index of the segment with the same `id` and `end` (section 8). | extent |
 | `zpg-<id>-<end>.zpg` | `zpg-{id:08}-{end:016}.zpg` | The form file of the segment with the same `id` and `end` (section 9). | extent |
 | `direct-<id>.tmp` | `direct-{id:08}.tmp` | A run of ordered ingest (section 7). An empty file of this name is the next run's spare. | directory |
-| `cov-<a>-<b>` | `cov-{a:016}-{b:016}` | A run that an open took holds the sequences `[a, b)`. It holds the run's first key, or nothing. | directory |
+| `cov-<a>-<b>` | `cov-{a:016}-{b:016}` | A run that an open took holds the sequences `[a, b)`. Its bytes are in section 7.7. | directory |
 | `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename. The open removes it. | extent |
 | `<name>.tmp` | any name above | A file before its rename. The open removes it. | as the name |
 | `zpg-dead-<n>.zpg` | `zpg-dead-{n:08}.zpg` | A retired form file awaiting removal. | extent |
@@ -858,6 +858,10 @@ When a run closes, or an open resumes it, the file is cut at its last good marke
 The directory and the hash table name only records, so no reader lands on a marker. A scan walks the directory, never the record region. The checksum row covers the markers.
 
 The finished file is linked under a `seg-`, `pcs-` or `par-` name, and gets its ordered index. That `pcs-` link stays a directory file in format 5.
+
+### 7.7 The range an open notes, `cov-<a>-<b>`
+
+`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32 of the key. An open refuses a note whose CRC fails, or whose key is in no named segment, unless the run's temp file still holds all `b - a` records. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
 
 ## 8. Ordered index `ord-<id>-<end>.oidx`
 
