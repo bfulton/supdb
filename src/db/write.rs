@@ -86,6 +86,7 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn open_direct_table(&mut self) {
+        self.max_key_below.clone_from(&self.max_key);
         let old = self.mem().clone();
         let table = MemTable::new_ordered(
             self.opts.block_shape(&self.shared.table_pool),
@@ -2252,8 +2253,9 @@ impl Db {
             self.direct = Some(d);
         }
         self.note_dropped();
+        let greatest = self.run_greatest(n);
         self.close_direct_with_room()?;
-        self.recount_max_key();
+        self.max_key = greatest;
         Ok(())
     }
 
@@ -2368,6 +2370,9 @@ impl Db {
             }
         }
         SealCounts::add(&self.shared.seal_counts.tables_remade, 1);
+        // Every other batch leaves the greatest key what it was.
+        let raised = (mem.committed_log()..mem.log_len())
+            .any(|i| mem.key_of(mem.entry(mem.log_at(i).0)) == self.max_key.as_slice());
         // The fresh table and its copy need blocks: one the kernel or the
         // allocator will not give leaves the batch where it is, and is
         // kept as any batch that cannot be dropped is (`rollback`).
@@ -2414,7 +2419,9 @@ impl Db {
         self.set_mem(std::sync::Arc::new(fresh));
         self.remade_at = self.shared.readers.bump();
         self.mem_bytes = bytes;
-        self.recount_max_key();
+        if raised {
+            self.recount_max_key();
+        }
         self.note_dropped();
         Ok(())
     }
@@ -2543,16 +2550,9 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn recount_max_key(&mut self) {
+        SealCounts::add(&self.shared.seal_counts.max_key_counts, 1);
         let st = self.state();
-        let mut best: Vec<u8> = Vec::new();
-        for s in st.segs.iter() {
-            let b = s.raw();
-            if let Some(k) = b.keys().checked_sub(1).and_then(|i| b.key_at(i)) {
-                if k > best.as_slice() {
-                    best = k.to_vec();
-                }
-            }
-        }
+        let mut best = Db::max_seg_key(&st.segs);
         for t in st.frozen.iter().chain(std::iter::once(&st.mem)) {
             for e in (0..t.len()).map(|i| t.entry(i)) {
                 let k = t.key_of(e);
@@ -2632,20 +2632,26 @@ impl Db {
                 .truncate_entries(self.wkey.writing(), committed);
         }
         self.note_dropped();
-        // A run's keys rise, each above every key the store held, so its
-        // last committed one is the greatest there is.
-        let last = committed.checked_sub(1).map(|i| {
-            let mem = self.mem();
-            mem.key_of(mem.entry(i)).to_vec()
-        });
+        let greatest = self.run_greatest(committed);
         if let Err(e) = self.close_direct_with_room() {
             return Err(self.keep_lost(e));
         }
-        match last {
-            Some(k) => self.max_key = k,
-            None => self.recount_max_key(),
-        }
+        self.max_key = greatest;
         Ok(())
+    }
+
+    /// The greatest key the store holds once the open run is cut to its
+    /// first `n` keys: the last of them, since a run's keys rise, each
+    /// above every key there was, and what stood before it where none is
+    /// left (`max_key_below`).
+    fn run_greatest(&self, n: usize) -> Vec<u8> {
+        match n.checked_sub(1) {
+            Some(i) => {
+                let mem = self.mem();
+                mem.key_of(mem.entry(i)).to_vec()
+            }
+            None => self.max_key_below.clone(),
+        }
     }
 
     /// What is staged made durable where it is going: the batch's records

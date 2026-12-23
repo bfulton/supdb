@@ -2139,6 +2139,9 @@ pub(super) struct SealCounts {
     /// made again, a reader keeping the one the last such drop replaced
     /// (`Db::remade_is_gone`).
     pub(super) remakes_put_off: AtomicU64,
+    /// The times the greatest key was counted again from every segment and
+    /// table (`Db::recount_max_key`).
+    pub(super) max_key_counts: AtomicU64,
     /// Drains answered once their seal was readable, with its fsync and
     /// its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
@@ -2226,6 +2229,7 @@ impl SealCounts {
             batches_dropped: get(&self.batches_dropped),
             tables_remade: get(&self.tables_remade),
             remakes_put_off: get(&self.remakes_put_off),
+            max_key_counts: get(&self.max_key_counts),
             drains_early: get(&self.drains_early),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
@@ -2441,6 +2445,9 @@ pub struct SealWaits {
     /// The drops that would have made it again and did not, since a reader
     /// kept the table the last of them had replaced.
     pub remakes_put_off: u64,
+    /// The times a dropped batch had the greatest key counted again from
+    /// every segment and table: only one that had raised it.
+    pub max_key_counts: u64,
     /// Drains answered once their seal was readable
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,

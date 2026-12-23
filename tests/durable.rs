@@ -20688,6 +20688,173 @@ fn a_snapshot_held_keeps_one_table_made_again_at_the_most() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A table frozen with nothing in it but what dropped batches left, or right
+/// after a batch was dropped from it, seals what was committed and nothing
+/// more: no segment of no key, no key of a dropped batch, and the log let go.
+#[test]
+fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
+    let d = scratch("dur-contract-rollback-freeze");
+    let mut db = Db::create(&d, logged()).unwrap();
+    // A pin from before the one table that is made again, so that the
+    // batches dropped after it stay where they lie.
+    let held = db.reader().unwrap();
+    held.snapshot();
+    for i in 0..20u32 {
+        for j in 0..5 {
+            db.put(format!("gone-{}", (i + j) % 7).as_bytes(), b"dropped");
+        }
+        db.rollback().unwrap();
+    }
+    assert!(
+        db.seal_waits().remakes_put_off > 0,
+        "premise: left in place"
+    );
+    assert!(whole(&db).is_empty());
+    db.seal().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.segments(), 0, "no segment of no key");
+    assert!(whole(&db).is_empty());
+    // Committed keys beside the dropped ones, and a batch dropped last.
+    db.append(b"b", b"kept");
+    db.append(b"a", b"kept");
+    db.append(b"gone-3", b"kept");
+    db.commit().unwrap();
+    db.put(b"a", b"dropped");
+    db.put(b"gone-9", b"dropped");
+    db.delete(b"b");
+    db.rollback().unwrap();
+    let want = whole(&db);
+    assert_eq!(want.len(), 3);
+    db.seal().unwrap();
+    assert_eq!(whole(&db), want, "while its seal stands");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(whole(&db), want, "sealed");
+    assert!(whole(&held).is_empty(), "the snapshot stands");
+    drop(held);
+    drop(db);
+    reopens_as(&d, &logged(), &want, "reopened");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Reads of the staged batch (`Isolation::Dirty`) beside a writer that
+/// stages and rolls back answer a key's committed values or those with the
+/// staged one after them: never fewer than the committed, by every way of
+/// reading, over a key the live table holds and over one an older source
+/// does.
+#[test]
+fn a_dirty_read_beside_rollbacks_answers_the_commit_or_the_batch() {
+    let d = scratch("dur-contract-rollback-dirty");
+    let mut db = Db::create(&d, logged()).unwrap();
+    for i in 0..500u32 {
+        db.append(format!("m-{i:04}").as_bytes(), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for i in 0..500u32 {
+        db.append(format!("n-{i:04}").as_bytes(), b"old");
+    }
+    db.append(b"live", b"old");
+    db.commit().unwrap();
+    let keys = [&b"live"[..], b"m-0250"];
+    let h = db.reader().unwrap();
+    h.set_isolation(supdb::Isolation::Dirty);
+    std::thread::scope(|s| {
+        let reads = s.spawn(move || {
+            let one = vec![b"old".to_vec()];
+            let two = vec![b"old".to_vec(), b"new".to_vec()];
+            let mut staged = 0;
+            for _ in 0..20_000 {
+                for k in keys {
+                    let got = read_vec(&h, k);
+                    assert!(got == one || got == two, "read_all: {got:?}");
+                    staged += (got == two) as u64;
+                    let n = h.count(k).unwrap();
+                    assert!(n == 1 || n == 2, "count: {n}");
+                    let mut got = Vec::new();
+                    h.scan(
+                        k,
+                        2,
+                        kv(&mut |at, v| {
+                            if at == k {
+                                got.push(v.to_vec());
+                            }
+                        }),
+                    )
+                    .unwrap();
+                    assert!(got == one || got == two, "scan: {got:?}");
+                }
+            }
+            staged
+        });
+        while !reads.is_finished() {
+            for k in keys {
+                db.append(k, b"new");
+            }
+            db.rollback().unwrap();
+        }
+        assert!(reads.join().unwrap() > 0, "premise: a staged value read");
+    });
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A dropped batch that did not raise the store's greatest key asks nothing
+/// of the segments and the tables about it, whether it goes where it lies or
+/// its table is made again, and a run dropped knows what stood before it.
+#[test]
+fn a_rollback_counts_the_greatest_key_only_where_its_batch_raised_it() {
+    let d = scratch("dur-contract-rollback-greatest");
+    let mut db = Db::create(&d, logged()).unwrap();
+    for i in 0..100u32 {
+        db.append(format!("m-{i:04}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let from = db.seal_waits();
+    // Over an empty live table, which is made again each time.
+    for i in 0..10u32 {
+        db.put(format!("m-{i:04}").as_bytes(), b"x");
+        db.rollback().unwrap();
+    }
+    // And over one with more in it than the batches leave.
+    db.append(b"live", &[b'l'; 4000]);
+    db.commit().unwrap();
+    for i in 0..10u32 {
+        db.put(format!("a-{i:04}").as_bytes(), b"x");
+        db.rollback().unwrap();
+    }
+    let now = db.seal_waits();
+    assert!(now.tables_remade > from.tables_remade, "premise");
+    assert!(
+        now.batches_dropped - from.batches_dropped > now.tables_remade - from.tables_remade,
+        "premise"
+    );
+    assert_eq!(now.max_key_counts, from.max_key_counts);
+    db.close().unwrap();
+
+    // Runs of ordered ingest, dropped whole and in part.
+    let mut db = Db::open(&d, base()).unwrap();
+    let from = db.seal_waits().max_key_counts;
+    for i in 0..10u32 {
+        db.append(format!("z-{i:04}").as_bytes(), b"dropped");
+        db.append(format!("z-{:04}", i + 50).as_bytes(), b"dropped");
+        db.rollback().unwrap();
+        db.append(format!("z-{i:04}").as_bytes(), b"kept");
+        db.commit().unwrap();
+        assert!(
+            db.run_attends().is_some(),
+            "round {i}: a run opens at the key"
+        );
+        db.append(format!("z-{:04}", i + 60).as_bytes(), b"dropped");
+        db.rollback().unwrap();
+    }
+    assert_eq!(db.seal_waits().max_key_counts, from);
+    assert_eq!(whole(&db).len(), 111);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What rollbacks leave in a table is bounded by what the table holds: a
 /// store that drops every batch makes its table again once in as many
 /// batches as wrote its size, and the greatest key a dropped batch raised

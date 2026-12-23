@@ -1179,6 +1179,10 @@ pub struct Db {
     /// source: counted again where a run could open next, since until then
     /// a greatest key too high costs a put its tombstone and nothing else.
     pub(super) max_key_high: bool,
+    /// `max_key` as the open run of ordered ingest found it, every key of
+    /// which raised it: what it is again where a run is dropped with
+    /// nothing committed (`Db::drop_staged_run`).
+    pub(super) max_key_below: Vec<u8>,
     /// A shared table has been frozen since `max_key` was last brought up
     /// to the store: a handle's write, and the
     /// writer's own into a shared table, moves no `max_key`, so the keys
