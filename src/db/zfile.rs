@@ -11114,9 +11114,10 @@ pub(super) fn time_file_decodes(
 }
 
 /// The platform's reading: the v1 memory controller's group where the
-/// process has one (this host is a hybrid whose v1 line wins), else the
-/// unified hierarchy's group with the least of `memory.max` and
-/// `memory.high` over the path to its mount, else the machine's total and
+/// process has one (a hybrid host's v1 line wins), else the unified
+/// hierarchy's, each found through its mount's root, as a container's
+/// mount shows its own group (`parse_mount`), and held to the limits on the
+/// path to its mount (`group_budget`); else the machine's total and
 /// the process's own anonymous memory; and `None` where even `/proc/meminfo`
 /// cannot be read. Whichever it is, the budget is held under the machine's
 /// `MemAvailable` less the margin (`Budget::within_available`), since
@@ -11162,6 +11163,93 @@ thread_local! {
     pub(crate) static BUDGET_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// A control group's reading, from its directory `dir` at or under the
+/// `mount` of its hierarchy, v1's or the unified one; `None` where neither
+/// the group nor any group above it up to the mount has statistics. The
+/// nearest one that has them stands for the group: a v2 group whose parent
+/// does not hand it the memory controller has none of its own, and is held
+/// to its ancestors' limits all the same.
+///
+/// A limit binds everything charged under the group that sets it, the
+/// groups beside this one included, so each group on the path that has a
+/// limit is read with its own memory, and the one with the least left under
+/// its limit is the one read: the limit is the least on the path, and the
+/// anonymous memory is what leaves that much of it. The file pages, the
+/// shared memory and the usage are that group's, and the refaults the
+/// nearest group's, which are the store's own as near as the platform
+/// tells them.
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn group_budget(
+    read: &dyn Fn(&Path) -> Option<String>,
+    mount: &Path,
+    dir: &Path,
+    v1: bool,
+    usage: bool,
+    total: u64,
+) -> Option<Budget> {
+    let mut limit = total;
+    // The group with the least left under its limit, and what is left.
+    let mut least: Option<(u64, &Path, Budget)> = None;
+    for at in dir.ancestors().take_while(|d| d.starts_with(mount)) {
+        let stat = || read(&at.join("memory.stat"));
+        let (own, stat) = if v1 {
+            // The limit is in the statistics, and is the least of the
+            // group's and its ancestors'.
+            let Some(s) = stat().map(|t| parse_stat_v1(&t)) else {
+                continue;
+            };
+            let own = s.limit.filter(|l| *l < V1_NO_LIMIT);
+            (own, Some((s.rss, s.cache, s.shmem, s.refaults)))
+        } else {
+            let own = ["memory.max", "memory.high"]
+                .iter()
+                .filter_map(|f| read(&at.join(f)).and_then(|t| parse_limit(&t)))
+                .min();
+            // A group with no limit is read only as the nearest.
+            let s = (own.is_some() || least.is_none())
+                .then(stat)
+                .flatten()
+                .map(|t| parse_stat_v2(&t));
+            (own, s.map(|s| (s.anon, s.file, s.shmem, s.refaults)))
+        };
+        let own_limit = own.unwrap_or(total).min(total);
+        limit = limit.min(own_limit);
+        if let Some((anon, cache, shmem, refaults)) = stat {
+            let left = own_limit.saturating_sub(anon);
+            let refaults = least.as_ref().map_or(refaults, |(_, _, b)| b.refaults);
+            if least.as_ref().is_none_or(|(l, _, _)| left < *l) {
+                let b = Budget::of(own_limit, anon, refaults)
+                    .with_cache(cache)
+                    .with_shmem(shmem);
+                least = Some((left, at, b));
+            }
+        }
+        // No limit in a v1 group is none in any above it.
+        if v1 && own.is_none() {
+            break;
+        }
+    }
+    let (left, at, b) = least?;
+    let usage = usage
+        .then(|| {
+            read(&at.join(if v1 {
+                "memory.usage_in_bytes"
+            } else {
+                "memory.current"
+            }))
+        })
+        .flatten()
+        .and_then(|t| t.trim().parse::<u64>().ok());
+    let kernel = b.with_usage(usage).kernel;
+    Some(Budget {
+        kernel,
+        cache: b.cache,
+        shmem: b.shmem,
+        ..Budget::of(limit, limit.saturating_sub(left), b.refaults)
+    })
+}
+
 /// `read_budget` over the files `read` gives, so a test can hand it a
 /// machine this host is not; the group's usage read where `usage` is.
 #[cfg(target_os = "linux")]
@@ -11172,64 +11260,26 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Bu
     let total = parse_meminfo_total(&meminfo)?;
     let available = parse_meminfo_available(&meminfo);
     let cg = read(Path::new("/proc/self/cgroup")).unwrap_or_default();
-    let mounts = read(Path::new("/proc/mounts")).unwrap_or_default();
-    if let Some(path) = parse_cgroup_v1_path(&cg) {
-        if let Some(mount) = parse_mount(&mounts, "cgroup") {
-            let dir = Path::new(&mount).join(path.trim_start_matches('/'));
-            if let Some(st) = read(&dir.join("memory.stat")).map(|t| parse_stat_v1(&t)) {
-                let limit = st
-                    .limit
-                    .filter(|l| *l < V1_NO_LIMIT)
-                    .unwrap_or(total)
-                    .min(total);
-                let usage = usage
-                    .then(|| read(&dir.join("memory.usage_in_bytes")))
-                    .flatten()
-                    .and_then(|t| t.trim().parse::<u64>().ok());
-                return Some(
-                    Budget::of(limit, st.rss.saturating_add(st.rss_huge), st.refaults)
-                        .with_cache(st.cache)
-                        .with_shmem(st.shmem)
-                        .with_usage(usage)
-                        .within_available(available),
-                );
-            }
-        }
-    }
-    if let Some(path) = parse_cgroup_v2_path(&cg) {
-        if let Some(mount) = parse_mount(&mounts, "cgroup2") {
-            let mount = Path::new(&mount);
-            let leaf = mount.join(path.trim_start_matches('/'));
-            if let Some(st) = read(&leaf.join("memory.stat")).map(|t| parse_stat_v2(&t)) {
-                let mut limit = total;
-                let mut dir = leaf.as_path();
-                loop {
-                    for f in ["memory.max", "memory.high"] {
-                        if let Some(l) = read(&dir.join(f)).and_then(|t| parse_limit(&t)) {
-                            limit = limit.min(l);
-                        }
-                    }
-                    if dir == mount {
-                        break;
-                    }
-                    match dir.parent() {
-                        Some(p) if p.starts_with(mount) => dir = p,
-                        _ => break,
-                    }
-                }
-                let usage = usage
-                    .then(|| read(&leaf.join("memory.current")))
-                    .flatten()
-                    .and_then(|t| t.trim().parse::<u64>().ok());
-                return Some(
-                    Budget::of(limit, st.anon, st.refaults)
-                        .with_cache(st.file)
-                        .with_shmem(st.shmem)
-                        .with_usage(usage)
-                        .within_available(available),
-                );
-            }
-        }
+    let mounts = read(Path::new("/proc/self/mountinfo")).unwrap_or_default();
+    let v1 = parse_cgroup_v1_path(&cg)
+        .and_then(|path| parse_mount(&mounts, "cgroup", &path))
+        .and_then(|(mount, dir)| {
+            group_budget(read, Path::new(&mount), Path::new(&dir), true, usage, total)
+        });
+    let group = v1.or_else(|| {
+        let path = parse_cgroup_v2_path(&cg)?;
+        let (mount, dir) = parse_mount(&mounts, "cgroup2", &path)?;
+        group_budget(
+            read,
+            Path::new(&mount),
+            Path::new(&dir),
+            false,
+            usage,
+            total,
+        )
+    });
+    if let Some(b) = group {
+        return Some(b.within_available(available));
     }
     let status = read(Path::new("/proc/self/status"));
     let anon = status
@@ -11357,9 +11407,9 @@ mod tests {
                     (None, Some(_)) => "0::/g\n".to_string(),
                     (None, None) => "0::/\n".to_string(),
                 },
-                "/proc/mounts" => match (v1, v2) {
-                    (Some(_), _) => "cgroup /cg cgroup rw,memory 0 0\n".to_string(),
-                    (None, Some(_)) => "cgroup2 /cg2 cgroup2 rw 0 0\n".to_string(),
+                "/proc/self/mountinfo" => match (v1, v2) {
+                    (Some(_), _) => "45 41 0:33 / /cg rw - cgroup cgroup rw,memory\n".to_string(),
+                    (None, Some(_)) => "51 41 0:39 / /cg2 rw - cgroup2 cgroup2 rw\n".to_string(),
                     (None, None) => String::new(),
                 },
                 "/cg/g/memory.stat" => format!(
@@ -11456,6 +11506,262 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// A machine whose files are `files`, a path and its text each, and
+    /// nothing else: 16 GiB, all of it available, the process with 1 MiB
+    /// anonymous.
+    #[cfg(target_os = "linux")]
+    fn files_of<'a>(files: &'a [(&'a str, &'a str)]) -> impl Fn(&Path) -> Option<String> + 'a {
+        move |p: &Path| {
+            let host = [
+                (
+                    "/proc/meminfo",
+                    "MemTotal: 16777216 kB\nMemAvailable: 16777216 kB\n",
+                ),
+                ("/proc/self/status", "RssAnon: 1024 kB\n"),
+            ];
+            let mut all = files.iter().chain(&host);
+            all.find(|(f, _)| p == Path::new(f))
+                .map(|(_, t)| t.to_string())
+        }
+    }
+
+    /// A container's view of its own group: the mount's root is the group
+    /// the process is in, or one above it, and the group's files are at the
+    /// mount point or under it by what the path has past the root. The root
+    /// is a prefix by whole names, and a mount of the group's own hierarchy
+    /// is taken before one that shows another part of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_is_found_through_the_root_of_its_mount() {
+        const STAT: &str = "cache 0\nrss 104857600\nrss_huge 0\n\
+                            hierarchical_memory_limit 1073741824\n";
+        const OTHER: &str = "cache 0\nrss 0\nhierarchical_memory_limit 536870912\n";
+        let v1 = |root: &str, at: &str| {
+            format!("70 66 0:33 {root} {at} ro,nosuid master:11 - cgroup cgroup rw,memory\n")
+        };
+        let cases: [(&str, &str, String, &str); 7] = [
+            (
+                "the mount's root",
+                "/docker/abc",
+                v1("/docker/abc", "/cg"),
+                "/cg",
+            ),
+            (
+                "under it",
+                "/docker/abc/sub",
+                v1("/docker/abc", "/cg"),
+                "/cg/sub",
+            ),
+            (
+                "the whole hierarchy",
+                "/docker/abc",
+                v1("/", "/cg"),
+                "/cg/docker/abc",
+            ),
+            // `/docker/ab` is no group of `/docker/abc`: `c` is not looked for.
+            (
+                "a prefix of a name",
+                "/docker/abc",
+                v1("/docker/ab", "/cg"),
+                "/cg",
+            ),
+            // A path the root does not have, as from a namespace of its own.
+            (
+                "no part of the root",
+                "/x/y",
+                v1("/docker/abc", "/cg"),
+                "/cg",
+            ),
+            (
+                "the second mount",
+                "/docker/abc",
+                v1("/docker/other", "/no") + &v1("/docker/abc", "/cg"),
+                "/cg",
+            ),
+            (
+                "a name with a backslash",
+                "/a\\x2db",
+                v1("/a\\134x2db", "/cg"),
+                "/cg",
+            ),
+        ];
+        for (name, path, mounts, at) in cases {
+            let cg = format!("9:memory:{path}\n0::/\n");
+            let (stat, held) = (
+                format!("{at}/memory.stat"),
+                format!("{at}/memory.usage_in_bytes"),
+            );
+            let files = [
+                ("/proc/self/cgroup", cg.as_str()),
+                ("/proc/self/mountinfo", &mounts),
+                (&stat, STAT),
+                (&held, "209715200\n"),
+                ("/cg/c/memory.stat", OTHER),
+                ("/no/memory.stat", OTHER),
+            ];
+            let b = budget_from(&files_of(&files), true).unwrap();
+            assert_eq!(
+                (b.limit, b.anon, b.kernel),
+                (1 << 30, 100 << 20, Some(100 << 20)),
+                "{name}"
+            );
+        }
+        // The group's own directory there, no other file is asked for: the
+        // reading of a store in a group of its own costs what it reads.
+        let mounts = v1("/", "/cg");
+        let files = [
+            ("/proc/self/cgroup", "9:memory:/g\n"),
+            ("/proc/self/mountinfo", mounts.as_str()),
+            (
+                "/cg/g/memory.stat",
+                "rss 1\nhierarchical_memory_limit 9223372036854771712\n",
+            ),
+        ];
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let read = |p: &Path| {
+            asked.borrow_mut().push(p.display().to_string());
+            files_of(&files)(p)
+        };
+        assert_eq!(budget_from(&read, false).unwrap().limit, 16 << 30);
+        assert_eq!(
+            asked.into_inner(),
+            [
+                "/proc/meminfo",
+                "/proc/self/cgroup",
+                "/proc/self/mountinfo",
+                "/cg/g/memory.stat"
+            ]
+        );
+    }
+
+    /// A v2 group its parent does not hand the memory controller to has no
+    /// memory files: the nearest group above it that has them is read, and
+    /// its limit holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_with_no_memory_files_is_held_to_its_ancestors() {
+        let files = [
+            ("/proc/self/cgroup", "0::/a/b\n"),
+            (
+                "/proc/self/mountinfo",
+                "51 41 0:39 / /cg2 rw - cgroup2 cgroup2 rw\n",
+            ),
+            (
+                "/cg2/a/memory.stat",
+                "anon 104857600\nfile 0\nworkingset_refault_file 7\n",
+            ),
+            ("/cg2/a/memory.max", "1073741824\n"),
+            ("/cg2/a/memory.current", "115343360\n"),
+        ];
+        let b = budget_from(&files_of(&files), true).unwrap();
+        assert_eq!(
+            (b.limit, b.anon, b.refaults, b.kernel),
+            (1 << 30, 100 << 20, Some(7), Some(10 << 20))
+        );
+    }
+
+    /// A limit binds everything under the group that sets it: where an
+    /// ancestor's leaves less than the group's own does, the memory of the
+    /// groups beside it is out of the budget, the limit still the least on
+    /// the path; and where the group's own leaves less, the ancestor's
+    /// memory is not charged to it. On v1 a group's totals have the groups
+    /// under it in them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_limit_is_read_with_the_memory_charged_to_it() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let read = |own: Option<u64>, beside: u64, v1: bool| {
+            let slice = 4 * gib;
+            let max = own.map_or("max".to_string(), |l| l.to_string());
+            let hier = own.unwrap_or(slice).min(slice);
+            let (mine, all) = (100 * mib, beside + 100 * mib);
+            let v1stat = |rss: u64, total: u64, limit: u64| {
+                format!(
+                    "cache 0\nrss {rss}\nhierarchical_memory_limit {limit}\n\
+                     total_cache 5\ntotal_rss {total}\ntotal_shmem 6\n"
+                )
+            };
+            let files = if v1 {
+                vec![
+                    ("/proc/self/cgroup", "4:memory:/s/g\n".to_string()),
+                    (
+                        "/proc/self/mountinfo",
+                        "45 41 0:33 / /cg rw - cgroup cgroup rw,memory\n".to_string(),
+                    ),
+                    ("/cg/s/g/memory.stat", v1stat(mine, mine, hier)),
+                    ("/cg/s/memory.stat", v1stat(0, all, slice)),
+                    ("/cg/memory.stat", v1stat(0, 9 * gib, V1_NO_LIMIT)),
+                ]
+            } else {
+                let stat = |anon: u64| format!("anon {anon}\nfile 5\nshmem 6\n");
+                vec![
+                    ("/proc/self/cgroup", "0::/s/g\n".to_string()),
+                    (
+                        "/proc/self/mountinfo",
+                        "51 41 0:39 / /cg rw - cgroup2 cgroup2 rw\n".to_string(),
+                    ),
+                    ("/cg/s/g/memory.stat", stat(mine)),
+                    ("/cg/s/g/memory.max", max),
+                    ("/cg/s/memory.stat", stat(all)),
+                    ("/cg/s/memory.max", slice.to_string()),
+                    ("/cg/memory.stat", stat(9 * gib)),
+                ]
+            };
+            let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            let b = budget_from(&files_of(&files), false).unwrap();
+            assert_eq!((b.cache, b.shmem), (Some(5), Some(6)));
+            (b.limit, b.anon)
+        };
+        for v1 in [false, true] {
+            // No limit of its own, three gibibytes beside it.
+            assert_eq!(
+                read(None, 3 * gib, v1),
+                (4 * gib, 3 * gib + 100 * mib),
+                "v1 {v1}"
+            );
+            // A limit of its own that leaves less than the slice's.
+            assert_eq!(read(Some(gib), gib, v1), (gib, 100 * mib), "v1 {v1}");
+            // And one that leaves more: the least limit, and as much of it
+            // taken as leaves what the slice has.
+            assert_eq!(
+                read(Some(gib), 3 * gib + 412 * mib, v1),
+                (gib, 512 * mib),
+                "v1 {v1}"
+            );
+        }
+    }
+
+    /// A v1 group's `rss` has its huge pages in it, and `rss_huge` is the
+    /// part of it they are: the anonymous memory is `rss`, whatever share
+    /// of it stands on huge pages.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_v1_groups_huge_pages_are_counted_once() {
+        let files = [
+            ("/proc/self/cgroup", "4:memory:/g\n"),
+            (
+                "/proc/self/mountinfo",
+                "45 41 0:33 / /cg rw - cgroup cgroup rw,memory\n",
+            ),
+            (
+                "/cg/g/memory.stat",
+                "cache 0\nrss 419430400\nrss_huge 314572800\n\
+                 hierarchical_memory_limit 1073741824\n\
+                 total_rss 419430400\ntotal_rss_huge 314572800\n",
+            ),
+            ("/cg/g/memory.usage_in_bytes", "440401920\n"),
+        ];
+        let b = budget_from(&files_of(&files), true).unwrap();
+        let limit = 1u64 << 30;
+        assert_eq!(b.anon, 419430400);
+        assert_eq!(
+            b.budget,
+            limit - 419430400 - super::super::zselect::margin(limit)
+        );
+        assert_eq!(b.kernel, Some(20971520));
     }
 
     #[cfg(target_os = "linux")]
