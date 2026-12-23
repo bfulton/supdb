@@ -1047,6 +1047,11 @@ pub fn decode_group_with<'a>(
         if (payload.as_ptr() as usize).is_multiple_of(std::mem::align_of::<crate::index::Ext>()) {
             return Ok(payload);
         }
+        // Held equal by the page's check, which a trusted view of bytes that
+        // changed since is not (`view_trusted`).
+        if payload.len() != ulen {
+            return Err(ZError::DecodedLen);
+        }
         let out = buf.bytes_for(ulen);
         out.copy_from_slice(payload);
         return Ok(out);
@@ -9481,6 +9486,46 @@ mod tests {
             }
         }
         assert!(coded > 0, "a record-coded group in the page");
+    }
+
+    /// A stored group whose directory entry changed under a verified page, so
+    /// that its two lengths differ: refused where it is copied out, wherever
+    /// the page lies, and no reader takes the process down.
+    #[test]
+    fn a_stored_group_of_two_lengths_is_refused_and_not_copied() {
+        let mut rng = Rng::new(31);
+        let noise: Vec<Vec<u8>> = (0..40).map(|_| rng.bytes(124)).collect();
+        let mut s = FillScratch::new();
+        let mut page = [0u8; ZPAGE];
+        let Fill::Page(_) = fill_page(&noise, 0, 3, &mut s, &mut page) else {
+            panic!("a page")
+        };
+        let g = view_trusted(&page).unwrap().group(0).unwrap();
+        assert!(g.stored && !g.coded);
+        for shorter in [false, true] {
+            let mut held = Al::new(&vec![0u8; ZPAGE + 8]);
+            let at = ZHDR + 6;
+            let words = u16::from_le_bytes([page[at], page[at + 1]]);
+            let changed = if shorter { words - 1 } else { words + 1 };
+            page[at..at + 2].copy_from_slice(&changed.to_le_bytes());
+            assert!(
+                view_checked(&page).is_err(),
+                "the premise, a page no check passes"
+            );
+            // SAFETY: `held` owns that many initialised bytes and nothing
+            // else borrows them.
+            let room = unsafe {
+                std::slice::from_raw_parts_mut(held.words.as_mut_ptr() as *mut u8, ZPAGE + 8)
+            };
+            room[1..1 + ZPAGE].copy_from_slice(&page);
+            let v = view_trusted(&room[1..1 + ZPAGE]).unwrap();
+            assert_eq!(v.group(0).unwrap().ulen as usize, usize::from(changed) * 4);
+            assert_eq!(
+                decode_group_with(&v, 0, &mut GroupBuf::new(), true),
+                Err(ZError::DecodedLen)
+            );
+            page[at..at + 2].copy_from_slice(&words.to_le_bytes());
+        }
     }
 
     /// Bytes that changed under a verified page, as the partial seek's test
