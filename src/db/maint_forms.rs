@@ -250,6 +250,12 @@ impl Maint {
                 Ok(mut seg) => {
                     seg.bare = old.bare;
                     seg.ord_rebuilt = old.ord_rebuilt;
+                    // The fences the open gave it and not its name's again:
+                    // a piece laid below its name's low fence was widened
+                    // to where its keys lie (`Db::widen_below_fence`), and
+                    // by the name's a read never asks it for the keys below.
+                    seg.lo = old.lo.clone();
+                    seg.hi = old.hi.clone();
                     // The form file the old reader served is the same
                     // file's, and is attached to the new one before it is
                     // published: a cell left empty sends the partition's

@@ -1938,9 +1938,9 @@ pub struct Options {
     /// `put_in_place` and `adaptive_shape` off. A shared table stages
     /// nothing, the writer's own writes included: each is in the table as
     /// it lands, there is no batch for a commit to fail or a
-    /// `Db::rollback` to drop, and a commit's `Err` is of a write the
-    /// store did not take. Off: the one writer's table, and a handle that
-    /// writes is refused.
+    /// `Db::rollback` to drop, and a commit's `Err` drops no write the
+    /// table took (`Db::commit`). Off: the one writer's table, and a
+    /// handle that writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
     /// Under `shared_writers`: the bytes of values a fresh

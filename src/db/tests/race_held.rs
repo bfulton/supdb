@@ -468,10 +468,9 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
 /// builder joined by the install, its keys since given up, and the
 /// builder marked done. In a whole run the install met the ended
 /// builder unjoined only where its thread had ended before the scan
-/// and no settle came between; here the scan waits for the thread's
-/// end. The builder is held (`Shared::ahead_gate`) until the scan that
-/// started it has returned, since that scan installs a builder that has
-/// ended by its last look, and leaves none for the next. Its forms are installed with the keys written since spliced in,
+/// and no settle came between; here the builder is held while the scan
+/// that starts it runs, and the scan after waits for the thread's end.
+/// Its forms are installed with the keys written since spliced in,
 /// which the reads after say.
 #[test]
 fn an_install_that_finds_the_builder_ended_joins_it() {
@@ -507,8 +506,7 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
     db.settle().unwrap();
     let installed0 = db.forms_events()[4];
     let started0 = db.forms_events()[2];
-    let shared = db.shared.clone();
-    let held = shared.ahead_gate.lock().unwrap();
+    db.hold_ahead(true);
     db.scan(&key(0), 3, |_, _| ()).unwrap();
     assert_eq!(
         db.forms_events()[2],
@@ -521,10 +519,15 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
         let a = ahead.as_ref().expect("the builder the scan started");
         assert!(
             !a.done.get() && a.handle.as_ref().is_some_and(|h| !h.is_finished()),
-            "premise: the scan returned with its builder running"
+            "premise: the builder still runs as its scan returns"
         );
     }
-    drop(held);
+    assert_eq!(
+        db.forms_events()[4],
+        installed0,
+        "premise: the scan that started the builder installed nothing"
+    );
+    db.hold_ahead(false);
     let ended =
         || {
             db.take_back_upkeep();

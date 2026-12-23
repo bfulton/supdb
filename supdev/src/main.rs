@@ -25,7 +25,9 @@
 //!
 //! The tree is the nearest directory at or above the working directory
 //! that holds `scripts/check.sh`, or the one `SUPDEV_ROOT` names. The
-//! script runs in the working directory `supdev` was started in.
+//! script runs in the working directory `supdev` was started in, and is
+//! not handed `RUSTUP_TOOLCHAIN`: each directory's `rust-toolchain.toml`
+//! names its compiler.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -88,6 +90,11 @@ fn run(root: &Path, script: &str, args: &[String], last: Option<&mut Vec<u8>>) -
 /// The command run to its end, `program` what it is called where it
 /// could not be started.
 fn child(mut cmd: Command, program: &str, last: Option<&mut Vec<u8>>) -> Outcome {
+    // `cargo supdev` comes through rustup's proxy, which names the root's
+    // toolchain in RUSTUP_TOOLCHAIN for everything it starts, and that
+    // outranks every other directory's rust-toolchain.toml (bench/vendor/v0's,
+    // a base tree's).
+    cmd.env_remove("RUSTUP_TOOLCHAIN");
     if last.is_some() {
         cmd.stdout(Stdio::piped());
     }
