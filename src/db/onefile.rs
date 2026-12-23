@@ -295,6 +295,16 @@ fn unlet(pages: Option<&[u8]>, at: u64, len: u64) -> Vec<(u64, u64)> {
     .collect()
 }
 
+/// Whether `e` refuses the data file a length for want of room: the
+/// device's, a quota's, or the longest file the filesystem or the process's
+/// limits allow. Less may be had where so much is not.
+fn no_room_for(e: &Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG)
+    )
+}
+
 // ------------------------------------------------------------- one file --
 
 /// Where a file stands in the data file.
@@ -762,7 +772,7 @@ impl One {
         let mut end = up(at + len + more, if more < BIG { STEP } else { BIG });
         if let Err(e) = self.reserve(s.end, end) {
             // No room for the step ahead is not no room for the file.
-            if !matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+            if !no_room_for(&e) {
                 return Err(e);
             }
             end = up(at + len, GRAIN);
@@ -825,10 +835,7 @@ impl One {
                     break e;
                 }
             };
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EIO)
-            ) {
+            if no_room_for(&e) || e.raw_os_error() == Some(libc::EIO) {
                 // ext4 keeps what it took before it refused, which is every
                 // free block of the device; nothing lives past `from`. The
                 // refusal is the answer whether or not the cut is made.
@@ -2660,7 +2667,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_device_with_no_room_for_the_step_ahead_gives_what_is_asked_for() {
-        for code in [libc::ENOSPC, libc::EDQUOT] {
+        for code in [libc::ENOSPC, libc::EDQUOT, libc::EFBIG] {
             let d = scratch("ahead-none");
             let one = One::create(&d).unwrap();
             put(&one, "seal-1.tmp", &bytes(4 << 20, 1));

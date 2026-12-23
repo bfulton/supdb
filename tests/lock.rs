@@ -200,6 +200,11 @@ fn a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents()
     }
 }
 
+/// What a refused child is told of how one goes on.
+#[cfg(target_os = "linux")]
+const GO_ON: &str =
+    "a child that is to open a store is forked once its parent has closed every one";
+
 /// The calls of a store's that promise durability; the last is none, a
 /// child whose first is the drop.
 #[cfg(target_os = "linux")]
@@ -209,7 +214,7 @@ const CALLS: [fn(&mut Db) -> supdb::Result<()>; 6] = [
     |db| db.sync(),
     |db| db.flush(),
     |db| db.seal(),
-    |_| Err(supdb::Error::from(std::io::Error::other("forked from"))),
+    |_| Err(supdb::Error::from(std::io::Error::other(GO_ON))),
 ];
 
 /// What the store has open, and which threads beside it, as it is forked.
@@ -305,7 +310,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             let _ = go_r.read(&mut [0u8]);
             let mut step = 1;
             let mut refused = |r: supdb::Result<()>| {
-                if !r.is_err_and(|e| e.to_string().contains("forked from")) {
+                if !r.is_err_and(|e| e.to_string().contains(GO_ON)) {
                     // SAFETY: ends the child, with what it was at.
                     unsafe { libc::_exit(step) };
                 }
