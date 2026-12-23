@@ -1053,12 +1053,6 @@ pub(super) const SCAN_REST: usize = 1024;
 /// (`Reader::rest_keys`), but for one key's own.
 pub(super) const SCAN_REST_BYTES: u64 = 4 << 20;
 
-/// The bytes a segment's file has beside its key section where it holds no
-/// value out of line, at the most: its header, its table and what aligns
-/// them (`Reader::apart`).
-#[cfg(feature = "cipher")]
-pub(super) const IN_LINE: u64 = 4096;
-
 /// The keys of the first page of a scan with an end (`Reader::scan_below`).
 pub(super) const RANGE_PAGE: usize = 16;
 
