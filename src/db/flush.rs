@@ -415,7 +415,7 @@ impl Db {
         // seals would come for it.
         if shared && self.shared.ended.load(AtomicOrdering::Relaxed) {
             t.closed.store(true, AtomicOrdering::Relaxed);
-            t.settled.store(true, AtomicOrdering::Relaxed);
+            t.mark_settled();
         }
         // The table the writer installs for its handles, made whole here,
         // before anyone else has it.
@@ -1970,7 +1970,7 @@ impl Db {
             table.shared_whole(),
             "a closed shared table's length short of its claimed entries"
         );
-        table.settled.store(true, AtomicOrdering::Release);
+        table.mark_settled();
         let hold = &self.shared.shared_grace_hold;
         if hold.load(AtomicOrdering::Acquire) & 4 != 0 {
             hold.fetch_or(8, AtomicOrdering::AcqRel);

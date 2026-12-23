@@ -152,6 +152,53 @@ fn a_count_the_stores_first_put_overtakes_counts_the_put_alone() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A live table handles write is asked for tombstones from its making, before
+/// any put lays one, and once it is closed for those its writers laid alone:
+/// a table of appends sends no read on the pass a tombstone needs.
+#[test]
+fn a_shared_table_is_asked_for_tombstones_until_it_is_settled() {
+    let d = std::env::temp_dir().join(format!("supdb-next-tombasked-{}", std::process::id()));
+    for (put, tombs) in [(false, false), (true, true)] {
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = super::Db::create(
+            &d,
+            super::Options {
+                sync: super::SyncPolicy::Explicit,
+                held_frames: false,
+                shared_writers: true,
+                scan_block_cache: false,
+                direct_ingest: false,
+                upkeep: super::Upkeep::Inline,
+                ..super::Options::default()
+            },
+        )
+        .unwrap();
+        db.append(b"k", b"one");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        {
+            let _e = db.entered();
+            assert!(db.mem().records, "premise: a shared table of records");
+            assert!(db.state().has_tombstones(), "as it is made");
+        }
+        let w = db.reader().unwrap();
+        assert!(w.append(b"k", b"two").unwrap());
+        if put {
+            assert!(w.put(b"k", b"three").unwrap());
+        }
+        for again in [false, true] {
+            let _e = db.entered();
+            db.close_shared(db.mem());
+            if again {
+                db.mem().mark_settled();
+            }
+            assert_eq!(db.state().has_tombstones(), tombs, "closed, a put: {put}");
+        }
+        drop((w, db));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 thread_local! {
     /// A test's: run once by this thread's next shared insert between
     /// claiming its slot and making room for what it lays down

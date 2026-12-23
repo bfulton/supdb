@@ -1529,10 +1529,10 @@ impl Reader {
 
     /// Whether any source can end a key's older values. False for a store
     /// nothing was ever deleted from, which lets every read skip the
-    /// newest-first pass tombstones require. True over a shared table,
-    /// where a handle's put may lay one while the scan that asks runs.
+    /// newest-first pass tombstones require. True over a shared table of
+    /// records (`MemTable::tombs`).
     pub(super) fn has_tombstones(&self) -> bool {
-        self.state().has_tombstones() || self.mem().records
+        self.state().has_tombstones()
     }
 
     /// Whether a read asks its sources for a tombstone, newest first, before
@@ -1711,6 +1711,11 @@ impl State {
 
     pub(super) fn has_tombstones(&self) -> bool {
         self.segs_tombs || self.mem.tombs() > 0 || self.frozen.iter().any(|f| f.tombs() > 0)
+    }
+
+    /// `has_tombstones` of the sources below the live table.
+    pub(super) fn older_tombstones(&self) -> bool {
+        self.segs_tombs || self.frozen.iter().any(|f| f.tombs() > 0)
     }
 
     /// `replaced` for the state that replaces this one, with `old`, the

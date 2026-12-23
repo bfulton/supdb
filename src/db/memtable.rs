@@ -711,7 +711,9 @@ pub(super) struct MemTable {
     pub(super) vals: ByteArena,
     /// Tombstone chunks pushed so far. Non-zero is what tells a read that
     /// this memtable can end a key's older values; zero lets it skip the
-    /// check entirely.
+    /// check entirely. A shared table of records counts one more until it
+    /// is settled (`mark_settled`): a handle's put may lay one while the
+    /// scan that asks runs.
     pub(super) tombs: AtomicUsize,
     /// The last commit's three quantities: the write log's length, the
     /// entry count, and the value arena's tail, a chunk at or past which
@@ -4647,6 +4649,7 @@ impl MemTable {
             "a shared table's records name their keys by thirty-two-bit offsets"
         );
         m.records = records;
+        m.tombs = AtomicUsize::new(usize::from(records));
         m.rewrites = records && in_place;
         Ok(m)
     }
@@ -5112,6 +5115,14 @@ impl MemTable {
             return;
         }
         self.vals.prefetch(off as usize, bytes);
+    }
+
+    /// The shared table takes no write from here on, its writers waited
+    /// out (`settled`): what it holds of tombstones is what they laid.
+    pub(super) fn mark_settled(&self) {
+        if !self.settled.swap(true, AtomicOrdering::AcqRel) && self.records {
+            self.tombs.fetch_sub(1, AtomicOrdering::Relaxed);
+        }
     }
 
     pub(super) fn key_bytes(&self) -> usize {
@@ -7755,10 +7766,10 @@ impl MemTable {
             }
         });
         if !matches!(w, SharedWrite::Append(_)) {
-            // The count says only that there is a tombstone (`tombs`), and
-            // a word every put stores to is a line every writer's core
-            // takes.
-            if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
+            // The count says only that there is a tombstone, past the one
+            // a shared table begins with (`tombs`), and a word every put
+            // stores to is a line every writer's core takes.
+            if self.tombs.load(AtomicOrdering::Relaxed) < 2 {
                 self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
             }
         }
