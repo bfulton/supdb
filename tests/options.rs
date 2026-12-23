@@ -79,6 +79,14 @@ fn values(name: &str) -> Vec<Value> {
             let levels = [0, 1, 2, u8::MAX].map(Upkeep::Background);
             each(name, &[&[Upkeep::Inline], &levels[..]].concat(), |o, v| o.upkeep = v)
         }
+        // A hold is of a log a commit does not sync.
+        "wal_hold_bytes" => each(name, &[0, 4 << 10, usize::MAX], |o, v| {
+            (o.sync, o.wal_hold_bytes) = (Sync::Explicit, v)
+        }),
+        // Between the ends of these, a size the life passes many times.
+        "scan_cache_bytes" => each(name, &[16 << 10], |o, v| o.scan_cache_bytes = v),
+        "seal_sync_every" => each(name, &[8 << 10], |o, v| o.seal_sync_every = v),
+        "segment.sync_ahead" => each(name, &[8 << 10], |o, v| o.segment.sync_ahead = v),
         "segment.checksums" => each(name, &[true, false], |o, v| o.segment.checksums = v),
         "segment.parallel_index" => each(name, &[true, false], |o, v| o.segment.parallel_index = v),
         "segment.compact_records" => each(name, &[true, false], |o, v| o.segment.compact_records = v),
@@ -140,6 +148,7 @@ fn shaped(kept: Kept, under: &[&Value]) -> Options {
         seal_bytes: 24 << 10,
         partition_bytes: Some(24 << 10),
         l0_trigger: 2,
+        zpages_min_bytes: 0,
         ..common::options()
     };
     o.one_file |= kept.one_file;
@@ -159,6 +168,9 @@ struct Life {
     model: Model,
     /// What the life is lived under, for a failure's words.
     name: String,
+    /// The most bytes a value has: a partition with one past what a record
+    /// holds inline takes no compact form.
+    longest: usize,
 }
 
 const KEYS: usize = 700;
@@ -185,7 +197,7 @@ impl Life {
             let k = self.key();
             let len = match self.draw.below(30) {
                 0 => 0,
-                1 => 3000,
+                1 => self.longest,
                 n => 4 * n,
             };
             let mut v = vec![self.draw.below(256) as u8; len];
@@ -263,6 +275,16 @@ impl Life {
         self.said("the settle", db.settle());
         self.check("settled", &held);
         self.said("the compact form", db.zpages_settle());
+        // Built where the option alone says so, and the reads below are of
+        // it.
+        if let [(said, _)] = under {
+            let built = db.zpage_counts().builds;
+            match said.as_str() {
+                "zpages = Always" => assert!(built > 0, "{}: no compact form", self.name),
+                "zpages = Off" => assert_eq!(built, 0, "{}", self.name),
+                _ => {}
+            }
+        }
         self.check("in the compact form", &held);
         drop(held);
         self.write(&mut db, 120);
@@ -313,6 +335,11 @@ fn live_all(tag: &str, lives: &[(u64, Kept, Vec<&Value>, Vec<&Value>)]) {
                 draw: Draw(*seed),
                 model: Model::new(),
                 name: name.clone(),
+                longest: if name.contains("zpages = ") {
+                    200
+                } else {
+                    3000
+                },
             };
             let live = std::panic::AssertUnwindSafe(|| life.live(*kept, under, then, &dir));
             if std::panic::catch_unwind(live).is_err() {
@@ -439,9 +466,16 @@ fn a_store_lives_under_options_drawn_together() {
                 one_file: d.below(2) == 0,
             };
             let mut set = || {
-                (0..1 + d.below(4))
-                    .map(|_| &all[d.below(all.len())])
-                    .collect()
+                // No option twice, whose second value alone would be lived.
+                let option = |v: &Value| v.0.split(" = ").next().unwrap().to_string();
+                let mut set: Vec<&Value> = Vec::new();
+                for _ in 0..1 + d.below(4) {
+                    let v = &all[d.below(all.len())];
+                    if set.iter().all(|had| option(had) != option(v)) {
+                        set.push(v);
+                    }
+                }
+                set
             };
             (seed, kept, set(), set())
         })
