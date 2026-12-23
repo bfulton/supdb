@@ -20,6 +20,13 @@ may have been lowered, which no line says. So where a key has such a line, its
 lines hold if each starts at or under what the ones before it reach from the
 base's number, and the tree's is at or under what they all reach.
 
+And a request into a branch that is itself a request into main has two bases,
+and one raises.txt for both. Where it lowers a count the branch has raised
+and declared, main's base asks for the branch's line to end where the tree
+does, and the branch's has nothing raised for it to match. So a line that
+takes the place of one of the base's, from the same number, holds where the
+tree's number is what it says.
+
 What fails, exit 1, the last line `ratchet: RED`:
   - growth no declaration names;
   - a declaration not at the base that names no growth observed, or names
@@ -372,6 +379,7 @@ def main(root, base):
         if in_tree(root, f) is None:
             red.append(f"{f}: NOT_HELD names a file the tree does not have")
     growth = {}
+    now = {}
     new = set()
     for path, (read, _why) in sorted(REGISTRY.items()):
         t, b = in_tree(root, path), at_base(root, mb, path)
@@ -389,6 +397,7 @@ def main(root, base):
         bv = read(b, path)
         up = 0
         for k, n in sorted(tv.items()):
+            now[(path, k)] = n
             if n > bv.get(k, 0):
                 growth[(path, k, bv.get(k, 0), n)] = None
                 up += 1
@@ -396,6 +405,7 @@ def main(root, base):
     tree_d = Counter(declarations(in_tree(root, RAISES)))
     base_d = Counter(declarations(at_base(root, mb, RAISES)))
     fresh = tree_d - base_d
+    gone = base_d - tree_d
     for d in sorted((tree_d & base_d).elements()):
         print(f"  spent (at the base): {d[0]} {d[1]} {d[2]} -> {d[3]}")
     let = []
@@ -426,6 +436,9 @@ def main(root, base):
             let.append(d)
             continue
         seen = [x for x in growth if x[0] == d[0] and x[1] == d[1]]
+        if not seen and d[3] == now.get(d[:2]) and any(b[:3] == d[:3] for b in gone):
+            print(f"  said again (in place of a line of the base's): {d[0]} {d[1]} {d[2]} -> {d[3]}")
+            continue
         what = f"; observed {seen[0][2]} -> {seen[0][3]}" if seen else "; nothing observed"
         red.append(f"{RAISES}: declares {d[0]} {d[1]} {d[2]} -> {d[3]}, which matches no raise{what}")
     for g, why in sorted(growth.items(), key=lambda x: x[0]):
