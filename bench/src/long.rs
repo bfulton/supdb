@@ -20,8 +20,9 @@
 //!
 //! What the engine still owes when the clock stops is read off the device:
 //! the filesystem is synced, the engine then finishes by its own calls
-//! (`Engine::sync`, `Engine::settle`), and what the device wrote for that
-//! is the bytes owed.
+//! (`Engine::sync`, `Engine::settle`) and goes on until it starts nothing
+//! more (`Engine::rest`), and what the device wrote for that is the bytes
+//! owed.
 
 use crate::bound::Bound;
 use crate::engines::{self, Batch, Engine};
@@ -155,6 +156,8 @@ pub struct End {
     #[serde(default)]
     pub stop_sync_secs: f64,
     pub device_settled: Option<u64>,
+    /// The seconds until the engine's last work was done, without the wait
+    /// that found it was the last.
     pub settle_secs: f64,
     /// The engine's own word of what stood over it, at the stop and settled.
     pub standing_stop: Vec<(String, u64)>,
@@ -561,7 +564,7 @@ fn mix(e: &mut dyn Engine, spec: &Spec, km: &KeyMap, payload: &Payload) -> Resul
 }
 
 /// The engine left to finish, and what the device wrote for it.
-fn end(
+pub(crate) fn end(
     e: &mut dyn Engine,
     dir: &Path,
     written: &dyn Fn() -> Option<u64>,
@@ -579,7 +582,8 @@ fn end(
     let t = Instant::now();
     e.sync()?;
     e.settle()?;
-    end.settle_secs = t.elapsed().as_secs_f64();
+    let watched = e.rest()?;
+    end.settle_secs = t.elapsed().saturating_sub(watched).as_secs_f64();
     env::sync_filesystem(dir)?;
     end.device_settled = written();
     end.standing_settled = standing(e);

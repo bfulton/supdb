@@ -476,7 +476,10 @@ and to its length (`moves::did`).
 
 What an engine owes at the end is measured one way: the bytes the device took
 from the stop until the engine has nothing left to do by its own rules, and
-the time that took. For supdb that is its `sync` and `settle`, for RocksDB
+the time that took. For supdb that is its `sync` and `settle`, and then the
+form files its controller has begun or goes on to begin, waited for until the
+engine's own counts have stood still for three seconds, which are not in the
+time (`Engine::rest`); for RocksDB it is
 `WaitForCompact` after a flush, for LMDB its `sync` alone. FASTER has a
 checkpoint, which the suite asks for and its arm's promise does not: what it
 writes is what a user who asked would wait for. The engine's own word of what
