@@ -1248,6 +1248,10 @@ pub(super) struct Shared {
     /// (`TableCharge`), which a caller's handle claimed past the cache's
     /// budget does not add to (`Reader::tables_refused`).
     pub(super) tables_bytes: std::sync::Arc<AtomicU64>,
+    /// The bytes every caller's handle holds in built blocks
+    /// (`Reader::set_cache_bytes`), which each one's budget is less the
+    /// others' part of (`Reader::cache_budget`).
+    pub(super) handles_bytes: AtomicUsize,
     /// Caller's handles claimed with no block tables (`tables_refused`).
     pub(super) tables_refusals: AtomicU64,
     /// The times a handle's automatic budget bound.

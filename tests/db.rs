@@ -9373,6 +9373,133 @@ fn a_raw_partitions_settle_files_a_key_under_the_block_its_samples_name() {
     }
 }
 
+/// Memory the caller states (`Options::memory_budget`) holds the block cache
+/// as the platform's reading would: the room the cache grows into is what the
+/// partitions, the memtables and the cache itself leave of it, so a store
+/// written until its blocks' copies pass that binds the cache inside it. 80
+/// MiB stated is 16 of page cache past the margin.
+#[test]
+fn the_caches_own_budget_grows_inside_the_memory_stated() {
+    const PAGES: u64 = 16 << 20;
+    let mut db = Db::create(
+        &scratch("cache-stated"),
+        Options {
+            memory_budget: Some(80 << 20),
+            seal_bytes: 256 << 20,
+            scan_cache_ahead: false,
+            forms_settle_backlog_pct: 0,
+            scan_cache_copies_fit: false,
+            upkeep: supdb::Upkeep::Inline,
+            zpages: supdb::ZPages::Off,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: usize| format!("key-{i:06}").into_bytes();
+    let n = 60_000;
+    for i in 0..n {
+        db.append(&key(i), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (_, _, room, auto) = db.cache_place(PAGES);
+    assert!(
+        room > 1 << 20 && (auto as u64) < PAGES,
+        "the fixture: room {room}, budget {auto}"
+    );
+    let mut held = 0;
+    for round in 0..5 {
+        for i in 0..n {
+            db.append(&key(i), &[b'w'; 20]);
+        }
+        db.commit().unwrap();
+        if round == 0 {
+            // What stands is out of the memory stated, to the byte.
+            db.scan(b"", 5000, kv(&mut |_, _| {})).unwrap();
+            let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
+            let (forms, vectors) = (db.block_cache_bytes() as u64, db.tables_held().0);
+            assert!(forms > 0 && vectors > 0 && census["mem_charged"] > 0);
+            assert_eq!(
+                db.cache_page().unwrap() + forms + vectors + census["mem_charged"],
+                PAGES
+            );
+        }
+        let got = db.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        assert_eq!(got, n);
+        held = db.block_cache_bytes();
+        let budget = db.cache_place(PAGES).3;
+        assert!(
+            budget as u64 <= PAGES && held as u64 <= PAGES + 2 * db.block_cache_largest() as u64,
+            "round {round}: {held} bytes of forms, a budget of {budget}, under {PAGES}"
+        );
+    }
+    assert!(
+        db.block_cache_binds(),
+        "the cache never bound: {held} bytes"
+    );
+}
+
+/// The memory stated is the callers' handles' together
+/// (`Options::memory_budget`): each grows its cache into the room the
+/// others, the memtables and the partitions leave of it, so the first few
+/// hold every form they built and are not bound by what the rest hold, and
+/// the last are bound before the whole passes it. 136 MiB stated is 72 of
+/// page cache past the margin.
+#[test]
+fn the_handles_caches_grow_inside_the_memory_stated_together() {
+    const PAGES: usize = 72 << 20;
+    let mut db = Db::create(
+        &scratch("handles-stated"),
+        Options {
+            memory_budget: Some(136 << 20),
+            seal_bytes: 256 << 20,
+            scan_cache_ahead: false,
+            scan_cache_copies_fit: false,
+            upkeep: supdb::Upkeep::Inline,
+            zpages: supdb::ZPages::Off,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: usize| format!("key-{i:06}").into_bytes();
+    let n = 60_000;
+    for i in 0..n {
+        db.append(&key(i), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // A seal the store starts on its own lands after the last look.
+    db.hold_seal_landing(true);
+    for i in 0..n {
+        db.append(&key(i), &[b'w'; 20]);
+    }
+    db.commit().unwrap();
+    let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
+    let tables = census["mem_charged"] as usize;
+    let parts = PAGES - db.cache_place(PAGES as u64).2 as usize;
+    let handles: Vec<_> = (0..12).map(|_| db.reader().unwrap()).collect();
+    let mut held = Vec::new();
+    for h in &handles {
+        h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        held.push((h.block_cache_bytes(), h.block_cache_binds()));
+    }
+    let what = format!("{held:?} beside {tables} of tables and {parts} of partitions");
+    let whole = held.iter().take_while(|&&(b, _)| b == held[0].0).count();
+    assert!(held[0].0 > 4 << 20, "{what}");
+    assert!(whole >= 2 && held[..whole].iter().all(|h| !h.1), "{what}");
+    let sum: usize = held.iter().map(|h| h.0).sum();
+    let all = sum + tables + parts;
+    let block = handles[0].block_cache_largest();
+    assert!(
+        all <= PAGES + handles.len() * block && all > PAGES * 3 / 4,
+        "{all} bytes under {PAGES}: {what}"
+    );
+    assert!(held[11].1, "the last bound: {what}");
+    db.hold_seal_landing(false);
+}
+
 /// And a budget the cache never reaches keeps the unbounded shape: the
 /// same blocks built over the same model as the store with none.
 #[test]
@@ -20282,6 +20409,67 @@ fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
         let (_, r1) = db.tables_held();
         assert_eq!(r1 - r0, u64::from(refused), "{name}");
     }
+}
+
+/// The callers' handles hold the block cache's budget together and not each
+/// (`Options::scan_cache_bytes`): eight of them, claimed before any scans,
+/// so that none is refused its tables, and each scanning a store whose every
+/// block a write overlays, twice round. What the first hold leaves the last
+/// is a block, and a handle dropped gives its part back to the others.
+#[test]
+fn the_handles_hold_the_caches_budget_together() {
+    const BUDGET: usize = 1 << 20;
+    let mut db = Db::create(
+        &scratch("handles-budget"),
+        Options {
+            scan_cache_bytes: BUDGET,
+            scan_cache_ahead: false,
+            upkeep: supdb::Upkeep::Inline,
+            seal_bytes: 64 << 20,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: usize| format!("key-{i:06}").into_bytes();
+    for i in 0..40_000 {
+        db.append(&key(i), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for i in (0..40_000).step_by(10) {
+        db.append(&key(i), &[b'w'; 100]);
+    }
+    db.commit().unwrap();
+    let mut handles: Vec<_> = (0..8).map(|_| db.reader().unwrap()).collect();
+    let mut largest = 0;
+    for round in 0..2 {
+        for i in 0..handles.len() {
+            let n = handles[i]
+                .scan(b"", usize::MAX, kv(&mut |_, _| {}))
+                .unwrap();
+            assert_eq!(n, 40_000);
+            assert!(handles[i].block_cache_bytes() > 0, "handle {i} built");
+            largest = largest.max(handles[i].block_cache_largest());
+            let held: usize = handles.iter().map(|h| h.block_cache_bytes()).sum();
+            assert!(
+                held <= BUDGET + 8 * largest,
+                "round {round}, handle {i}: {held} bytes held of {BUDGET}, a block {largest}"
+            );
+        }
+    }
+    let last = handles.pop().unwrap();
+    assert!(
+        last.block_cache_bytes() <= BUDGET / 4,
+        "the last has the rest"
+    );
+    drop(handles);
+    last.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    let held = last.block_cache_bytes();
+    assert!(
+        held > BUDGET / 2 && held <= BUDGET + largest,
+        "alone, it has the budget: {held}"
+    );
 }
 
 /// A handle refused its tables (`Reader::tables_refused`) is no reader of

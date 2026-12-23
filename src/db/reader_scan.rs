@@ -390,9 +390,7 @@ impl Reader {
                         let grew = (merged.len() - w.sorted.len()) * 8;
                         w.sorted = merged;
                         w.seen = filed.len();
-                        self.fs()
-                            .cache_bytes
-                            .set(self.fs().cache_bytes.get() + grew);
+                        self.set_cache_bytes(self.fs().cache_bytes.get() + grew);
                     }
                 }
                 // This block's cold lines, and the next block's when the
@@ -937,7 +935,7 @@ impl Reader {
             *t.borrow_mut() = None;
         }
         self.note_freed(self.fs().cache_bytes.get());
-        self.fs().cache_bytes.set(0);
+        self.set_cache_bytes(0);
         self.fs().built.borrow_mut().clear();
         self.fs().dirty_any.set(false);
         self.fs().tables_complete.set(false);
@@ -1045,6 +1043,15 @@ impl Reader {
     #[doc(hidden)]
     pub fn auto_cache_bytes(&self) -> usize {
         self.shared.auto_cache_bytes
+    /// A test's: the page cache's budget the cache's room is reckoned from
+    /// (`Reader::cache_page_budget`), `None` where nothing says.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn cache_page(&self) -> Option<u64> {
+        let _e = self.entered();
+        self.cache_page_budget()
+    }
+
     }
 
     /// Whether the writer's block tables claim a form for every overlaid

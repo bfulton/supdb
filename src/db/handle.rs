@@ -2013,6 +2013,8 @@ impl Drop for Reader {
         // segment work, gone quiet with only snapshots' pins holding what
         // waits, sleeps with no deadline on that sweep.
         self.release();
+        // Its forms go with it, and leave the count of the handles'.
+        self.set_cache_bytes(0);
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
         }
