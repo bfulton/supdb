@@ -6856,6 +6856,120 @@ fn a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// One 4 KiB page of the file at `path` zeroed in place from `at`, through
+/// a descriptor of the test's own: what the run's mapping reads of a page
+/// whose writeback the device refused, once the cache has dropped it.
+/// Returns what stood there.
+fn lose_page(path: &std::path::Path, at: u64) -> Vec<u8> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut was = vec![0; 4096];
+    f.read_exact_at(&mut was, at).unwrap();
+    assert!(was.iter().any(|&b| b != 0), "premise: a page of records");
+    f.write_all_at(&[0; 4096], at).unwrap();
+    was
+}
+
+/// Under a policy that leaves an open run's commits unsynced, the table
+/// keeps their blocks: a page of the run's file the device refused, gone
+/// from the cache, changes no read of a committed key. Once a sync of the
+/// file has covered them the next commit gives them up.
+#[test]
+fn a_run_gives_up_no_block_a_sync_has_not_covered() {
+    const N: u32 = 5000;
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
+    for (tag, policy) in [
+        ("every", SyncPolicy::EveryN(1000)),
+        ("explicit", SyncPolicy::Explicit),
+    ] {
+        let d = scratch(&format!("dur-run-page-{tag}"));
+        let mut db = Db::create(&d, sr_opts(policy, base())).unwrap();
+        let commit = |db: &mut Db, b: u32| {
+            for i in b * N..(b + 1) * N {
+                db.append(&key(i), &val(i));
+            }
+            db.commit().unwrap();
+        };
+        (0..3).for_each(|b| commit(&mut db, b));
+        assert_eq!(db.run_synced_bytes(), Some(0), "{tag}: premise: a run");
+        let tmp = d.join("direct-00000000.tmp");
+        let was = lose_page(&tmp, 512 << 10);
+        let r = db.reader().unwrap();
+        for i in 0..3 * N {
+            assert_eq!(read_vec(&db, &key(i)), [val(i)], "{tag}: the writer, {i}");
+            assert_eq!(read_vec(&r, &key(i)), [val(i)], "{tag}: a handle, {i}");
+        }
+        assert_eq!(db.stream_recycled(), 0, "{tag}: a block given up");
+        std::os::unix::fs::FileExt::write_all_at(
+            &std::fs::OpenOptions::new().write(true).open(&tmp).unwrap(),
+            &was,
+            512 << 10,
+        )
+        .unwrap();
+        db.sync().unwrap();
+        commit(&mut db, 3);
+        assert!(db.stream_recycled() >= 2, "{tag}: a synced block kept");
+        for i in 0..4 * N {
+            assert_eq!(read_vec(&r, &key(i)), [val(i)], "{tag}: from the file, {i}");
+        }
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The same of the syncs the run's helper makes behind its writer: the
+/// blocks they covered are given up, and none past one that failed, whose
+/// extent covers nothing; those given up before it still read.
+#[test]
+fn a_run_gives_up_no_block_behind_its_helpers_failed_sync() {
+    let d = scratch("dur-run-page-helper");
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
+    let fault = std::sync::Arc::new(HelperFault::default());
+    let opts = Options {
+        segment: SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 16384,
+            helper_fault: Some(fault.clone()),
+            ..Default::default()
+        },
+        ..sr_opts(SyncPolicy::Explicit, base())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut n = 0;
+    let mut commit = |db: &mut Db, keys: u32| {
+        for i in n..n + keys {
+            db.append(&key(i), &val(i));
+        }
+        n += keys;
+        db.commit().unwrap();
+        n
+    };
+    commit(&mut db, 15_000);
+    wait_for("the helper's sync of the run", || {
+        db.run_device_synced().unwrap().0 > 2 << 20
+    });
+    commit(&mut db, 10);
+    let gone = db.stream_recycled();
+    assert!(gone >= 1, "a block the helper synced kept");
+    fault.arm(true);
+    commit(&mut db, 15_000);
+    wait_count_fault(&fault, "the helper's failed sync");
+    let last = commit(&mut db, 10);
+    assert_eq!(db.stream_recycled(), gone, "a block behind a failed sync");
+    lose_page(&d.join("direct-00000000.tmp"), 5 << 20);
+    for i in 0..last {
+        assert_eq!(read_vec(&db, &key(i)), [val(i)], "key {i}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run's commits count toward the policy's `n` across the run's close:
 /// under `EveryN(5)`, three commits of a run, the run closed -- by a key
 /// below its greatest, committed to the log, or by `Db::seal` and a

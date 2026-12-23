@@ -2156,6 +2156,53 @@ fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
     );
 }
 
+/// A seal over more partitions than it holds files open for syncs the
+/// pieces it closes on the way as it does the rest: once it is settled a
+/// power cut that leaves only what a sync covered takes none of them.
+#[test]
+fn a_seal_across_many_partitions_syncs_every_piece() {
+    const N: usize = 16_000;
+    let d = scratch("seal-many");
+    let opts = |l0_trigger| Options {
+        seal_bytes: 64 << 20,
+        l0_trigger,
+        direct_ingest: false,
+        ..common::files(base())
+    };
+    let key = |i: usize| format!("key {i:08}").into_bytes();
+    let mut db = Db::create(&d, opts(2)).unwrap();
+    for from in [0, 1] {
+        for i in (from..N).step_by(2) {
+            db.append(&key(i), &[7; 100]);
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    db.close().unwrap();
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::open(&d, opts(1000)).unwrap();
+    for i in (0..N).step_by(7) {
+        db.put(&key(i), b"over");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let pieces = db.levels().1;
+    assert!(pieces > 130, "premise: a seal of {pieces} pieces");
+    db.crash();
+    s.restore(Mode::Drop);
+    let db = Db::open(&d, opts(1000)).unwrap();
+    for i in 0..N {
+        let mut got = Vec::new();
+        db.read_all(&key(i), vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        let want: &[u8] = if i % 7 == 0 { b"over" } else { &[7; 100] };
+        assert_eq!(got, [want], "key {i}");
+    }
+    drop((db, s));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The syncs an open makes, by the layer's count at the libc call: the
 /// trail's lines of the open's steps that sync a file, and those that sync
 /// the directory.
