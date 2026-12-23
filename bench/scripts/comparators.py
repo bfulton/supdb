@@ -26,7 +26,7 @@ RUNGS = (10_000, 30_000, 100_000, 300_000)
 # tool's figure maps to the suite's unit.
 CELLS = [
     ("load", "ops_per_s", "load keys/s"),
-    ("read", "reads_per_s", "point reads/s"),
+    ("read", "reads_per_s_1t", "point reads/s"),
     ("scan", "entries_per_s", "scan entries/s"),
 ]
 

@@ -131,7 +131,7 @@ such citation to its commit.
   scoped to the builder's files did not cure it: whatever state the starved
   builder shares with the evictor waits on it in turn, a chunk it left
   mid-fill first. Beside the builds, `supdb-cipher`'s scan after the
-  ten-percent burst, ycsb-D and ycsb-E lean slower for it
+  ten-percent burst, the mixes D and E lean slower for it
   (`release/findings/cipher-bound.md` at `07dec03b`). Wanted (the owner,
   2026-11-29):
   nothing the evictor or a read waits on is held by a thread of the idle
@@ -1439,8 +1439,8 @@ such citation to its commit.
   where the pieces have fences and the filter is asked before them, the
   two are level. In the quick gate against `80ca119` at `b8468908b`, two
   sittings (`ci` runs 49818891242 and 49818968650), `read-cold` reads
-  within a tenth in every arm at every size and `ycsbs-D` at three
-  hundred thousand keys in every arm; `ycsbs-D` at a hundred thousand
+  within a tenth in every arm at every size and `mix100s-D` at three
+  hundred thousand keys in every arm; `mix100s-D` at a hundred thousand
   reads 0.96x to 1.00x across the nine arms, one cell of the eighteen
   worse (`supdb-nocache`, 0.963x [0.937, 0.993]) and that cell within in
   the other sitting. Open, each to be priced by a pairing: the filter's
