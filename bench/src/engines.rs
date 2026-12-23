@@ -9470,6 +9470,7 @@ mod faster_ffi {
             pre_allocate: c_int,
             cache_bytes: u64,
             huge: c_int,
+            other_pages: *mut c_int,
         ) -> *mut c_void;
         pub fn fkv_close(h: *mut c_void);
         pub fn fkv_start_session(h: *mut c_void);
@@ -9537,6 +9538,16 @@ enum FasterShape {
     ReadCache,
     /// The pages its allocator gives it, `faster-smallpages`.
     SmallPages,
+}
+
+/// Why FASTER opened no store at `path`.
+#[cfg(faster)]
+fn faster_unopened(path: &Path, other_pages: bool) -> String {
+    let at = path.display();
+    if other_pages {
+        return format!("no FASTER store at {at}: one stands open on pages of the other size");
+    }
+    format!("FASTER would not open a store at {at}")
 }
 
 /// The store's handle, which every session's thread uses: FASTER's store is
@@ -9608,14 +9619,21 @@ impl Faster {
             std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let whole = sizing().log_whole as std::os::raw::c_int;
         let huge = (shape != FasterShape::SmallPages).into();
-        let h =
-            unsafe { faster_ffi::fkv_open(dir.as_ptr(), table, log, mutable, whole, cache, huge) };
+        let mut other_pages = 0;
+        let h = unsafe {
+            faster_ffi::fkv_open(
+                dir.as_ptr(),
+                table,
+                log,
+                mutable,
+                whole,
+                cache,
+                huge,
+                &mut other_pages,
+            )
+        };
         if h.is_null() {
-            return Err(format!(
-                "FASTER would not open a store at {}, or one stands open on pages of the \
-                 other size",
-                path.display()
-            ));
+            return Err(faster_unopened(path, other_pages != 0));
         }
         unsafe { faster_ffi::fkv_start_session(h) };
         let f = Faster {
@@ -13055,6 +13073,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An open FASTER refuses for a reason of its own, a log too short for
+    /// its pages, is told apart from one refused for a neighbour's pages.
+    #[cfg(faster)]
+    #[test]
+    fn a_faster_open_that_fails_says_which_of_two_reasons() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-fasterno-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
+        let open = |log: u64, huge| {
+            let mut other = 7;
+            let h = unsafe {
+                faster_ffi::fkv_open(dir.as_ptr(), 1024, log, 0.9, 0, 0, huge, &mut other)
+            };
+            (h, other)
+        };
+        let (stands, other) = open(1 << 30, 1);
+        assert!(!stands.is_null());
+        assert_eq!(other, 0);
+        assert_eq!(open(1, 1), (std::ptr::null_mut(), 0));
+        assert_eq!(open(1 << 30, 0), (std::ptr::null_mut(), 1));
+        unsafe { faster_ffi::fkv_close(stands) };
+        assert!(!faster_unopened(&root, false).contains("pages"));
+        assert!(faster_unopened(&root, true).contains("pages of the other size"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(faster)]
     fn sixteen(i: u64) -> [u8; 16] {
         format!("{i:016}").into_bytes().try_into().unwrap()
@@ -13087,7 +13132,7 @@ mod tests {
             let (table, bytes, mutable) = faster_sizes(1 << 20, None).unwrap();
             let dir = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
             unsafe {
-                let h = faster_ffi::fkv_open(dir.as_ptr(), table, bytes, mutable, 0, 0, 1);
+                let h = faster_ffi::fkv_open(dir.as_ptr(), table, bytes, mutable, 0, 0, 1, &mut 0);
                 assert!(!h.is_null());
                 assert_eq!(
                     faster_ffi::fkv_recover(h, index.as_ptr(), log.as_ptr()),

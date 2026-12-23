@@ -56,6 +56,7 @@ static constexpr size_t kHugePage = 2u << 20;
 /// ask, so it is one word for the stores that stand open, and an open that
 /// asks otherwise beside them is refused (`fkv_open`).
 static std::atomic<bool> huge_pages{ true };
+/// Held by an open and a close whole, and what guards `stores_open`.
 static std::mutex opening;
 static int stores_open = 0;
 
@@ -325,12 +326,15 @@ extern "C" {
 /// later one by the thread whose write moves the tail on to the page before
 /// it. `cache_bytes` more hold FASTER's read cache, the records last read
 /// from the device, in pages as the log's; with none it is off, FASTER's
-/// default. Null on failure.
+/// default. `huge` asks for its memory on pages of 2 MiB, and has to be what
+/// every store that stands was opened with. Null on failure, with
+/// `*other_pages` set where that is why and clear where it is not.
 void* fkv_open(const char* dir, uint64_t table_size, uint64_t log_bytes,
                double mutable_fraction, int pre_allocate, uint64_t cache_bytes,
-               int huge) {
+               int huge, int* other_pages) {
   std::lock_guard<std::mutex> one{ opening };
-  if (stores_open > 0 && huge_pages.load(std::memory_order_relaxed) != (huge != 0)) return nullptr;
+  *other_pages = stores_open > 0 && huge_pages.load(std::memory_order_relaxed) != (huge != 0);
+  if (*other_pages) return nullptr;
   huge_pages.store(huge != 0, std::memory_order_relaxed);
   try {
     std::string path{ dir };

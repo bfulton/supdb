@@ -300,15 +300,21 @@ and three million keys, runs mixes A, B, C, D and F at 0.97x-1.34x,
 `threads` workloads at 0.81x-1.22x, 1.00x-1.20x and 1.06x-1.39x
 (`bench/scripts/pair.sh faster faster-smallpages SIZE --passes
 load,read,read-threaded,mixes,mixes-threaded`, `--reps 5`, `5` and `3`, at
-`1a0ad76e1`). Everywhere else FASTER's log grows inside the clock of the
-load that fills it, as supdb's table does. `supdb-heldnoshare` is that arm
-with the table the one writer's whoever writes, its threads taking the
-writer in turn; and `supdb-heldsharedbig` is the arm whose every table is
-shared, with what a shared table refuses turned off for the store's life.
-`supdb-heldhandle` makes the arm's own updates a write at a time through
-such a handle, with no batch behind a commit, which is the one isolation
-level FASTER has, and never leaves the shared table. All three are for
-pricing.
+`1a0ad76e1`). Past memory pages of 2 MiB cost it nothing the counts show: at
+ten million keys under 1 GiB and under 1.25 GiB the two read the same bytes
+of the device an operation in every read and mix, `faster` loads in order at
+1.15x-1.37x and shuffled at 1.16x-1.24x, and its reads and mixes read
+0.87x-1.24x, one repetition a sitting (the same with `10000000 --bound
+1073741824 --ops-div 10 --passes load,read,read-threaded,mixes --reps 1`,
+and `--bound 1342177280`). Everywhere else FASTER's log grows inside the
+clock of the load that fills it, as supdb's table does. `supdb-heldnoshare`
+is that arm with the table the one writer's whoever writes, its threads
+taking the writer in turn; and `supdb-heldsharedbig` is the arm whose every
+table is shared, with what a shared table refuses turned off for the store's
+life. `supdb-heldhandle` makes the arm's own updates a write at a time
+through such a handle, with no batch behind a commit, which is the one
+isolation level FASTER has, and never leaves the shared table. All three are
+for pricing.
 
 A burst of its own writer's -- the lag sweep's -- is lent to the upkeep
 thread and never filed by a commit or waited for
@@ -561,7 +567,7 @@ log holds a record of the store and none is counted (`Rocks::size_bytes`),
 and the MANIFEST's 4 MiB allocation is most of a small store: 4.65, 2.21,
 1.36 and 1.11 bytes a byte of either guarantee at ten, thirty, a hundred and
 three hundred thousand keys (`bench run --scale quick --reps 1 --passes load
---arms rocksdb-tuned,rocksdb-tuned-nosync`, at `1a0ad76e1`). Past memory they cost it nothing the counts show: at ten million keys under 1 GiB and under 1.25 GiB the two read the same bytes of the device an operation in every read and mix, `faster` loads in order at 1.15x-1.37x and shuffled at 1.16x-1.24x, and its reads and mixes read 0.87x-1.24x, one repetition a sitting (the same with `10000000 --bound 1073741824 --ops-div 10 --passes load,read,read-threaded,mixes --reps 1`, and `--bound 1342177280`). `check_reach
+--arms rocksdb-tuned,rocksdb-tuned-nosync`, at `1a0ad76e1`). `check_reach
 SIZE rocksdb-tuned` lists the files beside the tables. The quantity is the
 store as RocksDB holds it open, preallocation and all, and falls toward the
 stored bytes as the store grows past the MANIFEST's allocation.
