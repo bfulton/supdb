@@ -62,7 +62,7 @@ Recycling: the commits of A and F and their scrambled forms take 0.26-0.48
 ms against 0.48-0.72 for an appended log at three million keys and
 0.33-0.42 against 0.47-0.69 at ten million, and those mixes read 1.1-2.1x,
 B and D 1.06-1.16x; the lag passes, the reads and the scans sit within
-their sittings' spread, and ycsb-C reads 0.81-1.09x with its gets level.
+their sittings' spread, and mix C reads 0.81-1.09x with its gets level.
 `SUPDB_MIX_KINDS=1 SUPDB_LAG_COUNTERS=1 bench ab --arms supdb,supdb-walappend
 --size 3000000 --bound 1342177280 --passes
 load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag
@@ -586,7 +586,7 @@ writes in small commits with no scan between
 
 At ten million keys under 1.25 GiB the full rewrite's pass reads 2.2-2.6x,
 after ten percent 1.4-2.2x, after one percent 1.3-1.5x, the bursts
-1.05-1.2x, the scan-mixed and threaded passes level, ycsb-E 1.02x and the
+1.05-1.2x, the scan-mixed and threaded passes level, mix E 1.02x and the
 scrambled E 0.89-1.01x over five sittings.
 `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb,supdb-formsoff
 --size 10000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 2`,

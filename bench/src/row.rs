@@ -295,9 +295,10 @@ pub struct Row {
     /// (`bench/.cargo/config.toml`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub build: String,
-    /// The roster's arms the row runs without, each with why: an arm that
-    /// cannot take the keys' shape (`engines::left_out`). Absent from the
-    /// file where none is, every row before the field among them.
+    /// What the row is without, each by its arm and with why: an arm of the
+    /// roster that cannot take the keys' shape (`engines::left_out`), and a
+    /// rep's cell with no value to give (`run::SNAPSHOT_HOLD`). Absent from
+    /// the file where there is none, every row before the field among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<(String, String)>,
 }

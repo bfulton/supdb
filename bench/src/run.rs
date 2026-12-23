@@ -2278,6 +2278,7 @@ fn replay_arm(
     killed: &mut Vec<Kill>,
     cold_refused: &mut Vec<ColdRefused>,
     cuts: &mut Vec<Cut>,
+    left: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
     if let Some(frag) = l
         .read_pass(size, rep, arm)
@@ -2286,6 +2287,10 @@ fn replay_arm(
         s.extend(&frag);
         cuts.extend(
             l.read_cut(size, rep, arm)
+                .map_err(|e| format!("the run's ledger, {arm} at rep {rep} of {size}: {e}"))?,
+        );
+        left.extend(
+            l.read_left(size, rep, arm)
                 .map_err(|e| format!("the run's ledger, {arm} at rep {rep} of {size}: {e}"))?,
         );
         if let Some(r) = l
@@ -2366,6 +2371,7 @@ pub fn run(
     let mut killed: Vec<Kill> = Vec::new();
     let mut cold_refused: Vec<ColdRefused> = Vec::new();
     let mut cuts: Vec<Cut> = Vec::new();
+    let mut left: Vec<(String, String)> = Vec::new();
     let started = Instant::now();
     let first = first_rep(plan);
     let stop = std::env::var(STOP_AFTER).ok().and_then(|v| stop_after(&v));
@@ -2542,6 +2548,7 @@ pub fn run(
                         &mut killed,
                         &mut cold_refused,
                         &mut cuts,
+                        &mut left,
                     )?;
                 }
                 let frag = l
@@ -2564,6 +2571,7 @@ pub fn run(
                         &mut killed,
                         &mut cold_refused,
                         &mut cuts,
+                        &mut left,
                     )?;
                     continue;
                 }
@@ -2634,9 +2642,22 @@ pub fn run(
                         } else {
                             Vec::new()
                         };
+                        // And what it has no value for, by the same rule.
+                        let without: Vec<(String, String)> = one
+                            .snapshot_held
+                            .filter(|_| rep > 0)
+                            .iter()
+                            .flat_map(SnapshotHeld::left_out)
+                            .map(|(q, why)| {
+                                let cell = format!("{SNAPSHOT_HOLD} {q} at {size}, rep {rep}");
+                                (arm.clone(), format!("{cell}: {why}"))
+                            })
+                            .collect();
                         if let Some(l) = &ledger {
                             l.write_cut(size, rep, arm, &cut)
                                 .map_err(|e| ledger_err("a cut pass", e))?;
+                            l.write_left(size, rep, arm, &without)
+                                .map_err(|e| ledger_err("a cell with no value", e))?;
                             l.write_refused(size, rep, arm, refused.as_ref())
                                 .map_err(|e| ledger_err("a refused cold cell", e))?;
                             l.write_pass(size, rep, arm, &frag)
@@ -2652,6 +2673,7 @@ pub fn run(
                             cold_refused.push(r);
                         }
                         cuts.extend(cut);
+                        left.extend(without);
                         s.extend(&frag);
                         let top = *plan.threads.last().unwrap_or(&1);
                         let at_top = |v: &[(usize, f64)]| {
@@ -2765,6 +2787,7 @@ pub fn run(
                 &killed,
                 &cold_refused,
                 &cuts,
+                &left,
                 &resumptions,
             )
             .write(dir)
@@ -2806,6 +2829,7 @@ pub fn run(
         &killed,
         &cold_refused,
         &cuts,
+        &left,
         &resumptions,
     ))
 }
@@ -2829,6 +2853,7 @@ fn row_of(
     killed: &[Kill],
     cold_refused: &[ColdRefused],
     cuts: &[Cut],
+    left: &[(String, String)],
     resumptions: &[Resumption],
 ) -> Row {
     Row {
@@ -2847,7 +2872,7 @@ fn row_of(
         value_size: plan.value_size,
         compress: plan.compress,
         build: build().to_string(),
-        left_out: left_out(plan),
+        left_out: [left_out(plan), left.to_vec()].concat(),
     }
 }
 
@@ -3173,22 +3198,54 @@ impl Beside {
 /// The `snapshot-hold` cell's two quantities (`snapshot_hold`).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct SnapshotHeld {
-    #[serde(default)]
-    disk_bpb: Option<f64>,
-    #[serde(default)]
-    memory_bpb: Option<f64>,
+    disk: Kept,
+    memory: Kept,
+}
+
+/// What a snapshot kept of one quantity, in bytes a byte stored, or why the
+/// pass cannot say.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum Kept {
+    Bytes(f64),
+    /// The controls never agreed.
+    Apart,
+    /// It read under nothing by more than the controls agree to.
+    UnderNothing,
+}
+
+impl Kept {
+    fn why_not(self) -> Option<&'static str> {
+        match self {
+            Kept::Bytes(_) => None,
+            Kept::Apart => Some("the last two rewrites with nothing held grew it apart"),
+            Kept::UnderNothing => Some("the snapshot kept less than nothing"),
+        }
+    }
 }
 
 impl SnapshotHeld {
-    /// The quantities as the row names them, under `SNAPSHOT_HOLD`, those
-    /// the pass could say.
-    fn quantities(&self) -> impl Iterator<Item = (&'static str, f64)> {
+    /// The two as the row names them, under `SNAPSHOT_HOLD`.
+    fn both(&self) -> [(&'static str, Kept); 2] {
         [
-            ("kept_disk_bytes_per_byte", self.disk_bpb),
-            ("kept_memory_bytes_per_byte", self.memory_bpb),
+            ("kept_disk_bytes_per_byte", self.disk),
+            ("kept_memory_bytes_per_byte", self.memory),
         ]
-        .into_iter()
-        .filter_map(|(q, v)| Some((q, v?)))
+    }
+
+    /// Those the pass could say.
+    fn quantities(&self) -> impl Iterator<Item = (&'static str, f64)> {
+        self.both().into_iter().filter_map(|(q, kept)| match kept {
+            Kept::Bytes(x) => Some((q, x)),
+            _ => None,
+        })
+    }
+
+    /// Those it could not, each with why, which the row carries
+    /// (`Row::left_out`).
+    fn left_out(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        self.both()
+            .into_iter()
+            .filter_map(|(q, kept)| Some((q, kept.why_not()?)))
     }
 }
 
@@ -6249,8 +6306,16 @@ const HOLD_SLACK_MEMORY: f64 = 0.5;
 /// the lag sweep leaves: the store rewritten, every key updated once in key
 /// order in the plan's batches, with nothing held (the control) until two
 /// rewrites in a row grow its files by nothing, or `HOLD_CONTROLS` of them,
-/// and once more with a snapshot held from its start (`Engine::hold_snapshot`). The footprint is read around
-/// each with the store synced, settled and compacted (`Engine::compact`): the
+/// and once more with a snapshot held from its start (`Engine::hold_snapshot`).
+///
+/// A snapshot keeps what the engine replaced while it was held, a merge's
+/// output that the next merge replaced among it, so what a rewrite leaves
+/// follows how many merges ran beside it. Each batch's background work is
+/// joined before the next (`Engine::background`, `Engine::settle`), and the
+/// merges are the same at every pass. The footprint is read around each
+/// rewrite with the store synced, settled, compacted (`Engine::compact`) and
+/// scanned by one entry: supdb keeps the tables its landings replaced until
+/// the writer's upkeep looks at them, which it does for a scan. It is the
 /// bytes of its files on disk, with the files it removed and still holds open
 /// or mapped (`held_deleted_bytes`) and less what it may write again
 /// (`Engine::reusable_bytes`), and the process's anonymous bytes after the
@@ -6297,6 +6362,10 @@ fn snapshot_hold_w<const N: usize>(
         e.sync()?;
         e.settle()?;
         e.compact()?;
+        let mut first = [0u8; N];
+        km.key_into(0, &mut first);
+        e.range(&first, 1)?;
+        e.settle()?;
         release_freed_memory();
         let disk = (e.size_bytes() + held_deleted_bytes(dir)) as i64 - e.reusable_bytes()? as i64;
         Ok([disk, anon_resident_bytes().unwrap_or(0) as i64])
@@ -6310,6 +6379,9 @@ fn snapshot_hold_w<const N: usize>(
             buf.push(&kb, payload.get(&mut vrng));
             if buf.len() == plan.batch {
                 buf.flush_updates(e)?;
+                if e.background().iter().any(|(_, running)| *running > 0) {
+                    e.settle()?;
+                }
             }
         }
         if !buf.is_empty() {
@@ -6344,28 +6416,31 @@ fn snapshot_hold_w<const N: usize>(
     rewrite(e)?;
     at.push(settled(e)?);
     drop(hold);
-    let kept = |i: usize| -> Option<f64> {
+    let kept = |i: usize| -> Kept {
         let n = at.len() - 1;
         let kept = grew(&at, n, i) - grew(&at, n - 1, i);
-        (settled_at[i] && kept >= -slack[i]).then_some(kept.max(0.0))
+        match (settled_at[i], kept >= -slack[i]) {
+            (false, _) => Kept::Apart,
+            (true, false) => Kept::UnderNothing,
+            (true, true) => Kept::Bytes(kept.max(0.0)),
+        }
     };
     let held = SnapshotHeld {
-        disk_bpb: kept(0),
-        memory_bpb: kept(1),
+        disk: kept(0),
+        memory: kept(1),
     };
-    let line = |i: usize, kept: Option<f64>| {
+    let line = |i: usize, kept: Kept| {
         let at: Vec<String> = at.iter().map(|f| f[i].to_string()).collect();
         let kept = match kept {
-            Some(x) => format!("{x:.3} bytes a byte stored"),
-            None if settled_at[i] => "left out, the snapshot kept less than nothing".into(),
-            None => "left out, the last two rewrites with nothing held grew it apart".into(),
+            Kept::Bytes(x) => format!("{x:.3} bytes a byte stored"),
+            left => format!("left out, {}", left.why_not().unwrap_or_default()),
         };
         format!("{} ({kept})", at.join(" -> "))
     };
     eprintln!(
         "snapshothold {arm} {size}: disk {}; anon {}",
-        line(0, held.disk_bpb),
-        line(1, held.memory_bpb)
+        line(0, held.disk),
+        line(1, held.memory)
     );
     Ok(Some(held))
 }
@@ -10791,6 +10866,43 @@ mod tests {
         }
     }
 
+    /// What a pass had no value for comes back with it from the run's
+    /// ledger, for the row of the run that resumed it.
+    #[test]
+    fn a_replayed_pass_brings_back_what_it_left_out() {
+        let out = std::env::temp_dir().join(format!("supdb-bench-replayed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let plan = Plan::new(Scale::Quick, vec!["supdb".into()], 10_000, 4);
+        let head = Head {
+            utc: "20260101T000000Z".into(),
+            sha: "0123456789abcdef".into(),
+            rustc: "rustc".into(),
+            build: build().to_string(),
+            machine: crate::env::capture(),
+            plan,
+            resumptions: vec![],
+        };
+        let l = Ledger::create(&out, &head).unwrap();
+        let why = vec![("supdb".to_string(), "a cell: why".to_string())];
+        l.write_left(10_000, 1, "supdb", &why).unwrap();
+        l.write_pass(10_000, 1, "supdb", &[]).unwrap();
+        let mut left = Vec::new();
+        replay_arm(
+            &l,
+            10_000,
+            1,
+            "supdb",
+            &mut Samples::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut left,
+        )
+        .unwrap();
+        assert_eq!(left, why);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
     #[test]
     fn a_row_is_of_its_plans_keys_and_its_build() {
         let machine = crate::env::capture();
@@ -10807,9 +10919,12 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[("supdb".into(), "a cell: why".into())],
                 &[],
             );
             assert_eq!(row.keys, keys);
+            let left = row.left_out.iter().filter(|l| l.1 == "a cell: why");
+            assert_eq!(left.count(), 1, "what the passes left out is the row's");
             assert_eq!(row.class().ends_with("/kids"), keys == KeyShape::Ids);
             // And of the binary's build, which `build.rs` stamps.
             assert!(
@@ -11861,7 +11976,7 @@ mod tests {
             let k = key_number(key);
             let held = (k < self.below && !self.gone.contains(&k)) || self.stray.contains(&k);
             Ok(if held {
-                engines::consume(&self.values[k as usize])
+                engines::consumed(&self.values[k as usize])
             } else {
                 0
             })
@@ -13063,8 +13178,8 @@ mod tests {
             // Every key was written again under the hold, so the store as it
             // stood is what it keeps, whether the engine replaced its files
             // or took the rewrite's pages from its file's free ones.
-            let kept = held.disk_bpb.expect("a control that settles");
-            assert!(kept > 0.9, "{arm}: the snapshot kept {held:?}");
+            let whole = |kept| matches!(kept, Kept::Bytes(x) if x > 0.9);
+            assert!(whole(held.disk), "{arm}: the snapshot kept {held:?}");
             let g = engines::guarantee(arm).unwrap();
             let ms = pass_measurements(2_000, arm, g, &one);
             for (q, _) in held.quantities() {
@@ -13101,6 +13216,11 @@ mod tests {
         records: u64,
         held: std::sync::Arc<std::sync::atomic::AtomicBool>,
         snapshots: bool,
+        /// A merge started by the last batch and not joined, which the next
+        /// batch finds unfinished.
+        merging: bool,
+        /// Whether the store was scanned since its last write.
+        scanned: bool,
         /// What a record written moves the file and its free pages by, from
         /// the rewrite it is of, the first zero, and whether a snapshot is
         /// held.
@@ -13114,6 +13234,8 @@ mod tests {
             records: 0,
             held: Default::default(),
             snapshots: true,
+            merging: false,
+            scanned: true,
             moves,
         }
     }
@@ -13138,6 +13260,10 @@ mod tests {
         }
         fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
             let held = self.held.load(std::sync::atomic::Ordering::SeqCst);
+            if self.merging && held {
+                self.file += 1 << 20;
+            }
+            (self.merging, self.scanned) = (true, false);
             for _ in items {
                 let (file, free) = (self.moves)(self.records / GROWING_KEYS, held);
                 self.file += file;
@@ -13150,12 +13276,21 @@ mod tests {
             Ok(0)
         }
         fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
+            self.scanned = true;
             Ok(0)
         }
         fn sync(&mut self) -> engines::Res<()> {
             Ok(())
         }
+        fn settle(&mut self) -> engines::Res<()> {
+            self.merging = false;
+            Ok(())
+        }
+        fn background(&self) -> Vec<(&'static str, u64)> {
+            vec![("merge_in_flight", u64::from(self.merging))]
+        }
         fn size_bytes(&self) -> u64 {
+            assert!(self.scanned && !self.merging, "read before it is at rest");
             self.file as u64
         }
         fn reusable_bytes(&self) -> engines::Res<u64> {
@@ -13191,7 +13326,9 @@ mod tests {
     fn the_snapshot_cell_is_the_held_rewrites_growth_past_the_controls() {
         let root = std::env::temp_dir().join(format!("supdb-bench-growing-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        // Several batches a rewrite: a merge one starts is met by the next.
+        let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        plan.batch = 100;
         let payload = Payload::new(plan.value_size, plan.compress, 0xE3);
         let size = GROWING_KEYS;
         let km = plan.keymap(size);
@@ -13202,9 +13339,9 @@ mod tests {
         let disk = |moves| {
             let mut e = growing(moves);
             let got = cell(&mut e).expect("a cell");
-            (got.disk_bpb, e.records / size)
+            (got.disk, e.records / size)
         };
-        let kept = Some(64.0 / stored);
+        let kept = Kept::Bytes(64.0 / stored);
         let (got, rewrites) = disk(|_, held| (if held { 128 } else { 64 }, 0));
         assert_eq!(got, kept);
         assert_eq!(rewrites, HOLD_CONTROLS as u64 + 1, "it grew at every one");
@@ -13226,19 +13363,28 @@ mod tests {
         let (got, _) = disk(|_, held| (0, if held { -64 } else { 0 }));
         assert_eq!(got, kept, "a file that grew by nothing kept what it reused");
         let (got, rewrites) = disk(|n, _| (64 << n, 0));
-        assert_eq!(got, None, "a control that never settles");
+        assert_eq!(got, Kept::Apart, "a control that never settles");
         assert_eq!(rewrites, HOLD_CONTROLS as u64 + 1);
         let (got, _) = disk(|_, held| (if held { -64 } else { 0 }, 0));
-        assert_eq!(got, None, "less than nothing");
+        assert_eq!(got, Kept::UnderNothing, "less than nothing");
         let (got, _) = disk(|_, held| (if held { -1 } else { 0 }, 0));
-        assert_eq!(got, Some(0.0), "nothing, within what the controls agree to");
-        // A quantity with no value is in no row, and the other stays.
+        assert_eq!(
+            got,
+            Kept::Bytes(0.0),
+            "nothing, within what the controls agree to"
+        );
+        // A quantity with no value is no cell and is named, and the other
+        // stays.
         let one = SnapshotHeld {
-            disk_bpb: None,
-            memory_bpb: Some(1.0),
+            disk: Kept::Apart,
+            memory: Kept::Bytes(1.0),
         };
         let named: Vec<_> = one.quantities().collect();
         assert_eq!(named, [("kept_memory_bytes_per_byte", 1.0)]);
+        let left: Vec<_> = one.left_out().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].0, "kept_disk_bytes_per_byte");
+        assert!(left[0].1.contains("grew it apart"), "{left:?}");
         let mut none = growing(|_, _| (64, 0));
         none.snapshots = false;
         assert!(cell(&mut none).is_none());

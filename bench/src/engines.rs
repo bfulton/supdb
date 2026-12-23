@@ -5172,7 +5172,7 @@ thread_local! {
 /// instructions of a point read's 539, which FASTER's arm, copying a
 /// constant hundred bytes into an array of its own, never paid.
 #[inline]
-pub(crate) fn consume(v: &[u8]) -> usize {
+fn consume(v: &[u8]) -> usize {
     const N: usize = crate::run::VALUE_SIZE;
     if v.len() == N {
         SINK_BUF.with(|s| {
@@ -5216,6 +5216,12 @@ fn consume_any(v: &[u8]) {
             std::hint::black_box(s.as_slice());
         });
     }
+}
+
+/// `consume` for an engine a test of another module makes.
+#[cfg(test)]
+pub(crate) fn consumed(v: &[u8]) -> usize {
+    consume(v)
 }
 
 /// Whether this thread's buffer holds `v`, as the `consume` of it leaves

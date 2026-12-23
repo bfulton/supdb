@@ -270,11 +270,17 @@ those are cells of their own.
 `snapshot-hold` runs in core, on Linux, for the arms that have a snapshot. It
 is what the held rewrite grew the store and the process by, less what the same
 rewrite did with nothing held. That control is made until the store's files
-stop growing, six times at most. Pages of its file an engine may write again
-are not counted as its store's: LMDB takes a rewrite's pages from its free
-list, and its file can keep its length while the snapshot keeps the whole
-store it replaced. A quantity whose control does not settle is left out of the
-row's rep.
+stop growing, six times at most. The engine's background work is joined after
+each batch of a rewrite, since a snapshot keeps what each merge beside it
+replaced, and one merge more or fewer is another figure. One entry is scanned
+before the process's memory is read, since supdb keeps the tables a rewrite
+replaced until its upkeep looks at them, which a scan brings; so the figure is
+of a store that is scanned as well as written. Pages of its file an engine may
+write again are not counted as its store's: LMDB takes a rewrite's pages from
+its free list, and its file can keep its length while the snapshot keeps the
+whole store it replaced. A quantity whose control does not settle, or which
+reads under nothing, is no cell of the rep and is named in the row with why
+(`left_out`).
 
 `beside-rewrite` reads the last commit at every read. Both of its loops are
 closed: a stall shows as the one operation it held up, not as the queue an
