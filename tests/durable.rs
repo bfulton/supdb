@@ -17562,8 +17562,8 @@ fn an_open_after_a_crash_holds_an_unnamed_segments_key_at_its_ranges_lower_fence
 
 // ---------------------------------------------------------------------
 // tests-tidy: what the live store answers after a run's kept error left a
-// frozen table nothing lands, and the reproduction an open-order item of
-// `ROADMAP.md` names.
+// frozen table nothing lands, and a fall back past a slot whose log file
+// has retired.
 // ---------------------------------------------------------------------
 
 /// A run whose fdatasync failed, left by a write below its greatest: the
@@ -17634,8 +17634,7 @@ fn a_write_that_leaves_a_run_whose_sync_failed_leaves_the_store_reading_and_refu
     }
 }
 
-/// The words the refusal below is to answer in, once there is one: the
-/// open's word for a log file the slot it would fall back to needs and the
+/// The words the refusal below answers in: the open's word for a log file the slot it would fall back to needs and the
 /// directory does not hold.
 const OO_LOG: &str = "needs the log file";
 
@@ -17645,8 +17644,8 @@ const OO_LOG: &str = "needs the log file";
 /// the partition alone, every file in place, and covers less of the log
 /// than the piece; the log that held the rewrites is gone, so the open
 /// that took the slot before would answer every rewritten key's first
-/// value. It is to refuse; `ROADMAP.md`'s "A fall back past a damaged slot
-/// whose log retired" says what an open needs to see it.
+/// value. It refuses: a slot names the first log file it needs
+/// (`Manifest::needs_log`, `Db::log_refusal`), and that one is gone.
 #[test]
 fn a_fallback_past_a_slot_whose_log_retired_is_refused() {
     let d = scratch("oo-log");

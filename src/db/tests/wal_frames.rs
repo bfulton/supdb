@@ -678,15 +678,17 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
         w.mark_commit();
         w.write().unwrap();
         w.spill().unwrap();
-        w.sync().unwrap();
-        w.durable = w.seq;
     };
     for again in [true, false] {
         let (path, mut w) = held_log(&format!("wal-word-{again}"));
         let named = |w: &Wal| wal_pages_durable(&std::fs::read(&w.path).unwrap(), 7, Some(HEAD));
         const HEAD: usize = WAL_MAGIC.len();
+        // The first commit synced and the ones after it not, so that a later
+        // one's write finds the page naming what it would name.
         commit(&mut w, "a");
+        w.sync().unwrap();
         commit(&mut w, "b");
+        assert!(w.ride().is_none(), "premise: the next write lays no header");
         let (before, covered) = (named(&w), w.seq + 5);
         assert!(before > 0, "premise: the page names the first commit");
         w.fail_next = Some(5);
