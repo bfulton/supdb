@@ -743,7 +743,10 @@ impl Db {
             };
             if again < b - a {
                 return Err(err(&format!(
-                    "refused: {name} says a run of ordered ingest was taken into a segment,                      which the manifest slot taken does not name, and the run's temp name                      holds {again} of its {} records: a newer slot was passed over; nothing                      was removed",
+                    "refused: {name} says a run of ordered ingest was taken into a segment, \
+                     which the manifest slot taken does not name, and the run's temp name \
+                     holds {again} of its {} records: a newer slot was passed over; nothing \
+                     was removed",
                     b - a
                 )));
             }

@@ -1663,14 +1663,8 @@ impl Db {
                 .and_then(|r| r.parse::<u64>().ok())
             {
                 direct_tmps.push((id, dir.join(&name)));
-            } else if let Some((a, b)) = Db::cov_range(&name) {
-                if b <= sealed {
-                    let _ = vault::remove_file(dir.join(&name));
-                } else if ranges.iter().all(|r| (r.0, r.1) != (a, b)) {
-                    // Of a run taken again below, which notes its range
-                    // again where it ends.
-                    let _ = vault::remove_file(dir.join(&name));
-                }
+            } else if Db::cov_range(&name).is_some_and(|(_, b)| b <= sealed) {
+                let _ = vault::remove_file(dir.join(&name));
             }
         }
         for (a, b, first) in ranges {

@@ -2725,9 +2725,6 @@ impl Db {
         // or the spare is offered after it was taken here and outlives
         // the close.
         self.settle()?;
-        // A slot whose sync the flush was answered ahead of is on the
-        // device by now, and what its landing retired is gone.
-        self.name_covered()?;
         // Nothing will rotate into a spare again.
         if let Some(spare) = self.shared.take_spare() {
             let _ = vault::remove_file(spare);
