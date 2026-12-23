@@ -1464,6 +1464,17 @@ impl Shared {
     }
 }
 
+/// Segment `s` put on a list of the segments whose advice is owed a change
+/// (`Shared::near`, `Maint::quiet`), which owns none of them: those that
+/// merges have retired since are let go before the list grows, so that it is
+/// bounded by the segments standing.
+pub(super) fn list_seg(list: &mut Vec<std::sync::Weak<Seg>>, s: &std::sync::Arc<Seg>) {
+    if list.len() == list.capacity() {
+        list.retain(|s| s.strong_count() > 0);
+    }
+    list.push(std::sync::Arc::downgrade(s));
+}
+
 /// Whether the segment mappings are `MADV_RANDOM` under `word`
 /// (`Shared::advice`).
 #[inline]

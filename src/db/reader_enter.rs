@@ -1573,12 +1573,7 @@ impl Reader {
             }
             s.blob.advise_normal();
             zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
-            // What scans walked and merges have retired since is let go
-            // before the list grows.
-            if near.len() == near.capacity() {
-                near.retain(|s| s.strong_count() > 0);
-            }
-            near.push(std::sync::Arc::downgrade(s));
+            list_seg(&mut near, s);
         }
     }
 
@@ -1644,7 +1639,7 @@ impl Reader {
             z.advise(true);
         }
         if word & ADVICE_FAR == 0 {
-            near.push(std::sync::Arc::downgrade(s));
+            list_seg(&mut near, s);
             return;
         }
         s.near.store(false, AtomicOrdering::Relaxed);

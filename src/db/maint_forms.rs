@@ -448,13 +448,10 @@ impl Maint {
         for i in 0..n.min(QUIET_STEP) {
             let s = self.segs()[(self.quiet_at + i) % n].clone();
             if self.quiet_begins(&s) {
-                self.quiet.push(std::sync::Arc::downgrade(&s));
+                list_seg(&mut self.quiet, &s);
             }
         }
         self.quiet_at = (self.quiet_at + QUIET_STEP) % n.max(1);
-        if self.quiet.len() > 2 * n {
-            self.quiet.retain(|s| s.strong_count() > 0);
-        }
     }
 
     #[cold]
