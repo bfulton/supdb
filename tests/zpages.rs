@@ -13752,6 +13752,11 @@ fn a_windows_scans_count_the_keys_they_walked() {
         assert!(c.next_value().unwrap().is_some());
     });
     assert_eq!(got, (50, 50 * 3), "cursors dropped, their page walked");
+    let got = counted(50, &|_| {
+        let mut c = r.cursor(&keys[keys.len() - 4], 30);
+        while c.next_value().unwrap().is_some() {}
+    });
+    assert_eq!(got, (50, 50 * 4), "cursors that the store's end stops");
 
     let inner = || {
         assert_eq!(r.scan(&keys[9], 500, kv(&mut |_, _| {})).unwrap(), 500);
