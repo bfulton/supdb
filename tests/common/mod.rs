@@ -165,9 +165,10 @@ pub const ROOM: u64 = 8 << 30;
 ///
 /// The memory is stated (`ROOM`), room for every table a test freezes. Sized
 /// by a machine or a group with little of it, a writer waited for room in the
-/// frozen list behind landings the test itself held, and never came back. A
-/// test that holds no landing builds on `machine_options`, where the store
-/// reads its machine as a user's does.
+/// frozen list behind landings the test itself held, and never came back. The
+/// stores of the kills, the checkpoints, the leaks, the shared tables and
+/// the older release build on `machine_options`, where a store reads its
+/// machine as a user's does.
 ///
 /// `direct_puts` is off: a test that puts keys in order to have them in the
 /// live table and the log has them there. A test of the puts that are
