@@ -3351,13 +3351,11 @@ fn a_piece_below_its_fence_reads_and_merges(name: &str, emptied: usize, opts: fn
     // Checked as they are read, the segments are read once each has been
     // returned to the plain mapping, opened again by its name.
     if (s.opts)().key_check == supdb::KeyCheck::AtFirstRead {
+        // By the count too, which is added to after the state without checks
+        // is published: at none, the open left no check to the reads.
         common::wait_for("every segment returned to the plain mapping", || {
-            db.segments_checked_as_read() == 0
+            db.segments_checked_as_read() == 0 && db.key_check_counts()[0] > 0
         });
-        assert!(
-            db.key_check_counts()[0] > 0,
-            "premise: the open left the segments' checks to their reads"
-        );
     }
     hold_below("opened", &db, &s);
     assert!(
