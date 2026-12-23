@@ -748,6 +748,7 @@ impl More {
             forms_off: r.chance(15),
             settle_builds: r.chance(15),
             settle_late: r.chance(15),
+            // From the least a store takes up (`Options::memory_budget`).
             budget: r
                 .chance(25)
                 .then(|| [16 << 20, 64 << 20, 1 << 30][r.below(3)]),
