@@ -1518,6 +1518,8 @@ fn a_table_filled_in_the_file_of_the_slots_place_leaves_the_place() {
     let _ = std::fs::remove_dir_all(&dir);
     let o = || Options {
         seal_bytes: 256 << 20,
+        // One table until the crash, sealed by nothing.
+        memory_budget: Some(table_ends::ROOM),
         ..opts()
     };
     let (covered, bigs) = (14, 4);
