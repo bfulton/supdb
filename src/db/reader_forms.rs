@@ -4570,9 +4570,11 @@ impl Reader {
                     && !self.cache_binds()
                     && !self.cache_over_binds()
                 {
-                    self.convert_settled(at, b, table)?;
+                    self.convert_settled(at, b, table);
                     // The walk a patch left the fill where it left a form
                     // at the dense count (`patch_block`), which the form
+                    // A damaged block's records are in no copy.
+                    && !table.is_unbuildable(b)
                     // converted here no longer does: the fill meets the
                     // light forms on it (`Options::settle_convert_fills`).
                     if self.opts.settle_convert_fills
@@ -4758,18 +4760,16 @@ impl Reader {
     /// copy, listed for the next publish as any built form is, replaces
     /// it there. The fill's conversion publishes a mark for the block
     /// first, which a store nobody reads through a handle would publish
-    /// from every scan of the writer's that settled a dense form.
-    pub(super) fn convert_settled(
-        &self,
-        at: usize,
-        b: usize,
-        table: &mut BlockTable,
-    ) -> Result<()> {
+    /// from every scan of the writer's that settled a dense form. The copy
+    /// is one the store can do without: where the block's records do not
+    /// read, the form stands as it was, and the scan or the commit whose
+    /// settle this is goes on.
+    pub(super) fn convert_settled(&self, at: usize, b: usize, table: &mut BlockTable) {
         let Some(form) = table.slots[b].clone() else {
-            return Ok(());
+            return;
         };
         let Cached::Sparse(sb) = &*form else {
-            return Ok(());
+            return;
         };
         let np = self.segs().partition_point(|s| s.level > 0);
         let src = Sources {
@@ -4783,13 +4783,20 @@ impl Reader {
         let lo = b * CACHE_BLOCK;
         let hi = ((b + 1) * CACHE_BLOCK).min(src.seg.blob.keys());
         let t = std::time::Instant::now();
-        let copied = ctx.copy_from_deltas(src, lo..hi, sb)?;
+        let copied = ctx.copy_from_deltas(src, lo..hi, sb);
         drop(ctx);
-        // More bytes than a form holds: the block's next build finds it so
-        // and holds it wide.
-        let Some(copied) = copied else {
-            self.unlist(at, b, table);
-            return Ok(());
+        let copied = match copied {
+            Ok(Some(copied)) => copied,
+            // More bytes than a form holds: the block's next build finds it
+            // so and holds it wide.
+            Ok(None) => {
+                self.unlist(at, b, table);
+                return;
+            }
+            Err(e) => {
+                self.block_not_made(table, b, &e);
+                return;
+            }
         };
         self.shared
             .convert_build_ns
@@ -4804,7 +4811,6 @@ impl Reader {
         self.shared
             .settle_converted
             .fetch_add(1, AtomicOrdering::Relaxed);
-        Ok(())
     }
 
     /// PROTOTYPE: a write settled into the block it landed in, in place:
