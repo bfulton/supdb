@@ -910,8 +910,7 @@ const SCAN_THREADED_SEED: u64 = 0x5CA0;
 const SCAN_MIXED_SEED: u64 = 0x5CA1;
 
 /// A workload's operation count at a rung: a sixth of the keys, so the six
-/// mixes together cost about one read pass. At a third, `quick` took twice
-/// the two minutes it is meant to take.
+/// mixes together cost about one read pass.
 fn ycsb_ops(size: u64) -> u64 {
     (size / 6).max(1_000)
 }

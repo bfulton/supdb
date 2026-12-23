@@ -3,9 +3,8 @@
 //! process and nothing else.
 //!
 //! The quick ladder fits the page cache a hundred times over, and the full
-//! scale's top, the rung at 1.5x the machine's memory, is days away on a
-//! large machine. A bound is how the out-of-core regime
-//! is reached on a machine whose memory is not the store's size -- the
+//! scale leaves it only at a rung past the machine's memory. A bound is how
+//! the out-of-core regime is reached at a store that memory would hold: the
 //! kernel reclaims the group's page cache at the limit, so a store past it
 //! reads from the device, which is the regime the `ooc` scale measures.
 //! The bound is the row's class as much as the memory is (`Row::class`).

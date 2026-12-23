@@ -367,8 +367,9 @@ arms open the store alike.
 A rep is one complete pass of a workload for one arm. Where the arms share a
 process one warmup rep is discarded.
 
-`full`'s top is a function of the machine, so its curve crosses the memory
-line wherever it runs. A rung's time grows faster than its keys, and by a
+`full`'s top is by default a function of the machine, so that its curve crosses
+the memory line. The banked full rows are stopped at three million keys, in
+memory. A rung's time grows faster than its keys, and by a
 different factor for each engine, so a run is sized from the arm slowest at
 the rung wanted. A release's row is `bench run --scale full --release`, on a
 quiet machine at the commit tagged.

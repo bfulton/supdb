@@ -304,6 +304,12 @@ mod tests {
             at("/mnt/a b/x", "254:16").as_deref(),
             Some("xfs rw,noatime,attr2")
         );
+        // A number no mount is listed under, as a btrfs subvolume's is not:
+        // the deepest, whatever is listed after it.
+        assert_eq!(
+            at("/mnt/a b/x", "0:99").as_deref(),
+            Some("xfs rw,noatime,attr2")
+        );
         // Two mounts of one point: the later covers the earlier.
         assert_eq!(at("/mnt/x", "254:48").as_deref(), Some("f2fs rw,nodev"));
         // A point listed that the path does not reach: the device says so.

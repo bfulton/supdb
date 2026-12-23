@@ -44,19 +44,19 @@ pub mod workload;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scale {
-    /// Gates a pull request. The ladder's top is as high as fits in two
-    /// minutes on a GitHub runner, measured once and then fixed.
+    /// The series' row of every merge, on each hosted platform. The
+    /// ladder's top is fixed (300,000 keys), in memory on any of them.
     Quick,
-    /// The number. The ladder's top is the rung at which the store is at
-    /// least 1.5x the machine's memory, so the curve crosses the memory line
-    /// wherever it runs.
+    /// The number. The ladder's top is by default the rung at which the
+    /// store is at least 1.5x the machine's memory; `--top` stops it lower,
+    /// as every banked row's did.
     Full,
     /// Out of core, under a memory bound (`bound::Bound`): the store past
     /// the page cache the run is allowed, on a machine whose memory it
     /// would otherwise fit. A bound of a gigabyte or two over the rungs from
-    /// three to ten million keys reaches the regime in hours, where the full
-    /// scale's top on a large machine is days. Its rows live under `runs/ooc/`, apart from
-    /// the other two, since a bounded row's class carries the bound and
+    /// three to ten million keys reaches the regime without a store past
+    /// the machine's memory. Its rows live under `runs/ooc/`, apart from the
+    /// other two, since a bounded row's class carries the bound and
     /// its quantities include counts no unbounded row records.
     Ooc,
 }

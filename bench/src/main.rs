@@ -631,8 +631,8 @@ fn cmd_ab(a: Args) -> i32 {
         None => run::Passes::paired(),
     };
     // The bound first, before the machine capture and the plan's threads:
-    // a cgroup v1 move takes the whole thread group, and the pairing's
-    // every allocation is to be the group's.
+    // under cgroup v2 every process of the group is moved into a leaf of it,
+    // and a bound the kernel refuses is refused before anything is measured.
     let bound = match bound_arg(&a).and_then(|b| b.map(enter_bound).transpose()) {
         Ok(b) => b,
         Err(e) => {
@@ -1166,9 +1166,7 @@ fn cmd_run(a: Args) -> i32 {
     // sized from the machine, read here once and again under the bound
     // below, where the row's capture is.
     let top = a.num("--top").unwrap_or(match scale {
-        // Measured once, then fixed: 160 s with every arm, the YCSB mixes,
-        // the floors and five reps on a 4-core VM; about three minutes on a
-        // GitHub runner.
+        // Fixed, so that every quick row is of one ladder.
         Scale::Quick => 300_000,
         Scale::Full => run::full_top(env::capture().mem_total_kb, keys.key_len() + value_size),
         // The two rungs either side of a bound of a gigabyte or two at

@@ -31,7 +31,8 @@ sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same i
 ```
 
 `quick` tops its ladder at 300 000 keys. `full` sizes its ladder to the
-machine: the store crosses 1.5× memory wherever it runs. A row lands at
+machine, up to a store of 1.5× its memory, unless `--top` stops it lower: no banked full row is past three million keys, which is in memory. A
+row lands at
 `runs/<scale>/<utc>-<sha7>.json`; commit the ones worth keeping. A run
 writes what it measures to `runs/inflight/` as it goes and composes its
 row from that, so a run that was cut is resumed rather than repeated;

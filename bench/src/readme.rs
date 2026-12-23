@@ -600,7 +600,7 @@ fn opening(by: &BTreeMap<&'static str, BTreeMap<Verdict, usize>>) -> Result<Stri
     let but = if fewer.is_empty() {
         String::new()
     } else {
-        format!(" and fewer than half against {}", names(fewer))
+        format!(" and no more than half against {}", names(fewer))
     };
     Ok(format!(
         "It wins most of its [benchmarks](#results) against {}{but}, at the cost of more stored \
@@ -944,6 +944,10 @@ mod tests {
             ("lmdb", Durable, "load", rate, 10_000, 200.0),
             ("lmdb", Durable, "load", rate, 30_000, 50.0),
             ("lmdb", Durable, "load", tail, 10_000, 1.0),
+            ("supdb", Durable, "load", tail, 30_000, 2.0),
+            ("lmdb", Durable, "load", tail, 30_000, 1.0),
+            ("supdb", Durable, "load", tail, 100_000, 2.0),
+            ("lmdb", Durable, "load", tail, 100_000, 3.0),
             ("rocksdb-tuned", Durable, "load", rate, 10_000, 50.0),
             ("supdb-heldnoframes", Memory, "ycsbs-F", rate, 10_000, 1.0),
             ("faster", Memory, "ycsbs-F", rate, 10_000, 3.0),
@@ -951,10 +955,10 @@ mod tests {
         let said = |ms: &[_]| losses(&cells_of(&[row(ms)]));
         assert_eq!(
             said(&ms).unwrap(),
-            "Supdb loses 3 of 5 cells: 0 of 1 to RocksDB, 2 of 3 to LMDB and 1 of 1 to FASTER. \
+            "Supdb loses 4 of 7 cells: 0 of 1 to RocksDB, 3 of 5 to LMDB and 1 of 1 to FASTER. \
              It loses more than half of these kinds:\n\n\
              - To RocksDB: none.\n\
-             - To LMDB: in the ordered load, stored bytes (1 of 1).\n\
+             - To LMDB: in the ordered load, stored bytes (2 of 3).\n\
              - To FASTER: in YCSB F, rate (1 of 1).\n\n\
              The other 1 lost cells are of kinds it loses half of or fewer."
         );
@@ -979,8 +983,8 @@ mod tests {
         let said = opening(&by(6, 9, 5)).unwrap();
         assert!(
             said.starts_with(
-                "It wins most of its [benchmarks](#results) against RocksDB and LMDB and fewer \
-                 than half against FASTER,"
+                "It wins most of its [benchmarks](#results) against RocksDB and LMDB and no \
+                 more than half against FASTER,"
             ),
             "{said}"
         );
