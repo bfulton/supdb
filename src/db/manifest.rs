@@ -339,6 +339,12 @@ pub(super) fn check_options(opts: &Options) -> Result<()> {
              manifest_pending off",
         ));
     }
+    if opts.shared_table_bytes >= u32::MAX as usize {
+        return Err(unsupported(&format!(
+            "shared_table_bytes {} is past the four gigabytes a shared table names its records in",
+            opts.shared_table_bytes
+        )));
+    }
     if opts.shared_writers
         && (!matches!(opts.sync, SyncPolicy::Explicit)
             || opts.held_frames

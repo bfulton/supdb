@@ -33,10 +33,16 @@ impl Reader {
         // The store's size over `4 * l0_trigger`, through the divisor the
         // open made of the two (`Shared::seal_div`).
         let grown = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / self.shared.seal_div;
-        let base = self
-            .opts
-            .seal_bytes
-            .max(usize::try_from(grown).unwrap_or(usize::MAX));
+        // Held to what a table's records are held to, as the option is at
+        // the open (`hold_seal_under_recs`): a table past it is full at the
+        // next look at its records whatever this says, and the look comes
+        // once in a log block's writes, which of large values are more than
+        // the value arena addresses.
+        let base = self.opts.seal_bytes.max(
+            usize::try_from(grown)
+                .unwrap_or(usize::MAX)
+                .min(recs_bound(&self.opts)),
+        );
         // What a bound gives the tables is not a threshold of this: a
         // table is sealed once its blocks reach the room the platform read
         // as it was made (`Options::room_top`, `Db::room_floor`).

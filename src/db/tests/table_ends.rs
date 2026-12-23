@@ -428,3 +428,50 @@ fn a_pending_slot_keeps_the_logs_an_open_found() {
     assert_eq!(wals(), 1, "the live file alone stands");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The seal's threshold grown with the store is held to what a table's
+/// records are held to (`recs_bound`), however large the store: under the
+/// key section's limit, and with it under either arena's end.
+#[test]
+fn a_grown_threshold_is_held_under_what_a_table_addresses() {
+    let dir = std::env::temp_dir().join(format!(
+        "supdb-next-table-ends-threshold-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    db.put(b"k", b"v");
+    db.flush().unwrap();
+    let bound = recs_bound(&db.opts);
+    assert_eq!(bound, (1 << 30) - 1);
+    let mut last = 0;
+    for gb in [1u64, 8, 11, 50, 200, 2000] {
+        // SAFETY: this thread is the one that reads the store: nothing of
+        // it is in flight behind the flush but its own calls.
+        unsafe { (*db.shared.state.load(AtomicOrdering::Acquire)).data_bytes = gb << 30 };
+        let t = db.seal_threshold();
+        assert!(t <= bound, "{gb} GiB: {t}");
+        assert!(t >= last && t >= db.opts.seal_bytes, "{gb} GiB: {t}");
+        assert_eq!(t == bound, gb > 11, "{gb} GiB: {t}");
+        last = t;
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    // And the bytes a shared table is given by option, refused where its
+    // records' offsets end.
+    let shared = |bytes: usize| Options {
+        sync: crate::db::SyncPolicy::Explicit,
+        shared_writers: true,
+        held_frames: false,
+        scan_block_cache: false,
+        direct_ingest: false,
+        upkeep: crate::db::Upkeep::Inline,
+        adaptive_shape: false,
+        shared_table_bytes: bytes,
+        ..Options::default()
+    };
+    let e = Db::create(&dir, shared(4 << 30)).err().expect("refused");
+    assert!(e.to_string().contains("shared_table_bytes"), "{e}");
+    assert!(!dir.exists(), "a refused create leaves nothing");
+    check_options(&shared(u32::MAX as usize - 1)).unwrap();
+}
