@@ -180,11 +180,12 @@ pub fn is_cpu(quantity: &str) -> bool {
 }
 
 /// Whether a phase's CPU is its operations' to divide: every phase's but
-/// two. The cold reads walk every core's caches over before each round and
-/// read rounds of a control between them, and the rewrite beside reads is
-/// two kinds of operation at once, in shares that move with the rates.
+/// two kinds. The cold reads walk every core's caches over before each
+/// round and read rounds of a control between them, and the updates beside
+/// reads, offered at a rate or not, are two kinds of operation at once, in
+/// shares that move with the rates.
 fn cpu_is_of_ops(workload: &str) -> bool {
-    workload != COLD_WORKLOAD && workload != BESIDE_WORKLOAD
+    workload != COLD_WORKLOAD && !is_beside_unpaced(workload) && !is_beside_paced(workload)
 }
 
 /// The phase a lag point's burst is timed under (`lag_sweep`): its rate is
@@ -2077,15 +2078,12 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             s.push(w, sz, arm, g, ("commits", "commits"), n as f64);
         }
     }
-    if let Some(n) = one.beside.as_ref().and_then(|b| b.rewrites) {
-        s.push(
-            BESIDE_WORKLOAD,
-            sz,
-            arm,
-            g,
-            ("rewrites", "rewrites"),
-            n as f64,
-        );
+    let own = one.beside.iter().map(|b| (BESIDE_WORKLOAD, b));
+    let paced = one.beside_paced.iter().map(|p| (p.workload(), &p.got));
+    for (w, b) in own.chain(paced) {
+        if let Some(n) = b.rewrites {
+            s.push(w, sz, arm, g, ("rewrites", "rewrites"), n as f64);
+        }
     }
     let paced = one.beside_paced.iter().map(|p| (p.workload(), p.cells()));
     let own = one.beside.iter().map(|b| (BESIDE_WORKLOAD, b.quantities()));
@@ -2314,8 +2312,16 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         let q = format!("{CPU_PER_OP}{suffix}");
         s.push(workload, sz, arm, g, (q.as_str(), "µs/op"), *x);
     }
-    // The counts around each phase, a bounded row's only.
+    // The counts around each phase, a bounded row's only, and none of a
+    // rate the arm did not hold: they are of reads beside fewer updates.
+    let missed = |w: &str| {
+        let mut paced = one.beside_paced.iter();
+        paced.any(|p| p.workload() == w && !p.held())
+    };
     for (workload, suffix, c) in &one.phase_counts {
+        if missed(workload) {
+            continue;
+        }
         for (base, v) in c.each() {
             let Some(v) = v else { continue };
             let q = format!("{base}{suffix}");
@@ -3334,7 +3340,7 @@ impl BesidePaced {
     fn left_out(&self) -> Option<(String, String)> {
         (!self.held()).then(|| {
             (
-                format!("{} reads and tails", self.workload()),
+                format!("{} reads, tails and bytes read", self.workload()),
                 format!(
                     "it took {:.0} updates a second of the {} offered",
                     self.got.updates_s, self.offered
@@ -4795,6 +4801,8 @@ fn beside_rewrite_priced(
 ) -> Result<Beside, String> {
     let at = counting.store_dir.clone();
     let dev = env::DeviceWrites::of(&at);
+    e.sync()?;
+    e.settle()?;
     let (mut got, device, _) = device_bytes(e, (&at, dev.as_ref()), true, |e| {
         let got = beside_rewrite(e, arm, size, plan, payload, counting)?;
         e.sync()?;
@@ -4809,7 +4817,9 @@ fn beside_rewrite_priced(
 /// every arm's reads are beside the same writes: batch `i` is due `i` batches' time from the start, the writer
 /// waits for it, and its commit is timed from when it was due, so a stall
 /// is in the time of every commit it kept waiting. The store owes no
-/// merges at the start (`Engine::settle`).
+/// merges at the start (`Engine::settle`), and is read through after they
+/// have ended (`rewarm`): an engine with a cache of its own finds none of a
+/// new file's blocks in it.
 #[allow(clippy::too_many_arguments)]
 fn beside_paced(
     e: &mut dyn Engine,
@@ -4819,8 +4829,10 @@ fn beside_paced(
     payload: &Payload,
     counting: &mut Counting<'_>,
     offered: Offered,
+    rewarms: &mut u32,
 ) -> Result<BesidePaced, String> {
     e.settle()?;
+    *rewarms += rewarm(e, arm, size, &plan.keymap(size), plan)?;
     let got = by_width!(
         plan.keys.key_len(),
         beside_rewrite_w::<N>(e, arm, size, plan, payload, counting, Some(offered))
@@ -5886,7 +5898,8 @@ fn one_pass(
         if passes.beside_paced && !engines::write_once(arm) {
             for offered in BESIDE_RATES {
                 let (e, c) = (e.as_mut(), &mut counting);
-                paced.push(beside_paced(e, arm, size, plan, payload, c, offered)?);
+                let r = &mut rewarms;
+                paced.push(beside_paced(e, arm, size, plan, payload, c, offered, r)?);
             }
         }
         for (name, v) in e.counters() {
@@ -12709,7 +12722,10 @@ mod tests {
             Ok(())
         }
         fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
-            Ok(0)
+            if self.calls.last() != Some(&"read") {
+                self.calls.push("read");
+            }
+            Ok(self.got)
         }
         fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
             Ok(0)
@@ -12808,7 +12824,8 @@ mod tests {
         let mut e = rewriting(100, false);
         let mut c = Counting::new(None, Path::new("."), None).unwrap();
         beside_rewrite_priced(&mut e, "rewriting", 1_500, &plan, &payload, &mut c).unwrap();
-        assert_eq!(e.calls, ["write", "sync", "settle"]);
+        // What the pass before left in memory is written before the window.
+        assert_eq!(e.calls, ["sync", "settle", "write", "sync", "settle"]);
     }
 
     /// The `threads` store is opened with FASTER's log whole, and no other
@@ -12846,8 +12863,19 @@ mod tests {
         for offered in BESIDE_RATES {
             let mut e = rewriting(100, false);
             let before = Instant::now();
-            let p =
-                beside_paced(&mut e, "rewriting", 1_500, &plan, &payload, &mut c, offered).unwrap();
+            let mut warmed = 0;
+            let p = beside_paced(
+                &mut e,
+                "rewriting",
+                1_500,
+                &plan,
+                &payload,
+                &mut c,
+                offered,
+                &mut warmed,
+            )
+            .unwrap();
+            assert_eq!(warmed, 1);
             let rate = offered.rate;
             let made = p.got.updates_s / rate as f64;
             assert!(made <= 1.0, "{rate} a second: {p:?}");
@@ -12867,6 +12895,7 @@ mod tests {
                 assert_eq!(p.cells().len() > 1, held, "{took}");
             }
             assert_eq!(c.ops.last().unwrap().0, offered.workload);
+            assert!(c.cpu.iter().all(|(w, ..)| w != offered.workload));
         }
         // Every commit of 20 ms where one is due each 10: the last is due
         // at 0.99 s and done at 2, so late by the queue and not by its own
@@ -12881,6 +12910,7 @@ mod tests {
             &payload,
             &mut c,
             BESIDE_RATES[2],
+            &mut 0,
         )
         .unwrap();
         assert!(p.got.commit_p99_us > 500_000.0, "{p:?}");
@@ -12891,8 +12921,8 @@ mod tests {
         let named = [("rewriting".into(), format!("{cell} at 1500, rep 2: {why}"))];
         assert_eq!(without(&None, &[held, p], "rewriting", 1_500, 2), named);
         assert_eq!(without(&None, &[p], "rewriting", 1_500, 0), []);
-        assert_eq!(e.calls, ["settle", "write"], "nothing owed at the start");
-        assert_eq!(cell, "beside-100k reads and tails");
+        assert_eq!(e.calls, ["settle", "read", "write"], "none owed, and warm");
+        assert_eq!(cell, "beside-100k reads, tails and bytes read");
         assert!(why.contains("of the 100000 offered"), "{why}");
         let cells: Vec<_> = p.cells().iter().map(|(q, _)| *q).collect();
         assert_eq!(cells, ["updates_per_s"]);

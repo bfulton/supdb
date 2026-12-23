@@ -287,14 +287,24 @@ extern "C" {
 /// With `pre_allocate` every page of the log in memory is allocated and
 /// zeroed here (FASTER's own setting); without, the first two are, and each
 /// later one by the thread whose write moves the tail on to the page before
-/// it. Null on failure.
+/// it. `cache_bytes` more hold FASTER's read cache, the records last read
+/// from the device, in pages as the log's; with none it is off, FASTER's
+/// default. Null on failure.
 void* fkv_open(const char* dir, uint64_t table_size, uint64_t log_bytes,
-               double mutable_fraction, int pre_allocate) {
+               double mutable_fraction, int pre_allocate, uint64_t cache_bytes) {
   try {
     std::string path{ dir };
     if (path.empty() || path.back() != '/') path.push_back('/');
-    return new store_t{ table_size, log_bytes, path, mutable_fraction,
-                        FASTER::core::DEFAULT_READ_CACHE_CONFIG,
+    FASTER::core::ReadCacheConfig cache = FASTER::core::DEFAULT_READ_CACHE_CONFIG;
+    if (cache_bytes > 0) {
+      // The fewest pages it takes in place, the two a log needs: the rest
+      // of a small cache are the read-only ones it needs.
+      cache.mem_size = cache_bytes;
+      cache.mutable_fraction = 0;
+      cache.pre_allocate = false;
+      cache.enabled = true;
+    }
+    return new store_t{ table_size, log_bytes, path, mutable_fraction, cache,
                         FASTER::core::DEFAULT_HLOG_COMPACTION_CONFIG, pre_allocate != 0 };
   } catch (...) {
     return nullptr;

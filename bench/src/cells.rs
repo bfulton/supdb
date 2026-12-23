@@ -86,8 +86,8 @@ pub const COMPARATORS: [&str; 13] = [
     "lmdb-nosync",
     "rocksdb-tuned",
     "rocksdb-tuned-smallbuffers",
-    "rocksdb-tuned-block4k",
     "rocksdb-tuned-lz4",
+    "rocksdb-tuned-lz4-block4k",
     "rocksdb-plain",
     "rocksdb-tuned-nosync",
     "rocksdb-tuned-nosync-smallbuffers",
@@ -222,11 +222,13 @@ pub(crate) fn base(quantity: &str) -> &str {
 /// beside updates offered at a rate (`paced`, `is_paced`), those are its
 /// cells of reads beside a writer: how far the arms' reads and commits get
 /// beside a writer that goes as fast as its engine lets it is of another
-/// number of updates on every arm, so of that pass the bytes the device
-/// wrote an update are a cell and the times are not. The rate offered is
-/// none either.
+/// number of updates on every arm, and of another number of reads, so of
+/// that pass the bytes the device wrote an update are a cell, and the times
+/// and the bytes read an operation are not. The rate offered is none
+/// either.
 pub fn diagnostic(paced: bool, workload: &str, quantity: &str) -> bool {
-    if (paced && crate::run::is_beside_unpaced(workload) && is_time(quantity))
+    let of_its_reads = is_time(quantity) || base(quantity) == READ_AMPLIFICATION;
+    if (paced && crate::run::is_beside_unpaced(workload) && of_its_reads)
         || (crate::run::is_beside_paced(workload) && quantity == "updates_per_s")
     {
         return true;
@@ -1345,6 +1347,9 @@ mod tests {
             ]
         );
         assert!(diagnostic(true, "beside", "commit_p99_us"));
+        assert!(diagnostic(true, "beside-rewrite", READ_AMPLIFICATION));
+        assert!(!diagnostic(false, "beside", READ_AMPLIFICATION));
+        assert!(!diagnostic(true, "beside-30k", READ_AMPLIFICATION));
         assert!(!diagnostic(true, "beside-30k", "commit_p99_us"));
     }
 
@@ -1416,7 +1421,7 @@ mod tests {
         let prices = [
             "lmdb-writemap",
             "rocksdb-tuned-smallbuffers",
-            "rocksdb-tuned-block4k",
+            "rocksdb-tuned-lz4-block4k",
             "rocksdb-tuned-nosync-smallbuffers",
         ];
         for c in COMPARATORS {

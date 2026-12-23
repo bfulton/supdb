@@ -230,6 +230,7 @@ pub fn is_comparator(arm: &str) -> bool {
         "lmdb"
             | "lmdb-nordahead"
             | "lmdb-nosync"
+            | "lmdb-nosync-writemap"
             | "lmdb-writemap"
             | "lmdb3"
             | "lmdb3-nosync"
@@ -243,6 +244,7 @@ pub fn is_comparator(arm: &str) -> bool {
             | "rocksdb-tuned-nosync"
             | "rocksdb-tuned-nosync-enc"
             | "faster"
+            | "faster-readcache"
     ) || crate::engines::prices_rocksdb(arm)
 }
 
