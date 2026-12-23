@@ -1780,6 +1780,7 @@ impl Db {
                         i == 0,
                         None,
                         &mut None,
+                        &Default::default(),
                         |_, _, _, _| {},
                         &mut fill,
                     )?;
@@ -1888,21 +1889,36 @@ impl Db {
         // the shared table from the start (below).
         // Before the segments are opened: the open's first table reads no
         // merge's keys, and the tables after it read them.
-        let mem = opts.table_of(
-            false,
-            &block_pool,
-            opts.seal_bytes,
-            &[],
-            &AtomicU64::new(0),
-            platform,
-        )?;
-        mem.from.store(sealed, AtomicOrdering::Relaxed);
-        mem.recs_bound
-            .store(recs_bound(&opts), AtomicOrdering::Relaxed);
+        let replay_table = |from: u64| {
+            let mem = opts.table_of(
+                false,
+                &block_pool,
+                opts.seal_bytes,
+                &[],
+                &AtomicU64::new(0),
+                platform,
+            )?;
+            mem.from.store(from, AtomicOrdering::Relaxed);
+            mem.recs_bound
+                .store(recs_bound(&opts), AtomicOrdering::Relaxed);
+            std::io::Result::Ok(mem)
+        };
+        let mut mem = replay_table(sealed)?;
+        // The tables the replay filled before the one it goes on in, each
+        // with the sequence its records end below. The logs hold what every
+        // table that stood at the crash held, the frozen ones beside the
+        // live one, and that can be more than one table addresses: the
+        // replay begins another at a batch the table might not hold, and
+        // each is sealed as a freeze seals it once the store is made
+        // (`Db::seal_replayed`).
+        let mut filled: Vec<(MemTable, u64)> = Vec::new();
+        let batch_bytes = std::cell::Cell::new(0usize);
         // Replay's own table, for the index resizes a replayed delete
         // frees through; nothing reads beside it.
         let readers = Readers::new(false);
-        let mut mem_bytes = 0usize;
+        // The keys' and values' bytes: the table's the replay is in, and
+        // the filled ones'.
+        let (mut mem_bytes, mut filled_bytes) = (0usize, 0usize);
         // SAFETY: the one key of the store this open makes, moved into the
         // `Db` it returns; the replay writes the table with it first.
         let mut wkey = unsafe { WriterKey::new() };
@@ -1974,9 +1990,25 @@ impl Db {
                 i == 0,
                 Some(&mut named),
                 &mut link,
+                &batch_bytes,
                 |kind, seq, k, v| {
                     if last_seq.and_then(|s| s.checked_add(1)) != Some(seq) {
                         commits = commits.saturating_add(1);
+                        // At a batch's first record and nowhere else: a
+                        // segment ends at a batch's end, where the next
+                        // open's replay begins.
+                        if !mem.takes(wkey.writing(), batch_bytes.get()) && !mem.is_empty() {
+                            match replay_table(seq) {
+                                Ok(next) => {
+                                    mem.commit(wkey.writing());
+                                    filled.push((std::mem::replace(&mut mem, next), seq));
+                                    filled_bytes += std::mem::take(&mut mem_bytes);
+                                }
+                                Err(e) => {
+                                    refused.get_or_insert(e);
+                                }
+                            }
+                        }
                     }
                     last_seq = Some(seq);
                     // A delete older than a run taken at this open, of a key
@@ -2451,10 +2483,20 @@ impl Db {
         let max_key = Db::max_seg_key(&segs).max(replay_max);
         debug_assert_eq!(
             max_key,
-            Db::max_key_of(&segs, &mem),
+            filled
+                .iter()
+                .map(|(t, _)| Db::max_key_of(&[], t))
+                .fold(Db::max_key_of(&segs, &mem), Vec::max),
             "the greatest key the replay applied is not the table's greatest"
         );
         let ntables = segs.len();
+        // The store begins over the first table the replay filled, and the
+        // others go in one after another as the ones before them seal.
+        let mut tables: std::collections::VecDeque<_> = filled
+            .into_iter()
+            .map(|(t, end)| (std::sync::Arc::new(t), end))
+            .chain([(std::sync::Arc::new(mem), wal.seq)])
+            .collect();
         let layout = segs
             .iter()
             .take_while(|s| s.level > 0)
@@ -2470,7 +2512,7 @@ impl Db {
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
             segs,
-            mem: std::sync::Arc::new(mem),
+            mem: tables[0].0.clone(),
             frozen: Vec::new(),
             gen: 1,
             lives: 0,
@@ -2851,7 +2893,7 @@ impl Db {
             loose_runs: Vec::new(),
             drain_run: None,
             mem_bytes,
-            open_replayed: [replay_log_bytes, mem_bytes as u64],
+            open_replayed: [replay_log_bytes, (filled_bytes + mem_bytes) as u64],
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
             undo: Undo {
@@ -2941,6 +2983,10 @@ impl Db {
         // The files the last life made ahead of runs that never began.
         for (_, tmp) in empty_tmps {
             let _ = vault::remove_file(&tmp);
+        }
+        while tables.len() > 1 {
+            let (table, end) = tables.pop_front().expect("more than one");
+            db.seal_replayed(table, end, tables[0].0.clone())?;
         }
         // What the replay laid into the one writer's table, sealed before
         // the store is handed out. In a store whose tables are shared the
