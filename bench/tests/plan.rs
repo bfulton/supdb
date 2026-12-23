@@ -139,7 +139,8 @@ fn the_plan_is_refused_where_the_run_is() {
 
 /// The plan under `--value-size` is the run's: a real run at the smallest
 /// rung measures exactly the arms and rungs its plan printed, and no arm
-/// that cannot take the records.
+/// that cannot take the records. The run is of a load and the reads alone,
+/// of a millisecond each: what is held is the rows and not what is in them.
 #[test]
 fn a_runs_rows_are_its_plan() {
     let opts = [
@@ -160,7 +161,8 @@ fn a_runs_rows_are_its_plan() {
     let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_bench"))
-        .args(["run", "--scale", "quick", "--reps", "1", "--out"])
+        .args(["run", "--scale", "quick", "--reps", "1"])
+        .args(["--passes", "load,read", "--min-pass-ms", "1", "--out"])
         .arg(dir.join("runs"))
         .args(opts)
         .env("TMPDIR", &tmp)
@@ -171,12 +173,14 @@ fn a_runs_rows_are_its_plan() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let rows: Vec<_> = std::fs::read_dir(dir.join("runs/quick"))
+    let rows: Vec<_> = std::fs::read_dir(dir.join("runs/passes/quick"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = supdb_bench::row::Row::read(&rows[0]).unwrap();
+    let short = supdb_bench::gate::short_passes(&row);
+    assert!(!short.is_empty(), "every pass lasted the series' least");
     let mut got: Vec<(String, u64)> = row
         .measurements
         .iter()
