@@ -208,8 +208,8 @@ form is installed (`Options::merge_parallel_quiet`).
   0.71-0.95x over random ids under 1 GiB. `pair.sh supdb-boundsleanmerge3
   supdb-boundslean 10000000 --bound 1073741824 --keys ids --reps 2 --ops-div
   10`, swapped, at `58d2e11`.
-- In quiet stretches the full rewrite's pass over ids under 1.25 GiB reads 1.14x
-  and 1.29x of the engine without it. `pair.sh supdb-boundsleanquiet3
+- In quiet stretches the full rewrite's pass over ids under 1.25 GiB reads 1.21x
+  and 1.11x of LMDB's. `pair.sh supdb-boundsleanquiet3
   lmdb-nordahead 10000000 --bound 1342177280 --passes load,lag --keys ids --reps
   2 --ops-div 10`, at `4d6eef0`.
 
@@ -327,10 +327,10 @@ blocks (`Options::ahead_in_core_scans_div`); out of core once they pass a
 hundred thousand (`Options::ahead_out_of_core_scans`), and only over partitions
 the cache holds.
 
-- Started at a state's first scan, it takes the pass after a ten-percent burst at three
-  million keys under 1.25 GiB from 13-20 ms to 20-32 in seven of twelve. `bench
-  ab --arms supdb,supdb-noahead --size 3000000 --bound 1342177280 --passes
-  load,lag --ops-div 10 --reps 6`, swapped, at `f50d31e`.
+- Started at a state's first scan, it takes the pass after a ten-percent burst
+  at three million keys under 1.25 GiB from 13-20 ms to 20-32 in seven of
+  twelve. `bench ab --arms supdb,supdb-noahead --size 3000000 --bound 1342177280
+  --passes load,lag --ops-div 10 --reps 6`, swapped, at `f50d31e`.
 - In memory, E without the builder reads 0.82x at a million keys, and the lag
   passes are level. `bench ab --arms supdb,supdb-noahead --size N`, at
   `cbfbaee`.
@@ -364,10 +364,10 @@ the other three.
 
 ### A commit made near reads files its batch, and builds what it filed into
 
-A commit made [near reads](glossary.md#readers-and-publishing) files its batch into the
-blocks' forms (`Options::forms_settle_every`), and its fill
-builds the blocks that held no form (`Options::forms_settle_builds`) while the
-bound leaves room for them (`SettleRoom`).
+A commit made [near reads](glossary.md#readers-and-publishing) files its batch
+into the blocks' forms (`Options::forms_settle_every`), and its fill builds the
+blocks that held no form (`Options::forms_settle_builds`) while the bound leaves
+room for them (`SettleRoom`).
 
 - Under 1.25 GiB the scrambled E reads 1.20-1.56x at three and ten million keys
   and E 1.05-1.29x; the scrambled A pays 0.81-0.86x and the one-percent burst at
@@ -441,10 +441,10 @@ every one in memory to the decode.
 
 ### Form files built as partitions land
 
-Under `ZPages::Always`, which is not the default, an idle-priority thread builds a
-partition's form file as it lands (`Options::zpages_eager`), so the sync that ends a load does not: the ordered
-load reads 1.2-1.3x, its sync about 0.5 s against 1.6. The shuffled load is
-level, with 4-8 builds of 25 thrown away.
+Under `ZPages::Always`, which is not the default, an idle-priority thread builds
+a partition's form file as it lands (`Options::zpages_eager`), so the sync that
+ends a load does not: the ordered load reads 1.2-1.3x, its sync about 0.5 s
+against 1.6. The shuffled load is level, with 4-8 builds of 25 thrown away.
 `pair.sh supdb-nocachezpagessettle supdb-nocachezpages 3000000 --reps 6 --passes
 load --ops-div 10`, at `18c3a30`.
 
@@ -516,9 +516,10 @@ second form pays only if the other paths leave the records alone.
 ### Builds ahead at the landings
 
 Once the raw records pass half the memory for file pages (*the budget* from here
-on, and *M_p* in the design; `Options::zpages_land_pct`) form files are built as partitions land, the oldest first and never beside a merge, and wait
-while scans are near (`Options::zpages_land_scans_far`). Buying the form is then
-an attach (`Options::zpages_attach_eager`).
+on, and *M_p* in the design; `Options::zpages_land_pct`) form files are built as
+partitions land, the oldest first and never beside a merge, and wait while scans
+are near (`Options::zpages_land_scans_far`). Buying the form is then an attach
+(`Options::zpages_attach_eager`).
 
 - At five million keys under 640 MiB the form is in 2.2 s after the load against
   40-80: the read pass reads 1.31-1.39x, threaded reads 6.3-7.9x and scans
@@ -631,7 +632,8 @@ Where a partition's keys are a fixed prefix and a run of numbers, each with one
 value of one width, the stride form holds the values alone, so a point read
 computes its value's place and reads one or two pages. A build asks for it where
 the values fit the budget (`Options::zpages_stride_room`), and the segment work
-converts a partition once the saving would repay it (`Options::zpages_stride_convert`).
+converts a partition once the saving would repay it
+(`Options::zpages_stride_convert`).
 
 - At ten million keys under 1.25 GiB, against the block form alone, every cell
   but the ordered load (0.94x and 0.99x) reads ahead in both orders: reads
@@ -724,9 +726,9 @@ before the same command).
 
 ### A syncing commit paced in core
 
-In memory, a syncing commit made near reads returns once the upkeep thread trails
-by at most a quarter of a percent of the keys, or by one batch where that is more
-(`Options::upkeep_pace_syncs_bp`).
+In memory, a syncing commit made near reads returns once the upkeep thread
+trails by at most a quarter of a percent of the keys, or by one batch where that
+is more (`Options::upkeep_pace_syncs_bp`).
 
 - At three million keys under 1.25 GiB the pass after a full rewrite reads 3.29x
   and 2.43x, and the bursts pay 0.70-0.86x. With no bound, at a million and three
@@ -901,9 +903,10 @@ in flight, and the raw files within the group's room.
   supdb-zrewarmrawmaps supdb 3000000 --bound 1073741824 --reps 8 --ops-div 10
   --passes load,lag`, at `4c0e886`.
 - The allocator is not trimmed first (`Options::zpages_rewarm_trims`). Trimmed,
-  the full rewrite's pass reads 1.29x and 1.12x, and the pass after ten percent 0.80x
-  and 0.73x. `bench ab --arms supdb-rewarmtrim,supdb --size 10000000 --bound
-  1342177280 --passes load,lag --ops-div 10 --reps 2`, swapped, at `0f23188`.
+  the full rewrite's pass reads 1.29x and 1.12x, and the pass after ten percent
+  0.80x and 0.73x. `bench ab --arms supdb-rewarmtrim,supdb --size 10000000
+  --bound 1342177280 --passes load,lag --ops-div 10 --reps 2`, swapped, at
+  `0f23188`.
 
 ## Beside the comparators
 
@@ -982,13 +985,12 @@ mix. The newest bounded rows of ids are those at `5488cd3`. Under 1.25 GiB at
 ten million ids they read the one-thread scan pass at 0.94x of LMDB's, the
 threaded scans after the mixes level, and every point read and mix ahead on
 average, C with adjacent hot keys behind in one round of three; at three million
-they read the pass after a full rewrite behind. The older row at `a728c4c`, of an
-older engine, has LMDB ahead in the one-thread reads and in both C.
- With a bound of 1.5 GiB, which no row holds, the one-thread
-scan pass read 0.28x and 0.54x, the threaded scans after the mixes 0.64-0.77x and
-the scrambled C 0.79x and 0.92x.
-`pair.sh supdb lmdb-nordahead 10000000 --bound 1610612736 --passes $ROW --keys ids
---reps 2 --ops-div 10`, swapped, at `aa1f2cb`.
+they read the pass after a full rewrite behind. The older row at `a728c4c`, of
+an older engine, has LMDB ahead in the one-thread reads and in both C. With a
+bound of 1.5 GiB, which no row holds, the one-thread scan pass read 0.28x and
+0.54x, the threaded scans after the mixes 0.64-0.77x and the scrambled C 0.79x
+and 0.92x. `pair.sh supdb lmdb-nordahead 10000000 --bound 1610612736 --passes
+$ROW --keys ids --reps 2 --ops-div 10`, swapped, at `aa1f2cb`.
 
 ### The buffered scrambled E beside LMDB in memory
 

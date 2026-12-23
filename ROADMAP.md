@@ -52,12 +52,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   row, the check of an unnamed segment reads what it needs and not the whole
   file, and both opens read level with RocksDB's, growing with what the log
   holds and not with the store.
-- **The forms stood down through point operations.** On one thread FASTER
-  leads mixes A and F with adjacent hot keys and scrambled mix D at every size in memory,
-  and the smaller sizes of most others, because the scans' forms are kept current
-  beside every commit. Done when the mixes read level with `supdb-heldinplace`
-  in both orders at 100,000 and 300,000 keys, with E and the scans no slower.
-  Design:
+- **The forms stood down through point operations.** On one thread FASTER leads
+  mixes A and F with adjacent hot keys and scrambled mix D at every size in
+  memory, and the smaller sizes of most others, because the scans' forms are
+  kept current beside every commit. Done when the mixes read level with
+  `supdb-heldinplace` in both orders at 100,000 and 300,000 keys, with E and the
+  scans no slower. Design:
   [`docs/measurements.md`](docs/measurements.md#beside-faster-in-memory).
 - **The one writer's get beside FASTER's.** A get makes three dependent loads
   to a value where the shared table makes two, which is what is left of F's
@@ -138,16 +138,16 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The layouts the store picks against the best it could have.** Against the
   best fixed layout of each cell, picked for each round by the other rounds, the
   default takes 1.04 times the time at the median and 1.43 at the 90th
-  percentile (`bench cells --fixed` over the rows README names). Those rows hold the default beside the uncompressed records
-  alone, never beside the compressed copy or the plain array kept from the
-  start, no workload makes the store switch back, and compressed blocks behind
-  the block cache as the only form are unpriced. Done when both rosters hold the
-  default with `ZPages::Always` in each coding and nothing else moved; the second
-  copy is kept or stated as a price; one figure draws operations a second through
-  a store that outgrows its limit, turns from point reads to scans and back, and
-  shrinks again, with a line for each forced layout and a mark at each switch;
-  and the median is 1.00, with no cell lost to a fixed layout by more than a
-  tenth in two sittings.
+  percentile (`bench cells --fixed` over the rows README names). Those rows hold
+  the default beside the uncompressed records alone, never beside the compressed
+  copy or the plain array kept from the start, no workload makes the store
+  switch back, and compressed blocks behind the block cache as the only form are
+  unpriced. Done when both rosters hold the default with `ZPages::Always` in
+  each coding and nothing else moved; the second copy is kept or stated as a
+  price; one figure draws operations a second through a store that outgrows its
+  limit, turns from point reads to scans and back, and shrinks again, with a
+  line for each forced layout and a mark at each switch; and the median is 1.00,
+  with no cell lost to a fixed layout by more than a tenth in two sittings.
 - **Rows the defaults were not chosen on.** The rows behind the README's table
   are of consecutive numbers, which Supdb has a layout for, and of one 100-byte
   value a key, which it keeps inside the record. Done when a full row and both

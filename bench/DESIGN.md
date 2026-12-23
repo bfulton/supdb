@@ -1085,9 +1085,9 @@ comparator's in the direction the quantity is good.
 A cell of a rate offered that one arm alone held is that arm's, its factor the
 updates the two made.
 
-`bench cells` lists and counts them, and the figures' titles are worded by
-them, from one function (`cells::standing`). The rule takes no account of
-chance: three, five or seven rounds that agree by a little over 5% are a win. How often
+`bench cells` lists and counts them, and the figures' titles are worded by them,
+from one function (`cells::standing`). The rule takes no account of chance:
+three, five or seven rounds that agree by a little over 5% are a win. How often
 it calls one of two arms that do the same work the better is counted in [the
 suite's README](README.md#what-the-readme-counts).
 
