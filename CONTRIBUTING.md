@@ -14,12 +14,11 @@ from the root of the tree, or from anywhere in it as a bare `supdev` after
 `cargo install --path supdev`. It is a front over the scripts and exits
 with the script's exit: `setup` runs `scripts/deps.sh` and holds it to its
 `all deps ready` line, `check` runs `scripts/check.sh` with the same group
-names, whose header says what each group is, and `measure A B SIZE
-[options]` runs `bench/scripts/pair.sh`, a pairing of two arms, which is a
-timing run and needs the machine to itself, and `cells` runs the suite's
-`bench cells`, which reads the rows under `bench/runs/` and says where the
-engine stands against each comparator, cell by cell. On a host with no
-cargo, `sh scripts/deps.sh` comes first.
+names, whose header says what each group is. `measure A B SIZE [options]`
+runs `bench/scripts/pair.sh`, a pairing of two arms, which is a timing run
+and needs the machine to itself. `cells` reads the rows under `bench/runs/`
+and says where the engine stands against each comparator, cell by cell. On a
+host with no cargo, `sh scripts/deps.sh` comes first.
 
 Rust stable with `rustfmt` and `clippy`; the browser reader also wants the
 `wasm32-unknown-unknown` target (`web/build.sh`). The `bench` group builds
@@ -44,13 +43,11 @@ under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
   workflow takes one row of it on each of the three hosted platforms
   (`perf-record`).
 - `full` sizes its ladder past the machine's memory and takes hours. Run it
-  on a quiet machine (`bench run --scale quick` for the shape; `bench run
-  --scale full` for the run), and commit the row if it is worth keeping:
+  on a machine doing nothing else (`bench run --scale full`), and commit its
+  row under `bench/runs/`.
 
-      git add bench/runs/
-
-A `quick` row from a machine you were also using for something else is not
-worth keeping.
+A row is kept or left out by whether the machine was disturbed, never by
+what it reads.
 
 ## How a change lands
 
@@ -77,10 +74,8 @@ What the duet cannot time (contending threads, readers beside a writer, a
 cold read, the comparators) is read from the rows `main` takes, and fails
 nothing.
 
-If it changes the engine and the suite together, say what
-moved and why in the description; the row's `sha` names the commit that
-produced it, so a suite change that moves a number draws a new band from
-the first rows after it and nothing has to be pinned.
+If it changes the engine and the suite together, say in the description what
+moved and why.
 
 `dev` is the edit loop: the unit tests, which fail past a minute. Every push
 to a request runs `ci`, which holds all that `dev` does and gates the merge.

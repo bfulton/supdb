@@ -1,13 +1,10 @@
 # The benchmark suite
 
-How fast is supdb against what you would otherwise use, on the workloads
-that matter, on the machines people actually run — and is that getting
-better or worse.
-
-The suite is a time series. A run measures every arm over a ladder of store
-sizes and writes one row under `runs/`. Nothing in a row is derived; median,
-error bars and the machine class are computed when the series is read.
-[`DESIGN.md`](DESIGN.md) is the specification.
+The suite measures supdb against LMDB, RocksDB and FASTER, and against its
+own past. A run measures every arm over a ladder of store sizes and writes
+one row of raw samples under `runs/`; medians, error bars and the machine
+class are computed when the rows are read. [`DESIGN.md`](DESIGN.md) is the
+specification.
 
 ## Running it
 
@@ -29,7 +26,9 @@ sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same o
 
 `quick` tops its ladder at 300 000 keys. `full` sizes its ladder to the
 machine: the store crosses 1.5× memory wherever it runs. A row lands at
-`runs/<scale>/<utc>-<sha7>.json`; commit the ones worth keeping. A run
+`runs/<scale>/<utc>-<sha7>.json`. The rows CI measures on `main` all join the
+series, but for those [`runs/left-out.txt`](runs/left-out.txt) names with a
+reason. A run
 writes what it measures to `runs/inflight/` as it goes and composes its
 row from that, so a run that was cut is resumed rather than repeated;
 a bounded row with a pass the bound killed lands under `runs/killed/`

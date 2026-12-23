@@ -732,7 +732,7 @@ load,lag --ops-div 10 --reps 2`, swapped, at `8fa06a4`.
 ### An open reads its segments on every core
 
 An open under `KeyCheck::AtOpen` checks each segment's key section, most of the
-store, on a thread a core. At three million shuffled keys a cold open reads its
+store, on a thread a core, eight at most, and a store under 16 MiB on one. At three million shuffled keys a cold open reads its
 462 MB in 163-199 ms against 253-268 on one core. The rest of a cold open is the
 device's.
 `RESTART_SHUFFLED=1 cargo run --release --example restart -- DIR 3000000 2
