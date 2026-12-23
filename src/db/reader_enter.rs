@@ -106,7 +106,8 @@ impl Reader {
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
         }
-        if self.slot.is_some() {
+        debug_assert!(moves || self.slot.is_none(), "the writer's own handle");
+        if moves && self.slot.is_some() {
             match self.isolation.get() {
                 // The state was pinned when the snapshot was taken, and
                 // stays so. What a read through it may be lent of the

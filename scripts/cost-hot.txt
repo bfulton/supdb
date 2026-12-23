@@ -290,6 +290,9 @@ scan_at_probe::scans
 # An append past what the arena or the slab addresses is refused at its commit
 # in place of a panic: one test an append.
 +merge,load_buffered,load_durable,commit_buffered: supdb::db::Db::append_pinned 1.01
+# The seal's threshold holds the part that grows with the store to what a
+# table's records are held to: four instructions a threshold.
++commit_buffered: supdb::db::Reader::threshold_for 0.0041
 # A handle's write says it is in flight in a word of its slot, which a
 # freeze waits on in place of its pin (`WriteInFlight`): the load and the
 # store at its start and the store at its end, in `Reader::write_shared`
