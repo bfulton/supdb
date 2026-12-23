@@ -989,12 +989,11 @@ impl Reader {
     /// The log position a canonical form must have been
     /// settled at for this handle to read it, or none where the handle
     /// may not read one at all. A handle with a slot holds the position
-    /// of the commit its watermark names; the writer reads none, since
-    /// it maintains them.
+    /// of the commit its watermark names, and at `Isolation::Dirty` the
+    /// greatest there is, where no form is kept (`FORMS_AT_NONE`); the
+    /// writer reads none, since it maintains them.
     pub(super) fn forms_bound(&self) -> Option<usize> {
-        self.slot
-            .map(|_| self.log_bound.get())
-            .filter(|&n| n != usize::MAX)
+        self.slot.map(|_| self.log_bound.get())
     }
 
     pub(super) fn forms_position_held(&self) -> bool {
@@ -3141,13 +3140,14 @@ impl Reader {
                         }
                     } else {
                         self.shared.forms_events[5].fetch_add(1, AtomicOrdering::Relaxed);
+                        // Past the wide bound, where the block's own bytes
+                        // are not read: no damage of the block's to pass by.
                         match ctx.materialize(src, None, table, b, unsealed) {
                             Ok(form) => form,
-                            Err(e) if self.block_not_made(table, b, &e) => {
-                                whole = false;
-                                continue;
+                            Err(e) => {
+                                self.form_not_made(&e);
+                                return false;
                             }
-                            Err(_) => return false,
                         }
                     };
                     stamp.build_ns += t_build.elapsed().as_nanos() as u64;

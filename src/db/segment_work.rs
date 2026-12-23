@@ -1132,7 +1132,19 @@ pub(super) struct RetiringWal {
     pub(super) found: bool,
 }
 
-/// A merge that failed and may be made yet: its inputs, none planned
+/// What came of a promotion asked for (`Maint::promote`).
+#[derive(PartialEq)]
+pub(super) enum Promotion {
+    Made,
+    /// Not made, for a reason of these segments' own.
+    Left,
+    /// Not made, a link refused as the filesystem refuses every one
+    /// (`vault::takes_no_link`).
+    NoLinks,
+}
+
+/// A merge, or a promotion, that failed and may be made yet: its inputs,
+/// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
 /// failure that meets one of them (`Maint::merge_failed`). A flush, which
 /// is asked for the merge, waits for none.
@@ -1321,8 +1333,12 @@ pub(super) struct Maint {
     /// answered by the seal's landing that planned it
     /// (`landed_decisions`).
     pub(super) refused_due: Option<std::io::Error>,
+    /// The failure of a promotion that may be made yet
+    /// (`Maint::promotion_failed`), until a seal's landing or a flush
+    /// answers it, once. The first, where several failed since.
+    pub(super) promotion_due: Option<std::io::Error>,
     /// The inputs a merge refused as damaged, at its open or as it read
-    /// their values, with the
+    /// their values, or a promotion at its open, with the
     /// refusal's words (`InputDamage`): the failure is kept, the store's
     /// damage (`StoreChecks::keep`), and a merge planned over one of them
     /// answers it without reading the input again (`start_compact`).
@@ -1835,6 +1851,58 @@ pub(super) fn look_stands<T>(
 #[inline]
 pub(super) fn look_lives(at: &crate::sync::AtomicU64) -> u64 {
     at.load(AtomicOrdering::SeqCst)
+}
+
+/// The segment work's stop, told to the writer (`Shared::wedge`): the flag,
+/// then `answer`, made past it, swapped into the slot the writer takes an
+/// error from, over whatever waits there. What waited is returned.
+///
+/// Swapped in, not put where the slot is empty (`put_where_empty`), and the
+/// order is the reason. The writer reads the flag only after it takes an
+/// error from the slot (`Db::heard`), and what makes the flag's store
+/// visible to that read is the take reading a store this thread made after
+/// the flag. A put that finds a merge's error waiting fails and stores
+/// nothing: the writer's take then reads the merge's store, made before the
+/// flag, and under the language's model -- and on ARM, which the crate
+/// ships for -- may read the flag unset. It answers the merge's error once,
+/// the slot is empty behind it, and every commit after it answers `Ok`
+/// behind a stopped queue. The swap is the store the take reads, whatever
+/// was waiting: a take after it reads it, acquires the flag and keeps the
+/// failure; a take before it reads the merge's error, answers it once, and
+/// leaves the slot to the swap, which the next commit takes. A commit whose
+/// look came before the swap is one ordered before the failure. x86-64
+/// orders the flag before the failed put's locked instruction, so no test
+/// that runs there tells the two apart, and the model does
+/// (`loom_models::a_stop_beside_an_error_that_waits_is_heard`,
+/// `scripts/loom.sh`'s red input `stop`).
+pub(super) fn stop_over<T>(
+    stopped: &crate::sync::AtomicBool,
+    slot: &crate::sync::AtomicPtr<T>,
+    answer: impl FnOnce() -> *mut T,
+) -> *mut T {
+    stopped.store(true, AtomicOrdering::Release);
+    slot.swap(answer(), AtomicOrdering::AcqRel)
+}
+
+/// `p` put in the slot the writer takes an error from, where nothing waits
+/// there (`Shared::put_maint_err`): whether it was.
+pub(super) fn put_where_empty<T>(slot: &crate::sync::AtomicPtr<T>, p: *mut T) -> bool {
+    let empty = std::ptr::null_mut();
+    slot.compare_exchange(empty, p, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+        .is_ok()
+}
+
+/// What waits in that slot, taken, and null where nothing does
+/// (`Shared::take_maint_err`). Read before it is swapped: every commit asks,
+/// and almost none finds one, so the common ask is a load and not a locked
+/// exchange.
+#[inline(always)]
+pub(super) fn take_waiting<T>(slot: &crate::sync::AtomicPtr<T>) -> *mut T {
+    let empty = std::ptr::null_mut();
+    if slot.load(AtomicOrdering::Acquire).is_null() {
+        return empty;
+    }
+    slot.swap(empty, AtomicOrdering::AcqRel)
 }
 
 /// A shared table closed to writes by a scan (`Reader::leave_idle`): the

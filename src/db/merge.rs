@@ -1793,10 +1793,16 @@ impl InputDamage {
 #[cold]
 #[inline(never)]
 pub(super) fn input_read_failed(name: &str, e: std::io::Error) -> std::io::Error {
+    input_failed("compact", name, e)
+}
+
+/// `input_read_failed`, for the work `what` names: a merge's read, or a
+/// promotion's open of a segment under its new name.
+pub(super) fn input_failed(what: &str, name: &str, e: std::io::Error) -> std::io::Error {
     if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
-        InputDamage::error(name, format!("compact input {name}: {e}"))
+        InputDamage::error(name, format!("{what} input {name}: {e}"))
     } else {
-        vault::context(e, &format!("compact input {name}"))
+        vault::context(e, &format!("{what} input {name}"))
     }
 }
 
