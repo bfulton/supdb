@@ -11354,6 +11354,32 @@ mod tests {
         assert_eq!(named(256 << 20, &["supdb", "faster"]), 0, "it is run");
     }
 
+    /// Whose a kill in the memory pass is, under a limit and under none: the
+    /// rule `tests/resume.rs` makes the kill for, held on every host, those
+    /// with no cgroup v1 to make a limit in among them.
+    #[test]
+    fn a_kill_in_the_memory_pass_is_that_passes_under_a_limit_alone() {
+        let kill = |memory: bool| -> Kill {
+            serde_json::from_value(serde_json::json!({
+                "arm": "supdb", "size": 10_000, "rep": 1, "utc": "",
+                "after_phase": "load", "retaken": false, "memory": memory,
+            }))
+            .unwrap()
+        };
+        let kills = [kill(false), kill(true)];
+        let plan = Plan::new(Scale::Quick, vec!["supdb".into()], 10_000, 4);
+        let of = |limit: Option<u64>| {
+            let mut machine = crate::env::capture();
+            machine.mem_limit_bytes = limit;
+            let s = Samples::new();
+            let row = row_of("", "", "", &machine, &plan, &s, &kills, &[], &[], &[], &[]);
+            let memory = |k: &[Kill]| k.iter().map(|k| k.memory).collect::<Vec<_>>();
+            (memory(&row.killed), memory(&row.memory_killed))
+        };
+        assert_eq!(of(Some(256 << 20)), (vec![false], vec![true]));
+        assert_eq!(of(None), (vec![false, true], vec![]));
+    }
+
     /// What a pass had no value for comes back with it from the run's
     /// ledger, for the row of the run that resumed it.
     #[test]

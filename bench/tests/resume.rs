@@ -600,12 +600,17 @@ fn holds_a_memory_kill(row: &serde_json::Value, reps: usize) {
 
 /// The arguments of a row under a limit, or none where this host has no
 /// cgroup v1 memory controller to make one with, as `bound_isolation.rs`
-/// says.
+/// says: a hosted runner has none, so the `bench` group makes these kills
+/// on a host with v1 and the rule itself is held on every host by `run`'s
+/// own test of the row.
 fn limited() -> Option<Vec<&'static str>> {
     let of = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     let v1 = |l: &str| (l.split(':').nth(1)).is_some_and(|c| c.split(',').any(|c| c == "memory"));
     if !of.lines().any(v1) {
-        eprintln!("no cgroup v1 memory controller here; no row is under a limit");
+        eprintln!(
+            "no cgroup v1 memory controller here; no kill under a limit is made: \
+             `bench` makes it on a host with v1, and run.rs holds the rule here"
+        );
         return None;
     }
     let mut args = vec!["run", "--scale", "ooc", "--bound", "536870912"];
