@@ -304,6 +304,7 @@ fn a_seal_past_a_table_with_no_seal_is_refused() {
                 direct_ingest: false,
                 publish_in_background: background,
                 manifest_pending: pending,
+                memory_budget: Some(table_ends::ROOM),
                 ..Options::default()
             };
             let mut db = Db::create(&d, opts).unwrap();
