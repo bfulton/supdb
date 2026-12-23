@@ -2369,8 +2369,11 @@ impl Db {
         // sync: a file a killed process rotated into had its name behind
         // no barrier (`rotate_wal`), and the first sync by policy, which
         // makes its frames durable, owes its name the same (`sync_wal`).
-        let replayed_dir_owed =
-            (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
+        // So does a live file the replay took nothing from: one made below,
+        // as in a checkpoint, which holds no log, or one a killed process
+        // had made and not yet named durably, which says nothing of it.
+        let replayed_dir_owed = !applied.get(live_wal).is_some_and(|&a| a)
+            || (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
         // The live file goes on after the last record its walk kept; a file
         // with no header yet takes the link the history before it ends at.
         // So does the file the log ended at, which is cut to its header:

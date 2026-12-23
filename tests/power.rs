@@ -4396,6 +4396,73 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
     }
 }
 
+/// A log file an open makes, or finds with nothing in it, has a name no
+/// barrier may have covered: the first commit an open's life acknowledges
+/// covers it. The first open of a checkpoint, which holds no log; the
+/// open after one killed before it wrote; and a store killed after a
+/// rotation made its file and before that file's name was synced.
+#[test]
+fn a_commit_after_an_open_covers_the_name_of_a_log_file_that_held_nothing() {
+    let opts = no_runs(Options {
+        run_spare: false,
+        ..common::files(base())
+    });
+    for case in ["checkpoint", "checkpoint-killed", "bare"] {
+        let root = scratch(&format!("cut-new-log-{case}"));
+        let (d, c) = (root.join("store"), root.join("checkpoint"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.put(b"b", b"before");
+        db.put(b"a", b"before");
+        let at = if case == "bare" {
+            db.commit().unwrap();
+            db.close().unwrap();
+            d.clone()
+        } else {
+            db.checkpoint(&c).unwrap();
+            drop(db);
+            assert!(!names(&c).iter().any(|n| n.starts_with("wal-")), "premise");
+            c.clone()
+        };
+        let s = cutfs::watch(&[&at]);
+        if case == "checkpoint-killed" {
+            Db::open(&at, opts.clone()).unwrap().crash();
+        }
+        if case != "checkpoint" {
+            let logs: Vec<String> = names(&at)
+                .into_iter()
+                .filter(|n| n.starts_with("wal-"))
+                .collect();
+            assert_eq!(logs.len(), 1, "premise: {case}: {logs:?}");
+            let log = at.join(&logs[0]);
+            let held = std::fs::read(&log).unwrap();
+            assert!(held.len() <= 64, "premise: {case}: a header alone");
+            if case == "bare" {
+                std::fs::remove_file(&log).unwrap();
+                std::fs::write(&log, &held).unwrap();
+            }
+        }
+        let mut db = Db::open(&at, opts.clone()).unwrap();
+        db.put(b"zz", b"after");
+        db.put(b"aa", b"after");
+        db.commit().unwrap();
+        s.cut_now();
+        drop(db);
+        s.restore(Mode::Drop);
+        drop(s);
+        let db = Db::open(&at, opts.clone()).unwrap();
+        for (k, v) in [(b"zz", b"after"), (b"aa", b"after")] {
+            assert_eq!(
+                read_vec(&db, k),
+                [v.to_vec()],
+                "{case}: an acknowledged commit"
+            );
+        }
+        assert_eq!(read_vec(&db, b"a"), [b"before".to_vec()], "{case}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// The commits of the history the store holds, each whole, up to `most`.
 fn c_of(db: &Db, most: usize) -> usize {
     (0..most)
@@ -5020,6 +5087,55 @@ fn a_checkpoints_copy_whose_sync_fails_is_answered_and_leaves_nothing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A checkpoint whose name cannot be made durable is answered as failed
+/// and taken back, so the caller's next to the same path is made; and the
+/// store it is of goes on.
+#[test]
+fn a_checkpoint_whose_parents_sync_fails_is_taken_back() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let root = scratch("cut-checkpoint-parent");
+    let (d, c) = (root.join("store"), root.join("checkpoint"));
+    std::fs::create_dir(&d).unwrap();
+    let s = cutfs::watch(&[&root, &d]);
+    let mut db = Db::create(&d, base()).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let asked = std::sync::Arc::new(AtomicU64::new(0));
+    let (n, at, to) = (asked.clone(), root.clone(), c.clone());
+    s.fault(Box::new(move |w: &str, p: &Path| {
+        // The one after the rename.
+        (w == "fsync" && p == at && to.exists() && n.fetch_add(1, Ordering::SeqCst) == 0)
+            .then_some(libc::EIO)
+    }));
+    // The checkpoint held by its `LOCK` at both of its last syncs: of the
+    // directory it is built in, and of the parent's with its name made.
+    let held = std::sync::Arc::new(AtomicU64::new(0));
+    let (n, at, to) = (held.clone(), root.clone(), c.clone());
+    s.before_sync(std::sync::Arc::new(move |w: &str, p: &Path| {
+        let named = p == at && to.exists();
+        if w == "fsync" && (named || p.ends_with("checkpoint.checkpoint-tmp")) {
+            let of = if named { to.as_path() } else { p };
+            let lock = std::fs::File::open(of.join("LOCK")).unwrap();
+            assert!(lock.try_lock().is_err(), "{} is not held", of.display());
+            n.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let e = db.checkpoint(&c).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "premise: the sync failed");
+    assert_eq!(held.load(Ordering::SeqCst), 2, "premise: both syncs seen");
+    assert_eq!(names(&root), ["store"], "the checkpoint was left");
+    db.append(b"k2", b"v2");
+    db.commit().unwrap();
+    db.checkpoint(&c).unwrap();
+    drop(db);
+    drop(s);
+    let ck = Db::open(&c, base()).unwrap();
+    assert_eq!(read_vec(&ck, b"k2"), [b"v2".to_vec()]);
+    drop(ck);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Two parties sync a run's file -- the writer, for a commit its policy
 /// owes, and the segment work, at the run's close -- and each is told of a
 /// writeback error by its own description: here the close's fsync takes
@@ -5087,55 +5203,6 @@ fn a_writers_sync_after_the_closes_failed_sync_of_one_run_acknowledges_nothing_l
             "premise: the close's fsync of the run's file failed and held: failed {}",
             failed.load(SeqCst)
         );
-/// A checkpoint whose name cannot be made durable is answered as failed
-/// and taken back, so the caller's next to the same path is made; and the
-/// store it is of goes on.
-#[test]
-fn a_checkpoint_whose_parents_sync_fails_is_taken_back() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let root = scratch("cut-checkpoint-parent");
-    let (d, c) = (root.join("store"), root.join("checkpoint"));
-    std::fs::create_dir(&d).unwrap();
-    let s = cutfs::watch(&[&root, &d]);
-    let mut db = Db::create(&d, base()).unwrap();
-    db.append(b"k", b"v");
-    db.commit().unwrap();
-    let asked = std::sync::Arc::new(AtomicU64::new(0));
-    let (n, at, to) = (asked.clone(), root.clone(), c.clone());
-    s.fault(Box::new(move |w: &str, p: &Path| {
-        // The one after the rename.
-        (w == "fsync" && p == at && to.exists() && n.fetch_add(1, Ordering::SeqCst) == 0)
-            .then_some(libc::EIO)
-    }));
-    // The checkpoint held by its `LOCK` at both of its last syncs: of the
-    // directory it is built in, and of the parent's with its name made.
-    let held = std::sync::Arc::new(AtomicU64::new(0));
-    let (n, at, to) = (held.clone(), root.clone(), c.clone());
-    s.before_sync(std::sync::Arc::new(move |w: &str, p: &Path| {
-        let named = p == at && to.exists();
-        if w == "fsync" && (named || p.ends_with("checkpoint.checkpoint-tmp")) {
-            let of = if named { to.as_path() } else { p };
-            let lock = std::fs::File::open(of.join("LOCK")).unwrap();
-            assert!(lock.try_lock().is_err(), "{} is not held", of.display());
-            n.fetch_add(1, Ordering::SeqCst);
-        }
-    }));
-    let e = db.checkpoint(&c).unwrap_err();
-    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
-    assert_eq!(asked.load(Ordering::SeqCst), 1, "premise: the sync failed");
-    assert_eq!(held.load(Ordering::SeqCst), 2, "premise: both syncs seen");
-    assert_eq!(names(&root), ["store"], "the checkpoint was left");
-    db.append(b"k2", b"v2");
-    db.commit().unwrap();
-    db.checkpoint(&c).unwrap();
-    drop(db);
-    drop(s);
-    let ck = Db::open(&c, base()).unwrap();
-    assert_eq!(read_vec(&ck, b"k2"), [b"v2".to_vec()]);
-    drop(ck);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
         std::thread::yield_now();
     }
     // The writer's commits until its policy's sync is due: it covers the
