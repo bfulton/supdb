@@ -658,10 +658,7 @@ impl Seg {
             Ok(ord) => return Ok((ord, false)),
             Err(e) => e,
         };
-        let mut b = Seg::ord_builder(blob);
-        Seg::read_around(blob, random, || {
-            Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))
-        })?;
+        let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
         write_ord(dir, name, &b.finish_bound_in(row), true)?;
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             vault::context(
@@ -672,17 +669,46 @@ impl Seg {
         Ok((ord, true))
     }
 
-    /// The builder an open composes `blob`'s ordered index in again, with
-    /// room for its keys as if each were the first one's length, and for no
-    /// more than its records hold, each key being whole in its record: one
-    /// long key ahead of a million short ones asks for the segment's size
-    /// and not for the product.
-    fn ord_builder(blob: &Blob<MmapBytes>) -> crate::ordindex::Builder {
-        let mut b = crate::ordindex::Builder::new();
+    /// The builder an open composes `blob`'s ordered index in again, every
+    /// key of the segment pushed by a walk counted as `walk`.
+    fn ord_builder(blob: &Blob<MmapBytes>, walk: Walk) -> Result<crate::ordindex::Builder> {
         let first = blob.key_at(0).map_or(0, |k| k.len());
-        let keys = blob.keys().saturating_mul(first);
-        b.reserve(blob.keys(), keys.min(blob.record_region_bytes()));
-        b
+        Seg::keys_within(blob.keys(), first, blob.record_region_bytes(), |push| {
+            Seg::for_each_key(blob, walk, push)
+        })
+    }
+
+    /// A builder of the `n` keys `walk` hands over, with room for them as if
+    /// each were as long as the `first`, and for no more than the `records`
+    /// bytes their records hold, each key being whole in its record: one
+    /// long key ahead of a million short ones asks for the segment's size
+    /// and not for the product. Keys that come to more than their records
+    /// are records counted twice, a section forged under good checksums:
+    /// none past that is kept, and the segment is refused.
+    pub(super) fn keys_within(
+        n: usize,
+        first: usize,
+        records: usize,
+        walk: impl FnOnce(&mut dyn FnMut(&[u8])) -> Result<()>,
+    ) -> Result<crate::ordindex::Builder> {
+        // The builder's offsets are of four bytes.
+        let room = records.min(u32::MAX as usize);
+        let mut b = crate::ordindex::Builder::new();
+        b.reserve(n, n.saturating_mul(first).min(room));
+        let mut bytes = 0usize;
+        walk(&mut |k| {
+            bytes = bytes.saturating_add(k.len());
+            if bytes <= room {
+                b.push(k);
+            }
+        })?;
+        if bytes > room {
+            return Err(err(&format!(
+                "the segment's keys come to {bytes} bytes and its records hold {records}: \
+                 records that overlap"
+            )));
+        }
+        Ok(b)
     }
 
     /// The Bloom for a level-0 piece, whether any of its extents carries
@@ -698,8 +724,7 @@ impl Seg {
             return Ok(());
         };
         let blob = &seg.blob.0;
-        let mut b = Seg::ord_builder(blob);
-        Seg::for_each_key(blob, Walk::WriteFacts, |k| b.push(k))?;
+        let b = Seg::ord_builder(blob, Walk::WriteFacts)?;
         let tombs = Tombs {
             any: seg.tombs,
             bare: seg.bare,
