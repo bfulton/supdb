@@ -2834,6 +2834,8 @@ struct MemoEntry {
     index: u8,
     group: Arc<GroupBuf>,
     len: usize,
+    /// What it takes of the cap (`Memo::charge`).
+    charge: usize,
     /// The index in the page of the group's first record, and its record
     /// count, as the directory names them: what a hit answers with so that
     /// it reads nothing of the page (`ZFile::open_group`).
@@ -3002,7 +3004,7 @@ impl Memo {
     /// A displaced entry's buffer kept for a later decode, where no read
     /// still holds its group.
     fn recycle(&mut self, old: MemoEntry) {
-        self.bytes -= Memo::charge(&old.group, old.len);
+        self.bytes -= old.charge;
         if self.free.len() < ZMEMO_FREE {
             if let Ok(buf) = Arc::try_unwrap(old.group) {
                 self.free.push(buf);
@@ -3131,6 +3133,7 @@ impl Memo {
             index,
             group,
             len,
+            charge,
             first,
             count,
         });
