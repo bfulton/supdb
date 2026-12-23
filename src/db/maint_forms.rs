@@ -1936,7 +1936,7 @@ impl Maint {
             self.z_kept = (filed, now);
         }
         let caches =
-            !(now.saturating_sub(self.z_kept.1) > zselect::S1_PERIOD || !self.z_misfit_caches);
+            self.z_misfit_caches && now.saturating_sub(self.z_kept.1) <= zselect::S1_PERIOD;
         let owed = if caches && census.reads.faults > 0 {
             waited
         } else {
