@@ -4217,13 +4217,21 @@ fn a_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
 /// The same through the store: under `EveryN(2)` the second commit is the
 /// policy's sync of the run, and the helper's fdatasync of the first
 /// batch's pieces failed before it. The commit answers the failure, and
-/// every commit and sync after it answers it in the kept words.
+/// every commit and sync after it answers it in the kept words. So where
+/// the run closed by its size at the first commit, its file synced through
+/// another open, which nothing was told to.
 #[test]
 fn a_due_commit_is_not_acknowledged_over_a_failed_helper_sync() {
+    a_due_commit_over_a_failed_helper_sync(Options::default().seal_bytes, true);
+    a_due_commit_over_a_failed_helper_sync(64 << 10, false);
+}
+
+fn a_due_commit_over_a_failed_helper_sync(seal_bytes: usize, open: bool) {
     let d = scratch("dur-helper-commit");
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let opts = Options {
         sync: SyncPolicy::EveryN(2),
+        seal_bytes,
         segment: SegmentOptions {
             write_piece: 4096,
             sync_ahead: 16384,
@@ -4233,6 +4241,8 @@ fn a_due_commit_is_not_acknowledged_over_a_failed_helper_sync() {
         ..base()
     };
     let mut db = Db::create(&d, opts).unwrap();
+    // The seal's thread kept from its finish, which hears the helper too.
+    db.hold_seal_landing(true);
     // Ascending into an empty store: a direct run.
     for k in 0..3000u32 {
         db.append(&hkey(k), &hval(k));
@@ -4240,18 +4250,22 @@ fn a_due_commit_is_not_acknowledged_over_a_failed_helper_sync() {
     db.commit().unwrap(); // the policy's first of two: no sync
     wait_count(&failed, 1, "the run's helper never took its turn at a sync");
     let synced = db.run_synced_bytes();
+    assert_eq!(synced.is_some(), open, "premise: the run open, or closed");
     db.append(&hkey(3000), &hval(3000));
     assert!(
         db.commit().is_err(),
         "the policy's sync, after the run's records failed theirs, is not answered Ok"
     );
-    assert_eq!(
-        db.run_synced_bytes(),
-        synced,
-        "nothing counts as synced over the helper's failure"
-    );
+    if open {
+        assert_eq!(
+            db.run_synced_bytes(),
+            synced,
+            "nothing counts as synced over the helper's failure"
+        );
+    }
     kept(db.commit(), "a commit of nothing after");
     kept(db.sync(), "a sync after");
+    db.hold_seal_landing(false);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

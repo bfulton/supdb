@@ -3626,6 +3626,26 @@ pub(super) struct LooseRun {
     /// presync, made through the same open -- which the sync that covers
     /// the run answers, since that open is told nothing more.
     pub(super) failed: Option<std::io::Error>,
+    /// The word of the run's writer's helper, which syncs the file too: a
+    /// failure only its own sync was told, as Linux tells a failed flush of
+    /// the device, is the answer of the sync that covers the run. Read here,
+    /// the writer gone to the seal's thread and the helper at a sync still.
+    pub(super) helper: Option<std::sync::Arc<HelperShared>>,
+}
+
+impl LooseRun {
+    /// The run's file synced, and neither this open nor the helper told of
+    /// a failure.
+    pub(super) fn sync(&mut self) -> Result<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
+        self.file.sync_data()?;
+        match self.helper.as_ref().and_then(|h| h.failure()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 /// One partition as `Db::partition_ranges` gives it.

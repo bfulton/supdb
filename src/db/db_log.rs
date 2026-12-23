@@ -407,10 +407,7 @@ impl Db {
         // is kept as the log's is where it fails (`Db::lost`): a sync of a
         // file whose writeback failed returns success the second time.
         for i in 0..self.loose_runs.len() {
-            if let Some(e) = self.loose_runs[i].failed.take() {
-                return Err(self.keep_lost(e));
-            }
-            if let Err(e) = self.loose_runs[i].file.sync_data() {
+            if let Err(e) = self.loose_runs[i].sync() {
                 return Err(self.keep_lost(e));
             }
         }

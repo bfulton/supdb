@@ -1023,6 +1023,12 @@ pub(super) struct HelperShared {
 }
 
 impl HelperShared {
+    /// The failure of an fdatasync the thread made, where it stored one.
+    pub(super) fn failure(&self) -> Option<std::io::Error> {
+        let code = self.error.load(AtomicOrdering::Acquire);
+        (code != 0).then(|| vault::sync_failed(std::io::Error::from_raw_os_error(code)))
+    }
+
     pub(super) fn set_section(&self, at: u64) {
         let piece = 1u64 << flatindex::PIECE_SHIFT;
         let from = at.div_ceil(piece) * piece;
@@ -2576,6 +2582,12 @@ impl SegmentWriter {
             self.out
                 .lose(vault::sync_failed(std::io::Error::from_raw_os_error(code)))
         })
+    }
+
+    /// What the writer's helper says of its syncs, for a party that syncs
+    /// the file once the writer is another thread's (`LooseRun::helper`).
+    pub(super) fn helper_word(&self) -> Option<std::sync::Arc<HelperShared>> {
+        self.out.helper.as_ref().map(|h| h.shared.clone())
     }
 
     /// The helper joined, ahead of the writer's own end, and the failure of
