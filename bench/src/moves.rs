@@ -240,11 +240,14 @@ mod tests {
             moving("supdb-nozpages", 1, &[2_000, 5], &[0, 1]),
             moving("supdb-zpages", 1, &[500, 20], &[0, 1]),
             moving("supdb-nozpages", 2, &[1, 1], &[0, 1]),
+            moving("supdb-zstrideforced", 1, &[4_000, 10], &[0, 1]),
         ]);
         let got = against_default(&row);
-        assert_eq!(got.len(), 2, "the second run has no default beside it");
+        assert_eq!(got.len(), 3, "the second run has no default beside it");
         assert_eq!(got[&("supdb-nozpages".to_string(), 1)], 1.25);
         assert_eq!(got[&("supdb-zpages".to_string(), 1)], 1.25);
+        // Four times as fast in one phase and level in the other.
+        assert_eq!(got[&("supdb-zstrideforced".to_string(), 1)], 0.625);
     }
 
     #[test]

@@ -662,15 +662,16 @@ mod tests {
             r
         };
         let mut row = row_of(vec![
-            of("supdb", &[1_000, 10]),
-            of("supdb-nozpages", &[500, 10]),
-            of("supdb-zpages", &[2_000, 20]),
+            of("supdb", &[1_000, 40]),
+            of("supdb-nozpages", &[500, 40]),
+            of("supdb-zpages", &[2_000, 80]),
         ]);
         let svg = moving(&row).unwrap();
         assert!(svg.contains("behind the compact form") && svg.contains("50% of the time"));
-        assert!(tables(&row).contains("| supdb-nozpages | 1 | 500 | 10 | 1.50x |"));
+        assert!(tables(&row).contains("| supdb-nozpages | 1 | 500 | 40 | 1.50x |"));
         assert!(!svg.contains("changed its layout"), "it never did");
-        // Its lowest tick stands on the axis, at the panel's foot.
+        // Its lowest tick stands on the axis, at the panel's foot, under
+        // the slowest second.
         let ten = format!(r#"y="{:.1}""#, TOP + 18.0 + PANEL);
         assert!(svg.lines().any(|l| l.contains(&ten) && l.contains(">10<")));
         row.runs.pop();

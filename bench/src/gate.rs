@@ -2445,6 +2445,19 @@ mod tests {
         assert!(is_seek_floor("seek-floor-again") && !is_seek_floor("page-floor"));
     }
 
+    /// What an engine holds in memory is a cost at every point it is read,
+    /// and a point nobody reads has no direction.
+    #[test]
+    fn what_is_held_in_memory_is_a_cost_at_every_point() {
+        for of in ["anon_peak_bytes", "cache_bytes"] {
+            for point in crate::memory::POINTS {
+                let q = format!("{of}_{point}");
+                assert_eq!(higher_is_better(&q), Some(false), "{q}");
+            }
+            assert_eq!(higher_is_better(&format!("{of}_nowhere")), None);
+        }
+    }
+
     #[test]
     fn an_unknown_quantity_is_an_error_not_a_guess() {
         let (dir, _) = fixture(3);
