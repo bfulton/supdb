@@ -3165,6 +3165,10 @@ impl Reader {
     /// scan's callback does. The cursor copies each value it hands over,
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
+    ///
+    /// A cursor left standing keeps in memory and on disk what the store
+    /// replaces meanwhile, and what the batches rolled back or refused
+    /// beside it wrote.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);
