@@ -293,10 +293,10 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 1. Each slot is read whole. A missing or empty file is skipped. A newer release's slot refuses the store. A torn slot is set aside.
 2. The valid slots are ordered by `seq`, the greater first. On equal `seq`, `manifest` comes before `manifest.alt`.
 3. `format` must be 2, 3, 4 or 5 in every valid slot. Formats 3 and 5 are a store in one file and need a table.
-4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment that carries superblock flags this release does not know refuses the store.
+4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment of another release refuses the store: one of superblock flags this release does not know, or whose superblock slot holds under another version of the magic (section 6.1).
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
 6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. Where it is 0 in a slot of format 4 or 5, `wal-00000000` is needed once any later `wal-` file is in the directory. A checkpoint's slot is written before that file is made. The open refuses too where bit 1 of `checks` is set and the directory holds no `wal-` file.
-7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place, and past a slot that rule 1 or 4 passed over, the segment's first key must be one its name takes and its last key must not lie below its low fence. Otherwise the open refuses.
+7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Each named segment's keys must lie in the range its name gives (section 2). A piece may hold keys below its low fence, and where its high fence is empty all of them may be. Otherwise the open refuses. The slot holds a segment to its name's range and no closer: two segments whose keys fit each other's names, exchanged whole, are not told apart.
 8. A segment file the slot does not name is one a crash left, and the open removes it. The open refuses instead where such a file shows that the slot is not the store's newest. That is so in two cases, each for a file of `seg-`, `par-` or `pcs-` name:
    - Its `end` is above `covered`, it carries a run's note (section 6.3), and no `direct-` file of its id stands.
    - It opens, and its last key is in no segment that may hold it: none the slot names, and no unnamed one whose id has a `direct-` file. This is asked of a file with a merge note whose `end` is above `covered`, and of a file whose `end` is at most `covered` and whose id is above every named segment's.
@@ -505,7 +505,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 128 | 8 | u64 | magic | `0x5355504442000008` (`format::MAGIC`); bytes `08 00 00 42 44 50 55 53` | Must equal it, or `0x5355504442000007` (section 11). |
 | 136 | 8 | u64 | checksum | Superblock FNV of slot bytes 0..136 | Must match. |
 
-A slot is valid when its magic and checksum hold. If both slots are valid, the reader takes the one with the greater `generation`, and slot A on a tie. If one is valid, the reader takes it. Nothing compares the two slots, so a damaged slot A beside a valid slot B is silent damage. If neither is valid, the file is not a segment. The superblock's magic and the key section's version must agree: `…0008` goes with section version 4.
+A slot is valid when its magic and checksum hold. If both slots are valid, the reader takes the one with the greater `generation`, and slot A on a tie. If one is valid, the reader takes it. Nothing compares the two slots, so a damaged slot A beside a valid slot B is silent damage. If neither is valid, the file is not a segment; where a slot's checksum holds under the magic of another version (its low 16 bits not 7 or 8, the rest the same), it is another release's segment. The superblock's magic and the key section's version must agree: `…0008` goes with section version 4.
 
 Also required: `key_off + key_stored ≤ high_water` and `blk_off + blk_stored ≤ high_water`.
 
@@ -538,7 +538,7 @@ The extension is 20 `u64` words, then a 192-byte copy of the key-section header,
 | 1184 | | header copy | Byte copy of the key section's 192-byte header |
 | 1376 | | checksum | Superblock FNV of page bytes 1024..1376 |
 
-The "next region" for word 3 is the nearest of `hash_off`, `dir_off`, `recs_off`, `crc_off` and the section's length that lies past `fence_offs_off`. A wrong magic, a different generation or a failed checksum means "no extension". That is not an error, because every word is also derivable from the segment itself.
+The "next region" for word 3 is the nearest of `hash_off`, `dir_off`, `recs_off`, `crc_off` and the section's length that lies past `fence_offs_off`. A wrong magic, a different generation or a failed checksum means "no extension". That is not an error, because every word is also derivable from the segment itself. An extension that is taken must agree with the segment: words 2 to 9 with the places the header gives, word 10 and 11 with the superblock's block table, and the header copy with the key section's header. A reader refuses the file otherwise. One that fetches by range compares the header where it reads the key section's first piece.
 
 Words 10 to 17 are 0 in every segment a store writes. Section 6.13 gives the head reserve they describe. A reader takes each copy as absent when its word 11, 13, 15 or 16 is 0. A reader uses the fence's copy only when its length equals word 3.
 
@@ -781,6 +781,8 @@ Entry `i`, at `16 + 32i`:
 | 25 | 7 | | | Zero | Ignored. |
 
 Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of at most 16 × 4096 bytes, with block CRCs on, word `j` is the CRC-32C of stored bytes `[4096j, min(4096(j + 1), stored))`, flag bit 2 is set, and unused words are 0. Otherwise bit 2 is clear, bit 3 is set, word 0 is the CRC-32C of the entry's 32 bytes and the other words are 0; a segment written by an earlier build may have bits 2 and 3 both clear and a row of zeros. A reader may verify a part of a plain block by the chunks it spans, or the whole block by `crc`.
+
+No block takes bytes of the key section. A reader refuses a file in which a block's row names such bytes and a checksum of the block holds there. Where none holds, the row is damaged, and the reads of that block fail.
 
 The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. Where superblock flag bit 0 is clear, an entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
 

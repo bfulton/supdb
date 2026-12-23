@@ -33,6 +33,10 @@ class Bad(Exception):
     """A difference or damage: exit 1."""
 
 
+class Another(Bad):
+    """Another release's segment, which a pending name does not pass over."""
+
+
 class CannotRun(Exception):
     """Missing files or bad arguments: exit 2."""
 
@@ -378,6 +382,17 @@ def parse_seg_name(name):
     return f[0], int(f[1]), int(f[2])
 
 
+def name_fits(name, keys):
+    """Section 3.5 step 7: whether the keys lie in the range the name gives."""
+    f = name[:-4].split("-")
+    if f[0] == "seg" or not keys:
+        return True
+    lo, hi = bytes.fromhex(f[3]), bytes.fromhex(f[4])
+    if hi and keys[-1] >= hi:
+        return False
+    return keys[0] >= lo or f[0] == "pcs" and (not hi or keys[-1] >= lo)
+
+
 # ---------------------------------------------------------------- section 3
 
 
@@ -629,12 +644,16 @@ class Segment:
     # -- section 6.1
     def superblock(self):
         d, name = self.d, self.name
-        good = []
+        good, other = [], None
         for at in (0, 512):
             f = struct.unpack_from("<16Q", d, at)
             magic, ck = struct.unpack_from("<QQ", d, at + 128)
             if magic in (0x5355504442000008, 0x5355504442000007) and fnv_super(d[at:at + 136]) == ck:
                 good.append((f, magic, at))
+            elif magic >> 16 == 0x535550444200 and fnv_super(d[at:at + 136]) == ck:
+                other = magic & 0xffff
+        if not good and other is not None:
+            raise Another("%s: a segment of format %d" % (name, other))
         need(good, "%s: no valid superblock slot" % name)
         f, magic, at = max(good, key=lambda g: (g[0][0], -g[2]))  # greater generation, A on a tie
         if len(good) == 2:
@@ -646,7 +665,8 @@ class Segment:
          log_off, log_len, _) = f
         need(key_unc == self.key_stored, "%s: field 5 != field 4" % name)
         need(blk_unc == self.blk_stored, "%s: field 8 != field 7" % name)
-        need(flags & ~1 == 0, "%s: superblock flags 0x%x" % (name, flags))
+        if flags & ~1:
+            raise Another("%s: superblock flags 0x%x" % (name, flags))
         self.no_block_sums = bool(flags & 1)
         need(len(d) >= self.high_water, "%s: file shorter than high_water" % name)
         need(self.key_off + self.key_stored <= self.high_water, "%s: key section past high_water" % name)
@@ -784,6 +804,8 @@ class Segment:
             need(unc <= 255 * stored, "%s: block %d uncompressed > 255 * stored" % (name, i))
             raw = d[off:off + stored]
             need(len(raw) == stored, "%s: block %d runs past the file" % (name, i))
+            need(not stored or off + stored <= self.key_off or off >= self.key_off + self.key_stored,
+                 "%s: block %d lies over the key section" % (name, i))
             row = d[bo + 16 + 32 * nb + 64 * i:bo + 16 + 32 * nb + 64 * (i + 1)]
             need(not flags & 4 or not flags & 10, "%s: block %d flags 0x%02x" % (name, i, flags))
             if flags & 8 and not self.no_block_sums:
@@ -1323,6 +1345,8 @@ class Store:
                 if p:
                     Segment(self.file_of(s, nm), nm)
             return True
+        except Another:
+            raise
         except (Bad, OSError, KeyError):
             return False
 
@@ -1382,6 +1406,7 @@ class Store:
             else:
                 need(fitted_name(nm) in self.names, "%s is not in the directory" % nm)
             seg = Segment(self.file_of(s, nm), nm)
+            need(name_fits(nm, seg.keys), "%s holds keys outside the range its name gives" % nm)
             self.segs.append((nm, seg))
         # Section 3.2: MANIFEST_CLEAN says no named partition (par-) holds a
         # record with no value. Pieces (pcs-) may; the fixtures' do.
@@ -1680,12 +1705,34 @@ def red_store(top):
             with open(os.path.join(c.dir, n), "wb") as f:
                 f.write(b"not the store's")
 
+    def another(word, to):
+        def change(c):
+            # The slot's first name, marked pending: its kind byte (3.3).
+            d = bytearray(c.slot["raw"])
+            d[25 + 12] |= 0x80
+            struct.pack_into("<I", d, 21, crc32c(bytes(d[9:17]) + bytes(d[25:c.slot["table_at"]])))
+            with open(os.path.join(c.dir, c.slot["file"]), "wb") as f:
+                f.write(d)
+            with open(os.path.join(c.dir, fitted_name(c.slot["names"][0][0])), "r+b") as f:
+                b = bytearray(f.read(4096))
+                for at in (0, 512):
+                    struct.pack_into("<Q", b, at + 8 * word, to)
+                    struct.pack_into("<Q", b, at + 136, fnv_super(bytes(b[at:at + 136])))
+                f.seek(0)
+                f.write(b)
+        return change
+
     cases = [
         ("a slot that says a log, and none", no_log, "says a log stands"),
         ("a slot that needs the first log, and a later one", first_log_gone, "wal-00000000 is missing"),
         ("a log of an unpaged kind", unpaged, "kind byte 0x04"),
         ("files of names no store writes", strangers, None),
     ]
+    if st.format == 4:
+        cases += [
+            ("a pending segment of flags no release here knows", another(9, 0x80), "superblock flags 0x80"),
+            ("a pending segment of another format", another(16, 0x5355504442000009), "a segment of format 9"),
+        ]
     if runs:
         def said(start):
             w = struct.pack("<QQ", 0x5355504452555359, start)

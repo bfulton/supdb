@@ -482,23 +482,44 @@ impl Seg {
             .payload_bytes()
             .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
+        let first = blob.key_at(0);
+        let last = blob
+            .keys()
+            .checked_sub(1)
+            .and_then(|i| blob.key_at(i))
+            .unwrap_or_default();
+        // Before the ordered index, which an open that finds it to be of
+        // other bytes writes again from these.
+        if first.is_some_and(|first| !Db::name_fits(name, first, last)) {
+            if row != KeyRow::Verify {
+                // Said of keys no checksum was asked of: those first.
+                return Seg::open_full(
+                    dir,
+                    name,
+                    random,
+                    advise_ord,
+                    verify,
+                    KeyRow::Verify,
+                    facts,
+                );
+            }
+            return Err(Seg::refused(
+                dir,
+                name,
+                err("it holds keys outside the range its name gives, as another segment's file does"),
+            ));
+        }
         let (mut ord, ord_rebuilt) =
             Seg::open_ord(dir, name, &oname, &blob, random, row == KeyRow::Landing)
                 .map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
-        let first = blob.key_at(0);
         if let Some(first) = first {
             ord.learn_prefix(first);
             key0_len = first.len() as u32;
         }
-        let last = blob
-            .keys()
-            .checked_sub(1)
-            .and_then(|i| blob.key_at(i))
-            .unwrap_or_default()
-            .into();
+        let last = last.into();
         // Taken from the POLICY, not from the phase the store is in. The
         // segment's advice follows the workload and `Db::advise` flips it;
         // the companion is binary-searched in either phase, so a segment

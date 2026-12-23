@@ -810,10 +810,10 @@ impl Db {
     /// checksum over a walk of every record (`Options::manifest_pending`).
     /// A name that is not there, or a segment that is not whole, is a seal
     /// whose fsync a crash cut short. A segment of flags this release does
-    /// not know is a newer release's, and refuses the store
-    /// (`ErrorKind::Unsupported`); an unnamed one of such flags is swept as
-    /// any unnamed segment is (`unnamed_refusals`), its records in the log
-    /// or in the segments a slot names.
+    /// not know, or of a format version it does not read, is another
+    /// release's, and refuses the store (`ErrorKind::Unsupported`); an
+    /// unnamed one is swept as any unnamed segment is (`unnamed_refusals`),
+    /// its records in the log or in the segments a slot names.
     ///
     /// Those whose pages the kernel keeps are added to `kept`
     /// (`Db::drop_pages`).
@@ -855,15 +855,16 @@ impl Db {
                 &Default::default(),
             ) {
                 Ok(seg) => seg,
-                // A segment a newer writer made, of flags this reader does
-                // not know: not a torn seal, and not this release's to
-                // sweep. The store is refused before anything is removed.
+                // A segment another release made, of flags or of a format
+                // version this reader does not know: not a torn seal, and
+                // not this release's to sweep. The store is refused before
+                // anything is removed.
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                     return Err(vault::reworded(
                         &e,
                         format!(
                             "refused: the newest manifest slot names {name} pending, a segment \
-                             a newer release wrote: {e}; nothing was removed"
+                             another release wrote: {e}; nothing was removed"
                         ),
                     ));
                 }

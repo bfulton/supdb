@@ -614,6 +614,9 @@ mod held_part;
 #[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;
+#[cfg(test)]
+#[path = "db/tests/segment_names.rs"]
+mod segment_names;
 
 #[cfg(test)]
 #[path = "db/tests/walk_count.rs"]

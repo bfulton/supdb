@@ -7573,6 +7573,128 @@ fn forge_bare_partition(d: &std::path::Path, keys: &[Vec<u8>]) {
     }
 }
 
+/// A segment's file that holds another's whole bytes, as a copy that mixed
+/// two names leaves it, is refused by its name at the open: its checksums
+/// are right, and the reads of its range were answered absent, for good once
+/// the open had written its ordered index again from the wrong keys. A
+/// partition's and a level-0 piece's, whichever way the open checks the keys;
+/// the files are left as found, and the same store opens once they are put
+/// back.
+#[test]
+fn a_segment_that_holds_the_keys_of_another_range_is_refused_by_its_name() {
+    let d = scratch("mixed-names");
+    let opts = |check| Options {
+        compact: false,
+        key_check: check,
+        zpages: supdb::ZPages::Off,
+        ..common::files(common::options())
+    };
+    let checks = [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead];
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(2 << 10),
+            l0_trigger: 64,
+            compact: true,
+            ..opts(checks[0])
+        },
+    )
+    .unwrap();
+    for k in 0..1200 {
+        db.append(&key(k), b"a");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.levels().0 >= 3, "{:?}", db.levels());
+    db.close().unwrap();
+    // Pieces cut at the partitions' fences, which nothing merges.
+    let mut db = Db::open(&d, opts(checks[1])).unwrap();
+    for k in 0..1200 {
+        db.append(&key(k), b"b");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.close().unwrap();
+    let files = || -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .map(|f| f.unwrap())
+            .map(|f| {
+                let name = f.file_name().into_string().unwrap();
+                (name, std::fs::read(f.path()).unwrap())
+            })
+            .collect()
+    };
+    let sound = files();
+    for kind in ["par-", "pcs-"] {
+        // In the order of their ranges: an empty high fence is the last's.
+        let mut names: Vec<&String> = sound.keys().filter(|n| n.starts_with(kind)).collect();
+        names.sort_by_key(|n| n.split('-').nth(3).unwrap().to_string());
+        assert!(names.len() >= 3, "{kind}: {:?}", sound.keys());
+        let (low, mid, last) = (names[0], names[1], names[names.len() - 1]);
+        assert!(last.ends_with("-.sup") && !mid.ends_with("-.sup"));
+        // Another's bytes under one name alone, from above and from below.
+        for (name, from) in [(low, mid), (mid, low), (mid, last)] {
+            for check in checks {
+                std::fs::write(d.join(name), &sound[from]).unwrap();
+                let found = files();
+                let e = match Db::open(&d, opts(check)) {
+                    Ok(_) => panic!("{name} opened with the bytes of {from}"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(
+                    e.contains(name.as_str()) && e.contains("outside the range its name gives"),
+                    "{e}"
+                );
+                assert!(
+                    files() == found,
+                    "{name}: the refusal changed the directory"
+                );
+                // A key that does not check out is damage, and said to be.
+                if check == checks[1] {
+                    let mut torn = sound[from].clone();
+                    let at = torn
+                        .windows(9)
+                        .position(|w| w.starts_with(b"key-0"))
+                        .unwrap();
+                    torn[at + 8] ^= 0x01;
+                    std::fs::write(d.join(name), &torn).unwrap();
+                    let e = Db::open(&d, opts(check)).err().expect("damage").to_string();
+                    assert!(e.contains("checksum"), "{e}");
+                }
+                std::fs::write(d.join(name), &sound[name]).unwrap();
+            }
+        }
+    }
+    // A partition's own last key, behind one of the range below.
+    let mut parts: Vec<&String> = sound.keys().filter(|n| n.starts_with("par-")).collect();
+    parts.sort_by_key(|n| n.split('-').nth(3).unwrap().to_string());
+    let last = |n: &str| {
+        let b = supdb::Blob::open(supdb::bytes::SliceBytes(&sound[n][..])).unwrap();
+        b.key_at(b.keys() - 1).unwrap().to_vec()
+    };
+    let mut w = supdb::SegmentWriter::create(&d.join(parts[1]), &supdb::SegmentOptions::default())
+        .expect("create");
+    for k in [last(parts[0]), last(parts[1])] {
+        w.begin(&k).unwrap();
+        w.value(b"v");
+        w.end().unwrap();
+    }
+    w.finish(1).unwrap();
+    let e = Db::open(&d, opts(checks[0])).err().expect("a wider file");
+    assert!(e.to_string().contains("outside the range"), "{e}");
+    std::fs::write(d.join(parts[1]), &sound[parts[1]]).unwrap();
+    let db = Db::open(&d, opts(checks[1])).unwrap();
+    for k in 0..1200 {
+        assert_eq!(read_vec(&db, &key(k)), [b"a".to_vec(), b"b".to_vec()]);
+    }
+    assert_eq!(db.ord_rebuilt(), 0);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A page of keys a partition counts and hands no value for is an error to
 /// the walks that go on from the last key they were handed: with none
 /// handed, a cursor had no key to go on from and panicked, a scan with an
@@ -24706,12 +24828,14 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
     }
 }
 
-/// A segment's superblock flags (field 9 of both slots) set to `flags`
-/// under a forged FNV, as a newer writer's file would carry them.
-fn forge_flags(path: &std::path::Path, flags: u64) {
+/// Word `word` of both of a segment's superblock slots -- 9 is the flags, 16
+/// the magic -- set to `to` under a forged FNV, as another release's file
+/// would carry it.
+fn forge_superblock(path: &std::path::Path, word: usize, to: u64) {
     let mut b = std::fs::read(path).unwrap();
     for slot in [0usize, 512] {
-        b[slot + 72..slot + 80].copy_from_slice(&flags.to_le_bytes());
+        let at = slot + word * 8;
+        b[at..at + 8].copy_from_slice(&to.to_le_bytes());
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &x in &b[slot..slot + 136] {
             h ^= x as u64;
@@ -24739,16 +24863,23 @@ fn dir_files(d: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     v
 }
 
-/// A segment carrying a superblock flag this release does not know is a
-/// newer writer's: named by the manifest, or named pending by its newest
+/// A segment carrying a superblock flag this release does not know, or whose
+/// slots hold under a version of the magic it does not read, is another
+/// release's: named by the manifest, or named pending by its newest
 /// slot, the store is refused as `Unsupported` -- not taken for damage, and
 /// a pending one not swept as a torn seal -- with every file as it was;
 /// unnamed, it is swept as any unnamed segment is, the store whole from its
 /// log.
 #[test]
-fn a_segment_of_a_newer_writers_flags_is_refused_or_swept_by_where_it_stands() {
-    for at in ["named", "pending", "unnamed"] {
-        let d = scratch(&format!("newer-flags-{at}"));
+fn a_segment_of_another_release_is_refused_or_swept_by_where_it_stands() {
+    // The superblock's flags word and its magic's version.
+    let magic = 0x5355_5044_4200_0008u64;
+    let forged = [(9, 1 << 7), (16, magic + 1), (16, magic - 2)];
+    for (at, (word, to)) in ["named", "pending", "unnamed"]
+        .into_iter()
+        .flat_map(|at| forged.map(|f| (at, f)))
+    {
+        let d = scratch(&format!("another-release-{at}-{to:x}"));
         let opts = Options {
             seal_bytes: 1 << 20,
             manifest_pending: at == "pending",
@@ -24784,18 +24915,23 @@ fn a_segment_of_a_newer_writers_flags_is_refused_or_swept_by_where_it_stands() {
             .into_iter()
             .find(|n| !before.contains(n))
             .unwrap_or_else(|| common::seg_names(&d).pop().expect("a segment"));
-        forge_flags(&d.join(&seg), 1 << 7);
+        forge_superblock(&d.join(&seg), word, to);
         let found = dir_files(&d);
         match Db::open(&d, opts.clone()) {
             Ok(db) if at == "unnamed" => {
                 m.check(&db, "the unnamed segment swept, the log replayed");
                 assert!(!d.join(&seg).exists(), "the unnamed segment is swept");
             }
-            Ok(_) => panic!("{at}: a segment of a newer writer's flags opened"),
+            Ok(_) => panic!("{at}: a segment of another release opened"),
             Err(e) => {
                 assert_ne!(at, "unnamed", "an unnamed segment refused the store: {e}");
                 assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{at}: {e}");
                 assert!(e.to_string().contains(&seg), "{at}: names {seg}: {e}");
+                // A flag is a newer writer's; a version may be an older one's.
+                assert!(
+                    word == 9 || !e.to_string().contains("newer"),
+                    "{at}: of which age: {e}"
+                );
                 assert!(
                     dir_files(&d) == found,
                     "{at}: a refused open changed the directory"
