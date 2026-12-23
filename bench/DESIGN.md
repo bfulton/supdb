@@ -1089,13 +1089,24 @@ size: a bar hides the knee, and the knee is the finding.
   no one arm is the best of every cell. An arm that fixes no layout is counted
   and is in no best. `bench cells --encrypted ROW.json` reads a row of the
   encrypted roster, each store under a cipher against the encrypted
-  comparators and its own plain twin.
+  comparators and its own plain twin. `bench cells --beside ROW.json
+  MINE.json` sets one row beside another machine's (`band`): by kind of
+  measure, how many cells both hold, how many are ahead on one and behind on
+  the other, and the ratio by which their factors moved.
 - The README's results are written by `bench readme --print` from the rows
   the README names, and `bench readme`, in the `figures` group, refuses a
   passage that is not what those rows count, and a figure or a comparator's
   name in those sections that no passage holds. How the rows were run, how a
   cell is read and every kind of time lost under a memory limit are passages
-  of `bench/README.md`, *What the README counts*, held the same way.
+  of `bench/README.md`, *What the README counts*, held the same way. So is
+  *Checking a claim* there: a line for each passage of the README, with its
+  rows and what another machine should give, a line for each row, with the
+  command that takes it again, and how far a cell moved between the machines
+  that measured one commit (`band`), which the README's `band` comment names.
+  A passage with no line is refused, and so is a percentage, a factor or a
+  time in milliseconds anywhere in the README outside every passage. A
+  size the README claims under a limit is claimed only as far as it would hold
+  past what nine cells of ten move.
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a

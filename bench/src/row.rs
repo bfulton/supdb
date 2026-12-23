@@ -51,7 +51,8 @@ pub struct MachineInfo {
     pub smt_on: bool,
     pub pmu_available: bool,
     pub aslr_disabled: bool,
-    /// `none` on bare metal; otherwise the hypervisor as the host names it
+    /// `none` on bare metal, `unknown` where an ARM host says nothing
+    /// either way; otherwise the hypervisor as the host names it
     /// -- `kvm`, `firecracker`, `vmware` -- or `hypervisor` when it says only
     /// that there is one. A noisy VM is a class like any other.
     pub virtualised: String,

@@ -138,15 +138,14 @@ fn an_opens_walk_for_a_pieces_facts_is_read_around_a_fault() {
 }
 
 /// The same over partitions: a level-0 piece aligned to the partitions'
-/// fences (`pcs-`), as a recovery seals a log over them, is walked for its
+/// fences (`pcs-`), as a seal over them writes, is walked for its
 /// facts around a fault too, and a partition, which its open walks nothing
 /// of, stands advised random after the open as the pieces do.
 #[test]
 fn an_aligned_pieces_walk_is_read_around_a_fault_and_a_partition_advised_random() {
     let d = common::scratch("walks-aligned");
-    // Partitions, then keys over them in the log a crash leaves, which
-    // the open after it seals into pieces aligned to the partitions'
-    // fences, as a recovery does.
+    // Partitions, then keys over them, whose seals write pieces aligned to
+    // the partitions' fences.
     let o = Options {
         key_check: KeyCheck::AtOpen,
         seal_bytes: 64 << 10,
@@ -164,6 +163,13 @@ fn an_aligned_pieces_walk_is_read_around_a_fault_and_a_partition_advised_random(
     db.commit().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
+    db.close().unwrap();
+    // No merge from here on, which would take the pieces.
+    let o = Options {
+        l0_trigger: 1000,
+        ..o
+    };
+    let mut db = Db::open(&d, o.clone()).unwrap();
     for i in 0..n {
         db.append(format!("key-{:05}", i * 7919 % n).as_bytes(), &[b'w'; 64]);
         if i % 500 == 499 {
@@ -171,6 +177,7 @@ fn an_aligned_pieces_walk_is_read_around_a_fault_and_a_partition_advised_random(
         }
     }
     db.commit().unwrap();
+    db.settle().unwrap();
     db.crash();
     let db = Db::open(&d, o.clone()).unwrap();
     db.crash();

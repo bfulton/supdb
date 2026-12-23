@@ -52,9 +52,15 @@ crate (`supdb::,supdb_bench::,read_only::`). What is hot, and its slack:
           and the slack is the measured noise of the rest, ten times over.
           Libraries are not hot here: their counts follow the threads.
 
-Where the head has one function of a type or a module that the base has not,
-and the base one that the head has not, it is one function renamed: a line
-says so, and the two counts' difference is held in place of the new one's.
+Where one function of a type or a module is gone from the probe and one is
+new, a line names the two and the new one is held to the difference of their
+counts, never by the total: it may be the old one renamed, or another that
+does its work. The same holds for a closure of the two. The two are told from
+every function of the type that counts more than the slack, those a line takes
+out among them, and are held so only where the list holds both. With two gone
+or two new past the slack, which became which is a guess, and each new one is
+held to all of its count: a type renamed, or two functions of one, is a `+`
+line of the head's list.
 
 A line of HOT that begins with `@` names a function whose count follows how
 long the run took and not what it did: one a background thread runs on a
@@ -86,7 +92,8 @@ A line that begins with `+` declares a gain a change means, `+probe,probe:
 path GAIN`, GAIN in instructions an operation: in those probes the functions
 it matches are judged as if the base had counted that much more. Several on
 one function add up, since several changes can lie between the base and the
-head. BASE_HOT is the list as the base had it, empty where it had none: a `+`
+head. For a function held to the difference from one that is gone, GAIN is its
+growth past that one's count, not its whole count. BASE_HOT is the list as the base had it, empty where it had none: a `+`
 line that is in it too is spent, since the base's count holds the gain, and
 allows nothing.
 
@@ -255,19 +262,27 @@ def raises(path):
     return out
 
 
-def renamed(b, h, held):
-    """The held functions that have another name at the head, new name to old:
-    the one function of a type or a module the head added where it dropped one
-    and no more. With two of either, which became which is a guess."""
+def renamed(b, h, held, least):
+    """The functions of `held` that take the place of one of `held`, new name
+    to old: the one function of a type or a module that counts more than
+    `least` at the head and nothing at the base, where one alone went; and a
+    closure of the one for the same closure of the other. Told from every
+    function, since one no line holds may be the one that was renamed."""
     gone, new = {}, {}
-    for f in held:
+    for f in set(b) | set(h):
         side = gone if not h.get(f, 0) else new if not b.get(f, 0) else None
-        if side is not None and "::" in f:
+        if side is not None and "::" in f and max(b.get(f, 0), h.get(f, 0)) > least:
             side.setdefault(f.rsplit("::", 1)[0], []).append(f)
-    return {
+    pairs = {
         new[o][0]: gone[o][0] for o in new
         if len(new[o]) == 1 and len(gone.get(o, ())) == 1
     }
+    for f, old in list(pairs.items()):
+        for c in h:
+            was = old + c[len(f):]
+            if c.startswith(f + "::") and not b.get(c, 0) and b.get(was, 0) and not h.get(was, 0):
+                pairs[c] = was
+    return {f: old for f, old in pairs.items() if f in held and old in held}
 
 
 def norm(l):
@@ -422,10 +437,10 @@ def main(argv):
     for f in sorted(raised):
         print(f"  declared gain of {raised[f] / ops:g} an op: {f} {gain[f] / ops:+.3f} an op")
     over = {f: gain[f] - raised.get(f, 0) for f in exact | libhot}
-    # A renamed function gained what it counts past its old name's count.
-    for f, old in sorted(renamed(b, h, exact).items()):
+    # One in the place of one gone gained what it counts past that one.
+    for f, old in sorted(renamed(b, h, exact, slack).items()):
         over[f] += gain[old]
-        print(f"  renamed: {old} is {f}, {(gain[f] + gain[old]) / ops:+.3f} an op between them")
+        print(f"  one gone, one new: {old}, {f}, held to the difference, {(gain[f] + gain[old]) / ops:+.3f} an op")
     note = lambda f: (f" (its bound {own_bound[f] / ops:.3f} an op)" if f in own_bound else "") + (
         f" (declared {raised[f] / ops:g} an op)" if f in raised else ""
     )

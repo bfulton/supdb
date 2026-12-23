@@ -29,11 +29,11 @@ It is in no bounded roster, where the store does not fit.
 slightly faster for DBs that fit entirely in RAM", and in no roster:
 `--arms` opens it. A commit there is an `msync` of the map's whole used
 length. Over `lmdb` at ten, thirty, a hundred and three hundred thousand
-keys it loads in order at 0.60x, 0.43x, 0.35x and 0.25x on ARM and 0.46x,
-0.35x, 0.31x and 0.32x on x86-64, runs mix A at 0.19x, 0.11x, 0.08x and 0.14x
-and at 0.21x, 0.12x, 0.09x and 0.12x, and reads points and scans, on one
-thread and three, at 0.98x-1.02x and 0.98x-1.10x (`bench run --scale quick`,
-medians, both machines of the hosted run `51272641715`, at `5dfd819ca`). So
+keys it loads in order at 0.76x, 0.55x, 0.54x and 0.51x on ARM and 0.78x,
+0.75x, 0.70x and 0.52x on x86-64, runs mix A at 0.33x, 0.21x, 0.14x and 0.13x
+and at 0.71x, 0.37x, 0.23x and 0.19x, and reads points and scans, on one
+thread and three, at 0.87x-1.03x and 0.83x-1.02x (`bench run --scale quick`,
+medians, both machines of the hosted run `51280844786`, at `0f3354a63`). So
 `lmdb` alone stands for LMDB where commits are durable.
 
 Where commits are not synced the map is LMDB's faster form, as its author's

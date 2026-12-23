@@ -155,6 +155,12 @@ fn a_key_given_to_a_store_in_the_clear_is_refused_and_changes_nothing() {
         .err()
         .expect("opened under a key");
     assert!(e.to_string().contains("the store at"), "{e}");
+    let kind = if cfg!(target_os = "linux") {
+        supdb::ErrorKind::WrongKey
+    } else {
+        supdb::ErrorKind::Unsupported
+    };
+    assert_eq!(e.kind(), kind, "{e}");
     assert_eq!(names(&dir), before, "a refused open changed the directory");
 
     let db = Db::open(&dir, small()).unwrap();
@@ -298,12 +304,20 @@ fn a_locked_store_is_refused_by_name_and_opens_under_its_key() {
     db.close().unwrap();
     let unlocked = names(&dir);
 
-    // A file under the key still open keeps the kernel from forgetting it.
+    // Under a file still open the key is given up and not yet forgotten:
+    // what is open reads on, and nothing else opens.
     let held = std::fs::File::open(dir.join(&unlocked[0])).unwrap();
     assert!(
         !dirkey::lock(&dir, &key).unwrap(),
-        "given up under an open file"
+        "forgotten under an open file"
     );
+    assert_eq!(dirkey::state(&dir).unwrap(), DirState::Locked);
+    let len = held.metadata().unwrap().len();
+    assert_eq!(
+        std::io::copy(&mut &held, &mut std::io::sink()).unwrap(),
+        len
+    );
+    assert!(std::fs::File::create(dir.join("another")).is_err());
     drop(held);
     assert!(dirkey::lock(&dir, &key).unwrap(), "not given up");
     assert_eq!(dirkey::state(&dir).unwrap(), DirState::Locked);
@@ -321,10 +335,12 @@ fn a_locked_store_is_refused_by_name_and_opens_under_its_key() {
 
     let e = Db::open(&dir, small()).err().expect("opened with no key");
     assert!(e.to_string().contains("its key is not held"), "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::WrongKey, "{e}");
     let e = Db::open(&dir, under(&other))
         .err()
         .expect("opened under another key");
     assert!(e.to_string().contains("another key"), "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::WrongKey, "{e}");
     assert_eq!(
         dirkey::state(&dir).unwrap(),
         DirState::Locked,
@@ -380,6 +396,114 @@ fn a_locked_store_is_refused_by_name_and_opens_under_its_key() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A key offered to one store and refused is not taken from another that is
+/// open under it: the kernel keeps one claim on a key a user, however many
+/// stores the user has open under it, so a refusal that gave the key up
+/// left the open store's next file refused.
+#[test]
+#[ignore = "needs a filesystem that can encrypt: scripts/check.sh fscrypt"]
+fn a_wrong_key_refused_leaves_the_store_open_under_it_alone() {
+    let (mine, mines) = (on_the_filesystem("mine"), key(19));
+    let (live, lives) = (on_the_filesystem("live"), key(20));
+    let n = 1_000;
+    let mut db = Db::create(&mine, under(&mines)).unwrap();
+    fill(&mut db, n);
+    db.close().unwrap();
+    let mut db = Db::create(&live, under(&lives)).unwrap();
+    fill(&mut db, n);
+    let mut next = n;
+    let mut goes_on = |what: &str| {
+        assert_eq!(
+            dirkey::state(&live).unwrap(),
+            DirState::Unlocked,
+            "{what}: the live store's key was given up"
+        );
+        for i in next..next + n {
+            db.append(&k(i), &v(i, 0));
+        }
+        next += n;
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+    };
+
+    let e = Db::open(&mine, under(&lives))
+        .err()
+        .expect("opened under another key");
+    assert!(e.to_string().contains("another key"), "{e}");
+    goes_on("a refused open");
+    let e = Db::create(&mine.join("inner"), under(&lives))
+        .err()
+        .expect("made under another key");
+    assert!(e.to_string().contains("another policy"), "{e}");
+    goes_on("a refused create");
+    // A directory with no policy that the kernel will not give one, for it
+    // is not empty: an unfinished creation in the clear, its `LOCK` taken.
+    let unfinished = on_the_filesystem("unfinished");
+    std::fs::create_dir(&unfinished).unwrap();
+    std::fs::write(unfinished.join("LOCK"), b"").unwrap();
+    let e = Db::create(&unfinished, under(&lives))
+        .err()
+        .expect("a policy set on a directory that holds a file");
+    assert!(e.to_string().contains("while it is empty"), "{e}");
+    goes_on("a refused policy");
+
+    let mut seen = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+        .unwrap();
+    assert_eq!(seen, next);
+    db.close().unwrap();
+    drop(Db::open(&live, under(&lives)).unwrap());
+    assert!(dirkey::lock(&live, &lives).unwrap());
+    assert!(dirkey::lock(&mine, &mines).unwrap());
+    for d in [&mine, &live, &unfinished] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Where the kernel is not to be asked for a directory's policy, the
+/// attribute the filesystem shows of it says whether there is one: a store
+/// under a key is refused by name, its files left, and a directory beside it
+/// with no policy makes and opens a store in the clear.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a filesystem that can encrypt: scripts/check.sh fscrypt"]
+fn a_policy_that_may_not_be_asked_for_is_told_by_the_directorys_attributes() {
+    use common::Calls;
+    let (dir, key) = (on_the_filesystem("unasked"), key(41));
+    let mut db = Db::create(&dir, under(&key)).unwrap();
+    fill(&mut db, 1_000);
+    db.close().unwrap();
+    let left = names(&dir);
+    for code in [libc::EPERM, libc::ENOSYS] {
+        let e = common::under(Calls::All(libc::SYS_ioctl), code, || {
+            Db::open(&dir, small()).err()
+        })
+        .expect("opened with its key unasked for");
+        assert!(e.to_string().contains("the directory is encrypted"), "{e}");
+        assert_eq!(names(&dir), left);
+    }
+    let clear = on_the_filesystem("unasked-clear");
+    common::under(Calls::All(libc::SYS_ioctl), libc::EPERM, || {
+        let mut db = Db::create(&clear, small()).unwrap();
+        // Of other bytes than the tests look for on the device.
+        db.put(b"plain", b"bytes");
+        db.commit().unwrap();
+        db.close().unwrap();
+        let mut got = Vec::new();
+        Db::open(&clear, small())
+            .unwrap()
+            .read_all(b"plain", vf(&mut |v| got.extend_from_slice(v)))
+            .unwrap();
+        assert_eq!(got, b"bytes");
+    });
+    let db = Db::open(&dir, under(&key)).unwrap();
+    holds(&db, 1_000);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&clear);
+}
+
 /// A directory already under a key takes a store under that key and
 /// refuses one under another: a directory made inside an encrypted one is
 /// under its key from birth.
@@ -390,19 +514,40 @@ fn a_directory_under_one_key_refuses_a_store_under_another() {
     let db = Db::create(&outer, under(&key)).unwrap();
     drop(db);
 
+    // A store under the other key, which the kernel then gives up: locked
+    // for as long as nobody hands that key over again.
+    let others = on_the_filesystem("others");
+    drop(Db::create(&others, under(&other)).unwrap());
+    assert!(dirkey::lock(&others, &other).unwrap());
+    assert_eq!(dirkey::state(&others).unwrap(), DirState::Locked);
+
     let inner = outer.join("inner");
     assert!(!inner.exists(), "the premise: no directory");
     let e = Db::create(&inner, under(&other))
         .err()
         .expect("made under another key");
     assert!(e.to_string().contains("another policy"), "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::WrongKey, "{e}");
     assert!(
         !inner.exists(),
         "a refused create left the directory it made"
     );
-    // The other key was handed to the kernel to be told apart, and was
-    // given back: it unlocks nothing here and is not left held.
-    assert!(dirkey::lock(&outer, &other).unwrap());
+    assert_eq!(
+        dirkey::state(&others).unwrap(),
+        DirState::Locked,
+        "a key refused was handed to the kernel"
+    );
+    // An open under another key is refused as a creation is.
+    let e = Db::open(&outer, under(&other))
+        .err()
+        .expect("opened under another key");
+    assert_eq!(e.kind(), supdb::ErrorKind::WrongKey, "{e}");
+    assert_eq!(
+        dirkey::state(&others).unwrap(),
+        DirState::Locked,
+        "a key an open refused was handed to the kernel"
+    );
+    let _ = std::fs::remove_dir_all(&others);
 
     let mut db = Db::create(&inner, under(&key)).expect("the same key again");
     fill(&mut db, 1_000);
@@ -583,8 +728,6 @@ fn a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing() {
     assert_eq!(dirkey::state(&dir).unwrap(), DirState::Locked);
     refused(under(&key), "its own key, locked");
     refused(under(&other), "another key, locked");
-    // The other key was never handed to the kernel, or was given back.
-    assert!(dirkey::lock(&dir, &other).unwrap());
     let db = Db::open(&dir, under(&key)).expect("open under its key");
     holds(&db, n);
     drop(db);

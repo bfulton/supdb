@@ -243,6 +243,8 @@ struct Clock {
     begun: AtomicU64,
     done: AtomicU64,
     seen: AtomicU64,
+    /// The threads that have made every kind of write the end asks of each.
+    wrote: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -818,7 +820,12 @@ fn write_until_done(
             }
         };
     }
+    let mut wrote = false;
     while !clock.stop.load(SeqCst) {
+        if !wrote && !did.chained.is_empty() && did.counted.iter().any(|&n| n > 0) {
+            wrote = true;
+            clock.wrote.fetch_add(1, SeqCst);
+        }
         let c = d.below(keys);
         let mine = format!("own-{t}-{:05}", d.below(own)).into_bytes();
         match d.below(14) {
@@ -1063,7 +1070,17 @@ fn write_beside(name: &str, own_seeds: Range<u64>, o: impl Fn(&mut Draw) -> Opti
             .collect();
         let mut m = Model::new();
         let mut wrong = None;
-        for _ in 0..3000 * scale() {
+        let mut past = None;
+        for n in 0.. {
+            // Past the rounds asked for, on until every thread has written:
+            // how many rounds that takes is the scheduler's.
+            if n >= 3000 * scale() {
+                let since = *past.get_or_insert_with(std::time::Instant::now);
+                let wrote = clock.wrote.load(SeqCst) == THREADS as u64;
+                if wrote || since.elapsed() > common::WAIT {
+                    break;
+                }
+            }
             if threads.iter().any(|t| t.is_finished()) {
                 break;
             }
@@ -1111,7 +1128,7 @@ fn write_beside(name: &str, own_seeds: Range<u64>, o: impl Fn(&mut Draw) -> Opti
         assert!(
             dids.iter()
                 .all(|d| !d.chained.is_empty() && d.counted.iter().any(|&n| n > 0)),
-            "seed {seed}: a thread that never wrote"
+            "seed {seed}: a thread that made no counted or no chained write"
         );
         hold(&db, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         db.sync().unwrap();
