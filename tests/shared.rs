@@ -1533,6 +1533,313 @@ fn a_put_made_while_its_key_is_read_is_no_value_of_the_read() {
     }
 }
 
+/// What a read of one key answers.
+#[derive(Clone, Debug, PartialEq)]
+enum Answer {
+    Values(Vec<Vec<u8>>),
+    Count(u64),
+}
+
+/// The reads of a key a handle has, each answering all it read of the key:
+/// the nested ones the outer read's answer and the inner's.
+type KeyRead = fn(&supdb::Reader, &[u8]) -> Vec<Answer>;
+
+/// The values of `k` in what `scan` hands its callback.
+fn scanned(k: &[u8], scan: impl FnOnce(&mut dyn FnMut(&[u8], &[u8]))) -> Answer {
+    let mut got = Vec::new();
+    scan(&mut |key, v| {
+        if key == k {
+            got.push(v.to_vec());
+        }
+    });
+    Answer::Values(got)
+}
+
+fn scan_one(r: &supdb::Reader, k: &[u8]) -> Answer {
+    scanned(k, |f| {
+        r.scan(k, 1, kv(f)).unwrap();
+    })
+}
+
+/// `outer` with `inner` run inside its callback at each value.
+fn nested(
+    outer: impl FnOnce(&mut dyn FnMut(&[u8])),
+    mut inner: impl FnMut() -> Answer,
+) -> Vec<Answer> {
+    let (mut got, mut within) = (Vec::new(), Vec::new());
+    outer(&mut |v| {
+        got.push(v.to_vec());
+        within.push(inner());
+    });
+    within.push(Answer::Values(got));
+    within
+}
+
+/// The values of `k` in a scan from it on, which begins at the key after
+/// where `k` has none.
+fn scan_key(r: &supdb::Reader, k: &[u8], f: &mut dyn FnMut(&[u8])) {
+    r.scan(
+        k,
+        1,
+        kv(&mut |key, v| {
+            if key == k {
+                f(v)
+            }
+        }),
+    )
+    .unwrap();
+}
+
+const KEY_READS: &[(&str, KeyRead)] = &[
+    ("read_all", |r, k| vec![Answer::Values(handle_values(r, k))]),
+    ("count", |r, k| vec![Answer::Count(r.count(k).unwrap())]),
+    ("cursor", |r, k| {
+        let mut c = r.cursor(k, 1);
+        let mut got = Vec::new();
+        while let Some((key, v)) = c.next_value().unwrap() {
+            if key == k {
+                got.push(v.to_vec());
+            }
+        }
+        vec![Answer::Values(got)]
+    }),
+    ("scan_page", |r, k| {
+        vec![scanned(k, |f| {
+            r.scan_page(k, 1, kv(f)).unwrap();
+        })]
+    }),
+    ("scan", |r, k| vec![scan_one(r, k)]),
+    ("scan of many", |r, k| {
+        vec![scanned(k, |f| {
+            r.scan(b"", usize::MAX, kv(f)).unwrap();
+        })]
+    }),
+    ("scan_range", |r, k| {
+        let to = [k, b"\0"].concat();
+        vec![scanned(k, |f| {
+            r.scan_range(k, &to, usize::MAX, kv(f)).unwrap();
+        })]
+    }),
+    ("scan_prefix", |r, k| {
+        vec![scanned(k, |f| {
+            r.scan_prefix(k, usize::MAX, kv(f)).unwrap();
+        })]
+    }),
+    // A snapshot isolates none of its reads from the writes of a table still
+    // shared (`Options::shared_writers`): each answers one state.
+    ("snapshot", |r, k| {
+        r.snapshot();
+        let got = vec![
+            Answer::Values(handle_values(r, k)),
+            Answer::Count(r.count(k).unwrap()),
+            scan_one(r, k),
+        ];
+        r.release();
+        got
+    }),
+    ("scan in a read_all", |r, k| {
+        nested(
+            |f| {
+                r.read_all(k, vf(f)).unwrap();
+            },
+            || scan_one(r, k),
+        )
+    }),
+    ("read_all in a scan", |r, k| {
+        nested(
+            |f| {
+                scan_key(r, k, f);
+            },
+            || Answer::Values(handle_values(r, k)),
+        )
+    }),
+    ("scan in a scan", |r, k| {
+        nested(
+            |f| {
+                scan_key(r, k, f);
+            },
+            || scan_one(r, k),
+        )
+    }),
+];
+
+/// Every read of a key over a shared live table answers one state the key
+/// had between the read's start and its end, while a handle puts, appends,
+/// deletes and appends to it: never a mix of two. The key has a value below
+/// the live table and one or twelve in it, below in a segment, in a
+/// partition or in one that has form files, and in the last round the
+/// writer's flushes freeze, seal and merge the table under the reads.
+#[test]
+fn every_read_of_a_key_written_meanwhile_answers_one_state_it_had() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    const KEYS: usize = 40;
+    let _w = Watchdog::arm_for(100, "the reads beside a key's writer never ended");
+    let key = |i: usize| format!("key-{i:03}").into_bytes();
+    for (below, live, landing) in [
+        ("segment", 1, false),
+        ("segment", 12, false),
+        ("partition", 1, false),
+        ("partition", 12, false),
+        ("forms", 1, false),
+        ("forms", 12, false),
+        ("segment", 1, true),
+        ("segment", 12, true),
+    ] {
+        for &(name, read) in KEY_READS {
+            let what = format!("{name}, {below}, {live} live, landing {landing}");
+            let d = scratch("onestate");
+            let mut db = Db::create(
+                &d,
+                Options {
+                    zpages: if below == "forms" {
+                        supdb::ZPages::Always
+                    } else {
+                        supdb::ZPages::Off
+                    },
+                    zpages_min_bytes: 0,
+                    ..options(16 << 20)
+                },
+            )
+            .unwrap();
+            for i in 0..KEYS {
+                db.append(&key(i), b"base");
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            if below != "segment" {
+                db.flush().unwrap();
+                db.settle().unwrap();
+            }
+            let w = db.writer().unwrap();
+            for i in 0..KEYS {
+                for j in 0..live {
+                    assert!(w.append(&key(i), &[b'l', j]).unwrap(), "{what}: room");
+                }
+            }
+            db.commit().unwrap();
+            let v = |s: &[u8]| s.to_vec();
+            let mut first = vec![v(b"base")];
+            first.extend((0..live).map(|j| vec![b'l', j]));
+            let states = [
+                first,
+                vec![v(b"p")],
+                vec![v(b"p"), v(b"x")],
+                vec![],
+                vec![v(b"y")],
+            ];
+            // The key all are at, how many have come to it, and the writes
+            // of it begun and made.
+            let (at, come) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let (began, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let over = AtomicBool::new(false);
+            let readers: Vec<_> = (0..2).map(|_| db.reader().unwrap()).collect();
+            let wrong = Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                let (at, come, began, made) = (&at, &come, &began, &made);
+                let (states, wrong, over, key) = (&states, &wrong, &over, &key);
+                for r in readers {
+                    s.spawn(move || {
+                        for i in 0..KEYS {
+                            let k = key(i);
+                            while at.load(SeqCst) < i {
+                                std::thread::yield_now();
+                            }
+                            come.fetch_add(1, SeqCst);
+                            loop {
+                                let from = made.load(SeqCst);
+                                let got = read(&r, &k);
+                                let to = began.load(SeqCst);
+                                for a in got {
+                                    let had = states[from..=to].iter().any(|s| match &a {
+                                        Answer::Values(v) => v == s,
+                                        Answer::Count(n) => *n == s.len() as u64,
+                                    });
+                                    if !had {
+                                        wrong.lock().unwrap().push((name, i, from, to, a));
+                                    }
+                                }
+                                if from == states.len() - 1 {
+                                    break;
+                                }
+                            }
+                            come.fetch_add(1, SeqCst);
+                        }
+                    });
+                }
+                s.spawn(move || {
+                    let _over = OnDrop(|| over.store(true, SeqCst));
+                    let writes: [fn(&supdb::Reader, &[u8]) -> supdb::Result<bool>; 4] = [
+                        |w, k| w.put(k, b"p"),
+                        |w, k| w.append(k, b"x"),
+                        |w, k| w.delete(k),
+                        |w, k| w.append(k, b"y"),
+                    ];
+                    for i in 0..KEYS {
+                        while come.load(SeqCst) < 4 * i + 2 {
+                            std::thread::yield_now();
+                        }
+                        for (n, write) in writes.iter().enumerate() {
+                            began.store(n + 1, SeqCst);
+                            // A table frozen or full takes none until the
+                            // writer's commit.
+                            while !write(&w, &key(i)).unwrap() {
+                                std::thread::yield_now();
+                            }
+                            made.store(n + 1, SeqCst);
+                        }
+                        while come.load(SeqCst) < 4 * i + 4 {
+                            std::thread::yield_now();
+                        }
+                        began.store(0, SeqCst);
+                        made.store(0, SeqCst);
+                        at.store(i + 1, SeqCst);
+                    }
+                });
+                while !over.load(SeqCst) {
+                    if landing {
+                        db.flush().unwrap();
+                    }
+                    db.commit().unwrap();
+                    // And the reads of the writer's transaction.
+                    let i = at.load(SeqCst);
+                    if i == KEYS {
+                        continue;
+                    }
+                    let (k, from) = (key(i), made.load(SeqCst));
+                    let t = db.begin();
+                    let mut got = Vec::new();
+                    t.read_all(&k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+                    let n = t.count(&k).unwrap();
+                    drop(t);
+                    let to = began.load(SeqCst);
+                    // The key's writes stand while a reader is at it.
+                    if come.load(SeqCst) < 4 * i + 4
+                        && !(states[from..=to].contains(&got)
+                            && states[from..=to].iter().any(|s| s.len() as u64 == n))
+                    {
+                        let a = Answer::Values(got);
+                        wrong
+                            .lock()
+                            .unwrap()
+                            .push(("a transaction", i, from, to, a));
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let wrong = wrong.into_inner().unwrap();
+            assert!(
+                wrong.is_empty(),
+                "{what}: {} answers of no state the key had, the first by, at key, writes made \
+                 and begun {:?}",
+                wrong.len(),
+                wrong[0]
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// A read-modify-write whose key lies in a sealed segment and the live
 /// table is made over all it hands its closure: an append of the very value
 /// that is the key's newest, between its read and its put, leaves the newest
