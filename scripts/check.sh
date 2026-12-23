@@ -691,6 +691,8 @@ for g in $groups; do
       say "wasm"
       # Builds the module and the floor under -D warnings and prints their
       # sizes; the check is that the module still links, and builds clean.
+      # Its red input first: a build that leaves no artifact fails it.
+      sh web/build-red.sh || exit 1
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
       # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one

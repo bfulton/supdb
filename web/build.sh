@@ -21,13 +21,19 @@ echo "# building the reader for wasm32-unknown-unknown"
 # This repository was once built as a submodule of another workspace, where
 # the target directory was a level up, and a hard-coded path built fine and
 # then failed to find its own artifact.
-target=$(cargo metadata --format-version 1 --no-deps \
-  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+# The floor is a workspace of its own and is asked the same way: its
+# directory is its own unless `CARGO_TARGET_DIR` names one for both.
+target_of() {
+  cargo metadata --format-version 1 --no-deps "$@" \
+    | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'
+}
+target=$(target_of)
+floor_target=$(target_of --manifest-path web/floor/Cargo.toml)
 # An empty parse is not a missing directory, it is this script no longer
 # knowing where it is looking -- and it would surface later as a confusing
 # "no such file" for the module itself, blaming the build for a failure in
 # the question that preceded it.
-if [ -z "$target" ]; then
+if [ -z "$target" ] || [ -z "$floor_target" ]; then
   echo "could not read target_directory out of \`cargo metadata\`; its output" >&2
   echo "format may have changed. Not guessing where the module will be." >&2
   exit 2
@@ -55,7 +61,16 @@ wasm="$target/wasm32-unknown-unknown/release/supdb.wasm"
 
 echo "# building the floor"
 cargo build --release --target wasm32-unknown-unknown --manifest-path web/floor/Cargo.toml
-floor=web/floor/target/wasm32-unknown-unknown/release/supdb_wasm_floor.wasm
+floor="$floor_target/wasm32-unknown-unknown/release/supdb_wasm_floor.wasm"
+
+# A build that answered well and left no artifact where cargo said fails
+# here: a size of nothing, printed from inside an `echo`, exits 0.
+for built in "$wasm" "$floor"; do
+  [ -s "$built" ] || {
+    echo "the build left no module at $built" >&2
+    exit 1
+  }
+done
 
 # gzip -9, because that is what a CDN serves and the budget is about what the
 # user waits for rather than what is on disk.
