@@ -4,7 +4,7 @@ A supdb reader that runs in a browser, over an immutable segment fetched
 from object storage. It reads and never writes.
 
 ```sh
-web/build.sh           # build the module and the floor, print their sizes
+sh web/build.sh        # build the module and the floor, print their sizes
 ```
 
 | path | what |
@@ -21,7 +21,99 @@ web/build.sh           # build the module and the floor, print their sizes
 | `hostile.test.mjs` | holds every open to the damaged segments `tests/hostile.rs` builds: refused, read as written, or an error thrown, never a trap; runs under Node |
 | `cache.time.mjs` | times a plan's fill and a reloaded session's first reads, and counts their flushes; runs under Node |
 | `build.sh` | builds the module and the floor, and prints their sizes |
+| `build-red.sh` | holds `build.sh` to failing where a build left no module |
 | `floor/` | an empty cdylib with the same std surface: the size control |
+
+## From a store to a page
+
+The reader opens one segment, and a store is several files. Publish a store,
+or a range of it, as a segment written from a cursor, whose every record is
+of one state of the store:
+
+```rust,no_run
+use supdb::{Db, SegmentOptions, SegmentWriter};
+
+fn publish(db: &Db, path: &std::path::Path) -> supdb::Result<()> {
+    let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
+    w.set_inline_max(256); // short values lie in the index and cost no fetch
+    let mut last: Option<Vec<u8>> = None;
+    let mut records = db.cursor(b"", usize::MAX);
+    while let Some((key, value)) = records.next_value()? {
+        if last.as_deref() != Some(key) {
+            if last.is_some() {
+                w.end()?;
+            }
+            w.begin(key)?;
+            last = Some(key.to_vec());
+        }
+        w.value(value);
+    }
+    if last.is_some() {
+        w.end()?;
+    }
+    w.finish(1)
+}
+```
+
+Serve the file and `web/supdb.wasm`. In a module of the page's, or of a
+worker, an object small enough to hold in memory is then:
+
+```js
+import { openMemory } from "./supdb.mjs";
+
+const bytes = async (url) => {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url} answered ${res.status}`);
+  return res.arrayBuffer();
+};
+const reader = await openMemory(await bytes("supdb.wasm"), await bytes("day.sup"));
+reader.count("term");                   // how many values
+reader.lookup("term");                  // the values, each a Uint8Array
+reader.scanCounts("te", 100);           // up to 100 keys from "te" on, with counts
+reader.close();
+```
+
+## The calls
+
+A key is a string, taken as UTF-8, or a `Uint8Array`.
+
+| open | the object is |
+|---|---|
+| `openMemory(wasm, bytes)` | held in memory |
+| `openSyncHandle(wasm, handle)` | a file in OPFS, as `fetchIntoOpfs(url, name)` downloads one; in a worker |
+| `openCached(wasm, cache)` | read by range through a `CachedBytes`; in a worker |
+| `openSparse(wasm, cache, { probe, directory })` | the same, its key index by range too |
+
+`wasm` is the module's bytes, or the `Response` that carries them.
+
+| `SupdbReader`, of the first three | answers |
+|---|---|
+| `lookup(key)` | the key's values in append order, each a `Uint8Array`; `[]` for a key not there |
+| `readConcat(key)` | `{ count, bytes }`, the values back to back |
+| `count(key)` | the number of values |
+| `countFixed(key, width)` | the same where every value is `width` bytes, else `null` |
+| `storedBytes(key)` | the bytes the key's values take in the segment |
+| `scanCounts(from, limit)` | `[{ key, keyBytes, count }]` in key order, `limit` of them or `Infinity` |
+| `scanCountsFixed(from, limit, width)` | the same by `countFixed` |
+| `ensure(keys)` | a promise: once it resolves, reads of these keys fetch nothing |
+| `planRanges(keys)` | `[[offset, length]]`, what `ensure` fetches |
+
+| `SparseReader`, of `openSparse` | answers |
+|---|---|
+| `ensureDict(lo, hi)` | a promise: the keys from `lo` up to `hi`, `null` for no end, can be walked |
+| `dictCounts(lo, hi)` | `[{ key, keyBytes, count }]` of them |
+| `ensureDictValues(lo, hi)` | a promise: their values can be read |
+| `dictReadConcat(key)` | `{ count, bytes }` for a key in an ensured range |
+
+Both have `keys`, `indexBytes`, `generation` and `close()`.
+
+A failure throws an `Error`. One of the module's has a `kind`, the library's
+(`supdb::ErrorKind`): `Damaged` for bytes that fail a check, `Refused` for a
+wrong call, `Io` for a read the source refused. The rest tell themselves
+apart by `name`: `SupdbCacheMiss` is a read `ensure` did not cover,
+`SupdbCacheBudget` a plan larger than the cache, `SupdbCacheStale` an object
+replaced under it, and `SupdbEncrypted` an encrypted object that does not
+open or check.
 
 ## The one decision everything else follows from
 
@@ -107,6 +199,8 @@ A segment read over ranged HTTP, from a Web Worker:
 import { openCached } from "./supdb.mjs";
 import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
 
+const wasm = await (await fetch("supdb.wasm")).arrayBuffer();
+const url = "https://bucket.example/day.sup";
 const cache = await CachedBytes.open({
   name: "day",                          // sparse pages persist in OPFS under this name
   fetcher: httpRangeFetcher(url),

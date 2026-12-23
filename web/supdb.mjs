@@ -235,9 +235,8 @@ export class SupdbReader {
 
   /// How many values, without decoding any of them.
   ///
-  /// O(values) but not O(bytes): it walks the length prefixes and skips the
-  /// payload, and -- the part that matters here -- nothing crosses the wasm
-  /// boundary per value. See `countFixed` for the O(extents) form.
+  /// O(extents): each says how many values its run holds, so no block is
+  /// touched and nothing crosses the wasm boundary per value.
   count(key) {
     const v = this.mod.withKey(key, (p, l) =>
       this.check(this.exports.supdb_count(this.handle, p, l), 0xffffffffffffffffn),
@@ -245,8 +244,8 @@ export class SupdbReader {
     return Number(v);
   }
 
-  /// The fast form of `count`: the count for a fixed-width posting list, derived
-  /// from the extent list with no block touched at all.
+  /// `count` where every value is `width` bytes, which it checks against the
+  /// extents with no block touched.
   ///
   /// `null` when the key's values are not all `width` bytes, in which case
   /// fall back to `count`. A posting list of four-byte ordinals is the case
@@ -278,8 +277,7 @@ export class SupdbReader {
   /// The dictionary in key order from `from`, with each key's count.
   /// What a "top paths" or "countries" panel is made of.
   ///
-  /// This form costs a walk over every posting in the range, which for a day
-  /// index is the whole file. Prefer `scanCountsFixed` for a posting list.
+  /// A sum over each key's extents, as `count` is, with no block touched.
   /// `limit` is a number of keys, `Infinity` for all of them.
   scanCounts(from, limit) {
     limit = limitU32(limit);
