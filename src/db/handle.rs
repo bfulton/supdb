@@ -1389,7 +1389,7 @@ impl StoreLock {
     ///
     /// A lock is the lock of the file its name names once it is held: a
     /// refused creation unlinks the `LOCK` it made while it holds it
-    /// (`give_back`), and a taker that opened the file before the unlink
+    /// (`unlink`), and a taker that opened the file before the unlink
     /// and took its `flock` after holds a file no name reaches, beside a
     /// third taker's new `LOCK` -- two opens of one store at once. So the
     /// file held is held to the name's, and taken again where it is not.
@@ -1437,10 +1437,10 @@ impl StoreLock {
         })
     }
 
-    /// The `LOCK` a refused creation made, unlinked while it is still held
-    /// and then given up: a taker waiting to lock the unlinked file finds
-    /// it is no longer the name's and takes the name's (`take`).
-    pub(super) fn give_back(self, dir: &Path) -> Result<()> {
+    /// The `LOCK` a refused creation made, unlinked while it is still held:
+    /// a taker waiting to lock the unlinked file finds it is no longer the
+    /// name's and takes the name's (`take`).
+    pub(super) fn unlink(&self, dir: &Path) -> Result<()> {
         vault::remove_file(dir.join(StoreLock::NAME))
     }
 
@@ -1486,7 +1486,7 @@ mod store_lock_tests {
     }
 
     /// A taker that opened `LOCK` before a refused creation unlinked it
-    /// (`give_back`) and took its `flock` after holds a file no name
+    /// (`unlink`) and took its `flock` after holds a file no name
     /// reaches: it takes the name's file instead, and a third taker is
     /// refused, as one open of a store refuses another.
     #[test]
@@ -1521,7 +1521,8 @@ mod store_lock_tests {
         at_seam.recv().unwrap();
         // A: the lock of a creation that is refused, given back.
         let a = StoreLock::take(&dir).unwrap();
-        a.give_back(&dir).unwrap();
+        a.unlink(&dir).unwrap();
+        drop(a);
         assert!(
             !dir.join(StoreLock::NAME).exists(),
             "the premise: the name unlinked"

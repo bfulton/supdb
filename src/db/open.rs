@@ -216,11 +216,26 @@ impl Db {
         let starts_random = opts.read_advice.starts_random();
         // Whether the creation makes the directory itself, which a refusal
         // then takes back (`put_back`).
-        let made_dir = !vault::exists(dir);
-        // The door (tests/data/door.txt): the store's real directory, which holds the marker before
-        // any vault exists.
-        #[allow(clippy::disallowed_methods)]
-        std::fs::create_dir_all(dir)?;
+        let made_dir = std::cell::Cell::new(false);
+        let make_dir = || -> Result<()> {
+            made_dir.set(!vault::exists(dir));
+            // The door (tests/data/door.txt): the store's real directory, which holds the marker
+            // before any vault exists.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::create_dir_all(dir)
+        };
+        make_dir()?;
+        // A step up to the store's lock, taken again from the directory's
+        // making where another creation's put back removed the directory
+        // under it: once the `LOCK` is made nobody else removes it.
+        let standing = |step: &dyn Fn() -> Result<StoreLock>| loop {
+            match step() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !vault::exists(dir) => {
+                    make_dir()?
+                }
+                r => return r,
+            }
+        };
         // A store is created in a directory that is absent, empty, or holds
         // exactly what a creation a crash ended before its first slot
         // landed left (`dir_verdict`). Anything else -- a store of any form,
@@ -233,7 +248,10 @@ impl Db {
         // the policy is set on the directory while it is empty, which a
         // `LOCK` beside it would refuse (`ENOTEMPTY`), so the lock follows
         // the policy there and its go-ahead is read under the lock after.
-        let names = vault::names(dir)?;
+        let names = match vault::names(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            r => r?,
+        };
         let first = dir_verdict(&names);
         if matches!(first, DirVerdict::Store | DirVerdict::Other) {
             return Err(crate::Error::from(create_refused(dir, &names, &first)));
@@ -278,30 +296,32 @@ impl Db {
             // files in a directory only the vault's door finds (`vault`).
             match std::mem::take(&mut opts.encryption) {
                 Encryption::None => {
-                    lock = Some(go_ahead(dir)?);
+                    lock = Some(standing(&|| go_ahead(dir))?);
                     vault::refuse_marked(dir)?;
                 }
                 Encryption::Kernel(key) => {
                     // An unfinished creation is swept under the lock first;
                     // an empty directory has its policy set while it is
-                    // empty.
+                    // empty, and the lock is taken once its policy is set:
+                    // a directory made again has it set again.
                     if first == DirVerdict::Unfinished {
-                        lock = Some(go_ahead(dir)?);
+                        lock = Some(standing(&|| go_ahead(dir))?);
+                        vault::refuse_marked(dir)?;
+                        dirkey::protect(dir, &key)?;
+                    } else {
+                        lock = Some(standing(&|| {
+                            vault::refuse_marked(dir)?;
+                            dirkey::protect(dir, &key)?;
+                            go_ahead(dir)
+                        })?);
                     }
-                    vault::refuse_marked(dir)?;
-                    dirkey::protect(dir, &key)?;
                 }
                 #[cfg(feature = "cipher")]
                 Encryption::Cipher(cipher) => {
-                    lock = Some(go_ahead(dir)?);
+                    lock = Some(standing(&|| go_ahead(dir))?);
                     cipher_controller(&mut opts);
                     held = Some(vault::Vault::create(dir, &cipher)?);
                 }
-            }
-            // Under the kernel's key the lock once its policy is set, and
-            // the go-ahead under it; taken already everywhere else (above).
-            if lock.is_none() {
-                lock = Some(go_ahead(dir)?);
             }
             // The creation's temp name, behind a barrier before anything
             // else of the store is made: every state a crash leaves before
@@ -316,7 +336,7 @@ impl Db {
             vault::sync_dir(at)
         })();
         let found = Found {
-            dir: !made_dir,
+            dir: !made_dir.get(),
             lock: names.iter().any(|n| n == StoreLock::NAME),
         };
         if let Err(e) = made {
