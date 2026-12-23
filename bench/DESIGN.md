@@ -455,9 +455,16 @@ no gate judges them, and they are in no count of cells.
 | workload | shape |
 |---|---|
 | `mix100s-A`, `mix100s-E` | the suite's mixes, a hundred writes a commit |
-| `updates-uniform` | uniform updates of the loaded store, the suite's batch a commit |
+| `updates-uniform` | uniform updates of the loaded store, a hundred a commit |
 | `ycsb1-A` | mix A with a commit a write |
 | `moves` | a store whose best layout changes under it |
+
+`mix100s-E` inserts what the suite's count of operations inserts, a twentieth
+of a sixth of the loaded keys, and from there on each insert writes one of
+those keys again. So no arm's store grows past that count, and a fast arm
+spends more of its run on updates of those few keys than a slow one, which may
+not come to them. The second a run's inserts ended in is in the row
+(`Line::inserts_ended`) and the table, and is a mark in the figure.
 
 A second is its operations, its slowest call, and the p99 of its reads and of
 its commits. A call that spans seconds is counted in the second it ended in,
@@ -523,7 +530,9 @@ and the figure says how many a line stands on. The limited sitting is at a quart
 records. FASTER is in none at ten million keys: with no index at all, its two
 overflow pages and its smallest log take more than the limit. An arm
 that cannot run a workload is named in the row and has an empty panel in the
-figure, each with why.
+figure, each with why. That is FASTER's alone: where a workload scans, where
+the values are not of a hundred bytes, where the limit has no room for it, and
+where the build is without it (`long::cannot`).
 
 `moves` prices the choice of layout. One store grows past the limit, turns
 from point reads to scans and back, and shrinks by deletes, in phases kept to

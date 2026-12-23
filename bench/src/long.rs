@@ -184,11 +184,11 @@ struct Spec {
     out: PathBuf,
 }
 
-/// Why `arm` cannot run `workload` over a store of `size` under `limit`,
+/// Why `arm` cannot run `workload` over a store of `row`'s under `limit`,
 /// where it cannot: named in the row, since a line that is missing with no
 /// word reads as a line nobody took.
-pub fn cannot(arm: &str, workload: &str, size: u64, limit: Option<u64>) -> Option<String> {
-    if arm != "faster" {
+pub fn cannot(arm: &str, workload: &str, row: &LongRow, limit: Option<u64>) -> Option<String> {
+    if !arm.starts_with("faster") {
         return None;
     }
     match workload {
@@ -196,15 +196,25 @@ pub fn cannot(arm: &str, workload: &str, size: u64, limit: Option<u64>) -> Optio
         moves::MOVES => return Some("FASTER has no ordered scan, which a phase is".into()),
         _ => {}
     }
-    let why = engines::faster_sizes(size, limit).err()?;
-    let least = engines::faster_least(size);
-    Some(format!(
-        "{why}: its index at a bucket to two keys is {} MiB, and with none at all its two \
-         overflow pages and its smallest log take {} MiB, and the limit is {}",
-        least.0 >> 20,
-        least.1 >> 20,
-        limit.unwrap_or(0) >> 20
-    ))
+    let key = row.keys.key_len();
+    if !engines::takes_record(arm, key, row.value_size) {
+        return Some(engines::why_not(key, row.value_size));
+    }
+    if let Some(why) = engines::no_room(arm, &[row.size], limit) {
+        let least = engines::faster_least(arm, row.size);
+        let cache = match arm {
+            engines::FASTER_CACHED => " and read cache",
+            _ => "",
+        };
+        return Some(format!(
+            "{why}: its index at a bucket to two keys is {} MiB, and with none at all its two \
+             overflow pages and its smallest log{cache} take {} MiB, and the limit is {}",
+            least.0 >> 20,
+            least.1 >> 20,
+            limit.unwrap_or(0) >> 20
+        ));
+    }
+    engines::not_built(arm).map(String::from)
 }
 
 /// Runs `arms` over `workloads` until `row` has `runs` of each, each a
@@ -240,7 +250,7 @@ pub fn sitting(
                         continue;
                     }
                     let limit = bound.map(Bound::limit);
-                    if let Some(why) = cannot(arm, workload, row.size, limit) {
+                    if let Some(why) = cannot(arm, workload, row, limit) {
                         let out = (arm.clone(), workload.clone(), why);
                         if !row.left_out.contains(&out) {
                             eprintln!("bench long: {arm} runs no {workload}: {}", out.2);
@@ -270,7 +280,8 @@ pub fn sitting(
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&root);
-    made
+    // What was left out after the last run, and a sitting's idle count.
+    made.and(write(row, path))
 }
 
 /// The seconds a sitting counts its device idle.
@@ -479,7 +490,7 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, spec.secs, spec.every);
         let mut s = ycsb::Store::over(&mut timed, arm, size, &payload);
         let ran = s.run(mix, 0, spec.secs, spec.secs)?;
-        done.line = timed.finish();
+        done.line = lasted(timed, ran.secs, spec.secs);
         ran.ops
     } else {
         if spec.workload == moves::MOVES {
@@ -496,18 +507,31 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         };
         begins()?;
         let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, whole, spec.every);
-        let made = if spec.workload == moves::MOVES {
-            moves::run(&mut timed, size, &km, spec.secs, &payload)?
+        if spec.workload == moves::MOVES {
+            let made = moves::run(&mut timed, size, &km, spec.secs, &payload)?;
+            done.line = timed.finish();
+            made
         } else {
-            mix(&mut timed, spec, &km, &payload)?
-        };
-        done.line = timed.finish();
-        made
+            let (made, secs) = mix(&mut timed, spec, &km, &payload)?;
+            done.line = lasted(timed, secs, spec.secs);
+            made
+        }
     };
     end(e, &spec.dir, &written, &mut done.end)?;
     did_its_work(&done, made, spec)?;
     read_back(e, &done.workload, size, &km, spec.plan.value_size)?;
     Ok(done)
+}
+
+/// The line of a pass whose loop lasted `ran` by its own clock, for `secs`
+/// seconds asked. The loop's clock starts before its first call, which the
+/// line's starts at, by the draws of a commit: a loop that lasted its seconds
+/// has its line closed no sooner than the line has too.
+fn lasted(mut timed: Timed, ran: f64, secs: f64) -> Line {
+    while ran >= secs && timed.elapsed() < secs {
+        std::hint::spin_loop();
+    }
+    timed.finish()
 }
 
 /// The suite's ordered load, its sync and what that left in flight.
@@ -525,8 +549,14 @@ pub(crate) fn load(
 
 /// One of the mixes, by the suite's loop, for the run's seconds: past the
 /// count the suite would make, an insert writes an inserted key again, so
-/// the store grows alike whatever the arm's rate.
-fn mix(e: &mut dyn Engine, spec: &Spec, km: &KeyMap, payload: &Payload) -> Result<u64, String> {
+/// the store grows alike whatever the arm's rate. Its operations, and its
+/// seconds by the loop's clock.
+fn mix(
+    e: &mut dyn Engine,
+    spec: &Spec,
+    km: &KeyMap,
+    payload: &Payload,
+) -> Result<(u64, f64), String> {
     let (letter, w);
     match spec.workload.as_str() {
         MIX_A => (letter, w) = ('A', None),
@@ -557,7 +587,7 @@ fn mix(e: &mut dyn Engine, spec: &Spec, km: &KeyMap, payload: &Payload) -> Resul
     )?;
     // Its end is this pass's length, not a cell cut short.
     cut::take();
-    Ok(got.0)
+    Ok(got)
 }
 
 /// The engine left to finish, and what the device wrote for it.
@@ -966,10 +996,116 @@ pub(crate) mod tests {
         let km = spec.plan.keymap(spec.size);
         let payload = Payload::new(spec.plan.value_size, spec.plan.compress, 0xE1);
         let t = Instant::now();
-        let made = mix(&mut Slow, &spec, &km, &payload).unwrap();
+        let (made, _) = mix(&mut Slow, &spec, &km, &payload).unwrap();
         assert!(t.elapsed().as_secs_f64() >= 1.0);
         let count = run::mix_ops_of(spec.size);
         assert!(0 < made && made < count / 2, "{made} of {count}");
+    }
+
+    /// A line begun after its loop's clock lasts the pass's seconds where the
+    /// loop did, and is left short where the loop was.
+    #[test]
+    fn a_line_lasts_as_long_as_its_loop() {
+        let line = |ran: f64| {
+            let mut slow = Slow;
+            let dir = std::env::temp_dir();
+            let mut t = Timed::begin(&mut slow, &dir, 0, 1.0, 1);
+            t.write_batch(&[(b"a", b"1")]).unwrap();
+            lasted(t, ran, 1.0)
+        };
+        let whole = line(1.0);
+        assert!(whole.secs >= 1.0, "{whole:?}");
+        assert_eq!(whole.ops, [1]);
+        let short = line(0.99);
+        assert!(short.secs < 1.0 && short.ops.is_empty(), "{short:?}");
+    }
+
+    /// An engine that is a map of its keys to their values' lengths, whose
+    /// scans each take so long.
+    struct Model(
+        std::collections::BTreeMap<Vec<u8>, usize>,
+        std::time::Duration,
+    );
+
+    impl Engine for Model {
+        fn name(&self) -> &'static str {
+            "model"
+        }
+        fn features(&self) -> engines::Features {
+            unreachable!("nothing here asks")
+        }
+        fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
+            let of = |(k, v): &(&[u8], &[u8])| (k.to_vec(), v.len());
+            self.0.extend(items.iter().map(of));
+            Ok(())
+        }
+        fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            unreachable!("scans and inserts")
+        }
+        fn range(&mut self, from: &[u8], n: usize) -> engines::Res<usize> {
+            std::thread::sleep(self.1);
+            Ok(self.0.range(from.to_vec()..).take(n).map(|e| e.1).sum())
+        }
+        fn sync(&mut self) -> engines::Res<()> {
+            Ok(())
+        }
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+            Err("no threads".into())
+        }
+    }
+
+    /// Mix E's line has the second its inserts ended in where the arm came to
+    /// the end of its count, and none where it did not. In a process of its
+    /// own, as the mix above.
+    #[test]
+    fn the_second_a_mix_s_inserts_ended_in_is_in_its_line() {
+        const CHILD: &str = "SUPDB_TEST_INSERTS_END";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "long::tests::the_second_a_mix_s_inserts_ended_in_is_in_its_line";
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && said.contains("1 passed"), "{o:?}");
+            return;
+        }
+        // Its count is a thousand operations.
+        let mut spec = spec_of(&run_of("model", MIX_E, 1, &[1]), 1.0);
+        spec.size = 6_000;
+        let km = spec.plan.keymap(spec.size);
+        let payload = Payload::new(spec.plan.value_size, spec.plan.compress, 0xE1);
+        let line = |scan_us| {
+            let mut kb = [0u8; 16];
+            let mut key = |i| {
+                km.key_into(i, &mut kb);
+                (kb.to_vec(), spec.plan.value_size)
+            };
+            let there = (0..spec.size).map(&mut key).collect();
+            let mut e = Model(there, std::time::Duration::from_micros(scan_us));
+            let dir = std::env::temp_dir();
+            let mut t = Timed::begin(&mut e, &dir, 0, spec.secs, 1);
+            let (made, _) = mix(&mut t, &spec, &km, &payload).unwrap();
+            let line = t.finish();
+            assert_eq!(line.asked.ops(), made);
+            (made, line, e.0.len() as u64 - spec.size)
+        };
+        let count = run::mix_ops_of(spec.size);
+        let (made, fast, inserted) = line(0);
+        assert!(
+            made > 2 * count && inserted < count / 10,
+            "{made} {inserted}"
+        );
+        assert!(fast.asked.puts > inserted, "{fast:?}");
+        let at = fast.inserts_ended.expect("its count is made");
+        assert!(0.0 < at && at < fast.secs / 2.0, "{at} of {}", fast.secs);
+        let (made, slow, _) = line(5_000);
+        assert!(0 < made && made < count, "{made}");
+        assert_eq!(slow.inserts_ended, None);
     }
 
     /// Each workload is held to its kinds' shares and to the size of its
@@ -1009,22 +1145,64 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every arm of FASTER's is asked what keeps it from a workload: its
+    /// scans, the records it takes, the room its limit leaves, and whether
+    /// this build has it.
     #[test]
     fn an_arm_that_cannot_run_a_workload_is_named_with_why() {
-        assert_eq!(cannot("supdb", MIX_E, 1_000, Some(1 << 28)), None);
-        assert_eq!(cannot("faster", MIX_A, 10_000_000, None), None);
-        assert!(cannot("faster", MIX_E, 1_000, None)
-            .unwrap()
-            .contains("scan"));
+        let of = |size, value_size| LongRow {
+            size,
+            value_size,
+            ..row_of(Vec::new())
+        };
+        let (small, ten) = (of(1_000, 100), of(10_000_000, 100));
+        assert_eq!(cannot("supdb", MIX_E, &small, Some(1 << 28)), None);
+        assert_eq!(cannot("supdb", MIX_A, &of(1_000, 1024), None), None);
         // A quarter of the store's records is under FASTER's index of it.
-        let quarter = 10_000_000 * 116 / 4;
-        let why = cannot("faster", MIX_A, 10_000_000, Some(quarter)).unwrap();
-        for said in [
-            "beside its index",
-            "is 256 MiB",
-            "take 320 MiB, and the limit is 276",
+        let quarter = Some(10_000_000 * 116 / 4);
+        let mib = |n: u64| Some(n << 20);
+        let cases = [
+            (MIX_E, &small, None, "scan", "scan"),
+            (moves::MOVES, &small, None, "scan", "scan"),
+            (
+                YCSB_A,
+                &of(1_000, 1024),
+                None,
+                "100-byte values",
+                "100-byte values",
+            ),
+            (MIX_A, &ten, quarter, "beside its index", "beside its index"),
+            (MIX_A, &ten, quarter, "is 256 MiB", "is 256 MiB"),
+            (
+                MIX_A,
+                &ten,
+                quarter,
+                "smallest log take 320 MiB",
+                "read cache take 512 MiB",
+            ),
+            (MIX_A, &ten, quarter, "the limit is 276", "the limit is 276"),
+        ];
+        for (workload, row, limit, faster, cached) in cases {
+            for (arm, said) in [("faster", faster), ("faster-readcache", cached)] {
+                let why = cannot(arm, workload, row, limit);
+                let why = why.unwrap_or_else(|| panic!("{arm} {workload}: {said}"));
+                assert!(why.contains(said), "{arm} {workload}: {why}");
+            }
+        }
+        // The arm with a read cache wants the room of two logs.
+        let why = cannot("faster-readcache", MIX_A, &ten, mib(768)).expect("no room");
+        assert!(why.contains("none for a read cache"), "{why}");
+        // Where nothing else keeps them from it the build does, or nothing.
+        for (arm, limit) in [
+            ("faster", None),
+            ("faster", mib(768)),
+            ("faster-readcache", None),
+            ("faster-readcache", mib(1280)),
         ] {
-            assert!(why.contains(said), "{why}");
+            let why = cannot(arm, MIX_A, &ten, limit);
+            let built = engines::ARMS.contains(&"faster");
+            assert_eq!(why.is_none(), built, "{arm} {limit:?}: {why:?}");
+            assert!(why.is_none_or(|w| w.contains("Linux x86-64 alone")));
         }
     }
 

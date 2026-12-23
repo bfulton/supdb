@@ -116,6 +116,11 @@ pub struct Line {
     pub standing: BTreeMap<String, Vec<u64>>,
     /// Everything the engine was asked, in the last part of a second too.
     pub asked: Asked,
+    /// The second the last commit that inserted returned in, where the pass
+    /// went on to write keys that were there: a mix past the count of its
+    /// inserts (`run::one_mix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inserts_ended: Option<f64>,
     /// The phases, in order, where the pass has some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<Phase>,
@@ -176,6 +181,8 @@ pub struct Timed<'a> {
     slowest: u64,
     reads: Hist,
     commits: Hist,
+    /// When the last commit that inserted returned.
+    inserted: Option<f64>,
     /// The records the phase is to write, over how many seconds.
     pace: Option<(u64, f64)>,
     /// Why the pass was stopped, where it was.
@@ -186,6 +193,7 @@ pub struct Timed<'a> {
 enum Call {
     Get,
     Scan,
+    Insert,
     Put,
     Delete,
 }
@@ -215,6 +223,7 @@ impl<'a> Timed<'a> {
             slowest: 0,
             reads: Hist::new(),
             commits: Hist::new(),
+            inserted: None,
             pace: None,
             stopped: None,
         };
@@ -314,10 +323,10 @@ impl<'a> Timed<'a> {
         match call {
             Call::Get => asked.gets += ops,
             Call::Scan => asked.scans += ops,
-            Call::Put => asked.puts += ops,
+            Call::Insert | Call::Put => asked.puts += ops,
             Call::Delete => asked.deletes += ops,
         }
-        asked.commits += u64::from(matches!(call, Call::Put | Call::Delete));
+        asked.commits += u64::from(!matches!(call, Call::Get | Call::Scan));
     }
 
     /// Holds a commit of `ops` records, handed over at `at`, to the phase's
@@ -362,6 +371,14 @@ impl<'a> Timed<'a> {
             self.close(at);
         }
         self.count(call, ops);
+        match call {
+            Call::Insert => {
+                self.inserted = Some((t1 - start).as_secs_f64());
+                self.line.inserts_ended = None;
+            }
+            Call::Put => self.line.inserts_ended = self.inserted,
+            _ => {}
+        }
         self.slowest = self.slowest.max(ns);
         if read {
             self.reads.record(ns);
@@ -395,7 +412,7 @@ impl Engine for Timed<'_> {
         self.e.features()
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
-        self.timed(Call::Put, items.len() as u64, |e| e.write_batch(items))
+        self.timed(Call::Insert, items.len() as u64, |e| e.write_batch(items))
     }
     fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
         self.timed(Call::Put, items.len() as u64, |e| e.update_batch(items))
@@ -540,6 +557,33 @@ mod tests {
         assert_eq!((line.asked.ops(), line.asked.written()), (11, 1));
         // The nines were not timed, and the twos were.
         assert!((2e4..8e4).contains(&line.slowest_us[0]), "{line:?}");
+    }
+
+    /// The inserts end at the return of the last commit of them, and only
+    /// where an update follows it.
+    #[test]
+    fn the_inserts_end_where_updates_follow_them() {
+        let batch: [(&[u8], &[u8]); 1] = [(b"a", b"1")];
+        let of = |calls: &str| {
+            let mut slow = Slow(0);
+            let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 1);
+            for call in calls.chars() {
+                match call {
+                    'i' => t.write_batch(&batch).unwrap(),
+                    'u' => t.update_batch(&batch).unwrap(),
+                    _ => assert_eq!(t.get(&[10]), Ok(1)),
+                }
+            }
+            t.finish().inserts_ended
+        };
+        for none in ["", "g", "i", "u", "ug", "ui", "iui"] {
+            assert_eq!(of(none), None, "{none}");
+        }
+        // A get is a tenth of a second.
+        for (calls, after) in [("iggu", 0.0), ("giggu", 0.1), ("giguigu", 0.2)] {
+            let at = of(calls).unwrap_or_else(|| panic!("{calls}"));
+            assert!((after..after + 0.09).contains(&at), "{calls}: {at}");
+        }
     }
 
     /// A phase is what was asked between its start and the next one's, over
