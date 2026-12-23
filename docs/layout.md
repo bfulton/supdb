@@ -106,7 +106,7 @@ The last sequence has literals only and no offset. The container always gives th
 
 | Name | Grammar | What it is | Format 5 |
 |---|---|---|---|
-| `LOCK` | literal | The store's lock, held by `flock`. 0 bytes; never read. | directory |
+| `LOCK` | literal | The store's lock, held by `flock`, as the directory itself is where its filesystem allows it. 0 bytes; never read. | directory |
 | `manifest` | literal | Manifest slot 0 (section 3). | directory |
 | `manifest.alt` | literal | Manifest slot 1. | directory |
 | `manifest.tmp` | literal | A creation's first slot before its rename. | directory |

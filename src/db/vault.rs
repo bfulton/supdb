@@ -6458,6 +6458,22 @@ pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
     .map(File::os)
 }
 
+/// An exclusive `flock` on the store's directory `dir`, or none where its
+/// filesystem locks no directory: the store's `LOCK` then excludes alone.
+/// Another's lock on it is the refusal.
+pub(crate) fn lock_dir(dir: &Path) -> std::result::Result<Option<File>, std::fs::TryLockError> {
+    door("opens a directory");
+    // A directory this process may write and not read is one it cannot open.
+    let Ok(d) = OsFile::open(dir) else {
+        return Ok(None);
+    };
+    match d.try_lock() {
+        Ok(()) => Ok(Some(File::os(d))),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::fs::TryLockError::WouldBlock),
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    }
+}
+
 /// A file opened to be written in place, made if it is not there and cut
 /// nowhere if it is: a manifest slot.
 pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {

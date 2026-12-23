@@ -1384,6 +1384,11 @@ pub struct Db {
 /// still open.
 pub(super) struct StoreLock {
     pub(super) file: vault::File,
+    /// The store's directory, under a `flock` of its own where its
+    /// filesystem has one: it excludes a second open where the name `LOCK`
+    /// was removed under the first and made again. Taken after `LOCK` and
+    /// given up before it, so whoever holds `LOCK` finds it free.
+    pub(super) dir: Option<vault::File>,
     /// The process that took the lock.
     pub(super) pid: u32,
 }
@@ -1412,6 +1417,7 @@ impl StoreLock {
                 Ok(()) if !vault::is_at(&f, &path)? => continue,
                 Ok(()) => {
                     return Ok(StoreLock {
+                        dir: vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?,
                         file: f,
                         pid: std::process::id(),
                     })
@@ -1442,6 +1448,7 @@ impl StoreLock {
     pub(super) fn stand_in(&self) -> Result<StoreLock> {
         Ok(StoreLock {
             file: self.file.try_clone()?,
+            dir: None,
             pid: 0,
         })
     }
@@ -1450,13 +1457,23 @@ impl StoreLock {
     /// and then given up: a taker waiting to lock the unlinked file finds
     /// it is no longer the name's and takes the name's (`take`).
     pub(super) fn give_back(self, dir: &Path) -> Result<()> {
+        self.release_dir();
         vault::remove_file(dir.join(StoreLock::NAME))
     }
 
     /// The lock given up with its descriptor left open, as a process's
     /// death gives it up: what `Db::crash` leaves.
     pub(super) fn release(&self) {
+        self.release_dir();
         let _ = self.file.unlock();
+    }
+}
+
+impl StoreLock {
+    fn release_dir(&self) {
+        if let Some(d) = &self.dir {
+            let _ = d.unlock();
+        }
     }
 }
 
