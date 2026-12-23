@@ -1520,3 +1520,63 @@ fn a_table_filled_in_the_file_of_the_slots_place_leaves_the_place() {
     table_ends::ARENA_TOP.with(|t| t.set(ARENA_BLOCKS));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A log file closed with no record past the slot's place in it, the next
+/// begun where it ends: a slot that covers no more retires the file and
+/// still says the place, at the closed file's very end, which the next file
+/// goes on from. The opens after hold every commit.
+#[test]
+fn a_file_closed_at_the_slots_place_leaves_the_place_said() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-place-end-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let n = 40;
+    // Nothing merged until the last life asks.
+    let still = |seal_bytes| Options {
+        seal_bytes,
+        l0_trigger: 64,
+        promote: false,
+        partition_on_flush: false,
+        ..opts()
+    };
+    let mut db = Db::create(&dir, still(1 << 20)).unwrap();
+    for c in 0..n {
+        db.put(&key(c), &val(c));
+        db.commit().unwrap();
+        // Segments for the flush below to merge.
+        if c % 8 == 7 {
+            db.seal().unwrap();
+        }
+    }
+    db.settle().unwrap();
+    let slot = |dir: &Path| manifest_read_all(dir).unwrap().0.remove(0);
+    let covered = slot(&db.dir).covered;
+    assert_eq!(
+        covered, db.wal.seq,
+        "the premise: the slot covers every record"
+    );
+    drop(db);
+    let mut db = Db::open(&dir, still(64)).unwrap();
+    db.commit().unwrap();
+    assert_eq!(db.wal_id, 1, "the premise: an empty commit began a file");
+    assert_eq!(db.wal.seq, covered, "the premise: at the same sequence");
+    db.crash();
+    let last = Options {
+        l0_trigger: 2,
+        ..opts()
+    };
+    let mut db = Db::open(&dir, last).unwrap();
+    let seq = slot(&db.dir).seq;
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let after = slot(&db.dir);
+    assert!(after.seq > seq, "the premise: a slot was written");
+    assert_eq!((after.covered, after.needs_log), (covered, 1), "of no more");
+    let p = vault::under(&db.dir).unwrap().place_for(covered).unwrap();
+    assert_eq!((p.id, p.exact), (0, true), "the closed file's very end");
+    holds(&db, n).unwrap();
+    db.crash();
+    let db = Db::open(&dir, still(64)).unwrap();
+    holds(&db, n).unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
