@@ -1449,9 +1449,12 @@ pub(super) struct Maint {
     /// Whether the store's look past that line has swapped the partitions
     /// built ahead under it (`Maint::z_cross`): once a store.
     pub(super) z_crossed: bool,
-    /// The store has asked the kernel for form files since a settle last
-    /// waited for them.
-    pub(super) z_ask_pending: bool,
+    /// The form files have been retired at a retention's end, once or more
+    /// (`Maint::z_prebuild_next`).
+    pub(super) z_retired: bool,
+    /// The form files the store has asked the kernel for since a settle last
+    /// waited for them, by name (`Maint::z_asked_note`).
+    pub(super) z_asked: std::collections::HashSet<String>,
     /// The block builds collected: their form files' and ordered indexes'
     /// bytes, and what their partitions would take in the stride form. What
     /// `Maint::z_block_no_smaller` reads.

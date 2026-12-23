@@ -236,6 +236,9 @@ pub struct ZCounts {
     /// Partitions with no form file whose raw pages the crossing asked for
     /// (`Options::zpages_cross_asks_raw`).
     pub cross_raw_asks: u64,
+    /// The bytes the crossing asked the kernel for, those raw pages and the
+    /// form files on disk: within the budget, or one partition's.
+    pub cross_ask_bytes: u64,
     /// Crossings made at the selector's buy, the land look not having
     /// found the store past its line by then:
     /// one a store at most.
@@ -470,8 +473,8 @@ pub struct ZCounts {
     pub rewarm_files: u64,
     /// The rewarms' threads ended: `rewarms` less this is one still asking.
     pub rewarm_ends: u64,
-    /// The looks that found the form files more than the page cache can
-    /// hold together, and asked for none.
+    /// The looks that left a cold form file unasked, the page cache having
+    /// no room for it beside what stands there.
     pub rewarms_unfit: u64,
     /// A settle's waits for the form files the store asked the kernel for, their looks at the files'
     /// residency, the asks they made again for files the kernel had left

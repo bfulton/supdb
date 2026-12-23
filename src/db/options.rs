@@ -987,7 +987,8 @@ pub struct Options {
     /// taken in with the store past the selector's line. A build ahead
     /// begun under the line writes its output back and drops it, so that
     /// a raw form that fits keeps its cache (`zpages_land_pct`); the
-    /// crossing asks for every such file on disk and drops its records
+    /// crossing drops the records of every such file on disk and asks
+    /// for the files the budget holds
     /// (`Maint::z_cross`), and a build in flight at the crossing is
     /// not on disk yet. Taken in after it, its file was attached with none
     /// of its pages in the cache, and under the random advice each came by

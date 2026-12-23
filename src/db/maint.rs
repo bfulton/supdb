@@ -516,7 +516,7 @@ impl Maint {
             if self.shared.zgate.load() != zselect::GATE_RAW
                 || self.zsel.phase() != zselect::Phase::Fits
                 || self.z_past_fill
-                || self.z_ask_pending
+                || !self.z_asked.is_empty()
                 || self.z_conv_waits
             {
                 return false;
@@ -1193,7 +1193,8 @@ impl Maint {
             z_land_sus: false,
             z_land_reason: std::cell::Cell::new(u8::MAX),
             z_crossed: false,
-            z_ask_pending: false,
+            z_retired: false,
+            z_asked: Default::default(),
             z_block_built: (0, 0),
             z_land_due: false,
             z_land_names: None,

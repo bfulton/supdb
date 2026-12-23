@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// The room the page cache has for what the kernel is asked to read: an ask
+/// past it pushes out what the asks before it brought in. No bound where
+/// nothing says what the budget is.
+struct AskRoom {
+    budget: Option<u64>,
+    /// What stands in the cache, and what has been asked beside it.
+    standing: u64,
+}
+
+impl AskRoom {
+    fn new(budget: Option<u64>) -> AskRoom {
+        AskRoom {
+            budget,
+            standing: 0,
+        }
+    }
+
+    /// Whether `bytes` more fit, taken where they do.
+    fn takes(&mut self, bytes: u64) -> bool {
+        let sum = self.standing.saturating_add(bytes);
+        let fits = self.budget.is_none_or(|b| sum <= b);
+        if fits {
+            self.standing = sum;
+        }
+        fits
+    }
+
+    /// `takes`, and the first ask whatever its size.
+    fn takes_one(&mut self, bytes: u64) -> bool {
+        if self.standing == 0 {
+            self.standing = bytes;
+            return true;
+        }
+        self.takes(bytes)
+    }
+}
+
 impl Maint {
     /// The partitions' ordered-index heads moved between their mappings
     /// and anonymous memory (`Options::heads_owned`). Away from the raw
@@ -1689,6 +1726,10 @@ impl Maint {
         seg.z_declined
             .store(zfile::DECLINED_HOT_RAW, AtomicOrdering::Relaxed);
         z_take_cell(&shared, &seg, true);
+        // Nor is its file one a settle waits for, or asks for again.
+        if let Some((id, end)) = Db::name_id(&seg.name).zip(Db::name_end_seq(&seg.name)) {
+            self.z_asked.remove(&zfile::zpg_name(id, end));
+        }
         zfile::ZEvents::add(&shared.z.hot_raw, 1);
     }
 
@@ -1701,9 +1742,12 @@ impl Maint {
     /// for the form files under `HOT_RAW_RESIDENT` resident whole, on a
     /// thread of its own, each mapped by its path so the thread holds
     /// nothing a landing retires; one such thread at a time. Files the page
-    /// cache cannot hold together are not asked for (`z_cache_holds`): each
+    /// cache cannot hold beside what stands in it are not asked for: each
     /// asked in pushes out one asked before it and the pages the scans were
-    /// reading, and the scans then wait behind the whole of it.
+    /// reading, and the scans then wait behind the whole of it. What stands
+    /// is what of the store's segments and forms is resident, and the pages
+    /// missing from the cold files are asked for while they fit beside it
+    /// (`AskRoom`), a file at a time.
     pub(super) fn z_rewarm_look(&mut self, now: std::time::Duration) {
         if self.z_rewarm.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(h) = self.z_rewarm.take() {
@@ -1734,30 +1778,32 @@ impl Maint {
             return;
         }
         let mut whole = (0.0f64, 0u64);
-        let paths: Vec<(PathBuf, f64, u64)> = {
+        // What stands in the cache beside the forms: the segments served
+        // raw and the ordered indexes.
+        let mut other = 0.0f64;
+        let mut cold: Vec<(String, f64, u64)> = Vec::new();
+        {
             let _op = self.op();
-            self.segs()
-                .iter()
-                .filter(|s| s.level > 0)
-                .filter_map(|s| {
-                    let z = s.z.get()?;
-                    let resident = z.pages_resident();
-                    whole.0 += resident * z.file_bytes() as f64;
-                    whole.1 += z.file_bytes();
-                    if resident >= line {
-                        return None;
-                    }
-                    let (id, end) = (Db::name_id(&s.name)?, Db::name_end_seq(&s.name)?);
-                    Some((
-                        self.dir.join(zfile::zpg_name(id, end)),
-                        resident,
-                        z.file_bytes(),
-                    ))
-                })
-                .collect()
-        };
+            for s in self.segs().iter() {
+                other += s.ord.resident_share() * s.ord.file_bytes() as f64;
+                let Some(z) = s.z.get().filter(|_| s.level > 0) else {
+                    let (hash, records) = s.foot();
+                    other += s.records_resident() * hash.saturating_add(records) as f64;
+                    continue;
+                };
+                let resident = z.pages_resident();
+                whole.0 += resident * z.file_bytes() as f64;
+                whole.1 += z.file_bytes();
+                if resident >= line {
+                    continue;
+                }
+                if let Some((id, end)) = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name)) {
+                    cold.push((zfile::zpg_name(id, end), resident, z.file_bytes()));
+                }
+            }
+        }
         if self.z_trace {
-            let shares: Vec<String> = paths
+            let shares: Vec<String> = cold
                 .iter()
                 .map(|(_, r, b)| format!("{:.2}/{}", r, b >> 20))
                 .collect();
@@ -1766,26 +1812,31 @@ impl Maint {
                 .platform_budget(zfile::Usage::Left)
                 .and_then(|b| b.slack());
             eprintln!(
-                "zrewarm t={:.1} files {} line {line} of_all {:.3}/{} life {life} room_mb {} resident {}",
+                "zrewarm t={:.1} files {} line {line} of_all {:.3}/{} other_mb {:.1} life {life} room_mb {} resident {}",
                 now.as_secs_f64(),
-                paths.len(),
+                cold.len(),
                 whole.0 / whole.1.max(1) as f64,
                 whole.1 >> 20,
+                other / 1048576.0,
                 slack.map_or("-".to_string(), |r| (r >> 20).to_string()),
                 shares.join(","),
             );
         }
-        let paths: Vec<PathBuf> = paths.into_iter().map(|(p, _, _)| p).collect();
-        if paths.is_empty() {
-            return;
-        }
-        if !self.z_cache_holds(whole.1) {
+        let files = cold.len();
+        let mut room = AskRoom::new(self.z_budget());
+        room.standing = (whole.0 + other) as u64;
+        cold.retain(|(_, resident, bytes)| room.takes(((1.0 - resident) * *bytes as f64) as u64));
+        if cold.len() < files {
             zfile::ZEvents::add(&self.shared.z.rewarms_unfit, 1);
+        }
+        if cold.is_empty() {
             return;
         }
+        let names: Vec<String> = cold.into_iter().map(|(name, _, _)| name).collect();
+        let paths: Vec<PathBuf> = names.iter().map(|n| self.dir.join(n)).collect();
         zfile::ZEvents::add(&self.shared.z.rewarms, 1);
         zfile::ZEvents::add(&self.shared.z.rewarm_files, paths.len() as u64);
-        self.z_ask_pending = true;
+        self.z_asked_note(names);
         let (trims, shared, trace) = (
             self.opts.zpages_rewarm_trims,
             self.shared.clone(),
@@ -2040,9 +2091,26 @@ impl Maint {
         }
     }
 
+    /// The form files `names` asked of the kernel, for the next settle to
+    /// wait for (`z_join_asks`) beside those asked before and still live.
+    pub(super) fn z_asked_note(&mut self, names: Vec<String>) {
+        let live: std::collections::HashSet<String> = {
+            let _op = self.op();
+            self.segs()
+                .iter()
+                .filter(|s| s.level > 0)
+                .filter_map(|s| {
+                    let (id, end) = (Db::name_id(&s.name)?, Db::name_end_seq(&s.name)?);
+                    Some(zfile::zpg_name(id, end))
+                })
+                .collect()
+        };
+        self.z_asked.retain(|n| live.contains(n));
+        self.z_asked.extend(names);
+    }
+
     /// The kernel's read of the form files the store asked for, waited
-    /// out: the live partitions'
-    /// form files on disk, each mapped by its path so the wait holds
+    /// out: those of the live partitions (`z_asked_note`), each mapped by its path so the wait holds
     /// nothing a landing retires, looked at every `ASK_JOIN_POLL` until
     /// `HOT_RAW_RESIDENT` of their pages are resident. An ask is advice,
     /// and the kernel drops what it has no page for without a word: the
@@ -2061,7 +2129,8 @@ impl Maint {
     /// left short it had no page for. Once an ask: a settle after it finds
     /// nothing pending.
     pub(super) fn z_join_asks(&mut self) {
-        if !std::mem::take(&mut self.z_ask_pending) {
+        let pending = std::mem::take(&mut self.z_asked);
+        if pending.is_empty() {
             return;
         }
         struct Asked {
@@ -2083,7 +2152,11 @@ impl Maint {
                 .filter(|s| s.level > 0)
                 .filter_map(|s| {
                     let (id, end) = (Db::name_id(&s.name)?, Db::name_end_seq(&s.name)?);
-                    let form = self.dir.join(zfile::zpg_name(id, end));
+                    let name = zfile::zpg_name(id, end);
+                    if !pending.contains(&name) {
+                        return None;
+                    }
+                    let form = self.dir.join(name);
                     let map = vault::map(&form).ok()?;
                     Some(Asked {
                         seg: self.dir.join(&s.name),
@@ -2329,8 +2402,8 @@ impl Maint {
         // attached is none the crossing swaps.
         if !self.z_crossed && matches!(d.event, Some(zselect::Event::BuildStart)) {
             self.z_crossed = true;
-            self.z_cross();
-            self.z_ask_pending = true;
+            let asked = self.z_cross();
+            self.z_asked_note(asked);
             zfile::ZEvents::add(&self.shared.z.buy_crosses, 1);
         }
         // Whether the controller is leaving the store raw at the census
@@ -3234,6 +3307,7 @@ impl Maint {
     pub(super) fn z_drive(&mut self, d: &zselect::Decision) {
         self.z_want_build = d.build;
         if d.retire {
+            self.z_retired = true;
             let segs: Vec<std::sync::Arc<Seg>> = {
                 let _op = self.op();
                 self.segs()
@@ -3264,6 +3338,7 @@ impl Maint {
                 zfile::ZEvents::add(&self.shared.z.retired, 1);
             }
             self.z_hot_ask = None;
+            self.z_hot_fill_asks.clear();
             self.z_hot_back_ask = None;
             self.z_hot_raw_seen.clear();
         }
@@ -3977,9 +4052,10 @@ impl Maint {
     /// sealing or merging, and a live partition with no cell, no decline
     /// and no form file on disk, the newest first -- an ordered load's last
     /// partitions are the ones still in the page cache. Only before the
-    /// first install: the exit from COMPACT retires the form files because
-    /// the raw form's touched pages fit, while the populations stay past
-    /// the budget, and building them all again ahead at every exit would
+    /// first install and the first retire: the exit from COMPACT retires the
+    /// form files because the raw form's touched pages fit, while the
+    /// populations stay past the budget, a purchase given up retires what it
+    /// had attached, and building them all again ahead each time would
     /// pay a build for each switch the dwell already prices. Read under
     /// the caller's pin.
     pub(super) fn z_prebuild_next(&self) -> Option<std::sync::Arc<Seg>> {
@@ -3996,7 +4072,7 @@ impl Maint {
             1
         } else if !(self.z_past_budget || self.z_land_due) {
             2
-        } else if self.zsel.counts().installs > 0 {
+        } else if self.zsel.counts().installs > 0 || self.z_retired {
             3
         } else if !self.compacting.is_empty() {
             4
@@ -4009,7 +4085,7 @@ impl Maint {
             eprintln!(
                 "zland t={:.1} held_by {} due {} past_budget {} past_line {} compacting {} sealing {} partitions {}",
                 self.z_epoch.elapsed().as_secs_f64(),
-                ["none", "off", "under the line", "installed", "a merge", "scans near"][held_by as usize],
+                ["none", "off", "under the line", "installed or retired", "a merge", "scans near"][held_by as usize],
                 self.z_land_due,
                 self.z_past_budget,
                 self.z_land_past,
@@ -4232,8 +4308,8 @@ impl Maint {
         self.z_land_sus = sus;
         if self.z_land_past && !self.z_crossed {
             self.z_crossed = true;
-            self.z_cross();
-            self.z_ask_pending = true;
+            let asked = self.z_cross();
+            self.z_asked_note(asked);
         }
     }
 
@@ -4247,42 +4323,20 @@ impl Maint {
     /// reads keep the records it read the most recently used, and the
     /// kernel evicted the unbuilt partitions' records before them. Once a
     /// store, before any install.
-    pub(super) fn z_cross(&self) {
+    ///
+    /// The kernel reads whatever it is asked for, so what is asked is held to
+    /// the budget (`AskRoom`): the form files on disk first, the raw pages
+    /// of the partitions without one in what those leave, and one partition
+    /// where the budget is under any. Past it the records of a partition
+    /// with a form file are dropped as the others' are, and its file is left
+    /// to the reads. The names of the form files asked for.
+    pub(super) fn z_cross(&self) -> Vec<String> {
+        let mut room = AskRoom::new(self.z_budget());
+        let mut names = Vec::new();
         let (mut n, mut asked, mut live) = (0u64, 0u64, 0u64);
         {
             let _op = self.op();
-            // First the raw pages of the partitions with no form file to
-            // ask for, where the cache has let their records go
-            // (`Options::zpages_cross_asks_raw`): their reads are the raw
-            // form's until the builder reaches them, and a build reads
-            // those records whether one is in flight or to come.
-            if self.opts.zpages_cross_asks_raw {
-                for s in self
-                    .segs()
-                    .iter()
-                    .filter(|s| s.level > 0 && s.z.get().is_none())
-                {
-                    let Some((id, end)) = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name))
-                    else {
-                        continue;
-                    };
-                    if vault::clear_file(self.dir.join(zfile::zpg_name(id, end)))
-                        || s.records_resident() >= HOT_RAW_RESIDENT
-                    {
-                        continue;
-                    }
-                    Maint::z_hot_ask(s);
-                    zfile::ZEvents::add(&self.shared.z.cross_raw_asks, 1);
-                    if self.z_trace {
-                        eprintln!(
-                            "zahead t={:.1} crossed asked raw {} resident {:.3}",
-                            self.z_epoch.elapsed().as_secs_f64(),
-                            s.name,
-                            s.records_resident()
-                        );
-                    }
-                }
-            }
+            let (mut forms, mut bare) = (Vec::new(), Vec::new());
             for s in self
                 .segs()
                 .iter()
@@ -4292,10 +4346,44 @@ impl Maint {
                 let Some((id, end)) = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name)) else {
                     continue;
                 };
-                let form = self.dir.join(zfile::zpg_name(id, end));
-                if !Db::z_on_disk(&self.dir, &s.name) {
+                if Db::z_on_disk(&self.dir, &s.name) {
+                    let name = zfile::zpg_name(id, end);
+                    let form = self.dir.join(&name);
+                    let ask = vault::len(&form).is_ok_and(|len| room.takes_one(len));
+                    if ask {
+                        names.push(name);
+                    }
+                    forms.push((s, form, ask));
+                } else {
+                    bare.push(s);
+                }
+            }
+            // First the raw pages of the partitions with no form file to
+            // ask for, where the cache has let their records go
+            // (`Options::zpages_cross_asks_raw`): their reads are the raw
+            // form's until the builder reaches them, and a build reads
+            // those records whether one is in flight or to come.
+            if !self.opts.zpages_cross_asks_raw {
+                bare.clear();
+            }
+            for s in bare {
+                let span = s.blob.for_zfile().raw_read_span().map_or(0, |(_, l)| l);
+                if s.records_resident() >= HOT_RAW_RESIDENT || !room.takes_one(span) {
                     continue;
                 }
+                Maint::z_hot_ask(s);
+                asked += span;
+                zfile::ZEvents::add(&self.shared.z.cross_raw_asks, 1);
+                if self.z_trace {
+                    eprintln!(
+                        "zahead t={:.1} crossed asked raw {} resident {:.3}",
+                        self.z_epoch.elapsed().as_secs_f64(),
+                        s.name,
+                        s.records_resident()
+                    );
+                }
+            }
+            for (s, form, ask) in forms {
                 let raw = s.blob.for_zfile();
                 let Some((at, len)) = s.records_by_descriptor() else {
                     // A file of a store under a cipher: the same swap in
@@ -4305,7 +4393,7 @@ impl Maint {
                     if let Some((at, len)) = raw.record_region_place() {
                         use crate::bytes::Bytes as _;
                         raw.source().advise_dontneed_range(at, len);
-                        if let Ok(z) = vault::map(&form) {
+                        if let Some(z) = ask.then(|| vault::map(&form).ok()).flatten() {
                             asked += z.advise_willneed(0, z.len() as usize) as u64;
                         }
                         n += 1;
@@ -4315,10 +4403,14 @@ impl Maint {
                 let Ok(f) = vault::open(self.dir.join(&s.name)) else {
                     continue;
                 };
-                asked += zfile::swap_ahead(&f, at, len, &form);
+                zfile::drop_records(&f, at, len);
+                if ask {
+                    asked += zfile::ask_file(&form);
+                }
                 n += 1;
             }
         }
+        zfile::ZEvents::add(&self.shared.z.cross_ask_bytes, asked);
         zfile::ZEvents::add(&self.shared.z.ahead_swapped, n);
         if self.z_trace {
             // What the directory holds beside what the live partitions
@@ -4345,6 +4437,7 @@ impl Maint {
                 live_ids.join(" ")
             );
         }
+        names
     }
 
     /// The interval's census (S2): the slots' census words summed and

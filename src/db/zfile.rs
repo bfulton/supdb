@@ -6683,6 +6683,8 @@ pub(super) struct ZEvents {
     /// Partitions whose raw pages the crossing asked for
     /// (`ZCounts::cross_raw_asks`).
     pub cross_raw_asks: AtomicU64,
+    /// The bytes the crossing asked for (`ZCounts::cross_ask_bytes`).
+    pub cross_ask_bytes: AtomicU64,
     /// Crossings made at a buy (`ZCounts::buy_crosses`).
     pub buy_crosses: AtomicU64,
     /// The land look's readings of the platform's budget
@@ -7553,13 +7555,24 @@ fn read_writeback(file: &super::vault::File) -> Result<()> {
 /// none.
 #[cfg(target_os = "linux")]
 pub(super) fn swap_ahead(seg: &super::vault::File, at: u64, len: u64, form: &Path) -> u64 {
+    drop_records(seg, at, len);
+    ask_file(form)
+}
+
+/// The whole pages of `[at, at + len)` of `seg` dropped from the page cache:
+/// `swap_ahead`'s first half, and all of it for a form file the cache has no
+/// room for.
+#[cfg(target_os = "linux")]
+pub(super) fn drop_records(seg: &super::vault::File, at: u64, len: u64) {
     let page = ZPAGE as u64;
     let (a, b) = (at.next_multiple_of(page), (at + len) & !(page - 1));
     if a < b {
         seg.drop_range(a, b - a);
     }
-    ask_file(form)
 }
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn drop_records(_seg: &super::vault::File, _at: u64, _len: u64) {}
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn swap_ahead(_seg: &super::vault::File, _at: u64, _len: u64, _form: &Path) -> u64 {
