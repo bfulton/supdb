@@ -2853,9 +2853,11 @@ struct MemoEntry {
     page: u32,
     index: u8,
     group: Arc<GroupBuf>,
-    len: usize,
-    /// What it takes of the cap (`Memo::charge`).
-    charge: usize,
+    /// The group's bytes, and what it takes of the cap (`Memo::charge`): a
+    /// half word each, which a group's length and a buffer's room fit, so
+    /// that an entry is found at the multiple it was.
+    len: u32,
+    charge: u32,
     /// The index in the page of the group's first record, and its record
     /// count, as the directory names them: what a hit answers with so that
     /// it reads nothing of the page (`ZFile::open_group`).
@@ -3017,14 +3019,24 @@ impl Memo {
     /// longest group it has held (`recycle`): counted by the group alone, a
     /// memo over groups of mixed lengths held the longest's room in every
     /// slot against the sum of the lengths.
+    #[inline(always)]
     fn charge(group: &GroupBuf, len: usize) -> usize {
-        len.max(group.room_past_page())
+        #[cold]
+        #[inline(never)]
+        fn room(group: &GroupBuf) -> usize {
+            group.capacity_bytes() - ZPAGE
+        }
+        if group.past_a_page_over(len) {
+            room(group)
+        } else {
+            len
+        }
     }
 
     /// A displaced entry's buffer kept for a later decode, where no read
     /// still holds its group.
     fn recycle(&mut self, old: MemoEntry) {
-        self.bytes -= old.charge;
+        self.bytes -= old.charge as usize;
         if self.free.len() < ZMEMO_FREE {
             if let Ok(buf) = Arc::try_unwrap(old.group) {
                 self.free.push(buf);
@@ -3114,7 +3126,7 @@ impl Memo {
         match &self.slots[i] {
             Some(e) if e.zfile == zfile && e.page == page && e.index == index => {
                 self.hits += 1;
-                Some((Arc::clone(&e.group), e.len, e.first, e.count))
+                Some((Arc::clone(&e.group), e.len as usize, e.first, e.count))
             }
             _ => None,
         }
@@ -3152,8 +3164,8 @@ impl Memo {
             page,
             index,
             group,
-            len,
-            charge,
+            len: len as u32,
+            charge: charge as u32,
             first,
             count,
         });
@@ -3487,7 +3499,7 @@ impl ZMemo {
         }
         match &m.slots[m.slot(zfile, page, index, hashed)] {
             Some(e) if e.zfile == zfile && e.page == page && e.index == index => {
-                Some((Arc::clone(&e.group), e.len))
+                Some((Arc::clone(&e.group), e.len as usize))
             }
             _ => None,
         }
@@ -13689,12 +13701,12 @@ mod tests {
             m.put(1, i, 0, true, Arc::new(b), len, 0, 1);
             let (mut lens, mut room, mut held) = (0, 0, 0);
             for e in m.slots.iter().flatten() {
-                lens += e.len;
+                lens += e.len as usize;
                 room += e.group.capacity_bytes();
                 held += 1;
             }
             assert!(lens <= cap, "group {i}: {lens} bytes of groups");
-            let charged: usize = m.slots.iter().flatten().map(|e| e.charge).sum();
+            let charged: usize = m.slots.iter().flatten().map(|e| e.charge as usize).sum();
             assert_eq!(m.bytes, charged, "group {i}: what stands and no more");
             assert!(
                 room <= cap + held * ZPAGE,

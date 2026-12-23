@@ -794,10 +794,6 @@ pub fn page_view(page: &[u8]) -> Result<PageView<'_>, ZError> {
 pub struct GroupBuf {
     words: Vec<u64>,
     cell: Option<super::blocks::SlabCell>,
-    /// The bytes it holds room for less a page, or none: what a memo
-    /// charges for it at least. Written where the room changes, which is
-    /// rare, and not worked out at every group a memo takes.
-    room_past_page: usize,
 }
 
 impl GroupBuf {
@@ -806,7 +802,6 @@ impl GroupBuf {
         GroupBuf {
             words: Vec::new(),
             cell: None,
-            room_past_page: 0,
         }
     }
 
@@ -814,7 +809,6 @@ impl GroupBuf {
     pub(crate) fn in_cell(cell: super::blocks::SlabCell) -> GroupBuf {
         GroupBuf {
             words: Vec::new(),
-            room_past_page: cell.len().saturating_sub(ZPAGE),
             cell: Some(cell),
         }
     }
@@ -850,7 +844,6 @@ impl GroupBuf {
             // does not grow: the group goes to words and the cell back.
             self.cell = None;
             self.words = vec![0; n.div_ceil(8).next_multiple_of(ZPAGE / 8)];
-            self.room_past_page = self.capacity_bytes().saturating_sub(ZPAGE);
         }
         // SAFETY: the buffer owns at least `n` initialised bytes -- its
         // words, or its cell, zero at first and written since -- `u8` has
@@ -912,10 +905,14 @@ impl GroupBuf {
         }
     }
 
-    /// The bytes it holds room for less a page, or none.
+    /// Whether the buffer's own words hold more than a page past `n` bytes.
+    /// A slab's cell never does: the slab is one block of a size fixed
+    /// before its first group, whatever each cell holds.
     #[inline]
-    pub(crate) fn room_past_page(&self) -> usize {
-        self.room_past_page
+    pub(crate) fn past_a_page_over(&self, n: usize) -> bool {
+        // The first compare answers for a buffer of a page at most, which
+        // most are.
+        self.words.len() > ZPAGE / 8 && self.words.len() > (n + ZPAGE) / 8
     }
 
     /// Whether a slab's cell holds the bytes (`in_cell`).
