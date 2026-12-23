@@ -143,12 +143,12 @@ A store records its format version in its manifest: 4 for a
 store of files and 5 for a store kept in one file (`supdb::STORE_FORMAT`).
 [`docs/layout.md`](layout.md) gives every file of both, in the clear, to the
 byte.
-This release also opens a store of version 2, which v0.1.0 wrote, or 3, a
-v0.1.0 store kept in one file, and rewrites both of its manifest slots in
-this release's version at open, so a release before this one then refuses
-the store. A store of any other version, older or newer, is refused at
-open with an error that names its version and the versions this release
-reads, before anything in its directory is swept, replayed or written.
+This release also opens a store of version 2, which v0.1.0 wrote, or 3, a v0.1.0
+store kept in one file, and rewrites both of its manifest slots in this
+release's version at open, so a release before this one then refuses the store:
+keep a copy if you may go back. A store of any other version, older or newer, is
+refused at open with an error that names its version and the versions this
+release reads, before anything in its directory is swept, replayed or written.
 Each file also carries a magic that moves whenever an older reader would
 misread it, so a reader refuses the file rather than serving wrong bytes.
 

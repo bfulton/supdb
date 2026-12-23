@@ -246,7 +246,8 @@ reads the id without the key.
 #### Versions
 
 A store made by v0.1.0 opens, and its marker is written anew at that open,
-after which v0.1.0 refuses it by the marker's version. A build refuses a
+after which v0.1.0 refuses it, as "not the marker of a store under a cipher":
+the marker's length moved, and v0.1.0 reads that first. This build refuses a
 marker of a version it does not read, by name, before it touches anything.
 An envelope names its version the same way, and is refused the same way.
 

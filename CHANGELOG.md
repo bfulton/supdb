@@ -9,9 +9,12 @@ the open, and refuses a newer one by its version.
 
 ### Store format
 
-- Version 4, and 5 for a store kept in one file. A store v0.1.0 wrote opens;
-  v0.1.0 refuses a store this one has written to. Hashes are keyed by a seed
-  each store draws, so no input can be made to collide in every store.
+- Version 4, and 5 for a store kept in one file. A store v0.1.0 wrote opens,
+  and from that open on v0.1.0 refuses it, whether or not anything was written:
+  try this release on a copy. Do not call v0.1.0's `Db::create` on a store's
+  directory, which it does not refuse and writes over.
+- Hashes are keyed by a seed each store draws, so no input can be made to
+  collide in every store.
 
 ### Added
 
@@ -80,8 +83,8 @@ the open, and refuses a newer one by its version.
   `KeyCheck::AtFirstRead`, where it read as absent.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
-  in several segments, where the store acknowledged it and then took no other
-  commit.
+  in several segments, where the store acknowledged it and then sealed nothing
+  more.
 - A scan or a seal over 4 GiB of unsealed keys answers an error, where it
   panicked.
 
