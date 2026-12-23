@@ -2594,6 +2594,9 @@ impl Maint {
         self.z_sample_collect();
         let (generation, build, footprint) = {
             let _op = self.op();
+            let mark = self.mem().log_mark();
+            self.z_loading = std::mem::replace(&mut self.z_log_mark, mark) != mark
+                && self.shared.write_quiet.load(AtomicOrdering::Relaxed);
             (
                 self.z_generation(),
                 self.z_report_take(self.zsel.reads_coverage()),
@@ -4437,7 +4440,12 @@ impl Maint {
         // The second build ahead, beside a build ahead in the builder's
         // slot and never beside the controller's own job: started into the
         // builder's slot, which `z_start` fills, and moved to its own.
+        // Held back while the writer commits with no read between
+        // (`Maint::z_loading`): a form file's bytes are the device's to
+        // flush at the next commit's sync, whoever wrote them, and two
+        // builds at once are twice as many in a commit's way.
         if self.opts.zpages_ahead_builders() >= 2
+            && !self.z_loading
             && self.zahead.is_none()
             && self.zbuild.as_ref().is_some_and(|b| b.dormant)
         {

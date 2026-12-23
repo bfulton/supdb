@@ -1421,6 +1421,12 @@ pub(super) struct Maint {
     pub(super) fill_wait: u32,
     pub(super) fill_still: u32,
     pub(super) fill_faults: u64,
+    /// Whether the writer committed since the step before with no read
+    /// between its last two commits (`Shared::write_quiet`), by the live
+    /// table's log as the last step found it: a load, beside which one
+    /// build ahead runs and not two.
+    pub(super) z_loading: bool,
+    pub(super) z_log_mark: usize,
     /// Whether the misfit the model last read is the block cache's own
     /// bytes (`z_misfit_is_the_caches`): with no point read near, the
     /// store reads as left raw for `z_heads_look` all the same.

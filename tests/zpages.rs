@@ -10810,17 +10810,34 @@ fn the_builders_turn_comes_at_a_jobs_end_and_not_only_at_a_step() {
 /// Two builds ahead at once (`Options::zpages_ahead_builders`): the second
 /// slot runs beside the first, and every partition is still built ahead
 /// once, its form file on disk and nothing attached; with one builder the
-/// second slot never runs.
+/// second slot never runs, nor with two while the writer commits with no
+/// read between.
 #[cfg(target_os = "linux")]
 #[test]
 fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
-    for builders in [2usize, 1] {
-        let (dir, db, _model, inject, raw) =
-            land_store_with(&format!("auto-ahead2-{builders}"), 50, |o| {
+    for (builders, commits) in [(2usize, false), (1, false), (2, true)] {
+        let (dir, mut db, _model, inject, raw) =
+            land_store_with(&format!("auto-ahead2-{builders}-{commits}"), 50, |o| {
                 o.zpages_ahead_builders = builders;
                 o.partition_bytes = Some(400 << 10);
             });
+        let commit = |db: &mut Db| {
+            for _ in 0..2 {
+                db.append(&spaced_key(0), b"a commit");
+                db.commit().unwrap();
+            }
+        };
+        if commits {
+            // The writer's commits seen by a step before the first build.
+            commit(&mut db);
+            wait_steps(&db, 1);
+            commit(&mut db);
+        }
         inject.set_budget(raw * 3 / 2);
+        while commits && db.zpage_counts().prebuilt < db.zpage_counts().partitions {
+            wait_steps(&db, 1);
+            commit(&mut db);
+        }
         assert!(
             tick_until_built(&db, |c| c.prebuilt >= c.partitions),
             "built ahead: {:?}",
@@ -10834,7 +10851,7 @@ fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
             "builders {builders}: each partition built ahead once: {c:?}"
         );
         assert_eq!(form_files(&dir).len() as u64, c.partitions, "on disk");
-        if builders == 2 {
+        if builders == 2 && !commits {
             assert!(c.ahead_paired > 0, "no second build ahead ran: {c:?}");
         } else {
             assert_eq!(c.ahead_paired, 0, "{c:?}");
