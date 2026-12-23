@@ -1221,10 +1221,12 @@ impl Db {
         Ok(())
     }
 
-    /// Wait for whatever seal and merge are in flight, starting nothing new
-    /// (a joined seal may still trigger a merge when compaction is on and
-    /// the level-0 count says so). For an experiment that wants a store in a
-    /// known shape before it measures.
+    /// Wait for whatever seal and merge are in flight, and merge every range
+    /// due by the deletes sealed over it, so that a store that stands still
+    /// after it holds none of their dead values. Nothing else is started (a
+    /// joined seal may still trigger a merge when compaction is on and the
+    /// level-0 count says so), and what is in memory is not sealed. For an
+    /// experiment that wants a store in a known shape before it measures.
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the

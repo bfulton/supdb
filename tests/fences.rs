@@ -903,42 +903,9 @@ fn seg_bytes(db: &Db) -> u64 {
 #[test]
 fn a_range_of_deleted_keys_is_merged_without_a_flush() {
     let d = scratch("dead-ranges");
-    let mut db = Db::create(
-        &d,
-        Options {
-            seal_bytes: 1 << 20,
-            partition_bytes: Some(1 << 20),
-            l0_trigger: 4,
-            // A range a merge, so that the landings have to go on.
-            merge_bytes_cap: 1,
-            merge_parallel: 1,
-            merge_parallel_quiet: 0,
-            ..common::options()
-        },
-    )
-    .unwrap();
-    const N: u32 = 20_000;
+    let (mut db, _, full, n) = store_of_ranges(&d);
     let key = |i: u32| format!("key-{i:06}").into_bytes();
-    let mut x = 1u64;
-    let mut value = [0u8; 400];
-    for i in 0..N {
-        for b in value.as_chunks_mut::<8>().0 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = x.to_le_bytes();
-        }
-        db.append(&key(i), &value);
-        if i % 1000 == 999 {
-            db.commit().unwrap();
-        }
-    }
-    db.flush().unwrap();
-    db.settle().unwrap();
-    assert_eq!(db.levels().1, 0, "no piece to begin with");
     let parts = db.partition_ranges();
-    assert!(parts.len() >= 5, "partitions: {}", parts.len());
-    let full = seg_bytes(&db);
     let merges0 = db.seal_waits().merges;
     let seal = |db: &mut Db| {
         db.commit().unwrap();
@@ -948,7 +915,7 @@ fn a_range_of_deleted_keys_is_merged_without_a_flush() {
     };
     // The control: one delete a range.
     for p in &parts {
-        let k = (0..N).map(key).find(|k| *k >= p.lo).expect("a key");
+        let k = (0..n).map(key).find(|k| *k >= p.lo).expect("a key");
         db.delete(&k);
     }
     seal(&mut db);
@@ -958,7 +925,7 @@ fn a_range_of_deleted_keys_is_merged_without_a_flush() {
     assert_eq!(db.levels().1, parts.len(), "its pieces stand");
     assert!(seg_bytes(&db) * 10 > full * 9);
     // Nine tenths of the store, in one batch.
-    for i in 0..N / 10 * 9 {
+    for i in 0..n / 10 * 9 {
         db.delete(&key(i));
     }
     seal(&mut db);
@@ -971,10 +938,155 @@ fn a_range_of_deleted_keys_is_merged_without_a_flush() {
             )
         },
     );
-    let mut n = 0;
-    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
-    let lone = parts.iter().filter(|p| p.lo >= key(N / 10 * 9)).count() as u32;
-    assert_eq!(n, N / 10 - lone);
+    let mut left = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| left += 1)).unwrap();
+    let lone = parts.iter().filter(|p| p.lo >= key(n / 10 * 9)).count() as u32;
+    assert_eq!(left, n / 10 - lone);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The store of `a_range_of_deleted_keys_is_merged_without_a_flush`, each
+/// range a merge of its own, before a key of it is deleted: its options, its
+/// partitions' bytes and its count of keys.
+fn store_of_ranges(d: &std::path::Path) -> (Db, Options, u64, u32) {
+    const N: u32 = 20_000;
+    let o = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(1 << 20),
+        l0_trigger: 4,
+        merge_bytes_cap: 1,
+        merge_parallel: 1,
+        merge_parallel_quiet: 0,
+        ..common::options()
+    };
+    let mut db = Db::create(d, o.clone()).unwrap();
+    let mut x = 1u64;
+    let mut value = [0u8; 400];
+    for i in 0..N {
+        for b in value.as_chunks_mut::<8>().0 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x.to_le_bytes();
+        }
+        db.append(format!("key-{i:06}").as_bytes(), &value);
+        if i % 1000 == 999 {
+            db.commit().unwrap();
+        }
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels().1, 0, "no piece to begin with");
+    assert!(db.partition_ranges().len() >= 5);
+    let full = seg_bytes(&db);
+    (db, o, full, N)
+}
+
+/// The store's keys below `to` deleted in one batch and sealed.
+fn delete_below(db: &mut Db, to: u32) {
+    for i in 0..to {
+        db.delete(format!("key-{i:06}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+}
+
+/// A settle merges every range due by its deletes, and not the one in
+/// flight alone: the chain of the landings (`collect`) ended with it, and a
+/// store that stood still after it kept the dead values of every other range.
+#[test]
+fn a_settle_leaves_no_range_due_by_its_deletes() {
+    let d = scratch("dead-settled");
+    let (mut db, _, full, n) = store_of_ranges(&d);
+    let merges = db.seal_waits().merges;
+    db.hold_merge_start(true);
+    delete_below(&mut db, n / 10 * 9);
+    wait_for("a merge held at its start", || {
+        db.stats().merges_in_flight == 1
+    });
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    let (parts, pieces) = db.levels();
+    assert!(
+        pieces <= 1 && seg_bytes(&db) * 4 < full,
+        "{pieces} pieces over {parts} partitions, {} bytes of {full}, nine tenths deleted",
+        seg_bytes(&db)
+    );
+    // The ranges it emptied are one, beside the last two.
+    assert!(parts <= 3, "{:?}", db.partition_ranges());
+    // Nothing more to do: a second settle merges nothing.
+    let after = db.seal_waits().merges;
+    assert!(after >= merges + 4, "a merge a range: {}", after - merges);
+    db.settle().unwrap();
+    assert_eq!(db.seal_waits().merges, after);
+    let mut left = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| left += 1)).unwrap();
+    assert_eq!(left, n / 10);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Without the chain (`Options::merge_chains`) a settle joins what runs and
+/// merges nothing more.
+#[test]
+fn a_settle_without_the_chain_merges_nothing_more() {
+    let d = scratch("dead-unchained");
+    let (db, o, _, n) = store_of_ranges(&d);
+    db.close().unwrap();
+    let o = Options {
+        merge_chains: false,
+        merge_plan_idle: false,
+        ..o
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    db.hold_merge_start(true);
+    delete_below(&mut db, n / 10 * 9);
+    wait_for("a merge held at its start", || {
+        db.stats().merges_in_flight == 1
+    });
+    // Its plan takes every range due, so these are due after it: held at
+    // its start it has taken the pieces it takes.
+    for i in 0..n / 10 * 9 {
+        db.put(format!("key-{i:06}").as_bytes(), b"v");
+        db.delete(format!("key-{i:06}").as_bytes());
+    }
+    db.commit().unwrap();
+    let plans = db.seal_waits().plans;
+    db.seal().unwrap();
+    wait_past("the seal's plan", plans, || db.seal_waits().plans);
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    assert!(db.levels().1 >= 4, "{:?}", db.levels());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store opened with ranges due by their deletes merges them with nobody
+/// reading or writing.
+#[test]
+fn a_store_opened_with_ranges_due_by_their_deletes_merges_them() {
+    let d = scratch("dead-opened");
+    let (db, o, full, n) = store_of_ranges(&d);
+    db.close().unwrap();
+    let none = Options {
+        compact: false,
+        ..o.clone()
+    };
+    let mut db = Db::open(&d, none).unwrap();
+    delete_below(&mut db, n / 10 * 9);
+    db.settle().unwrap();
+    assert!(db.levels().1 >= 4, "pieces to open with: {:?}", db.levels());
+    assert!(seg_bytes(&db) * 10 > full * 9, "nothing merged them");
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    wait_for_with(
+        || seg_bytes(&db) * 4 < full,
+        || format!("{} bytes of {full}, {:?}", seg_bytes(&db), db.levels()),
+    );
+    let mut left = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| left += 1)).unwrap();
+    assert_eq!(left, n / 10);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

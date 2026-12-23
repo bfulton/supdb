@@ -1011,6 +1011,56 @@ fn a_job_found_on_the_way_to_a_sleep_leaves_no_plan_owed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A range due by its deletes over a damaged partition ends no settle's
+/// rounds: the settle that meets the damage answers it, and the ranges
+/// beside it are merged by the next, which ends.
+#[test]
+fn a_damaged_partition_due_by_its_deletes_ends_a_settle() {
+    let d = scratch("dead-damaged");
+    let mut model = Model::new();
+    let o = Options {
+        join_partitions: false,
+        l0_trigger: 64,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for r in 0..6 {
+        write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+        db.flush().unwrap();
+    }
+    assert_eq!(db.levels(), (6, 0), "premise");
+    let cold = live(&db)[2].clone();
+    drop(db);
+    damage(&d, &cold);
+    let mut db = Db::open(&d, o).unwrap();
+    // Half of each range's keys, so that a merge reads the rest.
+    for k in (0..600).filter(|k| k % 100 < 5) {
+        db.delete(&key(k));
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    // More than one, where the first merge takes the ranges together.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let said: Vec<String> = (0..4)
+            .filter_map(|_| db.settle().err().map(|e| e.to_string()))
+            .collect();
+        tx.send(()).unwrap();
+        (db, said)
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("a settle that ends");
+    let (db, said) = t.join().unwrap();
+    assert!(said.iter().any(|e| e.contains(&cold)), "{said:?}");
+    let names = live(&db);
+    assert!(names.contains(&cold));
+    let (parts, pieces) = db.levels();
+    assert_eq!((parts, pieces), (6, 1), "the damaged one's piece alone");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A partition nobody writes to, damaged, among small ones that a join
 /// would take: no flush answers for it, the partitions beside it are
 /// joined, and it is refused by its name to the first write over it.

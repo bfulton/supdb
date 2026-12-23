@@ -31,6 +31,7 @@ impl Maint {
         let _ = self.shared.maint_thread.set(std::thread::current());
         // A store opened with pieces and no partition is shaped now.
         self.shape_if_read(true);
+        self.plan_at_open();
         loop {
             self.shared
                 .maint_cpu_ns
@@ -194,7 +195,7 @@ impl Maint {
             }
             MaintAsk::Settle => {
                 self.join_seal(false)?;
-                self.join_compact()?;
+                self.settle_merges()?;
                 // Every piece the open left to the reads verified, and the
                 // segments returned to the plain mapping
                 // (`KeyCheck::AtFirstRead`), while a turn makes progress.
@@ -332,7 +333,8 @@ impl Maint {
         // seal leaves a piece in every range and its plan starts one merge,
         // of a range or two, so that with nothing chained the ranges of a
         // store of many hold about as many pieces each as there are ranges. A
-        // settle joins the merge in flight itself and plans nothing.
+        // settle joins the merge in flight itself and goes on with the
+        // ranges due by their deletes (`settle_merges`).
         if merged && done.is_ok() && !between {
             let life = self.scan_life();
             let reads = life != self.chain_life;
@@ -2269,6 +2271,63 @@ impl Maint {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// The merges in flight joined, and then every range due by its deletes
+    /// merged (`dead_due`): a settle that joined alone ended the chain the
+    /// landings keep (`collect`), and the ranges behind the one in flight
+    /// kept their dead values until the next seal, which a store that
+    /// stands still never makes. A range due by its count of pieces is left
+    /// as it was. `Options::merge_chains` off leaves what it left.
+    pub(super) fn settle_merges(&mut self) -> Result<()> {
+        self.join_compact()?;
+        if !(self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX)) {
+            return Ok(());
+        }
+        self.settle_dead()
+    }
+
+    /// The rounds of `settle_merges`. No seal lands under a settle, so each
+    /// round takes pieces from level 0 and adds none, and they end.
+    #[cold]
+    #[inline(never)]
+    fn settle_dead(&mut self) -> Result<()> {
+        while self.range_behind(usize::MAX) {
+            let held = self.l0_len();
+            self.plan_merges(usize::MAX)?;
+            self.join_compact()?;
+            let left = self.l0_len();
+            debug_assert!(left <= held, "a settle's merge left more pieces");
+            // None taken: what is due holds a segment no merge may take
+            // (`past_kept_out`).
+            if left >= held {
+                break;
+            }
+        }
+        // What the deletes emptied, as a landing joins it.
+        let mut parts = usize::MAX;
+        while self.join_ranges(false)? {
+            self.join_compact()?;
+            let now = self.segs().iter().filter(|s| s.level > 0).count();
+            if now >= parts {
+                break;
+            }
+            parts = now;
+        }
+        Ok(())
+    }
+
+    /// The ranges a store was opened with that are due by their deletes:
+    /// the first planned here, and the rest by its landing (`collect`).
+    fn plan_at_open(&mut self) {
+        let op = self.op();
+        if self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX) {
+            if let Err(e) = self.plan_merges(usize::MAX) {
+                self.post(e);
+            }
+            self.plan_made();
+        }
+        drop(op);
     }
 
     /// One round of a flush's drain: the ranges that hold pieces merged,
