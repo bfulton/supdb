@@ -16,7 +16,6 @@
 //! process the process cannot see.
 
 use super::*;
-use std::cell::UnsafeCell;
 use std::sync::{Mutex, MutexGuard};
 
 /// How many times a process of this line has been the child of a `fork`.
@@ -36,7 +35,7 @@ unsafe impl Send for Opened {}
 /// `OPEN`'s guard across a `fork`, and the door's lists of the stores it
 /// finds files for: taken before it and let go after it on both sides, so
 /// the child's copy of each list is a whole one.
-struct Across(UnsafeCell<Option<Lists>>);
+struct Across(std::cell::UnsafeCell<Option<Lists>>);
 
 type Lists = (MutexGuard<'static, Vec<Opened>>, vault::Registered);
 
@@ -44,7 +43,7 @@ type Lists = (MutexGuard<'static, Vec<Opened>>, vault::Registered);
 // guard in it is the holding of.
 unsafe impl Sync for Across {}
 
-static ACROSS: Across = Across(UnsafeCell::new(None));
+static ACROSS: Across = Across(std::cell::UnsafeCell::new(None));
 
 extern "C" fn before() {
     let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
