@@ -6,6 +6,12 @@ thread_local! {
     pub(super) static ARENA_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(ARENA_BLOCKS) };
 }
 
+/// The memory a test's store is told it has (`Options::memory_budget`) where
+/// the test holds a seal's landing, or names a table no seal takes, while
+/// the writer goes on: on a machine with little to spare the writer waits
+/// for that landing.
+pub(super) const ROOM: u64 = 8 << 30;
+
 /// `ByteArena::top` of an arena this thread makes; see `ARENA_TOP`.
 pub(super) fn arena_top() -> usize {
     ARENA_TOP.with(|t| t.get())
@@ -466,6 +472,7 @@ fn a_pending_slot_keeps_the_logs_an_open_found() {
         direct_ingest: false,
         manifest_pending: true,
         seal_bytes: 1 << 20,
+        memory_budget: Some(ROOM),
         ..Options::default()
     };
     let wals = || {

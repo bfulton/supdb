@@ -708,6 +708,7 @@ fn a_form_built_before_its_segments_envelope_is_written_after_it() {
             zpages_min_bytes: 0,
             zpages_eager: true,
             scan_block_cache: false,
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let n = 20_000u32;
@@ -829,6 +830,7 @@ fn an_owed_forms_failed_sync_is_kept_and_a_failed_write_is_not() {
             zpages_eager: true,
             scan_block_cache: false,
             one_file: false,
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts).unwrap();
