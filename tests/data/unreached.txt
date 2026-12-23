@@ -27,7 +27,6 @@
 # The group runs by hand (.github/workflows/cover.yml) while a race row
 # stands. It goes back to every change once three whole runs in a row on an
 # unchanged tree agree on every row.
-src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_scan	16	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn intersect_fixed	15	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_ranks	10	untested
 src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn open_with	10	untested

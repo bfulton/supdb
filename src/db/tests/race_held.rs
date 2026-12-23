@@ -319,6 +319,100 @@ fn bounds_by_heads_walk_a_group_of_one_head_once() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Under `ReadAdvice::Prefetch` a scan asks each segment for the values up
+/// to where it ends and none past, over partitions and pieces alike, a long
+/// scan a window at a time; and it hands out what a scan without does.
+#[test]
+fn a_prefetching_scan_asks_for_what_it_walks() {
+    const VALUE: u64 = 1024;
+    let d = std::env::temp_dir().join(format!("supdb-next-prefetch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        read_advice: ReadAdvice::Prefetch,
+        partition_bytes: Some(256 << 10),
+        l0_trigger: 1 << 20,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let key = |i: u32| format!("{i:08}").into_bytes();
+    let v = |b: u8| vec![b; VALUE as usize];
+    for i in 0..3000 {
+        db.put(&key(2 * i), &v(1));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let asked = |db: &Db, from: u32, limit: usize| {
+        let _in = db.r.entered();
+        db.r.prefetch_walk(&key(from), limit) / VALUE
+    };
+    let parts = db.levels().0;
+    assert!(parts > 3, "the premise: {parts} partitions");
+    let first = {
+        let _in = db.r.entered();
+        db.r.segs()[0].blob.keys()
+    };
+    // The ranges are rounded to the pages and chunks they lie in, a few
+    // values' worth a range.
+    let about = |got: u64, want: u64| (want..=want + 16).contains(&got);
+    let got = asked(&db, 0, 10);
+    assert!(about(got, 10), "{got} values asked for ten");
+    let got = asked(&db, 0, first + 10);
+    assert!(about(got, first as u64 + 10), "{got} over a fence");
+    let got = asked(&db, 5980, 100);
+    assert!(about(got, 10), "{got} of the last ten");
+    // Pieces over every partition, their keys between the partitions'.
+    for i in 0..1500 {
+        db.put(&key(4 * i + 1), &v(2));
+    }
+    // And past the last of them, where a piece alone ends the ask.
+    for i in 10_000..10_500 {
+        db.put(&key(i), &v(3));
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().1 > 0, "the premise: pieces stand");
+    let got = asked(&db, 0, 10);
+    assert!(about(got, 15), "{got} values asked for ten of two sources");
+    let got = asked(&db, 5000, 40);
+    assert!(about(got, 60), "{got} values asked for forty, far in");
+    let got = asked(&db, 6000, 10);
+    assert!(about(got, 10), "{got} values asked for ten of a piece's");
+    // In windows, and every key once with its value.
+    let h = db.reader().unwrap();
+    let scan = |from: u32, limit: usize| {
+        let mut out = Vec::new();
+        let each = |k: &[u8], v: &[u8]| out.push((k.to_vec(), v[0]));
+        let n = h.scan(&key(from), limit, each).unwrap();
+        assert_eq!(n, out.len());
+        out
+    };
+    let mut want: Vec<(Vec<u8>, u8)> = (0..3000).map(|i| (key(2 * i), 1)).collect();
+    want.extend((0..1500).map(|i| (key(4 * i + 1), 2)));
+    want.extend((10_000..10_500).map(|i| (key(i), 3)));
+    want.sort();
+    let window = {
+        let _in = db.r.entered();
+        page_of(db.r.state().mean_key_bytes, 1)
+    };
+    assert!(window < SCAN_REST, "the premise: values make the window");
+    let walks = || h.own().scans.load(AtomicOrdering::Relaxed) as usize;
+    let before = walks();
+    assert!(scan(0, usize::MAX) == want, "a scan of the whole store");
+    assert_eq!(walks() - before, want.len() / window + 1, "its walks");
+    assert!(
+        scan(0, window + 1) == want[..window + 1],
+        "one past a window"
+    );
+    let at = want.partition_point(|w| w.0 < key(1001));
+    assert!(scan(1001, 2 * window) == want[at..at + 2 * window], "two");
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A walk of the snapshot of unsealed keys stops where it is told to, before
 /// the first key not below its bound or at it.
 #[test]

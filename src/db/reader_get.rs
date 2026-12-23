@@ -3328,11 +3328,52 @@ impl Reader {
         }
     }
 
-    /// `scan` for a scan of more than `SCAN_REST` keys in a store under a
-    /// cipher: the same scan, over the one state and at the one commit
-    /// this read pinned, walked `SCAN_REST` keys at a time with a rest
-    /// between (`Slot::page`), each walk starting at the first key after
-    /// the last the walk before it gave.
+    /// Ask the segments for the value bytes a scan of `limit` keys from
+    /// `from` walks (`ReadAdvice::Prefetch`), and say how many were asked
+    /// for. The scan ends by the key that is `limit` past `from` in the
+    /// partitions, and by that key of each piece: the first of them ends
+    /// the ask in every segment. Keys deleted in a newer source take the
+    /// scan on past it, over bytes fetched as they are touched. A plan that
+    /// cannot be built is dropped with its error, and leaves a scan that
+    /// fetches as it goes and not one that fails.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn prefetch_walk(&self, from: &[u8], limit: usize) -> u64 {
+        let segs = self.segs();
+        let np = segs.partition_point(|s| s.level > 0);
+        let mut end: Option<&[u8]> = None;
+        let first = self.first_reaching(np, from);
+        let mut left = limit;
+        for seg in &segs[first..np] {
+            let at = seg.raw().seek(from);
+            let held = seg.blob.keys() - at;
+            if held > left {
+                end = seg.raw().key_at(at + left);
+                break;
+            }
+            left -= held;
+        }
+        for seg in &segs[np..] {
+            let at = seg.raw().seek(from).saturating_add(limit);
+            end = [end, seg.raw().key_at(at)].into_iter().flatten().min();
+        }
+        let mut asked = 0;
+        for seg in &segs[first..] {
+            let raw = seg.raw();
+            let n = end.map_or(seg.blob.keys(), |e| raw.seek(e)) - raw.seek(from);
+            if n > 0 {
+                asked += raw.prefetch_scan(from, n).unwrap_or(0);
+            }
+        }
+        asked
+    }
+
+    /// `scan` for a scan of more than `step` keys walked `step` at a time:
+    /// the same scan, over the one state and at the one commit this read
+    /// pinned, each walk starting at the first key after the last the walk
+    /// before it gave. Under `ReadAdvice::Prefetch` the walks are what is
+    /// asked for at once (`prefetch_walk`); in a store under a cipher they
+    /// are of `SCAN_REST` keys, with a `rest` between (`Slot::page`).
     ///
     /// What a read is lent of the store's files it holds until it ends,
     /// and the cache gives nothing back that a read in progress could
@@ -3345,9 +3386,10 @@ impl Reader {
         &self,
         from: &[u8],
         limit: usize,
+        (step, rest): (usize, bool),
         mut f: F,
     ) -> Result<usize> {
-        let slot = self.slot.or(self.pin_slot);
+        let slot = self.slot.or(self.pin_slot).filter(|_| rest);
         // A rest left standing when the scan ends is at or before the pin
         // of whatever this handle does next, and read as that pin
         // (`Readers::oldest_lent`).
@@ -3355,7 +3397,7 @@ impl Reader {
         let mut next: Vec<u8> = from.to_vec();
         let mut last: Vec<u8> = Vec::new();
         loop {
-            let want = (limit - seen).min(SCAN_REST);
+            let want = (limit - seen).min(step);
             // Each walk advised by the scan's whole span, as the scan in
             // one walk is: by its own, a walk of `SCAN_REST` keys, a scan of
             // the whole store read random under a cipher where the plain
@@ -3393,7 +3435,7 @@ impl Reader {
         // rests where it is long; a scan inside another read is lent what
         // that read is, and a rest of its own would be the other's.
         if self.zcensus_begin(true) && limit > SCAN_REST {
-            return self.scan_rested(from, limit, f);
+            return self.scan_rested(from, limit, (SCAN_REST, true), f);
         }
         self.scan_body(from, limit, limit, f)
     }
@@ -3410,14 +3452,19 @@ impl Reader {
     ) -> Result<usize> {
         self.advise(!self.scan_wants_readahead(span));
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
-        // Instead the segments are told exactly which value bytes this scan
-        // will walk, before it walks them. Errors are dropped: a plan that
-        // cannot be built is a scan that fetches the way it always did, not a
-        // scan that fails.
+        // Instead the segments are asked for the value bytes this scan will
+        // walk, before it walks them, and a long scan is walked a window at
+        // a time so that what is asked for is what is walked next.
         if self.opts.read_advice == ReadAdvice::Prefetch {
-            for seg in self.segs() {
-                let _ = seg.raw().prefetch_scan(from, limit);
+            let window = page_of(self.state().mean_key_bytes, 1);
+            if limit > window {
+                // Through a pointer: the walk is this function over a
+                // closure of its own, which would otherwise be a type of
+                // its own at every turn.
+                let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
+                return self.scan_rested(from, limit, (window, false), f);
             }
+            self.prefetch_walk(from, limit);
         }
         let gen = self.state().gen;
         // The snapshot outlives writes on both paths. With the block
