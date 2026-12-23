@@ -181,7 +181,7 @@ pub fn is_cpu(quantity: &str) -> bool {
 /// Whether a phase's CPU is its operations' to divide: every phase's but
 /// two. The cold reads walk every core's caches over before each round and
 /// read rounds of a control between them, and the rewrite beside reads is
-/// two kinds of operation at once, of which its count is the reads.
+/// two kinds of operation at once, in shares that move with the rates.
 fn cpu_is_of_ops(workload: &str) -> bool {
     workload != COLD_WORKLOAD && workload != BESIDE_WORKLOAD
 }
