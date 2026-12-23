@@ -2,6 +2,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 thread_local! {
+    static COUNT_OF_PARTITION: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static ID_CACHE_SWAP: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     /// Each copy `BuildCtx::copy_from_deltas` made on this thread:
     /// whether it was asked to fit, and the room its buffers hold past
@@ -10,6 +11,60 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     static LEND_SEAM: RefCell<Option<Box<dyn FnMut(&Lend, TakeAt)>>> =
         const { RefCell::new(None) };
+}
+
+/// `Reader::count_in`'s: past the partition's count of the key, and before
+/// the count of any source above it.
+pub(super) fn count_of_partition() {
+    if let Some(f) = COUNT_OF_PARTITION.with(|c| c.take()) {
+        f();
+    }
+}
+
+/// A count under `Isolation::Dirty` that a put of its key lands inside, past
+/// the partition's part of it, is the count of one version of the key: the
+/// values it held, or the put's one, never the replaced ones with it. The
+/// key has nothing in the live table, or two appends.
+#[test]
+fn a_dirty_count_a_put_lands_inside_counts_one_version() {
+    for (appends, deleted) in [(0u64, false), (2, false), (0, true), (2, true)] {
+        let d = std::env::temp_dir().join(format!("supdb-next-count-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(&d, Options::default()).unwrap();
+        db.append(b"k", b"p1");
+        db.append(b"k", b"p2");
+        db.append(b"z", b"z");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        if deleted {
+            db.delete(b"z");
+        }
+        db.append(b"other", b"o");
+        for _ in 0..appends {
+            db.append(b"k", b"a");
+        }
+        db.commit().unwrap();
+        let r = db.reader().unwrap();
+        r.set_isolation(Isolation::Dirty);
+        assert_eq!(r.count(b"k").unwrap(), 2 + appends, "the fixture");
+        let db = std::rc::Rc::new(RefCell::new(db));
+        let inside = db.clone();
+        COUNT_OF_PARTITION.with(|c| {
+            c.set(Some(Box::new(move || {
+                inside.borrow_mut().put(b"k", b"new");
+            })))
+        });
+        let n = r.count(b"k").unwrap();
+        assert!(
+            COUNT_OF_PARTITION.with(|c| c.take()).is_none(),
+            "the put landed inside the count"
+        );
+        assert_eq!(n, 2 + appends, "{appends} appends, a delete {deleted}");
+        assert_eq!(r.count(b"k").unwrap(), 1, "the count after it");
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// `BuildCtx::copy_from_deltas`'s: the copy it is about to return.

@@ -1909,9 +1909,12 @@ impl Reader {
         let fr_ix = 1 + l0.len();
         let mut probed = Probed::default();
         if !mem_empty {
-            let got = mem.get_with(hash, key, self.len_bound.get());
+            let got = mem
+                .get_with(hash, key, self.len_bound.get())
+                .map(|e| mem.look(e));
+            let masked = got.as_ref().is_some_and(|l| mem.look_tomb(l, self.wm()));
             probed.mem = Some(got);
-            if got.is_some_and(|e| mem.has_tomb(e, self.wm())) {
+            if masked {
                 return (fr_ix + st.frozen.len(), probed);
             }
         }
@@ -2660,7 +2663,7 @@ impl Reader {
         // ask was 44 instructions a read of the read pass for nothing.
         // Without them D read 0.90-0.95x and the scrambled D 0.95-0.97x at
         // three hundred thousand keys.
-        let tombs = st.has_tombstones();
+        let tombs = self.cuts();
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -2766,12 +2769,13 @@ impl Reader {
         if mem_ix >= start && !mem_empty {
             let got = match probed.mem {
                 Some(got) => got,
-                None => mem.get_with(hash, key, self.len_bound.get()),
+                None => mem
+                    .get_with(hash, key, self.len_bound.get())
+                    .map(|e| mem.look(e)),
             };
-            if let Some(e) = got {
-                let (mut offs, mut copy) = (Vec::new(), ChainCopy::default());
+            if let Some(l) = got {
                 let mut k = 0u64;
-                mem.live_values(e, self.wm(), &mut offs, &mut copy, |v| {
+                mem.look_values(&l, self.wm(), &mut Vec::new(), |v| {
                     k += 1;
                     f(v)
                 });

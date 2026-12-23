@@ -1119,7 +1119,9 @@ impl<'s> BuildCtx<'s> {
     /// live: 0 with no tombstone in the way, else one past the newest
     /// source holding one. Sources are numbered oldest to newest -- the
     /// partition 0, level-0 pieces 1 through their count, the frozen
-    /// memtables oldest first, the live one.
+    /// memtables oldest first, the live one. `look` is the live chain's,
+    /// the one its values are then read from; `None` where the snapshot
+    /// carries the key's run or the live table lacks the key.
     pub(super) fn oldest_live(
         &self,
         em: &Emit,
@@ -1127,17 +1129,15 @@ impl<'s> BuildCtx<'s> {
         o: &Over,
         held: &[(&[u8], usize, usize, u32)],
         src: Sources,
+        look: Option<&Look<'_>>,
     ) -> usize {
         let nc = src.l0.len();
         let mut start = 0usize;
         if em.tombs {
             if let Some(sk) = o.sk {
-                let live_tomb = if sk.mem == u32::MAX {
-                    false
-                } else if sk.lrun != NO_RUN && !ov.stale.contains(&sk.mem) {
-                    ov.snap.run_has_tomb(sk.lrun, self.wm)
-                } else {
-                    self.mem.has_tomb(self.mem.entry(sk.mem as usize), self.wm)
+                let live_tomb = match look {
+                    Some(l) => self.mem.look_tomb(l, self.wm),
+                    None => sk.mem != u32::MAX && ov.snap.run_has_tomb(sk.lrun, self.wm),
                 };
                 let nf = self.frozen.len();
                 if live_tomb {
@@ -1219,10 +1219,16 @@ impl<'s> BuildCtx<'s> {
                             .count()
                 })
                 <= 1;
+        // The live chain, unless the snapshot carries its run.
+        let look = o
+            .sk
+            .as_ref()
+            .filter(|sk| sk.mem != u32::MAX && (sk.lrun == NO_RUN || ov.stale.contains(&sk.mem)))
+            .map(|sk| self.mem.look(self.mem.entry(sk.mem as usize)));
         let start = if lone {
             0
         } else {
-            self.oldest_live(em, ov, o, held, src)
+            self.oldest_live(em, ov, o, held, src, look.as_ref())
         };
         if start == 0 {
             if let Some((r, pr)) = part {
@@ -1253,15 +1259,11 @@ impl<'s> BuildCtx<'s> {
                     }
                 }
             }
-            if sk.mem != u32::MAX {
-                if sk.lrun != NO_RUN && !ov.stale.contains(&sk.mem) {
-                    ov.snap.run_values(sk.lrun, self.wm, |v| f(key, v));
-                } else {
-                    let e = self.mem.entry(sk.mem as usize);
-                    let mut copy = ChainCopy::default();
-                    self.mem
-                        .live_values(e, self.wm, &mut em.scratch, &mut copy, |v| f(key, v));
-                }
+            if let Some(l) = &look {
+                self.mem
+                    .look_values(l, self.wm, &mut em.scratch, |v| f(key, v));
+            } else if sk.mem != u32::MAX {
+                ov.snap.run_values(sk.lrun, self.wm, |v| f(key, v));
             }
         }
         Ok(answered)

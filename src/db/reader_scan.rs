@@ -1725,7 +1725,7 @@ impl Reader {
                         break;
                     }
                 }
-                let tombs = *tombs.get_or_insert_with(|| self.has_tombstones());
+                let tombs = *tombs.get_or_insert_with(|| self.cuts());
                 let answered = self.emit_unsealed(
                     &mut f,
                     &mut scratch,
@@ -1750,7 +1750,7 @@ impl Reader {
             let Some((uk, sk)) = unsealed.peek(mc) else {
                 break;
             };
-            let tombs = *tombs.get_or_insert_with(|| self.has_tombstones());
+            let tombs = *tombs.get_or_insert_with(|| self.cuts());
             let answered =
                 self.emit_unsealed(&mut f, &mut scratch, tombs, (uk, &sk), None, unsealed)?;
             unsealed.advance(&mut mc);
@@ -1801,7 +1801,7 @@ impl Reader {
                     break;
                 }
             }
-            let tombs = *tombs.get_or_insert_with(|| self.has_tombstones());
+            let tombs = *tombs.get_or_insert_with(|| self.cuts());
             let answered = self.emit_unsealed(
                 f,
                 scratch,
@@ -1852,15 +1852,13 @@ impl Reader {
         let live_run = uk.mem != u32::MAX
             && uk.lrun != NO_RUN
             && !self.fs().snap_stale.borrow().contains(&uk.mem);
+        let look = (uk.mem != u32::MAX && !live_run)
+            .then(|| self.mem().look(self.mem().entry(uk.mem as usize)));
         let mut start = 0usize;
         if tombs {
-            let live_tomb = if uk.mem == u32::MAX {
-                false
-            } else if live_run {
-                snap.run_has_tomb(uk.lrun, self.wm())
-            } else {
-                self.mem()
-                    .has_tomb(self.mem().entry(uk.mem as usize), self.wm())
+            let live_tomb = match &look {
+                Some(l) => self.mem().look_tomb(l, self.wm()),
+                None => live_run && snap.run_has_tomb(uk.lrun, self.wm()),
             };
             if live_tomb {
                 start = 1 + nf;
@@ -1908,15 +1906,10 @@ impl Reader {
                 }
             }
         }
-        if uk.mem != u32::MAX {
-            if live_run {
-                snap.run_values(uk.lrun, self.wm(), |v| f(key, v));
-            } else {
-                let e = self.mem().entry(uk.mem as usize);
-                let mut copy = ChainCopy::default();
-                self.mem()
-                    .live_values(e, self.wm(), scratch, &mut copy, |v| f(key, v));
-            }
+        if let Some(l) = &look {
+            self.mem().look_values(l, self.wm(), scratch, |v| f(key, v));
+        } else if live_run {
+            snap.run_values(uk.lrun, self.wm(), |v| f(key, v));
         }
         Ok(answered)
     }
@@ -1993,7 +1986,7 @@ impl Reader {
             pi += 1;
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
-        let tombs = self.has_tombstones();
+        let tombs = self.cuts();
         let mut scratch: Vec<usize> = Vec::new();
         let mut seen = 0usize;
         let mut padv = false;
@@ -2045,13 +2038,15 @@ impl Reader {
             // oldest source whose values are live.
             let frozen = self.frozen();
             let nf = frozen.len();
+            let look = snap
+                .filter(|sk| in_unsealed && sk.mem != u32::MAX)
+                .map(|sk| self.mem().look(self.mem().entry(sk.mem as usize)));
             let mut start = 0usize;
             if tombs {
                 if let Some(sk) = snap.filter(|_| in_unsealed) {
-                    if sk.mem != u32::MAX
-                        && self
-                            .mem()
-                            .has_tomb(self.mem().entry(sk.mem as usize), self.wm())
+                    if look
+                        .as_ref()
+                        .is_some_and(|l| self.mem().look_tomb(l, self.wm()))
                     {
                         start = nc + 1 + nf;
                     } else {
@@ -2117,11 +2112,9 @@ impl Reader {
                         }
                     }
                 }
-                if sk.mem != u32::MAX && nc + 1 + nf >= start {
-                    let e = self.mem().entry(sk.mem as usize);
-                    let mut copy = ChainCopy::default();
+                if let Some(l) = &look {
                     self.mem()
-                        .live_values(e, self.wm(), &mut scratch, &mut copy, &mut emit);
+                        .look_values(l, self.wm(), &mut scratch, &mut emit);
                 }
                 unsealed.advance(&mut mc);
             }
@@ -2173,7 +2166,7 @@ impl Reader {
         };
         let l0 = st.pieces_over(np, at);
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
-        let tombs = st.has_tombstones();
+        let tombs = self.cuts();
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -2204,6 +2197,8 @@ impl Reader {
                 }
             }
         }
+        #[cfg(test)]
+        race_held::count_of_partition();
         for (i, seg) in l0.iter().enumerate() {
             if 1 + i < start {
                 continue;
@@ -2237,10 +2232,15 @@ impl Reader {
         if mem_ix >= start && !mem_empty {
             let got = match probed.mem {
                 Some(got) => got,
-                None => mem.get_with(hash, key, self.len_bound.get()),
+                None => mem
+                    .get_with(hash, key, self.len_bound.get())
+                    .map(|e| mem.look(e)),
             };
-            if let Some(e) = got {
-                n += mem.live_chain(e, self.wm()).0.len() as u64;
+            if let Some(l) = got {
+                n += match &l.copy {
+                    Some((copy, _)) => copy.len() as u64,
+                    None => mem.live_chain(l.e, self.wm()).0.len() as u64,
+                };
             }
         }
         Ok(n)

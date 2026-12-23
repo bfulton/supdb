@@ -936,7 +936,7 @@ impl Reader {
                             .mem()
                             .slot_of(k, self.len_bound.get())
                             .map_or(u32::MAX, |i| i as u32);
-                        let tombs = self.has_tombstones();
+                        let tombs = self.cuts();
                         self.patch_block(pi, b, table, k, cut, (self.mem(), slot, tombs))?;
                     }
                 }
@@ -2022,7 +2022,7 @@ impl Reader {
             wm: self.wm(),
             mem: self.mem(),
             frozen: self.frozen(),
-            tombs: self.has_tombstones(),
+            tombs: self.cuts(),
             dense_from: CACHE_DENSE,
             stale: self.fs().snap_stale.borrow(),
             offs: Some(&self.fs().emit_offs),
@@ -3911,7 +3911,7 @@ impl Reader {
         // of its keys, rather than patched key by key, lost: six pairs at
         // ten thousand read the threaded scan mix at 0.77x for 2.7x the
         // blocks built, the rebuilt block being the one the reads want.
-        let tombs = self.has_tombstones();
+        let tombs = self.cuts();
         let mut density = self.fs().settle_density.get();
         density[0] += 1;
         let mut group_end = 0usize;
