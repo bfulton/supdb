@@ -2778,13 +2778,16 @@ fn a_frozen_tables_sixteen_byte_key_is_read_beside_an_open_run() {
 /// the store is refused, in words that name the segment, with every file of
 /// its directory as it was found; put back, the store opens as itself. The
 /// section is verified against its checksum row at every open of a store
-/// in the clear (`Blob::open_with`), and nothing else stands in for it: an
+/// in the clear that checks its keys there (`KeyCheck::AtOpen`), and nothing else stands in for it: an
 /// ordered index or a form file is rebuilt, a key section is not.
 #[test]
 fn a_flipped_byte_in_a_named_segments_key_section_refuses_the_open() {
     let d = scratch("key-section-damaged");
     // A store of files: the test cuts a segment by its name.
-    let opts = common::files(common::options());
+    let opts = Options {
+        key_check: supdb::KeyCheck::AtOpen,
+        ..common::files(common::options())
+    };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
     for k in 0..3000u32 {
@@ -7103,10 +7106,14 @@ fn damaged_partition_store(name: &str) -> (std::path::PathBuf, Options) {
 fn an_open_verifies_the_key_sections_unless_told_not_to() {
     let (d, o) = damaged_partition_store("verify-at-open");
     assert_eq!(
-        o.key_check,
+        Options::default().key_check,
         supdb::KeyCheck::AtOpen,
         "the default checks at the open"
     );
+    let o = Options {
+        key_check: supdb::KeyCheck::AtOpen,
+        ..o
+    };
     let before = common::store_names(&d);
     let e = Db::open(&d, o.clone()).err().expect("the damage refused");
     assert!(
@@ -7274,6 +7281,42 @@ fn a_store_checked_at_first_read_refuses_an_open_whose_first_key_is_damaged() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The switch's count: a store built on `common::options()` opens with its segments on
+/// their checks exactly where the switch says, so that the `firstread`
+/// group's green over this binary is read after a count that its stores
+/// were checked as they are read. The group asks for this test by name
+/// (`scripts/check.sh firstread`).
+#[test]
+fn the_stores_here_are_checked_as_they_are_read_under_the_switch() {
+    let d = scratch("first-read-switch");
+    // The segment work run by the writer's calls alone, so that none is
+    // returned to the plain mapping before the count.
+    let o = Options {
+        publish_in_background: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.append(b"key", b"value");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let mut db = Db::open(&d, o).unwrap();
+    let on = common::first_read_switch();
+    assert_eq!(
+        db.segments_checked_as_read() > 0,
+        on,
+        "a store built on common::options() opens on its checks only under the switch"
+    );
+    db.settle().unwrap();
+    assert_eq!(
+        (db.segments_checked_as_read(), db.key_check_counts()[0] > 0),
+        (0, on),
+        "and is returned to the plain mapping"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store of a partition and level-0 pieces, closed: written under
 /// `AtFirstRead`, so that its pieces' indexes carry their facts, for the
 /// tests of a store reopened checked at first read.
@@ -7352,7 +7395,7 @@ fn the_route_stays_over_kept_damage_once_every_segment_is_returned() {
 /// Checked at first read (`KeyCheck::AtFirstRead`), a store's segments
 /// return to the plain mapping once every piece of each is verified: the
 /// segment work verifies the pieces no read touched (`Db::settle` waits for
-/// it), each segment is opened again on its file's mapping and published,
+/// it), a state with each segment on its file's plain mapping is published,
 /// and a handle -- the writer's and one claimed before the return alike --
 /// drops the route its reads ended through at its next read, so its reads
 /// are a store's that verified at its open. Every key reads as written
@@ -7953,9 +7996,9 @@ fn a_return_whose_rank_fails_is_not_tried_again() {
 }
 
 /// Checked at first read, a partition's form file stands across the
-/// segment's return to the plain mapping: the returned segment, opened
-/// again with an empty cell, has its file attached before the settle that
-/// returned it ends, and its reads go to the form.
+/// segment's return to the plain mapping: the returned segment is the one
+/// the file was attached to, by its identity, and holds it with nothing
+/// attached again, and its reads go to the form.
 #[test]
 fn a_partitions_form_file_stands_across_its_return() {
     let (d, o) = lone_piece_store("first-read-return-form", false);
@@ -7979,8 +8022,7 @@ fn a_partitions_form_file_stands_across_its_return() {
         "premise: the segment returned"
     );
     let after = db.zpage_form_files();
-    assert_eq!(after.len(), 1, "the file attached across the return");
-    assert_ne!(after[0].1, before[0].1, "attached to the returned segment");
+    assert_eq!(after, before, "the same file of the same segment");
     let reads = db.zpage_counts().reads;
     for k in (0..3000u32).step_by(97) {
         assert_eq!(
@@ -28484,7 +28526,7 @@ fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
 #[test]
 fn a_reader_past_the_tables_first_slots_is_served_and_its_pin_holds() {
     let d = scratch("readers-past");
-    let mut db = Db::create(&d, Options::default()).unwrap();
+    let mut db = Db::create(&d, common::defaults()).unwrap();
     db.put(b"k", b"v1");
     db.commit().unwrap();
     // The first array's 256, the first chunk's 256, and three of the

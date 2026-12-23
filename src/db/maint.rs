@@ -2278,6 +2278,14 @@ impl Maint {
         landed: Option<&std::sync::Arc<MemTable>>,
         fresh: Option<std::sync::Arc<MemTable>>,
     ) {
+        // The state read below, and the forms and the tables it names, are
+        // this operation's to follow: the writer publishes beside this
+        // thread, and what it replaces is freed once nobody pinned could
+        // hold it.
+        debug_assert!(
+            self.r.depth.get() > 0,
+            "a segment publish outside an operation"
+        );
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
@@ -3033,6 +3041,7 @@ impl Maint {
     pub(super) fn apply_promotion(&mut self, named: Vec<(usize, String, String)>) -> Result<()> {
         let mut old_names = Vec::with_capacity(named.len());
         let mut segs = self.segs().to_vec();
+        let mut replaced = Vec::with_capacity(named.len());
         for (si, old, new) in named {
             vault::hard_link(self.dir.join(&old), self.dir.join(&new))?;
             // A segment is immutable once open, so the promoted one is
@@ -3088,12 +3097,32 @@ impl Maint {
                 _ if seg.lazy.as_deref().is_some_and(|l| l.unverified) => seg.lazy = None,
                 _ => {}
             }
-            segs[si] = std::sync::Arc::new(seg);
+            // A partition whose fence closes under the pieces promoted
+            // above it is the partition it was, over the same bytes and
+            // under the same form file's name: what the store decided of it
+            // and the form file that serves it are taken over
+            // (`Seg::take_over`). Dropped on purpose is what stands on its
+            // fences or its reader: the ranks and the bounds a piece keeps
+            // against the partitions, which no partition is asked for, and
+            // the identity of its key sequence, by which a cached block
+            // vouches for its keys' ranks, since the blocks are cut and the
+            // last one ends by the fences that have changed.
+            seg.take_over(&segs[si]);
+            // The open above read the ordered index whole, where the form
+            // file serving the partition had its pages dropped: owed again.
+            if seg.z.get().is_some() && z_drop_now(&self.opts, &self.shared) {
+                seg.z_drop_noted.store(true, AtomicOrdering::Release);
+            }
+            let seg = std::sync::Arc::new(seg);
+            replaced.push((std::mem::replace(&mut segs[si], seg.clone()), seg));
             old_names.push(old);
         }
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;
         self.publish_segs(segs);
+        for (old, new) in &replaced {
+            self.builds_follow(old, new);
+        }
         self.publish()?;
         for old in old_names {
             self.retire_seg(&old);

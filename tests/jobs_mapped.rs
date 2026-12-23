@@ -183,7 +183,7 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     let d = common::scratch("jobsmapped-crash");
     let opts = || Options {
         zpages: supdb::ZPages::Off,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::create(&d, opts()).unwrap();
     for k in 0..60_000u32 {

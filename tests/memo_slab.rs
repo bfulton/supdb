@@ -42,7 +42,7 @@ fn life(name: &str, slab: bool) -> Life {
         zpages_min_bytes: 0,
         zpages_stride: ZStride::Off,
         zpages_memo_slab: slab,
-        ..Options::default()
+        ..common::defaults()
     };
     let cells_before = Db::memo_cells_taken();
     let mut db = Db::create(&d, opts).unwrap();

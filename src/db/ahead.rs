@@ -28,6 +28,21 @@ impl<T> Default for IdCache<T> {
 }
 
 impl<T> IdCache<T> {
+    /// A second cache of the values this one holds, each counted once more:
+    /// for a segment that replaces another over the same bytes.
+    pub(super) fn again(&self) -> IdCache<T> {
+        let to = IdCache::default();
+        let mut p = self.head.load(AtomicOrdering::Acquire);
+        while !p.is_null() {
+            // SAFETY: published whole by `put` and freed only with the
+            // cache.
+            let n = unsafe { &*p };
+            to.put(n.id, n.val.clone());
+            p = n.next;
+        }
+        to
+    }
+
     /// `f` on every value, for `Reader::memory_census`.
     pub(super) fn each(&self, mut f: impl FnMut(&T)) {
         let mut p = self.head.load(AtomicOrdering::Acquire);

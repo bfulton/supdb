@@ -306,7 +306,8 @@ impl Db {
     /// key space.
     /// The layout of `segs` (`State::layout`) as a publish over `cur`
     /// makes it: a partition keeps its predecessor's -- the one at the
-    /// same fences -- when it is that partition, or one a merge rewrote
+    /// same fences -- when it is that partition, or that one returned to the
+    /// plain mapping, which keeps its reader's identity, or one a merge rewrote
     /// over the same blocks; any other takes its own.
     pub(super) fn layout_of(
         cur: &State,
@@ -321,7 +322,7 @@ impl Db {
             .map(|seg| {
                 let was = parts.iter().position(|q| q.lo == seg.lo && q.hi == seg.hi);
                 match was {
-                    Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
+                    Some(q) if parts[q].blob.id() == seg.blob.id() => cur.layout[q],
                     Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
                     _ => seg.blob.id(),
                 }

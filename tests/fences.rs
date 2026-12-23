@@ -2922,8 +2922,11 @@ fn a_piece_below_its_fence_reads_and_merges(name: &str, emptied: usize, opts: fn
         "the widened piece stands unaligned"
     );
     // Checked as they are read, the segments are read once each has been
-    // returned to the plain mapping, opened again by its name.
-    if (s.opts)().key_check == supdb::KeyCheck::AtFirstRead {
+    // returned to the plain mapping. Under a cipher the check is the read's
+    // own and there is nothing to return.
+    if (s.opts)().key_check == supdb::KeyCheck::AtFirstRead
+        && matches!((s.opts)().encryption, supdb::Encryption::None)
+    {
         common::wait_for("every segment returned to the plain mapping", || {
             db.segments_checked_as_read() == 0
         });

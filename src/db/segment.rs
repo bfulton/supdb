@@ -1153,10 +1153,11 @@ pub(super) struct Seg {
     /// the ratio `seal_threshold` is calibrated at.
     pub(super) data: u64,
     /// The partition's form file (`Options::zpages`), once one is attached:
-    /// set once, never cleared, freed with the segment. A segment that
-    /// replaces another -- a merge's output, a promotion's re-open -- starts
-    /// with an empty cell, and its reads go to the raw form until the
-    /// form file is attached again.
+    /// taken out where it leaves service, and given up with the segment. A
+    /// segment over the same bytes as the one it replaces -- one returned to
+    /// the plain mapping, a promotion's re-open -- holds the same form file
+    /// (`Seg::take_over`); a merge's output is another file and starts with
+    /// an empty cell, its reads the raw form's until one is attached.
     pub(super) z: zfile::ZCell,
     /// Why a partition was given no form file, for the life of the segment,
     /// as `zfile::Decline::code` numbers the reasons (`zfile::DECLINED_FAILED`
@@ -1230,7 +1231,7 @@ pub(super) struct Seg {
     /// the store reads as out of core and the raw form serves this
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
-    pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+    pub(super) heads: std::sync::Mutex<Option<std::sync::Arc<HeadsBuf>>>,
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing

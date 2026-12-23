@@ -47,14 +47,14 @@ impl Seg {
         // SAFETY: the copy is whole, and it is freed with the segment or
         // through the epoch by whoever takes it out (`disown_heads`).
         unsafe { self.ord.set_heads(p) };
-        *held = Some(HeadsBuf { p, len: src.len() });
+        *held = Some(std::sync::Arc::new(HeadsBuf { p, len: src.len() }));
         true
     }
 
     /// The copy taken out and the index's reads returned to the mapping:
     /// for the caller to retire through the epoch, since a reader pinned
     /// before this may have loaded the copy's address.
-    pub(super) fn disown_heads(&self) -> Option<HeadsBuf> {
+    pub(super) fn disown_heads(&self) -> Option<std::sync::Arc<HeadsBuf>> {
         let mut held = self.heads.lock().unwrap_or_else(|e| e.into_inner());
         let buf = held.take()?;
         self.ord.reset_heads();
@@ -615,6 +615,178 @@ impl Seg {
         })
     }
 
+    /// This segment with its checks behind it: every piece of its key
+    /// section verified (`SegLazy::keys`), it reads the plain mapping under
+    /// it (`Blob::plain`) and is otherwise the segment it was, over the same
+    /// file, the same mapping and the same identity. Nothing is opened or
+    /// read, so nothing a read, a build or a drop did to the segment is done
+    /// again or forgotten. `None` where there is no mapped file under it.
+    /// For the segment work's thread, which is the one that takes a form
+    /// file or a heads' copy out of a segment.
+    pub(super) fn returned(&self) -> Option<Seg> {
+        // Taken apart by name, so that a field added does not compile until
+        // it is said here to be carried, made again or dropped.
+        let Seg {
+            blob,
+            keyseq,
+            #[cfg(feature = "testing")]
+                raw_touches: _,
+            name,
+            ranks,
+            bounds,
+            level,
+            seq,
+            // Where its open left it and not its name's: a piece laid below
+            // its name's low fence was widened to where its keys lie
+            // (`Db::widen_below_fence`).
+            lo,
+            hi,
+            bloom,
+            ord,
+            ord_rebuilt,
+            // Dropped: every piece is verified, so nothing is left to a
+            // read, and a build verifies nothing (`Seg::build_verify`).
+            lazy: _,
+            tombs,
+            bare,
+            data,
+            z: _,
+            z_declined: _,
+            z_hot_asked: _,
+            z_drop_noted: _,
+            z_stride_no: _,
+            key0_len,
+            below_fence,
+            slot_ask,
+            key_hash,
+            hot_reads16: _,
+            z_rebuilds: _,
+            z_retry: _,
+            z_backoff: _,
+            z_warmed: _,
+            z_ahead_cold: _,
+            heads: _,
+        } = self;
+        let mut seg = Seg {
+            blob: SegBlob(blob.0.plain()?),
+            keyseq: *keyseq,
+            #[cfg(feature = "testing")]
+            raw_touches: AtomicU64::new(0),
+            name: name.clone(),
+            ranks: ranks.again(),
+            bounds: bounds.again(),
+            level: *level,
+            seq: *seq,
+            lo: lo.clone(),
+            hi: hi.clone(),
+            bloom: bloom.clone(),
+            ord: ord.again()?,
+            ord_rebuilt: *ord_rebuilt,
+            lazy: None,
+            tombs: *tombs,
+            bare: *bare,
+            data: *data,
+            // Below, with everything else the two routes carry.
+            z: zfile::ZCell::new(),
+            z_declined: Default::default(),
+            z_hot_asked: Default::default(),
+            z_drop_noted: Default::default(),
+            z_stride_no: Default::default(),
+            key0_len: *key0_len,
+            below_fence: *below_fence,
+            slot_ask: *slot_ask,
+            key_hash: *key_hash,
+            hot_reads16: Default::default(),
+            z_rebuilds: Default::default(),
+            z_retry: Default::default(),
+            z_backoff: Default::default(),
+            z_warmed: Default::default(),
+            z_ahead_cold: Default::default(),
+            heads: Default::default(),
+        };
+        seg.take_over(self);
+        Some(seg)
+    }
+
+    /// What the store has decided, counted and attached for `old`, taken
+    /// over by this segment, which replaces it over the same bytes: the
+    /// segment returned to the plain mapping (`returned`) and a promotion's
+    /// re-open under its new name (`Maint::apply_promotion`). The form file
+    /// and the heads' copy are the ones `old` holds, each counted once more,
+    /// since `old` stands until its last reader has left. A read still
+    /// counted on `old` after this is not on this one: the heat is a
+    /// sample's, and those reads are the ones in flight at the publish.
+    pub(super) fn take_over(&mut self, old: &Seg) {
+        let Seg {
+            z,
+            z_declined,
+            z_hot_asked,
+            z_drop_noted,
+            z_stride_no,
+            hot_reads16,
+            z_rebuilds,
+            z_retry,
+            z_backoff,
+            z_warmed,
+            z_ahead_cold,
+            heads,
+            #[cfg(feature = "testing")]
+            raw_touches,
+            // The file's own, its name's and its open's, which each caller
+            // answers for.
+            blob: _,
+            keyseq: _,
+            name: _,
+            ranks: _,
+            bounds: _,
+            level: _,
+            seq: _,
+            lo: _,
+            hi: _,
+            bloom: _,
+            ord: _,
+            ord_rebuilt: _,
+            lazy: _,
+            tombs: _,
+            bare: _,
+            data: _,
+            key0_len: _,
+            below_fence: _,
+            slot_ask: _,
+            key_hash: _,
+        } = old;
+        let byte = |b: &std::sync::atomic::AtomicU8| {
+            std::sync::atomic::AtomicU8::new(b.load(AtomicOrdering::Relaxed))
+        };
+        let word = |w: &AtomicU64| AtomicU64::new(w.load(AtomicOrdering::Relaxed));
+        let flag = |f: &std::sync::atomic::AtomicBool| {
+            std::sync::atomic::AtomicBool::new(f.load(AtomicOrdering::Acquire))
+        };
+        self.z = z.share();
+        self.z_declined = byte(z_declined);
+        self.z_hot_asked = byte(z_hot_asked);
+        self.z_drop_noted = flag(z_drop_noted);
+        self.z_stride_no = byte(z_stride_no);
+        self.hot_reads16 = word(hot_reads16);
+        self.z_rebuilds = byte(z_rebuilds);
+        self.z_retry = std::sync::Mutex::new(*z_retry.lock().unwrap_or_else(|e| e.into_inner()));
+        self.z_backoff = word(z_backoff);
+        self.z_warmed = flag(z_warmed);
+        self.z_ahead_cold = flag(z_ahead_cold);
+        #[cfg(feature = "testing")]
+        {
+            self.raw_touches = word(raw_touches);
+        }
+        let held = heads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(buf) = &held {
+            // SAFETY: a copy of the heads of these same bytes, whole since
+            // `own_heads` made it, and held by this segment as `old` holds
+            // it, to be given up through the epoch (`disown_heads`).
+            unsafe { self.ord.set_heads(buf.p) };
+        }
+        self.heads = std::sync::Mutex::new(held);
+    }
+
     /// A failed form file build scheduled for another try: after the
     /// segment's backoff, which starts at `base_ms` and doubles at each
     /// failure up to an hour.
@@ -1112,5 +1284,320 @@ impl Seg {
     #[inline]
     pub(super) fn may_reach(&self, from: &[u8]) -> bool {
         self.hi.as_ref().is_none_or(|h| from < h.as_slice())
+    }
+}
+
+/// What a segment is replaced by itself over the same bytes keeps
+/// (`Seg::take_over`), by each of the two ways it is: returned to the plain
+/// mapping (`Seg::returned`) and opened again under a promotion's name
+/// (`Maint::apply_promotion`).
+#[cfg(test)]
+mod taken_over_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-taken-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The segment work run by the writer's calls alone, no form file built,
+    /// and partitions a load of three thousand keys leaves several of.
+    fn opts() -> Options {
+        Options {
+            key_check: KeyCheck::AtFirstRead,
+            publish_in_background: false,
+            partition_bytes: Some(64 << 10),
+            direct_puts: false,
+            direct_ingest: false,
+            zpages: ZPages::Off,
+            ..Options::default()
+        }
+    }
+
+    fn load(db: &mut Db, keys: std::ops::Range<u32>) {
+        for k in keys {
+            db.append(format!("key-{k:05}").as_bytes(), &[b'v'; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+
+    /// Everything the store decides, counts or attaches for a segment after
+    /// its open, but the form file: each a value apart from the one a
+    /// segment opens with.
+    fn mark(seg: &Seg) {
+        seg.z_declined.store(3, AtomicOrdering::Relaxed);
+        seg.z_hot_asked.store(1, AtomicOrdering::Relaxed);
+        seg.z_drop_noted.store(true, AtomicOrdering::Release);
+        seg.z_stride_no.store(5, AtomicOrdering::Relaxed);
+        seg.hot_reads16.store(7, AtomicOrdering::Relaxed);
+        seg.z_rebuilds.store(2, AtomicOrdering::Relaxed);
+        *seg.z_retry.lock().unwrap() = Some(std::time::Instant::now());
+        seg.z_backoff.store(11, AtomicOrdering::Relaxed);
+        seg.z_warmed.store(true, AtomicOrdering::Release);
+        seg.z_ahead_cold.store(true, AtomicOrdering::Release);
+        assert!(seg.own_heads(None), "premise: a copy of the heads made");
+        #[cfg(feature = "testing")]
+        seg.raw_touches.store(13, AtomicOrdering::Relaxed);
+    }
+
+    /// `new` holds what `mark` left on `old`, and the copy of the heads is
+    /// the one `old` reads, which its index reads too.
+    fn holds_the_marks(new: &Seg, old: &Seg) {
+        let byte = |b: &std::sync::atomic::AtomicU8| b.load(AtomicOrdering::Relaxed);
+        assert_eq!(byte(&new.z_declined), 3, "the decline");
+        assert_eq!(byte(&new.z_hot_asked), 1, "the hot-raw policy's ask");
+        assert!(
+            new.z_drop_noted.load(AtomicOrdering::Acquire),
+            "the drop owed"
+        );
+        assert_eq!(byte(&new.z_stride_no), 5, "the stride form's decline");
+        assert_eq!(new.hot_reads16.load(AtomicOrdering::Relaxed), 7, "the heat");
+        assert_eq!(byte(&new.z_rebuilds), 2, "the rebuilds counted");
+        let retry = *old.z_retry.lock().unwrap();
+        assert!(retry.is_some(), "premise: a retry marked");
+        assert_eq!(*new.z_retry.lock().unwrap(), retry, "the retry's time");
+        assert_eq!(new.z_backoff.load(AtomicOrdering::Relaxed), 11, "backoff");
+        assert!(new.z_warmed.load(AtomicOrdering::Acquire), "the warm");
+        assert!(
+            new.z_ahead_cold.load(AtomicOrdering::Acquire),
+            "found cold ahead"
+        );
+        #[cfg(feature = "testing")]
+        assert_eq!(new.raw_touches.load(AtomicOrdering::Relaxed), 13);
+        let (a, b) = (new.heads.lock().unwrap(), old.heads.lock().unwrap());
+        let (a, b) = (a.as_ref().expect("the heads' copy"), b.as_ref().unwrap());
+        assert!(Arc::ptr_eq(a, b), "the copy of the heads made once");
+        assert!(new.ord.heads_owned(), "the index reads the copy");
+    }
+
+    /// A segment returned to the plain mapping is the segment it was: the
+    /// same mapping under the same identity, so that whatever is cached by
+    /// it is its own still, with its fences, facts and flags, what was
+    /// computed for its blocks, and every mark the store left on it; and it
+    /// is on no check.
+    #[test]
+    fn a_returned_segment_is_the_segment_it_was() {
+        let d = scratch("returned");
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, 0..3000);
+        db.delete(b"key-00007");
+        db.commit().unwrap();
+        drop(db);
+        // The log's writes sealed at the open into a piece with a delete,
+        // over the partition.
+        let db = Db::open(&d, opts()).unwrap();
+        let _entered = db.entered();
+        let old = db
+            .segs()
+            .iter()
+            .find(|s| s.lazy.as_ref().is_some_and(|l| l.keys.is_some()))
+            .expect("premise: a segment on its checks")
+            .clone();
+        mark(&old);
+        old.ranks.put(41, Arc::new(vec![1]));
+        old.bounds.put(43, Arc::new(vec![2]));
+        // What an open finds of a segment and no segment here has: a fence
+        // that is not its name's, and its flags.
+        let mut was = old.returned().expect("a mapped segment");
+        was.lo = b"a widened fence".to_vec();
+        was.hi = Some(b"its other".to_vec());
+        was.tombs = true;
+        was.bare = true;
+        was.ord_rebuilt = true;
+        was.below_fence = true;
+        let new = was.returned().expect("a plain segment again");
+        assert_eq!(new.blob.id(), old.blob.id(), "the identity");
+        assert_eq!(new.keyseq.0, old.keyseq.0, "the key sequence's");
+        assert_eq!(new.name, old.name);
+        assert_eq!(
+            (new.level, new.seq, new.data),
+            (old.level, old.seq, old.data)
+        );
+        assert_eq!((&new.lo, &new.hi), (&was.lo, &was.hi), "the fences");
+        assert!(new.tombs && new.bare && new.ord_rebuilt && new.below_fence);
+        assert_eq!(new.bloom.is_some(), old.bloom.is_some());
+        assert_eq!(new.key0_len, old.key0_len);
+        assert_eq!(new.slot_ask, old.slot_ask, "the same bytes at one address");
+        assert_eq!(new.ranks.get(41).as_deref(), Some(&vec![1]));
+        assert_eq!(new.bounds.get(43).as_deref(), Some(&vec![2]));
+        assert!(new.lazy.is_none(), "on no check");
+        holds_the_marks(&new, &old);
+        drop(_entered);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A partition whose fence closes under a piece promoted above it is
+    /// opened again under its new name with every mark the store left on
+    /// it. What stands on its fences starts empty: the identity of its key
+    /// sequence.
+    #[test]
+    fn a_partition_a_promotion_closes_keeps_what_was_decided_of_it() {
+        let d = scratch("promoted");
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, 0..3000);
+        let old = last(&db);
+        mark(&old);
+        let before = db.promotions().0;
+        load(&mut db, 3000..6000);
+        assert!(db.promotions().0 > before, "premise: the piece promoted");
+        let new = at(&db, &old);
+        assert!(new.hi.is_some(), "premise: closed");
+        assert_eq!(new.data, old.data, "premise: over the same records");
+        holds_the_marks(&new, &old);
+        assert_ne!(new.keyseq.0, old.keyseq.0, "another key sequence");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Form files built as soon as a partition is there, each held before
+    /// it starts.
+    fn building(o: Options) -> Options {
+        Options {
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            zpages_eager: true,
+            zpages_hold_build: true,
+            ..o
+        }
+    }
+
+    /// The store's last partition: the one a promotion closes.
+    fn last(db: &Db) -> Arc<Seg> {
+        let _entered = db.entered();
+        let seg = db.segs().iter().rfind(|s| s.level > 0);
+        let seg = seg.expect("a partition").clone();
+        assert!(seg.hi.is_none(), "premise: open above");
+        seg
+    }
+
+    /// The partition of the store that starts where `old` does.
+    fn at(db: &Db, old: &Seg) -> Arc<Seg> {
+        let _entered = db.entered();
+        let seg = db.segs().iter().find(|s| s.level > 0 && s.lo == old.lo);
+        seg.expect("the partition").clone()
+    }
+
+    /// The build in flight, one told to fail (`Db::fail_next_zpage_build`),
+    /// ends, and the failure is on the store's
+    /// segment: its retry is set where the next look reads it.
+    fn the_failure_is_the_live_segments(db: &mut Db, old: &Seg) {
+        let live = at(db, old);
+        assert!(!std::ptr::eq(&*live, old), "premise: replaced");
+        db.hold_zpage_build(false);
+        db.with_maint(|m| {
+            let b = m.zbuild.take().expect("premise: a build in flight");
+            assert!(live.z_retry.lock().unwrap().is_none(), "premise");
+            m.z_collect(b);
+            assert!(
+                live.z_retry.lock().unwrap().is_some(),
+                "the build's failure noted on a segment no longer the store's"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A form file's build in flight as its segment is returned is the
+    /// returned segment's from there on.
+    #[test]
+    fn a_build_in_flight_follows_a_returned_segment() {
+        let d = scratch("build-returned");
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, 0..3000);
+        drop(db);
+        let mut db = Db::open(&d, building(opts())).unwrap();
+        db.fail_next_zpage_build();
+        let old = db
+            .with_maint(|m| {
+                m.z_step();
+                let b = m.zbuild.as_ref().expect("premise: a build in flight");
+                let old = b.seg.clone();
+                assert!(old.lazy.is_some(), "premise: of a segment on its checks");
+                while m.key_check_step(std::time::Duration::from_secs(1)) {}
+                Ok(old)
+            })
+            .unwrap();
+        the_failure_is_the_live_segments(&mut db, &old);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// And one in flight as a promotion closes its partition is the
+    /// partition's under its new name.
+    #[test]
+    fn a_build_in_flight_follows_a_partition_a_promotion_closes() {
+        let d = scratch("build-promoted");
+        let mut db = Db::create(&d, opts()).unwrap();
+        load(&mut db, 0..3000);
+        drop(db);
+        let o = Options {
+            key_check: KeyCheck::AtOpen,
+            ..building(opts())
+        };
+        let mut db = Db::open(&d, o).unwrap();
+        let old = last(&db);
+        db.fail_next_zpage_build();
+        db.with_maint(|m| {
+            // Every partition but the last left to no build.
+            for s in m.segs().iter().filter(|s| s.lo != old.lo) {
+                s.z_declined.store(1, AtomicOrdering::Relaxed);
+            }
+            m.z_step();
+            let b = m.zbuild.as_ref().expect("premise: a build in flight");
+            assert!(Arc::ptr_eq(&b.seg, &old), "premise: of the last partition");
+            Ok(())
+        })
+        .unwrap();
+        let before = db.promotions().0;
+        load(&mut db, 3000..6000);
+        assert!(db.promotions().0 > before, "premise: the piece promoted");
+        the_failure_is_the_live_segments(&mut db, &old);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A segment returned, and a partition a promotion closes, hold the form
+    /// file the segment they replace holds, attached once: a page damage was
+    /// found in is known to both, and its bytes are mapped once.
+    #[test]
+    fn the_form_file_moves_and_is_not_attached_again() {
+        let d = scratch("form");
+        let o = Options {
+            zpages_hold_build: false,
+            ..building(opts())
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        load(&mut db, 0..3000);
+        db.zpages_settle().unwrap();
+        drop(db);
+        let mut db = Db::open(&d, o).unwrap();
+        let first = last(&db);
+        let serving = |db: &Db| {
+            let seg = at(db, &first);
+            let z = seg.z.get().expect("a form file serving");
+            (std::ptr::from_ref(z), seg.lazy.is_some(), seg.name.clone())
+        };
+        let (z, lazy, name) = serving(&db);
+        assert!(lazy, "premise: on its checks, its form file attached");
+        db.with_maint(|m| {
+            while m.key_check_step(std::time::Duration::from_secs(1)) {}
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(serving(&db), (z, false, name.clone()), "returned");
+        let before = db.promotions().0;
+        load(&mut db, 3000..6000);
+        assert!(db.promotions().0 > before, "premise: the piece promoted");
+        let (now, _, closed) = serving(&db);
+        assert_ne!(closed, name, "premise: closed under another name");
+        assert_eq!(now, z, "the partition's form file through a promotion");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

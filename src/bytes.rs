@@ -443,12 +443,6 @@ pub struct MmapBytes {
     lend: u64,
     len: u64,
     own: Own,
-    /// What a mapping of part of a file holds on for as long as it stands
-    /// (`from_map_held`), behind `own` and so dropped once the mapping has
-    /// gone. Beside the kind and no kind of its own: a mapped part of a
-    /// file is a mapped file in every answer, and a third kind was a third
-    /// arm in every match a reader of a mapped file makes.
-    _hold: Option<Box<Box<dyn MapHeld>>>,
     /// Whether every byte lent has passed a check of every byte: a mapped
     /// file checks nothing; a paged mapping's pager -- the cipher's --
     /// checks each chunk's tag; and a mapped file lent through checks of
@@ -465,8 +459,22 @@ pub struct MmapBytes {
 // checks anything, so a third kind is given its own answer in both.
 #[cfg(not(target_family = "wasm"))]
 enum Own {
-    Map(memmap2::Mmap),
+    Map(std::sync::Arc<Mapped>),
     Paged(std::sync::Arc<dyn Paging>),
+}
+
+/// A mapped file, counted: a source lent through checks and the plain one
+/// that follows it (`MmapBytes::plain`) are over one mapping, which goes
+/// with the last of them.
+#[cfg(not(target_family = "wasm"))]
+struct Mapped {
+    map: memmap2::Mmap,
+    /// What a mapping of part of a file holds on for as long as it stands
+    /// (`MmapBytes::from_map_held`), behind `map` and so dropped once the
+    /// mapping has gone. Beside the kind and no kind of its own: a mapped
+    /// part of a file is a mapped file in every answer, and a third kind
+    /// was a third arm in every match a reader of a mapped file makes.
+    _hold: Option<Box<dyn MapHeld>>,
 }
 
 /// What a mapping of part of a file holds on for as long as it stands
@@ -551,6 +559,11 @@ pub(crate) trait Paging: Send + Sync {
     /// them mapped (`Bytes::mapped_share`). `None` for an empty range or
     /// where the kernel will not say.
     fn mapped(&self, off: u64, len: usize) -> Option<f64>;
+    /// The mapped file this lends through checks of its own
+    /// (`MmapBytes::checked`), for `MmapBytes::plain`; a pager has none.
+    fn checks_mapped(&self) -> Option<&MmapBytes> {
+        None
+    }
 }
 
 /// What a mapped file read as a paged one is held to before it lends a
@@ -662,6 +675,9 @@ impl Paging for CheckedMap {
     fn mapped(&self, off: u64, len: usize) -> Option<f64> {
         self.map.mapped_share(off, len)
     }
+    fn checks_mapped(&self) -> Option<&MmapBytes> {
+        Some(&self.map)
+    }
 }
 
 /// The token `Paging::base_address` takes: made in this module alone (its
@@ -728,27 +744,39 @@ impl MmapBytes {
 
     /// A mapping already made, under the contract `open` takes.
     pub fn from_map(map: memmap2::Mmap) -> MmapBytes {
+        MmapBytes::over(std::sync::Arc::new(Mapped { map, _hold: None }))
+    }
+
+    /// All of a mapped file, lent on the bounds check alone.
+    fn over(mapped: std::sync::Arc<Mapped>) -> MmapBytes {
         MmapBytes {
-            ptr: map.as_ptr(),
-            lend: map.len() as u64,
-            len: map.len() as u64,
-            own: Own::Map(map),
-            _hold: None,
+            ptr: mapped.map.as_ptr(),
+            lend: mapped.map.len() as u64,
+            len: mapped.map.len() as u64,
+            own: Own::Map(mapped),
             authenticated: false,
+        }
+    }
+
+    /// The mapped file under this source, lent on the bounds check alone
+    /// over the same mapping: a mapped file's own, and the one a source
+    /// lent through checks (`checked`) checks. `None` for a pager's, which
+    /// has none. No page is mapped again and no address moves, so what was
+    /// taken of the one stands for the other.
+    pub(crate) fn plain(&self) -> Option<MmapBytes> {
+        match &self.own {
+            Own::Map(m) => Some(MmapBytes::over(m.clone())),
+            Own::Paged(p) => p.checks_mapped()?.plain(),
         }
     }
 
     /// A mapping of part of a file, under the contract `open` takes, and
     /// `held` kept until the mapping has gone.
     pub(crate) fn from_map_held(map: memmap2::Mmap, held: Box<dyn MapHeld>) -> MmapBytes {
-        MmapBytes {
-            ptr: map.as_ptr(),
-            lend: map.len() as u64,
-            len: map.len() as u64,
-            own: Own::Map(map),
-            _hold: Some(Box::new(held)),
-            authenticated: false,
-        }
+        MmapBytes::over(std::sync::Arc::new(Mapped {
+            map,
+            _hold: Some(held),
+        }))
     }
 
     /// A mapped file lent as a paged mapping is, a range at a time, each
@@ -804,7 +832,6 @@ impl MmapBytes {
             lend: 0,
             len: pager.size(),
             own: Own::Paged(pager),
-            _hold: None,
             authenticated: true,
         }
     }
@@ -899,7 +926,7 @@ impl MmapBytes {
     /// `Own` answers here and there on its own terms.
     fn map(&self) -> Option<&memmap2::Mmap> {
         match &self.own {
-            Own::Map(m) => Some(m),
+            Own::Map(m) => Some(&m.map),
             Own::Paged(_) => None,
         }
     }
@@ -1051,7 +1078,7 @@ impl Bytes for MmapBytes {
     fn advise_random(&self) {
         match &self.own {
             Own::Map(m) => {
-                let _ = m.advise(memmap2::Advice::Random);
+                let _ = m.map.advise(memmap2::Advice::Random);
             }
             Own::Paged(p) => p.advise(true),
         }
@@ -1059,7 +1086,7 @@ impl Bytes for MmapBytes {
     fn advise_normal(&self) {
         match &self.own {
             Own::Map(m) => {
-                let _ = m.advise(memmap2::Advice::Normal);
+                let _ = m.map.advise(memmap2::Advice::Normal);
             }
             Own::Paged(p) => p.advise(false),
         }

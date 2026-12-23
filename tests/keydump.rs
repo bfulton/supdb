@@ -104,7 +104,7 @@ fn options() -> Options {
         partition_bytes: Some(256 << 10),
         l0_trigger: 2,
         one_file: common::one_file_switch(),
-        ..Options::default()
+        ..common::defaults()
     }
 }
 

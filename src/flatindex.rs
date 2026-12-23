@@ -2529,6 +2529,7 @@ pub fn encode_inline(
 /// and re-parsing the header on every lookup to dodge that would put fifteen
 /// header reads on a path whose whole purpose is to be short. The section is
 /// passed back in at each call instead.
+#[derive(Clone)]
 pub struct FlatIndex {
     hash: (usize, usize),
     /// How the section's keys hash: by its version, and under its seed.
