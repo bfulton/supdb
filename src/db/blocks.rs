@@ -739,7 +739,7 @@ impl Source {
         }
         if maps(len, self.mapped) && !self.maps_huge(len) {
             if let Some(pool) = &self.pool {
-                if pool.give(p, len) {
+                if pool.give(p, len) || pool.give_for_longer(p, len) {
                     return;
                 }
             }
@@ -757,8 +757,9 @@ impl Source {
 /// once every dozen updates -- and the table after it asks for the same
 /// lengths: arena blocks of four megabytes, slab blocks, an index that
 /// doubles from a thousand slots. The pool keeps at most `cap` bytes, the
-/// rest unmapped as before, and none while it is off (`set_on`): what it
-/// holds is resident memory the store's other tenants, the page cache's
+/// rest unmapped but where a longer block than any an arena is made of
+/// can go for it (`BlockPool::give_for_longer`); and none while it is off
+/// (`set_on`): what it holds is resident memory the store's other tenants, the page cache's
 /// among them, cannot have, so the store turns it off out of core. Its
 /// blocks stay mapped and counted (`mapped_bytes`, `LIVE`), and go back to
 /// the kernel when it is turned off or dropped, which is the last table's
@@ -860,6 +861,40 @@ impl BlockPool {
         held.give(p as usize, len);
         self.bytes.fetch_add(len, Ordering::Relaxed);
         self.gives.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// `give` for a table's block where the pool is on and at its cap: kept
+    /// in the place of longer blocks past an arena's own length, the
+    /// longest first, which go back to the kernel; false, and nothing
+    /// moved, where those held leave no room. A length past an arena's
+    /// block is one value's own, which the next table asks for only where
+    /// it is given a value of that very length, and the lengths every table
+    /// asks for are the shorter ones: with each kept in the order it came,
+    /// a dozen such values were the pool's for the store's life and every
+    /// table after them mapped its blocks fresh.
+    #[cold]
+    #[inline(never)]
+    fn give_for_longer(&self, p: *mut u8, len: usize) -> bool {
+        if !self.on.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut held = self.held();
+        let over = (self.bytes.load(Ordering::Relaxed) + len).saturating_sub(self.cap);
+        let Some(out) = held.take_longest(len.max(1 << super::ARENA_SHIFT), over) else {
+            return false;
+        };
+        held.give(p as usize, len);
+        let gone: usize = out.iter().map(|&(_, n)| n).sum();
+        self.bytes.fetch_add(len, Ordering::Relaxed);
+        self.bytes.fetch_sub(gone, Ordering::Relaxed);
+        self.gives.fetch_add(1, Ordering::Relaxed);
+        drop(held);
+        for (p, n) in out {
+            // SAFETY: a block a source mapped with this length and gave
+            // here, read by nobody since.
+            unsafe { free(p as *mut u8, n, true) };
+        }
         true
     }
 
@@ -1046,6 +1081,35 @@ impl Held {
         let q = &mut self.classes[c].entry_mut(i).1;
         let p = if first { q.remove(0) } else { q.pop()? };
         Some((p, n))
+    }
+
+    /// Blocks of `bytes` bytes or more together, taken from the lengths
+    /// above `len`, the longest first; `None`, and nothing taken, where
+    /// those hold fewer.
+    fn take_longest(&mut self, len: usize, bytes: usize) -> Option<Vec<(usize, usize)>> {
+        let mut lens: Vec<(usize, usize)> = self
+            .lens()
+            .filter(|(n, q)| *n > len && !q.is_empty())
+            .map(|(n, q)| (*n, q.len()))
+            .collect();
+        if lens.iter().map(|&(n, k)| n * k).sum::<usize>() < bytes {
+            return None;
+        }
+        lens.sort_unstable();
+        let (mut out, mut got) = (Vec::new(), 0);
+        while got < bytes {
+            let (n, _) = *lens.last()?;
+            match self.stack(n).pop() {
+                Some(p) => {
+                    out.push((p, n));
+                    got += n;
+                }
+                None => {
+                    lens.pop();
+                }
+            }
+        }
+        Some(out)
     }
 
     /// How many blocks are held: a test's.
@@ -2073,6 +2137,53 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table's block finds room in a pool at its cap where longer blocks
+    /// than an arena's stand, and as few of them as make it go, the longest first; a block
+    /// longer than all held, or one the longer ones together leave no room,
+    /// is not kept and moves nothing; and a pool that is off keeps none.
+    #[test]
+    fn a_full_pool_gives_up_its_longer_blocks_for_a_shorter() {
+        const LEN: usize = 1 << 20;
+        assert_eq!(4 * LEN, 1 << super::super::ARENA_SHIFT);
+        let pool = std::sync::Arc::new(BlockPool::new(16 * LEN, true));
+        let src = Source::new(true, Some(pool.clone()));
+        let held = || {
+            let mut l: Vec<usize> = pool.held().blocks().iter().map(|b| b.1 / LEN).collect();
+            l.sort_unstable();
+            l
+        };
+        let round = |lens: &[usize]| {
+            let ps: Vec<_> = lens
+                .iter()
+                .map(|&n| (src.alloc(n * LEN, false).unwrap(), n * LEN))
+                .collect();
+            for (p, len) in ps {
+                // SAFETY: from this source's `alloc` with this length.
+                unsafe { src.free(p, len) };
+            }
+        };
+        round(&[5, 6, 4]);
+        assert_eq!(held(), [4, 5, 6], "premise: one short of the cap");
+        round(&[7]);
+        assert_eq!(held(), [4, 5, 6], "a longer block takes no place");
+        round(&[1, 2]);
+        assert_eq!(held(), [1, 2, 4, 5], "the longest went, and it alone");
+        round(&[3, 3]);
+        assert_eq!(held(), [1, 2, 3, 3, 4], "the next longest");
+        assert_eq!(pool.counts().0, 13 * LEN, "the bytes held");
+        round(&[2]);
+        assert_eq!(held(), [1, 2, 3, 3, 4], "one of its own length is taken");
+        round(&[3, 3, 3, 3]);
+        let full = held();
+        assert_eq!(full, [1, 2, 3, 3, 3, 4], "an arena's block stays");
+        round(&[3; 6]);
+        assert_eq!(held(), full, "no longer block stands, and nothing moves");
+        pool.on.store(false, Ordering::Relaxed);
+        round(&[1, 1]);
+        assert!(held().len() < full.len(), "off, a pool keeps none");
+        pool.on.store(true, Ordering::Relaxed);
+    }
 
     /// The pool's held blocks by length (`Held`) answer every ask as the
     /// list they replaced did: the list kept here as the model, given and

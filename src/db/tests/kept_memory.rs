@@ -179,3 +179,48 @@ fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Values past an arena's block, each of a length no table asks for again,
+/// do not keep the pool of given-back blocks from the tables after them:
+/// of two ordinary tables the second takes its arena's blocks from what the
+/// first gave back.
+#[test]
+fn the_tables_after_long_values_fill_their_blocks_from_the_pool() {
+    let dir = scratch("kept-blocks");
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let pool = db.shared.block_pool.clone().expect("premise: a pool");
+    for i in 0..13usize {
+        let len = (4 << 20) + (i + 1) * (150 << 10);
+        db.put(format!("long{i:02}").as_bytes(), &vec![b'v'; len]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (held, ..) = pool.counts();
+    assert!(
+        held + (8 << 20) > pool.cap(),
+        "premise: {held} bytes held of {}, no room for two blocks",
+        pool.cap()
+    );
+    let mut fresh = Vec::new();
+    for round in 0..2 {
+        let (_, before) = pool.misses();
+        for i in 0..12_000 {
+            db.put(format!("k{round}{i:06}").as_bytes(), &[b'v'; 1_000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        fresh.push(pool.misses().1 - before);
+    }
+    assert!(
+        fresh[0] >= 8 << 20,
+        "premise: the first table maps its arena's blocks: {fresh:?}"
+    );
+    assert!(
+        fresh[1] < 4 << 20,
+        "the second table maps no arena block of its own: {fresh:?}"
+    );
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
