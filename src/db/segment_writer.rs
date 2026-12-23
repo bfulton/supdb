@@ -621,9 +621,18 @@ impl AlignedWriter {
             }
             self.helper = Some(h);
         }
-        let h = self.helper.as_ref().expect("spawned above");
+        let h = self.helper.as_mut().expect("spawned above");
         h.shared.landed.store(self.written, AtomicOrdering::Release);
-        h.unpark();
+        // Woken for work and at no landing between: a wake gives the
+        // writer's processor away where the two share one, for a turn that
+        // finds nothing to do.
+        if h.shared.owes(self.written) {
+            #[cfg(test)]
+            {
+                h.wakes += 1;
+            }
+            h.unpark();
+        }
         Ok(())
     }
 
@@ -663,9 +672,9 @@ impl AlignedWriter {
             if code != 0 {
                 return Err(vault::sync_failed(std::io::Error::from_raw_os_error(code)));
             }
-            h.shared
-                .synced
-                .fetch_max(self.written, AtomicOrdering::AcqRel);
+            for to in [&h.shared.synced, &h.shared.taken] {
+                to.fetch_max(self.written, AtomicOrdering::AcqRel);
+            }
         }
         self.synced = self.written;
         Ok(())
@@ -1038,9 +1047,19 @@ pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
 pub(super) struct WriterHelper {
     pub(super) shared: std::sync::Arc<HelperShared>,
     pub(super) thread: Option<std::thread::JoinHandle<()>>,
+    /// The landings that woke the thread (`AlignedWriter::landed`).
+    #[cfg(test)]
+    pub(super) wakes: u64,
 }
 
+/// The bytes of a section the helper hashes at a time, and is woken for.
+const HELPER_HASHES: usize = 1 << 20;
+
 pub(super) struct HelperShared {
+    /// How far behind its writer the thread works (`Behind`); `back` zero
+    /// from where the thread finds that no range is waited for here.
+    pub(super) ahead: u64,
+    pub(super) back: AtomicU64,
     /// Bytes on the file, as the writer tells it (`AlignedWriter::landed`):
     /// none until it first does, so that a thread begins with nothing to
     /// hash or sync, whatever the writer has synced, and finds the row it
@@ -1088,6 +1107,34 @@ impl HelperShared {
         if let Some(m) = seams {
             m.counted();
         }
+    }
+
+    /// Whether a file of `landed` bytes has the thread a sync to make.
+    fn owes_sync(&self, landed: u64) -> bool {
+        landed.saturating_sub(self.synced.load(AtomicOrdering::Acquire)) >= self.ahead
+    }
+
+    /// Whether it has it a writeback to wait for.
+    fn owes_wait(&self, landed: u64) -> bool {
+        let back = self.back.load(AtomicOrdering::Relaxed);
+        back > 0 && landed.saturating_sub(self.taken.load(AtomicOrdering::Acquire)) >= back
+    }
+
+    /// Whether it has it a buffer of the section to hash.
+    fn owes_hash(&self, landed: u64) -> bool {
+        self.hash_from.load(AtomicOrdering::Acquire) != u64::MAX
+            && landed.saturating_sub(self.hashed_to.load(AtomicOrdering::Acquire))
+                >= HELPER_HASHES as u64
+    }
+
+    /// Whether the thread has work over a file of `landed` bytes: what its
+    /// writer wakes it for, by the questions its own turn asks. Every extent
+    /// asked about only grows, and is moved by the thread once the work is
+    /// done, so a writer that reads an old one wakes the thread once too
+    /// often and never once too few. A stop wakes it for the rest
+    /// (`WriterHelper::request_stop`).
+    pub(super) fn owes(&self, landed: u64) -> bool {
+        self.owes_wait(landed) || self.owes_sync(landed) || self.owes_hash(landed)
     }
 
     pub(super) fn set_section(&self, at: u64) {
@@ -1197,6 +1244,8 @@ impl WriterHelper {
             }
         }
         let shared = std::sync::Arc::new(HelperShared {
+            ahead: behind.ahead,
+            back: AtomicU64::new(behind.back),
             landed: AtomicU64::new(0),
             synced: AtomicU64::new(synced),
             taken: AtomicU64::new(synced),
@@ -1223,25 +1272,25 @@ impl WriterHelper {
             // its writer is on a seal's or a merge's thread, which a
             // crash waits for.
             let _covered = vault::counted("joined by its writer's finish, on a counted thread");
-            WriterHelper::run::<SEAMED>(&s, &dup, behind, seams.as_ref())
+            WriterHelper::run::<SEAMED>(&s, &dup, seams.as_ref())
         })?;
         Ok(WriterHelper {
             shared,
             thread: Some(thread),
+            #[cfg(test)]
+            wakes: 0,
         })
     }
 
     pub(super) fn run<const SEAMED: bool>(
         s: &HelperShared,
         dup: &vault::File,
-        Behind { ahead, mut back }: Behind,
         seams: Option<&HelperSeams>,
     ) {
         let piece = 1u64 << flatindex::PIECE_SHIFT;
-        let mut buf = vec![0u8; 1 << 20];
+        let mut buf = vec![0u8; HELPER_HASHES];
         loop {
             let landed = s.landed.load(AtomicOrdering::Acquire);
-            let synced = s.synced.load(AtomicOrdering::Acquire);
             // The section's pieces whole on the file, hashed in order.
             let from = s.hash_from.load(AtomicOrdering::Acquire);
             if from != u64::MAX {
@@ -1275,9 +1324,7 @@ impl WriterHelper {
             // No sync begins once a stop is asked: the fsync that closes
             // the segment covers what is left, and the finish waits for the
             // join.
-            if (!stop || seams.is_some_and(HelperSeams::sync_at_stop))
-                && landed.saturating_sub(synced) >= ahead
-            {
+            if (!stop || seams.is_some_and(HelperSeams::sync_at_stop)) && s.owes_sync(landed) {
                 // A test's failure stands in for the fdatasync, as a device
                 // error the helper's sync met leaves the range unsynced.
                 let r = match seams {
@@ -1292,26 +1339,25 @@ impl WriterHelper {
             }
             // After the sync, which is due by the bytes: a device no faster
             // than the writer has a wait due at every turn.
-            if back > 0 && !stop {
-                let taken = s.taken.load(AtomicOrdering::Acquire).max(synced);
-                if landed.saturating_sub(taken) >= back {
-                    let r = match seams {
-                        Some(m) => m.written_back(dup, taken, back),
-                        None => dup.written_back(taken, back),
-                    };
-                    if let Ok(false) = r {
-                        // No range is waited for here, so the blocks wait
-                        // for the syncs from now on.
-                        back = 0;
-                        s.synced.fetch_max(landed, AtomicOrdering::AcqRel);
-                        s.taken.fetch_max(landed, AtomicOrdering::AcqRel);
-                        s.flushes.fetch_add(1, AtomicOrdering::Relaxed);
-                        continue;
-                    }
-                    s.answered(r.map(|_| ()), seams);
-                    s.taken.fetch_max(taken + back, AtomicOrdering::AcqRel);
+            if !stop && s.owes_wait(landed) {
+                let back = s.back.load(AtomicOrdering::Relaxed);
+                let taken = s.taken.load(AtomicOrdering::Acquire);
+                let r = match seams {
+                    Some(m) => m.written_back(dup, taken, back),
+                    None => dup.written_back(taken, back),
+                };
+                if let Ok(false) = r {
+                    // No range is waited for here, so the blocks wait
+                    // for the syncs from now on.
+                    s.back.store(0, AtomicOrdering::Relaxed);
+                    s.synced.fetch_max(landed, AtomicOrdering::AcqRel);
+                    s.taken.fetch_max(landed, AtomicOrdering::AcqRel);
+                    s.flushes.fetch_add(1, AtomicOrdering::Relaxed);
                     continue;
                 }
+                s.answered(r.map(|_| ()), seams);
+                s.taken.fetch_max(taken + back, AtomicOrdering::AcqRel);
+                continue;
             }
             if stop {
                 // A stop is asked after the section's last write; whatever

@@ -109,6 +109,61 @@ fn an_unarmed_seams_helper_counts_no_failure() {
     assert_eq!(fault.failed(), 0, "nor did the finish count one");
 }
 
+/// The helper is woken by the landing that owes it something -- a range to
+/// wait for, a sync, a buffer of the section to hash -- and by no other,
+/// each cause by itself and with the thread asleep before it.
+#[test]
+fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
+    const PIECE: u64 = 64 << 10;
+    const MIB: u64 = 1 << 20;
+    let dir = fresh("helper-wakes");
+    // `step` is what the cause is owed for. The thread starts at an `ahead`
+    // of the file, so the hash is asked for past its first sync.
+    for (cause, ahead, back, section, step, end) in [
+        ("a wait", 1 << 30, MIB / 2, None, MIB / 2, 4 * MIB),
+        ("a sync", MIB / 2, 0, None, MIB / 2, 4 * MIB),
+        ("a hash", 8 * MIB, 0, Some(0), MIB, 15 * MIB),
+    ] {
+        let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+        let maps = SegmentOptions::default().piece_maps();
+        let mut out = AlignedWriter::new(file, PIECE as usize, ahead, maps).unwrap();
+        out.back = back;
+        out.section = section;
+        // Its syncs and waits the seam's, which every filesystem answers.
+        out.helper_fault = Some(std::sync::Arc::new(HelperFault::default()));
+        let (mut done, mut woken) = (0, 0);
+        while out.written < end {
+            // A whole piece, which is written at once: one landing.
+            out.write_all(&[7; PIECE as usize]).unwrap();
+            let landed = out.written;
+            let Some(h) = &out.helper else { continue };
+            if landed - done >= step {
+                woken += 1;
+                done = landed / step * step;
+            }
+            assert_eq!(h.wakes, woken, "{cause}: at {landed} bytes");
+            let s = &h.shared;
+            let reached = || match cause {
+                "a wait" => s.taken.load(AtomicOrdering::Acquire),
+                "a sync" => s.synced.load(AtomicOrdering::Acquire),
+                _ => s.hashed_to.load(AtomicOrdering::Acquire),
+            };
+            let began = std::time::Instant::now();
+            // And nothing else is owed, so that the thread sleeps before the
+            // next landing: a sync falls due beside the hash at its start.
+            while reached() < done || s.owes(landed) {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(30),
+                    "{cause}: {} done of {done} owed at {landed} bytes",
+                    reached()
+                );
+                std::thread::yield_now();
+            }
+        }
+        assert!(woken >= 7, "{cause}: the premise, {woken} wakes");
+    }
+}
+
 /// A writer whose helper cannot open the file goes on hashing its own
 /// row, so the finish has nothing of the section to read back.
 #[test]
