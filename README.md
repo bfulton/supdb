@@ -44,7 +44,7 @@ The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and ma
 
 Supdb currently loses 396 of 2,612 cells. Opening a store after a crash is slower than LMDB at every size. FASTER leads when one thread reads while another updates, in the shuffled load, and in about half the update-heavy mixes. On a store four times larger than memory, LMDB leads point reads of [values that do not compress](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound).
 
-Supdb files can be up to 2.2x the size of input data, while LMDB's are up to 1.1x and RocksDB's up to 1.0x, or less with compression.
+Supdb files can be up to 2.2x the size of input data, while LMDB's are up to 1.1x and RocksDB's up to 1.0x, or less with compression. Keys written in no order also cost Supdb more bytes written to the device than RocksDB, and keys loaded in order fewer.
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
 

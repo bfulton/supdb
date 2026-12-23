@@ -352,6 +352,15 @@ adding levels; this one bounds it by growing the memtable, and so keeps the
 one level a read has to probe. Keys that take the run of ordered ingest are
 written once: the file a commit appends to is the file the partition keeps.
 
+The device counts more, the format's overhead among it. Every key of a store
+of 300 thousand, one million and three million updated once in a random order
+writes 6.1, 6.5 and 5.1 bytes for a byte updated, where RocksDB's tuned arm
+writes 3.1, 2.1 and 3.7. Loading the keys shuffled into an empty store writes
+3.7, 3.8 and 5.7 to 6.1 against 2.1, 2.1 and 2.7, and loading them in order
+1.4 against 2.1 (`device_bytes_per_byte` of `beside-rewrite`, `load-shuffled`
+and `load`, `bench/scripts/pair.sh supdb rocksdb-tuned SIZE --passes
+load,beside --reps 3`, at `ed701d3a`).
+
 The table stops growing when its records reach a quarter of the index's
 limit, 1 GiB (`MemTable::recs_bound`), and under a memory limit it is also
 sealed at its share of the room (`Options::room_top`). Past either point `T`
@@ -372,8 +381,8 @@ snapshot therefore keeps the old store as well, in memory for what was in
 tables and on disk for what was in files. The writer never waits for it.
 
 These are derived from the code. What the suite measures of them is
-`device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load and
-the shuffled one, `bytes_on_disk_per_byte` and `kept_disk_bytes_per_byte`
+`device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load, the
+shuffled one and a uniform rewrite, `bytes_on_disk_per_byte` and `kept_disk_bytes_per_byte`
 ([`bench/DESIGN.md`](../bench/DESIGN.md)).
 
 ## Forms
