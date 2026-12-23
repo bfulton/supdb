@@ -831,6 +831,10 @@ fn a_wide_piece_over_a_refused_input_keeps_its_ranges_and_no_other() {
         split >= 2 && db.levels().1 == 1 && ranges.len() == parts - 1 + split,
         "premise: one piece over the {split} parts of the first range: {ranges:?}"
     );
+    {
+        let _op = db.op();
+        segment_walks::found_right(db.state());
+    }
     // The first part refused, as a damaged input is.
     let refused = live(&db)[0].clone();
     db.with_maint(|m| {

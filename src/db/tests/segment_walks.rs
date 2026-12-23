@@ -98,3 +98,102 @@ fn a_commit_and_a_scan_do_not_add_up_the_partitions() {
         }
     }
 }
+
+/// What the state says of its partitions and their pieces, and the walks
+/// that find a partition's pieces, against every pair of the two asked.
+pub(super) fn found_right(st: &State) {
+    let (parts, l0) = st.segs.split_at(st.parts);
+    assert!(!l0.is_empty(), "premise: pieces");
+    assert_eq!(
+        st.part_totals.keys,
+        parts.iter().map(|p| p.blob.keys()).sum::<usize>()
+    );
+    assert_eq!(
+        st.part_totals.blocks,
+        parts.iter().map(|p| p.blocks()).sum::<usize>()
+    );
+    let met = pieces_met(parts, l0);
+    for (at, p) in parts.iter().enumerate() {
+        let over: Vec<usize> = (0..l0.len())
+            .filter(|&j| fences_overlap(&l0[j].lo, &l0[j].hi, &p.lo, &p.hi))
+            .collect();
+        assert_eq!(met[at], over);
+        assert_eq!(st.pieces_met_at(at).collect::<Vec<_>>(), over);
+        assert_eq!(st.place_of(p), Some(at));
+    }
+    assert_eq!(st.place_of(&l0[0]), None, "a piece is no partition");
+}
+
+/// The fences this thread's searches of segments read while `f` runs.
+fn fences_read(f: impl FnOnce()) -> u64 {
+    let before = FENCES_READ.with(|n| n.get());
+    f();
+    FENCES_READ.with(|n| n.get()) - before
+}
+
+/// What a landing takes of the pieces' bounds, what the writer's tables
+/// take at the first scan after it, and what a merge would reserve read
+/// fences by the partitions and the pieces, and not by the one times the
+/// other: a store four times as large reads four times the fences and
+/// the depth of a search more, where the product is sixteen times.
+#[test]
+fn the_pieces_of_every_partition_are_found_in_one_walk() {
+    let read = |least: usize| {
+        let opts = Options {
+            publish_in_background: false,
+            upkeep: Upkeep::Inline,
+            l0_trigger: 1000,
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let (mut db, d, keys) = partitioned(&format!("pieces-{least}"), least, opts);
+        let scan = |db: &Db| {
+            let mut n = 0;
+            db.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+            assert_eq!(n, keys);
+        };
+        scan(&db);
+        let mut rebase = 0;
+        for round in 0..4u32 {
+            for k in (round..keys).step_by(30) {
+                db.put(&key(k), b"again");
+            }
+            db.commit().unwrap();
+            scan(&db);
+            db.seal().unwrap();
+            db.settle().unwrap();
+            rebase = fences_read(|| scan(&db));
+        }
+        let (parts, pieces) = in_op(&db, |st| (st.parts, st.segs.len() - st.parts));
+        assert!(pieces >= 3 * parts, "premise: {pieces} over {parts}");
+        in_op(&db, found_right);
+        let (bounds, reserve) = in_op(&db, |st| {
+            let walks = AtomicU64::new(0);
+            let asks = &db.shared.asks;
+            let bounds = fences_read(|| {
+                bound_pieces_of(&st.segs, None, (false, asks), &walks, &db.r).unwrap();
+            });
+            let mut most = 0;
+            for p in &st.segs[..parts] {
+                let over = st.segs[parts..]
+                    .iter()
+                    .filter(|q| fences_overlap(&q.lo, &q.hi, &p.lo, &p.hi));
+                let met: usize = over.map(|q| q.blob.keys()).sum();
+                most = most.max(p.blob.keys() + met);
+            }
+            let mut reserved = 0;
+            let reserve = fences_read(|| reserved = merge_reserve(&st.segs));
+            let each = (FENCE_MAX + std::mem::size_of::<usize>()) as u64;
+            assert_eq!(reserved, most as u64 * each);
+            (bounds, reserve)
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        ((parts + pieces) as u64, [rebase, bounds, reserve])
+    };
+    let ((few_n, few), (many_n, many)) = (read(16), read(64));
+    for (few, many) in few.into_iter().zip(many) {
+        assert!(few > 0, "premise: the fences are read");
+        assert!(many * few_n < 2 * few * many_n, "{many} fences, {few}");
+    }
+}

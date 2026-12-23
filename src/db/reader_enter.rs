@@ -1905,6 +1905,25 @@ impl State {
         self.pieces_aligned_over(l0, at)
     }
 
+    /// The place of the partition `seg` is, if this state holds it as one.
+    pub(super) fn place_of(&self, seg: &Seg) -> Option<usize> {
+        let parts = &self.segs[..self.parts];
+        part_at(parts, &seg.lo, &seg.hi).filter(|&p| std::ptr::eq(parts[p].as_ref(), seg))
+    }
+
+    /// The pieces that meet partition `at`, by their places among the
+    /// pieces and in their order: its run where every piece is aligned to
+    /// a partition, and else a walk of them. For one partition; whoever
+    /// asks it of every one takes `pieces_met`.
+    pub(super) fn pieces_met_at(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+        let (parts, l0) = self.segs.split_at(self.parts);
+        let run = match self.piece_runs.get(at) {
+            Some(&(from, to)) => from as usize..to as usize,
+            None => 0..l0.len(),
+        };
+        run.filter(move |&j| fences_met(parts, &l0[j].lo, &l0[j].hi).contains(&at))
+    }
+
     /// `pieces_over` for a store whose pieces are aligned to its
     /// partitions: the run of them over partition `at`.
     pub(super) fn pieces_aligned_over<'a>(
@@ -2011,24 +2030,14 @@ pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>]) -> u64 {
     let keys = if parts.is_empty() {
         pieces.iter().map(|q| q.blob.keys() as u64).sum()
     } else {
-        parts
-            .iter()
-            .map(|p| {
-                let met: u64 = pieces
-                    .iter()
-                    .filter(|q| {
-                        !(!p.lo.is_empty()
-                            && q.hi
-                                .as_ref()
-                                .is_some_and(|h| h.as_slice() <= p.lo.as_slice()))
-                            && !p.hi.as_ref().is_some_and(|h| {
-                                !q.lo.is_empty() && q.lo.as_slice() >= h.as_slice()
-                            })
-                    })
-                    .map(|q| q.blob.keys() as u64)
-                    .sum();
-                p.blob.keys() as u64 + met
-            })
+        let mut met = vec![0u64; parts.len()];
+        for q in pieces {
+            for m in &mut met[fences_met(parts, &q.lo, &q.hi)] {
+                *m += q.blob.keys() as u64;
+            }
+        }
+        let held = parts.iter().zip(met);
+        held.map(|(p, met)| p.blob.keys() as u64 + met)
             .max()
             .unwrap_or(0)
     };

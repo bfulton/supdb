@@ -1876,11 +1876,21 @@ impl Ranged for Fence {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the segments' fences this thread's searches read.
+    pub(super) static FENCES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Ranged for std::sync::Arc<Seg> {
     fn lo(&self) -> &[u8] {
+        #[cfg(test)]
+        FENCES_READ.with(|n| n.set(n.get() + 1));
         &self.lo
     }
     fn hi(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        FENCES_READ.with(|n| n.set(n.get() + 1));
         self.hi.as_deref()
     }
 }
@@ -1905,6 +1915,22 @@ pub(super) fn fences_met<R: Ranged>(
         None => true,
     });
     from..from + met
+}
+
+/// Each partition's pieces, by their places in `l0`, in its order: the
+/// pieces that meet its range. One walk of the pieces, each finding its
+/// partitions, for whoever asks it of every partition.
+pub(super) fn pieces_met(
+    parts: &[std::sync::Arc<Seg>],
+    l0: &[std::sync::Arc<Seg>],
+) -> Vec<Vec<usize>> {
+    let mut met = vec![Vec::new(); parts.len()];
+    for (j, p) in l0.iter().enumerate() {
+        for m in &mut met[fences_met(parts, &p.lo, &p.hi)] {
+            m.push(j);
+        }
+    }
+    met
 }
 
 /// The partition of `parts` at exactly these fences, if one is: `parts`

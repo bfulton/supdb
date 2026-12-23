@@ -159,8 +159,8 @@ impl Reader {
         let l0 = &st.segs[np..];
         let ctx = self.build_ctx();
         let mut bounds = Vec::with_capacity(np);
-        for seg in &st.segs[..np] {
-            match ctx.table_bounds(seg, l0) {
+        for (seg, met) in st.segs[..np].iter().zip(pieces_met(&st.segs[..np], l0)) {
+            match ctx.table_bounds(seg, l0, met) {
                 Ok(b) => bounds.push(b),
                 Err(_) => return self.refuse_rebase(11),
             }
@@ -259,16 +259,16 @@ impl Reader {
 
         let mut old = std::mem::take(&mut *self.fs().tables.borrow_mut());
         let tables = Db::tables_for(st.segs.len());
-        for (p, cell) in tables.iter().take(np).enumerate() {
-            let want = st.layout[p];
-            if let Some(from) = old
-                .iter_mut()
-                .find(|c| c.borrow().as_ref().is_some_and(|t| t.layout == want))
-            {
-                *cell.borrow_mut() = from.borrow_mut().take();
-            }
+        // By the layout, which no two partitions of a state share.
+        let mut held: std::collections::HashMap<u64, BlockTable> = old
+            .drain(..)
+            .filter_map(|c| c.into_inner())
+            .map(|t| (t.layout, t))
+            .collect();
+        for (cell, want) in tables.iter().zip(&st.layout[..np]) {
+            *cell.borrow_mut() = held.remove(want);
         }
-        drop(old);
+        drop(held);
 
         // Every overlaid block holds a form only where every partition has
         // a table: one a publish added -- a promotion's -- has none yet.
@@ -5232,12 +5232,9 @@ impl Reader {
     /// The layout of the state's partition `seg` is, or its own blob id
     /// for a segment the state does not hold as a partition.
     pub(super) fn layout_of_seg(&self, seg: &Seg) -> u64 {
-        let st = self.state();
-        st.segs
-            .iter()
-            .take_while(|s| s.level > 0)
-            .position(|s| std::ptr::eq(s.as_ref(), seg))
-            .and_then(|p| st.layout.get(p).copied())
+        self.state()
+            .place_of(seg)
+            .and_then(|p| self.state().layout.get(p).copied())
             .unwrap_or_else(|| seg.blob.id())
     }
 
@@ -5259,7 +5256,13 @@ impl Reader {
         self.fs().cache_used.set(true);
         let nblocks = seg.blocks();
         let ctx = self.build_ctx();
-        let (pieces, piece_ranks) = ctx.table_bounds(seg, l0)?;
+        let met: Vec<usize> = match self.state().place_of(seg) {
+            Some(at) => self.state().pieces_met_at(at).collect(),
+            None => (0..l0.len())
+                .filter(|&j| fences_overlap(&l0[j].lo, &l0[j].hi, &seg.lo, &seg.hi))
+                .collect(),
+        };
+        let (pieces, piece_ranks) = ctx.table_bounds(seg, l0, met)?;
         let mut added: Vec<Vec<(u32, u32)>> = (0..nblocks).map(|_| Vec::new()).collect();
         for &slot in self.fs().snap_added.borrow().iter() {
             let key = self.mem().key_of(self.mem().entry(slot as usize));

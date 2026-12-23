@@ -162,24 +162,11 @@ pub(super) fn bound_pieces_of(
     walks: &AtomicU64,
     rd: &Reader,
 ) -> Result<()> {
-    for seg in segs.iter().filter(|s| s.level > 0) {
+    let (parts, l0) = segs.split_at(segs.partition_point(|s| s.level > 0));
+    for (seg, met) in parts.iter().zip(pieces_met(parts, l0)) {
         let nblocks = seg.blocks();
         let against = seg.blob.id();
-        for p in segs.iter().filter(|s| s.level == 0) {
-            if !seg.lo.is_empty()
-                && p.hi
-                    .as_ref()
-                    .is_some_and(|h| h.as_slice() <= seg.lo.as_slice())
-            {
-                continue;
-            }
-            if seg
-                .hi
-                .as_ref()
-                .is_some_and(|h| !p.lo.is_empty() && p.lo.as_slice() >= h.as_slice())
-            {
-                continue;
-            }
+        for p in met.into_iter().map(|j| &l0[j]) {
             if p.bounds.get(against).is_some() {
                 continue;
             }
@@ -322,32 +309,21 @@ impl<'s> BuildCtx<'s> {
             && (!src.seg.blob.has_blocks() || ranks.into_iter().all(|r| pr.run_fits(r, left)))
     }
     /// PROTOTYPE: where a partition's block boundaries fall in every
-    /// level-0 piece meeting its range, and in the snapshot of unsealed
-    /// keys: the two source maps a table starts from.
+    /// level-0 piece meeting its range, `met` of `l0`, oldest first
+    /// (`pieces_met`, `State::pieces_met_at`): the source map a table
+    /// starts from beside the snapshot's (`snap_bounds`).
     pub(super) fn table_bounds(
         &self,
         seg: &Seg,
         l0: &[std::sync::Arc<Seg>],
+        met: impl IntoIterator<Item = usize>,
     ) -> Result<(PieceBounds, PieceRanks)> {
         let nblocks = seg.blocks();
         let against = seg.blob.id();
         let mut pieces = Vec::new();
         let mut ranks = Vec::new();
-        for (j, p) in l0.iter().enumerate() {
-            if !seg.lo.is_empty()
-                && p.hi
-                    .as_ref()
-                    .is_some_and(|h| h.as_slice() <= seg.lo.as_slice())
-            {
-                continue;
-            }
-            if seg
-                .hi
-                .as_ref()
-                .is_some_and(|h| !p.lo.is_empty() && p.lo.as_slice() >= h.as_slice())
-            {
-                continue;
-            }
+        for j in met {
+            let p = &l0[j];
             let at = match p.bounds.get(against) {
                 Some(at) => at,
                 None => {
