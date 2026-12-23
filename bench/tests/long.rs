@@ -100,6 +100,52 @@ fn every_workload_is_a_line_by_the_second() {
     }
 }
 
+/// A number that is none is refused, and never the default in its place. No
+/// sitting begins: the last flag is one that is refused too.
+#[test]
+fn a_flag_that_is_no_number_is_refused() {
+    let dir = Dir::new("flags");
+    let refused = |flags: &[&str], said: &str| {
+        let args = [&["--secs", "0", "--arms", "supdb"], flags].concat();
+        let (code, _, err) = bench(&args, &dir.0);
+        assert_eq!(code, Some(2), "{flags:?}");
+        let first = err.lines().next().unwrap_or("");
+        assert!(first.contains(said), "{flags:?}: {first}");
+    };
+    refused(
+        &["--bound", "276MiB"],
+        "takes a number of bytes, not \"276MiB\"",
+    );
+    refused(&["--bound"], "--bound takes a number of bytes");
+    refused(&["--bound", "1000000"], "is below the");
+    refused(&["--bound", "289406977"], "whole number of mebibytes");
+    for flag in ["--size", "--value-size", "--runs", "--every"] {
+        for flags in [&[flag, "1e6"][..], &[flag, "-1"], &[flag]] {
+            refused(flags, &format!("{flag} takes a whole number"));
+        }
+    }
+    for flag in ["--runs", "--every"] {
+        refused(
+            &[flag, "4294967297"],
+            &format!("{flag} takes a whole number"),
+        );
+    }
+    // With each of them a number, the refusal is the seconds'.
+    let good = [
+        "--bound",
+        "289406976",
+        "--size",
+        "20_000",
+        "--value-size",
+        "100",
+        "--runs",
+        "1",
+        "--every",
+        "1",
+    ];
+    refused(&good, "--secs 0");
+}
+
 /// The moving store under the default and each layout held: seven phases of
 /// the same keys, each layout serving what its name says, and the sum.
 #[test]

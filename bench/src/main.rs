@@ -213,9 +213,10 @@ fn pass_limit_arg(a: &Args) -> Result<Option<f64>, String> {
 /// (`Row::class`). Checked before anything is written, so a bad number
 /// never costs the scan floor's file.
 fn bound_arg(a: &Args) -> Result<Option<u64>, String> {
-    let Some(text) = a.get("--bound") else {
+    if !a.has("--bound") {
         return Ok(None);
-    };
+    }
+    let text = a.get("--bound").unwrap_or("");
     let Some(bytes) = a.num("--bound") else {
         return Err(format!("--bound takes a number of bytes, not {text:?}"));
     };
@@ -231,6 +232,22 @@ fn bound_arg(a: &Args) -> Result<Option<u64>, String> {
         ));
     }
     Ok(Some(bytes))
+}
+
+/// The whole number `flag` names: `None` without the flag, and a refusal
+/// where what follows it is none.
+fn number_arg(a: &Args, flag: &str) -> Result<Option<u32>, String> {
+    if !a.has(flag) {
+        return Ok(None);
+    }
+    match a.num(flag).map(u32::try_from) {
+        Some(Ok(n)) => Ok(Some(n)),
+        _ => Err(format!(
+            "{flag} takes a whole number of at most {}, not {:?}",
+            u32::MAX,
+            a.get(flag).unwrap_or("")
+        )),
+    }
 }
 
 /// The bound entered: the group, or the refusal, which has the shape of
@@ -803,17 +820,20 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
         Some("ids") => KeyShape::Ids,
         Some(k) => return Err(format!("--keys {k}: numbered or ids")),
     };
-    let size = a.num("--size").unwrap_or(10_000_000);
+    let size = number_arg(a, "--size")?.map_or(10_000_000, u64::from);
     if size < 1_000 {
         return Err(format!("--size {size}: at least 1000 keys"));
     }
-    let value_size = a.num("--value-size").unwrap_or(run::VALUE_SIZE as u64) as usize;
+    let value_size = number_arg(a, "--value-size")?.map_or(run::VALUE_SIZE, |n| n as usize);
+    let runs = number_arg(a, "--runs")?.unwrap_or(3).max(1);
+    // A price of the clock and never a row's: one read in so many timed.
+    let every = number_arg(a, "--every")?.unwrap_or(line::READS).max(1);
     let record = 16 + value_size as u64;
-    let limit = match (a.get("--bound"), a.has("--quarter")) {
-        (Some(_), true) => return Err("--bound and --quarter are one question".into()),
+    let limit = match (a.has("--bound"), a.has("--quarter")) {
+        (true, true) => return Err("--bound and --quarter are one question".into()),
         // Whole mebibytes, as a row's class names them.
-        (None, true) => Some((size * record / 4) >> 20 << 20),
-        _ => a.num("--bound"),
+        (false, true) => Some((size * record / 4) >> 20 << 20),
+        _ => bound_arg(a)?,
     };
     let arms = list(
         "--arms",
@@ -834,11 +854,6 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
     if !(1.0..=86_400.0).contains(&secs) {
         return Err(format!("--secs {secs}: from a second to a day"));
     }
-    // A price of the clock and never a row's: one read in so many timed.
-    let every = match a.num("--every") {
-        Some(n) => u32::try_from(n.max(1)).map_err(|_| format!("--every {n}"))?,
-        None => line::READS,
-    };
     let bound = limit.map(enter_bound).transpose()?;
     let mut machine = env::capture();
     machine.mem_limit_bytes = bound.as_ref().map(Bound::limit);
@@ -872,7 +887,6 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
             out.join(long::DIR).join(format!("{}-{sha7}.json", row.utc))
         }
     };
-    let runs = a.num("--runs").unwrap_or(3).max(1) as u32;
     long::sitting(&mut row, &path, &arms, &workloads, runs, bound.as_ref())?;
     println!("{}", path.display());
     print!("{}", long_figures::tables(&row));
