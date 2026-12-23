@@ -4707,6 +4707,9 @@ impl Reader {
             && !same
             && table.pieces.is_empty()
             && self.frozen().is_empty();
+        // The chain's head ahead of its first walk, for the check below.
+        #[cfg(debug_assertions)]
+        let head = lone.then(|| MemTable::head(from.entry(slot as usize)));
         let masked = (tombs || lone)
             && slot != u32::MAX
             && from.live_offs_into(from.entry(slot as usize), &mut offs, from_wm);
@@ -4738,13 +4741,23 @@ impl Reader {
                 run.extend_from_slice(&(v.len() as u32).to_le_bytes());
                 run.extend_from_slice(v);
             }
+            #[cfg(test)]
+            super::table_ends::lone_run_made(key);
             // A lone key's run held to what the sources' walk makes of it,
             // in a checked build: the claim is that no older source holds
             // the key, and the walk is what would find one. Not a handle's
             // under `Isolation::Dirty`, whose two walks of the chain have a
-            // write between them wherever the writer stages one.
+            // write between them wherever the writer stages one, and not of
+            // a chain whose head moved meanwhile: the upkeep files a batch
+            // while its commit syncs, and a sync that fails puts the
+            // batch's heads back (`MemTable::unlink_staged`).
             #[cfg(debug_assertions)]
-            if lone && !masked && refused == 0 && self.isolation.get() != Isolation::Dirty {
+            if lone
+                && !masked
+                && refused == 0
+                && (self.slot.is_none() || from_wm != SEE_ALL)
+                && self.isolation.get() != Isolation::Dirty
+            {
                 let mut check: Vec<u8> = Vec::new();
                 let ctx = self.build_ctx();
                 let ov = Overlay {
@@ -4774,9 +4787,10 @@ impl Reader {
                     None::<(usize, &mut PartReader<'_>)>,
                     src,
                 )?;
-                debug_assert_eq!(
-                    *run, check,
-                    "a lone key's run from its chain disagrees with the sources' walk"
+                debug_assert!(
+                    *run == check || head != Some(MemTable::head(from.entry(slot as usize))),
+                    "a lone key's run from its chain disagrees with the sources' walk: \
+                     {run:?}, {check:?}"
                 );
             }
         } else {

@@ -2400,7 +2400,6 @@ impl Db {
                 return Ok(());
             }
         }
-        SealCounts::add(&self.shared.seal_counts.tables_remade, 1);
         // Every other batch leaves the greatest key what it was.
         let raised = (mem.committed_log()..mem.log_len())
             .any(|i| mem.key_of(mem.entry(mem.log_at(i).0)) == self.max_key.as_slice());
@@ -2458,6 +2457,7 @@ impl Db {
         if raised {
             self.recount_max_key();
         }
+        SealCounts::add(&self.shared.seal_counts.tables_remade, 1);
         self.note_dropped();
         Ok(())
     }

@@ -158,7 +158,11 @@ fn a_count_the_stores_first_put_overtakes_counts_the_put_alone() {
 #[test]
 fn a_shared_table_is_asked_for_tombstones_until_it_is_settled() {
     let d = std::env::temp_dir().join(format!("supdb-next-tombasked-{}", std::process::id()));
-    for (put, tombs) in [(false, false), (true, true)] {
+    for (put, tombs, by_scan) in [
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let _ = std::fs::remove_dir_all(&d);
         let mut db = super::Db::create(
             &d,
@@ -185,6 +189,23 @@ fn a_shared_table_is_asked_for_tombstones_until_it_is_settled() {
         assert!(w.append(b"k", b"two").unwrap());
         if put {
             assert!(w.put(b"k", b"three").unwrap());
+        }
+        if by_scan {
+            // As a scan that finds no handle writing closes and settles it
+            // (`leave_idle`).
+            let r = db.reader().unwrap();
+            let st = r.shared.clone();
+            let tag = {
+                let _e = r.entered();
+                super::close_to_writes(&r.mem().closed, &st.readers)
+            };
+            let _e = r.entered();
+            r.settle_idle(r.mem(), r.mem().shared.as_deref().unwrap(), tag);
+            assert_eq!(
+                db.shared.share_idle[1].load(super::AtomicOrdering::Relaxed),
+                1,
+                "premise"
+            );
         }
         for again in [false, true] {
             let _e = db.entered();

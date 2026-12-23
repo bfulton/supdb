@@ -1511,7 +1511,7 @@ impl Reader {
             mem.shared_whole(),
             "a settled shared table's length short of its claimed entries"
         );
-        if !mem.settled.swap(true, AtomicOrdering::AcqRel) {
+        if mem.mark_settled() {
             self.shared.share_idle[1].fetch_add(1, AtomicOrdering::Relaxed);
         }
     }

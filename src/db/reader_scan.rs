@@ -2274,10 +2274,16 @@ impl Reader {
     }
 
     /// Keys held by the unsealed sources: the live memtable and, while a
-    /// seal is in flight, the frozen one. A key in both counts twice.
+    /// seal is in flight, the frozen one. A key in both counts twice, and a
+    /// key only a dropped batch wrote not at all.
     pub fn unsealed_keys(&self) -> usize {
         let _entered = self.entered();
-        self.mem().len() + self.frozen().iter().map(|f| f.len()).sum::<usize>()
+        self.mem().entries_held()
+            + self
+                .frozen()
+                .iter()
+                .map(|f| f.entries_held())
+                .sum::<usize>()
     }
 
     pub fn levels(&self) -> (usize, usize) {

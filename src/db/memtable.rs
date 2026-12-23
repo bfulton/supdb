@@ -718,15 +718,19 @@ pub(super) struct MemTable {
     /// this memtable can end a key's older values; zero lets it skip the
     /// check entirely. A shared table of records counts one more until it
     /// is settled (`mark_settled`): a handle's put may lay one while the
-    /// scan that asks runs.
+    /// scan that asks runs. A dropped batch's are taken off once its chains
+    /// are put back and marked (`unlink_staged`), so a read that finds them
+    /// gone reads a chain without them.
     pub(super) tombs: AtomicUsize,
     /// The last commit's three quantities: the write log's length, the
     /// entry count, and the value arena's tail, a chunk at or past which
     /// is a write no commit has covered: see `commit` and `committed_at`.
     pub(super) marks: CommitMarks,
-    /// Whether an entry may hold no chunk: a rollback put back the head of
-    /// a key its batch brought (`unlink_staged`).
-    pub(super) unwritten: std::sync::atomic::AtomicBool,
+    /// The entries dropped batches brought, whose heads a rollback put back
+    /// at no chunk (`unlink_staged`). A later write of such a key takes
+    /// nothing off, so it is no less than the entries that hold none; zero
+    /// says that every entry holds one.
+    pub(super) unwritten: AtomicUsize,
     /// The bytes rollbacks left in the table for nothing it holds: the
     /// batches' chunks, the keys they brought with their entries, and
     /// every word they logged (`unlink_staged`).
@@ -1643,6 +1647,10 @@ pub(super) const CHUNK_HDR: usize = 12;
 const ENTRY_LAID: usize = std::mem::size_of::<MemEntry>() + 16;
 /// A write's word in the log.
 const LOGGED: usize = 4;
+/// The entries without a chunk a table may hold past as many as hold one:
+/// a store that drops small batches makes its table again no oftener than
+/// once for so many keys.
+pub(super) const HOLLOW_FREE: usize = 64;
 
 pub(super) struct MemEntry {
     /// The high half of the key's hash: what the index derives a slot
@@ -4614,7 +4622,7 @@ impl MemTable {
             vals: ByteArena::new(src(blocks::FOR_ARENA).huge(huge)),
             tombs: AtomicUsize::new(0),
             marks: CommitMarks::new(),
-            unwritten: std::sync::atomic::AtomicBool::new(false),
+            unwritten: AtomicUsize::new(0),
             hole_bytes: AtomicUsize::new(0),
             from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
@@ -4866,7 +4874,7 @@ impl MemTable {
             vals: ByteArena::with_shift(STREAM_SHIFT, src(blocks::FOR_ARENA)),
             tombs: AtomicUsize::new(0),
             marks: CommitMarks::new(),
-            unwritten: std::sync::atomic::AtomicBool::new(false),
+            unwritten: AtomicUsize::new(0),
             hole_bytes: AtomicUsize::new(0),
             from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
@@ -5137,10 +5145,13 @@ impl MemTable {
 
     /// The shared table takes no write from here on, its writers waited
     /// out (`settled`): what it holds of tombstones is what they laid.
-    pub(super) fn mark_settled(&self) {
-        if !self.settled.swap(true, AtomicOrdering::AcqRel) && self.records {
-            self.tombs.fetch_sub(1, AtomicOrdering::Relaxed);
+    /// Whether this call settled it.
+    pub(super) fn mark_settled(&self) -> bool {
+        let first = !self.settled.swap(true, AtomicOrdering::AcqRel);
+        if first && self.records {
+            self.tombs.fetch_sub(1, AtomicOrdering::Release);
         }
+        first
     }
 
     pub(super) fn key_bytes(&self) -> usize {
@@ -5152,7 +5163,7 @@ impl MemTable {
     }
 
     pub(super) fn tombs(&self) -> usize {
-        self.tombs.load(AtomicOrdering::Relaxed)
+        self.tombs.load(AtomicOrdering::Acquire)
     }
 
     /// The offset of the entry's newest chunk, or `NO_CHUNK`.
@@ -5612,7 +5623,7 @@ impl MemTable {
                 at = self.chunk_prev(at);
             }
             debug_assert!(
-                !offs.is_empty() || self.unwritten.load(AtomicOrdering::Relaxed),
+                !offs.is_empty() || self.unwritten.load(AtomicOrdering::Relaxed) > 0,
                 "an entry a commit counted holds a chunk of it"
             );
             let hash = fresh.hash(key);
@@ -5682,6 +5693,7 @@ impl MemTable {
         self.log.room_for(w.by_ref(), end - log)?;
         let mut greatest: Option<&[u8]> = None;
         let mut hole = self.vals.tail(w.by_ref()) - wm as usize;
+        let mut tombs = 0;
         for i in log..end {
             let (id, _) = self.log_at(i);
             let e = self.fat(id);
@@ -5692,7 +5704,9 @@ impl MemTable {
             }
             let (mut values, mut ended) = (0, false);
             while at != NO_CHUNK && at >= wm {
-                ended |= self.is_tomb(at);
+                let tomb = self.is_tomb(at);
+                tombs += usize::from(tomb);
+                ended |= tomb;
                 values += u32::from(!ended);
                 at = self.chunk_prev(at);
             }
@@ -5717,13 +5731,14 @@ impl MemTable {
                 let key = self.key_of(Entry::fat(e));
                 hole += ENTRY_LAID + key.len();
                 greatest = greatest.max(Some(key));
-                self.unwritten.store(true, AtomicOrdering::Release);
+                self.unwritten.fetch_add(1, AtomicOrdering::Release);
             }
             self.log_write(w.by_ref(), id, false);
         }
         hole += LOGGED * (self.log_len() - log);
         self.hole_bytes.fetch_add(hole, AtomicOrdering::Relaxed);
         self.commit(w);
+        self.tombs.fetch_sub(tombs, AtomicOrdering::Release);
         Ok(greatest)
     }
 
@@ -5734,20 +5749,26 @@ impl MemTable {
     /// chunks, the entries and the log's words together: a batch of many
     /// new keys leaves few bytes of values. The keys' own bytes are counted
     /// once their batch is dropped.
+    ///
+    /// And by number: a scan walks every entry in its range, so the entries
+    /// that hold nothing stay as many as the ones that do, and
+    /// `HOLLOW_FREE` more.
     pub(super) fn outweighed(&self, w: Writing<'_>) -> bool {
         let laid = |log: usize, len: usize, vals: usize| LOGGED * log + ENTRY_LAID * len + vals;
         let (log, len, wm) = self.committed_at();
         let left = laid(log, len, wm as usize);
         let hole = laid(self.log_len(), self.len(), self.vals.tail(w)) - left;
         let holes = self.hole_bytes.load(AtomicOrdering::Relaxed);
+        let gone = self.unwritten.load(AtomicOrdering::Relaxed);
         hole + holes > left.saturating_sub(holes)
+            || gone + self.len() - len > len.saturating_sub(gone) + HOLLOW_FREE
     }
 
     /// The entries that hold a chunk, which are all of them but where a
-    /// rollback left one without (`unwritten`). For a frozen table.
+    /// rollback left one without (`unwritten`).
     pub(super) fn entries_held(&self) -> usize {
         let n = self.len();
-        if !self.unwritten.load(AtomicOrdering::Acquire) {
+        if self.unwritten.load(AtomicOrdering::Acquire) == 0 {
             return n;
         }
         (0..n).filter(|&i| self.holds(i)).count()
@@ -5764,7 +5785,7 @@ impl MemTable {
     /// one such named for one that holds a chunk leaves the count equal.
     pub(super) fn all_held(&self, mut slots: impl ExactSizeIterator<Item = u32>) -> bool {
         slots.len() == self.entries_held()
-            && (!self.unwritten.load(AtomicOrdering::Acquire)
+            && (self.unwritten.load(AtomicOrdering::Acquire) == 0
                 || slots.all(|i| self.holds(i as usize)))
     }
 
@@ -6513,7 +6534,7 @@ impl MemTable {
         let mut recs: blocks::BigVec<(u64, u64, u32)> =
             blocks::BigVec::with_capacity(n, blocks::Site::SortRecs, mapped);
         // A key only a dropped batch wrote is none of the table's.
-        let unwritten = self.unwritten.load(AtomicOrdering::Acquire);
+        let unwritten = self.unwritten.load(AtomicOrdering::Acquire) > 0;
         for i in 0..n {
             if unwritten && !self.holds(i) {
                 continue;
