@@ -5,13 +5,15 @@
 //! segment checksums off and compact records, read through the writer's own
 //! handle -- and the read is the suite's: `Reader::read_all`, which lends
 //! each value to a callback. A borrow hands the callback's pointer out
-//! across the boundary, as `mdb_get` does; it stays valid until the next
-//! commit, flush or close, which is LMDB's rule with the transaction
-//! replaced by the store's quiescence -- and, for a value read out of a
-//! compressed block, only until the next read on the thread, since the
-//! reader lends it from the thread's decompression buffer. A value of the
-//! experiment's shape is stored inline in its index record and lent from
-//! the mapping. A copy fills a caller's buffer.
+//! across the boundary, as `mdb_get` does, and nothing holds the store to
+//! it: the engine lends a value for the callback's length, and the read's
+//! pin is gone when the call returns. So a borrow is good only over a store
+//! at rest -- loaded, flushed, and since then only read. A commit hands its seal or merge
+//! to the store's own thread and returns, and that thread frees a sealed
+//! memtable or unmaps a replaced segment at any moment after, with no
+//! further call from the borrower. A binding for a store that is written
+//! holds a reader's pin for as long as it lends, which this experiment does
+//! not price. A copy fills a caller's buffer, and is always good.
 //!
 //! Every function takes a handle from `supdb_capi_open`. Errors return a
 //! negative status and leave the message in `supdb_capi_error`.
@@ -146,9 +148,9 @@ pub unsafe extern "C" fn supdb_capi_flush(h: *mut Handle) -> i32 {
 }
 
 /// The first value of `key`, borrowed: `*out` and `*len` describe bytes the
-/// store owns, valid until the next commit, flush or close, and for a value
-/// read out of a compressed block until the next read on the thread (the
-/// module's docs). A key with more than one value is read a second time and
+/// store owns, valid only over a store at rest, one that a flush has
+/// returned from and nothing was committed to since, and until the next
+/// commit, flush or close (the module's docs). A key with more than one value is read a second time and
 /// its first value copied as it is handed over, into the handle, valid until
 /// the next read on the handle: the read goes on decoding the key's later
 /// values after lending the first, and a later block decoded into the

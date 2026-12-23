@@ -77,7 +77,7 @@ static void open_lmdb(const char *root, int create, size_t map_bytes) {
 
 static void open_rocks(const char *root, int create) {
     char p[4096]; snprintf(p, sizeof p, "%s/rocksdb", root);
-    /* rocksdb-tuned, as the arm states it: no compression, a 256 MB LRU
+    /* rocksdb-tuned, as the arm stated it at 659194e: no compression, a 256 MB LRU
      * block cache, a 10-bit full Bloom filter with index and filter blocks
      * cached, four background threads, and the bulk-load write side. */
     rocksdb_options_t *o = rocksdb_options_create();
