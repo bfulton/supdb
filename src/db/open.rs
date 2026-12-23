@@ -270,9 +270,7 @@ impl Db {
             match dir_verdict_at(dir, &names) {
                 DirVerdict::Empty => {}
                 DirVerdict::Unfinished => {
-                    for n in names.iter().filter(|n| *n != StoreLock::NAME) {
-                        vault::remove_file(dir.join(n))?;
-                    }
+                    unmake(dir, &names)?;
                     vault::sync_dir(dir)?;
                 }
                 v => return Err(create_refused(dir, &names, &v)),

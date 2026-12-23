@@ -1461,10 +1461,10 @@ impl StoreLock {
         })
     }
 
-    /// The `LOCK` a refused creation made, unlinked while it is still held
-    /// and then given up: a taker waiting to lock the unlinked file finds
-    /// it is no longer the name's and takes the name's (`take`).
-    pub(super) fn give_back(self, dir: &Path) -> Result<()> {
+    /// The `LOCK` a refused creation made, unlinked while it is still held: a
+    /// taker waiting to lock the unlinked file finds it is no longer the
+    /// name's and takes the name's (`take`).
+    pub(super) fn give_back(&self, dir: &Path) -> Result<()> {
         self.release_dir();
         vault::remove_file(dir.join(StoreLock::NAME))
     }

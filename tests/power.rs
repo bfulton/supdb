@@ -6035,6 +6035,126 @@ fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
     }
 }
 
+/// A refused creation's put back stopped at any of its steps, by a device
+/// that answers nothing more or by a power cut, leaves no store, which an
+/// open says and a creation takes, or, where it had not begun, the empty
+/// store the creation had made: never files an open calls damaged and a
+/// creation a store.
+#[test]
+fn a_put_back_stopped_at_any_step_leaves_a_creation_that_never_finished() {
+    for (name, opts) in [("backstop", base()), ("backstop-one", one(base()))]
+        .into_iter()
+        .chain(ciphered([
+            ("backstop-cipher", base()),
+            ("backstop-one-cipher", one(base())),
+        ]))
+    {
+        // The steps of a creation that none fails, the last sync of which
+        // is the one refused below: everything it makes stands by then.
+        let refused = {
+            let d = scratch(name);
+            let s = cutfs::watch(&[&d]);
+            let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = steps.clone();
+            s.fault(Box::new(move |w: &str, _: &Path| {
+                seen.lock().unwrap().push(w.to_string());
+                None
+            }));
+            let made = Db::create(&d, opts.clone()).unwrap();
+            let steps = steps.lock().unwrap().clone();
+            made.crash();
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+            steps.iter().rposition(|w| w.contains("sync")).unwrap()
+        };
+        for cut in [false, true] {
+            let (mut stood, mut none) = (0, 0);
+            for after in 1.. {
+                assert!(after < 64, "{name}: a put back of more than 64 steps");
+                let d = scratch(&format!("{name}-{cut}-{after}"));
+                let s = cutfs::watch(&[&d]);
+                let mut n = 0;
+                s.fault(Box::new(move |_: &str, _: &Path| {
+                    n += 1;
+                    (n == refused + 1 || !cut && n > refused + after).then_some(libc::EIO)
+                }));
+                if cut {
+                    s.cut_at((refused + after) as u64);
+                }
+                let e = Db::create(&d, opts.clone())
+                    .err()
+                    .expect("the creation's sync failed");
+                assert!(e.to_string().contains("Input/output error"), "{name}: {e}");
+                let whole = match cut {
+                    true => !s.taken(),
+                    false => !e.to_string().contains("not all put back"),
+                };
+                if cut && !whole {
+                    s.restore(Mode::Drop);
+                }
+                drop(s);
+                let tag = format!(
+                    "{name}, cut {cut}, stopped at step {after}: {:?}",
+                    names(&d)
+                );
+                match Db::open(&d, opts.clone()) {
+                    Ok(db) => {
+                        assert_eq!(db.count(b"k").unwrap(), 0, "{tag}");
+                        stood += 1;
+                        drop(db);
+                    }
+                    Err(e) => {
+                        assert_eq!(e.kind(), supdb::ErrorKind::NoStore, "{tag}: {e}");
+                        none += 1;
+                        let mut db =
+                            Db::create(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+                        db.put(b"k", b"v");
+                        db.commit().unwrap();
+                        db.close().unwrap();
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&d);
+                if whole {
+                    break;
+                }
+            }
+            println!("{name}, cut {cut}: {stood} left the empty store, {none} no store");
+            assert!(
+                none > 2 && (cut || stood > 0),
+                "{name}: premise: {stood}, {none}"
+            );
+        }
+    }
+}
+
+/// A refused creation that made its directory leaves it where another
+/// creation has begun in it since the `LOCK` went, and has put back all that
+/// was its own.
+#[test]
+fn a_put_back_leaves_a_directory_another_creation_has_begun_in() {
+    let root = std::fs::canonicalize(scratch("backbeside")).unwrap();
+    let d = root.join("store");
+    let s = cutfs::watch(&[&root]);
+    s.fault(Box::new(move |w: &str, p: &Path| {
+        (w.contains("sync") && p.ends_with("manifest.tmp")).then_some(libc::EIO)
+    }));
+    // The directory's sync once its `LOCK` is unlinked.
+    let at = d.clone();
+    s.before_sync(std::sync::Arc::new(move |_: &str, p: &Path| {
+        if p == at && std::fs::read_dir(&at).unwrap().next().is_none() {
+            std::fs::write(at.join("LOCK"), b"").unwrap();
+        }
+    }));
+    let e = Db::create(&d, base())
+        .err()
+        .expect("the slot's sync failed");
+    drop(s);
+    assert!(!e.to_string().contains("not all put back"), "{e}");
+    assert_eq!(root_names(&root), ["store", "store/LOCK"]);
+    drop(Db::create(&d, base()).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Every name under `root`, a directory's own beside its parent's.
 fn root_names(root: &Path) -> Vec<String> {
     let mut v = Vec::new();

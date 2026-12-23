@@ -731,13 +731,47 @@ pub(super) const NOT_PUT_BACK: &str =
     "the directory may hold an empty store, which an open reads as empty \
                             and a creation refuses";
 
+/// The `names` of a creation in `dir` removed, under its lock: one a crash
+/// ended, or one refused. Stopped at any step, by a failure or a power cut,
+/// it leaves an unfinished creation (`unfinished_create`), or the empty store
+/// it found. So the slots go first, the first of them back to the temp name
+/// it was written under, which with a cipher's marker says what the others
+/// are and goes last; each behind a barrier.
+pub(super) fn unmake(dir: &Path, names: &[String]) -> Result<()> {
+    let slot = |i: usize| names.iter().any(|n| n == MANIFEST_SLOTS[i]);
+    let says = |n: &str| n == CREATE_TEMP || n == vault::MARKER;
+    if slot(1) {
+        vault::remove_file(dir.join(MANIFEST_SLOTS[1]))?;
+    }
+    if slot(0) {
+        vault::rename(dir.join(MANIFEST_SLOTS[0]), dir.join(CREATE_TEMP))?;
+    }
+    if slot(0) || slot(1) {
+        vault::sync_dir(dir)?;
+    }
+    for n in names {
+        if n != StoreLock::NAME && !says(n) && !MANIFEST_SLOTS.contains(&n.as_str()) {
+            vault::remove_file(dir.join(n))?;
+        }
+    }
+    vault::sync_dir(dir)?;
+    for n in [vault::MARKER, CREATE_TEMP] {
+        if names.iter().any(|m| m == n) || n == CREATE_TEMP && slot(0) {
+            vault::remove_file(dir.join(n))?;
+        }
+    }
+    Ok(())
+}
+
 /// What a creation made from its lock to its return, put back where a
 /// step of it failed with `e`, its vault and its store let go: the names
-/// it made removed -- every name but the lock, since the directory held
-/// nothing else of anyone's under it (`dir_verdict`) -- the `LOCK` unlinked
-/// while it is still held where the creation made it (`StoreLock::give_back`),
+/// it made removed (`unmake`) -- every name but the lock, since the directory
+/// held nothing else of anyone's under it (`dir_verdict`) -- the `LOCK`
+/// unlinked where the creation made it (`StoreLock::give_back`),
 /// the directory synced, and the directory itself removed and its parent
-/// synced where the creation made it. Under the kernel's key the
+/// synced where the creation made it and nobody has made a name in it since:
+/// all of it with the lock still held, so what another creation makes there
+/// is made after the `LOCK` was unlinked, and keeps the directory. Under the kernel's key the
 /// directory's policy stays: the kernel sets one on an empty directory and
 /// takes none back. With no lock, nothing was decided under one and nothing
 /// of the store's was made but the directory. `e` is answered; a put back
@@ -749,20 +783,21 @@ pub(super) fn put_back(
     e: std::io::Error,
 ) -> std::io::Error {
     let back = (|| -> Result<()> {
-        if let Some(lock) = lock {
-            for n in vault::names(dir)? {
-                if n != StoreLock::NAME {
-                    vault::remove_file(dir.join(&n))?;
-                }
-            }
+        if let Some(lock) = &lock {
+            unmake(dir, &vault::names(dir)?)?;
             if !found.lock {
                 lock.give_back(dir)?;
             }
             vault::sync_dir(dir)?;
         }
-        if !found.dir && vault::names(dir)?.is_empty() {
-            vault::remove_dir(dir)?;
-            vault::sync_dir(parent_of(dir))?;
+        if !found.dir {
+            match vault::remove_dir(dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                r => {
+                    r?;
+                    vault::sync_dir(parent_of(dir))?;
+                }
+            }
         }
         Ok(())
     })();
