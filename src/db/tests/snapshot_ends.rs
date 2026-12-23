@@ -85,6 +85,21 @@ fn a_pin_holds_what_it_stood_between_the_ends_of() {
     }
 }
 
+/// What is published is stamped with an epoch past the end of every
+/// snapshot already taken, and no later than the end of any taken from
+/// then on.
+#[test]
+fn a_birth_stands_between_the_ends_of_the_snapshots_beside_it() {
+    let rd = Readers::new(false);
+    let (a, b) = (rd.claim().unwrap(), rd.claim().unwrap());
+    rd.pin(a);
+    let before = rd.close_at(&rd.slots[a]);
+    let born = rd.birth();
+    rd.pin(b);
+    let after = rd.close_at(&rd.slots[b]);
+    assert!(before < born && born <= after, "{before} {born} {after}");
+}
+
 /// A sweep of a list a snapshot holds part of frees the rest, and one of
 /// nothing but what the snapshot holds walks no slot; the snapshot gone,
 /// the next sweep frees it.
@@ -349,6 +364,145 @@ fn a_runs_table_waits_for_the_snapshots_that_hold_it() {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// An index its table outgrows is freed under a snapshot taken before the
+/// table was made, and waits for one that holds the table.
+#[test]
+fn a_tables_index_waits_for_the_snapshots_that_hold_it() {
+    for holds in [false, true] {
+        let (dir, mut db) = fixture(
+            "ends-index",
+            Options {
+                upkeep: Upkeep::Inline,
+                publish_in_background: false,
+                seal_bytes: 64 << 20,
+                ..Options::default()
+            },
+        );
+        let r = db.reader().unwrap();
+        if !holds {
+            r.snapshot();
+        }
+        // A table of its own, made after that snapshot and hashed: its
+        // keys come in no order.
+        fill(&mut db, 1);
+        let mut waits = Vec::new();
+        let mut slots = Vec::new();
+        for i in 0..64_000u32 {
+            db.put(&i.wrapping_mul(2_654_435_761).to_be_bytes(), &[3; 8]);
+            if i % 1000 != 999 {
+                continue;
+            }
+            db.commit().unwrap();
+            if holds && i == 999 {
+                r.snapshot();
+            }
+            let mem = {
+                let _op = db.op();
+                db.mem().clone()
+            };
+            slots.push(mem.index().expect("a hashed table").slots.len());
+            waits.push(mem.retired.with(db.wkey.writing(), |l| l.len()));
+        }
+        slots.dedup();
+        assert!(slots.len() > 3, "premise: the index grew, {slots:?}");
+        let most = *waits.iter().max().unwrap();
+        if holds {
+            assert!(most >= 2, "{waits:?}");
+        } else {
+            // The last, which the commit that replaced it holds.
+            assert!(most <= 1, "{waits:?}");
+        }
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The live table a landing makes in the place of the one it was handed is
+/// stamped as every other is.
+#[test]
+fn a_landings_live_table_is_stamped() {
+    let (dir, mut db) = fixture(
+        "ends-landing",
+        Options {
+            adaptive_shape: true,
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(8 << 20),
+            ..Options::default()
+        },
+    );
+    for i in 0..14_000u32 {
+        db.append(&i.to_be_bytes(), &[7; 100]);
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    crate::bytes::wait_for("the mid-load seal's landing", || !db.in_flight().0);
+    db.sync().unwrap();
+    crate::bytes::wait_for("the handed table's replacing", || db.tail_swaps() == (0, 1));
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let born = r.state().mem.born;
+    assert!(0 < born && born <= r.upto.get(), "{born}");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot's scans follow what a publish replaces in place in the state
+/// it holds only with its end taken away, which each load of one asserts:
+/// the published forms a scan walks, and the look for the seal's snapshot
+/// of the frozen table. Its end is back after each.
+#[test]
+fn a_snapshots_scans_take_its_end_away_for_what_is_replaced_in_place() {
+    let (dir, mut db) = fixture("ends-scan", Options::default());
+    fill(&mut db, 1);
+    sees(&db, 1);
+    db.put(&5u32.to_be_bytes(), &[1; 100]);
+    db.commit().unwrap();
+    sees(&db, 1);
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let end = r.upto.get();
+    sees(&r, 1);
+    assert!(
+        r.own().hit.load(AtomicOrdering::Relaxed) > 0,
+        "premise: a scan over the published forms"
+    );
+    assert_eq!(r.own().upto.load(AtomicOrdering::SeqCst), end);
+    r.release();
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // No scan before the seal, which so publishes no copy of its table.
+    let (dir, mut db) = fixture("ends-seal", Options::default());
+    for i in 0..4000u32 {
+        db.put(&i.to_be_bytes(), &[1; 100]);
+    }
+    db.commit().unwrap();
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let end = r.upto.get();
+    sees(&r, 1);
+    {
+        let cache = r.fs().scan_keys.borrow();
+        let (gen, own) = cache.as_ref().expect("premise: a snapshot of its own");
+        assert!(!own.frozen_copied() && !r.state().frozen.is_empty());
+        assert!(!r.seal_snapshot_ahead(*gen, cache.as_ref()));
+    }
+    sees(&r, 1);
+    assert_eq!(r.own().upto.load(AtomicOrdering::SeqCst), end);
+    r.release();
+    drop(r);
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The forms a snapshot's state held are asked of the allocator at its
