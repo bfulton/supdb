@@ -75,9 +75,13 @@ fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -
     }
 }
 
-/// Commits until the upkeep's pass has panicked, with nothing of the
-/// writer's that takes the upkeep home after the commit that lent it.
+/// A commit whose pass panics, with nothing of the writer's that takes the
+/// upkeep home after the commit that lent it. The upkeep is taken home
+/// before the panic is asked for: a pass an earlier commit lent, still in
+/// flight, would take it, and the put or the commit here raise it.
 fn pass_panics(db: &mut Db) {
+    db.take_back_upkeep();
+    assert!(db.fs_home(), "premise: the upkeep is home");
     panics(db, PANIC_PASS);
     db.put(&key(1), b"lent");
     db.commit().unwrap();
