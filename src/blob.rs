@@ -28,7 +28,7 @@
 //! writer. Leaving it out is what keeps the wasm build to a reader.
 
 use crate::block::{self, BlockLoc};
-use crate::bytes::{short, take, Bytes};
+use crate::bytes::{short, Bytes};
 use crate::flatindex::{self, FlatIndex, MappedBlocks, Pieces, Sect};
 use crate::index::{Ext, Exts};
 use std::cell::Cell;
@@ -53,23 +53,20 @@ fn varint_len(mut v: u64) -> u64 {
 /// The record count of a run of fixed-width values, from the extent list
 /// alone. `None` when the extents are not consistent with that width.
 ///
-/// Two independent checks, and the second is what makes this usable. The
-/// first is that the run is a whole number of strides -- necessary, and on
-/// its own badly insufficient: a fixture of variable-length `k:i` strings
-/// produced a run of 17 values whose bytes divided exactly by a stride of 4
-/// and this returned 23. `tests/blob.rs` carries that case.
+/// Three checks. The first is that the run is a whole number of strides --
+/// necessary, and on its own badly insufficient: a fixture of
+/// variable-length `k:i` strings produced a run of 17 values whose bytes
+/// divided exactly by a stride of 4 and this returned 23. `tests/blob.rs`
+/// carries that case.
 ///
-/// The second is `Ext::last`, the offset of the final record in the run,
-/// which the format already stores so that reading the newest value is O(1).
-/// For `n` records of one stride it must be exactly `(n - 1) * stride`. That
-/// pins the arithmetic against a second quantity the writer recorded
-/// independently, and it rejects the 17-value case: the 17th record starts at
-/// 87 where 23 records would put the last at 88.
+/// The second is `Ext::last`, the offset of the final record in the run:
+/// for `n` records of one stride it must be exactly `(n - 1) * stride`. The
+/// third is the count the extent states (`Ext::records`), which must be the
+/// count the stride gives, so a count answered is always the run's own.
 ///
-/// Still not a proof -- a run could be crafted to satisfy both -- so the
-/// contract remains that the caller knows its own schema. It is the
-/// difference between a check that catches an honest mistake and one that
-/// does not.
+/// What is not proved is the width: a run of mixed widths can satisfy all
+/// three (3, 5 and 4 bytes asked about as 4), and is then answered with its
+/// right count. The caller knows its own schema.
 fn fixed_count(exts: &[Ext], stride: u64, width: u64) -> Option<u64> {
     if stride == 0 {
         return None;
@@ -90,7 +87,7 @@ fn fixed_count(exts: &[Ext], stride: u64, width: u64) -> Option<u64> {
             return None;
         }
         let n = len / stride;
-        if e.last as u64 != (n - 1) * stride {
+        if e.last as u64 != (n - 1) * stride || n != u64::from(e.records()) {
             return None;
         }
         total += n;
@@ -519,14 +516,16 @@ fn row_len(hdr: &flatindex::Header, sec_len: usize, base: u64) -> Result<usize> 
 ///
 /// Adjacency merges too, because the consumer of a plan is a range fetcher
 /// and two touching HTTP ranges are strictly worse than one. Zero-length
-/// entries are dropped: they name no byte.
-fn merge_ranges(v: &mut Vec<(u64, u64)>) {
+/// entries are dropped: they name no byte. A range out of a damaged word may
+/// end past what a u64 holds, and ends there.
+pub(crate) fn merge_ranges(v: &mut Vec<(u64, u64)>) {
     v.retain(|(_, len)| *len > 0);
     v.sort_unstable();
     let mut out = 0usize;
     for i in 0..v.len() {
-        if out > 0 && v[i].0 <= v[out - 1].0 + v[out - 1].1 {
-            let end = (v[i].0 + v[i].1).max(v[out - 1].0 + v[out - 1].1);
+        let (at, end) = (v[i].0, v[i].0.saturating_add(v[i].1));
+        if out > 0 && at <= v[out - 1].0.saturating_add(v[out - 1].1) {
+            let end = end.max(v[out - 1].0.saturating_add(v[out - 1].1));
             v[out - 1].1 = end - v[out - 1].0;
         } else {
             v[out] = v[i];
@@ -607,7 +606,7 @@ impl Sec {
         {
             return Err(short(off, len, src.len()));
         }
-        let mut v = flatindex::Aligned::zeroed(len);
+        let mut v = flatindex::Aligned::zeroed(len)?;
         src.read_at(off, &mut v)?;
         Ok(Sec::Owned(v, off))
     }
@@ -729,7 +728,7 @@ fn open_head<B: Bytes>(src: &B) -> Result<Super> {
     }
     // The whole page, as `open_ranges` plans it: the two slots and the
     // extension a segment may have written after them.
-    let mut head = vec![0u8; open_probe() as usize];
+    let mut head = crate::bytes::zeroes(open_probe() as usize)?;
     src.read_at(0, &mut head)?;
     // Everything `open` checks about the header lives in `pick_super`,
     // shared with `open_ranges` so the plan and the open cannot drift.
@@ -1072,16 +1071,51 @@ pub struct Blob<B: Bytes> {
 /// place was served bytes nothing had decoded there (`tests/blob.rs`,
 /// `a_read_inside_a_read_leaves_every_later_read_right`).
 struct Scratch {
-    raw: Cell<Vec<u8>>,
+    raw: Cell<Fetched>,
     dec: Cell<Vec<u8>>,
     /// Reader id, block, and the chunk-aligned span decoded.
     dec_at: Cell<Option<(u64, u32, usize, usize)>>,
 }
 
+/// Bytes a source with none to lend was asked for, and what they are:
+/// reader `of.0`'s source from offset `of.1` on, and `None` for a buffer
+/// that holds nothing said. The keys of a block are read one after another,
+/// and each read's block or chunks are the last one's more often than not.
+#[derive(Default)]
+struct Fetched {
+    buf: Vec<u8>,
+    of: Option<(u64, u64)>,
+}
+
+impl Fetched {
+    /// The buffer back to the thread, after a read of `run` bytes out of it.
+    /// A read that failed over these bytes asks for them again: they may be
+    /// what failed it, and the source may answer right now.
+    #[cold]
+    #[inline(never)]
+    fn give_back(mut self, run: usize, failed: bool) {
+        if failed {
+            self.of = None;
+        }
+        if run <= SCRATCH_KEEPS {
+            SCRATCH.with(|s| s.raw.set(self));
+        }
+    }
+}
+
+/// The longest run whose read leaves its buffers with the thread. A run
+/// past it is most of what was fetched and decoded for it, so the buffers
+/// serve no other key, and kept they would hold the longest run each thread
+/// ever read for as long as the thread lives.
+const SCRATCH_KEEPS: usize = 1 << 20;
+
 thread_local! {
     static SCRATCH: Scratch = const {
         Scratch {
-            raw: Cell::new(Vec::new()),
+            raw: Cell::new(Fetched {
+                buf: Vec::new(),
+                of: None,
+            }),
             dec: Cell::new(Vec::new()),
             dec_at: Cell::new(None),
         }
@@ -1152,11 +1186,14 @@ pub struct ZSource {
 macro_rules! walk_fixed {
     ($recs:ident, $whole:expr, $words:expr, $f:ident, $seen:ident, $rank:ident,
      $w:ident, $off:ident, $place:stmt) => {
-        // `$rank` moves with `$seen`, a record each, so it is moved once
-        // where the loop ends and not at every record: an instruction an
-        // entry of the loop.
-        let walked_from = $seen;
-        for $w in $words {
+        // `$seen` and `$rank` move by a record each, so both are moved once
+        // where the loop ends, by the words it went past, and not at every
+        // record: an instruction an entry of the loop each. A word is gone
+        // past once its record is handed over, so the word the loop breaks
+        // at is not among them.
+        let mut words = $words.iter();
+        let named = words.len();
+        while let Some($w) = words.as_slice().first() {
             // `$off`, the record's place in `$recs`, from the word `$w`.
             $place
             let Some(h) = $recs.get($off..$off + 4) else {
@@ -1242,9 +1279,11 @@ macro_rules! walk_fixed {
                     p += w;
                 }
             }
-            $seen += 1;
+            words.next();
         }
-        $rank += $seen - walked_from;
+        let walked = named - words.len();
+        $seen += walked;
+        $rank += walked;
     };
 }
 
@@ -1284,7 +1323,7 @@ macro_rules! emit_record {
                     Ok(loc) if loc.is_plain() => {
                         match $self.src.slice_at(loc.off, loc.stored as usize) {
                             Some(bytes) => {
-                                $self.verify(e.block, loc, bytes, 0, 0, bytes.len())?;
+                                $self.verify::<false>(e.block, loc, bytes, 0, 0, bytes.len())?;
                                 $cached = Some((e.block, bytes));
                                 Some(bytes)
                             }
@@ -1314,6 +1353,13 @@ macro_rules! emit_record {
             }
         }
     };
+}
+
+#[cfg(all(test, feature = "cipher"))]
+thread_local! {
+    /// The records this thread read to size a run of values
+    /// (`Blob::apart_bytes`).
+    pub(crate) static APART_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `$body` over the key index as this reader holds it, `$sec` the section
@@ -1422,7 +1468,8 @@ impl<B: Bytes> Blob<B> {
             None => MappedBlocks::parse(blk.get(&src)?),
         }
         .ok_or_else(|| corrupt("the block table is not readable"))?;
-        let verified = vec![0u64; (blocks.len() * block::MAX_CHUNK_CRCS).div_ceil(64)];
+        let verified: Vec<u64> =
+            crate::bytes::zeroes((blocks.len() * block::MAX_CHUNK_CRCS).div_ceil(64))?;
         Ok(Blob {
             src,
             open_ahead,
@@ -1856,6 +1903,56 @@ impl<B: Bytes> Blob<B> {
         self.open_ahead
     }
 
+    /// The bytes the values out of line of the records `rank` to `end` take,
+    /// no fewer, by the first of them, the last and the blocks between: a
+    /// writer lays the values it is given in key order down in order. No
+    /// more than `looks` records are read from either end for the two.
+    /// `None` where that finds no value and leaves a record unread, and
+    /// where the two are not in order; past `most` a count short of the
+    /// whole.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn apart_bytes(
+        &self,
+        rank: usize,
+        end: usize,
+        looks: usize,
+        most: u64,
+    ) -> Option<u64> {
+        let apart = |r: usize, last: bool| {
+            #[cfg(test)]
+            APART_LOOKS.with(|n| n.set(n.get() + 1));
+            let (_, exts) = self.exts_at(r)?;
+            let mut of = exts.iter().filter(|e| !e.is_inline() && e.len > 0);
+            if last {
+                of.next_back().copied()
+            } else {
+                of.next().copied()
+            }
+        };
+        let Some(first) = (rank..end).take(looks).find_map(|r| apart(r, false)) else {
+            return (end - rank <= looks).then_some(0);
+        };
+        let last = (rank..end).rev().take(looks).find_map(|r| apart(r, true))?;
+        // What the blocks between hold is no less than what they take in the
+        // file, but for what aligns them: where they are many and that is
+        // past `most`, they are not asked one by one.
+        if last.block.saturating_sub(first.block) > 8 {
+            let place = |e: &Ext| self.loc_of(e.block).ok().map(|loc| loc.off);
+            let stored = place(&last)?.saturating_sub(place(&first)?);
+            if stored > most {
+                return Some(stored);
+            }
+        }
+        let mut bytes = 0u64;
+        for b in first.block..last.block {
+            if bytes > most {
+                return Some(bytes);
+            }
+            bytes += u64::from(self.loc_of(b).ok()?.uncompressed);
+        }
+        (bytes + u64::from(last.off) + u64::from(last.len)).checked_sub(u64::from(first.off))
+    }
+
     /// Where the record at `rank` begins in the file, by the directory,
     /// however the reader holds its section: `None` past the last rank or
     /// for a sparse reader. Out of line, as its callers in a merge have it:
@@ -2150,8 +2247,17 @@ impl<B: Bytes> Blob<B> {
             }
             Ok(n)
         });
-        read.unwrap_or_else(|| self.no_record(rank))
-            .map_err(crate::Error::from)
+        match read {
+            Some(read) => read.map_err(crate::Error::from),
+            None => self.no_values(rank),
+        }
+    }
+
+    /// `no_record` for a read, in its own error.
+    #[cold]
+    #[inline(never)]
+    fn no_values(&self, rank: usize) -> crate::Result<u64> {
+        self.no_record(rank).map_err(crate::Error::from)
     }
 
     /// What a read of `rank` answers where no record was read there: no
@@ -2164,6 +2270,14 @@ impl<B: Bytes> Blob<B> {
             return Err(corrupt("a key's record does not read"));
         }
         Ok(0)
+    }
+
+    /// What a walk that handed over `seen` keys answers at `rank`, where no
+    /// record was read (`no_record`).
+    #[cold]
+    #[inline(never)]
+    fn walk_ends(&self, rank: usize, seen: usize) -> Result<usize> {
+        self.no_record(rank).map(|_| seen)
     }
 
     /// `values_at` for a reader that does not hold its key section whole.
@@ -2240,11 +2354,12 @@ impl<B: Bytes> Blob<B> {
         Ok(v)
     }
 
-    fn plan_key(&self, key: &[u8], out: &mut Vec<(u64, u64)>) -> Result<()> {
-        let Some(exts) = self.lookup(key) else {
-            return Ok(());
-        };
-        self.plan_exts(&exts, out)
+    fn plan_key(&self, key: &[u8], out: &mut Vec<(u64, u64)>) -> crate::Result<()> {
+        self.with_key(key, &mut |exts, _| {
+            self.plan_exts(exts, out)?;
+            Ok(0)
+        })?;
+        Ok(())
     }
 
     /// The data ranges these extents reach: every block a non-inline one
@@ -2271,7 +2386,17 @@ impl<B: Bytes> Blob<B> {
             }
             let loc = self.loc_of(e.block)?;
             let (a, b) = chunk_span(&loc, e);
-            out.push((block_at(&loc, a), (b - a) as u64));
+            // An empty span is dropped from the plan (`merge_ranges`), so
+            // the place of a block never written is no matter.
+            let (at, n) = (block_at(&loc, a), b - a);
+            if n != 0
+                && at
+                    .checked_add(n as u64)
+                    .is_none_or(|end| end > self.src.len())
+            {
+                return Err(short(at, n, self.src.len()));
+            }
+            out.push((at, n as u64));
         }
         Ok(())
     }
@@ -2375,7 +2500,10 @@ impl<B: Bytes> Blob<B> {
     /// Whole-block verification is the fallback, never skipping: a block with
     /// no per-chunk checksums, a table too short to hold the row, or a range
     /// outside the block all fall back to hashing the block.
-    fn verify(
+    /// `FRESH` is of bytes a source with none to lend was just read for
+    /// (`fetch`), which are checked whatever was verified before: what a
+    /// source answers twice need not be the same bytes.
+    fn verify<const FRESH: bool>(
         &self,
         id: u32,
         loc: BlockLoc,
@@ -2391,22 +2519,34 @@ impl<B: Bytes> Blob<B> {
             return Ok(());
         }
         let whole = |this: &Self| -> Result<()> {
+            // A run of no bytes -- a key with no values the writer put in a
+            // block, as it does with nothing inline -- asks for no chunk and
+            // hands out nothing, so nothing of the block is fetched for it
+            // to check, and its block may be one the table does not hold
+            // (`no_block`).
+            if lo == hi {
+                return Ok(());
+            }
+            // Only a plain block is verified as chunked by its entry, and a
+            // plain block is not chunked: its decoded length is damaged to
+            // its stored one, and what the checksum below covers is the
+            // compressed bytes.
+            if loc.chunked {
+                return Err(corrupt("a block's table entry is not as it was written"));
+            }
             if base != 0 || raw.len() != loc.stored as usize {
-                // A run of no bytes -- a key with no values the writer put
-                // in a block, as it does with nothing inline -- asks for no
-                // chunk and hands out nothing, so nothing of the block is
-                // fetched for it to check; a reader that fetches by the
-                // piece holds a part of the block here all the same.
-                if lo == hi {
-                    return Ok(());
-                }
                 return Err(corrupt("a partial block read needs per-chunk checksums"));
             }
-            if this.is_verified(id, 0) {
+            if !FRESH && this.is_verified(id, 0) {
                 return Ok(());
             }
             if block::crc32(raw) != loc.crc {
                 return Err(corrupt("block checksum mismatch"));
+            }
+            // The checksum covers the stored bytes, and it is the entry that
+            // says they are the values and not a stream of them.
+            if !this.entry_sum(id) {
+                return Err(corrupt("a block's table entry is not as it was written"));
             }
             this.set_verified(id, 0);
             Ok(())
@@ -2435,7 +2575,7 @@ impl<B: Bytes> Blob<B> {
             let (Some(want), true) = (stored, a < b && a >= base) else {
                 return whole(self);
             };
-            if self.is_verified(id, j) {
+            if !FRESH && self.is_verified(id, j) {
                 continue;
             }
             if block::crc32(&raw[a - base..b - base]) != want {
@@ -2480,22 +2620,26 @@ impl<B: Bytes> Blob<B> {
         // What is fetched: the chunks the run spans when the block is plain
         // and carries per-chunk checksums, else the block. The plan in
         // `plan_exts` names the same bytes, which is what keeps a plan
-        // exactly what the read after it touches.
+        // exactly what the read after it touches, where the thread does not
+        // hold them already (`fetch`).
         let (c0, c1) = chunk_span(&loc, &e);
-        let mut raw_buf = SCRATCH.with(|s| s.raw.take());
+        let mut fetched = None;
         let out = (|| -> Result<R> {
-            let raw = take(&self.src, block_at(&loc, c0), c1 - c0, &mut raw_buf)?;
+            let raw = match self.src.slice_at(block_at(&loc, c0), c1 - c0) {
+                Some(raw) => raw,
+                None => self.fetch(e.block, loc, c0..c1, &mut fetched)?,
+            };
             if loc.is_plain() {
                 if a < c0 || b > c0 + raw.len() {
                     return Err(corrupt("extent runs past its block"));
                 }
-                self.verify(e.block, loc, raw, c0, a, b)?;
+                self.verify::<false>(e.block, loc, raw, c0, a, b)?;
                 return f(&raw[a - c0..b - c0]);
             }
             let un = loc.uncompressed as usize;
             // The decode buffer is sized by the table's uncompressed length,
-            // which no checksum covers: held to what the stored bytes can
-            // decode to before it sizes anything.
+            // held to what the stored bytes can decode to, and to the
+            // entry's checksum, before it sizes anything.
             if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
@@ -2504,20 +2648,22 @@ impl<B: Bytes> Blob<B> {
             // is put back under.
             let mut held = None;
             let r = (|| -> Result<R> {
-                if dec.len() < un {
-                    dec.resize(un, 0);
-                    self.set_dec_at(None);
-                }
-                if loc.chunked {
-                    // Reuse when this extent falls inside the span the
-                    // buffer already holds for this block: the chunks a
-                    // decode says it decoded, at the block's own chunk
-                    // size, which is the directory's and not this reader's.
-                    let have = self.dec_at();
-                    let hit = matches!(have, Some((blk, l, h))
+                // Reuse when this extent falls inside the span the buffer
+                // already holds for this block: the chunks a decode says it
+                // decoded, at the block's own chunk size, which is the
+                // directory's and not this reader's; or the block whole. A
+                // read inside another's callback has a buffer of its own,
+                // which is shorter than the block until it has decoded one.
+                let hit = dec.len() >= un
+                    && matches!(self.dec_at(), Some((blk, l, h))
                         if blk == e.block && l <= a && b <= h);
-                    if !hit {
-                        self.set_dec_at(None);
+                if !hit {
+                    self.entry_holds(e.block, loc)?;
+                    if dec.len() < un {
+                        crate::bytes::fill(&mut dec, un)?;
+                    }
+                    self.set_dec_at(None);
+                    if loc.chunked {
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
                         let (lo, hi) = block::read_chunked_range(
                             raw,
@@ -2529,12 +2675,8 @@ impl<B: Bytes> Blob<B> {
                             self.opts.verify_checksums,
                         )?;
                         self.set_dec_at(Some((e.block, lo, hi)));
-                    }
-                } else {
-                    self.verify(e.block, loc, raw, 0, 0, raw.len())?;
-                    let have = self.dec_at();
-                    if !matches!(have, Some((blk, 0, h)) if blk == e.block && h == un) {
-                        self.set_dec_at(None);
+                    } else {
+                        self.verify::<false>(e.block, loc, raw, 0, 0, raw.len())?;
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
                         block::decompress_into(raw, &mut dec, un)?;
                         self.set_dec_at(Some((e.block, 0, un)));
@@ -2543,15 +2685,102 @@ impl<B: Bytes> Blob<B> {
                 held = self.dec_at();
                 f(&dec[a..b])
             })();
+            if b - a > SCRATCH_KEEPS {
+                (dec, held) = (Vec::new(), None);
+            }
             SCRATCH.with(|s| s.dec.set(dec));
             self.set_dec_at(held);
             r
         })();
-        SCRATCH.with(|s| s.raw.set(raw_buf));
+        if let Some(fetched) = fetched {
+            fetched.give_back(b - a, out.is_err());
+        }
         out
     }
 
+    /// The bytes `span` of a block, of a source that lends none: out of the
+    /// thread's buffer where the last fetch holds them, else read into it,
+    /// and held there to the block's checksums. A chunk of a compressed
+    /// block is held to its own where it is decoded. The buffer is left in
+    /// `lent`, for the caller to put back once it is done with the bytes.
+    /// Out of line, since a reader over a mapping never comes here.
+    #[cold]
+    #[inline(never)]
+    fn fetch<'b>(
+        &self,
+        id: u32,
+        loc: BlockLoc,
+        span: std::ops::Range<usize>,
+        lent: &'b mut Option<Fetched>,
+    ) -> Result<&'b [u8]> {
+        let (at, n) = (block_at(&loc, span.start), span.len());
+        let held = lent.insert(SCRATCH.with(|s| s.raw.take()));
+        let skip = held
+            .of
+            .filter(|&(id, from)| id == self.id && from <= at)
+            .and_then(|(_, from)| usize::try_from(at - from).ok())
+            .filter(|&skip| skip.checked_add(n).is_some_and(|end| end <= held.buf.len()));
+        if let Some(skip) = skip {
+            return Ok(&held.buf[skip..skip + n]);
+        }
+        // Nothing is said of the buffer while a read that can fail fills it.
+        held.of = None;
+        crate::bytes::copy_out(&self.src, at, n, &mut held.buf)?;
+        if !loc.chunked {
+            self.verify::<true>(id, loc, &held.buf, span.start, span.start, span.end)?;
+        }
+        held.of = Some((self.id, at));
+        Ok(&held.buf)
+    }
+
+    /// Whether a block that is not plain is as its table entry says: the
+    /// entry held to the checksum taken over it (`flatindex::encode_blocks`),
+    /// before the entry's lengths and flags say how the stored bytes are
+    /// read. The block's own checksums cover those bytes and not what they
+    /// decode to. Asked where a block is decoded and not where a decode is
+    /// used again.
+    #[cold]
+    #[inline(never)]
+    fn entry_holds(&self, id: u32, loc: BlockLoc) -> Result<()> {
+        if !self.opts.verify_checksums {
+            return Ok(());
+        }
+        // Checksums a chunk are a plain block's, whose two lengths are one.
+        if self.entry_sum(id) && !loc.chunk_crc {
+            return Ok(());
+        }
+        Err(corrupt("a block's table entry is not as it was written"))
+    }
+
+    /// `MappedBlocks::entry_holds` of block `id`, however the table is held.
+    #[cold]
+    #[inline(never)]
+    fn entry_sum(&self, id: u32) -> bool {
+        match self.blk_sec() {
+            Ok(sec) => self.blocks.entry_holds(sec, id as usize),
+            Err(_) => self
+                .blk_pieces()
+                .is_some_and(|sec| self.blocks.entry_holds(sec, id as usize)),
+        }
+    }
+
     // ------------------------------------------------------------ the API --
+
+    /// What `f` answers over a key's extents and its record's tail, `None`
+    /// for a key that is not there, and damage where the key's record does
+    /// not read. One function for the calls no store's read path makes, and
+    /// not one a caller, whose copies of the probe the browser's module
+    /// would carry.
+    fn with_key(&self, key: &[u8], f: &mut OverExts<'_>) -> crate::Result<Option<u64>> {
+        indexed!(
+            self,
+            |sec, idx| idx.with_lookup_or(sec, key, idx.key_hash().hash(key), f, || {
+                Some(unread_record())
+            }),
+            None
+        )
+        .transpose()
+    }
 
     /// Visit every value of a key, in append order. Returns how many.
     ///
@@ -2561,8 +2790,17 @@ impl<B: Bytes> Blob<B> {
     /// this work was written against says "read_all returns a count", and it
     /// does not.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
-        self.with_lookup(key, |exts, tail| self.read_exts(exts, tail, f))
-            .unwrap_or(Ok(0))
+        indexed!(
+            self,
+            |sec, idx| {
+                let read = |exts: &[Ext], tail: &[u8]| self.read_exts(exts, tail, f);
+                idx.with_lookup_or(sec, key, idx.key_hash().hash(key), read, || {
+                    Some(unread_record())
+                })
+            },
+            None
+        )
+        .unwrap_or(Ok(0))
     }
 
     /// `read_all` for a key whose index hash (`Blob::key_hash`) the
@@ -2572,7 +2810,8 @@ impl<B: Bytes> Blob<B> {
         let Some((sec, idx)) = self.flat() else {
             return self.read_all(key, f);
         };
-        idx.with_lookup_hashed(sec, key, h, |exts, tail| self.read_exts(exts, tail, f))
+        let read = |exts: &[Ext], tail: &[u8]| self.read_exts(exts, tail, f);
+        idx.with_lookup_or(sec, key, h, read, || Some(unread_record()))
             .unwrap_or(Ok(0))
     }
 
@@ -2743,19 +2982,32 @@ impl<B: Bytes> Blob<B> {
     /// bytes; anything else falls back to decoding both lists, so the
     /// answer is right either way and only the speed differs.
     pub fn intersect_fixed(&self, a: &[u8], b: &[u8], width: usize) -> crate::Result<u64> {
-        let (Some((ea, ta)), Some((eb, tb))) = (self.lookup_full(a), self.lookup_full(b)) else {
-            return Ok(0);
-        };
+        let both = self.with_key(a, &mut |ea, ta| {
+            let n = self.with_key(b, &mut |eb, tb| {
+                self.intersect_exts((ea, ta), (eb, tb), width)
+            })?;
+            Ok(n.unwrap_or(0))
+        })?;
+        Ok(both.unwrap_or(0))
+    }
+
+    /// `intersect_fixed` over the two keys' extents and tails.
+    fn intersect_exts(
+        &self,
+        (ea, ta): (&[Ext], &[u8]),
+        (eb, tb): (&[Ext], &[u8]),
+        width: usize,
+    ) -> crate::Result<u64> {
         let (ra, rb) = match (
             width,
-            self.fixed_runs(&ea, ta, width)?,
-            self.fixed_runs(&eb, tb, width)?,
+            self.fixed_runs(ea, ta, width)?,
+            self.fixed_runs(eb, tb, width)?,
         ) {
             (w, Some(ra), Some(rb)) if w > 0 => (ra, rb),
             _ => {
                 let (mut va, mut vb) = (Vec::new(), Vec::new());
-                self.read_exts(&ea, ta, |v| va.push(v.to_vec()))?;
-                self.read_exts(&eb, tb, |v| vb.push(v.to_vec()))?;
+                self.read_exts(ea, ta, |v| va.push(v.to_vec()))?;
+                self.read_exts(eb, tb, |v| vb.push(v.to_vec()))?;
                 let (mut i, mut j, mut n) = (0, 0, 0u64);
                 while i < va.len() && j < vb.len() {
                     match va[i].cmp(&vb[j]) {
@@ -2857,7 +3109,7 @@ impl<B: Bytes> Blob<B> {
         if b > raw.len() {
             return Err(corrupt("extent runs past its block"));
         }
-        self.verify(e.block, loc, raw, 0, a, b)?;
+        self.verify::<false>(e.block, loc, raw, 0, a, b)?;
         Ok(Some(&raw[a..b]))
     }
 
@@ -2869,19 +3121,19 @@ impl<B: Bytes> Blob<B> {
     /// does not skip the cache lines it sits in. The count moved into the
     /// extent record with format v5, for four bytes an extent.
     pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
-        let Some(exts) = self.lookup(key) else {
-            return Ok(0);
-        };
-        Ok(exts.iter().map(|e| u64::from(e.records())).sum())
+        let n = self.with_key(key, &mut |exts, _| Ok(values_in(exts)))?;
+        Ok(n.unwrap_or(0))
     }
 
     /// `count` for a key whose index hash (`Blob::key_hash`) the
     /// caller has taken.
     pub fn count_hashed(&self, key: &[u8], h: u64) -> crate::Result<u64> {
-        let Some(exts) = self.lookup_hashed(key, h) else {
-            return Ok(0);
+        let Some((sec, idx)) = self.flat() else {
+            return self.count(key);
         };
-        Ok(exts.iter().map(|e| u64::from(e.records())).sum())
+        let count = |exts: &[Ext], _: &[u8]| Ok(values_in(exts));
+        idx.with_lookup_or(sec, key, h, count, || Some(unread_record()))
+            .unwrap_or(Ok(0))
     }
 
     /// Stored bytes under a key: value payload *plus* the varint length
@@ -2900,6 +3152,9 @@ impl<B: Bytes> Blob<B> {
     /// prefix too, and conflating the two is how `value_bytes` was wrong in
     /// the first version of this file -- one value of three bytes measured
     /// four. `tests/blob.rs` caught it.
+    ///
+    /// Zero for a key that is not there, and for one whose record does not
+    /// read, which `count` and `read_all` answer as damage.
     pub fn stored_bytes(&self, key: &[u8]) -> u64 {
         self.lookup(key)
             .map(|exts| exts.iter().map(|e| e.len as u64).sum())
@@ -2908,28 +3163,22 @@ impl<B: Bytes> Blob<B> {
 
     /// The count in O(extents), for a key whose values are all `width` bytes.
     ///
-    /// This is the escape hatch out of `count`'s O(values) walk, and it needs
-    /// no format change: a fixed-width value carries a fixed-width length
-    /// prefix, so a run of them is exactly `n * (width + varint_len(width))`
-    /// bytes and the count falls straight out of the extent list.
-    ///
-    /// A posting list of four-byte ordinals is the case this exists for, and
-    /// the difference against `count` is what is measured.
-    ///
-    /// `None` when the stored bytes are not an exact multiple of the stride,
-    /// which is what a key whose values are *not* all `width` bytes looks
-    /// like. That check is necessary rather than sufficient -- a run of
-    /// mixed widths can still sum to a multiple -- so a caller that is not
-    /// sure of its own schema should verify it once against `count` rather
-    /// than trust this. It is stated here because a silently wrong count is
-    /// worse than a slow one.
+    /// `None` when the extents are not those of values of that width
+    /// (`fixed_count`). A count answered is the count `count` answers; that
+    /// every value is `width` bytes is checked and not proved, since a run
+    /// of mixed widths can have the length and the last offset of a fixed
+    /// one with as many values.
     pub fn count_fixed(&self, key: &[u8], width: u32) -> Option<u64> {
         let stride = width as u64 + varint_len(width as u64);
-        match self.lookup(key) {
-            Some(exts) => fixed_count(&exts, stride, width as u64),
-            // A key that is not there holds no values, which is a count.
-            None => Some(0),
-        }
+        // A key that is not there holds no values, which is a count.
+        let mut n = Some(0);
+        self.with_key(key, &mut |exts, _| {
+            n = fixed_count(exts, stride, width as u64);
+            Ok(0)
+        })
+        // Its record does not read, which `count` answers as damage.
+        .ok()?;
+        n
     }
 
     /// Walk the dictionary in key order from `from`, with each key's value
@@ -2954,7 +3203,7 @@ impl<B: Bytes> Blob<B> {
                 Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank).map(|(k, e, _)| (k, e)),
                 None => self.exts_at(rank),
             }) else {
-                break;
+                return self.walk_ends(rank, seen).map_err(crate::Error::from);
             };
             // Read out of the extent records before the callback so the borrow
             // of the index section does not have to survive it.
@@ -2989,7 +3238,7 @@ impl<B: Bytes> Blob<B> {
             f(k);
             rank += 1;
         }
-        Ok(rank)
+        self.walk_ends(rank, rank)
     }
 
     /// The same walk, counting in O(extents) for a fixed-width schema.
@@ -3025,7 +3274,7 @@ impl<B: Bytes> Blob<B> {
                 Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank).map(|(k, e, _)| (k, e)),
                 None => self.exts_at(rank),
             }) else {
-                break;
+                return self.walk_ends(rank, seen).map_err(crate::Error::from);
             };
             rank += 1;
             // A record with no value is no key of a scan's (`Blob::scan`).
@@ -3208,8 +3457,7 @@ impl<B: Bytes> Blob<B> {
     ) -> Result<usize> {
         while seen < limit {
             let Some((k, exts, tail)) = self.exts_at_full(rank) else {
-                self.no_record(rank)?;
-                break;
+                return self.walk_ends(rank, seen);
             };
             let counts = !KEYS || holds_value(&exts);
             emit_record!(self, f, cached, k, exts, tail);
@@ -3410,8 +3658,7 @@ impl<B: Bytes> Blob<B> {
                 Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank),
                 None => self.exts_at_full(rank),
             }) else {
-                self.no_record(rank)?;
-                break;
+                return self.walk_ends(rank, seen);
             };
             let counts = !KEYS || holds_value(&exts);
             emit_record!(self, f, cached, k, exts, tail);
@@ -3489,6 +3736,34 @@ mod tests {
         (raw, want)
     }
 
+    /// The walk an index is built from ends in damage at a rank whose record
+    /// does not read, with every key before it handed over.
+    #[test]
+    fn a_walk_of_every_record_does_not_end_early_without_saying_so() {
+        let (mut raw, want) = segment("record-walk");
+        let count = |raw: &[u8]| {
+            let opts = BlobOptions {
+                verify_index: false,
+                ..BlobOptions::default()
+            };
+            let blob = Blob::open_with(VecBytes(raw.to_vec()), opts).expect("open");
+            let mut keys = Vec::new();
+            let read = blob.for_each_record_key(|k| keys.push(k.to_vec()));
+            (blob.index_offset() as usize, keys, read)
+        };
+        let (at, keys, read) = count(&raw);
+        assert_eq!(read.expect("whole"), want.len());
+        assert!(keys.iter().eq(want.iter().map(|(k, _)| k)));
+        let dir = at
+            + flatindex::Header::parse(&raw[at..])
+                .expect("header")
+                .dir_off;
+        raw[dir + 30 * 4..dir + 31 * 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (_, keys, read) = count(&raw);
+        assert!(read.unwrap_err().to_string().contains("does not read"));
+        assert_eq!(keys.len(), 30);
+    }
+
     /// Every key of `want`'s values through `Blob`, and a key not there.
     fn read_keys<B: Bytes>(blob: &Blob<B>, want: &Want) -> Want {
         assert_eq!(blob.keys(), want.len());
@@ -3544,7 +3819,7 @@ mod tests {
         }
         let (raw, want) = segment("aligned");
         let lent_at = |at: usize| {
-            let mut room = flatindex::Aligned::zeroed(raw.len() + 8);
+            let mut room = flatindex::Aligned::zeroed(raw.len() + 8).unwrap();
             room[at..at + raw.len()].copy_from_slice(&raw);
             room
         };
@@ -3606,7 +3881,7 @@ mod tests {
         impl Split {
             fn new(raw: &[u8], key: (u64, u64), key_at: usize, rest_at: usize) -> Split {
                 let room = |at: usize| {
-                    let mut r = flatindex::Aligned::zeroed(raw.len() + 8);
+                    let mut r = flatindex::Aligned::zeroed(raw.len() + 8).unwrap();
                     r[at..at + raw.len()].copy_from_slice(raw);
                     r
                 };
@@ -3825,9 +4100,25 @@ fn round_to_pieces(v: &mut [(u64, u64)], sec_off: u64, hdr: &flatindex::Header) 
     }
 }
 
+/// What `Blob::with_key` asks over a key's extents and its record's tail.
+type OverExts<'f> = dyn FnMut(&[Ext], &[u8]) -> crate::Result<u64> + 'f;
+
+/// The values the extents of one record hold.
+fn values_in(exts: &[Ext]) -> u64 {
+    exts.iter().map(|e| u64::from(e.records())).sum()
+}
+
+/// What a call that names a key answers at a slot of its key's tag whose
+/// record does not read: the key may be the one there.
+#[cold]
+#[inline(never)]
+fn unread_record<R>() -> crate::Result<R> {
+    Err(corrupt("a key's record does not read").into())
+}
+
 /// Where byte `at` of a block's stored bytes lies in the file. The block's
-/// offset is a word of the block table, which no checksum covers, and the
-/// sum wraps where a damaged one would pass the end of 64 bits: the bytes
+/// offset is a word of its table entry, which has no checksum where the
+/// block has them a chunk, and the sum wraps where a damaged one would pass the end of 64 bits: the bytes
 /// read there are held to the block's checksums as any are, and a build
 /// with overflow checks is not stopped by a file. A checked sum was two
 /// instructions a value of a scan (`scripts/cost.sh`).
@@ -3858,6 +4149,15 @@ fn chunk_span(loc: &BlockLoc, e: &Ext) -> (usize, usize) {
     (a.min(stored), b.min(stored).max(a.min(stored)))
 }
 
+/// A directory's bytes as its entries.
+fn words_of(raw: &[u8]) -> Result<Vec<u32>> {
+    let mut words = crate::bytes::zeroes(raw.len() / 4)?;
+    for (word, raw) in words.iter_mut().zip(raw.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*raw);
+    }
+    Ok(words)
+}
+
 fn fence_region(h: &flatindex::Header, sec_len: usize) -> Result<(usize, usize)> {
     if h.fence_n != 0 && (h.fence_offs_off < flatindex::HEADER_BYTES || h.fence_offs_off > sec_len)
     {
@@ -3870,7 +4170,7 @@ pub fn sparse_open_ranges_via_opts<B: Bytes>(
     src: &B,
     directory: bool,
 ) -> crate::Result<Vec<(u64, u64)>> {
-    let mut head = vec![0u8; (open_probe()).min(src.len()) as usize];
+    let mut head = crate::bytes::zeroes(open_probe().min(src.len()) as usize)?;
     src.read_at(0, &mut head)?;
     open_sparse_ranges_opts(&head, src.len(), directory)
 }
@@ -3879,7 +4179,7 @@ pub fn sparse_fence_ranges_via_opts<B: Bytes>(
     src: &B,
     directory: bool,
 ) -> crate::Result<Vec<(u64, u64)>> {
-    let mut head = vec![0u8; (open_probe()).min(src.len()) as usize];
+    let mut head = crate::bytes::zeroes(open_probe().min(src.len()) as usize)?;
     src.read_at(0, &mut head)?;
     let sb = pick_super(&head, src.len())?;
     if decode_super_ext(&head, sb.generation).is_some() {
@@ -3934,7 +4234,7 @@ impl<B: Bytes> SparseBlob<B> {
         // The superblock page whole: a segment's extension, when present,
         // carries the section header and every offset the open needs, so
         // nothing below reads the section's own header.
-        let mut page = vec![0u8; (SUPER.min(src.len())) as usize];
+        let mut page = crate::bytes::zeroes(SUPER.min(src.len()) as usize)?;
         src.read_at(0, &mut page)?;
         let ext = decode_super_ext(&page, sb.generation);
         let hb: Vec<u8> = match &ext {
@@ -3969,10 +4269,11 @@ impl<B: Bytes> SparseBlob<B> {
         // The fence: from the head reserve's copy when the writer left one,
         // checked against the CRC the extension carries; else from the
         // section, verified through its pieces below.
-        let mut fence = vec![0u8; flen];
+        let mut fence = Vec::new();
         let mut fence_from_section = flen > 0;
         if let Some((o, l, crc)) = ext.and_then(|x| x.fence_copy) {
             if l as usize == flen && flen > 0 {
+                fence = crate::bytes::zeroes(flen)?;
                 src.read_at(o, &mut fence)?;
                 if block::crc32(&fence) != crc {
                     return Err(crate::Error::from(corrupt(
@@ -3982,14 +4283,11 @@ impl<B: Bytes> SparseBlob<B> {
                 fence_from_section = false;
             }
         }
-        if fence_from_section {
-            src.read_at(at(sb.key_off, foff)?, &mut fence)?;
-        }
         named_row(hdr.crc_off)?;
         let mut crcs = Vec::new();
         if opts.verify_index {
             let n = row_len(&hdr, sec_len, sb.key_off)?;
-            crcs = vec![0u8; n];
+            crcs = crate::bytes::zeroes(n)?;
             let row_at = match ext.and_then(|x| x.row_copy) {
                 Some(o) => o,
                 None => at(sb.key_off, hdr.crc_off)?,
@@ -4002,37 +4300,25 @@ impl<B: Bytes> SparseBlob<B> {
         let blk = Sec::read(&src, toff, tlen as usize)?;
         let blocks = MappedBlocks::parse(blk.get(&src)?)
             .ok_or_else(|| corrupt("the block table is not readable"))?;
-        let verified = vec![0u64; (blocks.len() * block::MAX_CHUNK_CRCS).div_ceil(64)];
+        let verified: Vec<u64> =
+            crate::bytes::zeroes((blocks.len() * block::MAX_CHUNK_CRCS).div_ceil(64))?;
         let pieces = if crcs.is_empty() { 0 } else { crcs.len() / 4 };
         // The directory whole, when asked: four bytes a key, and every
         // later lookup plans its records with no dependent read.
         let mut dir_from_section = opts.resident_directory;
-        let dir = if opts.resident_directory {
-            let mut raw = vec![0u8; hdr.nkeys * 4];
-            match ext.and_then(|x| x.dir_copy) {
-                Some((o, crc)) => {
-                    src.read_at(o, &mut raw)?;
-                    if block::crc32(&raw) != crc {
-                        return Err(crate::Error::from(corrupt(
-                            "the directory copy in the head reserve does not match its checksum",
-                        )));
-                    }
-                    dir_from_section = false;
-                }
-                None => src.read_at(at(sb.key_off, hdr.dir_off)?, &mut raw)?,
+        let mut dir = None;
+        if let (true, Some((o, crc))) = (opts.resident_directory, ext.and_then(|x| x.dir_copy)) {
+            let mut raw = crate::bytes::zeroes(hdr.nkeys * 4)?;
+            src.read_at(o, &mut raw)?;
+            if block::crc32(&raw) != crc {
+                return Err(crate::Error::from(corrupt(
+                    "the directory copy in the head reserve does not match its checksum",
+                )));
             }
-            Some(
-                raw.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u32::from_le_bytes)
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        let sp = SparseBlob {
+            dir = Some(words_of(&raw)?);
+            dir_from_section = false;
+        }
+        let mut sp = SparseBlob {
             blob: Blob {
                 src,
                 generation: hdr.generation,
@@ -4062,58 +4348,118 @@ impl<B: Bytes> SparseBlob<B> {
                 advised_random: std::sync::atomic::AtomicBool::new(false),
             },
         };
-        // What was read out of the section is verified before it is trusted:
-        // the header's piece unless the extension supplied the header, the
-        // fence's pieces unless the copy did, the directory's if resident.
-        if ext.is_none() {
-            sp.verify_span(0, flatindex::HEADER_BYTES)?;
+        // What the section alone holds is taken out of it verified: the
+        // header, which said where everything is and is held to the verified
+        // one, unless the extension supplied it; the fence unless a copy
+        // did; and the directory if it is to be resident and no copy was.
+        let mut room = flatindex::Aligned::zeroed(0)?;
+        if ext.is_none() && sp.checked(0, flatindex::HEADER_BYTES, &mut room)? != hb {
+            return Err(crate::Error::from(corrupt(
+                "the key index header is not the one its checksum covers",
+            )));
         }
+        let mut fence = Vec::new();
         if fence_from_section {
-            sp.verify_span(foff, flen)?;
+            fence = crate::bytes::zeroes(flen)?;
+            fence.copy_from_slice(sp.checked(foff, flen, &mut room)?);
         }
+        let mut dir = None;
         if dir_from_section {
-            sp.verify_span(hdr.dir_off, hdr.nkeys * 4)?;
+            dir = Some(words_of(sp.checked(
+                hdr.dir_off,
+                hdr.nkeys * 4,
+                &mut room,
+            )?)?);
+        }
+        if let Index::Sparse(s) = &mut sp.blob.index {
+            if fence_from_section {
+                s.fence = fence;
+            }
+            if dir_from_section {
+                s.dir = dir;
+            }
         }
         Ok(sp)
     }
 
-    /// Verify the pieces covering `[rel, rel + len)` of the section that this
-    /// reader has not verified yet, reading each whole piece through the
-    /// source -- which holds it, because every plan is rounded to pieces.
-    fn verify_span(&self, rel: usize, len: usize) -> Result<()> {
+    /// The section's bytes `[rel, rel + len)`, held to the row: as the source
+    /// lends them, each piece under them verified once, or else out of
+    /// `room`, into which the pieces under them are read whole -- the source
+    /// holds them, because every plan is rounded to pieces -- and verified
+    /// there at every call. A source that fetches need not answer twice with
+    /// the same bytes, so the bytes verified are the ones handed out.
+    fn checked<'a>(
+        &'a self,
+        rel: usize,
+        len: usize,
+        room: &'a mut flatindex::Aligned,
+    ) -> Result<&'a [u8]> {
         let s = self.sp();
-        if s.crcs.is_empty() || len == 0 || rel >= s.hdr.crc_off {
-            return Ok(());
+        let src = &self.blob.src;
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let at = s.off + rel as u64;
+        let lent = src
+            .slice_at(at, len)
+            .filter(|sl| flatindex::placed_as_in_file(sl, at));
+        if s.crcs.is_empty() {
+            return match lent {
+                Some(sl) => Ok(sl),
+                None => {
+                    *room = flatindex::Aligned::zeroed(len)?;
+                    src.read_at(at, room)?;
+                    Ok(room)
+                }
+            };
+        }
+        if rel.checked_add(len).is_none_or(|end| end > s.hdr.crc_off) {
+            return Err(corrupt("the key index names bytes its checksums miss"));
         }
         // Pieces are object pages: piece p of this section is page
         // (first_page + p) intersected with the section's content.
         let piece = 1u64 << s.hdr.piece_shift;
         let first_page = s.off / piece;
         let end = s.off + s.hdr.crc_off as u64;
-        let a = s.off + rel as u64;
-        let b = (a + len as u64).min(end);
-        let p0 = (a / piece - first_page) as usize;
-        let p1 = (b.div_ceil(piece) - first_page) as usize;
-        let mut buf: Vec<u8> = Vec::new();
-        for p in p0..p1 {
-            if s.verified[p / 64].load(AtomicOrdering::Relaxed) & (1u64 << (p % 64)) != 0 {
-                continue;
-            }
-            let start = ((first_page + p as u64) * piece).max(s.off);
-            let stop = ((first_page + p as u64 + 1) * piece).min(end);
-            let n = (stop - start) as usize;
-            buf.resize(n, 0);
-            self.blob.src.read_at(start, &mut buf)?;
+        let p0 = (at / piece - first_page) as usize;
+        let p1 = ((at + len as u64).div_ceil(piece) - first_page) as usize;
+        let start = |p: usize| ((first_page + p as u64) * piece).clamp(s.off, end);
+        let holds = |p: usize, held: &[u8]| -> Result<()> {
             let want = flatindex::piece_crc(&s.crcs, p)
                 .ok_or_else(|| corrupt("the key index checksum row is short"))?;
-            if block::crc32(&buf) != want {
+            if block::crc32(held) != want {
                 return Err(corrupt(&format!(
                     "key index checksum mismatch in piece {p}"
                 )));
             }
-            s.verified[p / 64].fetch_or(1u64 << (p % 64), AtomicOrdering::Relaxed);
+            Ok(())
+        };
+        if let Some(sl) = lent {
+            for p in p0..p1 {
+                let (word, bit) = (&s.verified[p / 64], 1u64 << (p % 64));
+                if word.load(AtomicOrdering::Relaxed) & bit != 0 {
+                    continue;
+                }
+                let (from, n) = (start(p), (start(p + 1) - start(p)) as usize);
+                let held = src
+                    .slice_at(from, n)
+                    .ok_or_else(|| short(from, n, src.len()))?;
+                holds(p, held)?;
+                word.fetch_or(bit, AtomicOrdering::Relaxed);
+            }
+            return Ok(sl);
         }
-        Ok(())
+        let from = start(p0);
+        *room = flatindex::Aligned::zeroed((start(p1) - from) as usize)?;
+        src.read_at(from, room)?;
+        for p in p0..p1 {
+            holds(
+                p,
+                &room[(start(p) - from) as usize..(start(p + 1) - from) as usize],
+            )?;
+        }
+        let skip = (at - from) as usize;
+        Ok(&room[skip..skip + len])
     }
 
     fn sp(&self) -> &SparseIndex {
@@ -4199,20 +4545,12 @@ impl<B: Bytes> SparseBlob<B> {
         let s = self.sp();
         let entries = r1 - r0 + usize::from(r1 < s.hdr.nkeys);
         if let Some(d) = &s.dir {
-            return Ok(d[r0..r0 + entries].to_vec());
+            let mut words = crate::bytes::zeroes(entries)?;
+            words.copy_from_slice(&d[r0..r0 + entries]);
+            return Ok(words);
         }
-        let mut raw = vec![0u8; entries * 4];
-        self.verify_span(s.hdr.dir_off + r0 * 4, entries * 4)?;
-        self.blob
-            .src
-            .read_at(s.off + s.hdr.dir_off as u64 + r0 as u64 * 4, &mut raw)?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect())
+        let mut room = flatindex::Aligned::zeroed(0)?;
+        words_of(self.checked(s.hdr.dir_off + r0 * 4, entries * 4, &mut room)?)
     }
 
     /// The record bytes ranks `[r0, r1)` occupy, from their directory
@@ -4279,20 +4617,11 @@ impl<B: Bytes> SparseBlob<B> {
         let (r0, r1) = self.rank_window(lo, hi);
         let d = self.dir_slice(r0, r1)?;
         let (abs, len, base) = self.record_span(r0, r1, &d)?;
-        self.verify_span((abs - self.sp().off) as usize, len)?;
         // The records: lent when the source lends them as the file lays
-        // them out, else copied into bytes aligned by their type, because
-        // extents are borrowed in place (`Sec`). The copy starts at a
-        // record, which the file aligns for its extents.
-        let mut copy: flatindex::Aligned;
-        let buf: &[u8] = match self.blob.src.slice_at(abs, len) {
-            Some(sl) if flatindex::placed_as_in_file(sl, abs) => sl,
-            _ => {
-                copy = flatindex::Aligned::zeroed(len);
-                self.blob.src.read_at(abs, &mut copy)?;
-                &copy
-            }
-        };
+        // them out, else in bytes aligned by their type, because extents are
+        // borrowed in place (`Sec`).
+        let mut room = flatindex::Aligned::zeroed(0)?;
+        let buf = self.checked((abs - self.sp().off) as usize, len, &mut room)?;
         let mut out = 0usize;
         let mut prev: Option<&[u8]> = None;
         for r in r0..r1 {

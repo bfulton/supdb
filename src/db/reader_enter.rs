@@ -52,7 +52,7 @@ impl Reader {
     /// The guard is made here, in the caller, of the handle the caller
     /// has, and the start itself answers nothing (`enter`): an operation
     /// begun under a move of the handle's isolation leaves the start by a
-    /// jump (`enter_moved`), and a start that answered the guard either
+    /// jump (`enter_marked`), and a start that answered the guard either
     /// kept the handle across a call for it, a register saved and
     /// restored at every operation's start, or answered what the jump
     /// did, which each caller then took from the answer, an instruction
@@ -66,7 +66,7 @@ impl Reader {
     }
 
     /// `entered`'s start, out of line, which answers the guard: of the
-    /// jump where the handle was moved (`enter_moved`), and of its own
+    /// jump where the handle was moved (`enter_marked`), and of its own
     /// handle otherwise. A caller may take it from the answer or make it
     /// of the handle it has (`entered`), whichever keeps its registers
     /// as they were before a start could jump.
@@ -79,24 +79,28 @@ impl Reader {
     /// deeper by `WRITER_OP`, which is how the handle knows it is in one,
     /// at the cost of the constant it adds and nothing counted beside it.
     /// The writer's handle is never moved (`move_to` is a handle's with a
-    /// slot), so its start asks nothing of a move.
+    /// slot), and its operations take `&mut` of the store, so the one mark
+    /// its start can find is that of a cursor its caller forgot
+    /// (`std::mem::forget`), beside which it holds what it reads as beside
+    /// one that stands (`enter_marked`).
     pub(super) fn enter_writer(&self) -> Entered<'_> {
         self.enter_by(1 + WRITER_OP, false)
     }
 
     /// An operation's start, `by` deep; `moves` where the handle may
-    /// have been moved (`moved`), which a nested start asks by the bit
-    /// `depth` carries, in the branch only a nested start takes.
+    /// have been moved (`moved`). That, and whether a cursor of a store
+    /// under a cipher stands, a nested start asks by the bits `depth`
+    /// carries, in the branch only a nested start takes.
     #[inline(always)]
     pub(super) fn enter_by(&self, by: u32, moves: bool) -> Entered<'_> {
         let depth = self.depth.get();
         self.depth.set(depth + by);
         if depth > 0 {
-            if moves && depth >= MOVED {
+            if depth >= RESTED {
+                debug_assert!(moves || depth < MOVED, "the writer's handle is never moved");
                 // A jump, and nothing kept across it (`entered`).
-                return self.enter_moved(depth & !MARKS);
+                return self.enter_marked(depth & !MARKS);
             }
-            debug_assert!(moves || depth < MOVED, "the writer's handle is never moved");
             return Entered { r: self };
         }
         if self.pin_slot.is_some() {
@@ -161,9 +165,9 @@ impl Reader {
 
     /// `leave` for one of the writer's own operations (`Db::op`), which
     /// stands deeper by `WRITER_OP` so that the handle knows it is in one.
-    /// Nothing marks the depth there: the writer's handle is never moved,
-    /// and its operations take `&mut` of the store, so none begins while
-    /// a cursor of its rests (`break_rest`) or inside a read.
+    /// The one mark that can stand then is a forgotten cursor's
+    /// (`enter_writer`), which nobody steps: the slot goes on holding from
+    /// this operation's start, until the next moves it on.
     pub(super) fn leave_writer(&self) {
         self.leave_by(1 + WRITER_OP, true, false);
     }
@@ -177,7 +181,6 @@ impl Reader {
         let depth = self.depth.get() - by;
         self.depth.set(depth);
         if depth > 0 && !marks {
-            debug_assert!(depth < RESTED, "a writer's operation ends under a mark");
             return;
         }
         if depth > 0 {
@@ -326,13 +329,14 @@ impl Reader {
             snap || !self.shared.readers.page_is_idle_at(self.own()),
             "a read begins with its slot saying it holds nothing"
         );
+        let idle = self.shared.readers.page_is_idle_at(self.own());
         if p.swamped() {
-            if !snap {
+            if !idle {
                 self.shared.readers.page_idle_at(self.own());
             }
             p.breathe_swamped();
             self.shared.readers.page_back_at(self.own());
-        } else if snap {
+        } else if idle {
             self.shared.readers.page_back_at(self.own());
         }
     }
@@ -390,6 +394,12 @@ impl Reader {
     /// it (`zcensus_outermost`).
     #[inline(always)]
     pub(super) fn zcensus_begin(&self, scan: bool) -> bool {
+        self.read_begins::<false>(scan)
+    }
+
+    /// `zcensus_begin` of a read that may be a `CURSOR`'s making.
+    #[inline(always)]
+    pub(super) fn read_begins<const CURSOR: bool>(&self, scan: bool) -> bool {
         // The flag, the open word and the gate inlined into the operation
         // and the rest out of line: grown past what the compiler inlines,
         // the whole hook cost a read through the form seventeen
@@ -406,24 +416,28 @@ impl Reader {
         // The answer is the cipher's (`paged_begin`): whether this is the
         // outermost read of a store under one, which a scan asks so as to
         // walk with rests where it is long. Behind the same two bytes, so
-        // a store under none is asked nothing more than it was.
-        self.attn.get() != 0
-            && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
-            && self.begin_slow(scan)
+        // a store under none is asked nothing more than it was; and never
+        // yes in a build without the cipher, so that a scan there holds no
+        // arm for it, whose call alone cost a scan nine instructions of
+        // moves about its registers.
+        let slow = self.attn.get() != 0
+            && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW);
+        slow && self.begin_slow::<CURSOR>(scan) && cfg!(feature = "cipher")
     }
 
     /// The slow half of an operation's start: the cipher's, whose answer
     /// this is -- whether this is the outermost read of a store under one
-    /// (`paged_begin`) -- and the census's.
+    /// (`paged_begin`) -- and the census's. A `CURSOR`'s, in a store under
+    /// a cipher, marks the depth for as long as cursors stand (`RESTED`).
     #[inline(never)]
-    pub(super) fn begin_slow(&self, scan: bool) -> bool {
+    pub(super) fn begin_slow<const CURSOR: bool>(&self, scan: bool) -> bool {
         // A read inside another holds what that one does, and neither
         // waits nor says anything; and the outermost has nothing to say
         // but for a snapshot's handle or a cache far past its budget,
         // which two loads tell.
         let mut outer = false;
         if attn_paged(self.attn.get()) {
-            if self.depth.get() == 1 {
+            if self.outermost() {
                 outer = true;
                 if let Some(p) = self.shared.pager.as_ref() {
                     let snap = self.page_snap.get();
@@ -438,12 +452,15 @@ impl Reader {
                         );
                     }
                 }
-            } else if !self.page_snap.get()
-                && self.slot.or(self.pin_slot).is_some()
-                && self.shared.readers.page_is_idle_at(self.own())
-            {
-                // Inside a cursor's rest (`break_rest`).
-                self.break_rest();
+            } else {
+                debug_assert!(
+                    self.slot.or(self.pin_slot).is_none()
+                        || !self.shared.readers.page_is_idle_at(self.own()),
+                    "a read inside another with its slot saying it holds nothing"
+                );
+            }
+            if CURSOR && self.slot.or(self.pin_slot).is_some() {
+                self.depth.set(self.depth.get() | RESTED);
             }
             // Every read of a store under a cipher comes here, for the
             // cipher's looks, so the census is asked here what the inline
@@ -1037,28 +1054,36 @@ impl Reader {
         self.log_bound.set(log);
         self.len_bound.set(len);
         self.wm.set(wm);
-        // Through `black_box`, as `enter_moved` answers.
+        // Through `black_box`, as `enter_marked` answers.
         Entered {
             r: std::hint::black_box(self),
         }
     }
 
-    /// An operation begun inside another after the handle's caller moved
-    /// what its reads see (`moved`): it reads under the move, and what
-    /// the handle read under at its start is put aside for its end
-    /// (`leave_marked`), under the calls in progress where it began
-    /// (`cursors`); `depth` is the depth it began at. An operation
-    /// begun where the handle reads under the move already puts nothing
-    /// aside.
+    /// An operation begun inside another while `depth` carries a mark;
+    /// `depth` is the depth it began at.
+    ///
+    /// Under `RESTED`, where nothing but cursors is in progress, the slot
+    /// says it holds nothing of the store's files, and this operation is
+    /// lent what it reads: the slot holds from here, until the end of the
+    /// last call in progress (`leave_marked`).
+    ///
+    /// Under `MOVED`, after the handle's caller moved what its reads see
+    /// (`moved`), it reads under the move, and what the handle read under
+    /// at its start is put aside for its end (`leave_marked`), under the
+    /// calls in progress where it began (`cursors`). An operation begun
+    /// where the handle reads under the move already puts nothing aside.
     #[cold]
     #[inline(never)]
-    pub(super) fn enter_moved(&self, depth: u32) -> Entered<'_> {
+    pub(super) fn enter_marked(&self, depth: u32) -> Entered<'_> {
+        let calls = depth - self.cursors.get();
+        if calls == 0 && self.depth.get() & RESTED != 0 {
+            self.shared.readers.page_back_at(self.own());
+        }
         if let Some(to) = self.moved.get() {
             let was = self.view();
             if was != to {
-                self.moved_under
-                    .borrow_mut()
-                    .push((depth - self.cursors.get(), was));
+                self.moved_under.borrow_mut().push((calls, was));
                 self.set_view(to);
             }
         }
@@ -1072,8 +1097,10 @@ impl Reader {
     }
 
     /// An operation's end while `depth` carries a mark, `depth` being
-    /// what is left of it. Under `RESTED`, the end of an operation that
-    /// began inside a cursor's rest gives the rest back (`break_rest`).
+    /// what is left of it. Under `RESTED`, the end of the last call in
+    /// progress leaves the cursors that stand, which hold nothing, and the
+    /// slot says so; and the end of the last cursor leaves the slot holding
+    /// from its pin, for the operation that begins next.
     /// Under `MOVED`, a nested operation's end gives back what it put
     /// aside at its start, and the outermost one's makes the move the
     /// handle's.
@@ -1097,16 +1124,15 @@ impl Reader {
         // aside at its start is under the count it began at.
         let calls = plain.saturating_sub(self.cursors.get());
         if depth & RESTED != 0 {
-            let mut broken = self.rests_broken.borrow_mut();
-            // The operation that began inside a cursor's rest ends: the
-            // slot holds nothing again, as the rest left it.
-            if broken.last().is_some_and(|&at| at == calls) {
-                broken.pop();
-                self.shared.readers.page_idle_at(self.own());
-            }
-            if broken.is_empty() || plain == 0 {
-                broken.clear();
+            let idle = self.shared.readers.page_is_idle_at(self.own());
+            if plain == 0 {
                 self.depth.set(self.depth.get() & !RESTED);
+                // A snapshot's handle holds nothing between its reads.
+                if idle && !self.page_snap.get() {
+                    self.shared.readers.page_back_at(self.own());
+                }
+            } else if calls == 0 && !idle {
+                self.shared.readers.page_idle_at(self.own());
             }
         }
         if depth & MOVED == 0 {
@@ -1156,36 +1182,18 @@ impl Reader {
         }
     }
 
-    /// An operation of a store under a cipher begins inside another of
-    /// this handle's whose slot says it holds nothing of the store's
-    /// files: a cursor at rest between two pages, which holds its copies
-    /// alone. What this operation is lent it holds, so the slot says it
-    /// holds from here, and at the operation's end says it holds nothing
-    /// again (`leave_marked`). A read made while a cursor stood read the
-    /// store's files with nothing said: the cache gives back what no slot
-    /// holds, under the read.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn break_rest(&self) {
-        // Under the calls in progress where this one began (`cursors`).
-        let calls = self.depth_plain() - 1 - self.cursors.get();
-        self.rests_broken.borrow_mut().push(calls);
-        self.depth.set(self.depth.get() | RESTED);
-        self.shared.readers.page_back_at(self.own());
-    }
-
     /// A cursor made (`cursor`): one more of the operations in progress
     /// that is no call (`cursors`). A cursor reads nothing at its making
     /// and reads each page under what it took here (`Cursor::view`), so
-    /// what its start put aside as a call's start does -- what the handle
-    /// read under before a move (`enter_moved`), a rest (`break_rest`) --
-    /// is given back here and not at its end, which comes when its caller
-    /// likes: left for the end, the operation the cursor was made inside
-    /// went on under the cursor's view, and under a cipher with the slot
-    /// saying it held what the cursor did.
+    /// what its start did as a call's start does -- put aside what the
+    /// handle read under before a move (`enter_marked`), or say that the
+    /// slot holds -- is given back here and not at its end, which comes
+    /// when its caller likes: left for the end, the operation the cursor
+    /// was made inside went on under the cursor's view, and under a cipher
+    /// with the slot saying it held what the cursor did.
     #[inline]
     pub(super) fn cursor_made(&self) {
-        if self.depth.get() >= RESTED {
+        if self.depth.get() >= CURSORS_MOST {
             self.cursor_made_marked();
         }
         self.cursors.set(self.cursors.get() + 1);
@@ -1194,40 +1202,35 @@ impl Reader {
     #[cold]
     #[inline(never)]
     pub(super) fn cursor_made_marked(&self) {
+        assert!(
+            self.depth_plain() < CURSORS_MOST,
+            "a handle holds {CURSORS_MOST} cursors at the most"
+        );
         let calls = self.depth_plain() - 1 - self.cursors.get();
+        if calls == 0 && self.depth.get() & RESTED != 0 {
+            self.shared.readers.page_idle_at(self.own());
+        }
         let mut under = self.moved_under.borrow_mut();
         if under.last().is_some_and(|&(at, _)| at == calls) {
             let (_, was) = under.pop().expect("just seen");
             self.set_view(was);
         }
-        let mut broken = self.rests_broken.borrow_mut();
-        if broken.last().is_some_and(|&at| at == calls) {
-            broken.pop();
-            self.shared.readers.page_idle_at(self.own());
-            if broken.is_empty() {
-                self.depth.set(self.depth.get() & !RESTED);
-            }
-        }
     }
 
     /// Whether every operation in progress on this handle is a cursor:
     /// then nothing the handle was lent of the store's files is held, a
-    /// cursor holding its copies alone, and a cursor may rest
-    /// (`Cursor::rest`). A cursor made inside a read's callback rested as
-    /// one made outside does, and its handle's slot said it held nothing
-    /// while the read whose callback it was went on reading what it had
-    /// been lent.
+    /// cursor holding its copies alone, and in a store under a cipher the
+    /// handle's slot says so (`RESTED`). A cursor that steps inside a
+    /// read's callback is not alone, and what the slot says is the read's.
     pub(super) fn only_cursors(&self) -> bool {
         self.depth_plain() == self.cursors.get()
     }
 
-    /// Whether this handle's slot says it holds nothing of the store's
-    /// files, in a store under a cipher: a cursor's rest.
-    pub(super) fn lent_nothing(&self) -> bool {
-        attn_paged(self.attn.get())
-            && !self.page_snap.get()
-            && self.slot.or(self.pin_slot).is_some()
-            && self.shared.readers.page_is_idle_at(self.own())
+    /// Whether the operation that asks is a caller's read or scan with no
+    /// other call of the handle's in progress, whatever cursors stand: one
+    /// that may rest, since nothing the handle holds is another's.
+    pub(super) fn outermost(&self) -> bool {
+        self.depth_plain() - self.cursors.get() == 1
     }
 
     /// The handle's depth in its own operations, less what `depth`
@@ -1550,8 +1553,13 @@ impl Reader {
     /// live partition does. A partition that does is one an open found
     /// (`Seg::bare`), and goes only by a merge, so the live set holds every
     /// one a slot written now could name.
-    pub(super) fn parts_clean(&self) -> bool {
-        !self.state().segs_bare && !self.shared.as_older.load(AtomicOrdering::Relaxed)
+    pub(super) fn parts_say(&self) -> u32 {
+        let clean = !self.state().segs_bare && !self.shared.as_older.load(AtomicOrdering::Relaxed);
+        if clean {
+            MANIFEST_CLEAN
+        } else {
+            0
+        }
     }
 
     /// Whether a live partition is due a merge with nothing over it

@@ -734,19 +734,25 @@ impl OrdIndex {
     /// Map and verify. `keys` is the segment's own key count: a companion
     /// describing a different segment -- an orphan a crashed merge left
     /// under an id handed out again later -- is refused here rather than
-    /// believed.
-    pub fn open(path: &Path, keys: usize) -> crate::Result<OrdIndex> {
+    /// believed. The tests' own: a store opens its indexes by `open_bound`.
+    #[cfg(test)]
+    pub(crate) fn open(path: &Path, keys: usize) -> crate::Result<OrdIndex> {
         Self::over(crate::db::vault::map(path)?, keys, None).map_err(crate::Error::from)
     }
 
     /// `open` for the index of the segment whose key-section checksum row
     /// has the CRC-32C `row_crc`: one bound to another segment, or to none,
-    /// is refused (`SOURCE_AT`). What a store opens its indexes by.
-    pub fn open_bound(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+    /// is refused (`SOURCE_AT`). What a store opens its indexes by, and the
+    /// crate's alone: a file is mapped here on the store's word that nothing
+    /// writes or cuts it while it is, which a caller's own path does not
+    /// carry (`MmapBytes::open`).
+    pub(crate) fn open_bound(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
         Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
     }
 
-    /// `open` over a mapping already made.
+    /// `open` over a mapping already made: out of line, so that the counts
+    /// name it whatever opens an index (`scripts/cost-hot.txt`).
+    #[inline(never)]
     fn over(map: MmapBytes, keys: usize, row_crc: Option<u32>) -> Result<OrdIndex> {
         // A mapping that lends by the piece (`Bytes::piecewise`: a store
         // under a cipher's, whose bytes are decrypted as they are asked

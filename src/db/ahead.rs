@@ -138,6 +138,12 @@ pub(super) struct SnapBounds {
 }
 
 impl SnapBounds {
+    /// The run's keys over block `b`.
+    #[inline]
+    pub(super) fn over(&self, b: usize) -> usize {
+        (self.at[b + 1] - self.at[b]) as usize
+    }
+
     /// The cuts, with block `b`'s written: the cut of each of `snap`'s
     /// entries over the block, `at[b]..at[b + 1]`, where each cuts the
     /// partition's walk, from one forward walk along the index heads
@@ -457,12 +463,12 @@ impl Reader {
                 piece_ranks,
                 snap_at: std::cell::OnceCell::new(),
                 snap_span: BuildCtx::snap_span(seg, &unsealed),
-                fsnap_at: Default::default(),
                 fsnap_span: BlockTable::base_spans(seg, &unsealed),
                 snap_gen: 0,
                 added: (0..nblocks).map(|_| Vec::new()).collect(),
                 filed: 0,
                 dirty: vec![false; nblocks],
+                marked: vec![false; nblocks],
                 unbuildable: Vec::new(),
                 layout: 0,
                 blob: seg.blob.id(),

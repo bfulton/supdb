@@ -202,7 +202,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **run note.** 32 bytes in a run's superblock page, written twice, that say
   the sequence the run starts at, its seed, and whether everything before it
   was synced as it began (`run_note`).
-- **coverage file.** An empty file, `cov-<a>-<b>`, that says a piece an open
+- **coverage file.** A file, `cov-<a>-<b>`, that says a piece an open
   made from a run holds the sequences from `a` to below `b`
   (`Db::cov_name`).
 - **greatest key.** The largest key the store has been written, deletes

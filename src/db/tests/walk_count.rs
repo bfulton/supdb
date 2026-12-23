@@ -1,3 +1,4 @@
+use super::segment_open::KeysWithin;
 use super::*;
 
 /// A form build verifies through the segment's checks while pieces
@@ -69,6 +70,31 @@ fn a_builds_verify_is_the_segments() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The ordered index's builder takes what its segment's records can hold
+/// and refuses a key past it, as damage, with none kept past it: a walk
+/// that hands one long key over and over, as a section forged to point
+/// every rank at one record would, holds no more than the records' bytes.
+#[test]
+fn an_index_is_not_composed_of_more_than_its_records() {
+    let long = [b'k'; 60_000];
+    let walked = |times: usize, records: usize| {
+        Seg::keys_within(times, long.len(), records, |push| {
+            (0..times).for_each(|_| push(&long));
+            Ok(())
+        })
+    };
+    assert_eq!(walked(3, 180_000).unwrap().len(), 3);
+    let mut keys = KeysWithin::new(130_000);
+    (0..9).for_each(|_| keys.push(&long));
+    assert_eq!(keys.b.len(), 2, "a key past the room is kept");
+    assert_eq!(KeysWithin::new(usize::MAX).room, u32::MAX as usize);
+    for (times, records) in [(4, 180_000), (2, 119_999)] {
+        let e = walked(times, records).err().expect("more than the records");
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("records that overlap"), "{e}");
+    }
+}
+
 /// A walk is counted under random advice where its reader was advised
 /// random last (`Walk::note`, `Blob::advised_random`), and not after
 /// the reader was advised normal again: what `tests/walks.rs` holds at
@@ -103,5 +129,66 @@ fn a_walk_under_random_advice_is_counted() {
         "a walk advised normal again"
     );
     drop(blob);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long scan walked with rests, as one under a cipher is, answers an
+/// error at a page of counted keys that hands over nothing, as the other
+/// walks taken a page at a time do (`tests/db.rs`,
+/// `a_page_of_counted_keys_with_no_value_is_an_error_and_not_a_loop`):
+/// it began the same page again until its count was the limit.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_rested_scan_ends_at_a_page_that_hands_nothing() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-rested-bare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let key = |k: usize| format!("key-{k:05}").into_bytes();
+    let keys = 2 * SCAN_REST + 100;
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    for k in 0..keys {
+        db.append(&key(k), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "premise: one partition");
+    let mut handed = 0;
+    {
+        let e = db.enter();
+        assert_eq!(
+            e.r.scan_rested(b"", keys, |_, _| handed += 1).unwrap(),
+            keys,
+            "a partition as this engine writes it, page after page"
+        );
+    }
+    assert_eq!(handed, keys);
+    db.close().unwrap();
+    for f in std::fs::read_dir(&dir).unwrap().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with("par-") && name.ends_with(".sup") {
+            let mut w = SegmentWriter::create(&f.path(), &SegmentOptions::default()).unwrap();
+            for k in 0..keys {
+                w.begin(&key(k)).unwrap();
+                w.end().unwrap();
+            }
+            w.finish(1).unwrap();
+        } else if name.starts_with("ord-") {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+    }
+    let db = Db::open(&dir, opts).unwrap();
+    assert_eq!(db.bare_walks(), (0, 0), "the slot says it holds none");
+    let e = db.enter();
+    let mut handed = 0;
+    let said =
+        e.r.scan_rested(b"", keys, |_, _| handed += 1)
+            .expect_err("a page that hands nothing");
+    assert!(said.to_string().contains("keys with no value"), "{said}");
+    assert_eq!(handed, 0);
+    drop(e);
+    db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
