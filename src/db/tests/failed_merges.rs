@@ -1055,3 +1055,133 @@ fn a_damaged_partition_a_join_meets_fails_no_flush() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A join beside a load leaves the last partition as it stands, whose lower
+/// fence the pieces of ascending keys are cut at, and one a flush makes
+/// takes it.
+#[test]
+fn a_join_beside_a_load_leaves_the_last_partition() {
+    for emptied in [false, true] {
+        let d = scratch(&format!("join-last-{emptied}"));
+        let mut model = Model::new();
+        let apart = Options {
+            join_partitions: false,
+            partition_bytes: Some(1 << 20),
+            ..opts()
+        };
+        let mut db = Db::create(&d, apart.clone()).unwrap();
+        for r in 0..8 {
+            write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+            db.flush().unwrap();
+        }
+        if emptied {
+            for k in 0..800 {
+                db.delete(&key(k));
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (8, 0), "premise");
+        drop(db);
+        let o = Options {
+            join_partitions: true,
+            ..apart
+        };
+        let mut db = Db::open(&d, o).unwrap();
+        let last = live(&db).pop().unwrap();
+        for (whole, left) in [(false, 2), (true, if emptied { 1 } else { 2 })] {
+            db.with_maint(|m| {
+                let _op = m.op();
+                assert_eq!(m.join_ranges(whole)?, !whole || emptied);
+                m.join_compact()
+            })
+            .unwrap();
+            assert_eq!(db.levels(), (left, 0), "emptied {emptied}, whole {whole}");
+            assert_eq!(live(&db).contains(&last), left == 2);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// No join is begun beside a seal in flight, whose segments no manifest may
+/// name yet, nor behind one that failed.
+#[test]
+fn a_join_waits_for_the_seals() {
+    let d = scratch("join-seals");
+    let mut model = Model::new();
+    let apart = Options {
+        join_partitions: false,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, apart.clone()).unwrap();
+    for r in 0..8 {
+        write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+        db.flush().unwrap();
+    }
+    drop(db);
+    let o = Options {
+        join_partitions: true,
+        ..apart
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    let begun = |db: &mut Db, stopped: bool| {
+        db.with_maint(|m| {
+            let _op = m.op();
+            assert_eq!(m.sealing.is_empty(), stopped, "premise");
+            m.seals_stopped = stopped;
+            let begun = m.join_ranges(true)?;
+            m.seals_stopped = false;
+            Ok(begun)
+        })
+        .unwrap()
+    };
+    assert!(!begun(&mut db, true), "a join behind a failed seal");
+    db.hold_seal_durable(true);
+    write(&mut db, &mut model, 2000..2010, 0);
+    db.seal().unwrap();
+    assert!(!begun(&mut db, false), "a join beside a seal");
+    assert_eq!(db.levels().0, 8, "premise");
+    db.hold_seal_durable(false);
+    db.settle().unwrap();
+    assert!(db.levels().0 < 8, "premise: they were there to join");
+    holds(&db, &model, "joined");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A join of more than one output holds is not begun: cut into partitions
+/// again, it would be due at its own landing.
+#[test]
+fn a_join_of_more_than_an_output_holds_is_not_begun() {
+    let d = scratch("join-cut");
+    let mut model = Model::new();
+    let mut db = Db::create(&d, opts()).unwrap();
+    write(&mut db, &mut model, 0..4000, 0);
+    db.flush().unwrap();
+    let (parts, l0) = db.levels();
+    assert!(parts >= 4 && l0 == 0, "premise: {parts} partitions");
+    let (joined, merged) = db
+        .with_maint(|m| {
+            let _op = m.op();
+            let all: Vec<Fence> = m
+                .segs()
+                .iter()
+                .map(|s| (s.lo.clone(), s.hi.clone()))
+                .collect();
+            m.start_compact(Some(all.clone()), true)?;
+            let joined = !m.compacting.is_empty();
+            m.join_compact()?;
+            m.start_compact(Some(all), false)?;
+            let merged = !m.compacting.is_empty();
+            m.join_compact()?;
+            Ok((joined, merged))
+        })
+        .unwrap();
+    assert!(merged, "premise: a merge of them would be");
+    assert!(!joined);
+    holds(&db, &model, "after");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

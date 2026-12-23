@@ -180,7 +180,10 @@ impl Maint {
                 (bytes < small).then_some(bytes.max(1))
             })
             .collect();
-        let Some(run) = join_run(&sizes, pb / 2) else {
+        // What one output holds: a partition's target, and the key section's
+        // limit as a merge cuts at it, since a file holds its records.
+        let cap = pb.min(self.opts.segment.max_recs() as u64 / 4 * 3);
+        let Some(run) = join_run(&sizes, cap) else {
             return Ok(folded);
         };
         let (names, fences): (Vec<String>, Vec<Fence>) = self.segs()[run]

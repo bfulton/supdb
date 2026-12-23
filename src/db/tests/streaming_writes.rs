@@ -674,7 +674,8 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
     // finish says so whatever is written after it.
     let mut w = SegmentWriter::create(&dir.join("short.sup"), &sopts).unwrap();
     w.set_inline_max(256);
-    w.pending_blocks.beside = Some(dir.join("none/seg.sup").into());
+    w.pending_blocks.beside = None;
+    w.pending_blocks.file = Some(vault::open(&a).unwrap());
     let failed = (0..40u32)
         .filter(|&i| {
             w.begin(format!("key-{i:08}").as_bytes()).unwrap();
@@ -682,8 +683,36 @@ fn a_records_first_writers_blocks_are_held_to_a_bound() {
             w.end().is_err()
         })
         .count();
-    assert!(failed > 0, "the blocks went to no file");
+    assert!(failed > 0, "premise: a file open to read took the blocks");
     assert!(w.finish(1).is_err(), "a finish over a key left out");
+    // Every block on the file and none in memory as the finish is asked, a
+    // name with no room for a suffix (`vault::NAME_FITS`), and a directory
+    // that takes no file: the segment holds every value.
+    let long = format!("{}.sup", "s".repeat(196));
+    for (name, n, on_file) in [("whole.sup", 17, 17), (&long, 34, 34), ("held.sup", 20, 0)] {
+        let path = dir.join(name);
+        let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+        w.set_inline_max(256);
+        if on_file == 0 {
+            w.pending_blocks.beside = Some(dir.join("none/seg.sup").into());
+        }
+        for i in 0..n {
+            w.put_one(format!("key-{i:08}").as_bytes(), &value(i))
+                .unwrap();
+        }
+        let held = &w.pending_blocks;
+        assert_eq!(held.spilled as usize, on_file * VALUE, "premise, {n}");
+        assert_eq!(held.mem.is_empty(), on_file > 0, "premise, {n}");
+        w.finish(1).unwrap();
+        let blob =
+            crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
+        for i in 0..n {
+            let mut got = Vec::new();
+            blob.read_all(format!("key-{i:08}").as_bytes(), |v| got.push(v.to_vec()))
+                .unwrap();
+            assert!(got == [value(i)], "{n} values: key {i} reads another");
+        }
+    }
     let own = PieceWriter::create(&dir.join("own.sup"), &sopts, 0, 256).unwrap();
     assert!(
         own.0.pending_blocks.beside.is_none(),

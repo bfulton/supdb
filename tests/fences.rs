@@ -3962,6 +3962,78 @@ fn a_store_at_rest_is_joined_by_nothing() {
     }
 }
 
+/// Partitions whose files together hold more records than one key section
+/// takes are joined as far as one does.
+#[test]
+fn a_join_is_of_what_one_key_section_holds() {
+    let d = scratch("join-recs");
+    let mut opts = Options {
+        partition_bytes: Some(4 << 20),
+        join_partitions: false,
+        ..common::options()
+    };
+    opts.segment.max_recs = 320 << 10;
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for r in 0..100u32 {
+        for i in 0..20 {
+            db.append(format!("key-{r:06}-{i:02}").as_bytes(), &[b'v'; 200]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    assert_eq!(db.levels(), (100, 0), "premise");
+    drop(db);
+    opts.join_partitions = true;
+    let mut db = Db::open(&d, opts).unwrap();
+    db.append(b"key-999999", b"");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (parts, l0) = db.levels();
+    assert!((2..=12).contains(&parts) && l0 == 0, "{parts}, {l0}");
+    let mut n = 0;
+    db.scan(b"", 1 << 20, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, 2001);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Small flushes of short keys with no value, whose files are many times
+/// their keys, are joined up to what one output holds, whether as they come
+/// or all together in a store that did not join them.
+#[test]
+fn small_flushes_of_short_keys_are_joined_as_far_as_their_files_say() {
+    for late in [false, true] {
+        let d = scratch(&format!("join-short-{late}"));
+        let opts = |join| Options {
+            partition_bytes: Some(1 << 20),
+            join_partitions: join,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts(!late)).unwrap();
+        let mut most = 0;
+        for r in 0..150u32 {
+            for i in 0..500u32 {
+                db.append(&(r * 500 + i).to_be_bytes(), b"");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            most = most.max(db.levels().0);
+        }
+        if late {
+            assert_eq!(db.levels(), (150, 0), "premise");
+            drop(db);
+            db = Db::open(&d, opts(true)).unwrap();
+            db.append(&[0xff; 4], b"");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            most = db.levels().0;
+        }
+        assert!(most <= 24, "{most} partitions of 150 flushes, late {late}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// More than sixteen small partitions are joined though no stretch of them
 /// holds four times its largest, once, and in a store of short keys with
 /// empty values too, whose files are many times their keys: what the joins
