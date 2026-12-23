@@ -166,6 +166,50 @@ fn a_helper_is_woken_for_each_kind_of_work_and_for_nothing_else() {
     }
 }
 
+/// A range the helper waits for ends at bytes on the file, whatever the
+/// writer's own sync covered since the helper found the wait owed: past
+/// them it would be told of a writeback of nothing, and the blocks of the
+/// bytes written there next be given up unwritten.
+#[test]
+fn a_helpers_wait_ends_at_what_is_written() {
+    const PIECE: usize = 64 << 10;
+    const MIB: u64 = 1 << 20;
+    let dir = fresh("helper-wait-end");
+    let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+    let maps = SegmentOptions::default().piece_maps();
+    let mut out = AlignedWriter::new(file, PIECE, 1 << 30, maps).unwrap();
+    out.back = MIB / 2;
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.answer_ranges(true);
+    fault.hold_wait(true);
+    out.helper_fault = Some(fault.clone());
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let began = std::time::Instant::now();
+        while !done() {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(20),
+                "{what}"
+            );
+            std::thread::yield_now();
+        }
+    };
+    let write_to = |out: &mut AlignedWriter, end: u64| {
+        while out.written < end {
+            out.write_all(&[7; PIECE]).unwrap();
+        }
+    };
+    write_to(&mut out, MIB);
+    until("the helper never came to its wait", &|| fault.at_wait());
+    // The file grows and the writer syncs it, with the wait found owed.
+    write_to(&mut out, 2 * MIB);
+    out.file.sync_data().unwrap();
+    out.synced_all().unwrap();
+    assert_eq!(out.file_taken(), 2 * MIB, "the premise: the sync covers it");
+    fault.hold_wait(false);
+    out.helper.as_mut().expect("a helper runs").stop();
+    assert_eq!(out.file_taken(), out.written, "taken past what is written");
+}
+
 /// A writer whose helper cannot open the file goes on hashing its own
 /// row, so the finish has nothing of the section to read back.
 #[test]

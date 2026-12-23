@@ -1114,10 +1114,14 @@ impl HelperShared {
         landed.saturating_sub(self.synced.load(AtomicOrdering::Acquire)) >= self.ahead
     }
 
-    /// Whether it has it a writeback to wait for.
-    fn owes_wait(&self, landed: u64) -> bool {
+    /// The writeback it has it to wait for, a range of `back` bytes, by
+    /// where it starts and its length. `taken` is read here alone: the
+    /// writer's own sync moves it, and a range from a later reading would
+    /// end past `landed`, over bytes nothing has written.
+    fn owes_wait(&self, landed: u64) -> Option<(u64, u64)> {
         let back = self.back.load(AtomicOrdering::Relaxed);
-        back > 0 && landed.saturating_sub(self.taken.load(AtomicOrdering::Acquire)) >= back
+        let taken = self.taken.load(AtomicOrdering::Acquire);
+        (back > 0 && landed.saturating_sub(taken) >= back).then_some((taken, back))
     }
 
     /// Whether it has it a buffer of the section to hash.
@@ -1134,7 +1138,7 @@ impl HelperShared {
     /// often and never once too few. A stop wakes it for the rest
     /// (`WriterHelper::request_stop`).
     pub(super) fn owes(&self, landed: u64) -> bool {
-        self.owes_wait(landed) || self.owes_sync(landed) || self.owes_hash(landed)
+        self.owes_wait(landed).is_some() || self.owes_sync(landed) || self.owes_hash(landed)
     }
 
     pub(super) fn set_section(&self, at: u64) {
@@ -1176,6 +1180,9 @@ impl HelperSeams {
     ) -> std::io::Result<bool> {
         if self.fail.is_some() || self.fault.as_ref().is_some_and(|f| f.armed()) {
             return self.sync(dup).map(|()| true);
+        }
+        if let Some(f) = &self.fault {
+            f.before_wait();
         }
         let ranges = self.fault.as_ref().is_some_and(|f| f.ranges());
         dup.written_back(at, len).map(|alone| alone || ranges)
@@ -1340,9 +1347,8 @@ impl WriterHelper {
             }
             // After the sync, which is due by the bytes: a device no faster
             // than the writer has a wait due at every turn.
-            if !stop && s.owes_wait(landed) {
-                let back = s.back.load(AtomicOrdering::Relaxed);
-                let taken = s.taken.load(AtomicOrdering::Acquire);
+            let wait = if stop { None } else { s.owes_wait(landed) };
+            if let Some((taken, back)) = wait {
                 let r = match seams {
                     Some(m) => m.written_back(dup, taken, back),
                     None => dup.written_back(taken, back),
@@ -4676,6 +4682,8 @@ pub struct HelperFault {
     pub(super) hold_row: std::sync::atomic::AtomicBool,
     pub(super) looked: std::sync::atomic::AtomicBool,
     pub(super) handed: std::sync::atomic::AtomicBool,
+    pub(super) hold_wait: std::sync::atomic::AtomicBool,
+    pub(super) waiting: std::sync::atomic::AtomicBool,
     pub(super) ranges: std::sync::atomic::AtomicBool,
     /// A duplicate of the description the error was reported to, the
     /// helper's.
@@ -4712,6 +4720,9 @@ impl HelperFault {
         match *self {}
     }
     pub(super) fn before_row(&self) {
+        match *self {}
+    }
+    pub(super) fn before_wait(&self) {
         match *self {}
     }
     pub(super) fn ranges(&self) -> bool {
@@ -4784,6 +4795,29 @@ impl HelperFault {
             return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
         }
         Ok(())
+    }
+
+    /// The helper waits, once it knows a writeback is owed and before it
+    /// asks for it, while `on`.
+    pub fn hold_wait(&self, on: bool) {
+        self.hold_wait.store(on, AtomicOrdering::Release);
+    }
+
+    /// Whether the helper is waiting there.
+    pub fn at_wait(&self) -> bool {
+        self.waiting.load(AtomicOrdering::Acquire)
+    }
+
+    pub(super) fn before_wait(&self) {
+        if self.hold_wait.load(AtomicOrdering::Acquire) {
+            self.waiting.store(true, AtomicOrdering::Release);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while self.hold_wait.load(AtomicOrdering::Acquire) {
+                assert!(std::time::Instant::now() < until, "a hold nobody lifted");
+                std::thread::yield_now();
+            }
+            self.waiting.store(false, AtomicOrdering::Release);
+        }
     }
 
     /// The helper's waits for a range are answered as the range's alone
