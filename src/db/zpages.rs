@@ -3356,9 +3356,10 @@ impl ZFence {
     /// word, with the last entry tied on the word compared whole, and the
     /// ties before it searched where that one is above the key
     /// (`tied_at_or_below`): keys under two prefixes in one partition share
-    /// nothing, and every key under one of them ties on the word. The tree reads one line a level, where the search over
-    /// the keys reads a line of the offsets and a line of the key blob a
-    /// probe and mispredicts half its probes.
+    /// nothing, and every key under one of them ties on the word. The tree
+    /// reads one line a level, where the search over the keys reads a line
+    /// of the offsets and a line of the key blob a probe and mispredicts
+    /// half its probes.
     pub fn entry_of(&self, key: &[u8]) -> Option<usize> {
         if self.words.is_empty() {
             return self.entry_of_search(key);
@@ -3383,13 +3384,6 @@ impl ZFence {
             return e.checked_sub(1);
         }
         // The last entry not above by word is tied, and most often alone.
-        let e = e.checked_sub(1)?;
-        #[cfg(test)]
-        FENCE_KEYS_READ.with(|n| n.set(n.get() + 1));
-        let k = self.key(e).expect("an entry has its key");
-        if k.is_empty() || super::key_cmp(k, key) != Ordering::Greater {
-            return Some(e);
-        }
         self.tied_at_or_below(e, key)
     }
 
@@ -3405,7 +3399,7 @@ impl ZFence {
     /// The greatest entry at or below `key`, which is not empty, where entry
     /// `above` is above it: a gallop down from there and a search of the
     /// span it brackets, so a run of ties costs the logarithm of its length.
-    #[cold]
+    /// A call of its own: most keys tie with no entry.
     #[inline(never)]
     fn tied_at_or_below(&self, above: usize, key: &[u8]) -> Option<usize> {
         let mut hi = above;
