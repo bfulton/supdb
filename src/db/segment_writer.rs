@@ -2045,11 +2045,18 @@ impl HeldBlocks {
         }
     }
 
-    pub(super) fn hold(&mut self, block: Vec<u8>) -> Result<()> {
+    /// `forks` is the writer's own (`AlignedWriter::forks`): a forked
+    /// child's copy shares the file, and writes nothing to it.
+    pub(super) fn hold(&mut self, block: Vec<u8>, forks: u64) -> Result<()> {
         self.bytes += block.len();
         self.mem.push(block);
-        if self.bytes > HOLD_BLOCKS && self.file_made() {
-            self.spill()?;
+        if self.bytes > HOLD_BLOCKS && (self.file.is_some() || self.holds != Holds::All) {
+            if forks != forked::forks_now() {
+                return Err(forked::refusal().into());
+            }
+            if self.file_made() {
+                self.spill()?;
+            }
         }
         Ok(())
     }
@@ -4044,7 +4051,7 @@ impl SegmentWriter {
             // outweigh the records; `off` is set when it is written, and
             // nothing reads the row before then. A writer that marks keeps
             // its records where its markers name them.
-            let mut held = self.pending_blocks.hold(bytes);
+            let mut held = self.pending_blocks.hold(bytes, self.out.forks);
             self.count_held(0);
             if self.pending_blocks.holds == Holds::Smaller
                 && !self.marks
