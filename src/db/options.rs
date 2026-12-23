@@ -1979,9 +1979,10 @@ pub struct Options {
     /// shared live table takes before a write finds it full; zero takes
     /// the seal's threshold, a share of the store (`seal_max_pct`). The
     /// table's index is made whole for it, its pages touched
-    /// (`index_populated`): half the cap in bytes, up to as much as the cap
+    /// (`index_populated`): a quarter of the cap in bytes, up to half of it
     /// for the power of two (`shared_index_slots`), taken before the first
-    /// key.
+    /// key. No more than 4,294,967,294, since the table's records are named
+    /// by thirty-two-bit offsets.
     #[doc(hidden)]
     pub shared_table_bytes: usize,
     /// Under `shared_writers`: the slots a shared table's index

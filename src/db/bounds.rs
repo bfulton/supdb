@@ -189,10 +189,9 @@ static BOUNDS: &[Bounds] = &[
     b("frozen_bytes", 0, ANY, |o| {
         Number::Usize(&mut o.frozen_bytes)
     }),
-    // A shared table's index is made whole for its cap, half of it in bytes
-    // and up to as much again for a power of two, and its pages are touched
-    // as it is made (`index_populated`).
-    b("shared_table_bytes", 0, 16 * GIB, |o| {
+    // A shared table's records name their keys by thirty-two-bit offsets
+    // (`MemTable::new_shared`).
+    b("shared_table_bytes", 0, u32::MAX as u64 - 1, |o| {
         Number::Usize(&mut o.shared_table_bytes)
     }),
     b("shared_index_slots", 0, GIB / 4, |o| {
@@ -370,6 +369,23 @@ mod tests {
         let w = SegmentWriter::create(&path, &of).unwrap();
         drop(w);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A shared table is made at the most its bytes may be, its records
+    /// named by offsets that reach every one of them.
+    #[test]
+    fn a_shared_table_is_made_at_the_most_it_may_hold() {
+        let row = BOUNDS.iter().find(|b| b.name == "shared_table_bytes");
+        let shape = BlockShape {
+            index_populated: false,
+            seed: test_seed(),
+            pool: None,
+            tables: None,
+        };
+        let most = row.unwrap().most as usize;
+        let made =
+            |cap| MemTable::new_shared(shape, cap, 1 << 12, false, true, true, false, false, true);
+        assert!(made(most).unwrap().shared.is_some());
     }
 
     /// Each number is refused one past each of its bounds, by its name,
