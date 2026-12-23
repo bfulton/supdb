@@ -1837,27 +1837,75 @@ impl Reader {
         }
     }
 
+    /// `check_published`, of a state that took its forms from the one it
+    /// replaced (`State::carry_published`), once this handle's tables are
+    /// carried to it as well.
+    #[cfg(debug_assertions)]
+    pub(super) fn check_carried(&self, st: &State) {
+        if st.forms_complete.load(AtomicOrdering::Acquire) {
+            self.check_published(st, st.forms_at.load(AtomicOrdering::Acquire));
+        }
+    }
+
+    /// The snapshot of `st`'s unsealed keys made for a check alone, counted
+    /// nowhere and kept by nobody: what tables carried without theirs are
+    /// held to.
+    #[cfg(debug_assertions)]
+    fn unsealed_of(&self, st: &State) -> std::io::Result<Snapshot> {
+        let live = self.build_over(Some((&st.mem, st.mem.len())), None, 0)?;
+        let base = |f| self.build_over(None, Some(f), 0).map(std::sync::Arc::new);
+        let bases = st
+            .frozen
+            .iter()
+            .map(|f| base(f))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(live.with_bases(bases))
+    }
+
     /// `check_published`'s second half: the overlay of every block `st`
-    /// publishes nothing for, counted from the snapshot as it stands and not
-    /// from what the tables keep of it.
+    /// publishes nothing for, counted from the snapshot and the pieces as
+    /// they stand and not from what the tables keep of them, with no write
+    /// read from the log and not yet filed. A partition whose bounds cannot
+    /// be read is counted (`FormsState::unchecked`).
     #[cfg(debug_assertions)]
     pub(super) fn check_empty_slots(&self, st: &State, at: usize) {
         let cache = self.fs().scan_keys.borrow();
-        let (_, snap) = cache.as_ref().expect("complete tables have a snapshot");
+        let own;
+        let snap: &Snapshot = match cache.as_ref() {
+            Some((_, s)) => s,
+            None => match self.unsealed_of(st) {
+                Ok(s) => {
+                    own = s;
+                    &own
+                }
+                Err(_) => return self.fs().unchecked.set(self.fs().unchecked.get() + 1),
+            },
+        };
         assert_eq!(
             snap.bases.len(),
             st.frozen.len(),
             "a snapshot under complete tables has a base a frozen table"
         );
+        assert!(
+            self.fs().pending.borrow().is_empty() && self.fs().pending_frozen.borrow().is_empty(),
+            "a publish at {at} calls complete tables with writes read and not filed"
+        );
+        let np = st.segs.partition_point(|s| s.level > 0);
+        let ctx = self.build_ctx();
         let tables = self.fs().tables.borrow();
         for (p, slots) in st.forms.iter().enumerate() {
             let held = tables[p].borrow();
             let t = held
                 .as_ref()
                 .expect("complete tables are every partition's");
-            // The bounds are the runs' own, kept by each, so the walk is
-            // made once a run and partition.
-            let Ok(sb) = TableBounds::of(self, &st.segs[p], slots.len(), snap) else {
+            // The bounds are the runs' own and the pieces' own, kept by
+            // each, so the walk is made once a run and partition.
+            let seg = &st.segs[p];
+            let (Ok(sb), Ok((over, _))) = (
+                TableBounds::of(self, seg, slots.len(), snap),
+                ctx.table_bounds(seg, &st.segs[np..]),
+            ) else {
+                self.fs().unchecked.set(self.fs().unchecked.get() + 1);
                 continue;
             };
             for (b, slot) in slots.iter().enumerate() {
@@ -1866,7 +1914,7 @@ impl Reader {
                 }
                 let live = sb.live.over(b);
                 let bases: usize = sb.bases.iter().flatten().map(|f| f.over(b)).sum();
-                let pieces: u32 = t.pieces.iter().map(|(_, a)| a[b + 1] - a[b]).sum();
+                let pieces: u32 = over.iter().map(|(_, a)| a[b + 1] - a[b]).sum();
                 assert_eq!(
                     (live, bases, t.added[b].len(), pieces),
                     (0, 0, 0, 0),

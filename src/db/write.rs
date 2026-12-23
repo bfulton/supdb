@@ -228,6 +228,8 @@ impl Db {
         self.fs().log_gen.set(st.gen);
         self.fs().log_seen.set(0);
         self.note_over(st);
+        #[cfg(debug_assertions)]
+        self.check_carried(st);
     }
 
     /// The open's fsync of each pending segment it took, and of the

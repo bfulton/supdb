@@ -435,6 +435,182 @@ fn a_claim_that_panics_gives_its_slot_and_its_count_back() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What `f` panicked with.
+#[cfg(debug_assertions)]
+fn caught(f: impl FnOnce()) -> String {
+    let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+    match e.downcast::<String>() {
+        Ok(s) => *s,
+        Err(e) => (*e.downcast::<&str>().unwrap()).to_string(),
+    }
+}
+
+/// The form a state publishes for the block of `k00500`, taken away and
+/// leaked: a claim of complete tables with a block's keys unpublished.
+#[cfg(debug_assertions)]
+fn unpublish(st: &State) {
+    let slot = &st.forms[0][500 / CACHE_BLOCK];
+    let was = slot.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+    assert!(!was.is_null(), "the premise: the block's form");
+}
+
+/// A claim of complete tables fails its check with a write read from the log
+/// and not filed, of the live table or of a frozen one, and over a key a
+/// piece alone holds whatever bounds the writer's table has of the piece.
+#[cfg(debug_assertions)]
+#[test]
+fn a_claim_over_unfiled_writes_or_a_piece_unread_fails_the_check() {
+    let (d, mut db, h) = whole_tables("unfiled");
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (1, 1), "the premise: a piece");
+    db.scan(b"", 1, |_: &[u8], _: &[u8]| ()).unwrap();
+    db.put(b"k00001", b"new");
+    db.commit().unwrap();
+    assert!(db.forms_tables_complete(), "the premise: a whole fill");
+    let _in = db.r.entered();
+    let (st, fs) = (db.r.state(), db.r.fs());
+    db.r.check_published(st, 0);
+    fs.pending.borrow_mut().push((0, 0, false, 0));
+    let said = caught(|| db.r.check_published(st, 0));
+    assert!(said.contains("read and not filed"), "{said}");
+    fs.pending.borrow_mut().clear();
+    let table = st.mem.clone();
+    fs.pending_frozen
+        .borrow_mut()
+        .push((table, vec![(0, 0, false, 0)]));
+    let said = caught(|| db.r.check_published(st, 0));
+    assert!(said.contains("read and not filed"), "{said}");
+    fs.pending_frozen.borrow_mut().clear();
+    db.r.check_published(st, 0);
+    unpublish(st);
+    fs.tables.borrow()[0]
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .pieces
+        .clear();
+    let said = caught(|| db.r.check_published(st, 0));
+    assert!(said.contains("(0, 0, 0, 1)"), "{said}");
+    assert_eq!(fs.unchecked.get(), 0, "every partition checked");
+    drop(_in);
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A freeze carries no claim the forms were not published for: with no handle
+/// to publish for the writer leaves its blocks unpublished, and a state that
+/// called itself whole over them would have a reader take each for clean.
+#[test]
+fn a_freeze_with_forms_unpublished_carries_no_claim() {
+    let d = std::env::temp_dir().join(format!("supdb-next-unclaimed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        freeze_settles: true,
+        forms_from_reader_scans: 0,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..1000 {
+        db.put(format!("k{k:05}").as_bytes(), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    scan_and_commit(&mut db);
+    assert!(db.r.fs().dirty_any.get(), "the premise: a form unpublished");
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    assert_eq!(db.frozen_tables(), 1, "the premise: a freeze");
+    let whole = {
+        let _in = db.r.entered();
+        db.r.state().forms_complete.load(AtomicOrdering::Acquire)
+    };
+    assert!(!whole, "the state vouches for what nobody published");
+    db.hold_seal_landing(false);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A partition whose bounds do not read is counted, and one that reads is
+/// not: a state is given more blocks than its partition has records for,
+/// under a key above them all, so that a block's first record is none.
+#[cfg(debug_assertions)]
+#[test]
+fn a_partition_the_check_cannot_read_is_counted() {
+    let (d, mut db, h) = whole_tables("unread");
+    db.put(b"z", b"above every record");
+    db.commit().unwrap();
+    let _in = db.r.entered();
+    let fresh = std::sync::Arc::new(db.fresh_table().unwrap());
+    let mut st = Db::frozen_over(db.r.state(), &fresh, None);
+    db.r.fs().scan_keys.borrow_mut().take();
+    let unread = || db.r.fs().unchecked.get();
+    let more = st.forms[0].len() + 1;
+    st.forms[0] = (0..more).map(|_| Default::default()).collect();
+    db.r.check_empty_slots(&st, 0);
+    assert_eq!(unread(), 1, "the partition was passed over");
+    st.forms = Reader::forms_for(&st.segs);
+    let said = caught(|| db.r.check_empty_slots(&st, 0));
+    assert!(said.contains("nothing published"), "{said}");
+    assert_eq!(unread(), 1, "one that reads is held to its keys");
+    drop((_in, st));
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A claim a state takes from the one it replaced is checked where it is
+/// taken: at a freeze that carries the forms, and at a direct run's start.
+/// The tables carried without a snapshot are held to one of the check's own.
+#[cfg(debug_assertions)]
+#[test]
+fn a_claim_carried_is_checked_where_it_is_carried() {
+    for freeze in [true, false] {
+        let d = std::env::temp_dir().join(format!(
+            "supdb-next-carried-{freeze}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            upkeep: Upkeep::Inline,
+            scan_cache_ahead: false,
+            freeze_settles: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for k in 0..1000 {
+            db.put(format!("k{k:05}").as_bytes(), b"old");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let h = db.reader().unwrap();
+        scan_and_commit(&mut db);
+        // The table frozen stays: a landing between would publish as well,
+        // and leave the carry to the next look at the log.
+        db.hold_seal_landing(true);
+        if !freeze {
+            db.seal().unwrap();
+        }
+        {
+            let _in = db.r.entered();
+            unpublish(db.r.state());
+        }
+        let said = caught(|| match freeze {
+            true => db.seal().unwrap(),
+            false => db.append(b"z", b"above"),
+        });
+        assert!(said.contains("nothing published"), "{freeze}: {said}");
+        assert_eq!(db.r.fs().unchecked.get(), 0, "{freeze}: checked");
+        db.hold_seal_landing(false);
+        // Not closed: the writer stopped inside its own publish.
+        std::mem::forget((h, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The checks on an empty slot fire on what they are for: a block whose keys
 /// a complete table's state publishes nothing for (`check_empty_slots`), and
 /// a block called clean by a table without its bounds
@@ -443,20 +619,13 @@ fn a_claim_that_panics_gives_its_slot_and_its_count_back() {
 #[test]
 fn an_empty_slot_over_keys_fails_the_check() {
     let (d, db, h) = whole_tables("unvouched");
-    let caught = |f: &dyn Fn()| -> String {
-        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
-        match e.downcast::<String>() {
-            Ok(s) => *s,
-            Err(e) => (*e.downcast::<&str>().unwrap()).to_string(),
-        }
-    };
     let _in = db.r.entered();
     let st = db.r.state();
     db.r.check_published(st, 0);
     let slot = &st.forms[0][500 / CACHE_BLOCK];
     let was = slot.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
     assert!(!was.is_null(), "the premise: the block's form");
-    let said = caught(&|| db.r.check_published(st, 0));
+    let said = caught(|| db.r.check_published(st, 0));
     slot.store(was, AtomicOrdering::Release);
     assert!(said.contains("nothing published"), "{said}");
     {
@@ -465,7 +634,7 @@ fn an_empty_slot_over_keys_fails_the_check() {
         let t = held.as_mut().unwrap();
         t.snap_at = std::cell::OnceCell::new();
         let t = &*t;
-        let said = caught(&|| assert!(!t.overlaid(0)));
+        let said = caught(|| assert!(!t.overlaid(0)));
         assert!(said.contains("without the bounds"), "{said}");
     }
     drop(_in);

@@ -717,6 +717,10 @@ pub(super) struct FormsState {
     /// form in this handle's tables, which the state's `forms_complete`
     /// takes at each publish.
     pub(super) tables_complete: std::cell::Cell<bool>,
+    /// The partitions a check of complete tables could not make, their
+    /// bounds unread (`Reader::check_empty_slots`).
+    #[cfg(debug_assertions)]
+    pub(super) unchecked: std::cell::Cell<u64>,
     /// The ask to give the forms up (`Shared::abandon_at`) as a step of
     /// the upkeep thread's pass found it, `u64::MAX` when none did: the
     /// step stops where it is, every caller up to the pass returns, and
@@ -962,6 +966,8 @@ impl FormsState {
             emit_offs: std::cell::RefCell::new(Vec::new()),
             dirty_any: std::cell::Cell::new(false),
             tables_complete: std::cell::Cell::new(false),
+            #[cfg(debug_assertions)]
+            unchecked: std::cell::Cell::new(0),
             abandoned: std::cell::Cell::new(u64::MAX),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),
             reuse: std::cell::Cell::new((0, 0)),
