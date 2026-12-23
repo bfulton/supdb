@@ -424,8 +424,8 @@ fn a_layered_rmw_gives_every_value_once_and_oldest_first() {
             assert_eq!(held(&k), vec![b"the put".to_vec()], "{n} values");
         }
         // And one value of the put's length, which a table that
-        // rewrites overwrites where it lies: short, and past what the
-        // copy keeps on the frame.
+        // rewrites overwrites where it lies, up to what the copy of the
+        // old one holds; a longer one is put beside it.
         for len in [7, LEAN_COPY, LEAN_COPY + 1] {
             let k = key(1);
             let (first, second) = (vec![1u8; len], vec![2u8; len]);
@@ -436,7 +436,19 @@ fn a_layered_rmw_gives_every_value_once_and_oldest_first() {
             assert!(matches!(done, SharedRmw::Whole(true)));
             assert_eq!(got, vec![first], "{len} bytes");
             assert_eq!(held(&k), vec![second], "{len} bytes");
-            assert_eq!(l.rewrites - before, u64::from(rewrites), "in place");
+            let over = rewrites && len <= LEAN_COPY;
+            assert_eq!(l.rewrites - before, u64::from(over), "{len} in place");
+            // And by the lean way, which leaves the longer one to this.
+            let (k, w) = (key(2), SharedWrite::Put(&got[0]));
+            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap());
+            let mut old = super::Replaced::new();
+            let done = m.lean_overwrite(&mut l, m.hash(&k), &k, &held(&key(1))[0], Some(&mut old));
+            if over {
+                assert_eq!((done, old.bytes()), (LeanWrite::Done, &got[0][..]));
+            } else {
+                assert_eq!(done, LeanWrite::Other, "{len} bytes");
+                assert_eq!(held(&k), got, "{len} bytes, nothing written");
+            }
         }
     }
 }

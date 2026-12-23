@@ -1544,6 +1544,9 @@ enum Answer {
 /// the nested ones the outer read's answer and the inner's.
 type KeyRead = fn(&supdb::Reader, &[u8]) -> Vec<Answer>;
 
+/// A write of a key by a handle.
+type KeyWrite = fn(&supdb::Reader, &[u8]) -> supdb::Result<bool>;
+
 /// The values of `k` in what `scan` hands its callback.
 fn scanned(k: &[u8], scan: impl FnOnce(&mut dyn FnMut(&[u8], &[u8]))) -> Answer {
     let mut got = Vec::new();
@@ -1768,7 +1771,7 @@ fn every_read_of_a_key_written_meanwhile_answers_one_state_it_had() {
                 }
                 s.spawn(move || {
                     let _over = OnDrop(|| over.store(true, SeqCst));
-                    let writes: [fn(&supdb::Reader, &[u8]) -> supdb::Result<bool>; 4] = [
+                    let writes: [KeyWrite; 4] = [
                         |w, k| w.put(k, b"p"),
                         |w, k| w.append(k, b"x"),
                         |w, k| w.delete(k),
