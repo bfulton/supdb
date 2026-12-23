@@ -345,13 +345,10 @@ impl Db {
         let parts = &cur.segs[..np_cur];
         segs.iter()
             .take_while(|s| s.level > 0)
-            .map(|seg| {
-                let was = parts.iter().position(|q| q.lo == seg.lo && q.hi == seg.hi);
-                match was {
-                    Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
-                    Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
-                    _ => seg.blob.id(),
-                }
+            .map(|seg| match part_at(parts, &seg.lo, &seg.hi) {
+                Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
+                Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
+                _ => seg.blob.id(),
             })
             .collect()
     }
@@ -393,10 +390,7 @@ impl Db {
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
         let np = segs.partition_point(|s| s.level > 0);
         let (parts, l0) = segs.split_at(np);
-        !parts.is_empty()
-            && l0
-                .iter()
-                .all(|s| parts.iter().any(|p| p.lo == s.lo && p.hi == s.hi))
+        !parts.is_empty() && l0.iter().all(|s| part_at(parts, &s.lo, &s.hi).is_some())
     }
 
     /// The partitions' bytes on disk. A free function over the segments,
@@ -1138,6 +1132,7 @@ impl Db {
         let readable = std::sync::Arc::new(SealReadable {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
+            synced: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1159,6 +1154,7 @@ impl Db {
         let job = SealJob {
             handle,
             readable,
+            opened: None,
             landed: false,
             table,
             wal,
@@ -1167,7 +1163,6 @@ impl Db {
             awaits_writer,
             early: false,
             early_hint: std::mem::take(&mut self.hand_early),
-            dir_owed: false,
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1385,6 +1380,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_left_seals(&self) -> usize {
+        self.await_landing();
         let names: std::collections::HashSet<String> = {
             let _op = self.look();
             self.segs()
@@ -1442,6 +1438,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_nos(&self) -> Vec<u8> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1456,6 +1453,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_foot(&self) -> u64 {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1473,6 +1471,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn partition_ranges(&self) -> Vec<PartitionRange> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1486,7 +1485,10 @@ impl Db {
             .collect()
     }
 
+    /// The segments, and the tables on their way to being one, once the
+    /// segment of a flush already answered is among them (`Db::flush`).
     pub fn segments(&self) -> usize {
+        self.await_landing();
         let _op = self.look();
         // The segments and the seals in flight from one state: the frozen
         // table stands for the segment its seal has not yet published, and
@@ -1503,9 +1505,9 @@ impl Db {
         st.segs.len() + st.frozen.len() + usize::from(handed)
     }
 
-    /// A test's: while `on`, every seal thread waits between its two
-    /// phases -- its segments renamed into place and published to readers,
-    /// their fsyncs not yet paid -- so a test can hold the store in that
+    /// A test's: while `on`, every seal thread waits before its
+    /// job ends -- its segments synced and published to readers, no
+    /// manifest naming them yet -- so a test can hold the store in that
     /// window and ask what lands in it. A `settle`, a `flush` or the next
     /// seal waits for the release, so the caller lifts it before any of
     /// those.
@@ -1513,6 +1515,18 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_seal_durable(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_DURABLE, on);
+    }
+
+    /// A test's: while `on`, every seal thread waits with its segments in
+    /// place under their names, before any of them is synced or readable:
+    /// the table still answers, and a failure armed for the sync
+    /// (`fail_next_seal_sync`) is met once the hold is lifted. Lifted
+    /// before a `settle`, a `flush` or the next seal, as
+    /// `hold_seal_durable` is.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_seal_sync(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_SYNC, on);
     }
 
     /// A test's: while `on`, the segment work's own turn (`Maint::collect`)
@@ -1625,7 +1639,7 @@ impl Db {
         })
     }
 
-    /// A test's: the next seal's directory fsync at its readable landing
+    /// A test's: the next seal's directory fsync for its names
     /// fails, after its segments are published and its sequence counted.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -1636,7 +1650,7 @@ impl Db {
     }
 
     /// A test's: a seal thread's next step that makes its segments durable
-    /// fails -- after its readable landing, where the seal reached it.
+    /// fails, and with it the seal: nothing of it is published.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_sync(&self) {
@@ -2489,7 +2503,7 @@ impl Db {
     }
 
     #[cfg(feature = "testing")]
-    pub(super) fn set_seal_hold(&self, bit: u8, on: bool) {
+    pub(super) fn set_seal_hold(&self, bit: u16, on: bool) {
         if on {
             self.shared.seal_hold.fetch_or(bit, AtomicOrdering::AcqRel);
         } else {
@@ -2730,6 +2744,9 @@ impl Db {
             MaintHome::Here(_) => None,
         };
         me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
+        // No landing comes from here: a handle that outlives the store and
+        // looks at its segments waits for none.
+        me.shared.landing_paid();
         // And the threads of an encrypted store's registration, which run
         // on past a forget where a dead process's do not.
         vault::crash(&me.dir);
@@ -3434,6 +3451,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_form_files(&self) -> Vec<(String, u64, usize, bool)> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()

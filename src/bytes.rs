@@ -1024,15 +1024,14 @@ impl MmapBytes {
             return Some((0, 0));
         }
         let base = self.ptr as usize;
-        let (start, pages) = pages_over(base + off, base + end, page);
-        let mut vec = vec![0u8; pages];
-        // SAFETY: whole pages this mapping lies on, which it holds from
-        // their starts and which live for the call, and `vec` has a byte
-        // for each. The kernel reads no byte of them.
+        let at = pages_of(base + off..base + end);
+        let mut vec = vec![0u8; at.len() / page];
+        // SAFETY: the pages are this mapping's, which lives for the call,
+        // and `vec` has a byte for every one of them.
         let rc = unsafe {
             libc::mincore(
-                start as *mut libc::c_void,
-                pages * page,
+                at.start as *mut libc::c_void,
+                at.len(),
                 vec.as_mut_ptr().cast(),
             )
         };
@@ -1051,24 +1050,42 @@ pub fn os_page_size() -> usize {
     usize::try_from(n).unwrap_or(4096).max(1)
 }
 
-/// The whole pages of `page` bytes between the addresses `start` and `end`,
-/// by address: the kernel refuses an advice that starts anywhere else, and
-/// a mapping of a part of a larger file (`db::onefile`) begins at a
-/// multiple of 4096 of it, which is inside a page where pages are longer.
-/// `None` where there is none.
-#[cfg(target_os = "linux")]
-fn pages_inside(start: usize, end: usize, page: usize) -> Option<(usize, usize)> {
-    let (a, b) = (start.checked_next_multiple_of(page)?, end / page * page);
-    (a < b).then_some((a, b))
+/// The pages of `page` bytes that hold a byte of the addresses `at`, whole.
+/// Taken of the addresses and not of offsets in a mapping, whose first byte
+/// lies inside a page where what it maps does: a file inside another's
+/// (`onefile`) may lie at any four kilobytes, and a page may be larger.
+#[cfg(not(target_family = "wasm"))]
+fn pages_over(at: std::ops::Range<usize>, page: usize) -> std::ops::Range<usize> {
+    at.start / page * page..at.end.next_multiple_of(page)
 }
 
-/// The pages of `page` bytes that hold the addresses `start..end`: the
-/// address the first begins at, which `pages_inside` says is not always
-/// where a mapping's bytes do, and how many there are.
+/// The pages of `page` bytes wholly inside the addresses `at`, empty where
+/// none is (`pages_over`): the kernel refuses an advice that starts anywhere
+/// but at one.
+#[cfg(any(
+    target_os = "linux",
+    all(feature = "cipher", not(target_family = "wasm"))
+))]
+fn pages_within(at: std::ops::Range<usize>, page: usize) -> std::ops::Range<usize> {
+    let Some(from) = at.start.checked_next_multiple_of(page) else {
+        return at.end..at.end;
+    };
+    from..(at.end / page * page).max(from)
+}
+
+/// `pages_over` of the system's pages.
 #[cfg(not(target_family = "wasm"))]
-fn pages_over(start: usize, end: usize, page: usize) -> (usize, usize) {
-    let a = start / page * page;
-    (a, (end - a).div_ceil(page))
+pub(crate) fn pages_of(at: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    pages_over(at, os_page_size())
+}
+
+/// `pages_within` of the system's pages.
+#[cfg(any(
+    target_os = "linux",
+    all(feature = "cipher", not(target_family = "wasm"))
+))]
+pub(crate) fn pages_inside(at: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    pages_within(at, os_page_size())
 }
 
 /// Whether this process's page tables map each page from the one holding
@@ -1193,14 +1210,14 @@ impl Bytes for MmapBytes {
         };
         let end = off.saturating_add(len).min(self.lend as usize);
         let base = self.ptr as usize;
-        let Some((a, b)) = pages_inside(base + off.min(end), base + end, os_page_size()) else {
+        let at = pages_inside(base + off.min(end)..base + end);
+        if at.is_empty() {
             return;
-        };
-        // SAFETY: `a..b` are whole pages of this read-only shared mapping,
-        // and the advice drops the page-table entries for them and nothing
-        // else.
+        }
+        // SAFETY: whole pages inside this read-only shared mapping, and the
+        // advice drops the page-table entries for them and nothing else.
         unsafe {
-            libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED);
+            libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
         }
     }
     #[cfg(target_os = "linux")]
@@ -1244,14 +1261,25 @@ impl Bytes for MmapBytes {
                 return false;
             };
             let end = off.saturating_add(len).min(self.lend as usize);
-            let base = self.ptr as usize;
-            let Some((a, b)) = pages_inside(base + off.min(end), base + end, os_page_size()) else {
+            if end <= off {
                 return false;
+            }
+            let base = self.ptr as usize;
+            let at = pages_inside(base + off..base + end);
+            if at.is_empty() {
+                return false;
+            }
+            // SAFETY: whole pages inside this read-only shared file
+            // mapping, which lives for the call; the advice maps them and
+            // changes no byte.
+            let rc = unsafe {
+                libc::madvise(
+                    at.start as *mut libc::c_void,
+                    at.len(),
+                    libc::MADV_POPULATE_READ,
+                )
             };
-            // SAFETY: `a..b` are whole pages inside this read-only shared
-            // file mapping, which lives for the call; the advice maps them
-            // and changes no byte.
-            unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_POPULATE_READ) == 0 }
+            rc == 0
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1272,6 +1300,8 @@ impl Bytes for MmapBytes {
     fn advise_dontneed(&self) {
         #[cfg(target_os = "linux")]
         if self.lend > 0 {
+            let base = self.ptr as usize;
+            let at = pages_of(base..base + self.lend as usize);
             // SAFETY: an advice over the whole of a read-only shared file
             // mapping this value owns: it drops this process's page-table
             // entries for the range and changes no byte, and a later touch
@@ -1281,12 +1311,7 @@ impl Bytes for MmapBytes {
             // (`pages_inside`). A paged mapping lends nothing here and is
             // not advised.
             unsafe {
-                let into = self.ptr as usize % os_page_size();
-                libc::madvise(
-                    self.ptr.sub(into) as *mut libc::c_void,
-                    self.lend as usize + into,
-                    libc::MADV_DONTNEED,
-                );
+                libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
             }
         }
         // A paged mapping's own pages are its pager's to give back; what
@@ -1400,11 +1425,12 @@ mod tests {
             (0, P, None),
             (P, 0, None),
         ] {
-            let want = want.map(|(a, b)| (base - 4096 + a * P, base - 4096 + b * P));
-            let got = pages_inside(base + off, base + off + len, P);
+            let want = want.map(|(a, b)| base - 4096 + a * P..base - 4096 + b * P);
+            let got = pages_within(base + off..base + off + len, P);
+            let got = (!got.is_empty()).then_some(got);
             assert_eq!(got, want, "{len} bytes at {off}");
         }
-        assert_eq!(pages_inside(usize::MAX - 5, usize::MAX, P), None);
+        assert!(pages_within(usize::MAX - 5..usize::MAX, P).is_empty());
     }
 
     /// The pages a range lies on begin where the address's page does,
@@ -1422,7 +1448,8 @@ mod tests {
             (at + P - 1, at + 3 * P, (at, 3)),
             (at + P, at + 3 * P, (at + P, 2)),
         ] {
-            assert_eq!(pages_over(start, end, P), want, "{start}..{end}");
+            let want = want.0..want.0 + want.1 * P;
+            assert_eq!(pages_over(start..end, P), want, "{start}..{end}");
         }
     }
 
@@ -1527,6 +1554,54 @@ mod tests {
             Some(0.0),
             "and nothing mapped"
         );
+        drop(m);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A mapping that begins inside a system page, as one of a segment in a
+    /// store's data file does where a page is larger than what the file lays
+    /// a segment on, answers and takes every ask by the pages it lies in:
+    /// the kernel refuses one that begins anywhere else.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn a_mapping_that_begins_inside_a_page_is_asked_about_by_its_pages() {
+        struct Nothing;
+        impl MapHeld for Nothing {}
+        let page = os_page_size();
+        let name = format!("supdb-next-inside-a-page-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, vec![7u8; 4 * page + 100]).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        // SAFETY: the test's own file, written once above.
+        let map = unsafe { memmap2::MmapOptions::new().offset(512).map(&f) }.unwrap();
+        assert_eq!(map.as_ptr() as usize % page, 512, "the premise");
+        let m = MmapBytes::from_map_held(map, Box::new(Nothing));
+        let len = 4 * page + 100 - 512;
+        assert_eq!(m.len(), len as u64);
+        assert_eq!(m.resident_share(0, len), Some(1.0));
+        let pages = |off: usize, n: usize| m.mapped_resident(off, n).unwrap();
+        assert_eq!(pages(0, len), (5, 5));
+        assert_eq!(pages(page - 513, 2), (2, 2), "across the first boundary");
+        assert_eq!(pages(page - 512, page), (1, 1), "one page exactly");
+        let mapped = |i: usize| m.mapped_share((i * page - 512) as u64, 1) == Some(1.0);
+        let touch = || {
+            for i in 0..5 {
+                let at = (i * page).saturating_sub(512);
+                assert_eq!(m.slice_at(at as u64, 1).unwrap()[0], 7);
+            }
+            assert!(mapped(4), "the premise");
+        };
+        // The whole pages inside a range, two of them, and no other.
+        touch();
+        let from = 2 * page - 512 - 10;
+        m.advise_dontneed_range(from as u64, 2 * page + 20);
+        assert_eq!([1, 2, 3, 4].map(mapped), [true, false, false, true]);
+        assert!(m.populate_read(from as u64, 2 * page + 20));
+        assert!(mapped(2) && mapped(3));
+        // The whole of it, the page it begins inside with the rest.
+        touch();
+        m.advise_dontneed();
+        assert_eq!(m.mapped_share(0, len), Some(0.0));
         drop(m);
         let _ = std::fs::remove_file(&path);
     }

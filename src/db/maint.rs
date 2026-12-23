@@ -182,7 +182,7 @@ impl Maint {
     pub(super) fn answer(&mut self, ask: MaintAsk) -> Result<()> {
         match ask {
             MaintAsk::Drain { early } => {
-                if early && self.drain_readable()? {
+                if early && self.drain_early()? {
                     self.shared.drain_steps.stamp(12);
                     SealCounts::add(&self.shared.seal_counts.drains_early, 1);
                     return Ok(());
@@ -307,11 +307,11 @@ impl Maint {
             seal_hold_wait(&self.shared, SEAL_HOLD_FAILED);
         }
         // A merge's landing writes the manifest, and a manifest written
-        // while a seal is between its phases names segments that are not
-        // durable, with a covered sequence past the WAL that holds their
-        // writes: a crash then opens a torn segment the manifest trusts,
-        // or replays the WAL over a whole one. The landing waits for phase
-        // D, two fsyncs at most.
+        // while a seal is between its phases names segments whose names no
+        // fsync of the directory may cover yet, with a covered sequence
+        // past the WAL that holds their writes: a crash then opens a
+        // manifest that names a file the directory has lost. The landing
+        // waits for phase D.
         let between = self.seal_between_phases();
         if between && merged {
             SealCounts::add(&self.shared.seal_counts.held_landings, 1);
@@ -721,9 +721,10 @@ impl Maint {
         }
     }
 
-    /// The phases of the oldest seal in flight that are due: its segments
-    /// readable and not yet published, and its thread finished. The front
-    /// alone: a seal behind it lands only once the front is durable, so
+    /// The phases of the oldest seal in flight that are due: its next step
+    /// towards the readers -- its segments in place and not yet opened, or
+    /// opened, synced and not yet published -- and its thread finished. The
+    /// front alone: a seal behind it lands only once the front is durable, so
     /// one seal at most is between its phases and the landings keep hand
     /// order. Inline, `Db::seal_due` asks this at every commit.
     pub(super) fn seal_phases_due(&mut self) -> (bool, bool) {
@@ -735,7 +736,11 @@ impl Maint {
         }
         self.sealing.front().map_or((false, false), |s| {
             (
-                !s.landed && s.readable.get().is_some(),
+                !s.landed
+                    && match &s.opened {
+                        None => s.readable.placed().is_some(),
+                        Some(_) => s.readable.synced(),
+                    },
                 s.handle.is_finished(),
             )
         })
@@ -743,8 +748,8 @@ impl Maint {
 
     /// The seal phases that are due, landed in order: the front's whole
     /// landing while its thread has returned (`land_front`), then the next
-    /// front's, and the front's readable landing where its thread has
-    /// named its segments and not yet returned (`land_front_readable`).
+    /// front's, and the front's steps towards the readers where its thread
+    /// has not yet returned (`step_front`).
     pub(super) fn collect_seal(&mut self) -> Result<()> {
         loop {
             let (readable, sealed) = self.seal_phases_due();
@@ -756,67 +761,136 @@ impl Maint {
                 continue;
             }
             if readable && !self.sealing.front().is_some_and(|j| j.early_hint) {
-                self.land_front_readable()?;
+                self.step_front()?;
+                continue;
             }
             return Ok(());
         }
     }
 
-    /// Phase R of the front seal, as its thread signals it: its segments
-    /// published for readers and its table retired (`land_readable`); the
-    /// seal is between its phases from here until its thread returns.
-    pub(super) fn land_front_readable(&mut self) -> Result<()> {
-        self.land_front_readable_as(false)
-    }
-
-    /// `land_front_readable`, with the directory's fsync of the segments'
-    /// names left to the durable landing where `defer_dir` asks
-    /// (`land_readable`).
-    pub(super) fn land_front_readable_as(&mut self, defer_dir: bool) -> Result<()> {
+    /// The front seal's next step towards the readers, where its thread has
+    /// said it may be taken (`seal_phases_due`): its segments opened, then
+    /// published. A step that fails stops the queue.
+    pub(super) fn step_front(&mut self) -> Result<()> {
         let Some(front) = self.sealing.front() else {
             return Ok(());
         };
-        let names = front.readable.get().cloned().unwrap_or_default();
+        let done = if front.opened.is_none() {
+            self.open_front()
+        } else {
+            self.land_front_readable()
+        };
+        done.map_err(|e| self.front_failed(e))
+    }
+
+    /// Everything of the front seal's readable landing that shows nothing
+    /// to a reader, made once its segments are in place and beside their
+    /// syncs: the segments opened, over pages the kernel still holds, and
+    /// their names in the directory synced. Dropped where a sync of the
+    /// segments fails, and the table answers for good.
+    fn open_front(&mut self) -> Result<()> {
+        let Some(front) = self.sealing.front() else {
+            return Ok(());
+        };
+        let names = front.readable.placed().cloned().unwrap_or_default();
         let facts = front.readable.facts.get().cloned().unwrap_or_default();
+        let t = std::time::Instant::now();
+        let segs = self.open_placed(&names, &facts)?;
+        if let Some(s) = self.sealing.front_mut() {
+            s.opened = Some(segs);
+        }
+        SealCounts::add(
+            &self.shared.seal_counts.seal_ns,
+            t.elapsed().as_nanos() as u64,
+        );
+        Ok(())
+    }
+
+    /// A seal's segments opened, and the directory synced for their names:
+    /// `open_front`'s work.
+    fn open_placed(
+        &mut self,
+        names: &[String],
+        facts: &[Option<(BlockedBloom, Tombs)>],
+    ) -> Result<Vec<std::sync::Arc<Seg>>> {
+        let mut segs = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            // Opened as a segment this process has just written: the key
+            // section's checksum row is not read back, and the Bloom and
+            // the tombstone flag are the writer's where it has them, not a
+            // walk of every record. The walk and the row's check were three
+            // quarters of the segment work's time over an ordered load,
+            // inside the sync the load ends in.
+            segs.push(std::sync::Arc::new(Seg::open_landed(
+                &self.dir,
+                name,
+                self.advice_random(),
+                self.opts.read_advice != ReadAdvice::Normal,
+                self.opts.segment.checksums,
+                facts.get(i).cloned().flatten(),
+            )?));
+        }
+        // The segments' directory entries -- the seal's renames, the direct
+        // run's link -- made durable here, so that the publish at phase D
+        // writes its slot alone. A failure leaves the segments unnamed, the
+        // state a crash before the publish leaves: the WAL holds the
+        // writes. The pending slot's sync helper makes them durable itself.
+        if !self.pending_on() {
+            self.seal_dir_sync()?;
+        }
+        Ok(segs)
+    }
+
+    /// Phase R of the front seal: its opened segments, whose every sync has
+    /// returned `Ok`, published for readers and its table retired
+    /// (`land_readable`); the seal is between its phases from here until
+    /// its thread returns.
+    fn land_front_readable(&mut self) -> Result<()> {
+        let Some(front) = self.sealing.front_mut() else {
+            return Ok(());
+        };
+        debug_assert!(front.readable.synced(), "published ahead of its syncs");
+        let segs = front.opened.take().unwrap_or_default();
+        let names = front.readable.placed().cloned().unwrap_or_default();
         let table = front.table.clone();
         let t = std::time::Instant::now();
         self.shared.drain_steps.stamp(8);
-        match self.land_readable(&names, &facts, &table, defer_dir) {
-            Ok(owed) => {
-                self.shared.drain_steps.stamp(9);
-                if let Some(s) = self.sealing.front_mut() {
-                    s.landed = true;
-                    s.dir_owed = owed;
-                }
-                SealCounts::add(
-                    &self.shared.seal_counts.seal_ns,
-                    t.elapsed().as_nanos() as u64,
-                );
-                Ok(())
-            }
-            Err(e) => {
-                // Nothing of the seal is landed: its segments are unnamed
-                // and its sequence uncovered, and only its WAL holds its
-                // writes. The thread is joined and the seal counted out,
-                // and no seal behind it lands from here (`seal_wedged`):
-                // the first version let the next one land, and its
-                // manifest covered this seal's sequence with its segments
-                // unnamed, so a reopen skipped the WAL that had them.
-                if let Some(s) = self.sealing.pop_front() {
-                    let _ = s.handle.join();
-                }
-                // Stopped before it is counted out, so no reader of the
-                // count finds it gone beside a table no landing will
-                // retire and the queue still going: the writer waits for
-                // room or the stop and reads no count (`land_seal`,
-                // `take_fresh_mem`), and a decision against the store plus
-                // its seals in flight reads the count first
-                // (`seals_first_partition`).
-                self.stop_seals(&e);
-                self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
-                Err(e)
-            }
+        self.land_readable(&names, segs, &table)?;
+        self.shared.drain_steps.stamp(9);
+        if let Some(s) = self.sealing.front_mut() {
+            s.landed = true;
         }
+        SealCounts::add(
+            &self.shared.seal_counts.seal_ns,
+            t.elapsed().as_nanos() as u64,
+        );
+        Ok(())
+    }
+
+    /// A step of the front seal failed before its segments were durable.
+    #[cold]
+    #[inline(never)]
+    fn front_failed(&mut self, e: std::io::Error) -> std::io::Error {
+        // Nothing of the seal is landed: its segments are unnamed
+        // and its sequence uncovered, and only its WAL holds its
+        // writes. The thread is joined and the seal counted out,
+        // and no seal behind it lands from here (`seal_wedged`):
+        // the first version let the next one land, and its
+        // manifest covered this seal's sequence with its segments
+        // unnamed, so a reopen skipped the WAL that had them.
+        if let Some(s) = self.sealing.pop_front() {
+            let _ = s.handle.join();
+        }
+        // Stopped before it is counted out, so no reader of the
+        // count finds it gone beside a table no landing will
+        // retire and the queue still going: the writer waits for
+        // room or the stop and reads no count (`land_seal`,
+        // `take_fresh_mem`), and a decision against the store plus
+        // its seals in flight reads the count first
+        // (`seals_first_partition`).
+        self.stop_seals(&e);
+        self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
+        e
     }
 
     /// A seal this work landed or joined failed: the queue stopped for the
@@ -971,8 +1045,8 @@ impl Maint {
     /// the directory under whoever reopens it.
     pub(super) fn stop(&mut self) {
         self.join_forms();
-        // A drain answered at its seal's readable landing left the rest of
-        // that landing to the loop (`Options::drain_answers_readable`): a
+        // A drain answered with its seal's segments in place left their
+        // landings to the loop (`Options::drain_answers_readable`): a
         // store dropped before the loop came to it lands it here, so that
         // a flush followed by a drop leaves what a strict flush's did, the
         // segments named by a synced slot and nothing for the open to
@@ -1405,13 +1479,12 @@ impl Maint {
     }
 
     /// The wait for the front seal's next phase, where it has not landed
-    /// readable: true once its segments are named and its thread runs on,
-    /// for the caller to land them readable; false once its thread has
+    /// readable: true once a step of its landing may be taken
+    /// (`step_front`) and its thread runs on; false once its thread has
     /// ended or the queue has stopped. Woken by the seal at either
     /// (`Shared::seal_wakers`), the floor under a missed wake its timeout.
-    /// The join's wait under `unlent`, as a wait for another thread's
-    /// work is, which in a plain store is the wait, and the drain's as it
-    /// waited before (`lend` false).
+    /// Under `unlent`, as a wait for another thread's work is, which in a
+    /// plain store is the wait.
     ///
     /// Never inlined: how many turns the wait takes is how long the seal's
     /// thread takes, which follows the machine. Inline in its callers, as
@@ -1420,7 +1493,7 @@ impl Maint {
     /// source; here they are this function's, held to a bound of their own
     /// (`scripts/cost-hot.txt`), and the callers' counts are their own work.
     #[inline(never)]
-    pub(super) fn seal_phase_wait(&mut self, lend: bool) -> Result<bool> {
+    pub(super) fn seal_phase_wait(&mut self) -> Result<bool> {
         let shared = self.shared.clone();
         let mut waiting = None;
         loop {
@@ -1439,12 +1512,36 @@ impl Maint {
                 Some(w) => {
                     w.count_park();
                     let floor = w.floor();
-                    if lend {
-                        self.r.unlent(|| std::thread::park_timeout(floor));
-                    } else {
-                        std::thread::park_timeout(floor);
-                    }
+                    self.r.unlent(|| std::thread::park_timeout(floor));
                 }
+                None => waiting = Some(shared.seal_wakers.enter()),
+            }
+        }
+    }
+
+    /// The front seal's segments waited for until they are in place, and
+    /// whether they are: false once its thread has ended or the queue has
+    /// stopped. Woken as `seal_phase_wait` is, and never inlined for its
+    /// reason. A drain's, which holds the writer: nothing is unlent.
+    #[inline(never)]
+    fn seal_placed_wait(&mut self) -> bool {
+        let shared = self.shared.clone();
+        let mut waiting = None;
+        loop {
+            if let Some(w) = &waiting {
+                Waiting::arm(w);
+            }
+            let Some(front) = self.sealing.front() else {
+                return false;
+            };
+            if front.readable.placed().is_some() {
+                return true;
+            }
+            if front.readable.ended() || shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                return false;
+            }
+            match &waiting {
+                Some(w) => w.park(),
                 None => waiting = Some(shared.seal_wakers.enter()),
             }
         }
@@ -1468,41 +1565,48 @@ impl Maint {
             // Bloom -- one after the other.
             // The wait is woken where the seal names its segments and at
             // its thread's end (`Shared::seal_wakers`).
-            let readable = !front.landed && self.seal_phase_wait(true)?;
-            // The stop again, past the wait: one raised while this thread
-            // waited (a build's failed sync at a merge's finish, on a
-            // thread of its own) ends the wait, and the seal is left
-            // queued as the look above leaves it, neither landed readable
-            // nor joined for a slot nothing will write (`write_slot`).
-            if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                self.seals_stopped = true;
-                return Err(self.shared.kept_err());
-            }
-            if readable {
-                self.land_front_readable()?;
+            while !self.sealing.front().is_none_or(|f| f.landed) {
+                let due = self.seal_phase_wait()?;
+                // The stop again, past the wait: one raised while this
+                // thread waited (a build's failed sync at a merge's finish,
+                // on a thread of its own) ends the wait, and the seal is
+                // left queued as the look above leaves it, neither landed
+                // readable nor joined for a slot nothing will write
+                // (`write_slot`).
+                if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                    self.seals_stopped = true;
+                    return Err(self.shared.kept_err());
+                }
+                if !due {
+                    break;
+                }
+                self.step_front()?;
             }
             self.land_front(draining)?;
         }
         Ok(())
     }
 
-    /// A drain answered at its seal's readable landing
-    /// (`Options::drain_answers_readable`): the drain's own seal, the one
-    /// seal in flight, landed readable with the directory's fsync of its
-    /// names left to its durable landing (`land_readable`), and true where
+    /// A drain answered once its seal's segments are in place
+    /// (`Options::drain_answers_readable`): every one written whole, none
+    /// synced yet, the drain's own seal the one in flight, and true where
     /// that leaves the drain nothing to do -- no level-0 piece and no merge
-    /// in flight -- so that the seal's fsyncs and its durable landing
-    /// follow in the loop (`collect_seal`), which lands it as no flush's:
-    /// the slot it writes is synced there, since nobody waits for it to
-    /// be. False, and the drain goes on as a strict one from where this
-    /// left the queue, where the drain still has work, where the seal's
-    /// thread returned before it was readable, and where a seal handed
-    /// before the drain's is still in flight. The work is what `drain`
-    /// does, named as it names it: a merge to join, and a
-    /// level-0 piece to partition. A merge holds a level-0 input
-    /// while it runs, so the piece is what a store reaching here shows,
-    /// and the two are asked apart all the same, as the joins they are.
-    pub(super) fn drain_readable(&mut self) -> Result<bool> {
+    /// in flight. The log holds every write and the table answers every
+    /// read until the segments' syncs have returned, so the seal's opens,
+    /// its syncs and its two landings follow in the loop (`collect_seal`),
+    /// which lands it as no flush's: the slot it writes is synced there,
+    /// since nobody waits for it to be. What a program could see of the
+    /// landing left owed is waited for where it looks
+    /// (`Shared::await_owed_landing`). False, and the drain goes on as a
+    /// strict one from where this left the queue, where the drain still
+    /// has work, where the seal's thread returned before its segments were
+    /// in place, and where a seal handed before the drain's is still in
+    /// flight. The work is what `drain` does, named as it names it: a
+    /// merge to join, and a level-0 piece to partition. A merge holds a
+    /// level-0 input while it runs, so the piece is what a store reaching
+    /// here shows, and the two are asked apart all the same, as the joins
+    /// they are.
+    pub(super) fn drain_early(&mut self) -> Result<bool> {
         if self.sealing.len() != 1 || self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
             return Ok(false);
         }
@@ -1511,21 +1615,29 @@ impl Maint {
         // (`SealJob::awaits_writer`), and this ask is that word: answered
         // here, the loop would never land it, and every seal behind it
         // would wait for the next flush or settle.
-        if self.sealing.front().is_some_and(|f| f.awaits_writer) {
+        if self.sealing.front().is_some_and(|f| f.awaits_writer) || !self.seal_placed_wait() {
             return Ok(false);
         }
-        if self.sealing.front().is_some_and(|f| !f.landed) && self.seal_phase_wait(false)? {
-            self.land_front_readable_as(true)?;
-        }
-        if !self.sealing.front().is_some_and(|f| f.landed)
-            || !self.compacting.is_empty()
+        let piece = |n: &String| !n.starts_with("par-");
+        if !self.compacting.is_empty()
             || self.segs().iter().any(|s| s.level == 0)
+            || self
+                .sealing
+                .front()
+                .and_then(|f| f.readable.placed())
+                .is_none_or(|names| names.iter().any(piece))
         {
             return Ok(false);
         }
         if let Some(front) = self.sealing.front_mut() {
             front.draining = false;
             front.early = true;
+            front.early_hint = false;
+            if !front.landed {
+                self.shared
+                    .landing_owed
+                    .store(true, AtomicOrdering::Release);
+            }
         }
         Ok(true)
     }
@@ -1552,8 +1664,8 @@ impl Maint {
             wal,
             tmp,
             readable,
+            opened,
             wal_unsynced,
-            dir_owed,
             ..
         } = job;
         let t = std::time::Instant::now();
@@ -1597,28 +1709,19 @@ impl Maint {
             }
         };
         if !landed {
-            let facts = readable.facts.get().cloned().unwrap_or_default();
-            if let Err(e) = self.land_readable(&names, &facts, &table, false) {
+            // What of the readable landing the loop has not come to.
+            let opened = match opened {
+                Some(segs) => Ok(segs),
+                None => {
+                    let facts = readable.facts.get().cloned().unwrap_or_default();
+                    self.open_placed(&names, &facts)
+                }
+            };
+            if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, &table)) {
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);
             }
-        }
-        // The directory's fsync the readable landing left owed, before the
-        // slot that names the segments: a failure is the readable
-        // landing's, the segments published and unnamed, and wedges the
-        // queue as one there does.
-        if dir_owed {
-            if let Err(e) = self.seal_dir_sync() {
-                // Stopped with its cause, as every step of a seal that
-                // fails stops it (`stop_seals`): the flag alone, set here
-                // once, kept no cause, and every answer after said only
-                // that a seal had failed.
-                self.stop_seals(&e);
-                self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
-                return Err(e);
-            }
-            SealCounts::add(&self.shared.seal_counts.dir_owed_syncs, 1);
         }
         let defer = draining && !self.pending_on() && !wal_unsynced;
         let out = self.land_durable(t, wal, tmp, defer);
@@ -1627,7 +1730,7 @@ impl Maint {
         // failed: from here the seal is not in flight, and the next seal
         // in the queue may land.
         if let Err(e) = out {
-            // The seal's names were made durable at its readable landing.
+            // The seal's names were made durable before its readable landing.
             // A slot whose write or sync failed is kept where it failed
             // (`slot_failed`): the queue has stopped, and no slot is
             // written from here.
@@ -1645,8 +1748,7 @@ impl Maint {
         self.landed_decisions()
     }
 
-    /// Phase R of a seal's landing: its segments opened and published,
-    /// with the retirement of `table` -- the one the seal wrote out, from
+    /// Phase R of a seal's landing: its opened segments published, with the retirement of `table` -- the one the seal wrote out, from
     /// whichever slot of the state holds it (`publish_segs_with`) -- as
     /// one state: two publishes, as the writer made them, left a state
     /// between with the table's keys in the piece and the table alike.
@@ -1657,10 +1759,9 @@ impl Maint {
     pub(super) fn land_readable(
         &mut self,
         names: &[String],
-        facts: &[Option<(BlockedBloom, Tombs)>],
+        opened: Vec<std::sync::Arc<Seg>>,
         table: &std::sync::Arc<MemTable>,
-        defer_dir: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         if self.shared.fail_landing.swap(false, AtomicOrdering::AcqRel) {
             return Err(err("a test failed this landing"));
         }
@@ -1674,20 +1775,15 @@ impl Maint {
                 "a seal landed out of its order: a table frozen before its own has no seal",
             ));
         }
-        // The pending publish first, before anything else this landing does:
-        // the slot naming the seal's segments as pending, written now and
-        // made durable with the directory's entries by the sync helper, so
-        // that its fsyncs overlap the seal thread's fsync of the data -- the
-        // three wait on the one journal commit that fsync forces -- while
-        // this thread opens and publishes the segments. Written after the
-        // opens, the slot's fdatasync began as the seal's fsync ended and
-        // paid its own commit; handed to a thread spawned for it, the
-        // thread reached its first syscall a millisecond on, past that
-        // fsync too. The open takes a pending name only once the
-        // segment reads back whole, and the slot before otherwise, so a slot
-        // that names a torn segment is the crash window's and not the
-        // store's; the WAL retires only behind a durable slot that names the
-        // segments durable (`retire_covered`).
+        // The pending publish first, before anything else this landing
+        // does: the slot naming the seal's segments as pending, written
+        // now and made durable with the directory's entries by the sync
+        // helper, so that its fsyncs run while this thread
+        // publishes the segments. The open takes a pending name only once
+        // the segment reads back whole, and the slot before otherwise, so
+        // a slot that names a torn segment is the crash window's and not
+        // the store's; the WAL retires only behind a durable slot that
+        // names the segments durable (`retire_covered`).
         let tp = std::time::Instant::now();
         let pending_sync = if self.pending_on() && !names.is_empty() {
             SealCounts::add(&self.shared.seal_counts.publishes, 1);
@@ -1730,24 +1826,9 @@ impl Maint {
             None
         };
         let mut segs = self.segs().to_vec();
-        for (i, name) in names.iter().enumerate() {
-            // Opened as a segment this process has just written: the key
-            // section's checksum row is not read back, since the bytes
-            // under it were written and synced by this very landing's
-            // job, and the Bloom and the tombstone flag are the writer's
-            // where it has them, not a walk of every record. The walk and
-            // the row's check were three quarters of the segment work's
-            // time over an ordered load, inside the sync the load ends in.
+        for seg in opened {
             // Counted through the `Arc` it is published in: counted before
             // it, the segment was moved once more on its way into it.
-            let seg = std::sync::Arc::new(Seg::open_landed(
-                &self.dir,
-                name,
-                self.advice_random(),
-                self.opts.read_advice != ReadAdvice::Normal,
-                self.opts.segment.checksums,
-                facts.get(i).cloned().flatten(),
-            )?);
             self.count_install(&seg);
             segs.push(seg);
         }
@@ -1785,6 +1866,9 @@ impl Maint {
         };
         self.publish_segs_with(segs, Some(table), fresh);
         self.shared.drain_steps.stamp(17);
+        if self.shared.landing_owed.load(AtomicOrdering::Relaxed) {
+            self.shared.landing_paid();
+        }
         // What the manifests on the device cover as this landing begins:
         // the seal before this one's end, durable before this one landed.
         let covered_before = self.covered_seq;
@@ -1816,26 +1900,8 @@ impl Maint {
                 &self.shared.seal_counts.publish_ns,
                 tp.elapsed().as_nanos() as u64,
             );
-        } else {
-            // The segments' directory entries -- the seal's renames, the
-            // direct run's link -- made durable here, after the readers
-            // have them and while the seal's thread fsyncs the segments'
-            // data: the two wait on one journal commit where the
-            // filesystem orders them so, and the publish at phase D then
-            // writes its slot alone. An fsync that fails here
-            // leaves the segments published and unnamed, which is the
-            // state a crash before the publish leaves: the WAL holds the
-            // writes, and the seal is wedged by the caller. Left to the
-            // durable landing where the caller asks (`defer_dir`): a drain
-            // answered here, whose writes no name of the seal's covers,
-            // returns without waiting on that journal commit, and the
-            // landing that writes the slot syncs the directory first.
-            if defer_dir {
-                return Ok(true);
-            }
-            self.seal_dir_sync()?;
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Whether `table` is the one a landing retires next: the oldest frozen
@@ -1877,9 +1943,8 @@ impl Maint {
         }
     }
 
-    /// The directory's fsync for a seal's names, at its
-    /// readable landing or at the durable one where the readable landing
-    /// left it owed (`dir_owed`), with the spare run file's
+    /// The directory's fsync for a seal's names, beside the syncs of its
+    /// segments (`open_placed`), with the spare run file's
     /// (`sync_dir_and_spare`). A test's failure in its place
     /// (`Db::fail_next_seal_dir_sync`) is left on the directory as a real
     /// one's is (`vault::HeldDir::failed_here`).
@@ -1901,7 +1966,7 @@ impl Maint {
         self.sync_dir_and_spare()
     }
 
-    /// Whether a seal's manifest rides its fsync (`Options::manifest_pending`).
+    /// Whether a seal's readable landing writes its manifest (`Options::manifest_pending`).
     pub(super) fn pending_on(&self) -> bool {
         self.opts.manifest_pending
     }
@@ -1981,12 +2046,11 @@ impl Maint {
         }
     }
 
-    /// Phase D of a seal's landing, once its thread has returned with the
-    /// segments' fsyncs paid: the manifest, then the WAL and the temp name
-    /// it retires -- this seal's own, `wal` and `tmp`, and whatever the
-    /// open left. `t` is when the landing began, for the counters. The
-    /// seal's end and the decisions a landing makes are the caller's
-    /// (`land_front`), past the count.
+    /// Phase D of a seal's landing, once its thread has returned: the
+    /// manifest, then the WAL and the temp name it retires -- this seal's
+    /// own, `wal` and `tmp`, and whatever the open left. `t` is when the
+    /// landing began, for the counters. The seal's end and the decisions a
+    /// landing makes are the caller's (`land_front`), past the count.
     pub(super) fn land_durable(
         &mut self,
         t: std::time::Instant,
@@ -2159,10 +2223,11 @@ impl Maint {
         if !(self.opts.merge_plan_idle && self.opts.merge_chains() && self.opts.compact()) {
             return;
         }
-        // As the landing's chain: no plan while a merge runs, and none while a seal is between its phases, since a
-        // promotion the plan makes publishes a manifest that would name
-        // the seal's segments before they are durable; the count is left
-        // as it was, so the next turn of the loop looks again.
+        // As the landing's chain: no plan while a merge runs, and none
+        // while a seal is between its phases, since a promotion the plan
+        // makes publishes a manifest that would name the seal's segments
+        // before their names are durable; the count is left as it was, so
+        // the next turn of the loop looks again.
         if self.compacting.len() >= self.merges_room() || self.seal_between_phases() {
             return;
         }
@@ -2613,18 +2678,33 @@ impl Maint {
     /// retired name and the live one address the SAME index file; unlinking
     /// it by name alone took the index of a segment that was still open, and
     /// seven tests said so.
-    pub(super) fn retire_seg(&mut self, name: &str) {
-        let _io = self.r.unlend();
-        let _ = vault::remove_file(self.dir.join(name));
-        let Some(ord) = Db::ord_name_for(name) else {
-            return;
-        };
-        let claimed = self
+    ///
+    /// The live segments' fields are read once for all the names one landing
+    /// retires: read again for each, a merge over the whole of a store of
+    /// two thousand partitions spent most of its landing here.
+    pub(super) fn retire_segs(&mut self, names: &[String]) {
+        let mut live: Vec<(u64, u64)> = self
             .segs()
             .iter()
-            .any(|s| Db::ord_name_for(&s.name).as_deref() == Some(ord.as_str()));
+            .filter_map(|s| zfile::zpg_fields(&s.name))
+            .collect();
+        live.sort_unstable();
+        for name in names {
+            self.retire_seg(name, &live);
+        }
+    }
+
+    /// One name of `retire_segs`, with the two fields of every live
+    /// segment's name, sorted.
+    fn retire_seg(&mut self, name: &str, live: &[(u64, u64)]) {
+        let _io = self.r.unlend();
+        let _ = vault::remove_file(self.dir.join(name));
+        let Some(fields) = zfile::zpg_fields(name) else {
+            return;
+        };
+        let claimed = live.binary_search(&fields).is_ok();
         if !claimed {
-            let _ = vault::remove_file(self.dir.join(&ord));
+            let _ = vault::remove_file(self.dir.join(Db::ord_name(fields.0, fields.1)));
         }
         // A form file is named by the same two fields and claimed by the same
         // test: a promotion keeps them, so the retired name and the live one
@@ -2640,25 +2720,15 @@ impl Maint {
         // round trip on this filesystem, so under the forced arm that is a
         // cost of every merge, and it is read in the cells that merge.
         //
-        // One stat first: a store that never made a form file -- every store
-        // under the default -- pays that and nothing more for a retired
-        // segment, where the claim below compares every live segment's
-        // name.
-        //
         // Renamed to a dead name here and unlinked at the idle tick, where
         // the segment work has a thread of its own: a rename frees no inode,
         // and the unlink's round trip is paid where nobody waits, as the
         // manifest's spares are. Inline, on the writer's thread, unlinked
         // now. A dead name no live segment claims, so a crash between the
         // two leaves a file the next open sweeps.
-        if let Some(fields) = zfile::zpg_fields(name) {
+        if !claimed {
             let zpg = self.dir.join(zfile::zpg_name(fields.0, fields.1));
-            if vault::exists(&zpg)
-                && !self
-                    .segs()
-                    .iter()
-                    .any(|s| zfile::zpg_fields(&s.name) == Some(fields))
-            {
+            if vault::exists(&zpg) {
                 if self.z_trace {
                     eprintln!(
                         "zretire t={:.1} {} form file unlinked with its segment",
@@ -2766,17 +2836,16 @@ impl Maint {
                 // next capped run of the rest. At one, a merge in flight
                 // defers the start whatever is due, as it always has.
                 let due = if self.merges_room() > 1 && !self.compacting.is_empty() {
-                    let held: Vec<Fence> = self
+                    // No two merges in flight hold one range
+                    // (`merges_meet`).
+                    let mut held: Vec<Fence> = self
                         .compacting
                         .iter()
                         .flat_map(|m| m.fences.iter().flatten().cloned())
                         .collect();
+                    held.sort_unstable();
                     due.into_iter()
-                        .filter(|(lo, hi)| {
-                            !held
-                                .iter()
-                                .any(|(hlo, hhi)| fences_overlap(lo, hi, hlo, hhi))
-                        })
+                        .filter(|(lo, hi)| fences_met(&held, lo, hi).is_empty())
                         .collect()
                 } else {
                     due
@@ -2928,15 +2997,13 @@ impl Maint {
             return due;
         }
         let from = self.most_pieces(&due);
+        let parts = &self.segs()[..self.segs().partition_point(|s| s.level > 0)];
         let mut taken: Vec<Fence> = Vec::new();
         let mut bytes = 0u64;
         for f in due.into_iter().skip(from) {
-            let size: u64 = self
-                .segs()
-                .iter()
-                .filter(|s| s.level > 0 && s.lo == f.0 && s.hi == f.1)
-                .filter_map(|s| vault::len(self.dir.join(&s.name)).ok())
-                .sum();
+            let size = part_at(parts, &f.0, &f.1)
+                .and_then(|i| vault::len(self.dir.join(&parts[i].name)).ok())
+                .unwrap_or(0);
             if !taken.is_empty() && bytes.saturating_add(size) > cap {
                 break;
             }
@@ -2988,6 +3055,12 @@ impl Maint {
     /// failed sync, or a manifest's.
     pub(super) fn promote_ranges(&mut self, due: Vec<Fence>) -> Result<Vec<Fence>> {
         let mut rest = Vec::new();
+        let flying: Vec<String> = self
+            .compacting
+            .iter()
+            .flat_map(|m| m.inputs.iter().cloned())
+            .collect();
+        let flying = Among::of(&flying);
         let out = self.names_kept_out();
         let mut due = due.into_iter();
         while let Some(f) = due.next() {
@@ -3006,16 +3079,13 @@ impl Maint {
                     && ((s.lo == f.0 && s.hi == f.1)
                         || (f.1.is_none() && s.hi.is_none() && s.lo <= f.0))
             };
-            let part = self
-                .segs()
-                .iter()
-                .position(|s| s.level > 0 && s.lo == f.0 && s.hi == f.1);
-            let mut pieces: Vec<usize> = self
-                .segs()
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| candidate(s))
-                .map(|(i, _)| i)
+            let np = self.segs().partition_point(|s| s.level > 0);
+            let part = part_at(&self.segs()[..np], &f.0, &f.1);
+            // The segments a piece over the range may be among.
+            let over = self.pieces_at(np, part);
+            let mut pieces: Vec<usize> = over
+                .clone()
+                .filter(|&i| candidate(&self.segs()[i]))
                 .collect();
             let Some(pi) = part else {
                 self.z_refused("promotion: no partition over the range");
@@ -3031,10 +3101,8 @@ impl Maint {
                 rest.push(f);
                 continue;
             }
-            if self.in_flight_input(&self.segs()[pi].name)
-                || pieces
-                    .iter()
-                    .any(|&i| self.in_flight_input(&self.segs()[i].name))
+            if flying.has(&self.segs()[pi].name)
+                || pieces.iter().any(|&i| flying.has(&self.segs()[i].name))
             {
                 self.z_refused(&format!(
                     "promotion: {} or a piece over it is a merge's input",
@@ -3048,10 +3116,9 @@ impl Maint {
             // older than the pieces promoted, and a promoted piece becomes
             // a partition, older than every piece: that piece's values
             // would read as newer than theirs. The range is merged instead.
-            let unaligned = self
-                .segs()
+            let unaligned = self.segs()[over]
                 .iter()
-                .any(|s| s.level == 0 && !candidate(s) && fences_overlap(&s.lo, &s.hi, &f.0, &f.1));
+                .any(|s| !candidate(s) && fences_overlap(&s.lo, &s.hi, &f.0, &f.1));
             if unaligned {
                 self.z_refused(&format!(
                     "promotion: a piece over {} is cut at other fences",
@@ -3109,13 +3176,30 @@ impl Maint {
         // promoted at the last -- has nothing left to merge, unless its
         // partition holds a record with no value, which is due by itself
         // (`merge_due`).
+        let np = self.segs().partition_point(|s| s.level > 0);
         rest.retain(|f| {
-            self.segs().iter().any(|s| {
-                (s.level == 0 && fences_overlap(&s.lo, &s.hi, &f.0, &f.1))
-                    || (s.level > 0 && s.bare && s.lo == f.0 && s.hi == f.1)
-            })
+            let part = part_at(&self.segs()[..np], &f.0, &f.1);
+            part.is_some_and(|i| self.segs()[i].bare)
+                || self.segs()[self.pieces_at(np, part)]
+                    .iter()
+                    .any(|s| fences_overlap(&s.lo, &s.hi, &f.0, &f.1))
         });
         Ok(rest)
+    }
+
+    /// Where the live segments hold the pieces that may stand over the
+    /// partition at `part`, of `np`: the run aligned to it while every
+    /// piece is aligned to one (`State::l0_aligned`), and every piece
+    /// otherwise, or with no partition named.
+    fn pieces_at(&self, np: usize, part: Option<usize>) -> std::ops::Range<usize> {
+        let st = self.r.state();
+        match part {
+            Some(i) if st.l0_aligned => {
+                let (from, to) = State::aligned_run(&st.segs[i].lo, &st.segs[np..]);
+                np + from..np + to
+            }
+            _ => np..st.segs.len(),
+        }
     }
 
     /// Before the first partitioning: if the full-range segments are
@@ -3261,9 +3345,8 @@ impl Maint {
         SealCounts::add(&counts.promoted_open, counted.1);
         self.publish_segs(segs);
         self.publish()?;
-        for (_, old, _) in named {
-            self.retire_seg(&old);
-        }
+        let old_names: Vec<String> = named.into_iter().map(|(_, old, _)| old).collect();
+        self.retire_segs(&old_names);
         Ok(Promotion::Made)
     }
 
@@ -3428,8 +3511,8 @@ impl Maint {
     /// disk that nothing reaches; everything after it is the store.
     ///
     /// Never while a seal is between its phases: the live set then holds
-    /// segments whose fsyncs are not paid, and a manifest naming them
-    /// covers a sequence the WAL still has to hold. `collect` holds a
+    /// segments whose seal has not ended, and may yet fail, and a manifest
+    /// naming them covers a sequence the WAL still has to hold. `collect` holds a
     /// merge's landing back for that window, and the seal's own phase D
     /// is the only landing that ends it.
     /// `publish` for a drain's landing: the slot written and the sequence named, the fdatasync owed

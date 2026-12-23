@@ -170,7 +170,8 @@ fn up(n: u64, to: u64) -> u64 {
 
 /// The alignment a file expected to hold `bytes` is placed at: the next
 /// power of two at or over its size, a page at the least and `BIG` at the
-/// most, so a small file's writes fall as they fall in a file of its own.
+/// most, so a small file's writes fall as they fall in a file of its own,
+/// where a free range has a place so aligned (`One::room`).
 fn align_for(bytes: u64) -> u64 {
     bytes.next_power_of_two().clamp(GRAIN, BIG)
 }
@@ -945,6 +946,16 @@ impl One {
     /// store of seven gigabytes asked eighty times in a row of the suite,
     /// twice of them in the read pass after its load on the thread
     /// building the form files those reads were waiting for.
+    ///
+    /// For a file under `BIG` the alignment is a preference: before the
+    /// data file is made longer for it, any free range that holds it is
+    /// taken at a page. A small file that ends short of its alignment
+    /// leaves the rest of the unit free, and a smaller one still that is
+    /// laid at the start of a unit takes the one aligned place in it: held
+    /// to the alignment, a store of thousands of small pieces found no
+    /// room in a data file that was nine tenths free, and grew it by a
+    /// unit a piece. A file of `BIG` and up keeps its alignment, which its
+    /// writer's pieces and their folios are for.
     fn room(&self, s: &mut Inner, len: u64, align: u64) -> Result<u64> {
         debug_assert!(len.is_multiple_of(GRAIN) && len > 0);
         self.no_room_at_all()?;
@@ -959,6 +970,11 @@ impl One {
                 self.zero(s);
             }
             if let Some(at) = s.space.take(len, align) {
+                return Ok(at);
+            }
+        }
+        if len < BIG {
+            if let Some(at) = s.space.take(len, GRAIN) {
                 return Ok(at);
             }
         }
@@ -2944,6 +2960,51 @@ mod tests {
         assert!(c.grown > 0, "{c:?}");
         drop(g);
         assert_eq!(read(&one, "seal-2.tmp"), a);
+    }
+
+    /// A file under a mebibyte finds the room there is before the data
+    /// file is made longer for it, aligned as it asks or not. Here each
+    /// file of seventeen pages asks for an aligned place, and every one
+    /// has a file of a page at its start, with room for seventeen behind
+    /// it.
+    #[test]
+    fn a_small_file_is_given_room_that_is_not_aligned_before_the_data_file_grows() {
+        let d = scratch("unaligned");
+        let one = One::create(&d).unwrap();
+        // Units of thirty-two pages, a page kept at the start of each and
+        // the rest given back.
+        let mut kept = Vec::new();
+        for i in 0..32 {
+            let f = one.make(&format!("seal-{i}.tmp")).unwrap();
+            one.expect(&format!("seal-{i}.tmp"), 32 * GRAIN);
+            f.write_all_at(&bytes(4096, i), 0).unwrap();
+            kept.push(f);
+        }
+        kept.clear();
+        let before = one.counts();
+        for i in 32..56 {
+            let name = format!("seal-{i}.tmp");
+            let f = one.make(&name).unwrap();
+            one.expect(&name, 17 * GRAIN);
+            f.write_all_at(&bytes(17 * 4096, i), 0).unwrap();
+            f.sync().unwrap();
+        }
+        let c = one.counts();
+        assert_eq!(
+            (c.growths, c.end),
+            (before.growths, before.end),
+            "{before:?} {c:?}"
+        );
+        assert_eq!(c.reused, before.reused + 24, "{before:?} {c:?}");
+        for i in 0..56 {
+            let n = if i < 32 { 4096 } else { 17 * 4096 };
+            assert_eq!(read(&one, &format!("seal-{i}.tmp")), bytes(n, i), "{i}");
+        }
+        // One of a mebibyte keeps its alignment, whose folios are its
+        // pieces'.
+        let mut s = one.s();
+        let at = one.room(&mut s, BIG, BIG).unwrap();
+        assert!(at.is_multiple_of(BIG), "{at}");
     }
 
     #[test]

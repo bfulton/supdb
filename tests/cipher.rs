@@ -1455,6 +1455,133 @@ fn a_read_waits_a_breath_for_a_cache_far_past_its_budget() {
     );
 }
 
+/// A look at the store's segments from inside a read, while the landing an
+/// answered flush left owed is still to come, does not wait for it: the
+/// look is of the state the read holds, in a scan's callback and beside a
+/// cursor alike. The seal is held before its sync throughout, so a look
+/// that waited would never come back. Outside the read the same handle
+/// waits, and gets the segment once the hold is lifted.
+#[test]
+fn a_look_inside_a_read_does_not_wait_for_a_landing() {
+    let _quiet = one_at_a_time();
+    let n = 2_000u32;
+    for encrypted in [false, true] {
+        let dir = common::scratch_name("look-inside");
+        let mut opts = common::options();
+        if encrypted {
+            opts.encryption = Encryption::Cipher(cipher(13).cache_bytes(1 << 20));
+        }
+        let mut db = Db::create(&dir, opts).unwrap();
+        for j in 0..n {
+            let i = (j * 791) % n;
+            db.append(&k(i), &v(i, 0));
+        }
+        db.commit().unwrap();
+        db.hold_seal_sync(true);
+        db.flush().unwrap();
+        assert_eq!(db.seal_waits().drains_early, 1, "premise: {encrypted}");
+        let r = db.reader().unwrap();
+        let watch = db.reader().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut looked = None;
+            let mut seen = 0u32;
+            r.scan(
+                &k(0),
+                n as usize,
+                kv(&mut |key, val| {
+                    assert!(key == k(seen) && val == v(seen, 0), "key {seen}");
+                    if seen == 100 {
+                        looked = Some((r.levels(), r.unsealed_keys()));
+                    }
+                    seen += 1;
+                }),
+            )
+            .unwrap();
+            let mut c = r.cursor(&k(0), 10);
+            assert!(c.next_value().unwrap().is_some());
+            let beside = r.levels();
+            drop(c);
+            tx.send((looked, seen, beside)).unwrap();
+            tx.send((Some((r.levels(), r.unsealed_keys())), 0, (0, 0)))
+                .unwrap();
+        });
+        let within = std::time::Duration::from_secs(20);
+        let got = rx
+            .recv_timeout(within)
+            .expect("a look inside a read waited for the landing");
+        assert_eq!(
+            got,
+            (Some(((0, 0), n as usize)), n, (0, 0)),
+            "encrypted {encrypted}"
+        );
+        common::wait_for("the look outside waiting", || {
+            watch.wake_counts().owed.0 > 0
+        });
+        db.hold_seal_sync(false);
+        let after = rx.recv_timeout(within).expect("the look outside");
+        assert_eq!(after.0, Some(((1, 0), 0)), "encrypted {encrypted}");
+        db.close().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A look by one handle inside a read of another's, on one thread, waits
+/// for the landing under the read's pin, which the cache's evictor waits
+/// for. The landing reads the segment through that cache, past its bound,
+/// with nothing given back, and comes all the same: its waits for the
+/// evictor end by their clock. The segment is the store's first, as every
+/// one a flush is answered ahead of, so that its own reads are what fill
+/// the cache. The seal is held before its sync until the look waits.
+#[test]
+fn a_look_inside_another_handles_read_gets_its_landing() {
+    let _quiet = one_at_a_time();
+    let n = 200_000u32;
+    let cache: u64 = 256 << 10;
+    let dir = common::scratch_name("look-across");
+    let opts = Options {
+        seal_bytes: 256 << 20,
+        partition_bytes: Some(256 << 20),
+        encryption: Encryption::Cipher(cipher(13).cache_bytes(cache)),
+        ..common::options()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for j in 0..n {
+        let i = (j * 7919) % n;
+        db.append(&k(i), &v(i, 0));
+    }
+    db.commit().unwrap();
+    db.hold_seal_sync(true);
+    db.flush().unwrap();
+    assert_eq!(db.seal_waits().drains_early, 1, "premise");
+    let (outer, inner) = (db.reader().unwrap(), db.reader().unwrap());
+    let watch = db.reader().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut looked = None;
+        outer
+            .read_all(
+                &k(1),
+                vf(&mut |x| looked = Some((inner.levels(), x.to_vec()))),
+            )
+            .unwrap();
+        let _ = tx.send(looked);
+    });
+    common::wait_for("the look waiting", || watch.wake_counts().owed.0 > 0);
+    db.restart_cipher_peak();
+    db.hold_seal_sync(false);
+    let got = rx.recv_timeout(std::time::Duration::from_secs(40));
+    let c = db.cipher_counts().unwrap().cache;
+    let got = got.expect("the look never came back: its landing waits on the read");
+    assert_eq!(got, Some(((1, 0), v(1, 0))));
+    assert!(
+        c.peak > c.budget,
+        "premise: the cache past its bound: {c:?}"
+    );
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The block cache's builders build through a cache the store does not
 /// fit. A burst over every block of a store several times its cache is
 /// filed into the block cache's forms by the store's own thread, block by

@@ -1890,7 +1890,7 @@ impl Db {}
 /// on the device, and printed as one `drainsteps` line on stderr at the
 /// writer's return when `SUPDB_DRAIN_STEPS` is set: microseconds from
 /// the flush's entry to the seal handed over, the seal thread's start,
-/// its segments signalled readable, its fsync done, the segment work's
+/// its segments in place, its fsync done, the segment work's
 /// readable landing begun and done, the seal thread joined, the manifest
 /// published, the drain's decisions done, and the writer back. Off, a
 /// branch per step; what it priced was where a ten-thousand-key drain's
@@ -2160,9 +2160,6 @@ pub(super) struct SealCounts {
     /// Empty live tables a landing made, for the table it retired where
     /// that one was still live.
     pub(super) landing_tables: AtomicU64,
-    /// The directory fsyncs such a drain's readable landing left to the
-    /// seal's durable landing, paid there ahead of the slot.
-    pub(super) dir_owed_syncs: AtomicU64,
     /// WAL rotations, at seals or by size; the bytes a rotation left
     /// unsynced in the file it closed, none under a policy that syncs
     /// every commit, which a test holds it to, and the file's tail under
@@ -2231,7 +2228,6 @@ impl SealCounts {
             closes_inline: get(&self.closes_inline),
             blooms_left: get(&self.blooms_left),
             landing_tables: get(&self.landing_tables),
-            dir_owed_syncs: get(&self.dir_owed_syncs),
             wal_rotations: get(&self.wal_rotations),
             rotated_unsynced: get(&self.rotated_unsynced),
             loose_synced: get(&self.loose_synced),
@@ -2263,17 +2259,21 @@ impl SealCounts {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WakeCounts {
     /// The wait for the front seal's next phase (`Maint::join_seal`,
-    /// `Maint::drain_readable`).
+    /// `Maint::drain_early`).
     pub seal: (u64, u64),
     /// The writer's wait for room in the frozen list (`Db::land_seal`,
     /// `Db::take_fresh_mem`).
     pub room: (u64, u64),
     /// The wait for merges to end before a planned one joins them.
     pub merge: (u64, u64),
+    /// The waits for a landing a drain left owed, by what reports the
+    /// store's segments (`Shared::await_owed_landing`).
+    pub owed: (u64, u64),
     /// The waits for a build at a merge's finish to end.
     pub z_finish: (u64, u64),
     /// The second form's settle, whose parks are counted here and whose
-    /// wakes come through any of the four above or its own: the end of
+    /// wakes come through any of the seal's, the merge's and
+    /// that wait's or its own: the end of
     /// the form file builder's job.
     pub z_job: (u64, u64),
 }
@@ -2452,9 +2452,6 @@ pub struct SealWaits {
     pub blooms_left: u64,
     /// Empty live tables a landing made, for the table it retired.
     pub landing_tables: u64,
-    /// The directory fsyncs their readable landings left owed, paid at
-    /// the durable landing.
-    pub dir_owed_syncs: u64,
     /// See `SealCounts`: WAL rotations and the bytes they left unsynced,
     /// and the writer's time in the seals its commits started.
     pub wal_rotations: u64,

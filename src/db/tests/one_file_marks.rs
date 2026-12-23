@@ -143,22 +143,21 @@ fn reopened(db: Db, d: &Path, opts: &Options, model: &mut BTreeMap<Vec<u8>, Vec<
 fn a_merge_beside_a_seal_whose_data_file_sync_failed_hears_it_at_its_own() {
     let mut third = BTreeMap::new();
     let (mut db, d, opts, p, mut model) = merge_parked("seal", |db| {
-        db.hold_seal_durable(true);
-        let segs = db.segments();
+        db.hold_seal_sync(true);
         for i in 0..10 {
             db.append(&key(3000 + i), b"c");
             third.insert(key(3000 + i), b"c".to_vec());
         }
         db.commit().unwrap();
         db.seal().unwrap();
-        crate::bytes::wait_past("the third seal's freeze", segs as u64, || {
-            db.segments() as u64
+        crate::bytes::wait_for("the third seal before its sync", || {
+            db.seals_at_landing_hold() > 0
         });
     });
     model.extend(third);
     let heard = p.one.heard();
     db.fail_next_one_sync(true);
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     crate::bytes::wait_for("the queue's stop", || db.seals_wedged());
     assert!(
         !db.one_sync_fault_pending(),
@@ -177,8 +176,8 @@ fn a_merge_beside_a_seal_whose_data_file_sync_failed_hears_it_at_its_own() {
     );
     assert_eq!(
         db.levels(),
-        (1, 3),
-        "the failed seal's piece is published and named by no manifest"
+        (1, 2),
+        "the failed seal's piece is published to nobody"
     );
     let e = db
         .commit()
