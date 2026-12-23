@@ -186,13 +186,17 @@ tree() {
   untree "$1"
   of_engine=$(git rev-parse "$2^{commit}") && of_suite=$(git rev-parse "$3^{commit}") \
     && objects=$(cd "$(git rev-parse --git-common-dir)/objects" && pwd -P) || return 2
-  { mkdir -p "$1" && git init -q "$1" && echo "$objects" > "$1/.git/objects/info/alternates" \
-    && git -C "$1" checkout -q --detach "$of_engine"; } >&2 \
-    || { echo "pair-gate: no tree at $2 (what git said of it is above)" >&2; return 2; }
-  if [ "$of_engine" != "$of_suite" ]; then
-    (cd "$1" && git rm -r -q --cached bench && rm -rf bench && git checkout "$of_suite" -- bench) >&2 \
-      || { echo "pair-gate: the bench/ of $3 would not take the place of $2's" >&2; return 2; }
-  fi
+  # git answers 0 to a checkout that found no object for a file and left it
+  # out, so the tree is held to its index as well.
+  words=$({ mkdir -p "$1" && git init -q "$1" && echo "$objects" > "$1/.git/objects/info/alternates" \
+    && git -C "$1" checkout -q --detach "$of_engine" \
+    && { [ "$of_engine" = "$of_suite" ] \
+      || { git -C "$1" rm -r -q --cached bench && rm -rf "$1/bench" && git -C "$1" checkout "$of_suite" -- bench; }; } \
+    && git -C "$1" diff --quiet; } 2>&1) || {
+    echo "$words" | head -5 >&2
+    echo "pair-gate: no whole tree at $2 with the bench/ of $3; a clone made with --filter lacks files of it, which git fetch --refetch --no-filter brings" >&2
+    return 2
+  }
   if [ "$2" = HEAD ]; then
     top=$(git rev-parse --show-toplevel) || return 2
     for f in $ENGINE; do
@@ -375,11 +379,21 @@ GIT
   [ ! -e "$ONE.met" ] || { echo "pair-gate self-test: two builds at once met in the repository" >&2; cat "$r/head.err" >&2; fails=1; }
   [ "$(held)" = "$was" ] || { echo "pair-gate self-test: a build wrote into the repository" >&2; fails=1; }
   # What git says of a tree it does not make is printed.
+  real=$(command -v git)
   printf '#!/bin/sh\ncase " $* " in *" checkout "* | *" worktree "*) echo "git: its reason" >&2; exit 128 ;; esac\nexec "%s" "$@"\n' \
-    "$(command -v git)" > "$r/bin/git"
+    "$real" > "$r/bin/git"
   got=$(gate --build-base "$A" base)
   [ $? -eq 2 ] && [ -z "$got" ] && grep -q "git: its reason" "$r/err" && grep -q "no .*tree at" "$r/err" \
     || { echo "pair-gate self-test: why git made no tree was not said ($got)" >&2; fails=1; }
+  # A checkout that left files out and answered 0 is no tree, whichever of
+  # the two it was.
+  for left in src/lib.rs bench/src/suite.txt; do
+    printf '#!/bin/sh\n"%s" "$@"\nst=$?\ncase " $* " in *" checkout "*) rm -f "$2/%s" ;; esac\nexit $st\n' \
+      "$real" "$left" > "$r/bin/git"
+    got=$(gate --build-base "$A" head)
+    [ $? -eq 2 ] && [ -z "$got" ] && grep -q "no whole tree at" "$r/err" \
+      || { echo "pair-gate self-test: a tree without its $left was built ($got)" >&2; fails=1; }
+  done
   rm "$r/bin/git"
   rm -rf "$r" "$st"
   # A pairing of binaries named says what they carry, or is no verdict.
