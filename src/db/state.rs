@@ -1079,7 +1079,8 @@ pub(super) struct Shared {
     /// the window a landing otherwise falls in by chance.
     pub(super) merge_hold: std::sync::atomic::AtomicU8,
     /// A test's hold on the segment work before a plan of the merges
-    /// (`PLAN_HOLD`), and the bit it sets while it waits there.
+    /// (`PLAN_HOLD`), and the bit it sets while it waits there; and on the
+    /// builder ahead (`AHEAD_HOLD`).
     pub(super) plan_hold: std::sync::atomic::AtomicU8,
     /// A test's hold on the forms' position (`Db::hold_forms_position`):
     /// while set, a publish swaps the forms into their slots and leaves

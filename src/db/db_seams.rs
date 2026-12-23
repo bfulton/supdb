@@ -632,6 +632,9 @@ impl Reader {
             .name("supdb-ahead".into())
             .spawn(move || {
                 let _live = live.on_thread();
+                if r.shared.plan_hold.load(AtomicOrdering::Relaxed) & AHEAD_HOLD != 0 {
+                    cond_hold_wait(&r.shared.plan_hold, AHEAD_HOLD);
+                }
                 let at = AtCommit {
                     gen,
                     wm,
@@ -2329,6 +2332,14 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_merge_plan(&self, on: bool) {
         Db::set_hold(&self.shared.plan_hold, PLAN_HOLD, on);
+    }
+    /// A test's: while `on`, a builder ahead waits before it builds a
+    /// block, so that the scan that starts it returns with nothing of the
+    /// builder's to install, however soon the thread runs.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_ahead(&self, on: bool) {
+        Db::set_hold(&self.shared.plan_hold, AHEAD_HOLD, on);
     }
     /// A test's: whether the segment work waits at `hold_merge_plan`.
     #[cfg(feature = "testing")]

@@ -150,12 +150,16 @@ fn a_key_created_after_the_empty_key_is_in_the_form_a_builder_installs() {
         }
         db.commit().unwrap();
         let started = db.forms_events()[2];
+        // Held until the scan that starts it returned: the scan installs
+        // what a builder has sent by its end.
+        db.hold_ahead(true);
         db.scan(&key(0), 1, kv(&mut |_, _| ())).unwrap();
         assert_eq!(
             db.forms_events()[2],
             started + 1,
             "premise: the scan started a builder"
         );
+        db.hold_ahead(false);
         // The builder done, its forms sent and not installed.
         db.settle().unwrap();
         let installed = db.forms_events()[4];

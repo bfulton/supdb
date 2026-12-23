@@ -144,6 +144,9 @@ pub(super) const MERGE_HOLD_AT_SYNC: u8 = 64;
 /// started. Beside it the bit the segment work sets while it waits there.
 pub(super) const PLAN_HOLD: u8 = 1;
 pub(super) const PLAN_HOLD_WAITING: u8 = 2;
+/// And a test's hold on the builder ahead before it builds a block
+/// (`Db::hold_ahead`), in the same word.
+pub(super) const AHEAD_HOLD: u8 = 4;
 
 /// The wait at `PLAN_HOLD`. One load where no test holds it.
 #[inline]

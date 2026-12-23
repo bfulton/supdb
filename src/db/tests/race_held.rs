@@ -514,12 +514,16 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
     db.settle().unwrap();
     let installed0 = db.forms_events()[4];
     let started0 = db.forms_events()[2];
+    // Held until the scan that starts it returned: one that ended within
+    // the scan was joined by the scan's own install.
+    db.hold_ahead(true);
     db.scan(&key(0), 3, |_, _| ()).unwrap();
     assert_eq!(
         db.forms_events()[2],
         started0 + 1,
         "premise: the scan started a builder"
     );
+    db.hold_ahead(false);
     let ended =
         || {
             db.take_back_upkeep();

@@ -326,7 +326,8 @@ fn read_until_done(
     let mut open = 0;
     // The newest version this handle is known to have read.
     let mut seen = 0;
-    while !clock.stop.load(SeqCst) {
+    // Once at the least: a thread may first run once the writer is done.
+    while asked == 0 || !clock.stop.load(SeqCst) {
         let mut from = clock.done.load(SeqCst).max(seen);
         let mut to = 0;
         let mut of = None; // the version the snapshot turned out to be of
@@ -503,8 +504,8 @@ fn read_beside(name: &str, own: Range<u64>, o: impl Fn(&mut Draw) -> Options) {
             })
             .collect();
         assert!(
-            asked.iter().all(|&(n, open)| n > 0 && open > 0),
-            "seed {seed}: a handle never read, or never beside a commit: {asked:?}"
+            asked.iter().all(|&(n, _)| n > 0) && asked.iter().any(|&(_, open)| open > 0),
+            "seed {seed}: a handle never read, or none beside a commit: {asked:?}"
         );
         db.close().unwrap();
         let db = Db::open(&dir, o).unwrap();
