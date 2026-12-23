@@ -362,7 +362,7 @@ pub struct Options {
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
     /// The I/O class of the seal and merge threads: `Normal`, the default, or
-    /// `Idle`, the kernel's idle class (Linux only).
+    /// `Low`, the kernel's best-effort class at its lowest level (Linux only).
     pub background_io: BackgroundIo,
     /// The bytes a segment's writer streams between fdatasyncs, so its dirty
     /// pages leave in slices rather than in one flush at the end. Zero, the

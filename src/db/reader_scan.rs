@@ -1076,7 +1076,8 @@ impl Reader {
     /// budget allows since the block in hand is never shed.
     pub fn block_cache_largest(&self) -> usize {
         let _e = self.entered();
-        self.fs()
+        let n = self
+            .fs()
             .tables
             .borrow()
             .iter()
@@ -1091,14 +1092,16 @@ impl Reader {
                 })
             })
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        n
     }
 
     /// PROTOTYPE: how many blocks the cache holds as wide, for a test to
     /// hold the count that makes one to its definition.
     pub fn block_cache_wide(&self) -> usize {
         let _e = self.entered();
-        self.fs()
+        let n = self
+            .fs()
             .tables
             .borrow()
             .iter()
@@ -1111,7 +1114,8 @@ impl Reader {
                         .count()
                 })
             })
-            .sum()
+            .sum();
+        n
     }
 
     /// A census of what the process holds for this handle's forms and for
