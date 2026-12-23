@@ -2438,8 +2438,8 @@ struct SealStep {
     put: Op,
 }
 
-/// One step of the segment work failed on `z` and on `r`, of a kind drawn,
-/// over a batch of its own committed after a flush, and answered as
+/// One step of the segment work failed on `z` and on `r`, of a kind drawn
+/// (of a seal's alone, where `of_seal`), over a batch of its own committed after a flush, and answered as
 /// `SEAL_STEPS` says that kind is. Then a sync, so that what a policy left
 /// unsynced is the log's before the stores are dropped. Where the held log
 /// builds no frames (`frames` false) a sync is a flush and a drop keeps
@@ -2463,8 +2463,14 @@ fn seal_step(
     staged: &mut Vec<Op>,
     pool: &[Vec<u8>],
     frames: bool,
+    of_seal: bool,
 ) -> Result<SealStep, String> {
-    let kind = rng.below(SEAL_STEPS.len());
+    let kind = loop {
+        let kind = rng.below(SEAL_STEPS.len());
+        if !of_seal || SEAL_STEPS[kind].by_seal {
+            break kind;
+        }
+    };
     let row = &SEAL_STEPS[kind];
     let words = format!("a test failed this {}", row.step);
     // What is staged committed, and a flush: the point every store holds
@@ -4566,8 +4572,14 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         }
         // A step of the segment work failed on both stores, answered as
         // its kind is (`seal_step`), and the stores reopened: every
-        // commit the model holds is there, a power cut aside.
-        if rolling && seal_rng.below(1000) < 2 {
+        // commit the model holds is there, a power cut aside. A seed whose
+        // held log builds no frames owes one of a seal's steps, and makes it
+        // half way where none was drawn before.
+        let owed = rolling
+            && !cfg.held_frames
+            && st.seal_steps_frameless == 0
+            && step >= cfg.ops as u64 / 2;
+        if rolling && (seal_rng.below(1000) < 2 || owed) {
             let SealStep {
                 kind,
                 reached,
@@ -4581,6 +4593,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 &mut staged,
                 &pool,
                 cfg.held_frames,
+                owed,
             )?;
             if !cfg.held_frames && SEAL_STEPS[kind].by_seal && reached == [true, true] {
                 st.seal_steps_frameless += 1;
@@ -5592,12 +5605,11 @@ fn run_range() {
             steps.join(", ")
         );
         // Each kind failed and answered, in a range of the gate's length.
-        // And a seal's, in a seed whose held log builds no frames, where
-        // the options vary to draw one.
-        let frameless_due = env_flag("ZFUZZ_OPTVARY") && frameless_steps == 0;
+        // And a seal's, in every seed whose held log builds no frames.
+        let frameless_due = frameless_steps < frameless;
         if bad.is_empty() && ran >= 24 && (seal_steps.contains(&0) || frameless_due) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in a seed with no frames ({frameless_steps}): {}",
+                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of {frameless} seeds with no frames ({frameless_steps}): {}",
                 steps.join(", ")
             ));
         }
