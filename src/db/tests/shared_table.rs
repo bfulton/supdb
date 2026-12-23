@@ -2537,6 +2537,33 @@ fn whole(cap: usize, huge: bool, made: bool) -> MemTable {
     m
 }
 
+/// A table made ahead of its writers is made whole only where its top has
+/// room for that beside what it holds already. Where it has not, it is
+/// blocks of the arena in half of what is left, and no entry: made to its
+/// top, or past it, a table is one its first commit seals.
+#[test]
+fn a_table_is_made_ahead_in_half_of_a_room_that_does_not_hold_it() {
+    let fresh = || whole(24 << 20, false, false);
+    let all = fresh().populate_shared().unwrap();
+    let block = fresh().vals.block_len();
+    for (left, want) in [
+        (all, all),
+        (all - 1, (all - 1) / 2 / block * block),
+        (5 * block, 2 * block),
+        (block, 0),
+        (0, 0),
+    ] {
+        let m = fresh();
+        let had = m.charge.bytes();
+        assert!(had > 0, "its index is the table's already");
+        m.charge.set_room(had + left, 0);
+        assert_eq!(m.populate_shared().unwrap(), want, "{left} left");
+        assert_eq!(m.charge.bytes(), had + want);
+        assert_eq!(m.vals.made_ahead.load(Acquire), want.min(24 << 20) / block);
+        assert_eq!(m.entries.blocks[0].load(Acquire).is_null(), want < all);
+    }
+}
+
 /// A table made whole (`MemTable::populate_shared`) has every block of
 /// its value arena up to its cap, each a block's bytes, and the slab's
 /// blocks for the entries its index takes at half load, made and every

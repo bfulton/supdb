@@ -3396,6 +3396,12 @@ impl Options {
     /// reach of the top last read (`room_near`) over `segs`, the set a merge
     /// would walk (`merge_reserve`); out of reach it is the top last read.
     /// An open hands down the one reading it took (`Platform`).
+    ///
+    /// Read before the table is made, since a shared one's index is never
+    /// grown: sized for a cap the top is far under, it is most of what the
+    /// table may take, in this one and in the one made while it seals. So it
+    /// is sized for half the top's bytes where the cap is more, the entries'
+    /// blocks and its own being the rest, and for `SEAL_CAP_FLOOR` at least.
     pub(super) fn table_of(
         &self,
         shared: bool,
@@ -3405,11 +3411,23 @@ impl Options {
         landings: &AtomicU64,
         platform: Platform<'_>,
     ) -> std::io::Result<MemTable> {
+        let room = blocks::Charge::new(&Default::default());
+        if Options::room_near(pool) {
+            self.room_for(pool, &room, segs, landings, platform);
+        } else if let Some(last) = &pool.2 {
+            room.set_room(
+                last.top.load(AtomicOrdering::Relaxed),
+                last.reserve.load(AtomicOrdering::Relaxed),
+            );
+        }
         let t = if shared {
             MemTable::new_shared(
                 self.block_shape(pool),
                 cap.max(4 * SHARED_STRIDE),
-                self.shared_index_slots,
+                match self.shared_index_slots {
+                    0 => 2 * cap.min((room.top() / 2).max(SEAL_CAP_FLOOR)) / SHARED_ENTRY_BYTES,
+                    slots => slots,
+                },
                 true,
                 true,
                 true,
@@ -3420,14 +3438,7 @@ impl Options {
         } else {
             MemTable::new(self.block_shape(pool))?
         };
-        if Options::room_near(pool) {
-            self.room_for(pool, &t, segs, landings, platform);
-        } else if let Some(room) = &pool.2 {
-            t.charge.set_room(
-                room.top.load(AtomicOrdering::Relaxed),
-                room.reserve.load(AtomicOrdering::Relaxed),
-            );
-        }
+        t.charge.set_room(room.top(), room.reserve());
         Ok(t)
     }
 
@@ -3445,7 +3456,7 @@ impl Options {
         }
     }
 
-    /// A fresh table's top read from the room, in the room's order; where
+    /// A table's top read from the room into its charge, in the room's order; where
     /// another thread is reading, the top last read, as out of reach: the
     /// reading in flight, and the one it makes for this ask, set the top of
     /// the table that is live then, and this one is read for again where
@@ -3455,7 +3466,7 @@ impl Options {
     pub(super) fn room_for(
         &self,
         pool: &TablePool,
-        t: &MemTable,
+        charge: &blocks::Charge,
         segs: &[std::sync::Arc<Seg>],
         landings: &AtomicU64,
         platform: Platform<'_>,
@@ -3472,10 +3483,10 @@ impl Options {
                 pieces_standing(segs),
                 platform,
             );
-            t.charge.set_room(top, reserve);
+            charge.set_room(top, reserve);
         });
         if !read {
-            t.charge.set_room(
+            charge.set_room(
                 room.top.load(AtomicOrdering::Relaxed),
                 room.reserve.load(AtomicOrdering::Relaxed),
             );

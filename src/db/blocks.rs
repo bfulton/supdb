@@ -554,6 +554,12 @@ impl Charge {
         self.top.load(Ordering::Relaxed)
     }
 
+    /// What the table's blocks may take before they come to its top.
+    pub(crate) fn left(&self) -> usize {
+        self.top()
+            .saturating_sub(self.bytes.load(Ordering::Relaxed))
+    }
+
     /// The table's top set to `top`, read from a room that left `reserve`
     /// out for a merge's cuts, and the table marked full an eighth of it on
     /// from here, four megabytes at least: the commit that finds the mark
@@ -689,6 +695,11 @@ impl Source {
     pub(crate) fn populated(mut self, on: bool) -> Source {
         self.populate = on;
         self
+    }
+
+    /// Whether the table charged for these blocks is at its top.
+    pub(crate) fn spent(&self) -> bool {
+        self.charge.as_ref().is_some_and(|c| c.spent())
     }
 
     /// Whether this source populates its zeroed mapped blocks.

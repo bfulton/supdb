@@ -780,7 +780,7 @@ pub(super) fn room_regrant(
 ) {
     let landings = &shared.seal_counts.publishes;
     let platform = Platform::Unread(&shared.table_pool.3);
-    opts.room_for(&shared.table_pool, live, segs, landings, platform);
+    opts.room_for(&shared.table_pool, &live.charge, segs, landings, platform);
 }
 
 /// How a table's blocks are made, mapped from the kernel and unmapped at
@@ -2352,8 +2352,11 @@ impl ByteArena {
     /// writer `stride` holds, a fresh stride of `SHARED_STRIDE` claimed from
     /// the arena's end where it has no room; `None`, with nothing claimed,
     /// where the arena's end is at `cap` or past it, or at the end of what
-    /// the arena addresses, which fills a table as its cap does. A stride never runs
-    /// across a block: one that would is left unused and the next claimed.
+    /// the arena addresses, which fills a table as its cap does; or where the
+    /// table's blocks are at the top its room gave it (`Charge::spent`) with
+    /// `SEAL_CAP_FLOOR` in it: the commit that seals it there may be waiting
+    /// for the table before it to land, and the other writers are not. A
+    /// stride never runs across a block: one that would is left unused and the next claimed.
     /// A range of over half a block takes block-aligned blocks of its own.
     /// A block the kernel or the allocator will not give is `None` too,
     /// the error handed to `refused` and the stride's bytes claimed and
@@ -2372,7 +2375,8 @@ impl ByteArena {
             stride.0 += n;
             return Some(off);
         }
-        if self.shared_tail.load(AtomicOrdering::Relaxed) >= cap {
+        let tail = self.shared_tail.load(AtomicOrdering::Relaxed);
+        if tail >= cap || (tail >= SEAL_CAP_FLOOR && self.src.spent()) {
             return None;
         }
         let block = self.block_len();
@@ -4880,7 +4884,11 @@ impl MemTable {
     /// entries its index takes at half load, made and populated for
     /// writing, so that the handles' first
     /// writes into the table find their pages and take no fault for them.
-    /// The bytes made. A range of over half a block is laid past the
+    /// Where the table's top has no room for all of it, blocks of the arena
+    /// alone, in half of what it has, and the rest made as it is claimed:
+    /// what is made here is resident whether or not it is written, and a
+    /// table made to its top would be over it at its first entry. The bytes
+    /// made. A range of over half a block is laid past the
     /// blocks made here (`ByteArena::made_ahead`), each of which is a
     /// block's bytes and no more. A block the kernel or the allocator will
     /// not give is the error, and the table is for its maker to drop.
@@ -4889,7 +4897,17 @@ impl MemTable {
             return Ok(0);
         };
         let block = self.vals.block_len();
-        let n = st.cap_bytes.div_ceil(block).min(ARENA_BLOCKS);
+        // SAFETY: the index is this table's own, and nobody else's yet.
+        let slots = unsafe { &*self.head.index.load(AtomicOrdering::Acquire) }
+            .slots
+            .len();
+        let slab = Slab::<MemEntry>::block_bytes();
+        let mut entries = slots / 2;
+        let mut n = st.cap_bytes.div_ceil(block).min(ARENA_BLOCKS);
+        let room = self.charge.left();
+        if n * block + entries.div_ceil(SLAB_BLOCK) * slab > room {
+            (n, entries) = (n.min(room / 2 / block), 0);
+        }
         self.vals.made_ahead.store(n, AtomicOrdering::Release);
         let mut bytes = 0;
         for b in 0..n {
@@ -4900,12 +4918,7 @@ impl MemTable {
             unsafe { blocks::populate_write(p, block) };
             bytes += block;
         }
-        // SAFETY: the index is this table's own, and nobody else's yet.
-        let slots = unsafe { &*self.head.index.load(AtomicOrdering::Acquire) }
-            .slots
-            .len();
-        let slab = Slab::<MemEntry>::block_bytes();
-        for id in (0..slots / 2).step_by(SLAB_BLOCK) {
+        for id in (0..entries).step_by(SLAB_BLOCK) {
             self.entries.room_shared(id)?;
             let p = self.entries.slot_shared(id);
             // SAFETY: the slab block entry `id` starts, zeroed and nobody
