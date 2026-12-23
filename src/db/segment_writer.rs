@@ -1682,7 +1682,6 @@ pub struct SegmentWriter {
     /// into `run` at `end`.
     pub(super) raw: Vec<u8>,
     pub(super) lens: Vec<u32>,
-    pub(super) last: usize,
     pub(super) parallel_index: bool,
     /// fdatasync every this many block bytes; zero for the end only.
     pub(super) sync_every: u64,
@@ -2013,7 +2012,6 @@ impl SegmentWriter {
             run: Vec::new(),
             raw: Vec::new(),
             lens: Vec::new(),
-            last: 0,
             parallel_index: opts.parallel_index,
             sync_every: 0,
             short: false,
@@ -2207,7 +2205,6 @@ impl SegmentWriter {
                 "segment writer: a streamed record needs the records-first layout",
             ));
         }
-        self.last = 0;
         self.payload += (key.len() + value_len as usize) as u64;
         self.last_value = (self.pos + tail_at as u64, value_len);
         self.pos += rec_len as u64;
@@ -2288,7 +2285,6 @@ impl SegmentWriter {
                 "segment writer: a batch's last record longer than the batch",
             ));
         }
-        self.last = 0;
         self.payload += payload;
         self.last_value = (
             self.pos + (rec_bytes - last_len) as u64 + last_tail_at as u64,
@@ -3033,7 +3029,6 @@ impl SegmentWriter {
         self.key_arena.extend_from_slice(key);
         self.open_key = Some((start, key.len()));
         self.run.clear();
-        self.last = 0;
         Ok(())
     }
 
@@ -3091,7 +3086,6 @@ impl SegmentWriter {
                 .end_cut(start, len, tombstone)
                 .map_err(crate::Error::from);
         }
-        self.last = last as usize;
         // A put is its key and value and a delete its key and sixteen, as
         // the memtable counts them, so a sealed memtable's payload and the
         // segment's agree.
@@ -3115,7 +3109,7 @@ impl SegmentWriter {
                 block: Ext::INLINE,
                 off: 0,
                 len: n as u32,
-                last: self.last as u32,
+                last,
                 count,
             }
         } else {
@@ -3131,7 +3125,7 @@ impl SegmentWriter {
                 block: self.blocks.len() as u32,
                 off,
                 len: n as u32,
-                last: self.last as u32,
+                last,
                 count,
             };
             if self.builder.len() >= self.block_size {
@@ -3299,7 +3293,6 @@ impl SegmentWriter {
         self.raw.clear();
         self.lens = lens;
         self.lens.clear();
-        self.last = 0;
         self.run.clear();
         match layout {
             Layout::RecordsFirst => {
@@ -3390,7 +3383,6 @@ impl SegmentWriter {
         let n = value.len();
         // What `end_with` derives for one value: a fixed run with no
         // prefix, the value itself, inline in the record.
-        self.last = 0;
         self.payload += (key.len() + n) as u64;
         let ext = Ext {
             block: Ext::INLINE,
