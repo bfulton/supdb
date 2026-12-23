@@ -1119,6 +1119,9 @@ fn every_step_but(
                 if fails.len() >= most {
                     break;
                 }
+            } else {
+                // What the cut left is kept to be read where it failed.
+                std::fs::remove_dir_all(&kept).unwrap();
             }
         }
         if fails.len() >= most {
