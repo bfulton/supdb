@@ -90,13 +90,16 @@ impl Page {
 /// The name the README gives the engine a comparator arm stands for, none
 /// for an arm that prices a setting of one and is in no count.
 fn engine_of(comparator: &str) -> Option<&'static str> {
-    if !cells::stands_for_engine(comparator) {
-        None
-    } else if comparator.starts_with("lmdb") {
+    made_by(comparator).filter(|_| cells::stands_for_engine(comparator))
+}
+
+/// The engine of a comparator arm, one that prices a setting of it too.
+fn made_by(comparator: &str) -> Option<&'static str> {
+    if comparator.starts_with("lmdb") {
         Some("LMDB")
     } else if comparator.starts_with("rocksdb") {
         Some("RocksDB")
-    } else if comparator == "faster" {
+    } else if comparator.starts_with("faster") {
         Some("FASTER")
     } else {
         None
@@ -294,7 +297,7 @@ fn at_median(cells: &[&Cell], verdict: Verdict) -> String {
     let by: Vec<f64> = cells
         .iter()
         .filter(|c| c.standing.verdict == verdict)
-        .map(|c| rounds_mean(c))
+        .filter_map(|c| ratio(c))
         .map(|f| f.max(1.0 / f))
         .collect();
     if by.is_empty() {
@@ -305,9 +308,20 @@ fn at_median(cells: &[&Cell], verdict: Verdict) -> String {
 }
 
 /// A cell's factor: the mean of its rounds' (`Standing::mean`), or the ratio
-/// of the medians where the arms have no rounds.
-fn rounds_mean(c: &Cell) -> f64 {
-    c.standing.mean.unwrap_or(c.standing.factor)
+/// of the medians where the arms have no rounds; none where the cell went to
+/// the arm that alone held the rate offered, whose reads were beside other
+/// writes than the other's.
+fn ratio(c: &Cell) -> Option<f64> {
+    (!c.standing.by_rate).then(|| c.standing.mean.unwrap_or(c.standing.factor))
+}
+
+/// Of `lost` cells, those lost for the rate offered and not held, in words;
+/// nothing where there are none.
+fn unheld(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        n => format!(", {n} with the rate offered not held"),
+    }
 }
 
 /// The table of the cells by comparator, by what a commit of both stores
@@ -371,6 +385,8 @@ struct Tally {
     mixed: usize,
     of: usize,
     far: f64,
+    /// Those lost that the competitor alone held the rate offered in.
+    unheld: usize,
 }
 
 impl Tally {
@@ -391,7 +407,8 @@ fn tallies(cells: &[Cell]) -> Result<BTreeMap<&'static str, BTreeMap<Kind, Tally
         n.mixed += usize::from(c.standing.verdict == Verdict::MixedLoss);
         let behind = matches!(c.standing.verdict, Verdict::Lost | Verdict::MixedLoss);
         if behind && cells::is_time(&c.quantity) {
-            n.far = n.far.max(1.0 / rounds_mean(c));
+            n.far = ratio(c).map_or(n.far, |f| n.far.max(1.0 / f));
+            n.unheld += usize::from(c.standing.by_rate);
         }
     }
     Ok(by)
@@ -416,6 +433,8 @@ fn loses(cells: &[Cell]) -> Result<String, String> {
         for ((place, what), n) in kinds.iter().filter(|(_, n)| n.named()) {
             let far = if n.far > FAR {
                 format!(" ({}x)", figure(n.far))
+            } else if n.unheld > 0 {
+                " (the rate offered not held)".into()
             } else {
                 String::new()
             };
@@ -513,7 +532,7 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
                             0 => String::new(),
                             m => format!(" and {m} mixed"),
                         };
-                        format!("{what} ({} of {}{mixed})", n.lost, n.of)
+                        format!("{what} ({} of {}{mixed}{})", n.lost, n.of, unheld(n.unheld))
                     })
                     .collect();
                 format!("{place}, {}", listed(&k))
@@ -529,15 +548,10 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
     Ok(s)
 }
 
-/// How many times ahead the competitor is, by Supdb's factor over it: two
-/// decimals under two, so that a little behind does not read as level.
+/// How many times ahead the competitor is, by Supdb's factor over it, with
+/// `near_one`'s decimals, so that a little behind does not read as level.
 fn behind(factor: f64) -> String {
-    let times = 1.0 / factor;
-    if times < 2.0 {
-        format!("{times:.2}x")
-    } else {
-        format!("{}x", figure(times))
-    }
+    format!("{}x", near_one(1.0 / factor))
 }
 
 /// Where YCSB is.
@@ -583,6 +597,9 @@ struct Behind {
     of: usize,
     far: f64,
     at: u64,
+    /// Those lost that the competitor alone held the rate offered in, which
+    /// are behind by no ratio.
+    unheld: usize,
 }
 
 impl Behind {
@@ -592,6 +609,7 @@ impl Behind {
         of: 0,
         far: f64::INFINITY,
         at: 0,
+        unheld: 0,
     };
 
     fn with(self, b: Behind) -> Behind {
@@ -602,6 +620,7 @@ impl Behind {
             of: self.of + b.of,
             far: far.far,
             at: far.at,
+            unheld: self.unheld + b.unheld,
         }
     }
 }
@@ -673,13 +692,14 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
             Verdict::MixedLoss => (0, 1),
             _ => (0, 0),
         };
-        let far = c.standing.mean.unwrap_or(c.standing.factor);
+        let behind = ratio(c).filter(|_| lost + mixed > 0);
         let one = Behind {
             lost,
             mixed,
             of: 1,
-            far: if lost + mixed > 0 { far } else { f64::INFINITY },
+            far: behind.unwrap_or(f64::INFINITY),
             at: c.size,
+            unheld: usize::from(lost > 0 && c.standing.by_rate),
         };
         let kind = kinds
             .entry((kind_of(&c.workload, &c.quantity)?, e))
@@ -692,7 +712,10 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
             .or_insert(Behind::NONE);
         *place = place.with(one);
     }
-    let far = |b: &Behind| format!("{} at {}", behind(b.far), keys(b.at));
+    let far = |b: &Behind| match b.far.is_finite() {
+        true => format!("{} at {}", behind(b.far), keys(b.at)),
+        false => "-".into(),
+    };
     let held: Vec<&str> = ENGINES
         .iter()
         .map(|(e, _)| *e)
@@ -759,7 +782,7 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
         |p: &BTreeMap<&str, Behind>| p.values().map(|b| b.far).fold(f64::INFINITY, f64::min);
     let mut places: Vec<_> = places
         .into_iter()
-        .filter(|(_, p)| least(p).is_finite())
+        .filter(|(_, p)| p.values().any(|b| b.lost + b.mixed > 0))
         .collect();
     places.sort_by(|a, b| least(&a.1).total_cmp(&least(&b.1)));
     for (place, p) in &places {
@@ -775,12 +798,16 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
                         0 => String::new(),
                         n => format!(" and {n} mixed"),
                     };
+                    let by = match b.far.is_finite() {
+                        true => format!(", by {}", behind(b.far)),
+                        false => String::new(),
+                    };
                     let _ = write!(
                         short,
-                        " {} of {}{mixed}, by {} |",
+                        " {} of {}{mixed}{}{by} |",
                         b.lost,
                         b.of,
-                        behind(b.far)
+                        unheld(b.unheld)
                     );
                 }
             }
@@ -798,9 +825,10 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
     for (((place, what), e), b) in &kinds {
         let _ = write!(
             whole,
-            "\n| {}, {what} | {e} | {} | {} | {} | {} |",
+            "\n| {}, {what} | {e} | {}{} | {} | {} | {} |",
             capital(place),
             b.lost,
+            unheld(b.unheld),
             b.mixed,
             b.of,
             far(b)
@@ -813,18 +841,17 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
 /// the quantity.
 type Line = (&'static str, &'static [&'static str], &'static str);
 
-/// The passes in which one thread reads while another updates: of a row that
-/// offers the updates at a rate, the passes at a rate alone have cells of the
-/// reads, and none has one of the updates (`cells::diagnostic`).
-const BESIDE: &[&str] = &[
-    "beside",
-    crate::run::BESIDE_WORKLOAD,
-    "beside-10k",
-    "beside-30k",
-    "beside-100k",
-];
+/// The passes in which one thread reads while another updates as fast as its
+/// engine lets it.
+const BESIDE: &[&str] = &["beside", crate::run::BESIDE_WORKLOAD];
 
-const LINES: [Line; 10] = [
+/// Those in which the other's updates are offered at a rate, alike for every
+/// engine (`run::BESIDE_RATES`): another question, so a line of its own. A row
+/// that holds these has no cell of the reads in the others
+/// (`cells::diagnostic`).
+const PACED: &[&str] = &["beside-10k", "beside-30k", "beside-100k"];
+
+const LINES: [Line; 11] = [
     ("Point reads", &["read"], "reads_per_s"),
     ("Scans", &["scan"], "entries_per_s"),
     ("Ordered load", &["load"], "ops_per_s"),
@@ -834,6 +861,7 @@ const LINES: [Line; 10] = [
     ("Mix E, scans", &["mix100s-E"], "ops_per_s"),
     ("Reads beside a writer", BESIDE, "reads_per_s"),
     ("Updates beside a reader", BESIDE, "updates_per_s"),
+    ("Reads beside updates at a rate", PACED, "reads_per_s"),
     (
         "Open after a crash",
         &["recover", "recover-shuffled"],
@@ -942,10 +970,10 @@ fn times(x: f64) -> String {
     }
 }
 
-/// A factor of the engine over itself, most of which are near one: 0.041,
-/// 0.98, 1.11, 15.
+/// A factor most of whose kind are near one, and so with two decimals up to
+/// ten, the two ends of a range alike: 0.041, 0.98, 1.11, 2.30, 15.
 fn near_one(x: f64) -> String {
-    if (0.0995..1.995).contains(&x) {
+    if (0.0995..9.995).contains(&x) {
         format!("{x:.2}")
     } else {
         times(x)
@@ -962,6 +990,63 @@ fn factor(cells: &[(&Row, Cell)], line: &Line, at: Place, arms: &[&str]) -> Opti
         .filter_map(|(_, c)| c.standing.mean)
         .collect();
     Factor::of(&by)
+}
+
+/// A line's figure at a place, as `said` writes it, or the word for having
+/// none where the arms ran and no cell of theirs has a ratio, as where one of
+/// two did not hold the rate offered; none where no arm ran.
+fn figured(
+    rows: &[Row],
+    cells: &[(&Row, Cell)],
+    line: &Line,
+    at: Place,
+    arms: &[&str],
+    said: fn(f64) -> String,
+) -> Option<String> {
+    if let Some(f) = factor(cells, line, at, arms) {
+        return Some(f.words(said));
+    }
+    let ran = |r: &Row| {
+        let paced = cells::is_paced(r);
+        r.measurements.iter().any(|m| {
+            m.size.is_some_and(|z| place(r, z) == at)
+                && arms.contains(&&*m.arm)
+                && line.1.contains(&&*m.workload)
+                && cells::base(&m.quantity) == line.2
+                && !cells::diagnostic(paced, &m.workload, &m.quantity)
+        })
+    };
+    rows.iter().any(ran).then(|| "no ratio".into())
+}
+
+/// What the tables of factors leave out for a rate offered that one arm alone
+/// held, over the lines and arms they are of, in a sentence; nothing where
+/// they leave out none.
+fn left_by_rate<'a>(
+    cells: impl Iterator<Item = &'a (&'a Row, Cell)>,
+    lines: &[Line],
+    other: &str,
+) -> String {
+    let (mut own, mut theirs) = (0, 0);
+    for (_, c) in cells.filter(|(_, c)| c.standing.by_rate) {
+        let of = |l: &Line| l.1.contains(&&*c.workload) && cells::base(&c.quantity) == l.2;
+        if lines.iter().any(of) {
+            match c.standing.verdict {
+                Verdict::Won => own += 1,
+                _ => theirs += 1,
+            }
+        }
+    }
+    if own + theirs == 0 {
+        return String::new();
+    }
+    format!(
+        " Reads beside updates at a rate that one of the two alone held are in no mean here: {} \
+         in all, the rate held by Supdb in {} and by {other} in {}.",
+        count(own + theirs),
+        count(own),
+        count(theirs)
+    )
 }
 
 /// Every named row's cells, each beside its row, the arms whose commits are
@@ -987,7 +1072,11 @@ fn factors(rows: &[Row]) -> Result<String, String> {
         };
         let columns: Vec<_> = COLUMNS
             .iter()
-            .filter(|(_, arms)| LINES.iter().any(|l| factor(&cells, l, at, arms).is_some()))
+            .filter(|(_, arms)| {
+                LINES
+                    .iter()
+                    .any(|l| figured(rows, &cells, l, at, arms, times).is_some())
+            })
             .collect();
         let names: Vec<&str> = columns.iter().map(|c| c.0).collect();
         let _ = write!(
@@ -999,7 +1088,7 @@ fn factors(rows: &[Row]) -> Result<String, String> {
         for line in &LINES {
             let of: Vec<_> = columns
                 .iter()
-                .map(|(e, arms)| (*e, factor(&cells, line, at, arms)))
+                .map(|(e, arms)| (*e, figured(rows, &cells, line, at, arms, times)))
                 .collect();
             if of.iter().all(|(_, f)| f.is_none()) {
                 continue;
@@ -1007,7 +1096,7 @@ fn factors(rows: &[Row]) -> Result<String, String> {
             let _ = write!(s, "\n| {} |", line.0);
             for (e, f) in of {
                 let words = match f {
-                    Some(f) => f.words(times),
+                    Some(f) => f,
                     // FASTER has no ordered scan.
                     None if e == "FASTER" && line.0.contains("cans") => "no scans".into(),
                     None => "not run".into(),
@@ -1018,8 +1107,8 @@ fn factors(rows: &[Row]) -> Result<String, String> {
     }
     let _ = write!(
         s,
-        "\n\nEach is the geometric mean over sizes{} and threads, with the range after it, an open \
-         being its time turned over. Commits are synced, but beside FASTER, where nothing \
+        "\n\nEach is the geometric mean over sizes{} and threads, with the range after it, an open's \
+         rate being one over its time.{} Commits are synced, but beside FASTER, where nothing \
          is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB]({YCSB}) does and commit {} at a time, where YCSB commits \
          each.",
         if rows.iter().any(|r| r.machine.mem_limit_bytes.is_some()) {
@@ -1027,6 +1116,14 @@ fn factors(rows: &[Row]) -> Result<String, String> {
         } else {
             ""
         },
+        left_by_rate(
+            cells
+                .iter()
+                .filter(|(r, c)| place(r, c.size) != Place::Small)
+                .filter(|(_, c)| COLUMNS.iter().any(|(_, a)| a.contains(&&*c.comparator))),
+            &LINES,
+            "the competitor"
+        ),
         of_a_commit(agreed(rows, "what a commit holds", |r| r.commits.mix)?, "update")
     );
     if let Some(words) = place_words(rows, Place::Small) {
@@ -1090,7 +1187,8 @@ fn medians<'a>(
 
 /// What a crash's recovery costs on the largest store the rows reopen: the
 /// open with the page cache dropped, the durable default against each
-/// engine by its fastest durable configuration in the same row, and where
+/// engine by its fastest durable configuration in the same row, one that is
+/// in no count too, and where
 /// several rows reopen it, of the one the default is slowest in: a loss is
 /// told against what is to be beaten.
 fn reopen(rows: &[Row]) -> Result<String, String> {
@@ -1116,9 +1214,7 @@ fn reopen(rows: &[Row]) -> Result<String, String> {
     let theirs: Vec<String> = ENGINES
         .iter()
         .filter_map(|(e, _)| {
-            let v = fastest(row, &|a| {
-                cells::COMPARATORS.contains(&a) && engine_of(a) == Some(e)
-            })?;
+            let v = fastest(row, &|a| made_by(a) == Some(e))?;
             Some(format!("{} ms for {e}", figure(v)))
         })
         .collect();
@@ -1466,7 +1562,8 @@ fn pass_of(r: &Row, c: &Cell) -> Option<f64> {
 
 /// How long a pass lasts, over every rate and latency counted whose pass's
 /// time is recorded: the rule, what it does not hold of the cells counted
-/// (`run::min_pass_governs`), the median and the longest.
+/// (`run::min_pass_governs`, and the passes at a rate offered, which last as
+/// long as their updates are offered for), the median and the longest.
 fn passes(rows: &[Row]) -> Result<String, String> {
     const EVENTS: [&str; 4] = [
         "open_ms",
@@ -1488,7 +1585,9 @@ fn passes(rows: &[Row]) -> Result<String, String> {
             }
             let of = crate::run::secs_cell(&c.workload, &c.quantity);
             let phase = of.map_or(c.workload.clone(), |p| p.0);
-            if !crate::run::min_pass_governs(&phase) {
+            if crate::run::is_beside_paced(&phase) {
+                counts.insert("a pass at a rate offered");
+            } else if !crate::run::min_pass_governs(&phase) {
                 counts.insert(if phase == crate::run::LAG_BURST {
                     "a burst of updates"
                 } else {
@@ -1622,12 +1721,16 @@ fn chance(rows: &[Row]) -> Result<String, String> {
 }
 
 /// One arm's rates over another's a round at a time: the geometric mean over
-/// every rate both hold in as many samples as the row's rounds.
+/// every rate both hold in as many samples as the row's rounds, but those
+/// that are no cell (`cells::diagnostic`): a rate offered is alike by its
+/// offer.
 fn rounds_beside(r: &Row, a: &str, b: &str) -> Vec<f64> {
     let reps = rounds(r);
+    let paced = cells::is_paced(r);
     let rates = |arm: &str| -> BTreeMap<_, &[f64]> {
         r.measurements
             .iter()
+            .filter(|m| !cells::diagnostic(paced, &m.workload, &m.quantity))
             .filter(|m| m.arm == arm && cells::base(&m.quantity).ends_with("_per_s"))
             .filter(|m| m.samples.len() == reps && m.samples.iter().all(|v| *v > 0.0))
             .map(|m| ((&m.workload, &m.quantity, m.size), &m.samples[..]))
@@ -1832,7 +1935,9 @@ fn shapes(rows: &[Row], ids: &[Row], numbered: &[Row]) -> Result<(Option<String>
         let mut at = BTreeMap::new();
         for r in rows {
             for c in cells::of_row(&r.class(), r, &[]).0 {
-                if c.standing.verdict == Verdict::Unpaired {
+                // An arm that prices a setting is in no share, and so in no
+                // count of the cells the shares are over.
+                if c.standing.verdict == Verdict::Unpaired || engine_of(&c.comparator).is_none() {
                     continue;
                 }
                 let of = (r.sha.clone(), r.machine.mem_limit_bytes);
@@ -2288,7 +2393,7 @@ const CHOICES: [(&str, &str, &[Line]); 2] = [
         "The second layout",
         "supdb-nozpages",
         &[
-            LINES[0], LINES[1], MIXES, LINES[7], LINES[8], LINES[2], LINES[3],
+            LINES[0], LINES[1], MIXES, LINES[7], LINES[8], LINES[9], LINES[2], LINES[3],
         ],
     ),
     (
@@ -2304,6 +2409,7 @@ const CHOICES: [(&str, &str, &[Line]); 2] = [
             MIXES,
             LINES[7],
             LINES[8],
+            LINES[9],
         ],
     ),
 ];
@@ -2324,16 +2430,26 @@ fn selection(rows: &[Row]) -> Result<String, String> {
         names.join(" | "),
         "---|".repeat(names.len())
     );
+    let mut left = String::new();
     for (what, arm, lines) in CHOICES {
         let cells = beside_twin(rows, arm);
         if cells.is_empty() {
             return Err(format!("the rows hold no {arm}"));
         }
+        left.push_str(&left_by_rate(
+            cells.iter(),
+            lines,
+            if arm == "supdb-nozpages" {
+                "the arm without the second layout"
+            } else {
+                "the arm without the cache"
+            },
+        ));
         let mut what = what;
         for line in lines {
             let of: Vec<_> = places
                 .iter()
-                .map(|(at, _)| factor(&cells, line, *at, &[arm]))
+                .map(|(at, _)| figured(rows, &cells, line, *at, &[arm], near_one))
                 .collect();
             if of.iter().all(Option::is_none) {
                 continue;
@@ -2341,11 +2457,7 @@ fn selection(rows: &[Row]) -> Result<String, String> {
             let _ = write!(s, "\n| {what} | {} |", line.0);
             what = "";
             for f in of {
-                let _ = write!(
-                    s,
-                    " {} |",
-                    f.map_or("not run".into(), |f| f.words(near_one))
-                );
+                let _ = write!(s, " {} |", f.unwrap_or("not run".into()));
             }
         }
     }
@@ -2366,6 +2478,7 @@ fn selection(rows: &[Row]) -> Result<String, String> {
         r.median,
         r.p90
     );
+    s.push_str(&left);
     Ok(s)
 }
 
@@ -2684,6 +2797,14 @@ fn platform(r: &Row) -> &'static str {
     }
 }
 
+/// The cells two rows share, against the arms that stand for their engines:
+/// those the shares are over (`Band::points`).
+fn standing_beside(a: &Row, b: &Row) -> Vec<Pair> {
+    let mut pairs = band::beside(a, b);
+    pairs.retain(|p| engine_of(&p.here.comparator).is_some());
+    pairs
+}
+
 impl Band {
     fn of(rows: &[Row]) -> Result<Band, String> {
         let mut commits: BTreeMap<&str, Vec<&Row>> = BTreeMap::new();
@@ -2707,7 +2828,7 @@ impl Band {
                     };
                     pairs.push((
                         format!("{} and {}", on[0], on[1]),
-                        band::beside(a, b),
+                        standing_beside(a, b),
                         [regret(a)?, regret(b)?],
                     ));
                 }
@@ -3669,7 +3790,7 @@ mod tests {
     }
 
     /// A factor is over the cells of its line, its place and its column
-    /// alone, by the rounds' mean; an open is its time turned over; and a
+    /// alone, by the rounds' mean; an open's is one over its time; and a
     /// small store under a limit is said where it falls behind.
     #[test]
     fn a_rate_over_a_competitors_is_of_its_line_and_its_place() {
@@ -3969,10 +4090,121 @@ mod tests {
             ", but for a burst of updates and a cold read, which end at their count, and an \
                     open and the first read after it, which are one event. Of the 5 ";
         assert!(said.contains(both), "{said}");
+        // A pass at a rate offered lasts as long as its updates do.
+        let mut paced = r.clone();
+        let mut ms = Vec::new();
+        for arm in ["supdb", "lmdb"] {
+            ms.push((arm, Durable, "beside-10k", "reads_per_s", 10_000, 1.0));
+            ms.push((arm, Durable, "beside-10k", "updates_per_s", 10_000, 1e4));
+        }
+        paced.measurements.extend(row(&ms).measurements);
+        let said = passes(&[paced]).unwrap();
+        let at = ", but for a pass at a rate offered, which ends at its count";
+        assert!(said.contains(at), "{said}");
         let mut none = r;
         none.measurements
             .retain(|m| !m.quantity.starts_with("secs"));
         assert!(passes(&[none]).unwrap_err().contains("how long a pass"));
+    }
+
+    /// A cell that went to the arm that alone held the rate offered is counted
+    /// where every cell is, and is behind or ahead by no ratio anywhere; and
+    /// the reads beside a rate are never in the line of those beside a writer
+    /// that keeps to none.
+    #[test]
+    fn a_cell_of_a_rate_one_arm_held_is_counted_and_has_no_ratio() {
+        let made = |arm, w, v| (arm, Durable, w, "updates_per_s", 10_000, v);
+        let reads = |arm, w, v| (arm, Durable, w, "reads_per_s", 10_000, v);
+        let ms = [
+            // LMDB alone held the hundred thousand, both the ten.
+            made("supdb", "beside-100k", 4_000.0),
+            reads("supdb", "beside-100k", 50.0),
+            made("lmdb", "beside-100k", 100_000.0),
+            reads("lmdb", "beside-100k", 1.0),
+            made("supdb", "beside-10k", 10_000.0),
+            reads("supdb", "beside-10k", 3.0),
+            made("lmdb", "beside-10k", 10_000.0),
+            reads("lmdb", "beside-10k", 1.0),
+            // Neither RocksDB nor the arm without the layout held a rate, and
+            // the arm without the cache held one alone.
+            made("rocksdb-tuned", "beside-100k", 1.0),
+            reads("rocksdb-tuned", "beside-100k", 1.0),
+            ("supdb", Durable, "read", "reads_per_s", 10_000, 2.0),
+            (
+                "supdb-nozpages",
+                Durable,
+                "read",
+                "reads_per_s",
+                10_000,
+                2.0,
+            ),
+            made("supdb-nozpages", "beside-100k", 1.0),
+            reads("supdb-nozpages", "beside-100k", 1.0),
+            made("supdb-nocache", "beside-100k", 100_000.0),
+            reads("supdb-nocache", "beside-100k", 1.0),
+            // As fast as each could write, which these rows read no rate of.
+            reads("supdb", "beside-rewrite", 700.0),
+            reads("lmdb", "beside-rewrite", 1.0),
+        ];
+        let mut r = row(&ms);
+        r.machine.mem_limit_bytes = Some(2_000_000);
+        let rows = [r.clone()];
+        let said = factors(&rows).unwrap();
+        for want in [
+            "| Reads beside updates at a rate | 3.0x (3.0 to 3.0) | no ratio |",
+            "over its time. Reads beside updates at a rate that one of the two alone held are in no \
+             mean here: 1 in all, the rate held by Supdb in 0 and by the competitor in 1. Commits",
+        ] {
+            assert!(said.contains(want), "{want}\nis not in\n{said}");
+        }
+        assert!(!said.contains("Reads beside a writer"), "{said}");
+        let said = selection(&rows).unwrap();
+        let want = "| Reads beside updates at a rate | no ratio |";
+        assert_eq!(said.matches(want).count(), 2, "{said}");
+        assert!(
+            said.contains(" by Supdb in 0 and by the arm without the cache in 1."),
+            "{said}"
+        );
+        // The reads are fifty times LMDB's, and the updates a twenty-fifth.
+        let cells = cells_of(&rows);
+        let of = kind_of("beside-100k", "reads_per_s").unwrap();
+        let n = tallies(&cells).unwrap()["LMDB"][&of];
+        assert_eq!((n.lost, n.unheld, n.of, n.far), (1, 1, 2, 0.0));
+        let lost: Vec<&Cell> = cells
+            .iter()
+            .filter(|c| c.standing.verdict == Verdict::Lost)
+            .collect();
+        assert_eq!(at_median(&lost, Verdict::Lost), "-");
+        let (short, whole) = limited(&rows).unwrap();
+        for (want, text) in [
+            (" 1 of 2, 1 with the rate offered not held |", &short),
+            (
+                " read rate | LMDB | 1, 1 with the rate offered not held | 0 | 2 | - |",
+                &whole,
+            ),
+        ] {
+            assert!(text.contains(want), "{want}\nis not in\n{text}");
+        }
+        // Alone, it is a kind lost, and says why.
+        let mut alone = r;
+        alone.measurements.retain(|m| m.workload == "beside-100k");
+        let cells = cells_of(&[alone]);
+        let said = loses(&cells).unwrap();
+        assert!(
+            said.contains("read rate (the rate offered not held)"),
+            "{said}"
+        );
+        let said = losses(&cells).unwrap();
+        let want = "read rate (1 of 1, 1 with the rate offered not held)";
+        assert!(said.contains(want), "{said}");
+    }
+
+    /// Two decimals up to ten, so that one range has one number of them.
+    #[test]
+    fn a_range_near_one_has_one_number_of_decimals() {
+        let f = Factor::of(&[1.9, 2.3]).unwrap();
+        assert_eq!(f.words(near_one), "2.09x (1.90 to 2.30)");
+        assert_eq!((behind(0.5), behind(0.08)), ("2.00x".into(), "12x".into()));
     }
 
     /// Two arms that do the same work are counted in memory alone, and set
@@ -4021,6 +4253,38 @@ mod tests {
         );
         assert!(said.contains(" at 1.00x to 2.00x of the second."), "{said}");
         assert!(chance(&[bounded]).is_err());
+    }
+
+    /// The rounds of two equal arms are read by the rates that are cells: the
+    /// updates offered at a rate are alike because they were offered so.
+    #[test]
+    fn a_rate_offered_is_no_rate_of_a_round() {
+        let mut ms = Vec::new();
+        for (arm, v) in [("supdb", 2.0), ("supdb-nozpages", 1.0)] {
+            ms.push((arm, Durable, "beside-10k", "reads_per_s", 10_000, v));
+            ms.push((arm, Durable, "beside-10k", "updates_per_s", 10_000, 1e4));
+            ms.push((arm, Durable, "beside-rewrite", "reads_per_s", 10_000, 1.0));
+        }
+        let by = rounds_beside(&row(&ms), "supdb", "supdb-nozpages");
+        assert_eq!(by.len(), 3);
+        assert!(by.iter().all(|f| (f - 2.0).abs() < 1e-9), "{by:?}");
+    }
+
+    /// What two rows share is counted over the arms the shares are of: one
+    /// that prices a setting of its engine is in neither.
+    #[test]
+    fn cells_against_a_priced_setting_are_in_no_total() {
+        let ms: Vec<_> = ["supdb", "lmdb", "rocksdb-tuned-smallbuffers"]
+            .into_iter()
+            .map(|arm| (arm, Durable, "read", "reads_per_s", 10_000, 1.0))
+            .collect();
+        let (numbered, mut ids) = (row(&ms), row(&ms));
+        assert_eq!(band::beside(&numbered, &numbered).len(), 2, "the premise");
+        assert_eq!(standing_beside(&numbered, &numbered).len(), 1);
+        ids.keys = KeyShape::Ids;
+        let of = std::slice::from_ref::<Row>;
+        let (_, whole) = shapes(of(&numbered), of(&ids), of(&numbered)).unwrap();
+        assert!(whole.contains("counted over the 1 cells"), "{whole}");
     }
 
     /// The cells are parted by which Supdb they are of, and an arm with no
@@ -4142,7 +4406,7 @@ mod tests {
         let (_, whole) = said(&hashed, &dense).unwrap();
         let worth = "\n\n| Keys | Point reads | Scans |\n|---|---|---|\n\
                      | Numbered | 12x (12 to 12) | 11x (11 to 11) |\n\
-                     | Random ids | 5.0x (5.0 to 5.0) | 8.0x (8.0 to 8.0) |";
+                     | Random ids | 5.00x (5.00 to 5.00) | 8.00x (8.00 to 8.00) |";
         assert!(whole.contains(worth), "{whole}");
         let (_, same) = shapes(of(&numbered), of(&ids), of(&numbered)).unwrap();
         assert!(same.contains(" the same commits. Supdb wins:"), "{same}");
@@ -4450,12 +4714,13 @@ mod tests {
         }
         let r = [row(&ms)];
         let said = [factors(&r).unwrap(), selection(&r).unwrap()];
-        assert!(said[0].contains("\n| Reads beside a writer | 3.0x (3.0 to 3.0) |"));
-        assert!(
-            said[1].contains("| The second layout | Reads beside a writer | 2.0x (2.0 to 2.0) |")
-        );
+        assert!(said[0].contains("\n| Reads beside updates at a rate | 3.0x (3.0 to 3.0) |"));
+        assert!(said[1].contains(
+            "| The second layout | Reads beside updates at a rate | 2.00x (2.00 to 2.00) |"
+        ));
         for s in said {
             assert!(!s.contains("Updates beside a reader"), "{s}");
+            assert!(!s.contains("Reads beside a writer"), "{s}");
         }
         // And of a pass by the name it has had since, where none is offered.
         let old = [row(&ms
@@ -4617,7 +4882,7 @@ mod tests {
             "| Taken away | Rate | In memory, 10K keys | 10M keys, 1.08 of the memory limit |\n\
              |---|---|---|---|\n\
              | The second layout | Point reads | 0.50x (0.50 to 0.50) | 15x (15 to 15) |\n",
-            "\n| The cache of merged scans | Scans after a burst of updates | 3.0x (3.0 to 3.0) | \
+            "\n| The cache of merged scans | Scans after a burst of updates | 3.00x (3.00 to 3.00) | \
              not run |\n",
             "\n|  | Reads beside a writer | 0.040x (0.040 to 0.040) | not run |\n",
             // Over 1/15, 1/3, 2 and 25.
@@ -4631,7 +4896,7 @@ mod tests {
         // A choice is read where it costs as well as where it pays, so each is
         // told by the mixes and by both threads of a reader beside a writer.
         for (what, _, lines) in CHOICES {
-            for want in ["Mixes A to F", LINES[7].0, LINES[8].0] {
+            for want in ["Mixes A to F", LINES[7].0, LINES[8].0, LINES[9].0] {
                 assert!(lines.iter().any(|l| l.0 == want), "{what}: {want}");
             }
         }
@@ -4714,7 +4979,7 @@ mod tests {
              Supdb's or Supdb's latency over its:\n\n\
              | Under a memory limit | RocksDB | LMDB |\n|---|---|---|\n\
              | In reads beside updates offered at a fixed rate | none of 1 | 1 of 2, by 50x |\n\
-             | In the mixes | not run | 1 of 1, by 2.0x |\n\
+             | In the mixes | not run | 1 of 1, by 2.00x |\n\
              | In YCSB's workloads | not run | 0 of 1 and 1 mixed, by 1.12x |"
         );
         assert_eq!(
@@ -4722,7 +4987,7 @@ mod tests {
             "| Under a memory limit | To | Lost | Mixed loss | Of | Behind by at most |\n\
              |---|---|---|---|---|---|\n\
              | In reads beside updates offered at a fixed rate, read rate | LMDB | 1 | 0 | 1 | 50x at 3M |\n\
-             | In mix A, rate | LMDB | 1 | 0 | 1 | 2.0x at 10M |\n\
+             | In mix A, rate | LMDB | 1 | 0 | 1 | 2.00x at 10M |\n\
              | In YCSB B, rate | LMDB | 0 | 1 | 1 | 1.12x at 10M |"
         );
     }
@@ -4888,6 +5153,12 @@ mod tests {
             "The largest store reopened after a crash holds 3M keys. With a cold cache Supdb \
              opened it in 248 ms on the machine it was measured on, against 5.0 ms for RocksDB and 1.2 ms for LMDB."
         );
+        // One that prices a setting, and is in no count, is a configuration.
+        let mut small = r.clone();
+        small.measurements.extend(
+            row(&[("rocksdb-tuned-smallbuffers", Durable, w, q, 3_000_000, 2.5)]).measurements,
+        );
+        assert!(reopen(&[small]).unwrap().contains(" 2.5 ms for RocksDB"));
         // Another machine's row of that store, faster in the default and
         // slower in the others, gives none of its own to the sentence.
         let other = row(&[
