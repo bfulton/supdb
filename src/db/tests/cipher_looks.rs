@@ -152,7 +152,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         forms_moved: std::sync::atomic::AtomicBool::new(false),
         snap: AtomicPtr::new(std::ptr::null_mut()),
         reader_scans: AtomicU64::new(0),
-        forms_at: AtomicUsize::new(usize::MAX),
+        forms_at: AtomicUsize::new(FORMS_AT_NONE),
         forms_complete: std::sync::atomic::AtomicBool::new(false),
         scans: AtomicU64::new(0),
         forms_bytes: AtomicUsize::new(0),
