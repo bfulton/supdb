@@ -378,6 +378,17 @@ def parse_seg_name(name):
     return f[0], int(f[1]), int(f[2])
 
 
+def name_fits(name, keys):
+    """Section 3.5 step 7: whether the keys lie in the range the name gives."""
+    f = name[:-4].split("-")
+    if f[0] == "seg" or not keys:
+        return True
+    lo, hi = bytes.fromhex(f[3]), bytes.fromhex(f[4])
+    if hi and keys[-1] >= hi:
+        return False
+    return keys[0] >= lo or f[0] == "pcs" and (not hi or keys[-1] >= lo)
+
+
 # ---------------------------------------------------------------- section 3
 
 
@@ -1380,6 +1391,7 @@ class Store:
             seg = Segment(self.file_of(s, nm), nm)
             self.segs.append((nm, seg))
         # Section 3.2: MANIFEST_CLEAN says no named partition (par-) holds a
+            need(name_fits(nm, seg.keys), "%s holds keys outside the range its name gives" % nm)
         # record with no value. Pieces (pcs-) may; the fixtures' do.
         if s["checks"] & 1:
             for nm, seg in self.segs:

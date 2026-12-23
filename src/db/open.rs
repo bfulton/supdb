@@ -191,6 +191,17 @@ impl Db {
         hi.is_empty() || unhex(hi).is_none_or(|h| key < h.as_slice())
     }
 
+    /// Whether a segment whose first and last keys are these may be the one
+    /// `name` names: neither past a fence of the name, but that a piece may
+    /// begin below its low one, and one over the last range, a run's, may lie
+    /// below it whole (`Seg::below_fence`).
+    pub(super) fn name_fits(name: &str, first: &[u8], last: &[u8]) -> bool {
+        Db::name_takes(name, first)
+            && Db::name_takes(name, last)
+            && (name.ends_with("-.sup")
+                || Db::name_low(name).is_none_or(|lo| last >= lo.as_slice()))
+    }
+
     /// The low fence a partition's or a piece's name gives.
     pub(super) fn name_low(name: &str) -> Option<Vec<u8>> {
         let rest = name
