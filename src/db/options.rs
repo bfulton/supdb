@@ -2273,13 +2273,15 @@ pub struct Options {
     /// at the full rewrite of ten million keys under 1.25 GiB, seventeen a
     /// range, a page of each in every block's build, with one merge in
     /// flight and nothing to start the next. A write-only stretch keeps
-    /// its seals' plans: chained through a burst as well, the merges ran
+    /// its seals' plans until a range holds twice the trigger's pieces or is
+    /// due by its deletes (`Reader::range_behind`): chained through a burst as well, the merges ran
     /// beside the burst's writes and the burst paid a seventh. The chain
     /// plans at the base trigger (`l0_trigger`) and not the one reads
     /// lower, which paces the seals' plans and gave a chain no pace: it
     /// rewrote partitions to fold a piece or two each while the
     /// ten-percent pass read, a quarter slower for it. Off, a test's: a
-    /// landing plans nothing.
+    /// landing plans nothing, and neither an open nor a settle merges what
+    /// is due by its deletes.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_chains: bool,

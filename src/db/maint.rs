@@ -29,9 +29,10 @@ impl Maint {
     pub(super) fn run(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) -> bool {
         self.wake = Some(std::thread::current());
         let _ = self.shared.maint_thread.set(std::thread::current());
-        // A store opened with pieces and no partition is shaped now.
+        // A store opened with pieces and no partition is shaped now, and
+        // what is due by its deletes once it has been open for a while.
         self.shape_if_read(true);
-        self.plan_at_open();
+        self.open_plan = Some(std::time::Instant::now() + OPEN_PLAN_AFTER);
         loop {
             self.shared
                 .maint_cpu_ns
@@ -452,6 +453,12 @@ impl Maint {
             IdleCounts::add(&self.shared.idle.held);
             seal_hold_wait(&self.shared, SEAL_HOLD_IDLE);
         }
+        if self.open_plan.is_some_and(|t| now >= t)
+            && !self.shared.maint_stop.load(AtomicOrdering::Acquire)
+        {
+            self.open_plan = None;
+            self.plan_at_open();
+        }
         if !self.idle_now() {
             self.quiet_looks = 0;
             return;
@@ -561,7 +568,8 @@ impl Maint {
             && self.z_sampling.is_none()
             && self.z_rewarm.is_none()
             && self.spares.is_empty()
-            && self.retiring_tmps.is_empty())
+            && self.retiring_tmps.is_empty()
+            && self.open_plan.is_none())
         {
             return false;
         }
@@ -1023,10 +1031,10 @@ impl Maint {
         for m in std::mem::take(&mut self.compacting) {
             match m.handle.join() {
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => drop(self.merge_failed(m.inputs, &m.taken, e)),
+                Ok(Err(e)) => drop(self.merge_failed(m.inputs, &m.taken, m.join, e)),
                 Err(_) => {
                     let e = std::io::Error::other("compaction thread panicked");
-                    drop(self.merge_failed(m.inputs, &m.taken, e));
+                    drop(self.merge_failed(m.inputs, &m.taken, m.join, e));
                 }
             }
         }
@@ -1279,6 +1287,7 @@ impl Maint {
             waited_for: false,
             replan_owed: false,
             short_last: None,
+            open_plan: None,
             quiet_looks: 0,
             floor_look: false,
             z_last_collect: None,
@@ -2301,7 +2310,8 @@ impl Maint {
         }
     }
 
-    /// The merges in flight joined, and then every range due by its deletes
+    /// The merges in flight joined, those that failed and may be made yet
+    /// made again (`settle_failed`), and then every range due by its deletes
     /// merged (`dead_due`): a settle that joined alone ended the chain the
     /// landings keep (`collect`), and the ranges behind the one in flight
     /// kept their dead values until the next seal, which a store that
@@ -2309,10 +2319,76 @@ impl Maint {
     /// as it was. `Options::merge_chains` off leaves what it left.
     pub(super) fn settle_merges(&mut self) -> Result<()> {
         self.join_compact()?;
+        if !self.failing.is_empty() && self.opts.compact() {
+            self.settle_failed()?;
+        }
         if !(self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX)) {
             return Ok(());
         }
         self.settle_dead()
+    }
+
+    /// Every merge and promotion that failed for what may pass, made again
+    /// at once and waited for, a join of small partitions excepted, which is
+    /// nobody's to ask for. What stands in the way of one is the answer: it
+    /// was put off, and a settle's `Ok` says that nothing is.
+    #[cold]
+    #[inline(never)]
+    fn settle_failed(&mut self) -> Result<()> {
+        self.retry_failing();
+        self.merge_unstarted = None;
+        let sets: Vec<Vec<String>> = self
+            .failing
+            .iter()
+            .filter(|f| !f.join)
+            .map(|f| f.inputs.clone())
+            .collect();
+        for set in sets {
+            // One an input of which is gone was made meanwhile, or is
+            // another merge now.
+            if !self.all_live(&set) {
+                continue;
+            }
+            self.make_again(&set)?;
+            if self.all_live(&set) {
+                let why = self.merge_unstarted.take();
+                return Err(why
+                    .or_else(|| self.promotion_due.take())
+                    .unwrap_or_else(|| {
+                        err("a merge that was put off holds a segment no merge may take")
+                    }));
+            }
+        }
+        Ok(())
+    }
+
+    fn all_live(&self, names: &[String]) -> bool {
+        let segs = self.segs();
+        names.iter().all(|n| segs.iter().any(|s| s.name == *n))
+    }
+
+    /// The ranges of `set`'s segments promoted or merged, whatever they
+    /// hold, and the merge landed.
+    fn make_again(&mut self, set: &[String]) -> Result<()> {
+        let of = |s: &&std::sync::Arc<Seg>| set.contains(&s.name);
+        let fences = (self.segs().iter().filter(of))
+            .map(|s| (s.lo.clone(), s.hi.clone()))
+            .collect();
+        let promote = self.opts.promote();
+        if self.segs().iter().all(|s| s.level == 0) {
+            if !(promote && self.promote_unpartitioned()?) {
+                self.start_compact(None, false)?;
+            }
+        } else {
+            let mut due = self.cover_inputs(fences);
+            if promote {
+                due = self.promote_ranges(due)?;
+            }
+            if !due.is_empty() {
+                self.start_compact(Some(due), false)?;
+            }
+        }
+        self.join_compact()
     }
 
     /// The rounds of `settle_merges`. No seal lands under a settle, so each
@@ -2354,7 +2430,8 @@ impl Maint {
     }
 
     /// The ranges a store was opened with that are due by their deletes:
-    /// the first planned here, and the rest by its landing (`collect`).
+    /// the first planned here, a while after the open (`OPEN_PLAN_AFTER`),
+    /// and the rest by its landing (`collect`).
     /// Of the segment work's thread, as `shape_if_read`: with
     /// `Options::publish_in_background` off they wait for the next seal or
     /// settle. Nobody asked for these merges, so that a failure of one is
@@ -2363,7 +2440,7 @@ impl Maint {
     pub(super) fn plan_at_open(&mut self) {
         let op = self.op();
         if self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX) {
-            self.unasked = true;
+            self.unasked = !self.seal_landed;
             let done = self.plan_merges(usize::MAX);
             self.unasked = false;
             if let Some(e) = done.err().filter(vault::is_sync_failure) {
@@ -2868,7 +2945,7 @@ impl Maint {
         }
         match due_all {
             None => {
-                if self.l0_len() >= trigger {
+                if self.l0_len() >= trigger || self.whole_dead() {
                     if self.opts.promote() && self.promote_unpartitioned()? {
                         return Ok(());
                     }
@@ -3388,6 +3465,9 @@ impl Maint {
         let empty: Vec<String> = gone.iter().map(|&i| self.segs()[i].name.clone()).collect();
         self.publish_segs(segs);
         self.publish()?;
+        self.shared
+            .merge_put_off_for
+            .store(0, AtomicOrdering::Relaxed);
         for old in named.into_iter().map(|n| n.1).chain(empty) {
             self.retire_seg(&old);
         }
