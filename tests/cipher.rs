@@ -188,8 +188,7 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<String> {
 /// partitions, and with a piece and unsealed keys over them.
 #[test]
 fn a_scan_of_no_key_answers_none() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-nokey-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = common::scratch_name("cipher-nokey");
     let mut db = Db::create(&dir, under(7)).unwrap();
     let key = |i: u32| format!("key-{i:06}").into_bytes();
     let read = |db: &Db, what: &str| {

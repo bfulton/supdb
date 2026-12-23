@@ -1656,10 +1656,14 @@ fn the_default_is_the_controller_and_an_off_store_makes_nothing() {
     // landing, the flush its load ends in, so it left its bounds once and
     // walked none, the walks being among the counts held to zero.
     assert_eq!(c.land_bounds_left, 1, "{c:?}");
+    // And one is of the segments, forms or none: the scan of the whole
+    // store left each it walked the kernel's advice.
+    assert_eq!(c.seg_advices, c.partitions, "{c:?}");
     assert_eq!(
         supdb::db::ZCounts {
             partitions: 0,
             land_bounds_left: 0,
+            seg_advices: 0,
             ..c
         },
         Default::default(),

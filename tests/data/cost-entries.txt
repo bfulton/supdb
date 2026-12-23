@@ -26,7 +26,6 @@ Reader::advice_random	-	a test seam or a counter: reads or sets the store's book
 Reader::pieces_aligned	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::pieces_ranked	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::pieces_with_ranks	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Reader::near_listed	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::merge_key_sources	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::merge_ahead	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::merge_helpers	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -465,3 +464,4 @@ Reader::plan_waits_and_retired_from_handle	-	a test seam that reads the plan hol
 Db::pieces_widened	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::piece_names	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::live_ordered	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::near_listed	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
