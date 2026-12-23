@@ -27047,7 +27047,7 @@ fn a_second_open_of_a_store_is_refused_until_the_first_is_gone() {
     // listings below read as a refused open's change: every partition has
     // its file or its reason before the first.
     db.zpages_settle().unwrap();
-    std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
+    std::fs::write(d.join("seg-00000000-0000000000000000.sup"), b"an orphan").unwrap();
     let before = the_directory(&d);
     // A second open meets the lock; a creation is refused before it, by the
     // store it finds, and takes no lock.
@@ -27081,7 +27081,7 @@ fn a_second_open_of_a_store_is_refused_until_the_first_is_gone() {
     assert_eq!(db.count(b"k00500").unwrap(), 1);
     assert_eq!(db.count(b"k99999").unwrap(), 1);
     assert!(
-        !d.join("seg-00000000000000ff.sup").exists(),
+        !d.join("seg-00000000-0000000000000000.sup").exists(),
         "the open that took the lock swept the orphan"
     );
     db.append(b"k99998", b"before the crash");

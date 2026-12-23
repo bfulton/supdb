@@ -199,10 +199,8 @@ impl Db {
     /// `suffix`. Any other spelling of an id, and any other end, is no file
     /// of the store's: it is passed over as a stranger's file is, since
     /// what is done to the id is done to the store's own file.
-    fn id_named(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
-        let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
-        let id: u64 = digits.parse().ok()?;
-        (format!("{id:08}") == digits).then_some(id)
+    pub(super) fn id_named(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
+        numbered(name.strip_prefix(prefix)?.strip_suffix(suffix)?, 8)
     }
 
     /// The id of the log file `name` is (`wal_path`).
@@ -769,13 +767,10 @@ impl Db {
             // A mark for the next open, made after the failure so that a
             // sync can cover it: in the same boot the names the failure was
             // for read as there, and that open guards them
-            // (`DIR_LOST_MARK`). Where the directory takes no new entry
+            // (`vault::DIR_LOST_MARK`). Where the directory takes no new entry
             // either, nothing more is promised than without it.
-            if vault::under(&self.dir).is_none() {
-                let mark = self.dir.join(DIR_LOST_MARK);
-                if vault::create(&mark).is_ok() {
-                    let _ = self.dir_held.sync();
-                }
+            if vault::create(self.dir.join(vault::DIR_LOST_MARK)).is_ok() {
+                let _ = self.dir_held.sync();
             }
             return Err(self.keep_lost(kept));
         }

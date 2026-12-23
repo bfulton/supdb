@@ -886,9 +886,9 @@ pub(super) struct Shared {
     /// or a rename is durable, with the sequence that manifest carries,
     /// and never with the one a readable landing has only published
     /// (`Maint::note_covered`). The writer drops the frames its log
-    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). Zero
-    /// until this process has made a manifest durable: the one the open
-    /// read may have been in the page cache alone.
+    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). An
+    /// open begins it at what the slot it took covers, which it synced; a
+    /// creation at zero.
     pub(super) log_covered: AtomicU64,
     /// Patches that found the form shared with a published copy and had
     /// to copy it before writing (`Arc::make_mut` on a shared form).

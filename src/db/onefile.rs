@@ -1890,6 +1890,11 @@ impl One {
         let Ok(file) = super::vault::data_file(&self.path) else {
             return free.to_vec();
         };
+        // Where the bytes are in memory every page stays, and says nothing
+        // of a failed write.
+        if self.path.parent().is_some_and(|d| file.over_memory(d)) {
+            return held;
+        }
         let parts = free
             .iter()
             .flat_map(|&(at, n)| (at..at + n).step_by(LOOK).map(move |a| (a, at + n - a)));

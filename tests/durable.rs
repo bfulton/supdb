@@ -15285,9 +15285,9 @@ fn osl_pending_of(whole: &[u8], seq: u64, pending: &[String]) -> Vec<u8> {
 /// `b`, a publish after the owed one -- forged here, the owed publish's new
 /// segments flagged pending under the next sequence, and one of them lost
 /// -- and whose device may hold the owed publish whole there. The open's
-/// own slot write torn (`Options::tear_open_slot_write`) stops it after the
-/// sweep has removed what the slot it takes does not name and before
-/// anything rewrites `b`; a power cut then hands the next open what the
+/// own slot write torn (`Options::tear_open_slot_write`) stops it before
+/// anything rewrites `b`, and before the sweep of what the slot it takes
+/// does not name; a power cut then hands the next open what the
 /// device holds of `b`, which must not be the owed publish.
 fn osl_skipped(
     tag: &str,
@@ -15335,7 +15335,7 @@ fn osl_skipped(
         OS_SLOTS[a]
     );
     let _ = std::fs::remove_dir_all(&w);
-    // The open stopped between its sweep and its own write over `b`.
+    // The open stopped at its own write over `b`.
     let from = Db::trace_dir_io(k, true).len();
     let refused = match Db::open(
         k,
@@ -15354,8 +15354,8 @@ fn osl_skipped(
     let calls = osl_calls(k, from);
     Db::trace_dir_io(k, false);
     assert!(
-        new.iter().all(|n| !k.join(n).exists()),
-        "{tag}: premise: the open swept {new:?} before its slot write"
+        new.iter().all(|n| k.join(n).exists()),
+        "{tag}: the open swept some of {new:?} before its slot write"
     );
     // The power cut: every file as the page cache holds it, and `b` the
     // owed publish whole where no fdatasync of that file ran since the kill.
@@ -18712,15 +18712,13 @@ fn a_store_whose_only_log_file_is_gone_is_refused() {
 
 /// A file whose name is not one the store writes is a stranger's, whatever
 /// it begins with: `wal-0` beside `wal-00000000` was read as the same log a
-/// second time, and the retirement of the one removed the other; and a
-/// copy with an ending of its own refused every open in words that named no
-/// file. Each is passed over and left as it is, and the store reads and
-/// writes on.
+/// second time, and the retirement of the one removed the other; a copy with
+/// an ending of its own refused every open in words that named no file; and
+/// one that began as an index, a segment or a temp name does was removed. Each
+/// is passed over and left as it is, a directory or a link as a file, and the
+/// store reads and writes on.
 #[test]
 fn a_file_beside_the_log_under_a_name_the_store_does_not_write_is_left_alone() {
-    let d = scratch("strangers");
-    let opts = young(&d);
-    let log = std::fs::read(d.join("wal-00000000")).unwrap();
     let strangers = [
         "wal-0",
         "wal-000000000",
@@ -18730,31 +18728,74 @@ fn a_file_beside_the_log_under_a_name_the_store_does_not_write_is_left_alone() {
         "spare-0",
         "spare-00000001.bak",
         "direct-0.tmp",
+        "direct-old.tmp",
         "direct-00000000.tmp.bak",
         "cov-0-9",
         "cov-0000000000000000-0000000000000009.bak",
+        "seg-old.sup",
+        "seg-00000001-0000000000000009-.sup",
+        "par-00000001-0000000000000009-61.sup",
+        "pcs-00000001-0000000000000009-6-.sup",
+        "ord-notes",
+        "ord-1-2.oidx",
+        "ord-00000001-0000000000000009.oidx.bak",
+        "zpg-old.zpg",
+        "zpg-dead-1.zpg",
+        "seal-notes.tmp",
+        "seal-1.tmp",
+        "compact-list.tmp",
+        "manifest.prev-mine",
     ];
-    for n in strangers {
-        std::fs::write(d.join(n), &log).unwrap();
-    }
-    for life in 0..3u32 {
-        let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("life {life}: {e}"));
-        for k in 0..3 + life {
-            assert_eq!(db.count(key(k).as_bytes()).unwrap(), 1, "life {life}: {k}");
+    let dirs = ["wal-old", "direct-x.tmp", "ord-mine.oidx", "compact-x.tmp"];
+    for one_file in [false, true] {
+        let d = scratch("strangers");
+        let made = young(&d);
+        let opts = Options { one_file, ..made };
+        if one_file {
+            std::fs::remove_dir_all(&d).unwrap();
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            for k in 0..3u32 {
+                db.put(key(k).as_bytes(), b"v0");
+            }
+            db.commit().unwrap();
+            db.crash();
         }
-        db.put(key(3 + life).as_bytes(), b"v0");
-        db.commit().unwrap();
-        // The second life retires the log the names are near.
-        if life == 1 {
-            db.flush().unwrap();
-            db.settle().unwrap();
-        }
-        db.crash();
+        let log = std::fs::read(d.join("wal-00000000")).unwrap();
         for n in strangers {
-            assert!(std::fs::read(d.join(n)).unwrap() == log, "life {life}: {n}");
+            std::fs::write(d.join(n), &log).unwrap();
         }
+        for n in dirs {
+            std::fs::create_dir(d.join(n)).unwrap();
+            std::fs::write(d.join(n).join("kept"), b"theirs").unwrap();
+        }
+        std::os::unix::fs::symlink("wal-0", d.join("wal-archive")).unwrap();
+        for life in 0..3u32 {
+            let tag = format!("one file {one_file}, life {life}");
+            let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            for k in 0..3 + life {
+                assert_eq!(db.count(key(k).as_bytes()).unwrap(), 1, "{tag}: {k}");
+            }
+            db.put(key(3 + life).as_bytes(), b"v0");
+            db.commit().unwrap();
+            // The second life retires the log the names are near.
+            if life == 1 {
+                db.flush().unwrap();
+                db.settle().unwrap();
+            }
+            db.crash();
+            for n in strangers {
+                let left = std::fs::read(d.join(n)).unwrap_or_else(|e| panic!("{tag}: {n}: {e}"));
+                assert!(left == log, "{tag}: {n}");
+            }
+            for n in dirs {
+                let left = std::fs::read(d.join(n).join("kept"));
+                assert!(left.is_ok_and(|b| b == b"theirs"), "{tag}: {n}");
+            }
+            let link = std::fs::read_link(d.join("wal-archive"));
+            assert!(link.is_ok_and(|l| l == Path::new("wal-0")), "{tag}: a link");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Every bit of a log file's name and kind, changed one at a time under a
@@ -23600,4 +23641,150 @@ fn a_creation_that_may_not_ask_what_is_there_is_refused() {
     assert!(!root.join("a").exists(), "nothing made");
     drop(Db::create(&d, base()).unwrap());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A merge's inputs a cut brought back, beside an output that is damaged:
+/// the open is refused and leaves the inputs, the one whole copy of the
+/// merge's records. With the output whole they go.
+#[test]
+fn an_open_removes_no_merges_input_before_its_output_has_opened() {
+    let d = scratch("dur-inputs-kept");
+    let opts = Options {
+        l0_trigger: 1000,
+        publish_in_background: false,
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for part in 0..2 {
+        for i in (0..200).rev() {
+            db.put(key(i * 2 + part).as_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    let inputs = seg_names(&d);
+    let kept = d.with_extension("kept");
+    let _ = std::fs::remove_dir_all(&kept);
+    std::fs::create_dir_all(&kept).unwrap();
+    for n in &inputs {
+        std::fs::copy(d.join(n), kept.join(n)).unwrap();
+    }
+    db.close().unwrap();
+    let merging = Options {
+        l0_trigger: 1,
+        ..opts.clone()
+    };
+    let mut db = Db::open(&d, merging).unwrap();
+    db.put(key(0).as_bytes(), &[7; 100]);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.crash();
+    let outputs = seg_names(&d);
+    assert!(
+        !inputs.is_empty() && inputs.iter().all(|n| !outputs.contains(n)),
+        "premise: {inputs:?} merged into {outputs:?}"
+    );
+    for n in &inputs {
+        std::fs::copy(kept.join(n), d.join(n)).unwrap();
+    }
+    let out = d.join(&outputs[0]);
+    let whole = std::fs::read(&out).unwrap();
+    let mut torn = whole.clone();
+    torn[4096..8192].fill(0);
+    std::fs::write(&out, &torn).unwrap();
+    assert!(
+        Db::open(&d, opts.clone()).is_err(),
+        "premise: a damaged output is refused"
+    );
+    let left = seg_names(&d);
+    assert!(inputs.iter().all(|n| left.contains(n)), "{left:?}");
+    std::fs::write(&out, &whole).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    for i in 0..400 {
+        assert_eq!(read_vec(&db, key(i).as_bytes()), [[7; 100]], "{i}");
+    }
+    assert_eq!(seg_names(&d), outputs, "nobody's segments go");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&kept);
+}
+
+/// What a creation by the release v0.1.0 left that was killed ahead of its
+/// first slot, which made no temp name to say so: no store to an open, and
+/// taken by a creation. With a byte of a store's in any of its files it is
+/// a store, refused by the creation and left as found.
+#[test]
+fn a_creation_v010_never_finished_is_no_store() {
+    for one_file in [false, true] {
+        let opts = Options { one_file, ..base() };
+        let d = scratch(&format!("dur-bare-create-{one_file}"));
+        Db::create(&d, opts.clone()).unwrap().crash();
+        for n in ["manifest", "manifest.alt"] {
+            std::fs::remove_file(d.join(n)).unwrap();
+        }
+        let made: Vec<String> = common::store_names(&d);
+        assert!(made.contains(&"wal-00000000".to_string()), "{made:?}");
+        assert_eq!(made.contains(&"store.one".to_string()), one_file);
+        let state = |what: &str| {
+            let c = scratch(&format!("dur-bare-{one_file}-{what}"));
+            std::fs::create_dir_all(&c).unwrap();
+            for n in &made {
+                std::fs::copy(d.join(n), c.join(n)).unwrap();
+            }
+            c
+        };
+        for what in ["log", "slot", "prewritten", "no-log"] {
+            let c = state(what);
+            let log = c.join("wal-00000000");
+            match what {
+                "slot" => std::fs::write(c.join("manifest"), []).unwrap(),
+                "prewritten" => {
+                    let mut b = std::fs::read(&log).unwrap();
+                    b.resize(1 << 18, 0);
+                    std::fs::write(&log, b).unwrap();
+                }
+                "no-log" => std::fs::write(&log, []).unwrap(),
+                _ => {}
+            }
+            let e = Db::open(&c, opts.clone()).err().expect(what);
+            assert_eq!(e.kind(), supdb::ErrorKind::NoStore, "{what}: {e}");
+            let mut db = Db::create(&c, opts.clone()).expect(what);
+            db.put(b"k", b"v");
+            db.commit().unwrap();
+            db.close().unwrap();
+            let db = Db::open(&c, opts.clone()).unwrap();
+            assert_eq!(read_vec(&db, b"k"), [b"v".to_vec()], "{what}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&c);
+        }
+        // A log whose page says that something in it was durable, and holds
+        // nothing: its frames were lost.
+        let c = state("word");
+        let log = c.join("wal-00000000");
+        let mut b = std::fs::read(&log).unwrap();
+        b[12] ^= 1;
+        std::fs::write(&log, &b).unwrap();
+        let e = Db::create(&c, opts.clone()).err().expect("word");
+        assert!(e.to_string().contains("holds a store"), "word: {e}");
+        assert_eq!(std::fs::read(&log).unwrap(), b, "word: left");
+        let _ = std::fs::remove_dir_all(&c);
+        let files = [
+            "wal-00000000",
+            "direct-00000000.tmp",
+            "manifest",
+            "store.one",
+        ];
+        for n in files.into_iter().filter(|n| one_file || *n != "store.one") {
+            let c = state(&format!("held-{n}"));
+            let mut b = std::fs::read(c.join(n)).unwrap_or_default();
+            b.push(1);
+            std::fs::write(c.join(n), &b).unwrap();
+            let e = Db::create(&c, opts.clone()).err().expect(n);
+            assert!(e.to_string().contains("holds a store"), "{n}: {e}");
+            assert_eq!(std::fs::read(c.join(n)).unwrap(), b, "{n}: left");
+            let _ = std::fs::remove_dir_all(&c);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

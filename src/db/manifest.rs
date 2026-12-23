@@ -467,13 +467,16 @@ pub(super) const MANIFEST_HEAD: &[u8; 8] = b"SUPDBMAN";
 pub(super) const MANIFEST_CLEAN: u32 = 1;
 
 /// The bit of the same word that says the store keeps a log: its live
-/// file's name was behind a directory barrier before the slot was written,
-/// and from then on the directory always holds a log file. A creation's
-/// slot says so and so does every slot the segment work writes
-/// (`Maint::write_slot`); a checkpoint's, which holds no log, does not. A
-/// store whose slot says it and whose directory holds no log file has lost
-/// what the log held (`Db::log_refusal`). A release from before the bit
-/// neither reads nor writes it, and a slot without it says nothing.
+/// file's name was made before the slot's, and from then on the directory
+/// always holds a log file. A creation makes its log file and then renames its
+/// slot into place, and one sync of the directory covers both: the bit rests
+/// there on a filesystem that keeps a directory's changes in the order they
+/// were made, as a journal does. A creation's slot says so and so does every
+/// slot the segment work writes (`Maint::write_slot`); a checkpoint's, which
+/// holds no log, does not. A store whose slot says it and whose directory
+/// holds no log file has lost what the log held (`Db::log_refusal`). A
+/// release from before the bit neither reads nor writes it, and a slot
+/// without it says nothing.
 pub(super) const MANIFEST_HAS_LOG: u32 = 2;
 
 /// The store's format version: one number for the files a store's
@@ -677,6 +680,40 @@ pub(super) fn dir_verdict(names: &[String]) -> DirVerdict {
     }
 }
 
+/// The verdict on the directory `dir` of `names`: by the names
+/// (`dir_verdict`), and by the bytes where they are those the release
+/// v0.1.0 made ahead of its first slot, with no temp name to say so
+/// (`bare_create`).
+pub(super) fn dir_verdict_at(dir: &Path, names: &[String]) -> DirVerdict {
+    match dir_verdict(names) {
+        DirVerdict::Store if bare_create(dir, names).unwrap_or(false) => DirVerdict::Unfinished,
+        v => v,
+    }
+}
+
+/// Whether `dir` holds what a creation by the release v0.1.0 left that was
+/// killed before its first slot was written, and nothing a store ever wrote
+/// into: the first log file and its spare with no frame, the first run's
+/// file and the first slot empty, and a data file that ends at its head.
+/// Any byte past those is a store's, whose loss a creation over it would be.
+fn bare_create(dir: &Path, names: &[String]) -> Result<bool> {
+    for n in names {
+        let p = dir.join(n);
+        let bare = match n.as_str() {
+            StoreLock::NAME => true,
+            "wal-00000000" | "spare-00000000" => Wal::holds_nothing(&p)?,
+            onefile::NAME => vault::len(&p)? <= onefile::HEAD,
+            "direct-00000000.tmp" => vault::len(&p)? == 0,
+            n if n == MANIFEST_SLOTS[0] => vault::len(&p)? == 0,
+            _ => false,
+        };
+        if !bare {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// What a refusal says was found: the names, a few of them.
 pub(super) fn dir_found(names: &[String]) -> String {
     let shown: Vec<&str> = names.iter().take(8).map(String::as_str).collect();
@@ -704,28 +741,60 @@ pub(super) const NOT_PUT_BACK: &str =
     "the directory may hold an empty store, which an open reads as empty \
                             and a creation refuses";
 
+/// The `names` of a creation in `dir` removed, under its lock: one a crash
+/// ended, or one refused. Stopped at any step, by a failure or a power cut,
+/// it leaves an unfinished creation (`unfinished_create`), or the empty store
+/// it found. So the slots go first, the first of them back to the temp name
+/// it was written under, which with a cipher's marker says what the others
+/// are and goes last; each behind a barrier.
+pub(super) fn unmake(
+    dir: &Path,
+    names: &[String],
+    synced: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let slot = |i: usize| names.iter().any(|n| n == MANIFEST_SLOTS[i]);
+    if slot(1) {
+        vault::remove_file(dir.join(MANIFEST_SLOTS[1]))?;
+    }
+    if slot(0) {
+        vault::rename(dir.join(MANIFEST_SLOTS[0]), dir.join(CREATE_TEMP))?;
+    }
+    if slot(0) || slot(1) {
+        synced(dir)?;
+    }
+    for n in names {
+        if n != StoreLock::NAME && !begins_create(n) && !MANIFEST_SLOTS.contains(&n.as_str()) {
+            vault::remove_file(dir.join(n))?;
+        }
+    }
+    synced(dir)?;
+    for n in names
+        .iter()
+        .filter(|n| begins_create(n) && *n != CREATE_TEMP)
+    {
+        vault::remove_file(dir.join(n))?;
+    }
+    if slot(0) || names.iter().any(|n| n == CREATE_TEMP) {
+        vault::remove_file(dir.join(CREATE_TEMP))?;
+    }
+    Ok(())
+}
+
 /// What a creation made from its lock to its return, put back where a
 /// step of it failed with `e`, its vault and its store let go: the names
-/// it made removed -- every name but the lock, since the directory held
-/// nothing else of anyone's under it (`dir_verdict`) -- the `LOCK` unlinked
-/// while it is still held where the creation made it (`StoreLock::unlink`),
-/// the directory synced, and the directory itself removed and its parent
-/// synced where the creation made it. Under the kernel's key the
-/// directory's policy stays: the kernel sets one on an empty directory and
-/// takes none back. With no lock, nothing was decided under one and nothing
-/// of the store's was made but the directory and, where the lock itself was
-/// refused, its file, which stands in no creation's way and is not unlinked
-/// by a process that does not hold it. `e` is answered; a put back that
-/// fails is said beside it, but for a directory's sync where the slot had no
-/// name yet: what a power cut can bring back of the names removed is
-/// then an unfinished creation, which the next one takes.
-///
-/// The names go in an order that leaves no store part way: a second slot,
-/// which leaves the whole store under its first; the first slot by a
-/// rename back to its temp name, which makes the directory a creation that
-/// never finished in one step; what the slot named; and last the names
-/// that say a creation was begun (`unfinished_create`). A death at any step
-/// leaves a store an open opens, or none, which a creation takes again.
+/// it made removed (`unmake`) -- every name but the lock, since the directory
+/// held nothing else of anyone's under it (`dir_verdict`) -- the `LOCK`
+/// unlinked while it is still held where the creation made it
+/// (`StoreLock::unlink`), the directory synced, and the directory itself
+/// removed and its parent synced where the creation made it. Under the
+/// kernel's key the directory's policy stays: the kernel sets one on an empty
+/// directory and takes none back. With no lock, nothing was decided under one
+/// and nothing of the store's was made but the directory and, where the lock
+/// itself was refused, its file, which stands in no creation's way and is not
+/// unlinked by a process that does not hold it. `e` is answered; a put back
+/// that fails is said beside it, but for a directory's sync where the slot had
+/// no name yet: what a power cut can bring back of the names removed is then
+/// an unfinished creation, which the next one takes.
 ///
 /// The directory is removed with the lock still held, by a call that takes
 /// an empty one alone: one another creation has made its `LOCK` in since is
@@ -743,30 +812,16 @@ pub(super) fn put_back(
     };
     let mut slot = false;
     let back = (|| -> Result<()> {
-        if let Some(lock) = lock {
-            let [first, second] = MANIFEST_SLOTS;
-            let mut names = vault::names(dir)?;
-            slot = names.iter().any(|n| n == first);
-            if names.iter().any(|n| n == second) {
-                vault::remove_file(dir.join(second))?;
-            }
-            if let Some(n) = names.iter_mut().find(|n| *n == first) {
-                vault::rename(dir.join(first), dir.join(CREATE_TEMP))?;
-                *n = CREATE_TEMP.into();
-            }
-            names.retain(|n| n != StoreLock::NAME && n != second);
-            names.sort_by_key(|n| begins_create(n));
-            for n in &names {
-                vault::remove_file(dir.join(n))?;
-            }
+        if let Some(lock) = &lock {
+            let names = vault::names(dir)?;
+            slot = names.iter().any(|n| MANIFEST_SLOTS.contains(&n.as_str()));
+            unmake(dir, &names, |d| synced(d, slot))?;
             if !found.lock {
                 lock.unlink(dir)?;
             }
             synced(dir, slot)?;
-            if !found.dir {
-                remove_empty(dir, |p| synced(p, slot))?;
-            }
-        } else if !found.dir {
+        }
+        if !found.dir {
             remove_empty(dir, |p| synced(p, slot))?;
         }
         Ok(())
@@ -967,7 +1022,8 @@ pub type LogSyncWatch = std::sync::Arc<dyn Fn(&Db) + Send + Sync>;
 /// idle, and a store it left closed or crashed before that may hold one.
 pub(super) fn sweep_manifest_spares(dir: &Path) -> Result<()> {
     for name in vault::names(dir)? {
-        if name.starts_with("manifest.prev-") {
+        let spare = name.strip_prefix("manifest.prev-");
+        if spare.is_some_and(|n| numbered(n, 1).is_some()) {
             let _ = vault::remove_file(dir.join(name));
         }
     }
@@ -1098,6 +1154,85 @@ pub(super) const NAME_WHOLE: u8 = 0;
 pub(super) const NAME_PAR: u8 = 1;
 pub(super) const NAME_PCS: u8 = 2;
 pub(super) const NAME_PENDING_BIT: u8 = 0x80;
+
+/// The number `text` is where it is as the store writes one of `width` digits
+/// or as many as it takes: digits alone, and no zero ahead of a longer one.
+pub(super) fn numbered(text: &str, width: usize) -> Option<u64> {
+    let whole = text.len() == width || text.len() > width && !text.starts_with('0');
+    (whole && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// A file of the store's that a manifest does or does not name, by its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Named {
+    /// A segment (`Db::seg_name`, `fenced_name`), under its whole name or the
+    /// short form a directory takes of it (`vault::fitted`).
+    Segment,
+    /// A segment's ordered index (`Db::ord_name`).
+    Index,
+    /// A segment's form file (`zfile::zpg_name`), or one retired
+    /// (`zfile::zpg_dead_name`).
+    Form,
+    /// A seal's or a merge's output under its temp name, or a held file's
+    /// copy (`vault::HELD`).
+    Temp,
+}
+
+/// What `name` is of the files an open or a failed merge removes, and the id
+/// it carries, where it is a name the store writes to the letter. Any other
+/// name, whatever it begins with, is a stranger's: it is passed over and
+/// left (`Db::log_id` is the same of a log's).
+pub(super) fn name_kind(name: &str) -> Option<(Named, Option<u64>)> {
+    if name == vault::HELD {
+        return Some((Named::Temp, None));
+    }
+    let temp = |prefix| Db::id_named(name, prefix, ".tmp");
+    if let Some(id) = temp("seal-").or_else(|| temp("compact-")) {
+        return Some((Named::Temp, Some(id)));
+    }
+    let two = |rest: &str| {
+        let (id, end) = rest.split_once('-')?;
+        numbered(end, 16)?;
+        numbered(id, 8)
+    };
+    // An index and a form file are written under their name with `.tmp`
+    // behind it.
+    let whole = name.strip_suffix(".tmp").unwrap_or(name);
+    if let Some(rest) = whole.strip_prefix("ord-") {
+        return Some((Named::Index, Some(two(rest.strip_suffix(".oidx")?)?)));
+    }
+    if let Some(rest) = whole.strip_prefix("zpg-") {
+        let rest = rest.strip_suffix(".zpg")?;
+        return match rest.strip_prefix("dead-") {
+            Some(n) => numbered(n, 8).map(|_| (Named::Form, None)),
+            None => Some((Named::Form, Some(two(rest)?))),
+        };
+    }
+    let rest = name.strip_suffix(".sup")?;
+    if let Some(rest) = rest.strip_prefix("seg-") {
+        return Some((Named::Segment, Some(two(rest)?)));
+    }
+    let rest = rest
+        .strip_prefix("par-")
+        .or_else(|| rest.strip_prefix("pcs-"))?;
+    let hex = |t: &str| {
+        t.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let mut f = rest.splitn(3, '-');
+    let (id, end, fences) = (f.next()?, f.next()?, f.next()?);
+    let fenced = match fences.strip_prefix('=') {
+        Some(short) => short.len() == 16 && hex(short),
+        None => {
+            let (lo, hi) = fences.split_once('-')?;
+            lo.len().is_multiple_of(2) && hi.len().is_multiple_of(2) && hex(lo) && hex(hi)
+        }
+    };
+    numbered(end, 16)?;
+    fenced.then_some((Named::Segment, Some(numbered(id, 8)?)))
+}
 
 /// The fields of a partition's or a piece's name: its kind, id, sequence
 /// and fences, each fence as the name holds it, in hex, where the name's
@@ -2388,8 +2523,13 @@ mod store_format {
             "{e}"
         );
         // Not resumed, which is where the file is cut.
-        let resumed =
-            SegmentWriter::resume_run(&run, &Db::segment_opts(&Options::default()), &walk, None);
+        let resumed = SegmentWriter::resume_run(
+            &run,
+            None,
+            &Db::segment_opts(&Options::default()),
+            &walk,
+            None,
+        );
         assert!(resumed.is_err(), "a run with a commit missing was resumed");
         drop(walk);
         assert_eq!(
@@ -2706,7 +2846,7 @@ mod store_format {
             Some(STORE_FORMAT_ONE + 1),
         );
         std::fs::write(d.join(slot_after(&m, m.seq + 1)), newer).unwrap();
-        std::fs::write(d.join("seg-00000000000000ff.sup"), b"an orphan").unwrap();
+        std::fs::write(d.join("seg-00000000-0000000000000000.sup"), b"an orphan").unwrap();
         let before = the_directory(&d);
         let e = Db::open(&d, Options::default())
             .err()

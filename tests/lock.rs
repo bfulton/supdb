@@ -601,3 +601,34 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
     assert_eq!(status, DONE, "the child's calls");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `LOCK` removed by hand under an open store: the next open makes the name
+/// again, and is refused by the lock on the directory, with the store left
+/// writing alone. Its close gives both up.
+#[test]
+fn a_lock_file_removed_by_hand_lets_no_second_open_in() {
+    let d = common::scratch("lock-removed");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    std::fs::remove_file(d.join("LOCK")).unwrap();
+    for _ in 0..2 {
+        let e = Db::open(&d, common::options())
+            .err()
+            .expect("a second open beside the first");
+        assert!(e.to_string().contains("open elsewhere"), "{e}");
+    }
+    db.put(b"b", b"2");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&d, common::options()).expect("once the first has closed");
+    for (k, v) in [(b"a", b"1"), (b"b", b"2")] {
+        let mut got = Vec::new();
+        db.read_all(k, common::vf(&mut |b| got.extend_from_slice(b)))
+            .unwrap();
+        assert_eq!(got, v);
+    }
+    db.crash();
+    drop(Db::open(&d, common::options()).expect("once the holder crashed"));
+    let _ = std::fs::remove_dir_all(&d);
+}

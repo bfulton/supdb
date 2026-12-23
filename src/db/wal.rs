@@ -895,9 +895,14 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
             continue;
         }
         let aside = dir.join(format!("wal-{id:08}.aside"));
-        let mut f = vault::create(&aside)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+        let kept = vault::create(&aside).and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        });
+        // Half a copy is no copy, and the room it takes is the store's.
+        kept.inspect_err(|_| {
+            let _ = vault::remove_file(&aside);
+        })?;
         n += 1;
     }
     if n > 0 {
@@ -967,11 +972,6 @@ pub(super) fn not_this_log() -> std::io::Error {
 /// Frame kinds. A batch is the frames between commit frames, and replay
 /// applies a batch only once its commit frame has been read intact.
 pub(super) const WAL_PUT: u8 = 0;
-/// The empty file a store leaves where it kept a directory failure it could
-/// not guard (`Db::guard_names`): the next open guards every log file and
-/// run temp name it lists, syncs the directory and removes it. Not under
-/// a cipher, where a name the vault does not class is held in memory.
-pub(super) const DIR_LOST_MARK: &str = "dir-lost";
 
 /// `Db::fail_guard`'s values, a test's: the guard's link fails, or the
 /// directory's fsync after the guards.
@@ -1378,6 +1378,32 @@ impl Wal {
         Ok(())
     }
 
+    /// Whether the first log file, or its spare, at `path` holds no frame
+    /// and no word of one: nothing, or zeroes, or a header whose page names
+    /// no durable sequence with zeroes behind it. A header that does not
+    /// check out is a file something was lost from.
+    pub(super) fn holds_nothing(path: &Path) -> Result<bool> {
+        let mut f = vault::open(path)?;
+        let zero = |b: &[u8]| b.iter().all(|&b| b == 0);
+        let mut head = Vec::new();
+        (&mut f)
+            .take(8 + WAL_PAGE_HEAD as u64)
+            .read_to_end(&mut head)?;
+        let fresh = head.starts_with(WAL_HEAD)
+            && wal_page_durable(head.get(8..).unwrap_or_default(), 0, 0) == Some(0);
+        if !fresh && !zero(&head) {
+            return Ok(false);
+        }
+        let mut b = vec![0u8; 1 << 16];
+        loop {
+            match f.read(&mut b)? {
+                0 => return Ok(true),
+                n if zero(&b[..n]) => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+
     /// Take a retired file as the new WAL: write a fresh header over its
     /// old one and rename it into place, in that order, so that a process
     /// that dies between the two leaves no log file under a header of
@@ -1542,8 +1568,13 @@ impl Wal {
     /// own end where the slot's place is, the covered records before it lost
     /// with an unsynced tail: the file, its headers whole, goes on at the
     /// place, behind zeroes no walk reads.
+    ///
+    /// `held` is the description the open has had of the file from before
+    /// it gave the file's pages back (`Db::drop_pages`), which the log's
+    /// syncs go through from here; none for a file it did not find.
     pub(super) fn open_append(
         path: &Path,
+        held: Option<vault::File>,
         id: u64,
         seq: u64,
         durable: u64,
@@ -1556,7 +1587,7 @@ impl Wal {
         // off the file are written over where the cut put the cursor
         // (`Wal::put_back`): an append-mode write goes to the file's end
         // whatever the cursor says.
-        let mut file = vault::open_append(path)?;
+        let mut file = held.map_or_else(|| vault::open_append(path), Ok)?;
         let mut written = file.len()?;
         // The file replay accepted, if it is sealed: its key from its header,
         // and the records from here under nonces this open draws. One that
@@ -3329,10 +3360,13 @@ impl Wal {
     /// record of its syncs (`Db::open_synced_files`), and `traced` the
     /// same by each file's id with its length, for a test's trace
     /// (`Db::trace_wal_syncs`). A sync that fails fails the open, in
-    /// words that name the file.
+    /// words that name the file. Each is synced through the description
+    /// `heard` has of it from before its pages were given back
+    /// (`Db::drop_pages`).
     pub(super) fn sync_replayed(
         dir: &Path,
         ids: &[u64],
+        heard: &[(String, vault::File)],
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
         traced: &mut Vec<(u64, u64)>,
@@ -3343,17 +3377,24 @@ impl Wal {
                 continue;
             }
             let path = Db::wal_path(dir, id);
-            vault::open(&path)
-                .and_then(|f| f.sync_data_at(&path))
-                .map_err(|e| {
-                    vault::reworded(
-                        &e,
-                        format!(
-                            "the open could not make durable wal-{id:08}, whose commits it \
+            let held = heard
+                .iter()
+                .find(|(n, _)| path.ends_with(n))
+                .map(|(_, f)| f);
+            // One let go was synced there, and is clean.
+            held.map_or_else(
+                || vault::open(&path).and_then(|f| f.sync_data_at(&path)),
+                |f| f.sync_data_at(&path),
+            )
+            .map_err(|e| {
+                vault::reworded(
+                    &e,
+                    format!(
+                        "the open could not make durable wal-{id:08}, whose commits it \
                              read back: {e}"
-                        ),
-                    )
-                })?;
+                    ),
+                )
+            })?;
             done.push(id);
             synced.push(format!("wal-{id:08}"));
             traced.push((id, vault::len(&path)?));
@@ -3397,21 +3438,28 @@ impl Wal {
         Ok(Wal::named_in(&mapped, id))
     }
 
+    /// The length of the header a log file's bytes begin with, before page
+    /// 0's; none for bytes that begin with none.
+    fn head_len(buf: &[u8]) -> Option<usize> {
+        [
+            (WAL_HEAD, WAL_MAGIC.len()),
+            (WAL_HEAD_SEALED, WAL_SEALED_LEN),
+            (WAL_HEAD_SEALED_V2, WAL_SEALED_LEN_V2),
+        ]
+        .into_iter()
+        .find(|(name, _)| buf.starts_with(&name[..]))
+        .map(|(_, len)| len)
+    }
+
     /// `durable_named` of a log file's bytes, `buf`.
     pub(super) fn named_in(buf: &[u8], id: u64) -> u64 {
         if wal_head_lost(buf) {
             return wal_pages_durable(buf, id, None);
         }
-        let head = if buf.starts_with(WAL_HEAD_SEALED) {
-            WAL_SEALED_LEN
-        } else if buf.starts_with(WAL_HEAD_SEALED_V2) {
-            WAL_SEALED_LEN_V2
-        } else {
-            WAL_MAGIC.len()
-        };
         if buf.len() < WAL_MAGIC.len() || !wal_paged(buf) {
             return 0;
         }
+        let head = Wal::head_len(buf).unwrap_or(WAL_MAGIC.len());
         wal_pages_durable(buf, id, Some(head))
     }
 

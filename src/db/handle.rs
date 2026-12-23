@@ -1109,8 +1109,7 @@ pub struct Db {
     /// The description each loose file of this process's was written
     /// through, kept to its sync (`sync_wal`): a writeback error recorded
     /// on the file is told once to the descriptions open then, and one
-    /// opened after the last of them closed may be told nothing. One whose
-    /// description could not be kept, the process out of them, is opened.
+    /// opened after the last of them closed may be told nothing.
     pub(super) loose_wal_files: Vec<(PathBuf, vault::File)>,
     /// The runs of ordered ingest that closed with commits no sync had
     /// covered (`LooseRun`), oldest first: synced by the first sync by
@@ -1414,6 +1413,11 @@ pub struct Db {
 /// still open.
 pub(super) struct StoreLock {
     pub(super) file: vault::File,
+    /// The store's directory, under a `flock` of its own where its
+    /// filesystem has one (`hold_dir`): it excludes a second open where the
+    /// name `LOCK` was removed under the first and made again. Given up
+    /// before `LOCK`, so whoever holds `LOCK` finds it free.
+    pub(super) dir: Option<vault::File>,
     /// The process that took the lock.
     pub(super) pid: u32,
 }
@@ -1442,6 +1446,7 @@ impl StoreLock {
                 Ok(()) if !vault::is_at(&f, &path)? => continue,
                 Ok(()) => {
                     return Ok(StoreLock {
+                        dir: None,
                         file: f,
                         pid: std::process::id(),
                     })
@@ -1449,6 +1454,14 @@ impl StoreLock {
                 Err(e) => return Err(StoreLock::refusal(dir, e)),
             }
         }
+    }
+
+    /// The directory held with its `LOCK`, for the life of a store in the
+    /// clear. Not under a cipher, where a `flock` on the directory is what
+    /// the writers of its marker take turns by (`vault::marker_excl`).
+    pub(super) fn hold_dir(&mut self, dir: &Path) -> Result<()> {
+        self.dir = vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?;
+        Ok(())
     }
 
     pub(super) fn refusal(dir: &Path, e: std::fs::TryLockError) -> std::io::Error {
@@ -1474,6 +1487,7 @@ impl StoreLock {
     pub(super) fn stand_in(&self) -> Result<StoreLock> {
         Ok(StoreLock {
             file: self.file.try_clone()?,
+            dir: None,
             pid: 0,
         })
     }
@@ -1482,13 +1496,23 @@ impl StoreLock {
     /// a taker waiting to lock the unlinked file finds it is no longer the
     /// name's and takes the name's (`take`).
     pub(super) fn unlink(&self, dir: &Path) -> Result<()> {
+        self.release_dir();
         vault::remove_file(dir.join(StoreLock::NAME))
     }
 
     /// The lock given up with its descriptor left open, as a process's
     /// death gives it up: what `Db::crash` leaves.
     pub(super) fn release(&self) {
+        self.release_dir();
         let _ = self.file.unlock();
+    }
+}
+
+impl StoreLock {
+    fn release_dir(&self) {
+        if let Some(d) = &self.dir {
+            let _ = d.unlock();
+        }
     }
 }
 

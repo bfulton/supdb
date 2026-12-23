@@ -5016,8 +5016,8 @@ fn a_stale_temp_name_and_a_form_file_no_segment_claims_are_swept_at_open() {
         std::fs::write(copy.join("zpg-00000998-0000000000000998.zpg.tmp"), b"half").unwrap();
         // A whole form file, of no segment that is live.
         std::fs::write(copy.join("zpg-00000999-0000000000000999.zpg"), &good).unwrap();
-        // Any other name in the form's prefix that no live segment claims.
-        std::fs::write(copy.join("zpg-dead-3"), b"retired").unwrap();
+        // A retired form file, awaiting its unlink.
+        std::fs::write(copy.join("zpg-dead-00000003.zpg"), b"retired").unwrap();
         // Not ours.
         std::fs::write(copy.join("notes.txt"), b"a stranger's file").unwrap();
         assert_eq!(

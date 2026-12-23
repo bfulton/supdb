@@ -35,21 +35,10 @@ pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) {
         return;
     };
     for name in names {
-        let id = match name.strip_prefix("compact-") {
-            Some(rest) => rest
-                .strip_suffix(".tmp")
-                .and_then(|x| x.parse::<u64>().ok()),
-            None if name.starts_with("par-")
-                || name.starts_with("ord-")
-                || name.starts_with("zpg-") =>
-            {
-                name.get(4..)
-                    .and_then(|r| r.get(..r.find('-').unwrap_or(r.len())))
-                    .and_then(|x| x.parse::<u64>().ok())
-            }
-            None => None,
-        };
-        if id.is_some_and(|id| taken.contains(&id)) {
+        if name_kind(&name)
+            .and_then(|(_, id)| id)
+            .is_some_and(|id| taken.contains(&id))
+        {
             let _ = vault::remove_file(dir.join(&name));
         }
     }

@@ -2824,9 +2824,10 @@ impl Db {
             drop(std::ptr::read(&me.drain_run));
         }
         me.lock.release();
-        // The lock's own description last, as the kernel closes a dead
-        // process's: given up above by its unlock.
+        // The lock's own descriptions last, `LOCK`'s and the directory's, as
+        // the kernel closes a dead process's: given up above by its unlock.
         // SAFETY: as above.
+        drop(unsafe { std::ptr::read(&me.lock.dir) });
         drop(unsafe { std::ptr::read(&me.lock.file) });
     }
 
@@ -3157,7 +3158,7 @@ impl Db {
             live.filter_map(zfile::zpg_name_for).collect();
         let mut removed = 0;
         for name in vault::names(dir)? {
-            if zfile::is_zpg_file(&name)
+            if matches!(name_kind(&name), Some((Named::Form, _)))
                 && !claimed.contains(&name)
                 && vault::remove_file(dir.join(&name)).is_ok()
             {
