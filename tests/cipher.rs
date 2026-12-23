@@ -2875,29 +2875,52 @@ fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
         .iter()
         .rfind(|(n, _)| n.starts_with("wal-"))
         .expect("a log");
+    // The state each cut opens as, or none where the open refuses it: the
+    // cuts in four parts, each opened on a thread and in a directory of its
+    // own.
+    let cuts: Vec<usize> = (0..bytes.len()).step_by(7).chain([bytes.len()]).collect();
+    let opened: Vec<Option<usize>> = std::thread::scope(|s| {
+        let parts: Vec<_> = cuts
+            .chunks(cuts.len().div_ceil(4))
+            .enumerate()
+            .map(|(i, part)| {
+                let (pristine, history) = (&pristine, &history);
+                s.spawn(move || {
+                    let dir = common::scratch_name(&format!("cut-{i}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let states = part.iter().map(|&cut| {
+                        restore(&dir, pristine);
+                        std::fs::write(dir.join(log), &bytes[..cut]).unwrap();
+                        let db = match Db::open(&dir, tiny(4)) {
+                            Ok(db) => db,
+                            Err(e) if e.to_string().contains("a durable commit is missing") => {
+                                return None;
+                            }
+                            Err(e) => panic!("cut at {cut}: {e}"),
+                        };
+                        let d = digest_of(&db);
+                        let at = history.iter().position(|&h| h == d);
+                        assert!(at.is_some(), "cut at {cut}: a state the store never held");
+                        at
+                    });
+                    let states: Vec<_> = states.collect();
+                    std::fs::remove_dir_all(&dir).unwrap();
+                    states
+                })
+            })
+            .collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    assert_eq!(opened.len(), cuts.len(), "every cut was opened");
     let mut last = 0;
     let mut states = std::collections::BTreeSet::new();
-    let mut named = 0;
-    for cut in (0..bytes.len()).step_by(7).chain([bytes.len()]) {
-        restore(&dir, &pristine);
-        std::fs::write(dir.join(log), &bytes[..cut]).unwrap();
-        let db = match Db::open(&dir, tiny(4)) {
-            Ok(db) => db,
-            Err(e) if e.to_string().contains("a durable commit is missing") => {
-                named += 1;
-                continue;
-            }
-            Err(e) => panic!("cut at {cut}: {e}"),
-        };
-        let d = digest_of(&db);
-        let at = history
-            .iter()
-            .position(|&h| h == d)
-            .unwrap_or_else(|| panic!("cut at {cut}: a state the store never held"));
+    for (&cut, &at) in cuts.iter().zip(&opened) {
+        let Some(at) = at else { continue };
         assert!(at >= last, "cut at {cut}: state {at} after state {last}");
         last = at;
         states.insert(at);
     }
+    let named = opened.iter().filter(|at| at.is_none()).count();
     assert_eq!(last, history.len() - 1, "the whole log is the whole store");
     assert!(states.len() > 3, "the cuts fell in {} states", states.len());
     assert!(
