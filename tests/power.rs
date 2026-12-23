@@ -2840,7 +2840,14 @@ fn a_held_log_is_copied_with_no_step_that_loses_a_commit() {
                 let (d, s) = make("refused");
                 let (mut at, mut copied) = (0, false);
                 let real = d.clone();
+                // The open's own calls: the segment work's thread, which it
+                // starts, syncs the directory too, on either side of the
+                // open's return.
+                let me = std::thread::current().id();
                 s.fault(Box::new(move |w: &str, p: &Path| {
+                    if std::thread::current().id() != me {
+                        return None;
+                    }
                     let held = p.to_string_lossy().ends_with("held.tmp");
                     let hit = match call {
                         "fsync the directory" => w == "fsync" && copied && p == real,
