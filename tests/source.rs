@@ -6053,6 +6053,54 @@ fn no_script_takes_a_flag_only_gnus_tools_have() {
     assert!(read > 30, "{read} scripts read");
 }
 
+/// `scripts/check.sh dev` ends in the duet, which only Linux on x86-64 can
+/// measure: elsewhere a change that leaves the engine as its base has it is
+/// green still, and one of the engine's is refused.
+#[test]
+fn a_duet_of_an_engine_that_did_not_move_is_green_on_any_machine() {
+    let at = common::scratch("duet");
+    let write = |p: &str, text: &str| {
+        let p = at.join(p);
+        std::fs::create_dir_all(p.parent().expect("a directory")).expect("made");
+        std::fs::write(p, text).expect("written");
+    };
+    let duet = std::fs::read_to_string(root().join("bench/scripts/duet.sh")).expect("the duet");
+    write("tree/bench/scripts/duet.sh", &duet);
+    write("tree/src/lib.rs", "");
+    write("tree/README.md", "");
+    write("bin/uname", "#!/bin/sh\necho Darwin arm64\n");
+    let run = |line: &str| {
+        let sh = format!("chmod +x bin/uname && PATH=\"$PWD/bin:$PATH\" && cd tree && {line}");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &sh])
+            .current_dir(&at)
+            .output()
+            .expect("a shell");
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let made = run("git init -q && git add -A && \
+         git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm base");
+    assert_eq!(made.0, Some(0), "{}", made.1);
+    let duet = "PERF_BASE=HEAD sh bench/scripts/duet.sh 5";
+    write("tree/README.md", "a word\n");
+    let (code, said) = run(duet);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("there is nothing to measure"), "{said}");
+    for engine in ["tree/src/lib.rs", "tree/src/new.rs"] {
+        write(engine, "// moved\n");
+        let (code, said) = run(duet);
+        assert_eq!(code, Some(2), "{said}");
+        let last = said.trim_end().lines().last().unwrap_or_default();
+        assert!(last.contains("perf runs on Linux on x86-64"), "{said}");
+        write("tree/src/lib.rs", "");
+    }
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
 /// Every cargo line of the coverage run takes the cipher, without which the
 /// cipher's tests are no tests, and its ranges of the fuzz are the test
 /// group's.
