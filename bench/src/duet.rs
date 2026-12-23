@@ -11,6 +11,15 @@ struct Duet {
     side: usize,
 }
 
+/// What this process's sides spun in `meet`, in microseconds of CPU.
+static SPUN_US: AtomicU64 = AtomicU64::new(0);
+
+/// The CPU this process has spent waiting for the other side, which is no
+/// phase's work.
+pub fn spun_us() -> u64 {
+    SPUN_US.load(SeqCst)
+}
+
 const WAIT: Duration = Duration::from_secs(60);
 
 fn duet() -> Option<&'static Duet> {
@@ -51,11 +60,13 @@ pub fn on() -> bool {
 pub fn meet() {
     let Some(d) = duet() else { return };
     let round = d.word(0, d.side).fetch_add(1, SeqCst) + 1;
+    let cpu = crate::run::thread_cpu_us();
     let t = Instant::now();
     while d.word(0, 1 - d.side).load(SeqCst) < round {
         assert!(t.elapsed() < WAIT, "the duet's other side never came");
         std::thread::yield_now();
     }
+    SPUN_US.fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
 }
 
 /// This side has made the pass it is in; whether the other has too.
