@@ -1089,7 +1089,6 @@ const CHANGES_NOTHING: &[(&str, &str)] = &[
     ),
     ("dlsym", "resolves a symbol, std's weak symbols"),
     ("pthread_setname_np", "names a thread"),
-    ("posix_fadvise", "advises the page cache"),
     ("madvise", "advises a mapping"),
     ("mincore", "reads a mapping's residency"),
     ("munmap", "unmaps"),
@@ -1479,6 +1478,102 @@ fn a_reopened_stores_failed_sync_for_its_spare_run_is_kept() {
     drop(db);
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The layer's error owed to a description goes with it: a descriptor closed
+/// before it was told leaves its number to the next description of the same
+/// file, whose sync answers for itself.
+#[test]
+fn a_descriptors_owed_error_is_not_its_numbers_next_owners() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let d = std::fs::canonicalize(scratch("everysync-number")).unwrap();
+    // A number no other test's open is given, since each takes the least.
+    let high = |least: i32| {
+        let f = std::fs::File::open(&d).unwrap();
+        // SAFETY: a duplicate of a descriptor `f` keeps open, owned here.
+        unsafe {
+            let n = libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, least);
+            assert!(n >= least, "no number from {least} on");
+            std::fs::File::from_raw_fd(n)
+        }
+    };
+    for told in [true, false] {
+        let s = cutfs::watch(&[&d]);
+        let (one, other) = (high(700), high(800));
+        s.fault(Box::new(|w, _| (w == "fsync").then_some(libc::EIO)));
+        one.sync_all().unwrap_err();
+        s.fault(Box::new(|_, _| None));
+        if told {
+            let e = other.sync_all().unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::EIO), "the premise: owed");
+        }
+        let number = other.as_raw_fd();
+        drop(other);
+        let next = high(number);
+        assert_eq!(next.as_raw_fd(), number, "the premise: the same number");
+        next.sync_all().unwrap();
+        drop((one, next, s));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A rewrap whose last step fails, the sync of the directory that names the
+/// new marker, says that the marker was written: the store is under the new
+/// key, as the marker's own word says, and asked again from the new key to
+/// itself the rewrap ends well. One that fails before the marker has its
+/// name says no such thing, and leaves the store under the old key.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_rewrap_that_failed_says_which_marker_stands() {
+    let key = |n: u8| {
+        supdb::StoreCipher::new(common::Gcm::new(&[n; 32]), common::Gcm::new).key_id(u64::from(n))
+    };
+    let opts = |n: u8| Options {
+        encryption: supdb::Encryption::Cipher(key(n)),
+        ..common::options()
+    };
+    const WRITTEN: &str = "new marker was written and stands";
+    // A creation's marker replaces none, and its failure says nothing of one.
+    let d = std::fs::canonicalize(scratch("everysync-marker")).unwrap();
+    let s = cutfs::watch(&[&d]);
+    let root = d.clone();
+    s.fault(Box::new(move |w, p| {
+        (w == "fsync" && p == root && root.join("supdb.cipher").exists()).then_some(libc::EIO)
+    }));
+    let e = Db::create(&d, opts(1)).map(drop).unwrap_err();
+    assert!(s.faults() > 0, "premise: the marker's directory: {e}");
+    assert!(!e.to_string().contains("new marker"), "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{e}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    for (of_dir, stands) in [(false, 1u8), (true, 2)] {
+        let d = std::fs::canonicalize(scratch("everysync-rewrap")).unwrap();
+        let mut db = Db::create(&d, opts(1)).unwrap();
+        db.put(b"k", b"v");
+        db.close().unwrap();
+        let s = cutfs::watch(&[&d]);
+        let root = d.clone();
+        s.fault(Box::new(move |w, p| {
+            (w == "fsync" && (p == root) == of_dir).then_some(libc::EIO)
+        }));
+        let e = supdb::cipher_rewrap(&d, &key(1), &key(2)).unwrap_err();
+        assert_eq!(s.faults(), 1, "premise: a sync failed: {e}");
+        s.fault(Box::new(|_, _| None));
+        assert_eq!(e.to_string().contains(WRITTEN), of_dir, "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Io, "{e}");
+        assert_eq!(supdb::cipher_key_id(&d).unwrap(), Some(u64::from(stands)));
+        let other = 3 - stands;
+        Db::open(&d, opts(other)).map(drop).unwrap_err();
+        supdb::cipher_rewrap(&d, &key(stands), &key(2)).unwrap();
+        let db = Db::open(&d, opts(2)).unwrap();
+        let mut got = Vec::new();
+        db.read_all(b"k", common::vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        assert_eq!(got, [b"v"]);
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// In a store kept in one file every seal writes the data file through a

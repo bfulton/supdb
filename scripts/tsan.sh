@@ -162,6 +162,7 @@ CARGO_TARGET_DIR="$work/target-tree" cargo +"$NIGHTLY" test -Zbuild-std --target
 litmus="it counts how often the processor reorders two threads, which the sanitizer's own work hides"
 trim="it waits for a trim of the C library's allocator, and the sanitizer has its own"
 cuts="it opens a store at every step of a run, one after another, and does not end in half an hour"
+fork="the sanitizer ends a child forked beside threads where it starts one or lets go of one of its parent's"
 long="it does not end in a quarter hour, and tests/fuzz.rs reads the same forms"
 # What only the fuzz reads: the forms and the options varied.
 export ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_ZPAGES=1
@@ -174,7 +175,9 @@ python3 scripts/sanbins.py tsan "WARNING: ThreadSanitizer: " "$work/logs" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
-  "alloc_peaks=its one test is run by name alone" \
+  "lock::a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents=$fork" \
+  "lock::a_forked_child_opens_a_store_its_parent_has_closed=$fork" \
+  "lock::a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one=$fork" \
   "power=$cuts" "everysync=$cuts" "zpages=$long" \
   "durable::every_honest_power_cut*=$cuts" \
   "durable::damage_to_a_paged_log*=$cuts" \

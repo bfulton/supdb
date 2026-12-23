@@ -73,10 +73,86 @@ impl Bytes for Ensured {
     }
 }
 
-/// Every byte of `reads` lies inside `plan` (both merged). A checksummed
-/// index verifies each 16 KiB piece once per reader, so a walk reads
-/// exactly its plans the first time it touches a piece and less after; the
-/// contract a range-fetching host relies on is that it never reads more.
+/// A source that answers one bit wrong at one of its reads: of the read
+/// `wrong.0`, counted from none, the byte `wrong.1`.
+struct WrongOnce {
+    data: Vec<u8>,
+    wrong: Option<(usize, usize)>,
+    /// How long each read was.
+    reads: RefCell<Vec<usize>>,
+}
+
+impl Bytes for WrongOnce {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        dst.copy_from_slice(&self.data[off as usize..off as usize + dst.len()]);
+        let mut reads = self.reads.borrow_mut();
+        if let Some((_, byte)) = self.wrong.filter(|w| w.0 == reads.len()) {
+            dst[byte] ^= 1 << (byte % 8);
+        }
+        reads.push(dst.len());
+        Ok(())
+    }
+}
+
+/// The version, and each key and its count; how many reads the open made;
+/// and every read's length.
+type Counted = (((u64, u64), Vec<(Vec<u8>, u64)>), usize, Vec<usize>);
+
+/// What a sparse reader hands out is what it checked: a source wrong at any
+/// one byte of any one read of an open or of a walk fails it or leaves its
+/// answer right, the directory resident and not, planned from the extension
+/// and not.
+#[test]
+fn a_source_wrong_at_one_read_is_refused_or_answered_right() {
+    let all = keys_and_values(60);
+    let path = common::scratch("wrong-once").join("index.supdb");
+    build_segment(&path, &all);
+    let raw = std::fs::read(&path).unwrap();
+    let mut bare = raw.clone();
+    assert_ne!(bare[1024..1032], [0; 8], "an extension to take out");
+    bare[1024..1032].fill(0);
+    let mut refused = [0, 0];
+    for (data, resident_directory) in [(&raw, false), (&raw, true), (&bare, false), (&bare, true)] {
+        let run = |wrong| -> supdb::Result<Counted> {
+            let src = WrongOnce {
+                data: data.clone(),
+                wrong,
+                reads: RefCell::new(Vec::new()),
+            };
+            let opts = supdb::BlobOptions {
+                resident_directory,
+                ..Default::default()
+            };
+            let sparse = SparseBlob::open_with(src, opts)?;
+            let opened = sparse.source().reads.borrow().len();
+            let mut got = Vec::new();
+            sparse.dictionary_counts(b"", None, |k, n| {
+                got.push((k.to_vec(), n));
+                true
+            })?;
+            let reads = sparse.source().reads.borrow().clone();
+            Ok(((sparse.version(), got), opened, reads))
+        };
+        let (want, opened, reads) = run(None).expect("a source always right");
+        assert_eq!(want.1.len(), all.len());
+        assert!(0 < opened && opened < reads.len());
+        for (at, &n) in reads.iter().enumerate() {
+            for byte in 0..n {
+                match run(Some((at, byte))) {
+                    Ok((got, ..)) => assert!(got == want, "read {at} wrong at {byte}: Ok"),
+                    Err(_) => refused[usize::from(at >= opened)] += 1,
+                }
+            }
+        }
+    }
+    assert!(refused.iter().all(|&n| n >= 1000), "{refused:?}");
+}
+
+/// Every byte of `reads` lies inside `plan` (both merged): the contract a
+/// range-fetching host relies on is that a reader never reads more.
 fn within(reads: &[(u64, u64)], plan: &[(u64, u64)]) -> bool {
     let plan = merged(plan);
     merged(reads)
@@ -262,8 +338,7 @@ fn check_shape(path: &Path, all: &[(Vec<u8>, Vec<Vec<u8>>)], shape: &str) {
         );
 
         // The plans: phase one reads nothing, phase two reads within phase
-        // one, and the walk reads within both -- exactly, the first time a
-        // piece is touched, and less once its checksum has been verified.
+        // one, and the walk reads both exactly.
         touched();
         let p1 = sparse.dictionary_plan(&lo, hi);
         assert!(
@@ -287,9 +362,10 @@ fn check_shape(path: &Path, all: &[(Vec<u8>, Vec<Vec<u8>>)], shape: &str) {
             .expect("walk");
         let both: Vec<(u64, u64)> = p1.iter().chain(p2.iter()).copied().collect();
         let tw = touched();
-        assert!(
-            within(&tw, &both),
-            "{label}: the walk must read within its two plans: {tw:?} vs {both:?}"
+        assert_eq!(
+            merged(&tw),
+            merged(&both),
+            "{label}: the walk must read its two plans"
         );
         assert_eq!(
             got, want,

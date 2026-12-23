@@ -149,6 +149,26 @@ pub(super) fn zpg_fields(seg: &str) -> Option<(u64, u64)> {
     Some((super::Db::name_id(seg)?, super::Db::name_end_seq(seg)?))
 }
 
+/// The segment named `seg` as a trace names it: by its form file's name,
+/// which is of its ids alone. A partition's own carries the first bytes of
+/// two of its keys, which a store under a cipher prints nowhere.
+#[cold]
+pub(super) fn trace_name(seg: &str) -> String {
+    zpg_fields(seg).map_or_else(|| "-".to_string(), |(id, end)| zpg_name(id, end))
+}
+
+#[cfg(test)]
+#[test]
+fn a_trace_names_a_partition_by_its_ids_alone() {
+    let name = "par-00000007-0000000000000009-736563-736564.sup";
+    assert!(name.contains("736563"), "premise: a fence in it: {name}");
+    let said = trace_name(name);
+    assert!(
+        said.contains("00000007") && !said.contains("736563"),
+        "{said}"
+    );
+}
+
 /// Whether the segments named `a` and `b` address one form file: the same
 /// two fields (`zpg_fields`), never the same name. Every check of a build
 /// in flight asks this, since a promotion re-opens a partition under a new
@@ -8319,13 +8339,15 @@ impl Images for PieceImages<'_> {
 
 /// What a build does about the cache its segment is read through, at the
 /// three places it has something to say: before a page is filled from a
-/// rank, once a page is written and the walk stands at the next rank, and
+/// rank, once a page is written or a record no page holds is passed and the
+/// walk stands at the next rank, and
 /// at the walk's end. A type and not a value, so a plain store's build is
 /// the code it was and a build under a cipher has none of it.
 trait Walked {
     /// Before the fill at `rank`.
     fn ahead(&mut self, rank: usize, plan: &BuildPlan);
-    /// A page written; the walk stands at `rank` of `nkeys`.
+    /// A page written, or a record no page holds passed; the walk stands at
+    /// `rank` of `nkeys`.
     fn passed(&mut self, rank: usize, nkeys: usize, plan: &BuildPlan);
     /// The walk over.
     fn done(&mut self, plan: &BuildPlan);
@@ -8429,7 +8451,7 @@ impl Walked for Mapped<'_> {
 /// the records' ciphertext asked for a window ahead of the walk, since the
 /// envelope is mapped for far-apart reads and nothing else reads ahead of
 /// a walk, and dropped behind it where the plan says so. And a rest at
-/// each page written, where nothing the walk was lent is read again -- a
+/// each page written and each record no page holds, where nothing the walk was lent is read again -- a
 /// page's images are asked for by the fill that reads them -- so the
 /// store's cache gives back what the pages before were read from, and
 /// waits where it is past its budget.
@@ -8720,6 +8742,7 @@ fn write_pages<I: Images, W: Walked>(
                 bloom.insert(&facts.key_hash, key);
                 last_nopage = Some(why);
                 rank += 1;
+                by.passed(rank, nkeys, plan);
             }
             Fill::End => return Err(super::err("z build: the walk ran past the last record")),
             Fill::Mismatch => {

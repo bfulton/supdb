@@ -336,7 +336,9 @@ pub(super) fn merge_dir_sync(counts: Option<&Shared>, dir_held: &mut vault::Held
 /// What a merge's walk does at each of its steps about the cache its
 /// inputs are read through (`merge_ranks`): nothing, for a plain store's,
 /// whose inputs are the page cache's; a rest of its hold every
-/// `MERGE_REST` steps, for a store's under a cipher (`pager::Hold`). A
+/// `MERGE_REST` steps, or sooner where a pass waits on it or its streams
+/// have written their share (`Hold::wanted`), for a store's under a cipher
+/// (`pager::Hold`). A
 /// type and not a value, so the walk a plain store's merge runs has no
 /// step counted and nothing asked.
 pub(super) trait MergeRest: Copy {
@@ -382,7 +384,7 @@ impl MergeRest for &pager::Hold {
     #[inline(always)]
     fn step(self, steps: usize) -> bool {
         let idled = self.took_idle();
-        if steps.is_multiple_of(MERGE_REST) {
+        if steps.is_multiple_of(MERGE_REST) || self.wanted() {
             self.rest();
             return true;
         }
@@ -771,7 +773,8 @@ impl<'a> Slicer<'a> {
 ///
 /// `rest` is the merge's hold on a cache its inputs are read through
 /// (`MergeRest`; `pager::Hold`, for a store under a cipher): every
-/// `MERGE_REST` steps the walk rests it, which lets the cache give back
+/// `MERGE_REST` steps, and sooner where it is asked to (`MergeRest::step`),
+/// the walk rests it, which lets the cache give back
 /// what the steps before read, and asks again for the one thing it holds
 /// across a step, each input's key.
 pub(super) fn merge_ranks<R: MergeRest>(
@@ -1041,18 +1044,22 @@ impl Drop for Unlent {
 }
 
 /// The keys of a scan between two rests, in a store under a cipher
-/// (`Reader::scan_rested`): what a scan is lent of the store's files it
-/// holds until its next rest, so this many keys' records and values are
-/// the most a scan of any length keeps the cache from giving back.
+/// (`Reader::scan_rested`), at the most: what a scan is lent of the store's
+/// files it holds until its next rest, so wide records are walked fewer at
+/// a time (`Reader::rest_keys`).
 pub(super) const SCAN_REST: usize = 1024;
+
+/// The bytes of records a scan passes between two rests, at the most
+/// (`Reader::rest_keys`), but for one key's own.
+pub(super) const SCAN_REST_BYTES: u64 = 4 << 20;
 
 /// The keys of the first page of a scan with an end (`Reader::scan_below`).
 pub(super) const RANGE_PAGE: usize = 16;
 
 /// The steps of a merge's walk between two rests of its hold on the
-/// store's cache (`merge_ranks`): what a step reads stays lent until the
-/// next rest, so this many keys' records and values are the most a merge
-/// keeps the cache from giving back.
+/// store's cache (`merge_ranks`), at the most: what a step reads stays lent
+/// until the next rest, and one the cache waits on, or one that has read
+/// megabytes beside it, comes at the next step (`pager::Hold::wanted`).
 pub(super) const MERGE_REST: usize = 256;
 
 /// One output of a merge: the ranks it holds, the fence it must contain,
