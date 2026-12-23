@@ -638,11 +638,10 @@ impl Db {
     /// or in the segments a slot names.
     pub(super) fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> Result<bool> {
         let mut whole = true;
-        for (seg, ord) in Db::with_ords(names) {
-            vault::from_device(dir.join(seg))?;
-            if let Some(ord) = ord {
-                vault::from_device(dir.join(ord))?;
-            }
+        // Not their ordered indexes, which an open makes again from the
+        // segments' keys where they do not check out.
+        for name in names {
+            vault::from_device(dir.join(name))?;
         }
         for name in names {
             let seg = match Seg::open(
