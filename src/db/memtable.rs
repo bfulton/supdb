@@ -720,8 +720,9 @@ pub(super) struct MemTable {
     /// Whether an entry may hold no chunk: a rollback put back the head of
     /// a key its batch brought (`unlink_staged`).
     pub(super) unwritten: std::sync::atomic::AtomicBool,
-    /// The bytes of keys and chunks rollbacks left in the arenas with
-    /// nothing naming them (`unlink_staged`).
+    /// The bytes rollbacks left in the table for nothing it holds: the
+    /// batches' chunks, the keys they brought with their entries, and
+    /// every word they logged (`unlink_staged`).
     pub(super) hole_bytes: AtomicUsize,
     /// Indexes a rebuild replaced, each with the epoch it was retired at,
     /// freed once no reader is pinned before that epoch. Writer-only.
@@ -1629,6 +1630,12 @@ mod writer_seal {
 pub(super) const TOMB_LEN: u32 = u32::MAX;
 /// A chunk: the previous chunk's offset, the value's length, the value.
 pub(super) const CHUNK_HDR: usize = 12;
+
+/// What an entry takes of its table beside its key and its chunks: itself,
+/// and its slot in an index no more than half full.
+const ENTRY_LAID: usize = std::mem::size_of::<MemEntry>() + 16;
+/// A write's word in the log.
+const LOGGED: usize = 4;
 
 pub(super) struct MemEntry {
     /// The high half of the key's hash: what the index derives a slot
@@ -5609,12 +5616,13 @@ impl MemTable {
             if id >= len {
                 debug_assert_eq!(at, NO_CHUNK, "a key no commit wrote");
                 let key = self.key_of(Entry::fat(e));
-                hole += key.len();
+                hole += ENTRY_LAID + key.len();
                 greatest = greatest.max(Some(key));
                 self.unwritten.store(true, AtomicOrdering::Release);
             }
             self.log_write(w.by_ref(), id, false);
         }
+        hole += LOGGED * (self.log_len() - log);
         self.hole_bytes.fetch_add(hole, AtomicOrdering::Relaxed);
         self.commit(w);
         Ok(greatest)
@@ -5623,11 +5631,17 @@ impl MemTable {
     /// Whether the hole a rollback would leave (`unlink_staged`), with the
     /// ones before it, would outweigh what the last commit left written:
     /// the table is made again instead (`copy_committed`), which costs no
-    /// more than the batches that left the holes did.
+    /// more than the batches that left the holes did. By the bytes of the
+    /// chunks, the entries and the log's words together: a batch of many
+    /// new keys leaves few bytes of values. The keys' own bytes are counted
+    /// once their batch is dropped.
     pub(super) fn outweighed(&self, w: Writing<'_>) -> bool {
-        let wm = self.committed_at().2 as usize;
+        let laid = |log: usize, len: usize, vals: usize| LOGGED * log + ENTRY_LAID * len + vals;
+        let (log, len, wm) = self.committed_at();
+        let left = laid(log, len, wm as usize);
+        let hole = laid(self.log_len(), self.len(), self.vals.tail(w)) - left;
         let holes = self.hole_bytes.load(AtomicOrdering::Relaxed);
-        self.vals.tail(w) - wm + holes > wm.saturating_sub(holes)
+        hole + holes > left.saturating_sub(holes)
     }
 
     /// The entries that hold a chunk, which are all of them but where a
@@ -5637,9 +5651,22 @@ impl MemTable {
         if !self.unwritten.load(AtomicOrdering::Acquire) {
             return n;
         }
-        (0..n)
-            .filter(|&i| MemTable::head(self.entry(i)) != NO_CHUNK)
-            .count()
+        (0..n).filter(|&i| self.holds(i)).count()
+    }
+
+    /// Whether entry `id` holds a chunk (`unwritten`).
+    fn holds(&self, id: usize) -> bool {
+        MemTable::head(self.entry(id)) != NO_CHUNK
+    }
+
+    /// Whether `slots`, each entry named at most once, are the entries that
+    /// hold a chunk and no others (`entries_held`): as many, and in a table
+    /// a rollback may have left an entry without one in, each asked, since
+    /// one such named for one that holds a chunk leaves the count equal.
+    pub(super) fn all_held(&self, mut slots: impl ExactSizeIterator<Item = u32>) -> bool {
+        slots.len() == self.entries_held()
+            && (!self.unwritten.load(AtomicOrdering::Acquire)
+                || slots.all(|i| self.holds(i as usize)))
     }
 
     /// Writer: a new entry, its key and first chunk written, published by
@@ -6389,7 +6416,7 @@ impl MemTable {
         // A key only a dropped batch wrote is none of the table's.
         let unwritten = self.unwritten.load(AtomicOrdering::Acquire);
         for i in 0..n {
-            if unwritten && MemTable::head(self.entry(i)) == NO_CHUNK {
+            if unwritten && !self.holds(i) {
                 continue;
             }
             let (a, b) = key_prefix(self.key_of(self.entry(i)));

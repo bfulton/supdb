@@ -20841,6 +20841,9 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     assert_eq!(want.len(), 3);
     db.seal().unwrap();
     assert_eq!(whole(&db), want, "while its seal stands");
+    for k in [&b"a"[..], b"b", b"gone-3"] {
+        assert_eq!(db.count(k).unwrap(), 1, "counted from its entry");
+    }
     db.flush().unwrap();
     db.settle().unwrap();
     assert_eq!(whole(&db), want, "sealed");
@@ -21059,6 +21062,46 @@ fn a_store_that_only_rolls_back_keeps_its_table_bounded() {
         db.run_attends().is_some(),
         "a run opens above what the store holds, under the key dropped"
     );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What dropped batches leave is held to the table's content by all they
+/// leave of it: keys with no value's bytes leave their entries, their places
+/// in the index and their words in the log.
+#[test]
+fn dropped_keys_of_no_value_are_held_to_the_tables_bytes() {
+    let d = scratch("dur-contract-rollback-entries");
+    let opts = Options {
+        seal_bytes: 256 << 20,
+        seal_max_pct: 0,
+        ..base()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let live = 16 << 20;
+    db.append(b"k", &vec![b'v'; live]);
+    db.commit().unwrap();
+    let charged = |db: &Db| {
+        let of = |(k, v): (String, u64)| (k == "mem_charged").then_some(v as usize);
+        db.memory_census().into_iter().find_map(of).unwrap()
+    };
+    let (before, mut most) = (charged(&db), 0);
+    let mut n = 0u32;
+    for _ in 0..1000 {
+        for _ in 0..2000 {
+            db.append(format!("z-{:06}", n % 1_000_000).as_bytes(), b"");
+            n = n.wrapping_add(7);
+        }
+        db.rollback().unwrap();
+        most = most.max(charged(&db));
+    }
+    assert!(before >= live, "premise: the value's bytes are counted");
+    assert!(db.seal_waits().tables_remade > 1, "premise: made again");
+    assert!(
+        most < before + 2 * live,
+        "{most} bytes of tables for {before} committed"
+    );
+    assert_eq!(whole(&db).len(), 1);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

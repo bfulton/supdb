@@ -231,3 +231,88 @@ fn a_shared_table_is_full_at_the_end_of_what_it_addresses() {
         st.claimed.store(0, AtomicOrdering::Relaxed);
     }
 }
+
+/// What a dropped batch leaves is counted by all of it -- its chunks, its
+/// keys with their entries, and the log's words for its writes and for their
+/// taking out -- and a batch is weighed against what is committed by the
+/// same bytes, to the byte.
+#[test]
+fn a_dropped_batch_is_weighed_by_all_it_leaves() {
+    // SAFETY: each table is this test's own, written on its thread, a proof
+    // at a time.
+    let writing = || unsafe { Writing::for_test() };
+    let rd = Readers::new(false);
+    let keys = 100;
+    // A committed value of `n` bytes, and a batch of new keys with none.
+    let staged = |n: usize| {
+        let m = MemTable::new(BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        })
+        .unwrap();
+        let write = |k: &[u8], v: &[u8]| {
+            m.room(writing(), k.len(), MemTable::append_bytes(v), &rd)
+                .unwrap();
+            m.append(writing(), m.head.seed.hash(k), k, v, &rd)
+        };
+        write(b"live", &vec![b'v'; n]);
+        m.commit(writing());
+        for i in 0..keys {
+            write(format!("{i:04}").as_bytes(), b"");
+        }
+        m
+    };
+    // A key: a chunk's header, an entry of 24 bytes, two slots of eight and
+    // a word of the log. The value's own key takes as much.
+    let one = 12 + 24 + 16 + 4;
+    let even = keys * one - one;
+    assert!(
+        !staged(even).outweighed(writing()),
+        "as much as is committed"
+    );
+    let m = staged(even - 1);
+    assert!(m.outweighed(writing()), "a byte more");
+    m.unlink_staged(writing()).unwrap();
+    let left = m.hole_bytes.load(AtomicOrdering::Relaxed);
+    assert_eq!(
+        left,
+        keys * (one + 4 + 4),
+        "with each key and its second word"
+    );
+}
+
+/// A list of a rolled back table's entries is what it holds by the entries
+/// it names and not by their number: one that names a dropped batch's key in
+/// a committed one's place is as long.
+#[test]
+fn a_list_of_a_tables_entries_is_held_to_the_ones_it_names() {
+    let m = MemTable::new(BlockShape {
+        index_populated: false,
+        seed: crate::db::test_seed(),
+        pool: None,
+        tables: None,
+    })
+    .unwrap();
+    // SAFETY: the table is this test's own, written on its thread, a proof
+    // at a time.
+    let writing = || unsafe { Writing::for_test() };
+    let rd = Readers::new(false);
+    let write = |k: &[u8]| {
+        m.room(writing(), k.len(), MemTable::append_bytes(b"v"), &rd)
+            .unwrap();
+        m.append(writing(), m.head.seed.hash(k), k, b"v", &rd)
+    };
+    let held = |ids: &[u32]| m.all_held(ids.iter().copied());
+    write(b"a");
+    write(b"b");
+    m.commit(writing());
+    assert!(held(&[1, 0]) && !held(&[0]), "no batch dropped");
+    write(b"c");
+    m.unlink_staged(writing()).unwrap();
+    assert_eq!((m.len(), m.entries_held()), (3, 2), "premise");
+    assert!(held(&[1, 0]));
+    assert!(!held(&[1, 2]), "a dropped key for a committed one");
+    assert!(!held(&[0, 1, 2]) && !held(&[1]));
+}
