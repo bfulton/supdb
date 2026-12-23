@@ -10,6 +10,7 @@ fn counted(name: &str, paged: bool) -> (PathBuf, Db) {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
     let mut db = Db::create(
         &d,
         Options {
@@ -21,6 +22,8 @@ fn counted(name: &str, paged: bool) -> (PathBuf, Db) {
             zpages: ZPages::Auto,
             zpages_under_cipher: true,
             publish_in_background: false,
+            // The faults a test's own, whatever the page cache does.
+            zpages_inject: Some(inject),
             ..Options::default()
         },
     )
