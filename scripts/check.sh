@@ -93,9 +93,10 @@
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
 #   lint     clippy at -D warnings, for this host and for the macOS target,
-#            each with the cipher and without, and for the library as it
-#            ships, without the tests' seams and reading no environment
-#            (scripts/shipped/clippy.toml), with its cipher and without;
+#            each with the cipher and without, for the library over musl, and
+#            for the library as it ships, without the tests' seams and
+#            reading no environment (scripts/shipped/clippy.toml), with its
+#            cipher and without;
 #            and for the developer command (supdev/), both targets;
 #            rustdoc both ways; the format
 #            gate, on Linux the door (scripts/door: the
@@ -712,6 +713,11 @@ for g in $groups; do
         cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
           --target-dir target/supdev --target "$mac" -- -D warnings
       fi
+      # The library over musl, whose calls and constants in the `libc` crate
+      # are fewer than glibc's: no other check compiles it so.
+      say "lint: musl"
+      cargo clippy --release --lib --target x86_64-unknown-linux-musl -- -D warnings
+      cargo clippy --release --lib --features cipher --target x86_64-unknown-linux-musl -- -D warnings
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from
       # a public item's doc to a private one, or to a name that is gone,

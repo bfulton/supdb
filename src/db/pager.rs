@@ -1310,9 +1310,10 @@ impl Pager {
     fn run(me: Weak<Pager>) {
         #[cfg(target_os = "linux")]
         if let Some(p) = me.upgrade() {
+            // By its number: a glibc before 2.30 has no `gettid`.
             // SAFETY: a call with no arguments that only reads.
-            p.tid
-                .store(i64::from(unsafe { libc::gettid() }), Ordering::Release);
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            p.tid.store(tid as i64, Ordering::Release);
         }
         loop {
             let Some(p) = me.upgrade() else {
