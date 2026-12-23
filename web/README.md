@@ -129,6 +129,11 @@ through `FileSystemSyncAccessHandle.read(buf, {at})`, which is synchronous.
 Sync access handles exist only inside a Web Worker, so the reader runs in
 `worker.mjs`.
 
+The worker's `open` message takes an `integrity`, a Subresource Integrity
+string such as `sha384-…`, and the platform then refuses a module at
+`wasmUrl` that does not hash to it, before any of it is compiled. On a page
+of your own, give `fetch` the same option.
+
 Downloading whole holds while an object fits a download budget. Above it,
 shard: a writer that seals one immutable object per period turns a large
 index into several objects, each under budget, and a query skips any it

@@ -8,6 +8,7 @@
 // at one that does not, 2 when the test could not run.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -431,8 +432,12 @@ function forged(change) {
   });
   let object = segment;
   let gate = null;
+  // The module comes through the platform's own fetch, which holds it to an
+  // `integrity`.
+  const platform = globalThis.fetch;
+  const module = `data:application/wasm;base64,${Buffer.from(wasm).toString("base64")}`;
   globalThis.fetch = async (url, init) => {
-    if (url === "wasm") return new Response(wasm);
+    if (url === "wasm") return platform(module, init);
     if (url === "page") return new Response("<html>no such object</html>", { status: 404 });
     if (url === "gone") {
       const e = new Error("gone");
@@ -471,6 +476,23 @@ function forged(change) {
   // A server's refusal is that, and no damaged object or module.
   assert.match((await open("page", "memory")).message, /page answered 404/);
   assert.match((await open("object", "memory", "page")).message, /page answered 404/);
+
+  // A module is compiled where it hashes to the `integrity` given, and not
+  // where it does not.
+  {
+    const { instantiate } = WebAssembly;
+    let compiled = 0;
+    WebAssembly.instantiate = (...args) => (compiled++, instantiate(...args));
+    const hash = (b) => `sha384-${createHash("sha384").update(b).digest("base64")}`;
+    const held = (integrity) =>
+      ask("open", { wasmUrl: "wasm", indexUrl: "object", source: "memory", integrity });
+    assert.equal((await held(hash(new Uint8Array(wasm)))).ok?.keys, memory.keys);
+    assert.equal(compiled, 1);
+    const other = await held(hash("another module"));
+    assert.equal(other.ok, undefined, "a module of another hash opened");
+    assert.equal(compiled, 1, "compiled before it was refused");
+    WebAssembly.instantiate = instantiate;
+  }
 
   for (const source of ["memory", "cached", "sparse", "opfs"]) {
     const held = { memory: 0, cached: 2, sparse: 2, opfs: 1 }[source];
