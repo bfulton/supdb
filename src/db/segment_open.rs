@@ -1495,7 +1495,7 @@ mod taken_over_tests {
         };
         let shared = db.shared.clone();
         Db::set_hold_bit(&shared.kept_hold, 1, true);
-        let kept = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let step = s.spawn(|| {
                 while !maint.key_check_step(std::time::Duration::from_secs(60)) {}
                 maint
@@ -1514,15 +1514,15 @@ mod taken_over_tests {
                 );
             }
             db.sweep_retired_states();
-            let kept = shared.retired.len();
+            if shared.retired.len() != 1 {
+                // Let go, the return would read what was freed: said here,
+                // and the process ended with it held.
+                eprintln!("the state the return had loaded was freed under it");
+                std::process::exit(101);
+            }
             Db::set_hold_bit(&shared.kept_hold, 1, false);
             db.maint = MaintHome::Here(step.join().unwrap());
-            kept
         });
-        assert_eq!(
-            kept, 1,
-            "the state the return had loaded was freed under it"
-        );
         let n = db.read_all(b"key-00000", |v| assert_eq!(v, [b'v'; 100]));
         assert_eq!(n.unwrap(), 1);
         drop(db);
