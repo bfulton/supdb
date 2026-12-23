@@ -330,7 +330,12 @@ fn faster() {
         );
         std::process::exit(1);
     }
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    // The shim's own seam, in the tests' build alone.
+    if std::env::var_os("CARGO_FEATURE_TESTING").is_some() {
+        build.define("FKV_TESTING", None);
+    }
+    build
         .cpp(true)
         .std("c++17")
         .opt_level(3)

@@ -106,6 +106,10 @@ for g in $groups; do
       # And the suite as it is timed: the library and the binary on the
       # engine as it ships, without its seams.
       cargo clippy --release --lib --bins -- -D warnings
+      # Without a comparator, with each alone and with none.
+      for with in "" lmdb rocksdb faster lmdb,faster; do
+        cargo clippy --release --no-default-features --features "$with" --lib --bins -- -D warnings
+      done
       # The first engine's shim (vendor/v0), with the compiler the suite
       # is linted with: its own build is the compiler its directory names
       # (scripts/v0.sh), which installs no clippy. A target of its own,
@@ -119,6 +123,7 @@ for g in $groups; do
       python3 scripts/band_depth.py --self-test
       python3 scripts/alternate.py --self-test
       python3 scripts/duet.py --self-test
+      python3 scripts/comparators.py --self-test
       sh scripts/pair-gate.sh --self-test
       sh scripts/target.sh --self-test
       python3 scripts/rocksdb_platform.py

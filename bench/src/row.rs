@@ -335,6 +335,12 @@ pub struct Row {
     /// the file where there is none, every row before the field among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<(String, String)>,
+    /// What each arm of RocksDB's and FASTER's was opened with that its
+    /// store does not ship (`engines::opened_with`), a string an arm: what
+    /// the arm's series is told apart by (`gate::SeriesArms`). Absent from
+    /// the file for the rows before it and for a row with no such arm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened: Vec<(String, String)>,
     /// What a commit holds, by workload (`Commits`): absent from the file
     /// where it is what every row before the field was run with.
     #[serde(default, skip_serializing_if = "Commits::is_default")]
@@ -614,6 +620,7 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: "rustflags: -Ctarget-cpu=x86-64-v3".into(),
             left_out: Vec::new(),
+            opened: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: vec![Measurement {

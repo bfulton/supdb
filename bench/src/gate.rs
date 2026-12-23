@@ -230,6 +230,7 @@ pub fn is_comparator(arm: &str) -> bool {
         "lmdb"
             | "lmdb-nordahead"
             | "lmdb-nosync"
+            | "lmdb-nosync-writemap"
             | "lmdb-writemap"
             | "lmdb3"
             | "lmdb3-nosync"
@@ -243,7 +244,9 @@ pub fn is_comparator(arm: &str) -> bool {
             | "rocksdb-tuned-nosync"
             | "rocksdb-tuned-nosync-enc"
             | "faster"
-    )
+            | "faster-readcache"
+            | "faster-smallpages"
+    ) || crate::engines::prices_rocksdb(arm)
 }
 
 /// A cell of a row: its workload, arm, rung and quantity.
@@ -800,7 +803,7 @@ fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String
         .filter(|((w, a, z, q), n)| {
             **n >= MIN_HISTORY
                 && !is_floor(w)
-                && !is_comparator(a)
+                && !is_comparator(arm_of(a))
                 && !crate::run::is_ops(q)
                 && !crate::run::is_secs(q)
                 && !crate::run::is_cpu(q)
@@ -844,6 +847,67 @@ pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
     Ok(rows)
 }
 
+/// The tuned RocksDB's arms that `row` opened with write buffers other than
+/// RocksDB's own and blocks of 4 KiB, under the names the arms have at
+/// RocksDB's own buffers and its guide's blocks: every one of them but
+/// those the row records at the 64 MiB RocksDB ships
+/// (`write_buffer_bytes`). What the buffers were is the row's commit's to
+/// say: four of 128 MiB with no flush at a `sync`, or buffers sized to the
+/// store, which a row records.
+pub(crate) fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
+    let shipped = |arm: &str| {
+        row.measurements.iter().any(|m| {
+            m.arm == arm
+                && is_audit(&m.workload)
+                && m.quantity == "write_buffer_bytes"
+                && m.samples.first() == Some(&(64.0 * 1024.0 * 1024.0))
+        })
+    };
+    row.measurements
+        .iter()
+        .map(|m| &m.arm)
+        .filter(|a| a.starts_with("rocksdb-tuned") || *a == "rocksdb-plain")
+        .filter(|a| !shipped(a))
+        .cloned()
+        .collect()
+}
+
+/// The arm whose series each arm of a row belongs to: its own, and of a
+/// RocksDB or FASTER arm one of the settings the row says it was opened with
+/// (`Row::opened`), so that a change of what an arm is opened with is no
+/// move of its rates. A row from before it said them is told apart by its
+/// write buffers alone (`small_buffered`).
+struct SeriesArms {
+    opened: HashMap<String, String>,
+}
+
+impl SeriesArms {
+    fn of(row: &Row) -> SeriesArms {
+        let mut opened: HashMap<String, String> = row.opened.iter().cloned().collect();
+        if opened.is_empty() {
+            for arm in small_buffered(row) {
+                opened.insert(arm, "the buffers its commit set".into());
+            }
+        }
+        SeriesArms { opened }
+    }
+
+    fn name(&self, arm: &str) -> String {
+        match self.opened.get(arm) {
+            Some(with) => format!("{arm}{SERIES_OF}{with}"),
+            None => arm.to_string(),
+        }
+    }
+}
+
+/// Between an arm's name and what its series was opened with.
+const SERIES_OF: &str = " opened with ";
+
+/// The arm of a series (`SeriesArms::name`).
+fn arm_of(series: &str) -> &str {
+    series.split(SERIES_OF).next().unwrap_or(series)
+}
+
 pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     let all = history(row, runs)?;
     let window: Vec<&Row> = all.iter().rev().take(WINDOW).collect();
@@ -853,10 +917,11 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     let mut prior: HashMap<Key, Vec<(f64, f64)>> = HashMap::new();
     let mut prior_med: HashMap<Key, Vec<f64>> = HashMap::new();
     for r in &window {
+        let series = SeriesArms::of(r);
         for m in r.measurements.iter().filter(|m| judged(m)) {
             let k = (
                 m.workload.clone(),
-                m.arm.clone(),
+                series.name(&m.arm),
                 m.size,
                 m.quantity.clone(),
             );
@@ -869,6 +934,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         }
     }
 
+    let series = SeriesArms::of(row);
     let mut findings = Vec::with_capacity(row.measurements.len());
     for m in row.measurements.iter().filter(|m| judged(m)) {
         let Some(up) = higher_is_better(&m.quantity) else {
@@ -882,7 +948,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         let med = samples.median();
         let k = (
             m.workload.clone(),
-            m.arm.clone(),
+            series.name(&m.arm),
             m.size,
             m.quantity.clone(),
         );
@@ -1179,6 +1245,7 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            opened: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
@@ -1411,6 +1478,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![
@@ -1516,6 +1584,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
@@ -2296,6 +2365,109 @@ mod tests {
         // stand under the directory, ten of each.
         assert_eq!(history(&numbered, &dir).unwrap().len(), WINDOW);
         assert_eq!(history(&first, &dir).unwrap().len(), WINDOW);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Rows whose tuned RocksDB had write buffers sized to the store are
+    /// each other's history and no other's: the arm at RocksDB's own buffers
+    /// begins a series, and joins one of rows that recorded 64 MiB; the arm
+    /// of small buffers by name has its own rows' and none of theirs.
+    #[test]
+    fn a_tuned_rocksdbs_history_is_the_rows_of_its_write_buffers() {
+        let reads = [100.0, 101.0, 99.5, 100.2, 100.8];
+        let of = |utc: &str, arm: &str, buffer: Option<f64>| {
+            let mut r = row(utc, 4, reads, [5.0, 5.1, 5.0, 5.2, 4.9]);
+            for m in &mut r.measurements {
+                m.arm = arm.to_string();
+            }
+            if let Some(b) = buffer {
+                let mut m = r.measurements[0].clone();
+                m.workload = crate::run::AUDIT_WORKLOAD.into();
+                m.quantity = "write_buffer_bytes".into();
+                m.samples = vec![b];
+                r.measurements.push(m);
+            }
+            r
+        };
+        let shipped = Some(f64::from(64 << 20));
+        let judged_against = |new: &Row, dir: &Path| {
+            let rep = gate(new, dir).unwrap();
+            assert_eq!(rep.prior_rows, WINDOW);
+            // The series an arm left is a comparator's, and no cell gone.
+            assert!(rep.gone.is_empty(), "{:?}", rep.gone);
+            rep.findings
+                .iter()
+                .all(|f| !matches!(f.verdict, Verdict::InsufficientHistory(_)))
+        };
+        for (arm, small) in [
+            ("rocksdb-tuned", "rocksdb-tuned-smallbuffers"),
+            ("rocksdb-tuned-nosync", "rocksdb-tuned-nosync-smallbuffers"),
+            ("rocksdb-plain", "rocksdb-tuned-smallbuffers"),
+        ] {
+            for (was, stands) in [(None, false), (Some(464_000.0), false), (shipped, true)] {
+                let (dir, _) = fixture(0);
+                for i in 0..WINDOW {
+                    of(&format!("20260110T{i:02}0000Z"), arm, was)
+                        .write(&dir)
+                        .unwrap();
+                }
+                let now = |a, b| of("20260203T000000Z", a, b);
+                assert_eq!(judged_against(&now(arm, shipped), &dir), stands, "{was:?}");
+                assert!(!judged_against(&now(small, Some(464_000.0)), &dir));
+                assert!(!judged_against(&now(small, None), &dir));
+                // A row of before is judged among the rows of before.
+                if !stands {
+                    assert!(judged_against(&now(arm, was), &dir), "{was:?}");
+                }
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            let (dir, _) = fixture(0);
+            for i in 0..WINDOW {
+                of(&format!("20260110T{i:02}0000Z"), small, Some(464_000.0))
+                    .write(&dir)
+                    .unwrap();
+            }
+            let now = of("20260203T000000Z", small, Some(464_000.0));
+            assert!(judged_against(&now, &dir));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A comparator's history is the rows that opened it with the same
+    /// settings, and no other's: neither those of another string nor those
+    /// from before a row said one. Another arm's settings are nothing to it.
+    #[test]
+    fn a_comparators_history_is_the_rows_of_its_settings() {
+        let of = |utc: &str, said: &[(&str, &str)]| {
+            let mut r = row(utc, 4, [100.0; 5], [5.0; 5]);
+            for m in &mut r.measurements {
+                m.arm = "rocksdb-tuned".into();
+            }
+            let said = said.iter().map(|(a, s)| (a.to_string(), s.to_string()));
+            r.opened = said.collect();
+            r
+        };
+        let (dir, _) = fixture(0);
+        let a = [("rocksdb-tuned", "a=1"), ("rocksdb-plain", "b=1")];
+        for i in 0..WINDOW {
+            of(&format!("20260110T{i:02}0000Z"), &a)
+                .write(&dir)
+                .unwrap();
+        }
+        let joins = |said: &[(&str, &str)]| {
+            let rep = gate(&of("20260203T000000Z", said), &dir).unwrap();
+            assert!(rep.gone.is_empty(), "{:?}", rep.gone);
+            rep.findings
+                .iter()
+                .all(|f| !matches!(f.verdict, Verdict::InsufficientHistory(_)))
+        };
+        assert!(joins(&a));
+        assert!(joins(&[("rocksdb-tuned", "a=1"), ("rocksdb-plain", "b=2")]));
+        assert!(!joins(&[
+            ("rocksdb-tuned", "a=2"),
+            ("rocksdb-plain", "b=1")
+        ]));
+        assert!(!joins(&[]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

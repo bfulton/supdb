@@ -23,6 +23,8 @@ usage:
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
            [--ops-div N] [--compress FRACTION] [--keys numbered|ids|long] [--fresh-process|--one-process]
            [--min-pass-ms MS]
+  bench db-bench-flags ARM KEYS
+  bench db-bench-apart ARM KEYS DB_BENCH_STORE
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench cells [--runs DIR] [--scale quick|full|ooc] [--counts]
@@ -317,12 +319,55 @@ fn main() {
         Some("cells") => cmd_cells(Args(args[1..].to_vec())),
         Some("readme") => cmd_readme(Args(args[1..].to_vec())),
         Some("machine") => cmd_machine(),
+        // The options `rocksdb-tuned`, or an arm that prices one, is opened
+        // with at KEYS, as db_bench takes them (`scripts/comparators.sh`).
+        Some("db-bench-flags") => match (args.get(1), args.get(2).map(|n| n.parse())) {
+            (Some(arm), Some(Ok(keys))) => match engines::db_bench_flags(arm, keys) {
+                Ok(flags) => {
+                    println!("{flags}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("bench db-bench-flags: {e}");
+                    2
+                }
+            },
+            _ => {
+                eprintln!("{USAGE}");
+                2
+            }
+        },
+        // The options db_bench's store at DIR has that the arm's at KEYS has
+        // not: a line each, and a failure where there is one.
+        Some("db-bench-apart") => {
+            match (args.get(1), args.get(2).map(|n| n.parse()), args.get(3)) {
+                (Some(arm), Some(Ok(keys)), Some(dir)) => {
+                    match engines::db_bench_apart(arm, keys, Path::new(dir)) {
+                        Ok(apart) => {
+                            apart.iter().for_each(|a| println!("{a}"));
+                            i32::from(!apart.is_empty())
+                        }
+                        Err(e) => {
+                            eprintln!("bench db-bench-apart: {e}");
+                            2
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    2
+                }
+            }
+        }
         // The binary's stamp of the engine it was built from, of its
         // compiler and of the flags its engines were compiled with, as every
-        // row carries them, the engine's first: for a script that will not
+        // row carries them, the engine's first, and the LMDB it links: for a script that will not
         // bank a row of a tree with uncommitted changes (`scripts/ooc.sh`).
         Some("stamp") => {
             println!("{} {}; {}", run::sha(), run::rustc(), run::build());
+            if let Some(v) = engines::lmdb_version() {
+                println!("LMDB {v}");
+            }
             0
         }
         _ => {
@@ -358,6 +403,7 @@ fn cmd_machine() -> i32 {
         compress: run::COMPRESS,
         build: String::new(),
         left_out: Vec::new(),
+        opened: Vec::new(),
         commits: Default::default(),
         fresh_process: None,
         measurements: vec![],

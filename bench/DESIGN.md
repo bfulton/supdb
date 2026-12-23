@@ -69,7 +69,8 @@ bytes unless a row says otherwise.
 | `scan-lag` | a burst of updates until 0, 1, 10 and 100% of the keys have been written again, none twice, then scans at each, with no sync between | entries/s of each point's scans; updates/s of its burst |
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
-| `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
+| `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit; device bytes per byte updated |
+| `beside-10k`, `beside-30k`, `beside-100k` | the same reads while the writer is offered that many updates a second (`beside-paced` among the passes) | reads/s; p50, p99 and p99.9 of a read; p99 of a commit from when it was due, at 100,000 |
 | `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
@@ -109,7 +110,8 @@ of its own.
 What an engine can make of a key is part of what is measured. Supdb reads a
 value by arithmetic where a partition's keys are a run of numbers, and
 cannot where they are ids, so every figure of numbered keys has its figure
-of ids beside it (`latest/` and `latest-ids/`).
+of ids beside it (`latest/` and `latest-ids/`), drawn wherever a row of ids
+is banked at the scale.
 
 A row of another value length is a series of its own too (`--value-size
 1024`). At 100 bytes every supdb value lies inline in its index record
@@ -134,8 +136,11 @@ recorded in the row's audit and not waited for, for every engine alike
 (`Engine::background`).
 
 `load` appends where the engine has a call for keys that come in order:
-supdb's `append` and LMDB's `MDB_APPEND`. `load-put` makes the same load by
-`put` on every engine.
+supdb's `append` and LMDB's `MDB_APPEND`. RocksDB's call for sorted keys, an
+`SstFileWriter`'s file ingested, puts nothing in the store until a finished
+file is ingested, and the load commits every thousand records, so RocksDB
+loads by its write batches. `load-put` makes the same load by `put` on every
+engine.
 
 Two byte quantities are read when the guarantee is met.
 
@@ -179,11 +184,14 @@ engine that ended its scans early or missed a key would post a higher rate
 for it.
 
 `threads` runs on a store loaded fresh for it, each thread's updates
-committed a hundred at a time. It is FASTER's own benchmark, so an in-core
-row runs it for the arms of FASTER's guarantee, and `--passes
-mixes-threaded` for every arm. A read-modify-write is atomic where the
-engine has one, as supdb and FASTER have (`Reader::rmw`, `Rmw`); elsewhere it
-is a get and a put.
+committed a hundred at a time. Its two mixes are among the four of FASTER's
+own benchmark, which takes no checkpoint between its load and its run where this
+store is synced first, so an in-core row runs it for the arms of FASTER's
+guarantee, and `--passes mixes-threaded` for every arm. Every other workload
+writes from one thread, so no counted write against RocksDB or LMDB is one of
+several threads', which RocksDB's group commit is for. A read-modify-write
+is atomic where the engine has one, as supdb and FASTER have (`Reader::rmw`,
+`Rmw`); elsewhere it is a get and a put.
 
 ### YCSB
 
@@ -288,8 +296,31 @@ open system would have formed behind it. A rewrite that ends inside the
 minimum pass goes through the keys again. The row records whether the engine
 rewrote itself inside the window (`rewrites`).
 
+The writer of `beside-rewrite` goes as fast as its engine lets it, so the
+times of each arm are taken beside a different number of updates: they are
+diagnostics, as are the bytes read an operation, and the device's bytes an
+update are the pass's cell. A row
+without the offered rates below is counted by the times too.
+
+The reads are compared where every arm reads beside the same updates:
+`beside-10k`, `beside-30k` and `beside-100k` offer the writer that many a
+second, a batch of a thousand at a time, each due at its own moment. A
+commit is timed from when it was due, so a stall is in the time of every
+commit it kept waiting. Each begins once the store owes no merges, and lasts
+half a second, the last a whole one, on a store read through since the
+merges ended. The reader stays a closed loop: a stall is one slow read of it,
+so its tails are of the reads it made and not of reads arriving at a rate. At
+these rates the tuned RocksDB fills no write buffer, so its reads are beside
+commits alone; Supdb and the RocksDB arms of small buffers seal, flush and
+merge beside the reads, and the row's `rewrites` says how often. An arm that takes under 95%
+of the rate in any rep has not held it, and is named in the row with what it
+took (`left_out`), with no read, tail or byte read of that rate in the row. The
+cell goes to the arm that held the rate where the
+other did not, and where neither did there is none.
+
 A tail is drawn only over enough samples in every rep, a hundred for a p99
-and a thousand for a p99.9, and the row records the count of each.
+and a thousand for a p99.9: of the offered rates only `beside-100k` makes a
+hundred commits, and none a thousand. The row records the count of each.
 
 ### Recovery
 
@@ -369,37 +400,46 @@ bounded row is read with them in mind:
 An arm is a shipping supdb configuration or the comparator a user would
 otherwise pick, and every comparison is of one guarantee.
 
-| guarantee | a commit survives | supdb | comparators |
-|---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4` |
-| buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync` |
-| in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster` |
+| guarantee | a commit survives | the engine's arm |
+|---|---|---|
+| durable per batch | a machine's crash | `supdb`, the default |
+| buffered | its process's death | `supdb-nosync` |
+| in memory | nothing until a checkpoint | `supdb-heldnoframes`; `supdb-heldpart` under a limit |
 
-[`ARMS.md`](ARMS.md) has each arm's configuration, the reason or the
-measurement behind each setting, what each engine verifies, and the arms that
-exist for pairings alone.
+[`ARMS.md`](ARMS.md#the-rosters) names every arm of the rosters. It has each
+arm's configuration, the reason or the measurement behind each setting, what
+each engine verifies, and the arms that exist for pairings alone.
 
 **A group is matched on its features.** Each arm reports what it promises
 from the options it was opened with (`Features`): durability, checksums,
 ordered scans, reopening. A run refuses a group whose arms differ on any
 axis, but for the differences written down by arm and by axis
-(`engines::ALLOWED_GAPS`), each a thing that arm has no setting for: FASTER
-has no ordered scan and its arm does not reopen a store. Such an arm has no
+(`engines::ALLOWED_GAPS`): FASTER has no ordered scan, and its arm does not
+reopen a store. Such an arm has no
 cell in those workloads. Block checksums are matched downward, since LMDB has
 none: every arm that can leave them off at a read does.
 
 **A comparator runs one stated configuration**, the same in both groups but
-for the sync. LMDB runs as it opens, and loads in order with `MDB_APPEND`.
+for the sync and what a sync decides. LMDB runs as it opens, writing through
+its map where commits are not synced, and loads in order with `MDB_APPEND`.
 RocksDB runs at its defaults except where its own tuning guide, or a pairing
-in the suite's shape, says it does better. FASTER runs at its own benchmark's
-sizes, and under a bound at the division a user of it would make.
+in the suite's shape, says it does better. Where one setting serves its
+loads and another its reads, as its write buffers' size does, an arm beside
+it in the row runs the other. FASTER runs at its own benchmark's index and a
+log of four times the records, more than its benchmark's 2.9, and under a
+bound its index, its overflow and its log divide it, with an arm beside it
+that gives a third of the log's memory to its read cache. Every engine is asked
+one operation at a time on each thread, so FASTER's asynchronous reads of the
+device are waited for one by one. `faster`'s read cache and log compaction
+are off, as it ships them, and F2 is not run.
 `rocksdb-plain` is RocksDB's own form for a store that is all in memory,
 PlainTable files. `lmdb` alone stands for LMDB there.
 
 **A cache is matched like a guarantee.** `supdb`'s block cache has no bound
-in core, as LMDB's page cache has none but the machine's, and
-`supdb-cache256` holds it to the 256 MB `rocksdb-tuned` runs on. Under a
-bound each takes its share of the bound.
+in core, as LMDB's page cache has none but the machine's, and RocksDB's is a
+third of the machine's memory, more than any store of the quick ladder.
+`supdb-cache256` holds the engine's to 256 MB. Under a bound each takes its
+share of the bound, FASTER's log the whole of its own, with no read cache.
 
 **Every arm is one build** (`.cargo/config.toml`): one machine level and one
 code-generation policy for the engine's Rust and the comparators' C and C++.
@@ -409,11 +449,13 @@ records the flags, and a build the file did not reach refuses to run.
 **The comparators' cells are held to their own tools** by a workflow run by
 hand (`comparators.yml`), where a change moves a comparator's version, its
 options or its build flags: db_bench, built from the source the suite links
-and run with the tuned arm's options, and a C program against the same LMDB,
-over the quick ladder. The suite's cell must be at least 0.7 times the tool's
-on the load, the point reads and the scans at every rung, or the job fails.
-The two are run once, one after the other, so a quantity is believed under
-the margin where it is under in run after run.
+and run with the options the tuned arm's own code prints (`bench
+db-bench-flags`) and told to flush after its load as the arm's `sync` does,
+and a C program against the same LMDB, over the quick
+ladder. The suite's cell must be at least 0.7 times the tool's on the load,
+the point reads and the scans at every rung, or the job fails. The two are
+run once, one after the other, so a quantity is believed under the margin
+where it is under in run after run.
 
 **All arms run in one sitting, a rep at a time,** so a machine that drifts
 drifts across all of them: seven reps in one process in memory, and three
@@ -462,12 +504,13 @@ ladder cannot pass.
 The roster is the default, the options whose difference is what a read past
 the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
 `supdb-noadvice`), the raw form alone (`supdb-nozpages`), LMDB with its
-readahead off, as its documentation says for a store larger than memory,
-RocksDB tuned, with and without LZ4, and FASTER beside `supdb-heldpart`. It
-runs under 1.25 GiB at three and ten million keys, and under 1 GiB at ten
-million: under the first LMDB's file at ten million keys is at the edge of
-fitting, where a few megabytes move its rates by half, and under the second
-it is clearly out of core.
+readahead off, which its documentation says may help a store larger than
+memory, RocksDB tuned, with write buffers sized to the store, and with LZ4
+under blocks of 16 and 4 KiB, and FASTER with and without its read cache
+beside `supdb-heldpart`. It runs under 1.25 GiB at three and ten
+million keys, and under 1 GiB at ten million: under the first LMDB's file at
+ten million keys is at the edge of fitting, where a few megabytes move its
+rates by half, and under the second it is clearly out of core.
 
 Where the store is many times its bound, the full rewrite's burst runs at the
 merges' pace ([Acceptable losses](#acceptable-losses)).
@@ -1019,7 +1062,9 @@ size: a bar hides the knee, and the knee is the finding.
   fewer, so a cell where both arms keep next to nothing is level. Where the two arms'
   samples are not the same rounds (they hold different counts, or one
   holds fewer than the reps it ran, as after a cold cell refused) the
-  cell is unpaired and has no verdict. The titles word a comparator by
+  cell is unpaired and has no verdict. A cell of a rate offered that one
+  arm alone held is that arm's, its factor the updates the two made. The
+  titles word a comparator by
   the verdict (ahead, level, behind, a mixed one "on mixed rounds", and
   no word for an unpaired one), the factor beside the word the rounds'
   mean, and `bench cells` lists it at every rung and counts it by
@@ -1075,18 +1120,28 @@ size: a bar hides the knee, and the knee is the finding.
   (`bytes_on_disk_per_byte`, and `kept_disk_bytes_per_byte` under a held
   snapshot). Stored bytes are a cell like any other: the design may
   spend them for its rates, an acceptable loss, and the cell still reads
-  lost. The list is of the cells (`cells::diagnostic`): a quantity is a
+  lost. Write amplification is counted of `beside-rewrite`'s updates as well,
+  the device's bytes an update. The list is of the cells (`cells::diagnostic`): a quantity is a
   cell only as a time, named as a rate or a duration, or as one of the
   three, and anything else is a diagnostic, so a quantity the suite
   gains is one until it is named a cell. The diagnostics today: which
   thread read, the faults, the refaults, the device's latency an I/O,
   the two parts of the load's device bytes, the memory a held snapshot
-  kept, the batches a kill took, the bytes an open read and the
-  records. A diagnostic is recorded and drawn, has no verdict and is in
+  kept, the batches a kill took, the bytes an open read, the records, the
+  rate a paced pass was offered and, in a row that holds paced passes, the
+  reads, the updates and the tails of `beside-rewrite`. Those leave the count
+  because each engine makes its own number of updates there, and the paced
+  passes ask the same question at one rate; a row with no paced pass is
+  counted by them, as before. A diagnostic is recorded and drawn, has no verdict and is in
   no count, and its figure's title says what it shows and names no
   comparator. Read amplification under one byte an
   operation is read as one byte, so a cell both arms read next to
   nothing in is level.
+- The README's counts, and the shares `bench cells` prints, are against the
+  arms that stand for their engine (`cells::stands_for_engine`). An arm that
+  prices one setting of a comparator, as `rocksdb-tuned-smallbuffers`,
+  `rocksdb-tuned-lz4-block4k` and `faster-readcache` do, is in the roster as
+  a price: `bench cells` reads it a line of its own and no count holds it.
 - A figure is a comparison: in the memory guarantee, whose two arms do
   not run the same workloads, a cell one arm has alone is drawn nowhere.
 - One typeface, two sizes. Black on white. A palette that reads in
@@ -1116,6 +1171,16 @@ is of one machine and one sitting. Its mixes are YCSB's own workloads
 (`mix100s-*`) where it does not, and its second line says what a commit holds:
 
 ![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
+
+The same panels over random ids, from the newest such row of theirs, drawn
+into `latest-ids/`. A picture is of its row's commit, and the two are of
+different ones: the ids row's RocksDB had four write buffers of 128 MiB and
+no flush after a load, so up to a million keys its reads are of its memtable
+and its open after a crash replays the whole load, where the numbered row's
+had buffers sized to the store and flushed. What differs between the
+pictures' RocksDB panels is that before it is the keys:
+
+![Supdb, LMDB and RocksDB over the ladder of random ids, every commit durable](../docs/figures/full/latest-ids/full-overview.svg)
 
 One figure is drawn across rows rather than from one: a bounded point
 read against the store's records over its bound

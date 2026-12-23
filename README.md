@@ -60,7 +60,7 @@ Where keys are numbered Supdb can place their values by arithmetic. Over random 
 
 In memory Supdb's block cache has no bound and RocksDB's is 256 MB. With Supdb's held to 256 MB as well, it wins 238 of its 295 durable rates and latencies against RocksDB there, and 238 without. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed, as it opens, and 182 of 304 against RocksDB with LZ4, as its guide recommends.
 
-The suite also runs RocksDB's PlainTable, which these rows are too old to hold.
+RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and blocks of 4 KiB. The suite also runs RocksDB's PlainTable, LMDB's writable map where commits are not synced and RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the memory, which these rows are too old to hold.
 
 [Benchmarks](bench/README.md#what-the-readme-counts) says how the cells are counted. Every engine is [compiled](bench/ARMS.md) for one level of the processor. Supdb is built with link-time optimization, which a program [sets for itself](docs/rust.md#building), and the others, which are C and C++, without it.
 

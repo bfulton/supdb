@@ -14,7 +14,7 @@
 //! (`bench cells`) and no curve: a figure compares engines.
 
 use crate::cells::{
-    at_rung, diagnostic, standing, Reps, Standing, Verdict, READ_AMPLIFICATION, READ_PARTS,
+    at_rung, diagnostic, standing, Reps, Standing, Took, Verdict, READ_AMPLIFICATION, READ_PARTS,
 };
 use crate::row::{Guarantee, Row};
 use crate::run::{FLOOR_ARM, VALUE_SIZE};
@@ -45,15 +45,17 @@ const BOTTOM: f64 = 48.0;
 /// How an arm is drawn: its engine's colour, and a dash.
 fn style(arm: &str) -> (&'static str, &'static str) {
     match arm {
-        "supdb" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes" | "supdb-heldpart" => {
-            (BLUE, "")
-        }
-        "lmdb" | "lmdb-nosync" | "lmdb-nordahead" => (ORANGE, "7,3"),
+        "supdb" | "supdb-nosync" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes"
+        | "supdb-heldpart" => (BLUE, ""),
+        "lmdb" | "lmdb-nosync" | "lmdb-nosync-writemap" | "lmdb-nordahead" => (ORANGE, "7,3"),
         "lmdb-writemap" => (ORANGE, "1,3"),
         "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREEN, "2,3"),
         "rocksdb-tuned-lz4" => (GREEN, "7,3,2,3"),
+        "rocksdb-tuned-smallbuffers" | "rocksdb-tuned-nosync-smallbuffers" => (GREEN, "5,2,1,2"),
+        "rocksdb-tuned-lz4-block4k" => (GREEN, "1,3"),
         "rocksdb-plain" => (GREEN, "7,3"),
         "faster" => (MAGENTA, "7,3"),
+        "faster-readcache" => (MAGENTA, "2,3"),
         _ => (GREY, "2,3"),
     }
 }
@@ -62,6 +64,13 @@ fn style(arm: &str) -> (&'static str, &'static str) {
 /// cell of the row, read by `bench cells`, and no curve of a figure.
 fn prices_a_mechanism(arm: &str) -> bool {
     arm.starts_with("supdb") && style(arm).0 != BLUE
+}
+
+/// Whether `arm` is drawn in a figure whose row has `arms`: one curve of the
+/// engine's a guarantee, the first of `cells::OWN`, so `supdb-ingest` is the
+/// engine's only in a row without `supdb-nosync`.
+fn is_a_curve(arm: &str, arms: &[String]) -> bool {
+    !prices_a_mechanism(arm) && (arm != "supdb-ingest" || arms.iter().all(|a| a != "supdb-nosync"))
 }
 
 /// The comparator's name as a reader knows it.
@@ -76,6 +85,7 @@ fn pretty(arm: &str) -> &'static str {
         "supdb-settle" => "supdb (settle at commit, no forms)",
         "supdb-cache256" => "supdb (256 MB block cache)",
         "supdb-cache256tofit" => "supdb (256 MB cache, fitted)",
+        "supdb-nosync" => "supdb (nosync)",
         "supdb-ingest" => "supdb (buffered)",
         "supdb-held" => "supdb (log held in memory)",
         "supdb-heldpart" => "supdb (log held in memory)",
@@ -83,13 +93,18 @@ fn pretty(arm: &str) -> &'static str {
         "lmdb" => "LMDB",
         "lmdb-nordahead" => "LMDB (no readahead)",
         "lmdb-nosync" => "LMDB (nosync)",
+        "lmdb-nosync-writemap" => "LMDB (nosync, writemap)",
         "rocksdb-tuned" => "RocksDB",
         "rocksdb-tuned-nosync" => "RocksDB (nosync)",
         "rocksdb-tuned-lz4" => "RocksDB (LZ4)",
+        "rocksdb-tuned-smallbuffers" => "RocksDB (small write buffers)",
+        "rocksdb-tuned-nosync-smallbuffers" => "RocksDB (small write buffers, nosync)",
+        "rocksdb-tuned-lz4-block4k" => "RocksDB (LZ4, 4 KiB blocks)",
         "rocksdb-plain" => "RocksDB (PlainTable)",
         "lmdb-writemap" => "LMDB (writemap)",
         "rocksdb-nosync" => "RocksDB (untuned, nosync)",
         "faster" => "FASTER",
+        "faster-readcache" => "FASTER (read cache)",
         _ => "?",
     }
 }
@@ -125,6 +140,9 @@ fn workload_noun(w: &str) -> &'static str {
         "recover" => "Recovery after a crash at the end of an ordered load",
         "recover-shuffled" => "Recovery after a crash at the end of a shuffled load",
         "beside" | "beside-rewrite" => "Point reads and commits while the store rewrites itself",
+        "beside-10k" => "Point reads beside 10,000 updates a second",
+        "beside-30k" => "Point reads beside 30,000 updates a second",
+        "beside-100k" => "Point reads beside 100,000 updates a second",
         "mix100-A" => "Mix A, 50/50 read/update, 100 writes a commit, key-space zipfian",
         "mix100-B" => "Mix B, 95/5 read/update, 100 writes a commit, key-space zipfian",
         "mix100-C" => "Mix C, reads, key-space zipfian, on the store read through",
@@ -193,6 +211,8 @@ pub(crate) struct Point {
     pub(crate) samples: Vec<f64>,
     /// The reps the arm ran at the rung (`reps_run`).
     whole: usize,
+    /// What the arm took of an offered rate, where the workload offers one.
+    pub(crate) took: Option<Took>,
 }
 
 impl Point {
@@ -206,6 +226,7 @@ impl Point {
             hi,
             samples: s.values,
             whole,
+            took: None,
         }
     }
 
@@ -213,6 +234,7 @@ impl Point {
         Reps {
             samples: &self.samples,
             whole: self.whole,
+            took: self.took,
         }
     }
 }
@@ -254,6 +276,9 @@ pub(crate) struct Comparison {
     unit: String,
     pub(crate) guarantee: Guarantee,
     pub(crate) curves: Vec<Curve>,
+    /// Whether it is a diagnostic of its row and no cell
+    /// (`cells::diagnostic`).
+    pub(crate) diagnostic: bool,
 }
 
 /// (workload, quantity, unit, guarantee) -> arm -> points.
@@ -494,8 +519,9 @@ fn overview_panels((family, name): (&str, &str)) -> Vec<(String, String, String)
 
 /// Small multiples of the durable engines over the ladder, from the newest
 /// row of the suite's shape that holds every panel for every arm over the
-/// scale's whole ladder, into `LATEST`: one panel a workload, one machine,
-/// one sitting. Nothing where no row holds it.
+/// scale's whole ladder, into `LATEST`, and from the newest such row of ids
+/// into `LATEST_IDS`: one panel a workload, one machine, one sitting.
+/// Nothing where no row holds it.
 fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rendered>> {
     let Ok(rd) = std::fs::read_dir(runs.join(scale.as_str())) else {
         return Ok(Vec::new());
@@ -507,24 +533,40 @@ fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rend
         .collect();
     // A row's file is named by when it was measured.
     files.sort();
+    let mut rendered: Vec<Rendered> = Vec::new();
+    let mut wanted = vec![LATEST, LATEST_IDS];
     for p in files.iter().rev() {
+        if wanted.is_empty() {
+            break;
+        }
         let row = Row::read(p)?;
-        if !row.suite_shape() {
+        let dir = if row.suite_shape() {
+            LATEST
+        } else if row.keys == crate::workload::KeyShape::Ids
+            && row.value_size == VALUE_SIZE
+            && row.compress == crate::run::COMPRESS
+        {
+            LATEST_IDS
+        } else {
+            continue;
+        };
+        if !wanted.contains(&dir) {
             continue;
         }
         let Some(svg) = overview(&row) else { continue };
-        let to = out.join(LATEST);
+        wanted.retain(|w| *w != dir);
+        let to = out.join(dir);
         std::fs::create_dir_all(&to)?;
         let path = to.join(format!("{}-{OVERVIEW_FIGURE}.svg", scale.as_str()));
         std::fs::write(&path, svg)?;
-        return Ok(vec![Rendered {
+        rendered.push(Rendered {
             path,
             title: OVERVIEW_FIGURE.into(),
             guarantee: Guarantee::Durable,
             utc: row.utc,
-        }]);
+        });
     }
-    Ok(Vec::new())
+    Ok(rendered)
 }
 
 /// The overview of one row, or `None` where a panel lacks an arm or a rung
@@ -1180,7 +1222,8 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
     };
     let count = if m.quantity.starts_with("commit_") {
         "commits"
-    } else if [crate::run::BESIDE_WORKLOAD, "beside"].contains(&m.workload.as_str()) {
+    } else if crate::run::is_beside_unpaced(&m.workload) || crate::run::is_beside_paced(&m.workload)
+    {
         "reads"
     } else {
         "ops"
@@ -1191,6 +1234,54 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
             c.workload == m.workload && c.arm == m.arm && c.size == m.size && c.quantity == count
         })
         .is_some_and(|c| !c.samples.is_empty() && c.samples.iter().all(|n| *n >= need as f64))
+}
+
+/// Gives each arm of a workload that offers a rate what it took of it
+/// (`Took`), from the updates it made in every rep: an arm has held the
+/// rate where it held it in all of them. One that did not has no reads or
+/// tails of the reps it missed, and stands in those quantities by the miss
+/// (`cells::standing`), beside the arms that have them.
+fn mark_missed(groups: &mut Groups) {
+    let mut took: BTreeMap<(String, Guarantee, String, u64), Took> = BTreeMap::new();
+    for ((workload, quantity, _, guarantee), arms) in groups.iter() {
+        let offered = crate::run::offered_rate(workload);
+        let Some(offered) = offered.filter(|_| quantity == "updates_per_s") else {
+            continue;
+        };
+        for (arm, p) in arms
+            .iter()
+            .flat_map(|(a, ps)| ps.iter().map(move |p| (a, p)))
+        {
+            let held = |made: &f64| crate::run::held_rate(offered, *made);
+            took.insert(
+                (workload.clone(), *guarantee, arm.clone(), p.size),
+                Took {
+                    held: p.samples.iter().all(held),
+                    made: p.median,
+                },
+            );
+        }
+    }
+    for ((workload, quantity, _, guarantee), arms) in groups.iter_mut() {
+        if quantity == "updates_per_s" {
+            continue;
+        }
+        let of = took
+            .iter()
+            .filter(|((w, g, ..), _)| w == workload && g == guarantee);
+        for ((_, _, arm, size), t) in of {
+            let points = arms.entry(arm.clone()).or_default();
+            match points.iter_mut().find(|p| p.size == *size) {
+                Some(p) => p.took = Some(*t),
+                None if !t.held => points.push(Point {
+                    took: Some(*t),
+                    ..Point::new(*size, &[], 0)
+                }),
+                None => {}
+            }
+        }
+        arms.retain(|_, points| !points.is_empty());
+    }
 }
 
 /// The row's comparisons, but for the guarantees in `drawn`, which a newer
@@ -1286,6 +1377,8 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
             .or_default()
             .push(Point::new(size, &sum, whole));
     }
+    mark_missed(&mut groups);
+    let paced = crate::cells::is_paced(row);
     let mut out = Vec::new();
     for ((workload, quantity, unit, guarantee), mut arms) in groups {
         let order = arm_order(arms.keys());
@@ -1308,6 +1401,7 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
             continue;
         }
         out.push(Comparison {
+            diagnostic: diagnostic(paced, &workload, &quantity),
             workload,
             quantity,
             unit,
@@ -1334,9 +1428,16 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
         unit,
         guarantee,
         mut curves,
+        diagnostic,
     } in comparisons
     {
-        curves.retain(|c| !prices_a_mechanism(&c.arm));
+        // A miss is a standing and no number to draw.
+        for c in &mut curves {
+            c.points.retain(|p| p.took.is_none_or(|t| t.held));
+        }
+        curves.retain(|c| !c.points.is_empty());
+        let arms: Vec<String> = curves.iter().map(|c| c.arm.clone()).collect();
+        curves.retain(|c| is_a_curve(&c.arm, &arms));
         if curves.is_empty() {
             continue;
         }
@@ -1346,7 +1447,9 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
             Guarantee::Memory => "memory",
         };
         let name = format!("{}-{workload}-{quantity}-{g}.svg", row.scale.as_str());
-        let (svg, title) = figure(row, &workload, &quantity, &unit, guarantee, &curves, floors);
+        let (svg, title) = figure(
+            row, &workload, &quantity, &unit, guarantee, &curves, floors, diagnostic,
+        );
         let path = out.join(name);
         std::fs::write(&path, svg)?;
         written.push(Rendered {
@@ -1359,6 +1462,7 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
     Ok(written)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn figure(
     row: &Row,
     workload: &str,
@@ -1367,6 +1471,7 @@ fn figure(
     guarantee: Guarantee,
     curves: &[Curve],
     floors: Floors,
+    diagnostic: bool,
 ) -> (String, String) {
     let record = row.keys.key_len() + row.value_size;
     let floor = floor_for(workload, quantity, guarantee, floors, record);
@@ -1395,7 +1500,7 @@ fn figure(
     let x = |size: u64| LEFT + ((size as f64).log10() - lx0) / (lx1 - lx0) * plot_w;
     let y = |v: f64| TOP + plot_h - (v / ytop) * plot_h;
 
-    let (title, context) = message(workload, guarantee, quantity, curves, smax);
+    let (title, context) = message(workload, guarantee, quantity, curves, smax, diagnostic);
     let provenance = format!(
         "{} · {} · {}-{}-{} · {}",
         row.class(),
@@ -1654,6 +1759,7 @@ fn message(
     quantity: &str,
     curves: &[Curve],
     top: u64,
+    diagnostic: bool,
 ) -> (String, String) {
     let noun = workload_noun(workload);
     let what = match quantity {
@@ -1717,7 +1823,7 @@ fn message(
     // The guarantee's own engine arm against each comparator, by the one
     // rule (`cells::standing`).
     // A diagnostic is no cell: its title says what it shows and no more.
-    let against = if diagnostic(quantity) {
+    let against = if diagnostic {
         Vec::new()
     } else {
         at_rung(quantity, curves, top).map_or(Vec::new(), |(_, against)| against)
@@ -2069,6 +2175,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
@@ -2243,6 +2350,7 @@ mod tests {
                 compress,
                 build: String::new(),
                 left_out: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
@@ -2399,6 +2507,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements,
@@ -2511,6 +2620,7 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            opened: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: ms,
@@ -2601,6 +2711,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: ms,
@@ -2636,12 +2747,52 @@ mod tests {
         assert!(both.contains(": 1,000 puts each in the loads, 1 write in YCSB."));
         let part = whole_of(&[ycsb, mixes], Some(("ycsb1-B", "lmdb", 30_000)));
         assert_eq!(overview(&part).unwrap(), svg);
+        // The newest whole row of each shape of key has its overview, at one
+        // name in the copies' two directories; a row that wants a rung, or
+        // of other values, takes neither's place.
+        let root =
+            std::env::temp_dir().join(format!("supdb-next-figoverview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runs = root.join("runs");
+        let ids = crate::workload::KeyShape::Ids;
+        let put = |utc: &str, keys, value_size, leave| {
+            let mut r = whole(leave);
+            (r.utc, r.keys, r.value_size) = (utc.to_string(), keys, value_size);
+            r.write(&runs).unwrap();
+        };
+        let v = crate::run::VALUE_SIZE;
+        let lacks = Some(("load", "lmdb", 30_000));
+        put("20260101T000000Z", Default::default(), v, None);
+        put("20260102T000000Z", ids, v, None);
+        put("20260103T000000Z", ids, v, lacks);
+        put("20260104T000000Z", ids, 1024, None);
+        put("20260105T000000Z", Default::default(), v, lacks);
+        let drawn = render_overview(&runs, Scale::Quick, &root.join("figs")).unwrap();
+        let mut at: Vec<(PathBuf, &str)> =
+            drawn.iter().map(|r| (r.path.clone(), &r.utc[..])).collect();
+        at.sort();
+        let name = "quick-overview.svg";
+        let to = |dir: &str| root.join("figs").join(dir).join(name);
+        assert_eq!(
+            at,
+            [
+                (to(LATEST), "20260101T000000Z"),
+                (to(LATEST_IDS), "20260102T000000Z")
+            ]
+        );
+        assert!(at.iter().all(|(p, _)| p.exists()));
+        let _ = std::fs::remove_dir_all(&root);
         // One curve of the engine's a guarantee.
-        let drawn: Vec<&str> = crate::engines::ARMS_EVERYWHERE
-            .into_iter()
-            .filter(|a| a.starts_with("supdb") && !prices_a_mechanism(a))
-            .collect();
-        assert_eq!(drawn, ["supdb", "supdb-ingest", "supdb-heldnoframes"]);
+        let drawn = |without: &str| -> Vec<String> {
+            let mut arms: Vec<String> = crate::engines::ARMS_EVERYWHERE.map(String::from).to_vec();
+            arms.retain(|a| a.starts_with("supdb") && a != without);
+            let of = arms.clone();
+            arms.retain(|a| is_a_curve(a, &of));
+            arms
+        };
+        assert_eq!(drawn(""), ["supdb", "supdb-nosync", "supdb-heldnoframes"]);
+        let before = drawn("supdb-nosync");
+        assert_eq!(before, ["supdb", "supdb-ingest", "supdb-heldnoframes"]);
     }
 
     #[test]
@@ -2679,6 +2830,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements,
@@ -2750,6 +2902,30 @@ mod tests {
         loads.push(m("wal-floor-rung", "ops_per_s", FLOOR_ARM, d, 1.0e6));
         loads.push(far);
         assert_eq!(line(&loads), 2.0e6);
+        // An arm that did not hold an offered rate in every rep has no
+        // point under it, and a figure all of whose arms missed is none.
+        let beside = |supdb: f64| {
+            let (w, q) = ("beside-10k", "reads_per_s");
+            let of = |q, arm, v| m(w, q, arm, Guarantee::Durable, v);
+            row(vec![
+                of("updates_per_s", "supdb", supdb),
+                of("updates_per_s", "lmdb", 1.0),
+                of(q, "supdb", 2.0e6),
+                of(q, "lmdb", 1.0e6),
+            ])
+        };
+        let out = root.join("missed");
+        std::fs::create_dir_all(&out).unwrap();
+        let reads = |supdb| -> Vec<Rendered> {
+            let mut drawn = render_row(&beside(supdb), &out, &[]).unwrap();
+            drawn.retain(|d| d.path.to_string_lossy().contains("reads_per_s"));
+            drawn
+        };
+        let held = reads(2.0e4);
+        assert_eq!(held.len(), 1);
+        let svg = std::fs::read_to_string(&held[0].path).unwrap();
+        assert!(svg.contains(pretty("supdb")) && !svg.contains(pretty("lmdb")));
+        assert!(reads(1.0).is_empty());
         // FASTER alone, as every row before the held arm has it.
         let alone = row(vec![
             m("read", "reads_per_s", "faster", mem, 2.0e6),

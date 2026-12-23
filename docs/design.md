@@ -350,8 +350,8 @@ four pieces beside each partition it rewrites, and writes both:
  bytes written per new byte  = 1 (log) + 1 (seal) + 1 + D / (4 T)     4.8 to 5.9
 ```
 
-These are key and value bytes, before the format's own overhead. Were `T`
-fixed, the factor would grow with the store. A leveled LSM-tree bounds it by
+These are key and value bytes; [the device's are
+more](measurements.md#bytes-the-device-writes-beside-rocksdb). Were `T` fixed, the factor would grow with the store. A leveled LSM-tree bounds it by
 adding levels; this one bounds it by growing the memtable, and so keeps the
 one level a read has to probe. Keys that take the run of ordered ingest are
 written once: the file a commit appends to is the file the partition keeps.
@@ -376,8 +376,8 @@ snapshot therefore keeps the old store as well, in memory for what was in
 tables and on disk for what was in files. The writer never waits for it.
 
 These are derived from the code. What the suite measures of them is
-`device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
-`bytes_on_disk_per_byte` and `kept_disk_bytes_per_byte`
+`device_read_bytes_per_op`, `device_bytes_per_byte`, `bytes_on_disk_per_byte`
+and `kept_disk_bytes_per_byte`
 ([`bench/DESIGN.md`](../bench/DESIGN.md)).
 
 ## Forms

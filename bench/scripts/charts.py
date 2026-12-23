@@ -14,14 +14,14 @@ here so that a cell prints what `bench` would.
 FASTER is not drawn, nor any arm not named here; `bench cells` counts every
 comparator a row holds.
 
-Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-ingest,
-lmdb-nosync, rocksdb-tuned-nosync the buffered three (a row whose buffered
+Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-nosync,
+lmdb-nosync-writemap, rocksdb-tuned-nosync the buffered three (a row whose buffered
 RocksDB is the untuned rocksdb-nosync is drawn without it). A row without one of them
 leaves its lines out. The set is made for a full row with
 `--companion` a quick row, both of those six arms on an otherwise idle
 machine, the quick one first:
 
-    A=supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync
+    A=supdb,lmdb,rocksdb-tuned,supdb-nosync,lmdb-nosync-writemap,rocksdb-tuned-nosync
     bench run --scale quick --arms $A --out OUT
     bench run --scale full --top 3000000 --arms $A --out OUT
 
@@ -89,15 +89,15 @@ def median_ci(vals, conf=0.95):
 # ---------------------------------------------------------------- the row
 
 # Each engine and guarantee is drawn from one arm: the first of its
-# candidates the row holds -- the roster's (LMDB as it opens, which in
-# memory is how its documentation configures it; RocksDB tuned in both
-# groups), then a bounded row's LMDB with its readahead off.
+# candidates the row holds -- the roster's, then a bounded row's LMDB with
+# its readahead off, and the buffered LMDB of a row from before it wrote
+# through its map.
 SLOTS = {
     ("supdb", "durable"): ["supdb"],
     ("LMDB", "durable"): ["lmdb", "lmdb-nordahead"],
     ("RocksDB", "durable"): ["rocksdb-tuned"],
-    ("supdb", "buffered"): ["supdb-ingest"],
-    ("LMDB", "buffered"): ["lmdb-nosync"],
+    ("supdb", "buffered"): ["supdb-nosync", "supdb-ingest"],
+    ("LMDB", "buffered"): ["lmdb-nosync-writemap", "lmdb-nosync"],
     ("RocksDB", "buffered"): ["rocksdb-tuned-nosync"],
 }
 # A row whose only buffered RocksDB arm is RocksDB as it ships is drawn
@@ -107,7 +107,8 @@ ARM_TEXT = {
     "lmdb": "LMDB as it opens by default",
     "lmdb-nordahead": "LMDB with readahead off",
     "lmdb-nosync": "LMDB nosync",
-    "rocksdb-tuned": "RocksDB tuned (256 MB block cache, Bloom filters, bulk-load write buffers)",
+    "lmdb-nosync-writemap": "LMDB nosync, writing through its map",
+    "rocksdb-tuned": "RocksDB tuned (bench/ARMS.md)",
     "rocksdb-tuned-nosync": "RocksDB with the same tuning, nosync",
     "rocksdb-nosync": "RocksDB nosync as it ships (untuned)",
 }
@@ -1130,6 +1131,8 @@ def arm_text(row, eng, g):
         return f"{eng} (not in this row)"
     if arm == "supdb":
         return "supdb as it ships (supdb)"
+    if arm == "supdb-nosync":
+        return "supdb with buffered commits (supdb-nosync)"
     if arm == "supdb-ingest":
         return "supdb with buffered commits (supdb-ingest)"
     return f"{ARM_TEXT.get(arm, arm)} ({arm})"

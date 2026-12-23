@@ -84,9 +84,12 @@ impl Page {
     }
 }
 
-/// The name the README gives a comparator arm's engine.
+/// The name the README gives the engine a comparator arm stands for, none
+/// for an arm that prices a setting of one and is in no count.
 fn engine_of(comparator: &str) -> Option<&'static str> {
-    if comparator.starts_with("lmdb") {
+    if !cells::stands_for_engine(comparator) {
+        None
+    } else if comparator.starts_with("lmdb") {
         Some("LMDB")
     } else if comparator.starts_with("rocksdb") {
         Some("RocksDB")
@@ -222,6 +225,9 @@ fn kind_of(workload: &str, quantity: &str) -> Result<Kind, String> {
         "snapshot-hold" => "under a held snapshot".into(),
         "recover" | "recover-shuffled" => "after a crash".into(),
         "beside" | "beside-rewrite" => "while one thread reads and another updates".into(),
+        w if crate::run::is_beside_paced(w) => {
+            "in reads beside updates offered at a fixed rate".into()
+        }
         "multi" | "multi-append" | "multi-latency" => "with eight values a key".into(),
         "heldout" | "heldout-append" | "heldout-latency" => "on the held-out workload".into(),
         w => {
@@ -1069,10 +1075,30 @@ fn settings(rows: &[Row]) -> Result<String, String> {
             count(of.len())
         )
     };
-    let mb = crate::engines::ROCKS_CACHE_IN_CORE >> 20;
+    // What `supdb-cache256` is held to, and what every row whose RocksDB has
+    // no larger cache recorded or, before it was recorded, gave it.
+    let bound = 256u64 << 20;
+    let larger = rows
+        .iter()
+        .filter(|r| r.machine.mem_limit_bytes.is_none())
+        .flat_map(|r| &r.measurements)
+        .filter(|m| m.arm == tuned && m.quantity == "block_cache_bytes")
+        .map(|m| m.samples.iter().any(|b| *b > bound as f64))
+        .collect::<BTreeSet<bool>>();
+    let mb = bound >> 20;
+    let (theirs, held_to) = match larger.last() {
+        Some(true) if larger.len() > 1 => {
+            return Err("the rows' RocksDB has two sizes of block cache in memory".into())
+        }
+        Some(true) => (
+            "a third of the machine's memory".to_string(),
+            format!("{mb} MB"),
+        ),
+        _ => (format!("{mb} MB"), format!("{mb} MB as well")),
+    };
     Ok(format!(
-        "In memory Supdb's block cache has no bound and RocksDB's is {mb} MB. With Supdb's held to \
-         {mb} MB as well, it wins {held} of its {n} durable rates and latencies against RocksDB \
+        "In memory Supdb's block cache has no bound and RocksDB's is {theirs}. With Supdb's held \
+         to {held_to}, it wins {held} of its {n} durable rates and latencies against RocksDB \
          there, and {free} without. Under a memory limit it wins {} cells against RocksDB \
          uncompressed, as it opens, and {} against RocksDB with LZ4, as its guide recommends.",
         limited(tuned),
@@ -1081,7 +1107,10 @@ fn settings(rows: &[Row]) -> Result<String, String> {
 }
 
 /// The comparators the suite runs and none of the rows holds, which a reader
-/// would otherwise take to be counted; none where there are none.
+/// would otherwise take to be counted; none where there are none. The tuned
+/// RocksDB is one of them where the rows' was opened as another is, with
+/// write buffers sized to the store, whatever its arm is called: what a row
+/// recorded says which (`gate::small_buffered`).
 fn absent(rows: &[Row]) -> Result<Option<String>, String> {
     let ran: BTreeSet<&str> = rows
         .iter()
@@ -1089,17 +1118,54 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
         .collect();
     let mut out = Vec::new();
     for arm in crate::engines::ARMS_EVERYWHERE {
-        if !cells::COMPARATORS.contains(&arm) || ran.contains(arm) {
+        if engine_of(arm).is_none() || ran.contains(arm) {
             continue;
         }
         out.push(match arm {
             "rocksdb-plain" => "RocksDB's PlainTable".to_string(),
+            "lmdb-nosync-writemap" => {
+                "LMDB's writable map where commits are not synced".to_string()
+            }
             a => return Err(format!("the README has no words for the comparator {a}")),
         });
     }
+    let tuned = "rocksdb-tuned";
+    let small = |r: &&Row| crate::gate::small_buffered(r).contains(tuned);
+    let sized: Vec<f64> = rows
+        .iter()
+        .filter(small)
+        .flat_map(|r| &r.measurements)
+        .filter(|m| m.arm == tuned && m.quantity == "write_buffer_bytes")
+        .flat_map(|m| m.samples.iter().copied())
+        .collect();
+    let mut held = String::new();
+    if ran.contains(tuned) && rows.iter().any(|r| small(&r)) {
+        let has = |r: &Row| r.measurements.iter().any(|m| m.arm == tuned);
+        if rows.iter().any(|r| has(r) && !small(&r)) {
+            return Err("the rows' tuned RocksDB is two configurations".into());
+        }
+        let (lo, hi) = (
+            sized.iter().copied().fold(f64::INFINITY, f64::min),
+            sized.iter().copied().fold(0.0, f64::max),
+        );
+        if sized.is_empty() {
+            return Err("the rows do not say their RocksDB's write buffers".into());
+        }
+        held = format!(
+            "RocksDB in these rows has write buffers of {:.1} to {:.0} MB, sized to the store, \
+             and blocks of 4 KiB. ",
+            lo / 1e6,
+            hi / 1e6
+        );
+        out.push(
+            "RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a \
+             cache of a third of the memory"
+                .to_string(),
+        );
+    }
     Ok((!out.is_empty()).then(|| {
         format!(
-            "The suite also runs {}, which these rows are too old to hold.",
+            "{held}The suite also runs {}, which these rows are too old to hold.",
             listed(&out)
         )
     }))
@@ -2180,7 +2246,31 @@ mod tests {
             text.contains("it wins 0 of 1 cells against RocksDB uncompressed, as it opens, and 1 of 1 against RocksDB with LZ4"),
             "{text}"
         );
-        assert!(settings(&[bounded]).is_err());
+        assert!(settings(&[bounded.clone()]).is_err());
+        // The rows say RocksDB's cache: a larger one is said to be one, and
+        // two sizes are no sentence.
+        let cache = |bytes: f64| {
+            let mut r = row(&[
+                ("supdb", Durable, w, q, 10_000, 3.0),
+                ("supdb-cache256", Durable, w, q, 10_000, 3.0),
+                ("rocksdb-tuned", Durable, w, q, 10_000, 2.0),
+            ]);
+            let mut m = r.measurements[2].clone();
+            (m.quantity, m.samples) = ("block_cache_bytes".into(), vec![bytes]);
+            r.measurements.push(m);
+            r
+        };
+        let (small, large) = (cache(268_435_456.0), cache(5.0e9));
+        let text = settings(&[small.clone(), bounded.clone()]).unwrap();
+        assert!(text.contains("RocksDB's is 256 MB. With Supdb's held to 256 MB as well,"));
+        let text = settings(&[large.clone(), bounded.clone()]).unwrap();
+        assert!(
+            text.contains(
+                "RocksDB's is a third of the machine's memory. With Supdb's held to 256 MB, it"
+            ),
+            "{text}"
+        );
+        assert!(settings(&[small, large, bounded]).is_err());
     }
 
     /// A comparator of the roster that no row holds is said to be missing,
@@ -2189,23 +2279,78 @@ mod tests {
     fn a_comparator_no_row_holds_is_named_until_one_does() {
         let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
             .into_iter()
-            .filter(|a| cells::COMPARATORS.contains(a))
+            .filter(|a| engine_of(a).is_some())
             .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
             .collect();
-        let but = |gone: &[&str]| {
+        let buffered = |gone: &[&str], buffer: Option<[f64; 2]>| {
             let of: Vec<_> = all
                 .iter()
                 .copied()
                 .filter(|m| !gone.contains(&m.0))
                 .collect();
-            absent(&[row(&of)])
+            let mut r = row(&of);
+            if let Some(b) = buffer {
+                r.measurements.push(Measurement {
+                    workload: crate::run::AUDIT_WORKLOAD.into(),
+                    quantity: "write_buffer_bytes".into(),
+                    samples: b.to_vec(),
+                    ..r.measurements
+                        .iter()
+                        .find(|m| m.arm == "rocksdb-tuned")
+                        .unwrap()
+                        .clone()
+                });
+            }
+            absent(&[r])
         };
+        let shipped = Some([67_108_864.0; 2]);
+        let but = |gone: &[&str]| buffered(gone, shipped);
         assert_eq!(but(&[]).unwrap(), None);
         assert_eq!(
             but(&["rocksdb-plain"]).unwrap().unwrap(),
             "The suite also runs RocksDB's PlainTable, which these rows are too old to hold."
         );
         assert!(but(&["lmdb"]).is_err());
+        // A row whose tuned RocksDB had buffers of the store's size holds
+        // that one, and lacks the one the arm is.
+        let old = buffered(&["rocksdb-plain"], Some([464_000.0, 32_000_000.0]));
+        assert_eq!(
+            old.unwrap().unwrap(),
+            "RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and \
+             blocks of 4 KiB. The suite also runs RocksDB's PlainTable and RocksDB with its own \
+             write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the \
+             memory, which these rows are too old to hold."
+        );
+        assert!(buffered(&[], None).is_err(), "buffers no row says");
+    }
+
+    /// Rows of two tuned RocksDBs, one with write buffers of the store's size
+    /// and one with its own, are refused: no one sentence is true of both.
+    #[test]
+    fn rows_of_two_tuned_rocksdbs_are_refused() {
+        let of = |buffer: f64| {
+            let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
+                .into_iter()
+                .filter(|a| engine_of(a).is_some())
+                .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
+                .collect();
+            let mut r = row(&all);
+            let tuned = |m: &&Measurement| m.arm == "rocksdb-tuned";
+            let one = r.measurements.iter().find(tuned).unwrap().clone();
+            r.measurements.push(Measurement {
+                workload: crate::run::AUDIT_WORKLOAD.into(),
+                quantity: "write_buffer_bytes".into(),
+                samples: vec![buffer; 2],
+                ..one
+            });
+            r
+        };
+        let (small, own) = (464_000.0, 67_108_864.0);
+        let said = |rows: &[Row]| absent(rows).err();
+        let two = "the rows' tuned RocksDB is two configurations";
+        assert_eq!(said(&[of(small), of(own)]).as_deref(), Some(two));
+        assert_eq!(said(&[of(small), of(small)]), None);
+        assert_eq!(said(&[of(own), of(own)]), None);
     }
 
     /// The default's own choices are counted against the arms that fix a
@@ -2250,11 +2395,32 @@ mod tests {
     fn a_store_under_a_limit_is_said_by_what_it_loses() {
         let ms = |rate: f64| {
             vec![
-                ("supdb", Durable, "beside", "reads_per_s", 3_000_000, 2.0),
-                ("lmdb", Durable, "beside", "reads_per_s", 3_000_000, 100.0),
-                ("supdb", Durable, "beside", "p50_us", 3_000_000, 1.0),
-                ("lmdb", Durable, "beside", "p50_us", 3_000_000, 5.0),
-                ("rocksdb-tuned", Durable, "beside", "p50_us", 3_000_000, 5.0),
+                (
+                    "supdb",
+                    Durable,
+                    "beside-30k",
+                    "reads_per_s",
+                    3_000_000,
+                    2.0,
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "beside-30k",
+                    "reads_per_s",
+                    3_000_000,
+                    100.0,
+                ),
+                ("supdb", Durable, "beside-30k", "p50_us", 3_000_000, 1.0),
+                ("lmdb", Durable, "beside-30k", "p50_us", 3_000_000, 5.0),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "beside-30k",
+                    "p50_us",
+                    3_000_000,
+                    5.0,
+                ),
                 ("supdb", Durable, "mix100s-A", "ops_per_s", 10_000_000, rate),
                 ("lmdb", Durable, "mix100s-A", "ops_per_s", 10_000_000, 100.0),
                 ("supdb", Durable, "ycsb1-B", "ops_per_s", 10_000_000, 80.0),
@@ -2298,7 +2464,7 @@ mod tests {
              more on mixed rounds, and how far behind the farthest would still be on \
              [another machine](bench/README.md#checking-a-claim):\n\n\
              | Under a memory limit | RocksDB | LMDB |\n|---|---|---|\n\
-             | While one thread reads and another updates | none of 1 | 1 of 2, by over 10x |\n\
+             | In reads beside updates offered at a fixed rate | none of 1 | 1 of 2, by over 10x |\n\
              | In the mixes | not run | 1 of 1 |\n\
              | In YCSB's workloads | not run | 0 of 1 and 1 mixed |"
         );
@@ -2306,7 +2472,7 @@ mod tests {
             whole,
             "| Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |\n\
              |---|---|---|---|---|---|\n\
-             | While one thread reads and another updates, read rate | LMDB | 1 | 0 | 1 | 0.020x at 3M |\n\
+             | In reads beside updates offered at a fixed rate, read rate | LMDB | 1 | 0 | 1 | 0.020x at 3M |\n\
              | In mix A, rate | LMDB | 1 | 0 | 1 | 0.50x at 10M |\n\
              | In YCSB B, rate | LMDB | 0 | 1 | 1 | 0.89x at 10M |"
         );
@@ -2328,6 +2494,23 @@ mod tests {
             counts(&two),
             BTreeMap::from([("LMDB", BTreeMap::from([(Verdict::Won, 1)]))])
         );
+    }
+
+    /// The counts are of the arms that stand for their engine: what prices
+    /// a setting of one is won or lost in none of them, nor said unpaired.
+    #[test]
+    fn an_arm_that_prices_a_setting_is_in_no_count() {
+        let at = |arm, v| (arm, Durable, "read", "reads_per_s", 10_000, v);
+        let mut r = row(&[
+            at("supdb", 2.0),
+            at("rocksdb-tuned", 1.0),
+            at("rocksdb-tuned-smallbuffers", 9.0),
+            at("rocksdb-tuned-block4k", 9.0),
+        ]);
+        let one = BTreeMap::from([("RocksDB", BTreeMap::from([(Verdict::Won, 1)]))]);
+        assert_eq!(counts(&cells_of(std::slice::from_ref(&r))), one);
+        r.measurements[2].samples.pop();
+        assert!(rule(&cells_of(&[r])).contains("so the 1 cells are 1 different ones. Another 0"));
     }
 
     /// The machine, the sizes, the rounds, the shape of a record and what a

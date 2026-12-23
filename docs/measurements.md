@@ -228,7 +228,9 @@ once.
 On one thread a get takes 184-191 ns, a put 204-209 and an RMW 200-271,
 against FASTER's 210-217, 224-233 and 228-240; with the record not asked
 ahead 210-216, 235-242 and 212-227; through the layered path 334-340,
-266-269 and 285-296.
+266-269 and 285-296. FASTER's log and index are on pages of 4 KiB
+there, the kernel's `madvise` policy giving 2 MiB pages to what asks for
+them, as its arm does (`bench/ARMS.md`).
 `shared_ops ARMS 300000 15 zipf`, three sittings, at `c75da23`.
 They count 442, 464 and 488 instructions, the layered path 1,521, 729 and
 912, FASTER 378, 416 and 483 (callgrind toggled on `shared_ops::phase_gets`,
@@ -1491,8 +1493,8 @@ load,read,read-threaded,mixes,mixes-scrambled,lag`, at `49db8b5`.
 ### Beside LMDB out of core, numbered keys
 
 Out of core the comparison is LMDB with its readahead off
-(`lmdb-nordahead`), the configuration its documentation gives for a store
-larger than memory.
+(`lmdb-nordahead`), which its documentation says may help a store larger than
+memory.
 
 At ten million keys every cell of these pairings read ahead of LMDB in both
 orders at both bounds, the loads among them; the banked bounded rows say
@@ -1607,6 +1609,24 @@ against 61.1 and 53.6 at three hundred thousand. Every commit takes 70-95
 `pair.sh SUPDB_MIX_KINDS=1 supdb-ingest lmdb-nosync N --passes
 load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
 --reps 8`, at `16d68eb`.
+
+### Bytes the device writes beside RocksDB
+
+The bytes the device wrote for a byte of keys and values given it, every
+commit durable, against RocksDB's tuned arm (`device_bytes_per_byte`,
+`bench/scripts/pair.sh supdb rocksdb-tuned SIZE --passes load,beside
+--reps 3`, at `ed701d3a`). A second sitting's figure is given where it
+differs.
+
+| Workload | Keys | Supdb | RocksDB |
+|---|---|---|---|
+| Every key updated once, in a random order (`beside-rewrite`) | 300K | 6.1 | 2.1 |
+| | 1M | 6.5 | 3.1 |
+| | 3M | 5.1 | 3.7 |
+| Loaded shuffled (`load-shuffled`) | 300K | 3.7 | 2.1 |
+| | 1M | 3.8 | 2.1 |
+| | 3M | 5.7 to 6.1 | 2.7 |
+| Loaded in order (`load`) | each | 1.4 | 2.1 |
 
 ## The build
 
