@@ -6005,6 +6005,7 @@ impl File {
     /// before the count returns, so the kernel's answer and not the store's
     /// record of what it asked. `None` where the count cannot be made, and
     /// off Linux.
+    #[inline(never)]
     pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
         let pages = self.pages_cached(at, len)?;
         Some(pages.iter().filter(|b| **b & 1 != 0).count() as u64)
@@ -6012,6 +6013,7 @@ impl File {
 
     /// `mincore`'s answer for each page of the range `cached_pages` counts:
     /// the low bit set where the page cache holds it.
+    #[inline(always)]
     fn pages_cached(&self, at: u64, len: u64) -> Option<Vec<u8>> {
         #[cfg(target_os = "linux")]
         {

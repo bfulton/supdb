@@ -1852,7 +1852,6 @@ impl Maint {
     /// description (`dir_held`): every fsync of the directory it makes --
     /// a seal's names, a promotion's, the spare run file's -- but the sync
     /// helper's, which takes the description itself.
-    #[inline]
     pub(super) fn dir_sync(&mut self) -> Result<()> {
         let r = self.dir_held.sync();
         if let Err(e) = &r {
