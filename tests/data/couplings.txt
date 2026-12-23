@@ -514,8 +514,11 @@ src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault::TA
 src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault::Vault	test	1	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
 src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault::tests	test	1	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
 src/db.rs	a_merge_rests_where_the_cache_waits_on_it	pager	test	5	stays	cipher_looks: a merge's rests over a hold of a cache, made without a store
+src/db.rs	a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted	cipher	test	3	stays	cipher_looks: what a scan under a cipher reads to size its walk, over a store that holds deletes
 src/db.rs	a_scan_rests_by_the_width_of_the_records_it_is_among	cipher	test	3	stays	cipher_looks: the keys a scan under a cipher walks between two rests, over narrow and wide values
+src/db.rs	a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted	crypt	test	2	stays	cipher_looks: what a scan under a cipher reads to size its walk, over a store that holds deletes
 src/db.rs	a_scan_rests_by_the_width_of_the_records_it_is_among	crypt	test	2	stays	cipher_looks: the keys a scan under a cipher walks between two rests, over narrow and wide values
+src/db.rs	a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted	vault::tests	test	1	stays	cipher_looks: what a scan under a cipher reads to size its walk, over a store that holds deletes
 src/db.rs	a_scan_rests_by_the_width_of_the_records_it_is_among	vault::tests	test	1	stays	cipher_looks: the keys a scan under a cipher walks between two rests, over narrow and wide values
 src/db.rs	a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held	cipher	test	1	stays	the sealed log's open: a look past a hole in the live log, held to what it found before a later life appended (cipher_holes)
 src/db.rs	mod cipher_holes	cipher	test	1	stays	the sealed log's open: a look past a hole in the live log, held to what it found before a later life appended (cipher_holes)
