@@ -100,6 +100,72 @@ fn every_workload_is_a_line_by_the_second() {
     }
 }
 
+/// A sitting goes on past an arm that cannot run, and the row says which and
+/// why though nothing ran after it; one that ran nothing fails, and leaves
+/// its row.
+#[test]
+fn an_arm_that_cannot_run_is_in_the_row_with_why() {
+    let dir = Dir::new("left-out");
+    let out = dir.0.join("runs");
+    let base = [
+        "--size",
+        "20000",
+        "--secs",
+        "1",
+        "--runs",
+        "1",
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let left = |row: &LongRow| -> Vec<(String, String)> {
+        let of = |l: &(String, String, String)| (l.0.clone(), l.1.clone());
+        row.left_out.iter().map(of).collect()
+    };
+    // FASTER takes values of a hundred bytes alone, and its turn is the last.
+    let more = ["--arms", "supdb,faster", "--workloads", "updates-uniform"];
+    let args = [&base[..], &more[..], &["--value-size", "1024"]].concat();
+    let (code, stdout, err) = bench(&args, &dir.0);
+    assert_eq!(code, Some(0), "{err}");
+    let (_, row) = row_at(&stdout);
+    let faster = |w: &str| vec![("faster".to_string(), w.to_string())];
+    assert_eq!((row.runs.len(), left(&row)), (1, faster("updates-uniform")));
+    assert!(row.left_out[0].2.contains("100-byte values"), "{row:?}");
+    let more = ["--arms", "faster", "--workloads", "mix100s-E"];
+    let (code, stdout, err) = bench(&[&base[..], &more[..]].concat(), &dir.0);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("no run was made"), "{err}");
+    let (_, row) = row_at(&stdout);
+    assert_eq!((row.runs.len(), left(&row)), (0, faster("mix100s-E")));
+    assert_eq!(row.idle_bytes.len(), 1);
+}
+
+/// A sitting an arm fails in has said where its row is, and the row holds the
+/// runs before it. The arm is one the default build refuses at its open.
+#[test]
+fn a_sitting_that_fails_leaves_the_runs_it_made() {
+    let dir = Dir::new("fails");
+    let out = dir.0.join("runs");
+    let args = [
+        "--size",
+        "20000",
+        "--secs",
+        "1",
+        "--runs",
+        "1",
+        "--out",
+        out.to_str().unwrap(),
+        "--workloads",
+        "updates-uniform",
+        "--arms",
+        "supdb,supdb-cipher",
+    ];
+    let (code, stdout, err) = bench(&args, &dir.0);
+    assert_eq!(code, Some(2), "{err}");
+    let (_, row) = row_at(&stdout);
+    let arms: Vec<&str> = row.runs.iter().map(|r| r.arm.as_str()).collect();
+    assert_eq!(arms, ["supdb"], "{err}");
+}
+
 /// A number that is none is refused, and never the default in its place. No
 /// sitting begins: the last flag is one that is refused too.
 #[test]

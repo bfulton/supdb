@@ -9573,10 +9573,12 @@ fn faster_table(keys: u64) -> u64 {
     }
 }
 
-/// The bytes of FASTER's index for `keys` under a bound, and the least it
-/// takes whatever its index: its two overflow pages and its smallest log.
-pub fn faster_least(keys: u64) -> (u64, u64) {
-    let least = FASTER_OVERFLOW + (FASTER_HEAD_PAGES + 2) * FASTER_PAGE;
+/// The bytes of FASTER's index for `keys` under a bound, and the least `arm`
+/// takes whatever its index: its two overflow pages and its smallest log,
+/// and as much as that log again for a read cache.
+pub fn faster_least(arm: &str, keys: u64) -> (u64, u64) {
+    let logs = 1 + u64::from(arm == FASTER_CACHED);
+    let least = FASTER_OVERFLOW + logs * (FASTER_HEAD_PAGES + 2) * FASTER_PAGE;
     (faster_table(keys) * FASTER_BUCKET, least)
 }
 
@@ -9768,6 +9770,17 @@ unsafe impl Send for FasterHandle {}
 unsafe impl Sync for FasterHandle {}
 
 const FASTER_VALUE: usize = 100;
+
+/// FASTER's arm with a read cache.
+pub const FASTER_CACHED: &str = "faster-readcache";
+
+const NO_FASTER: &str =
+    "FASTER's C++ store is built on Linux x86-64 alone, under the feature faster";
+
+/// Why this build has no `arm`, one of FASTER's, or none where it has it.
+pub fn not_built(arm: &str) -> Option<&'static str> {
+    (arm.starts_with("faster") && !cfg!(faster)).then_some(NO_FASTER)
+}
 
 /// Whether `arm` takes records of `key` and `value` bytes: every arm but
 /// FASTER's, whose binding is built for the suite's 16-byte keys and
@@ -10898,7 +10911,7 @@ pub fn no_room(arm: &str, rungs: &[u64], bound: Option<u64>) -> Option<String> {
     if !arm.starts_with("faster") {
         return None;
     }
-    let cached = arm == "faster-readcache" && bound.is_some();
+    let cached = arm == FASTER_CACHED && bound.is_some();
     let why = |keys: &u64| {
         let sizes = faster_sizes(*keys, bound);
         let e = match sizes {
@@ -11971,10 +11984,9 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             n => n,
         })),
         #[cfg(not(faster))]
-        "faster" | "faster-readcache" | "faster-smallpages" => return Err(
-            "faster: FASTER's C++ store is built on Linux x86-64 alone, under the feature faster"
-                .into(),
-        ),
+        "faster" | "faster-readcache" | "faster-smallpages" => {
+            return Err(format!("{arm}: {NO_FASTER}"))
+        }
         other => return Err(format!("no such arm: {other}")),
     })
 }

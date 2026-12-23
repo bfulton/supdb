@@ -516,7 +516,9 @@ and the figure says how many a line stands on. The limited sitting is at a quart
 records. FASTER is in none at ten million keys: with no index at all, its two
 overflow pages and its smallest log take more than the limit. An arm
 that cannot run a workload is named in the row and has an empty panel in the
-figure, each with why.
+figure, each with why. That is FASTER's alone: where a workload scans, where
+the values are not of a hundred bytes, where the limit has no room for it, and
+where the build is without it (`long::cannot`).
 
 `moves` prices the choice of layout. One store grows past the limit, turns
 from point reads to scans and back, and shrinks by deletes, in phases kept to

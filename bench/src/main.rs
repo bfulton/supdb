@@ -887,9 +887,14 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
             out.join(long::DIR).join(format!("{}-{sha7}.json", row.utc))
         }
     };
-    long::sitting(&mut row, &path, &arms, &workloads, runs, bound.as_ref())?;
+    // Before the runs, which a failure in one of them leaves there.
     println!("{}", path.display());
+    long::sitting(&mut row, &path, &arms, &workloads, runs, bound.as_ref())?;
     print!("{}", long_figures::tables(&row));
+    if row.runs.is_empty() {
+        eprintln!("bench long: no run was made: the row says why");
+        return Ok(2);
+    }
     Ok(if row.runs.iter().any(|r| r.killed) {
         137
     } else {
