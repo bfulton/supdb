@@ -587,10 +587,13 @@ commit named with it, which `git fetch origin
   table kept in key order is an arm the suite has paired, and the default is
   the one that reads better.
 - **A seal threshold that grows with the store.** The live table, its log and an
-  open's replay grow with the store, up to a full table, which is the price of
-  two levels. Done when a store of a hundred times `Options::seal_bytes` is
-  banked with those sizes and its write amplification past a full table, and
-  the growth is bounded or stated as a price.
+  open's replay grow with the store, up to a full table at about 9 GiB, which is
+  the price of two levels. Past it the bytes written a new byte grow instead: by
+  [the model](docs/design.md#amplification) 6 at 10 GiB, 35 at 100 GiB and 330 at
+  1 TiB, against 5.9 below it. A third level is the alternative. Done when a
+  shuffled load of 100 GiB is banked beside RocksDB's, with the sizes of the
+  table and the log and the bytes written, and the growth is bounded or stated
+  as a price.
 - **The forms in the store's own memory.** Forms live in the host's allocator,
   so the store trims the host's heap. A heap of the store's own (branch head
   `f0fdefde`) met the bar on faults and peak memory and cost the conversions'

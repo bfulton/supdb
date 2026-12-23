@@ -34,6 +34,18 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 | read view, session | handle | |
 | checkpoint by hard link | checkpoint | |
 
+The symbols of the [cost tables](design.md#amplification):
+
+| symbol | what it counts |
+|---|---|
+| *N*, *D* | the keys a store holds, and their key and value bytes |
+| *B* | keys a page of 4,096 bytes |
+| *k* | keys a scan reads |
+| *M_t* | the seal threshold, in key and value bytes (`Reader::seal_threshold`) |
+| *M_p* | the memory for file pages, in the controller's model |
+| *L*, *R*, *M* | another LSM-tree's levels, the ratio between their sizes, and its filters' bits |
+| *h* | a B-tree's height |
+
 ## Data
 
 - **key, value.** Byte strings of at most `MAX_KEY_LEN` and `MAX_VALUE_LEN`

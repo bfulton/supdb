@@ -586,6 +586,8 @@ The hash table, the directory (`[dir_off, dir_off + 4·nkeys)`) and the record r
 | Hash table | `hash_off` = `align8(end of directory)` | `8·hash_cap` |
 | Checksum row | `crc_off` = end of hash table | 4 bytes a piece |
 
+A key with an inline run therefore takes its record (section 6.6), 4 bytes of directory, 10.7 to 21.3 of hash table, at most a sixteenth of its length plus 4 in the fence, and 8 in the ordered index (section 8). A 16-byte key with one 100-byte value takes 148 to 159 bytes in all, 1.28 to 1.37 times its own.
+
 Gaps between regions are zero and are covered by the checksum row. The section's length is `key_stored` = `crc_off` + the row length. A reader addresses every region by its header offset and must not assume this order.
 
 ### 6.6 Records

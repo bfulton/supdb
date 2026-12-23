@@ -91,7 +91,7 @@ long it is, and it returns the number of keys it handed over.
   log. Reads go on, and the reopen replays every log no manifest covers.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
-  a machine's crash takes at most the last `n`. `Explicit` promises nothing
+  a machine's crash takes at most the last `n - 1` that returned. `Explicit` promises nothing
   until `sync`, `flush` or `close`, and a crash of the process takes what
   came after the last of those too. Under each, what a crash leaves is a
   prefix of the commits, every one whole.

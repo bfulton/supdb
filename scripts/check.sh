@@ -146,7 +146,9 @@
 #            (scripts/cited.py); every link in the tracked Markdown
 #            resolving to a file of the tree, and to a heading where it
 #            names one (scripts/links.py); and the glossary's and the
-#            design's names held to the source (scripts/named.py); and the
+#            design's names held to the source (scripts/named.py), and the
+#            design's cost figures to a row and the source
+#            (scripts/costs.py); and the
 #            checked-in stores in the clear, of every format an open reads,
 #            read by a second reader written from docs/layout.md alone (scripts/layout.py). Needs the
 #            history back to the base (no shallow clone), the pull
@@ -826,6 +828,10 @@ for g in $groups; do
       # source (scripts/named.py).
       python3 scripts/named.py --red || exit 1
       python3 scripts/named.py || exit 1
+      # The design's cost figures are the row's and the source's
+      # (scripts/costs.py).
+      python3 scripts/costs.py --red || exit 1
+      python3 scripts/costs.py || exit 1
       # The second reader, written from docs/layout.md alone, reads every
       # checked-in store in the clear to what its expected.txt says, its red
       # input (a byte of a key section flipped) first (scripts/layout.py).
