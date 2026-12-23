@@ -1049,9 +1049,10 @@ impl One {
     /// store that took its writes is not refused for it.
     ///
     /// Room new in this life needs no look at its pages (`still_held`): a
-    /// segment's write that the device refuses there is kept (`Db::lost`)
-    /// and no segment is written after it, so only the next open's life
-    /// could write over what it left.
+    /// write that the device refuses there is told to the next sync of the
+    /// data file, whoever's, whose failure is kept (`Db::lost`), and no
+    /// segment is made durable after it, so only the next open's life could
+    /// write over what it left.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
         self.range(to)?;
         if self.no_room.load(Ordering::Acquire) != 0 {
@@ -1379,14 +1380,15 @@ impl One {
 
     /// The data file synced through the table's own description, for the
     /// files that rode and that no sync of a file's own has come to cover
-    /// (`ExtFile::ride`): files the store regenerates and checks where it
-    /// opens them, so that an error this description does not report is a
-    /// file made again. A segment is covered by its own handle's sync
-    /// alone (`ExtFile::sync`), which answers its writes' errors.
+    /// (`ExtFile::ride`). A segment is covered by its own handle's sync
+    /// alone (`ExtFile::sync`), which answers its writes' errors. A failure
+    /// here is one of the store's files as any other: the kernel tells it
+    /// to no description opened after.
     pub(crate) fn sync(&self) -> Result<()> {
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
-        self.failed_sync(FAIL_TABLE)?;
-        self.file.with(|f| f.sync_data())?;
+        self.failed_sync(FAIL_TABLE)
+            .and_then(|()| self.file.with(|f| f.sync_data()))
+            .map_err(super::vault::sync_failed)?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
         Ok(())
