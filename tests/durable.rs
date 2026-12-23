@@ -5486,6 +5486,46 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A commit frame the pages' layout splits -- its bytes on both sides of a
+/// later page's header -- is a commit behind the lost sector as any is: a
+/// file whose one commit lies so is set aside before it is cut.
+#[test]
+fn a_lost_first_sector_over_a_commit_split_by_a_page_is_set_aside() {
+    let opts = Options {
+        direct_ingest: false,
+        ..common::files(base())
+    };
+    // One synced batch of one value `len` long, and its log's length.
+    let store = |tag: &str, len: usize| {
+        let d = scratch(&format!("dur-split-commit-{tag}"));
+        let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+        put_commit(&mut db, "k", &"v".repeat(len)).unwrap();
+        killed(db, &d);
+        let log = d.join("wal-00000000");
+        let n = std::fs::metadata(&log).unwrap().len() as usize;
+        (d, log, n)
+    };
+    const COMMIT: usize = 21;
+    let (d, _, n) = store("probe", 100);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(n < 4096, "premise: one page: {n}");
+    // Where the commit's frame begins: whole at a page's end, split by it
+    // at its first, a middle and its last byte, and whole behind it.
+    for at in [4096 - COMMIT, 4096 - COMMIT + 1, 4080, 4095, 4096] {
+        let (d, log, len) = store(&format!("{at}"), 100 + at - (n - COMMIT));
+        assert_eq!(
+            len,
+            at + COMMIT + if at + COMMIT > 4096 { 16 } else { 0 },
+            "premise: the commit's frame begins at {at}"
+        );
+        zero_prefix(&log, 512);
+        let db = Db::open(&d, opts.clone()).unwrap();
+        assert_eq!(db.seal_waits().wal_set_aside, 1, "at {at}: set aside");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A log file left under the header of its last life, which a crash at the
 /// rotation that recycled it leaves (`Options::recycle_wal`): it holds
 /// nothing of its own, and says of the file before it what that life's

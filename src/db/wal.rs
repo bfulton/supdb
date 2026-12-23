@@ -764,40 +764,38 @@ pub(super) fn wal_kind_named(head: &[u8; 7], header: &[u8]) -> Option<u8> {
 /// on every block device; a filesystem's block is a whole number of them.
 pub(super) const WAL_LOST_SECTOR: usize = 512;
 
-/// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
-/// all through where shorter: the first page of a file no fdatasync ever
-/// covered, lost by a power cut that kept the file's size -- a store just
-/// created, a file a rotation began, a log under a direct run whose own
-/// file was synced at every commit -- which is a log with nothing in it.
-/// No write puts zeroes there, plain or sealed, and an fdatasync covers
-/// the header with the frames, so no frame behind such a sector was ever
-/// acknowledged. A zero header over a first sector that holds anything
-/// else is not a lost page, and stays refused as a header that is not a
-/// log's. A file `Options::recycle_wal` writes through to its length
-/// before its first use was synced with its header, so a crash leaves it
-/// whole there, and so does a recycled file's header, rewritten in place
-/// over one an earlier life synced; a file the open itself begins is not
-/// written through, and reads by this rule as any fresh file does.
 /// Whether a log file of id `id` whose first sector is zeroes holds a commit
 /// frame that verifies anywhere behind it (`wal_head_lost`): a power cut
 /// that kept a page of frames no sync covered leaves one, and so does
 /// damage to a synced first sector over frames that were acknowledged, and
 /// the file cannot say which, since the policy that wrote it was the last
 /// life's. Every offset is tried, the sector having taken the first
-/// frame's length with it; a commit frame's CRC is seeded by the file's id
-/// (`wal_seed`), so another file's frames do not verify here.
+/// frame's length with it, and, as the sector took the word that says
+/// whether the file is paged too, a frame that crosses a page's end is read
+/// both as the bytes stand and around the page's header; a commit frame's
+/// CRC is seeded by the file's id (`wal_seed`), so another file's frames
+/// do not verify here.
 pub(super) fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
+    const LEN: usize = FRAME_HEADER + WAL_COMMIT_BODY;
     let seed = wal_seed(id);
-    let from = WAL_MAGIC.len();
-    if buf.len() < from + FRAME_HEADER + 13 {
-        return false;
-    }
-    (from..=buf.len() - FRAME_HEADER - 13).any(|p| {
-        u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()) == 13 && {
-            let body = &buf[p + FRAME_HEADER..p + FRAME_HEADER + 13];
+    let commit = |f: &[u8]| {
+        u32::from_le_bytes(f[..4].try_into().unwrap()) as usize == WAL_COMMIT_BODY && {
+            let body = &f[FRAME_HEADER..];
             body[8] == WAL_COMMIT
-                && crc32(body) ^ seed == u32::from_le_bytes(buf[p + 4..p + 8].try_into().unwrap())
+                && crc32(body) ^ seed == u32::from_le_bytes(f[4..8].try_into().unwrap())
         }
+    };
+    let laid = Laid { buf, paged: true };
+    let mut crossed = Vec::with_capacity(LEN);
+    (WAL_MAGIC.len()..buf.len()).any(|p| {
+        if buf.get(p..p + LEN).is_some_and(commit) {
+            return true;
+        }
+        if laid.stretch(p) - p >= LEN {
+            return false;
+        }
+        crossed.clear();
+        laid.gather(p, LEN, &mut crossed).is_some() && commit(&crossed)
     })
 }
 
@@ -815,15 +813,18 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     }
     let mut n = 0;
     for &id in ids {
-        let path = Db::wal_path(dir, id);
+        // The first sector alone, which a file that lost none of it, every
+        // one but after a cut, is passed over by: read whole, each log file
+        // was a buffer of its length at every open.
         let mut bytes = Vec::new();
-        if vault::open(&path)
-            .and_then(|mut f| f.read_to_end(&mut bytes))
-            .is_err()
-        {
+        let Ok(mut f) = vault::open(Db::wal_path(dir, id)) else {
+            continue;
+        };
+        let mut head = (&mut f).take(WAL_LOST_SECTOR as u64);
+        if head.read_to_end(&mut bytes).is_err() || bytes.is_empty() || !wal_head_lost(&bytes) {
             continue;
         }
-        if bytes.is_empty() || !wal_head_lost(&bytes) || !wal_commit_behind(&bytes, id) {
+        if f.read_to_end(&mut bytes).is_err() || !wal_commit_behind(&bytes, id) {
             continue;
         }
         let aside = dir.join(format!("wal-{id:08}.aside"));
@@ -838,6 +839,20 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     Ok(n)
 }
 
+/// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
+/// all through where shorter: the first page of a file no fdatasync ever
+/// covered, lost by a power cut that kept the file's size -- a store just
+/// created, a file a rotation began, a log under a direct run whose own
+/// file was synced at every commit -- which is a log with nothing in it.
+/// No write puts zeroes there, plain or sealed, and an fdatasync covers
+/// the header with the frames, so no frame behind such a sector was ever
+/// acknowledged. A zero header over a first sector that holds anything
+/// else is not a lost page, and stays refused as a header that is not a
+/// log's. A file `Options::recycle_wal` writes through to its length
+/// before its first use was synced with its header, so a crash leaves it
+/// whole there, and so does a recycled file's header, rewritten in place
+/// over one an earlier life synced; a file the open itself begins is not
+/// written through, and reads by this rule as any fresh file does.
 pub(super) fn wal_head_lost(buf: &[u8]) -> bool {
     buf[..buf.len().min(WAL_LOST_SECTOR)]
         .iter()
