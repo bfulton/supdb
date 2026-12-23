@@ -554,6 +554,9 @@ impl Maint {
             && self.z_sampling.is_none()
             && self.z_rewarm.is_none()
             && self.spares.is_empty()
+            // The segments a stretch of commits left the kernel's advice are
+            // put back a step at a time (`quiet_look`).
+            && self.quiet.is_empty()
             && self.retiring_tmps.is_empty())
         {
             return false;
@@ -611,9 +614,6 @@ impl Maint {
             if self.shared.zgate.load() != gate
                 || !(suspect || self.zsel.phase() == zselect::Phase::Fits)
                 || self.z_ask_pending
-                // The segments a stretch of commits left the kernel's advice
-                // are put back a step at a time (`quiet_look`).
-                || !self.quiet.is_empty()
                 || self.z_conv_waits
             {
                 return false;
@@ -1335,6 +1335,7 @@ impl Maint {
             fill_wait: 0,
             fill_faults: 0,
             z_loading: false,
+            z_commits_read: 0,
             quiet: Vec::new(),
             quiet_at: 0,
             z_log_mark: 0,

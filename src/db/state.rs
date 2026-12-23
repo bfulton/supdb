@@ -620,7 +620,9 @@ pub(super) struct Shared {
     /// the page cache has room standing unused for the files such reads
     /// bring in (`ADVICE_FILL`, `Maint::fill_look`). The mappings are
     /// `MADV_RANDOM` in the first without the second (`advice_maps_random`),
-    /// and but for those a long scan walked (`near`) while neither stands.
+    /// and but for those left the kernel's advice (`Seg::near`): by a long scan
+    /// that walked them, or in a stretch of commits with nobody reading
+    /// (`Maint::quiet_look`).
     /// One word for the whole store rather than one per segment, because
     /// the phase is a property of what the caller is doing and not of
     /// which file answers, and a read in the phase asks one word; and one
@@ -1088,10 +1090,17 @@ pub(super) struct Shared {
     pub(super) writer_forms_off: std::sync::atomic::AtomicBool,
     /// Whether the writer's last commit came after no read at all since
     /// the commit before, no read having come since: what lets a third
-    /// merge start (`Options::merge_parallel_quiet`). Set by the writer's
+    /// merge start (`Options::merge_parallel_quiet`), and of a step of the
+    /// controller, beside `commits_read`, whether nobody read in it
+    /// (`Maint::z_loading`). Set by the writer's
     /// commit and cleared by the first read through the writer or a
     /// handle (`Reader::note_read`).
     pub(super) write_quiet: std::sync::atomic::AtomicBool,
+    /// The writer's commits that found a read since the commit before
+    /// (`Db::note_read_mode`), by the writer alone. `write_quiet` is of the
+    /// last two commits, and a reader slower than they come reads between
+    /// two of many.
+    pub(super) commits_read: AtomicU64,
     /// Blocks materialised, by a handle the caller made and by the
     /// engine's own. These were added to size what sharing the block
     /// tables between handles would be worth, the last structure thought
@@ -2414,6 +2423,14 @@ impl Shared {
             }
             _ => id,
         }
+    }
+
+    /// Whether a caller's handle holds a snapshot: its reads are of a table
+    /// that may take no more commits, and are said once a commit, so the
+    /// writer finds none of them (`Reader::note_read`).
+    pub(super) fn snapshot_held(&self) -> bool {
+        let mut slots = self.write_counts.iter().skip(ENGINE_SLOTS);
+        slots.any(|w| w.snapshot.load(AtomicOrdering::Relaxed))
     }
 
     /// The writes every handle has asked of a shared live table, those

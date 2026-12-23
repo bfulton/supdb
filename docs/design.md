@@ -583,11 +583,11 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
   explicit syncs, so there is no dirty mapped page to write back.
 - **I/O stalls.** A read of a page that is not in memory is a page fault,
   and it blocks the calling thread. The store does not remove this: there is
-  no asynchronous read, and a caller that wants several reads in flight uses
+  no asynchronous read, and a caller wanting several reads in flight uses
   several threads. It reduces the stalls. Mappings are advised random under
-  point reads, and the kernel's default where a long scan walks or the page
-  cache has unused room (`ReadAdvice::Adaptive`), out of core a scan asks for
-  pages ahead with `MADV_WILLNEED`, and the compact form takes a point read
+  point reads, and the kernel's default where a long scan walks, the page
+  cache has room or writes go unread (`ReadAdvice::Adaptive`), out of core a
+  scan asks for pages ahead with `MADV_WILLNEED`, and the compact form takes a point read
   to one page. Appending a commit to the log and syncing it read no segment.
 - **Error handling.** Checksums are verified as [The segment](#the-segment)
   says, once for each open and not each time the kernel reads a page in, so

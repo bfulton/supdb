@@ -525,3 +525,7 @@ scan_at_probe::scans
 # A form taken from a block marks it where a table froze over it, and its
 # bounds are one structure (`TableBounds`).
 +land: supdb::db::Reader::rebase_tables 0.054
+# A landing opens its segments advised as the store opens them and is asked
+# nothing at the publish, where it compared the phase each was opened under:
+# the look moves from the publish, which fell by more, to the open.
++land: supdb::db::Maint::land_readable 0.0014

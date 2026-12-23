@@ -5211,6 +5211,8 @@ fn a_stretch_of_commits_with_no_read_leaves_the_segments_the_kernels_advice() {
             o.one_file = false;
             // No segment lands but the load's.
             o.l0_trigger = 100;
+            // Another use of the writer's word that nobody reads.
+            o.merge_parallel_quiet = 0;
         },
         |_| {},
         // Values that do not compress, and files past what a fill is begun
@@ -5254,6 +5256,7 @@ fn a_stretch_of_commits_with_no_read_leaves_the_segments_the_kernels_advice() {
         wait_steps(db, 1);
     };
     let begun = |db: &Db| db.zpage_counts().quiets;
+    let r = db.reader().unwrap();
     point(&db);
     // Where the page cache is counted against no limit, nothing.
     for _ in 0..4 {
@@ -5274,7 +5277,20 @@ fn a_stretch_of_commits_with_no_read_leaves_the_segments_the_kernels_advice() {
         (first, 0),
         "reads between, or none"
     );
-    // The stretch: the bound a step, and then every segment, once.
+    // Commits a reader is slower than: one read a step, and its last
+    // commits with none between.
+    let slow = |db: &mut Db, commits: &mut dyn FnMut(&mut Db, bool), what: &str| {
+        let first = begun(db);
+        for _ in 0..10 {
+            assert!(r.count(&spaced_key(9)).unwrap() > 0);
+            commits(db, false);
+        }
+        assert_eq!((begun(db), normal(db)), (first, 0), "{what}");
+    };
+    slow(&mut db, &mut commits, "a read a step");
+    // The stretch, from the first step with no read in it: the bound a
+    // step, and then every segment, once.
+    let first = begun(&db);
     commits(&mut db, false);
     assert_eq!(normal(&db), STEP, "a step");
     for _ in 0..4 {
@@ -5360,6 +5376,41 @@ fn a_stretch_of_commits_with_no_read_leaves_the_segments_the_kernels_advice() {
     assert_eq!(normal(&db), segs, "the fill's");
     assert_eq!(fill(&db, 0), (1, 1), "premise: the room gone");
     assert_eq!(normal(&db), 0, "put back with the fill");
+    // One that ends under a long scan leaves what the scan walks its
+    // advice, for the point read that ends the phase to put back.
+    for p in common::store_paths(&dir) {
+        if p.to_string_lossy().ends_with(".sup") {
+            unmap_pages(&p);
+            evict(&p);
+        }
+    }
+    assert_eq!(fill(&db, 1 << 30), (2, 1), "premise: a second fill");
+    assert!(db.advice_random(), "premise: a phase of point reads");
+    let mut under = None;
+    r.scan(
+        b"",
+        5_000,
+        common::kv(&mut |_, _| {
+            under.get_or_insert_with(|| (fill(&db, 0), normal(&db)));
+        }),
+    )
+    .unwrap();
+    assert_eq!(under, Some(((2, 2), 1)), "the partition the scan is in");
+    assert!(normal(&db) > 1, "and those it came to");
+    point(&db);
+    assert_eq!(normal(&db), 0, "put back");
+    // A handle's reads under a snapshot are of a table that takes no commit
+    // once a seal has frozen it.
+    r.snapshot();
+    slow(&mut db, &mut commits, "a snapshot");
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    slow(&mut db, &mut commits, "a snapshot's table frozen");
+    r.release();
+    commits(&mut db, false);
+    assert_eq!(normal(&db), STEP, "the snapshot given up");
+    db.hold_seal_landing(false);
+    drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

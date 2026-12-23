@@ -1100,10 +1100,11 @@ pub(super) struct Seg {
     #[cfg(feature = "testing")]
     pub(super) raw_touches: AtomicU64,
     pub(super) name: String,
-    /// Whether a long scan left this mapping the kernel's advice and listed
-    /// it (`Reader::scan_enters`), or a stretch of commits did
-    /// (`Reader::quiet_begins`): written under the list's lock, and handed
-    /// on with the mapping or the form file (`Maint::advice_follows`).
+    /// Whether this mapping was left the kernel's advice by a long scan
+    /// (`Reader::scan_enters`) or in a stretch of commits with nobody
+    /// reading (`Reader::quiet_begins`), each of which lists it: written
+    /// under the lock of the scans' list, and handed on with the mapping or
+    /// the form file (`Maint::advice_follows`).
     pub(super) near: std::sync::atomic::AtomicBool,
     /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
     /// keys' rank in that partition, shifted left one, with the low bit
