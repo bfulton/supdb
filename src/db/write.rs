@@ -3184,6 +3184,10 @@ impl Db {
     /// run's segment is durable and writes nothing meanwhile.
     pub(super) fn close_run(&mut self, d: Direct, table: std::sync::Arc<MemTable>) -> Result<()> {
         debug_assert_eq!(table.len(), d.committed, "a run closes between batches");
+        // The landings' notes of the runs before this one: a store fed by
+        // runs alone rotates no log, which is the other place they are cut,
+        // and kept a name for each run of its life.
+        self.prune_retired();
         // Loose where a commit of the run is unsynced, and where its temp
         // name is behind no barrier, which after a sync of the file is a
         // barrier that failed: either way a machine's crash may take the

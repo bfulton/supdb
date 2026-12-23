@@ -290,6 +290,31 @@ fn a_log_file_one_long_batch_left_is_recycled_at_the_seals_size() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A store fed by runs of ordered ingest alone keeps no name of the runs
+/// that have landed, whatever their number: the notes stay within those of
+/// the last run closed.
+#[test]
+fn the_names_of_landed_runs_are_let_go_as_the_next_closes() {
+    let dir = scratch("kept-names");
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let mut most = 0;
+    for round in 0..40 {
+        for i in 0..20 {
+            db.append(format!("k{round:04}{i:04}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        assert!(db.direct.is_some(), "premise: round {round} is a run");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let kept = db.shared.retired_names.lock().unwrap().len();
+        assert!(kept > 0, "premise: round {round}'s run is noted");
+        most = most.max(kept);
+    }
+    assert!(most <= 2, "{most} names kept over 40 runs");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A spare is cut past twice the seal's size and nowhere below, so that
 /// batches that carry the log a little past its rotation cut none; and the
 /// cut leaves whole pages.
