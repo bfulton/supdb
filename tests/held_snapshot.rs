@@ -215,8 +215,10 @@ fn a_held_snapshot_keeps_no_version_between_its_own_and_the_current_one() {
     sees(&r, N, 0);
     eprintln!("raw {raw}; unlinked {disk:?}; retired {waits:?}; in use past the start {used:?}");
     assert!(disk[0] > raw / 2, "premise: the snapshot holds its version");
+    // One version's files, a form file beside its segments where the store
+    // keeps one, and no more of them at the last rewrite than at the first.
     assert!(
-        disk.iter().all(|&b| b <= 2 * raw),
+        disk[0] <= 4 * raw && disk.iter().all(|&b| b <= disk[0] + raw / 2),
         "unlinked and mapped {disk:?} over a store of {raw}"
     );
     assert!(
