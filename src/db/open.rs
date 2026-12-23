@@ -29,7 +29,11 @@ impl Db {
                     kind,
                     self.wal.durable,
                     self.wal.next_link(),
-                )?;
+                )
+                // Taken from its slot, a spare is nobody's: the rotation
+                // made again makes a file of its own, and this one stood
+                // in the directory until the next open.
+                .inspect_err(|_| drop(vault::remove_file(&spare)))?;
                 if let Some((ahead, cap)) = ahead {
                     wal.set_ahead(ahead, cap);
                 }

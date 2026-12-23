@@ -1794,6 +1794,66 @@ fn a_full_device_fails_a_write_and_the_store_commits_once_space_is_freed() {
     }
 }
 
+/// A rotation that cannot rename the spare it took into place removes it, and the rotation made again goes on in a new file with
+/// every acknowledged commit.
+#[test]
+fn a_rotation_that_fails_on_a_spare_leaves_no_spare() {
+    let d = scratch("sparefail");
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::create(&d, base()).unwrap();
+    let before = s.faults();
+    // The writer's rename of a spare into the log's place, and not the
+    // segment work's of a log to a spare.
+    let writer = std::thread::current().id();
+    s.fault(Box::new(move |w, p| {
+        let takes = w == "rename" && named(p, "spare-");
+        (takes && std::thread::current().id() == writer).then_some(libc::ENOSPC)
+    }));
+    // Keys out of order, so that every commit takes the log and none a run
+    // of ordered ingest.
+    let mut model = std::collections::BTreeMap::new();
+    let mut i = 0usize;
+    let refused = 'fails: loop {
+        for _ in 0..8 {
+            let (k, v) = (key(i * 17 % 37), val(i));
+            db.put(&k, &v);
+            if let Err(e) = db.commit() {
+                break 'fails Some(e);
+            }
+            model.insert(k, v);
+            i += 1;
+        }
+        if let Err(e) = db.seal() {
+            break Some(e);
+        }
+        db.settle().unwrap();
+        if s.faults() > before || i > 4000 {
+            break None;
+        }
+    };
+    assert_eq!(s.faults(), before + 1, "premise: a recycle failed");
+    let e = refused.expect("the rotation is answered");
+    assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
+    let left: Vec<_> = names(&d)
+        .into_iter()
+        .filter(|n| n.starts_with("spare-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    s.fault(Box::new(|_, _| None));
+    db.put(b"z", b"after");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let db = Db::open(&d, base()).unwrap();
+    for (k, v) in &model {
+        assert_eq!(read_vec(&db, k), vec![v.clone()]);
+    }
+    assert_eq!(read_vec(&db, b"z"), vec![b"after".to_vec()]);
+    drop((db, s));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A checkpoint that fails, at its manifest or at its rename, leaves
 /// nothing under either name, and the next one to the same place is made.
 #[test]
