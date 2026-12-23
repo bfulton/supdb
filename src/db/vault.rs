@@ -1811,9 +1811,15 @@ pub(crate) struct Coming {
 
 #[cfg(feature = "cipher")]
 impl Coming {
+    /// `mem` is to hold `bytes`. The files no writer holds any more go here
+    /// as well as at a reading (`bytes`): a cache of a stated size reads no
+    /// room, and the list was then of every file the store ever wrote.
     #[cfg(feature = "cipher")]
     fn expect(&self, mem: &Arc<Descriptor>, bytes: u64) {
-        lock(&self.files).push((Arc::downgrade(mem), bytes));
+        let mut c = lock(&self.files);
+        c.retain(|(f, _)| f.strong_count() > 0);
+        c.push((Arc::downgrade(mem), bytes));
+        drop(c);
         self.said.fetch_add(bytes, Ordering::Relaxed);
     }
 
@@ -8423,6 +8429,13 @@ pub(crate) mod tests {
             }
         };
         assert_eq!(over, 5 << 20);
+        // Announced with no reading between, as under a cache of a stated
+        // size: the list is of the files a writer still holds.
+        for _ in 0..100 {
+            let mem = Arc::new(Descriptor::new(memfile().unwrap()));
+            coming.expect(&mem, 0);
+        }
+        assert_eq!(lock(&coming.files).len(), 2, "one held, and the last");
         // The file gone, nothing is coming, and what was said was said.
         drop(mem);
         assert_eq!(coming.bytes(), 0);
