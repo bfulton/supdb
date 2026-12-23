@@ -1,0 +1,536 @@
+use super::*;
+use std::collections::BTreeMap;
+
+type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "supdb-next-failed-merge-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Values past the inline limit, so that they are in blocks, which a
+/// merge reads and its open does not.
+fn opts() -> Options {
+    Options {
+        direct_ingest: false,
+        publish_in_background: false,
+        partition_bytes: Some(256 << 10),
+        l0_trigger: 2,
+        zpages: ZPages::Off,
+        ..Options::default()
+    }
+}
+
+fn key(k: u32) -> Vec<u8> {
+    format!("key-{k:06}").into_bytes()
+}
+
+/// A value of a kilobyte that does not compress.
+fn value(k: u32, round: u32) -> Vec<u8> {
+    let mut x = (u64::from(k) << 32 | u64::from(round)) ^ 0x9e37_79b9_7f4a_7c15;
+    let mut v = Vec::with_capacity(1024);
+    while v.len() < 1024 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v
+}
+
+fn write(db: &mut Db, model: &mut Model, keys: impl Iterator<Item = u32>, round: u32) {
+    for k in keys {
+        db.append(&key(k), &value(k, round));
+        model.entry(key(k)).or_default().push(value(k, round));
+    }
+    db.commit().unwrap();
+}
+
+/// The live segments' names, partitions first.
+fn live(db: &Db) -> Vec<String> {
+    let _op = db.op();
+    db.segs().iter().map(|s| s.name.clone()).collect()
+}
+
+/// Every file of a segment's, a merge's temp name or an ordered index in
+/// the store's directory that no live segment has.
+fn strays(db: &Db) -> Vec<String> {
+    let names = live(db);
+    let ords: Vec<String> = names.iter().filter_map(|n| Db::ord_name_for(n)).collect();
+    vault::names(&db.dir)
+        .unwrap()
+        .into_iter()
+        .filter(|n| {
+            (n.ends_with(".sup") && !names.contains(n))
+                || (n.starts_with("ord-") && !ords.contains(n))
+                || n.starts_with("compact-")
+                || n.starts_with("zpg-")
+        })
+        .collect()
+}
+
+/// The outputs the store's merges have begun: each takes an id.
+fn next_id(db: &Db) -> u64 {
+    db.shared.next_seg.load(AtomicOrdering::Acquire)
+}
+
+fn holds(db: &Db, model: &Model, what: &str) {
+    for (k, want) in model {
+        let mut got = Vec::new();
+        db.read_all(k, |v| got.push(v.to_vec())).unwrap();
+        assert!(got == *want, "{what}: {}", String::from_utf8_lossy(k));
+    }
+}
+
+/// The partitions' fences and the pieces cut at each, in key order.
+fn pieces_a_range(db: &Db) -> Vec<(Fence, usize)> {
+    let _op = db.op();
+    let segs = db.segs();
+    segs.iter()
+        .filter(|s| s.level > 0)
+        .map(|p| {
+            let over = segs
+                .iter()
+                .filter(|s| s.level == 0 && fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
+                .count();
+            ((p.lo.clone(), p.hi.clone()), over)
+        })
+        .collect()
+}
+
+fn landed(db: &mut Db) {
+    db.seal().unwrap();
+    crate::bytes::wait_for("the seal's landing", || {
+        if db.in_flight().0 {
+            db.commit().unwrap();
+        }
+        !db.in_flight().0
+    });
+}
+
+/// A block of the last partition's values that does not read as it was
+/// written: the merge that reads it gives back the outputs it had
+/// finished and the one it was writing, the input is refused from then on
+/// with the merge's words, by its name, and no merge reads it again. The
+/// ranges beside it are merged all the same, by the plans and by the
+/// flush, which answers the refusal.
+#[test]
+fn a_merge_that_meets_a_damaged_block_leaves_nothing_and_its_range_alone_waits() {
+    let d = scratch("block");
+    let mut model = Model::new();
+    let mut db = Db::create(&d, opts()).unwrap();
+    write(&mut db, &mut model, 0..2000, 0);
+    db.flush().unwrap();
+    let (parts, l0) = db.levels();
+    assert!(parts >= 4 && l0 == 0, "premise: {parts} partitions");
+    let last = live(&db).pop().unwrap();
+    drop(db);
+    let at = |d: &Path| {
+        let bytes = std::fs::read(d.join(&last)).unwrap();
+        (bytes[bytes.len() / 4 * 3], bytes.len() as u64 / 4 * 3)
+    };
+    let write_at = |byte: u8, at: u64| {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(d.join(&last))
+            .unwrap();
+        f.write_all_at(&[byte], at).unwrap();
+    };
+    let (byte, off) = at(&d);
+    write_at(byte ^ 1, off);
+    let mut db = Db::open(&d, opts()).unwrap();
+    // Every range due at once, so that one merge takes them, in key order,
+    // and has finished outputs as it meets the damage.
+    write(&mut db, &mut model, (0..2000).step_by(10), 1);
+    landed(&mut db);
+    assert_eq!(db.levels(), (parts, parts), "premise: a piece a range");
+    let before = next_id(&db);
+    let mut words = Vec::new();
+    for round in 0..3 {
+        let e = db.flush().expect_err("the damage answered").to_string();
+        assert!(
+            e.contains(&format!("compact input {last}")) && e.contains("block checksum mismatch"),
+            "flush {round}: {e}"
+        );
+        words.push(e);
+        assert_eq!(strays(&db), Vec::<String>::new(), "flush {round}");
+        if round == 0 {
+            assert!(
+                next_id(&db) >= before + 2,
+                "premise: outputs finished ahead of the damage"
+            );
+            // The byte put back: a merge that read the input again would
+            // be made.
+            write_at(byte, off);
+        }
+    }
+    assert!(words.iter().all(|w| *w == words[0]), "{words:?}");
+    let over = |db: &Db| -> Vec<usize> { pieces_a_range(db).iter().map(|(_, n)| *n).collect() };
+    let mut want = vec![0; parts];
+    want[parts - 1] = 1;
+    assert_eq!(over(&db), want, "the flush drained the ranges beside");
+    // And the plans of the landings merge the ranges beside, though the
+    // refused one holds the most pieces from here on.
+    let mut told = 0;
+    for round in 2..8 {
+        write(&mut db, &mut model, (0..2000).step_by(10), round);
+        db.seal().unwrap();
+        // A commit after the seal's landing answers the refusal, where the
+        // landing's plan found nothing else due.
+        let mut landed = false;
+        crate::bytes::wait_for("the seal's landing and a commit after", || {
+            let last_look = landed;
+            landed = !db.in_flight().0;
+            if let Err(e) = db.commit() {
+                assert!(e.to_string().contains(&last), "round {round}: {e}");
+                told += 1;
+            }
+            last_look
+        });
+        let _ = db.settle();
+        let _ = db.commit();
+    }
+    let _ = db.settle();
+    assert!(told > 0, "no landing answered the refusal");
+    let n = over(&db);
+    assert!(
+        n[..parts - 1].iter().all(|n| *n <= opts().l0_trigger) && n[parts - 1] >= 7,
+        "the pieces over each range: {n:?}"
+    );
+    assert_eq!(strays(&db), Vec::<String>::new());
+    // Sound in the file by now, every key reads.
+    holds(&db, &model, "live");
+    drop(db);
+    let mut db = Db::open(&d, opts()).unwrap();
+    db.flush().expect("a reopened store reads the input again");
+    assert_eq!(db.levels().1, 0);
+    holds(&db, &model, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two pieces over one partition, their merge held before its landing,
+/// and an output taken from its name: what the landing opens is not
+/// there.
+fn a_landing_that_fails(db: &mut Db, model: &mut Model, start: impl FnOnce(&mut Db, &mut Model)) {
+    db.hold_merge_landing(true);
+    start(db, model);
+    assert!(db.in_flight().1, "premise: a merge");
+    crate::bytes::wait_for("the merge at its landing", || db.merge_waits_at_landing());
+    let outputs: Vec<String> = strays(db)
+        .into_iter()
+        .filter(|n| n.starts_with("par-"))
+        .collect();
+    assert!(outputs.len() >= 2, "premise: outputs: {outputs:?}");
+    vault::remove_file(db.dir.join(outputs.last().unwrap())).unwrap();
+    db.hold_merge_landing(false);
+}
+
+/// A merge that fails for what may pass gives back what it wrote, and is
+/// planned again after a while, twice as long at each failure, and not at
+/// every scan of a store nothing writes; a flush waits for no such while.
+#[test]
+fn a_merge_that_failed_is_planned_again_after_a_while_and_by_a_flush_at_once() {
+    planned_again_after_a_while(true);
+}
+
+/// And so for the merge that makes the first partitions.
+#[test]
+fn a_first_partitioning_that_failed_is_planned_again_after_a_while() {
+    planned_again_after_a_while(false);
+}
+
+fn planned_again_after_a_while(partitioned: bool) {
+    let d = scratch(&format!("passing-{partitioned}"));
+    let mut model = Model::new();
+    let mut db = Db::create(&d, opts()).unwrap();
+    if partitioned {
+        write(&mut db, &mut model, 0..1000, 0);
+        db.flush().unwrap();
+    }
+    let parts = db.levels().0;
+    let step = if partitioned { 10 } else { 1 };
+    a_landing_that_fails(&mut db, &mut model, |db, model| {
+        for round in 1..3 {
+            write(db, model, (0..1000).step_by(step), round);
+            landed(db);
+        }
+    });
+    let e = db.settle().expect_err("the landing's failure answered");
+    assert_ne!(e.kind(), crate::ErrorKind::Kept, "{e}");
+    assert_eq!(strays(&db), Vec::<String>::new(), "after {e}");
+    assert_eq!(db.levels(), (parts, 2 * parts.max(1)));
+    let scan_and_plan = |db: &mut Db| {
+        let mut n = 0;
+        db.scan(b"", 10, |_, _| n += 1).unwrap();
+        assert!(n > 0);
+        db.with_maint(|m| {
+            m.idle_plan();
+            Ok(())
+        })
+        .unwrap();
+    };
+    let spans = |db: &mut Db| {
+        db.with_maint(|m| Ok(m.failing.iter().map(|f| f.span).collect::<Vec<_>>()))
+            .unwrap()
+    };
+    assert_eq!(spans(&mut db), [MERGE_RETRY_FIRST]);
+    // What the clock would pass, held off: the plans meet it at once.
+    let wait = |db: &mut Db, on: bool| {
+        db.with_maint(|m| {
+            for f in &mut m.failing {
+                let now = std::time::Instant::now();
+                f.until = if on { now + MERGE_RETRY_MOST } else { now };
+            }
+            Ok(())
+        })
+        .unwrap()
+    };
+    wait(&mut db, true);
+    let ids = next_id(&db);
+    for _ in 0..20 {
+        scan_and_plan(&mut db);
+        assert!(!db.in_flight().1, "planned again at a scan");
+    }
+    assert_eq!(next_id(&db), ids);
+    // Its while passed, the next plan makes it, and it fails again.
+    a_landing_that_fails(&mut db, &mut model, |db, _| {
+        wait(db, false);
+        scan_and_plan(db);
+    });
+    let e = db.settle().expect_err("the second failure");
+    assert_eq!(strays(&db), Vec::<String>::new(), "after {e}");
+    assert_eq!(spans(&mut db), [MERGE_RETRY_FIRST * 2], "one, and doubled");
+    wait(&mut db, true);
+    db.commit().unwrap();
+    db.flush().expect("a flush is asked for the merge");
+    assert_eq!(db.levels().1, 0);
+    assert_eq!(strays(&db), Vec::<String>::new());
+    assert!(
+        db.with_maint(|m| Ok(m.failing_inputs().is_empty() && m.failing.is_empty()))
+            .unwrap(),
+        "a failed merge whose inputs are gone is dropped"
+    );
+    holds(&db, &model, "merged");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store dropped with a merge in flight that fails gives back what the
+/// merge wrote.
+#[test]
+fn a_merge_that_fails_as_the_store_closes_leaves_nothing() {
+    let d = scratch("close");
+    let mut model = Model::new();
+    let mut db = Db::create(&d, opts()).unwrap();
+    write(&mut db, &mut model, 0..2000, 0);
+    db.flush().unwrap();
+    let last = live(&db).pop().unwrap();
+    db.hold_merge_start(true);
+    for round in 1..3 {
+        write(&mut db, &mut model, (0..2000).step_by(10), round);
+        landed(&mut db);
+    }
+    assert!(db.in_flight().1, "premise: a merge");
+    let names = live(&db);
+    let ids = next_id(&db);
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(d.join(&last))
+            .unwrap();
+        let at = f.metadata().unwrap().len() / 4 * 3;
+        let mut b = [0u8];
+        f.read_exact_at(&mut b, at).unwrap();
+        f.write_all_at(&[b[0] ^ 1], at).unwrap();
+    }
+    let shared = db.shared.clone();
+    drop(db);
+    assert!(
+        shared.next_seg.load(AtomicOrdering::Acquire) >= ids + 2,
+        "premise: the merge finished outputs"
+    );
+    let left: Vec<String> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("compact-") || (n.ends_with(".sup") && !names.contains(n)))
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A piece cut before a merge split its range is over every part of it: a
+/// refused input in one part keeps the merge from the others the piece is
+/// over, whose values the piece is newer than, and from no range beside.
+#[test]
+fn a_wide_piece_over_a_refused_input_keeps_its_ranges_and_no_other() {
+    let d = scratch("wide");
+    let mut model = Model::new();
+    let mut db = Db::create(&d, opts()).unwrap();
+    write(&mut db, &mut model, (0..20_000).step_by(20), 0);
+    db.flush().unwrap();
+    let parts = db.levels().0;
+    assert!(parts >= 3, "premise: {parts} partitions");
+    // Keys of the first range alone, enough that its merge splits it, and
+    // a piece over it that lands while the merge runs.
+    db.hold_merge_start(true);
+    let hi = pieces_a_range(&db)[0].0 .1.clone().unwrap();
+    let first: Vec<u32> = (0..20_000).filter(|k| key(*k) < hi).collect();
+    for round in 1..3 {
+        write(
+            &mut db,
+            &mut model,
+            first.iter().copied().skip(1).step_by(2),
+            round,
+        );
+        landed(&mut db);
+    }
+    assert!(db.in_flight().1, "premise: the first range's merge");
+    write(&mut db, &mut model, first.iter().copied().step_by(50), 3);
+    landed(&mut db);
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    let ranges = pieces_a_range(&db);
+    let split = ranges.iter().filter(|(_, n)| *n == 1).count();
+    assert!(
+        split >= 2 && db.levels().1 == 1 && ranges.len() == parts - 1 + split,
+        "premise: one piece over the {split} parts of the first range: {ranges:?}"
+    );
+    // The first part refused, as a damaged input is.
+    let refused = live(&db)[0].clone();
+    db.with_maint(|m| {
+        m.refused.push((refused.clone(), "a test's refusal".into()));
+        Ok(())
+    })
+    .unwrap();
+    let beside: Vec<u32> = (0..20_000).step_by(100).filter(|k| key(*k) >= hi).collect();
+    for round in 4..8 {
+        write(&mut db, &mut model, beside.iter().copied(), round);
+        landed(&mut db);
+        let _ = db.settle();
+        let _ = db.commit();
+    }
+    let over: Vec<usize> = pieces_a_range(&db).iter().map(|(_, n)| *n).collect();
+    assert!(over[..split].iter().all(|n| *n == 1), "{over:?}");
+    assert!(
+        over[split..].iter().all(|n| *n < opts().l0_trigger),
+        "the ranges beside merged: {over:?}"
+    );
+    let e = db.flush().expect_err("the refusal answered").to_string();
+    assert!(e.contains("a test's refusal"), "{e}");
+    let over: Vec<usize> = pieces_a_range(&db).iter().map(|(_, n)| *n).collect();
+    assert!(
+        over[..split].iter().all(|n| *n == 1) && over[split..].iter().all(|n| *n == 0),
+        "the flush drained the ranges beside: {over:?}"
+    );
+    holds(&db, &model, "live");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A form file whose build at a merge's finish ends once its output is
+/// retired, or its merge has failed, is removed as the segment work takes
+/// the build in, since the output's removal found no file yet; one of a
+/// live segment stays, and one of an output its merge has not handed over.
+#[test]
+fn a_form_file_built_for_an_output_that_is_gone_is_removed() {
+    let d = scratch("forms");
+    let mut db = Db::create(&d, opts()).unwrap();
+    // Values in the records, which a form file is made of.
+    let write = |db: &mut Db, keys: &mut dyn Iterator<Item = u32>, round: u8| {
+        for k in keys {
+            db.append(&key(k), &[round; 100]);
+        }
+        db.commit().unwrap();
+    };
+    write(&mut db, &mut (0..6000), 0);
+    db.flush().unwrap();
+    let retired = live(&db)[0].clone();
+    let mut plan = zfile::BuildPlan::new(0, false);
+    plan.coding = zpages::ZCODING_BLOCK;
+    plan.hold = Some(db.shared.zbuild_hold.clone());
+    let finish = ZFinish {
+        dir: db.dir.clone(),
+        plan,
+        shared: db.shared.clone(),
+        slots: 4,
+        trace: false,
+        epoch: std::time::Instant::now(),
+    };
+    let form = |name: &str| zfile::zpg_name_for(name).unwrap();
+    let forms = |db: &Db| -> Vec<String> {
+        let mut names = vault::names(&db.dir).unwrap();
+        names.retain(|n| n.starts_with("zpg-"));
+        names.sort();
+        names
+    };
+    let built = |db: &Db| {
+        crate::bytes::wait_for("the finish builds end", || {
+            db.shared.z_finish_live.load(AtomicOrdering::Acquire) == 0
+        })
+    };
+    let take_in = |db: &mut Db| {
+        db.with_maint(|m| {
+            m.z_take_finish_codings();
+            Ok(())
+        })
+        .unwrap()
+    };
+    // A live segment's stays.
+    finish.build(&retired);
+    built(&db);
+    take_in(&mut db);
+    assert_eq!(forms(&db), [form(&retired)]);
+    vault::remove_file(db.dir.join(form(&retired))).unwrap();
+    // The build of the same output held at its rename, its file not named
+    // yet, while a merge retires the output.
+    db.shared
+        .zbuild_hold
+        .fetch_or(ZHOLD_RENAME, AtomicOrdering::AcqRel);
+    finish.build(&retired);
+    db.hold_merge_landing(true);
+    for round in 1..3 {
+        write(&mut db, &mut (0..6000).step_by(10), round);
+        landed(&mut db);
+    }
+    crate::bytes::wait_for("the merge at its landing", || db.merge_waits_at_landing());
+    let names = live(&db);
+    let output = strays(&db)
+        .into_iter()
+        .find(|n| n.starts_with("par-") && !names.contains(n))
+        .expect("premise: an output");
+    // An output a merge has yet to hand over keeps its file: the build
+    // of it ends ahead of the landing, held here at its hold.
+    db.shared
+        .z_finish_coded
+        .lock()
+        .unwrap()
+        .push((form(&output), Some(false), None));
+    vault::create(db.dir.join(form(&output))).unwrap();
+    take_in(&mut db);
+    assert_eq!(forms(&db).len(), 2, "{:?}", forms(&db));
+    vault::remove_file(db.dir.join(form(&output))).unwrap();
+    db.hold_merge_landing(false);
+    // Not a settle, which waits for the build.
+    db.with_maint(|m| m.join_compact()).unwrap();
+    assert!(!live(&db).contains(&retired), "premise: retired");
+    assert!(live(&db).contains(&output), "premise: landed");
+    db.shared
+        .zbuild_hold
+        .fetch_and(!ZHOLD_RENAME, AtomicOrdering::AcqRel);
+    built(&db);
+    assert_eq!(forms(&db), [form(&retired)], "premise: named after");
+    take_in(&mut db);
+    assert_eq!(forms(&db), Vec::<String>::new());
+    drop(finish);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

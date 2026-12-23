@@ -951,8 +951,18 @@ impl Maint {
                 self.stop_seals(&e);
             }
         }
-        for m in self.compacting.drain(..) {
-            let _ = m.handle.join();
+        // A merge that ended whole leaves its outputs to the open's sweep,
+        // which tells them from the live set by the manifest; one that
+        // failed gives back what it wrote, as at its landing.
+        for m in std::mem::take(&mut self.compacting) {
+            match m.handle.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => drop(self.merge_failed(m.inputs, &m.taken, e)),
+                Err(_) => {
+                    let e = std::io::Error::other("compaction thread panicked");
+                    drop(self.merge_failed(m.inputs, &m.taken, e));
+                }
+            }
         }
         // After the merges: a merge joined above may have started the
         // build of its outputs' form files at its finish, and joined before
@@ -1133,6 +1143,8 @@ impl Maint {
             compacting: Vec::new(),
             merges_refused: Vec::new(),
             merge_unstarted: None,
+            failing: Vec::new(),
+            refused_due: None,
             refused: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
@@ -2002,6 +2014,7 @@ impl Maint {
     /// The decisions a landing makes once its seal is durable and counted
     /// out: the merges the new segment set makes due, and the shaping.
     pub(super) fn landed_decisions(&mut self) -> Result<()> {
+        self.refused_due = None;
         if self.opts.compact() {
             self.maybe_compact()?;
         }
@@ -2009,7 +2022,12 @@ impl Maint {
         SealCounts::add(&self.shared.seal_counts.plans, 1);
         self.plan_made();
         self.shape_if_read(true);
-        Ok(())
+        // A range due over a damaged input, and nothing else: told at each
+        // seal's landing, and not at the plans the reads make between.
+        match self.refused_due.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// A plan made: the one a landed seal was owed, where one was, and the
@@ -2110,6 +2128,7 @@ impl Maint {
     /// collected, then the store left partitioned, or the partitioning
     /// scheduled where the flush does not partition; see `Db::flush`.
     pub(super) fn drain(&mut self) -> Result<()> {
+        self.retry_failing();
         if !(self.opts.compact() && self.opts.partition_on_flush) {
             // A flush that does not partition promises its seal's landing,
             // which the ask joined before this, and leaves the merges to
@@ -2158,8 +2177,14 @@ impl Maint {
                 } else {
                     fences
                 };
+                // Over a damaged input alone the round answers its refusal;
+                // beside one it merges the rest, and the round after it
+                // answers.
+                let (fences, refused) = self.past_kept_out(fences, 1, true);
                 if !fences.is_empty() {
                     self.start_compact(Some(fences))?;
+                } else if let Some(e) = refused {
+                    return Err(e);
                 }
             }
             Some(_) => {}
@@ -2254,8 +2279,13 @@ impl Maint {
                         } else {
                             due
                         };
+                        let (due, refused) = self.past_kept_out(due, 1, false);
                         if !due.is_empty() {
                             self.start_compact(Some(due))?;
+                        }
+                        if let Some(e) = refused {
+                            self.flush_merge = !self.compacting.is_empty();
+                            return Err(e);
                         }
                     }
                     Some(_) => {}
@@ -2536,19 +2566,27 @@ impl Maint {
                         name
                     );
                 }
-                if self.wake.is_some() {
-                    let n = self.shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
-                    let dead = self.dir.join(zfile::zpg_dead_name(n));
-                    if vault::rename(&zpg, &dead).is_ok() {
-                        self.spares.push(dead);
-                    } else {
-                        let _ = vault::remove_file(zpg);
-                    }
-                } else {
-                    let _ = vault::remove_file(zpg);
-                }
+                self.z_file_removed(&zfile::zpg_name(fields.0, fields.1));
             }
         }
+    }
+
+    /// The form file `name`, which no segment has any more, given a dead
+    /// name for the idle tick to unlink, or unlinked here where the segment
+    /// work is inline (`retire_seg`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn z_file_removed(&mut self, name: &str) {
+        let zpg = self.dir.join(name);
+        if self.wake.is_some() {
+            let n = self.shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
+            let dead = self.dir.join(zfile::zpg_dead_name(n));
+            if vault::rename(&zpg, &dead).is_ok() {
+                self.spares.push(dead);
+                return;
+            }
+        }
+        let _ = vault::remove_file(zpg);
     }
 
     /// A merge is due when any one range has accumulated `l0_trigger`
@@ -2659,7 +2697,11 @@ impl Maint {
                 } else {
                     due
                 };
+                let (due, refused) = self.past_kept_out(due, trigger, false);
                 if due.is_empty() {
+                    if refused.is_some() {
+                        self.refused_due = refused;
+                    }
                     return Ok(());
                 }
                 let rest_n = due.len();

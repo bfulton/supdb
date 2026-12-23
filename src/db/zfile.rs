@@ -135,6 +135,12 @@ pub(super) fn zpg_name(id: u64, end_seq: u64) -> String {
     format!("zpg-{id:08}-{end_seq:016}.zpg")
 }
 
+/// The id of the segment the form file `name` is of.
+pub(super) fn zpg_id(name: &str) -> Option<u64> {
+    let (id, _) = name.strip_prefix("zpg-")?.split_once('-')?;
+    id.parse().ok()
+}
+
 /// The two fields of the segment named `seg` that its form file's name is
 /// made of, or `None` for a name that is not a segment's. Two segments with
 /// the same fields address one form file -- a promotion keeps them -- and

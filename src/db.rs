@@ -613,6 +613,10 @@ mod refused_threads;
 mod promotions;
 
 #[cfg(test)]
+#[path = "db/tests/failed_merges.rs"]
+mod failed_merges;
+
+#[cfg(test)]
 #[path = "db/tests/merges_refused.rs"]
 mod merges_refused;
 
