@@ -700,11 +700,11 @@ The browser reader is under `web/` and the suite under `bench/`.
 
 | file | what it holds |
 |---|---|
-| `src/lib.rs` | the crate's root |
+| `src/lib.rs` | crate root |
 | `src/not_lent.rs` | calls that must not compile |
 | `src/error.rs` | the error and its kinds |
-| `src/sync.rs` | the atomics, std's or loom's |
-| `src/litmus.rs` | the litmus tests' rounds |
+| `src/sync.rs` | atomics, std's or loom's |
+| `src/litmus.rs` | litmus tests' rounds |
 | `src/format.rs` | the superblock's fixed quantities |
 | `src/bytes.rs` | the byte source a reader reads through |
 | `src/blob.rs` | the reader of a segment, over any byte source |
