@@ -18,6 +18,9 @@ cargo build --release
 ./target/release/bench run --scale full         # hours, on a quiet machine
 sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux (DESIGN.md, The bounded scale)
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
+./target/release/bench long --size 10000000       # ten-minute passes, a count a second (DESIGN.md, Long passes); hours
+./target/release/bench long --row ROW --workloads ycsb1-A  # a cut sitting, taken up where it stopped
+./target/release/bench long --show ROW --figures DIR  # a long row's tables, and its figures in DIR
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
 ./target/release/bench figures --scale quick    # every figure, from runs/
 ./target/release/bench cells --scale quick      # every cell against each comparator, from runs/
