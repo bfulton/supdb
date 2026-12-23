@@ -26,6 +26,11 @@ const JOIN_PARTS: u64 = 4096;
 /// for each such step from its first partition to a small one's bound.
 const JOIN_FAN: u64 = 4;
 
+/// The most partitions one join takes: a merge maps each of its inputs, and
+/// the ordered index of each, a second time while it runs, and a process has
+/// a limit of mappings. The rest are joined by the joins after it.
+const JOIN_MOST: usize = 1024;
+
 /// Ranges that lie side by side, in key order, as the one they make.
 fn joined(fences: Vec<Fence>) -> Vec<Fence> {
     debug_assert!(fences.windows(2).all(|w| w[0].1.as_ref() == Some(&w[1].0)));
@@ -37,7 +42,8 @@ fn joined(fences: Vec<Fence>) -> Vec<Fence> {
 
 /// The run of neighbours a join takes of `sizes`, the partitions' bytes in
 /// key order, `None` for one that may not be joined: the longest whose sum
-/// is `JOIN_FAN` times its largest and no more than `cap`.
+/// is `JOIN_FAN` times its largest and no more than `cap`, up to
+/// `JOIN_MOST` of them.
 fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
     let mut best: Option<std::ops::Range<usize>> = None;
     for i in 0..sizes.len() {
@@ -48,7 +54,7 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
             };
             sum += s;
             most = most.max(*s);
-            if sum > cap {
+            if sum > cap || j - i >= JOIN_MOST {
                 break;
             }
             if j > i
@@ -1253,6 +1259,22 @@ mod join_runs {
         }
         assert!(most <= 24, "{most} partitions");
         assert!(written <= 7 * 10_000, "{written} written");
+    }
+
+    /// A join takes no more partitions than its mappings may be, and the
+    /// joins of a store of many tiny ones still leave few.
+    #[test]
+    fn a_join_takes_no_more_partitions_than_a_bound() {
+        let mut sizes = vec![Some(4_500); 20_000];
+        let mut joins = 0;
+        while let Some(r) = join_run(&sizes, 64 << 20) {
+            assert!(r.len() <= 1_024, "{} partitions in one join", r.len());
+            let sum: u64 = sizes[r.clone()].iter().flatten().sum();
+            sizes.splice(r, [Some(sum)]);
+            joins += 1;
+        }
+        assert!(sizes.len() <= 24, "{} partitions left", sizes.len());
+        assert!(joins <= 40, "{joins} joins");
     }
 }
 
