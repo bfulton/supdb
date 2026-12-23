@@ -2,7 +2,7 @@
 //! a row would record it.
 
 use std::path::{Path, PathBuf};
-use supdb_bench::bound::Bound;
+use supdb_bench::bound::{Bound, Want};
 use supdb_bench::ledger::{self, Ledger};
 use supdb_bench::workload::KeyShape;
 use supdb_bench::{
@@ -240,7 +240,8 @@ fn bound_arg(a: &Args) -> Result<Option<u64>, String> {
 /// cannot be read refuses by name before the floors rather than
 /// recording a zero.
 fn enter_bound(bytes: u64) -> Result<Bound, String> {
-    let b = Bound::enter(bytes).map_err(|e| format!("refused: could not enter the bound: {e}"))?;
+    let b = Bound::enter(bytes, Want::Limit)
+        .map_err(|e| format!("refused: could not enter the bound: {e}"))?;
     // The group's path on stderr, for the wrapper that removes it if the
     // run is killed inside it (`scripts/ooc.sh`).
     eprintln!(
