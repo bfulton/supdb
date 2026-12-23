@@ -282,10 +282,17 @@ impl Db {
         needs_log: u64,
         listed: &[String],
     ) -> Result<()> {
-        let later = |n: &String| {
-            let id = n.strip_prefix("wal-").and_then(|r| r.parse::<u64>().ok());
-            id.is_some_and(|i| i > 0)
-        };
+        let id = |n: &String| n.strip_prefix("wal-").and_then(|r| r.parse::<u64>().ok());
+        if let Some(n) = listed
+            .iter()
+            .find(|n| id(n).is_some_and(|i| i >= NUMBER_END))
+        {
+            return Err(err(&format!(
+                "refused: {n} has a log file's name and a number no store counts to; \
+                 nothing was removed"
+            )));
+        }
+        let later = |n: &String| id(n).is_some_and(|i| i > 0);
         if needs_log == 0 && (seq > 0 || !listed.iter().any(later)) {
             return Ok(());
         }

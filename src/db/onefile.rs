@@ -1440,6 +1440,13 @@ impl One {
         let mut names: HashMap<String, Arc<Ext>> = HashMap::new();
         let mut by_place: HashMap<u64, Arc<Ext>> = HashMap::new();
         for (name, base, len, head) in rows {
+            // Asked of the length first: rounded up, one near the largest
+            // number wraps to no room at all.
+            if *len > end {
+                return Err(bad(format!(
+                    "the manifest's place for {name} is outside the data file"
+                )));
+            }
             let cap = up(*len, GRAIN);
             // Two names of one file: a link, listed under each.
             if let Some(e) = by_place.get(base) {
@@ -2740,6 +2747,50 @@ mod tests {
         assert!(One::parse(7, &flipped).is_err());
         // A whole section of another manifest's is not this one's.
         assert!(One::parse(8, &image).is_err());
+    }
+
+    #[test]
+    fn a_forged_table_names_no_file_outside_the_store_and_no_place_outside_the_data() {
+        let d = scratch("forged-table");
+        let one = One::create(&d).unwrap();
+        let end = one.s().end;
+        let row = |name: &str, base: u64, len: u64| -> Row { (name.to_string(), base, len, 0) };
+        // The body under the checksum it asks for, as anyone with the
+        // directory can make it.
+        let section = |name: &str| {
+            let mut body = vec![0u8; 8];
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&HEAD.to_le_bytes());
+            body.extend_from_slice(&[0u8; 12]);
+            let mut out = SECTION_WIDE.to_vec();
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&One::section_crc(3, &body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        let long = format!("seg-1-{}.sup", "x".repeat(240));
+        for good in ["seg-1.sup", &long] {
+            let rows = One::parse(3, &section(good)).unwrap();
+            assert_eq!(rows[0].0, good);
+            one.adopt(3, &rows).unwrap();
+        }
+        for bad in ["../seg-1.sup", "a/b.sup", "/abs.sup", "..", ".", ""] {
+            assert!(One::parse(3, &section(bad)).is_err(), "{bad:?}");
+        }
+        for (base, len) in [
+            (HEAD, u64::MAX),
+            (HEAD, u64::MAX - GRAIN + 2),
+            (HEAD, end + 1),
+            (u64::MAX - GRAIN + 1, GRAIN),
+            (HEAD + 1, 0),
+            (0, 8),
+        ] {
+            let e = one.adopt(3, &[row("seg-1.sup", base, len)]);
+            assert!(e.is_err(), "a place at {base} of {len}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -1107,7 +1107,7 @@ fn first_bound(dir: &Path) -> Result<u64> {
         else {
             continue;
         };
-        next = next.max(id + 1);
+        next = next.max(id.saturating_add(1));
     }
     Ok(next)
 }

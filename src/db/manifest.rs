@@ -1647,6 +1647,9 @@ pub(super) fn manifest_parse_with(
         Some(w) => u32::from_le_bytes(w.try_into().unwrap()),
         _ => 0,
     };
+    if [seq, covered, needs_log].iter().any(|&n| n >= NUMBER_END) {
+        return Err(err("manifest holds a number no store counts to"));
+    }
     // A store kept in one file: the table of its files' places, behind the
     // manifest and under the manifest's sequence, so a slot whose write was
     // torn between the two is a torn slot.
@@ -1673,6 +1676,11 @@ pub(super) fn manifest_parse_with(
         extents,
     })
 }
+
+/// Where a store's own numbers -- a commit's sequence, a slot's, a log
+/// file's id -- end: each counts one at a time from zero, so one at or past
+/// it in a file is damage, and the number after any below it does not wrap.
+pub(super) const NUMBER_END: u64 = 1 << 62;
 
 /// A slot's bytes read from `f` into `buf`: as many as its own words say it
 /// holds, the manifest's and then the table of extents behind it, and not
@@ -3009,6 +3017,50 @@ mod store_format {
             .to_string();
         assert!(e.contains("not a plain file"), "{e}");
         assert_eq!(the_directory(&d), before, "the directory is left as found");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A number no store counts to, in a slot under a checksum made for it
+    /// or in a log file's name, is damage: the next one after it would wrap
+    /// to the first. Each open answers an error that says so, and leaves
+    /// the directory as found.
+    #[test]
+    fn a_sequence_or_an_id_with_none_after_it_is_refused_and_left_as_found() {
+        let (d, m) = a_store("manifest-last-number");
+        let slot = |seq, covered, needs| {
+            manifest_encode_with(seq, covered, &m.names, &[], Some(m.format), needs, m.clean)
+        };
+        let was: Vec<_> = MANIFEST_SLOTS
+            .iter()
+            .map(|s| std::fs::read(d.join(s)).ok())
+            .collect();
+        for (what, forged) in [
+            ("the slot's own", slot(u64::MAX, m.covered, m.needs_log)),
+            ("covered", slot(m.seq + 2, u64::MAX, m.needs_log)),
+            ("the log's", slot(m.seq + 2, m.covered, u64::MAX)),
+        ] {
+            for s in MANIFEST_SLOTS {
+                std::fs::write(d.join(s), &forged).unwrap();
+            }
+            let before = the_directory(&d);
+            let e = Db::open(&d, Options::default()).err().expect(what);
+            assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{what}: {e}");
+            assert_eq!(the_directory(&d), before, "{what}: left as found");
+        }
+        for (s, was) in MANIFEST_SLOTS.iter().zip(was) {
+            match was {
+                Some(b) => std::fs::write(d.join(s), b).unwrap(),
+                None => std::fs::remove_file(d.join(s)).unwrap(),
+            }
+        }
+        let log = d.join(format!("wal-{}", u64::MAX));
+        std::fs::write(&log, b"").unwrap();
+        let before = the_directory(&d);
+        let e = Db::open(&d, Options::default()).err().expect("a log file");
+        assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{e}");
+        assert_eq!(the_directory(&d), before, "left as found");
+        std::fs::remove_file(&log).unwrap();
+        Db::open(&d, Options::default()).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
