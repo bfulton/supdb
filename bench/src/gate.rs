@@ -742,7 +742,10 @@ fn fmt(v: f64) -> String {
 /// name: a cell of one is not looked for in a row (`gone`), though the
 /// window's rows hold it. A change that takes one away names it here, and
 /// one no window holds any more is taken out.
-pub const TAKEN_AWAY: [&str; 0] = [];
+/// `supdb-forms` is in no roster, its one setting being every arm's; and a
+/// pass of as many threads as the machine has cores is not made
+/// (`run::thread_counts`), which on four cores was these two.
+pub const TAKEN_AWAY: [&str; 3] = ["supdb-forms", "reads_per_s_4t", "entries_per_s_4t"];
 
 /// The cell that asks today what `quantity` of `workload` asked in a banked
 /// row, where the cell was renamed when what it holds changed: a series of
@@ -765,12 +768,18 @@ fn renamed(workload: &str, quantity: &str) -> Option<(String, String)> {
     .filter(|(w, q)| (w.as_str(), q.as_str()) != (workload, quantity))
 }
 
+/// The one count of a phase that is over the device's reads and not the
+/// phase's operations (`run::COUNTS`).
+const PER_READ: &str = "read_us_per_io";
+
 /// The engine's cells that every one of a full window's rows holds and
 /// `row` does not, by the name they had or have (`renamed`), of the keys and
 /// prior counts in `held`: less a phase's records, which are no cell, and
 /// what `taken` names. What a held snapshot kept is left out of a rep whose
 /// control did not settle, so it is gone where the row holds it of no arm of
-/// the engine's at any rung.
+/// the engine's at any rung. A wait a device read has none in a phase no
+/// read reached the device in: it is not looked for where the row holds the
+/// phase's other counts.
 fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String> {
     let have: std::collections::HashSet<(&str, &str, Option<u64>, &str)> = row
         .measurements
@@ -797,6 +806,8 @@ fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String
                 && !crate::run::is_cpu(q)
                 && !crate::run::is_tail_count(q)
                 && ![w, a, q].iter().any(|s| taken.contains(&s.as_str()))
+                && !(q.starts_with(PER_READ)
+                    && holds(w, a, *z, &q.replacen(PER_READ, "read_bytes_per_op", 1)))
                 && !holds(w, a, *z, q)
                 && !renamed(w, q).is_some_and(|(w, q)| holds(&w, a, *z, &q))
         })
@@ -1243,6 +1254,17 @@ mod tests {
         assert_eq!(renamed("read", "reads_per_s_3t"), None);
         assert_eq!(renamed("scan", "entries_per_s"), None);
         assert_eq!(gone(&held("scan", "supdb", "entries_per_s", full), &[]), 1);
+        // A wait a read is gone with the phase's counts, and not where no
+        // read was made.
+        let h = held("scan-lag", "supdb", "read_us_per_io_lag10pct", full);
+        assert_eq!(super::gone(&new, &h, &[]).len(), 1);
+        for (q, left) in [("read_bytes_per_op", 1), ("read_bytes_per_op_lag10pct", 0)] {
+            let mut row = new.clone();
+            let m = &mut row.measurements[0];
+            (m.workload, m.quantity) = ("scan-lag".into(), q.into());
+            (m.arm, m.size, m.samples) = ("supdb".into(), Some(10_000), vec![0.0]);
+            assert_eq!(super::gone(&row, &h, &[]).len(), left, "{q}");
+        }
         // A snapshot's bytes are left out of a rep, and are gone with the last.
         let h = held("snapshot-hold", "supdb", "held_disk_bytes_per_byte", full);
         let mut row = new.clone();
