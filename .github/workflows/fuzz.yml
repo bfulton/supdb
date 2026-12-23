@@ -58,6 +58,7 @@ jobs:
       - name: The sets scripts/fuzz.sh defines
         id: sets
         run: |
+          set -eo pipefail
           sets=$(sh scripts/fuzz.sh sets | jq -R . | jq -sc .)
           [ "$sets" != "[]" ]
           echo "sets=$sets" >> "$GITHUB_OUTPUT"

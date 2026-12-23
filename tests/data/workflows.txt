@@ -78,6 +78,7 @@ jobs:
           fetch-depth: 0
       - name: The pull requests' refs
         run: |
+          set -eo pipefail
           git for-each-ref --format='%(refname)' refs/remotes/pull/ | xargs -r -n1 git update-ref -d
           git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'
       - name: The lists, against the base
@@ -200,6 +201,7 @@ jobs:
       - name: The sets scripts/fuzz.sh defines
         id: sets
         run: |
+          set -eo pipefail
           sets=$(sh scripts/fuzz.sh sets | jq -R . | jq -sc .)
           [ "$sets" != "[]" ]
           echo "sets=$sets" >> "$GITHUB_OUTPUT"
@@ -321,7 +323,9 @@ jobs:
       - name: Build, test and lint the engine and the suite
         run: sh scripts/check.sh build test stride onefile lint ships bench
       - name: The machine, as a row records it
-        run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          set -eo pipefail
+          ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
   perf:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -414,6 +418,7 @@ jobs:
           fetch-depth: 0
       - name: The pull requests' refs
         run: |
+          set -eo pipefail
           git for-each-ref --format='%(refname)' refs/remotes/pull/ | xargs -r -n1 git update-ref -d
           git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'
       - name: The base

@@ -5076,6 +5076,51 @@ fn check_list(sh: &str, name: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The `run` steps of a workflow with a pipe and no `pipefail`, whose exit is
+/// the last command's: a pipe outside quotes, and one of a `case` pattern
+/// (`a|b) ... ;;`) aside.
+fn piped(yaml: &str) -> Vec<String> {
+    let lines = bare(yaml);
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '-']).len();
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some(run) = l.trim_start_matches([' ', '-']).strip_prefix("run: ") else {
+            continue;
+        };
+        let body: Vec<&str> = (lines[i + 1..].iter().copied())
+            .take_while(|b| run.starts_with(['|', '>']) && indent(b) > indent(l))
+            .collect();
+        let text = if body.is_empty() {
+            run.to_string()
+        } else {
+            body.join("\n")
+        };
+        // A substitution in double quotes runs, and what single quotes hold
+        // does not.
+        let (mut code, mut quote) = (String::new(), None);
+        for c in text.chars() {
+            match (c, quote) {
+                ('\'' | '"', None) => quote = Some(c),
+                (_, Some(q)) if q == c => quote = None,
+                ('\n', _) | (_, None | Some('"')) => code.push(c),
+                _ => {}
+            }
+        }
+        let failing = text.lines().any(|l| {
+            let l = l.trim_start();
+            l.starts_with("set -") && l.contains("o pipefail")
+        });
+        let pipe = code.lines().find(|l| {
+            let one = l.replace("||", "").replace("%%|", "").replace("##*|", "");
+            one.contains('|') && !l.contains(";;")
+        });
+        if let Some(l) = pipe.filter(|_| !failing) {
+            out.push(l.trim().to_string());
+        }
+    }
+    out
+}
+
 /// What is wrong with the workflows, given as (name, text).
 fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
     let text = |n: &str| &files.iter().find(|(f, _)| *f == n).expect("a workflow").1;
@@ -5093,6 +5138,9 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
         // A group a workflow run by hand names is one nothing runs.
         let runs = ["ci.yml", "main.yml"].contains(name) || called.contains(name);
         let lines = bare(yaml);
+        for l in piped(yaml) {
+            errs.push(format!("{name}: a step's exit is its pipe's: {l}"));
+        }
         for l in &lines {
             let l = l.trim_start().trim_start_matches("- ");
             if l.starts_with("continue-on-error") {
@@ -5311,6 +5359,29 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
         ));
     }
     errs
+}
+
+#[test]
+fn a_steps_exit_lost_to_a_pipe_is_seen() {
+    let of = |run: &str| piped(&format!("jobs:\n  a:\n    steps:\n      - run: {run}\n"));
+    for lost in [
+        "a | tee b",
+        "a|tee b",
+        "|\n          set -eu\n          a > b\n          c 'd|e' | tee f",
+        "|\n          x=\"$(a | b)\"",
+        "|\n          a |\n            b\n      - run: |\n          set -o pipefail",
+    ] {
+        assert_eq!(of(lost).len(), 1, "{lost}");
+    }
+    for kept in [
+        "a || b",
+        "a 'b | c'",
+        "|\n          a\n          # b | c",
+        "|\n          set -euo pipefail\n          a | b",
+        "|\n          case \"$a\" in b|c) d ;; esac",
+    ] {
+        assert_eq!(of(kept), Vec::<String>::new(), "{kept}");
+    }
 }
 
 fn ci_as_it_stands() -> (Vec<(String, String)>, String) {
