@@ -301,6 +301,9 @@ fn a_runs_table_waits_for_the_snapshots_that_hold_it() {
         let (dir, mut db) = fixture(
             "ends-run",
             Options {
+                // No other thread's pin beside the snapshot's.
+                upkeep: Upkeep::Inline,
+                publish_in_background: false,
                 direct_map_bytes: 16 << 10,
                 seal_bytes: 64 << 20,
                 segment: crate::SegmentOptions {
@@ -337,7 +340,7 @@ fn a_runs_table_waits_for_the_snapshots_that_hold_it() {
         assert!(db.stream_recycled() >= 2, "premise: blocks given up");
         assert!(db.run_remaps() >= 4, "premise: the mapping replaced");
         if holds {
-            assert!(waits.1 >= 4 && waits.2 >= 4, "{waits:?}");
+            assert!(waits.1 >= 2 && waits.2 >= 2, "{waits:?}");
         } else {
             // The last of each, which the commit that replaced it holds.
             assert!(waits.0 <= 1 && waits.1 <= 1 && waits.2 <= 1, "{waits:?}");
