@@ -1247,7 +1247,7 @@ impl Db {
         // version 2 or 1, gets both slots rewritten in this version below,
         // since a reader of those versions skips a slot it cannot parse for
         // one it can, and would take the older state for the store.
-        Db::from_device(dir)?;
+        let mut heard = Db::from_device(dir)?;
         let (mut slots, mut slot_files) = manifest_read_all(dir)?;
         // Every slot's version, the older one's too: a slot a newer release
         // wrote is refused whichever slot is the newest, before anything
@@ -1867,6 +1867,7 @@ impl Db {
                         next,
                         upto,
                         &mut runs,
+                        &mut heard,
                         &mut run_walks,
                         &mut covs,
                         &mut live,

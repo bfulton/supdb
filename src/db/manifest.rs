@@ -2398,8 +2398,13 @@ mod store_format {
             "{e}"
         );
         // Not resumed, which is where the file is cut.
-        let resumed =
-            SegmentWriter::resume_run(&run, &Db::segment_opts(&Options::default()), &walk, None);
+        let resumed = SegmentWriter::resume_run(
+            &run,
+            None,
+            &Db::segment_opts(&Options::default()),
+            &walk,
+            None,
+        );
         assert!(resumed.is_err(), "a run with a commit missing was resumed");
         drop(walk);
         assert_eq!(
