@@ -21679,11 +21679,12 @@ fn a_conversion_asked_that_cannot_be_made_is_counted_by_why() {
 }
 
 /// Readers on threads of their own read through a store's partitions while
-/// the conversion moves them between the two forms under them
-/// (`Options::zpages_stride_convert`): point reads, counts and scans across
-/// the partitions' fences, each held to the model, while the main thread
-/// gives the store room until partitions have moved into the stride form,
-/// takes it away until they have moved out, and gives it back. A swap
+/// two of them move between the two forms under them: point reads, counts
+/// and scans across the partitions' fences, each held to the model, while
+/// the main thread asks for each partition's move in and then out
+/// (`Db::zpages_convert_ask`, the controller's own priced out), twice, and
+/// waits after the moves in until the readers have read through the stride
+/// files and after the moves out until they have read past them. A swap
 /// replaces the form file in the partition's cell, and a reader that began
 /// in the old one finishes in it under its pin; a read that took the cell
 /// between two forms' files, or a file freed under it, answers wrong or
@@ -21696,7 +21697,8 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
     let what = "readers across conversions";
     let (dir, db, model, inject, keys) =
         convert_store("auto-convert-readers", ZStride::Chosen, true);
-    let total = db.zpage_counts().file_bytes;
+    // No rent comes to a build's price, so every move is one asked for.
+    inject.set_convert_price(std::time::Duration::from_secs(1 << 30));
     let model = Arc::new(model);
     let keys = Arc::new(keys);
     let stop = Arc::new(AtomicBool::new(false));
@@ -21710,7 +21712,7 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
             let mut n = 0u64;
             // The last key holds two values, so the scans stop short of it.
             let span = keys.len() - 16;
-            while !stop.load(Ordering::SeqCst) || n < 200 {
+            while !stop.load(Ordering::SeqCst) {
                 let i = rng.below(span);
                 let k = &keys[i];
                 match n % 3 {
@@ -21735,40 +21737,44 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
             }
         }));
     }
-    // Looks, a period of the injected clock apart, until `cond` holds or a
-    // minute of the wall has gone.
-    let until = |cond: &dyn Fn(&supdb::db::ZCounts) -> bool| {
-        let t = std::time::Instant::now();
-        while !cond(&db.zpage_counts()) && t.elapsed().as_secs() < 60 {
-            advance_tick(&db, std::time::Duration::from_millis(250));
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        cond(&db.zpage_counts())
+    // Partition `nth`'s move asked for and waited for by its own count: the
+    // build is collected by a turn, which comes with a step of the clock.
+    let moved = |nth: usize, way: &str, count: &dyn Fn(&supdb::db::ZCounts) -> u64| {
+        let was = count(&db.zpage_counts());
+        db.zpages_convert_ask(nth);
+        common::wait_past(&format!("{what}: partition {nth} moved {way}"), was, || {
+            let n = count(&db.zpage_counts());
+            if n <= was {
+                wait_steps(&db, 1);
+            }
+            n
+        });
     };
-    let mut held = Vec::new();
-    for round in 1..=2u64 {
-        inject.set_budget(total * 100);
-        let moved_in = until(&|c| c.stride_converts >= 2 * round);
-        held.push((round, "in", moved_in, db.zpage_counts()));
-        inject.set_budget(total);
-        let moved_out = until(&|c| c.stride_converts_back >= 2 * round);
-        held.push((round, "out", moved_out, db.zpage_counts()));
+    let read_on = |of: &str, count: &dyn Fn() -> u64| {
+        common::wait_past(&format!("{what}: {of}"), count(), count);
+    };
+    for round in 0..2 {
+        moved(0, "in", &|c| c.stride_converts);
+        moved(1, "in", &|c| c.stride_converts);
+        assert_eq!(db.zpage_counts().stride_files, 2, "{what}: round {round}");
+        read_on("reads through the stride files", &|| {
+            db.zpage_counts().stride_reads
+        });
+        moved(0, "out", &|c| c.stride_converts_back);
+        moved(1, "out", &|c| c.stride_converts_back);
+        assert_eq!(db.zpage_counts().stride_files, 0, "{what}: round {round}");
+        read_on("reads after the moves out", &|| {
+            done.load(Ordering::Relaxed)
+        });
     }
     stop.store(true, Ordering::SeqCst);
     for t in threads {
         t.join().expect("a reader thread");
     }
-    for (round, way, ok, c) in &held {
-        assert!(
-            ok,
-            "{what}: round {round}, two partitions moved {way}: {c:?}"
-        );
-    }
     let c = db.zpage_counts();
     assert!(
-        done.load(Ordering::Relaxed) >= 400 && c.stride_reads > 0 && c.fallbacks == 0,
-        "{what}: the readers read through both forms: {} {c:?}",
-        done.load(Ordering::Relaxed)
+        c.fallbacks == 0 && c.convert_ask_unserved == 0 && c.convert_ask_unmoved == 0,
+        "{what}: every move asked for made, and no read past a form: {c:?}"
     );
     assert_eq!(c.recode_failed, 0, "{what}: {c:?}");
     let r = db.reader().unwrap();
