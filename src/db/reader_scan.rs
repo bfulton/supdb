@@ -816,11 +816,13 @@ impl Reader {
                         Cached::Block(_) => "copy",
                         Cached::Wide(_) => "wide",
                     });
-                    let at = t.snap_at.get().map(|sb| (sb.at[b], sb.at[b + 1]));
-                    let fat: Vec<Option<(u32, u32)>> = t
-                        .fsnap_at
+                    let at = t.snap_at.get().map(|sb| (sb.live.at[b], sb.live.at[b + 1]));
+                    let fat: Vec<(u32, u32)> = t
+                        .snap_at
+                        .get()
                         .iter()
-                        .map(|f| f.get().map(|sb| (sb.at[b], sb.at[b + 1])))
+                        .flat_map(|sb| sb.bases.iter().flatten())
+                        .map(|sb| (sb.at[b], sb.at[b + 1]))
                         .collect();
                     let added: Vec<u32> = t
                         .added

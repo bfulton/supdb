@@ -2307,7 +2307,6 @@ impl Db {
             t.piece_ranks = piece_ranks;
             t.snap_at = std::cell::OnceCell::new();
             t.snap_span = (0, 0);
-            t.fsnap_at = Default::default();
             t.fsnap_span = Default::default();
             t.snap_gen = u64::MAX;
             t.reads.fill(0);
