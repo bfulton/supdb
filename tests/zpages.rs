@@ -8854,6 +8854,9 @@ fn the_ski_rental_price_is_paid_before_a_build() {
         (0, 0),
         "no rent yet: {c:?}"
     );
+    // Held, so that the build that starts is not landed when the counts are
+    // read: a landing sets the rent back to none.
+    db.hold_zpage_build(true);
     let mut started = false;
     for _ in 0..400 {
         reads(&r, &keys, &inject, 64, &mut at, 1);
@@ -8874,6 +8877,7 @@ fn the_ski_rental_price_is_paid_before_a_build() {
         }
     }
     assert!(started, "the price is reached: {:?}", db.zpage_counts());
+    db.hold_zpage_build(false);
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

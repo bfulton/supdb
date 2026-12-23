@@ -559,8 +559,8 @@ fits it;
 `supdb-cipher64` is the same store with a cache of sixty-four mebibytes,
 which from a million keys up is a store several times its cache, read by
 the chunk it decrypts and gives back. The suite does not reopen a store,
-so an open under a cipher is `cargo run --release --example cipher_store`
-and no cell.
+so an open under a cipher is
+`cargo run --release --features cipher --example cipher_store` and no cell.
 
 Further arms exist for a bounded pairing and are in no roster, because each
 prices one engine option against the arm it differs from in one process
