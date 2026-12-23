@@ -358,7 +358,8 @@ WebCrypto. A page that embeds it trusts:
    in the worker, with the origin's private storage and its `fetch`, which
    sends cookies to same-origin URLs.
 2. **Whoever serves `supdb.wasm`.** `worker.mjs` fetches the module from
-   `wasmUrl` and instantiates it with no integrity check. The module can run
+   `wasmUrl`, and checks it against nothing unless its `open` message gives
+   an `integrity`. The module can run
    no JavaScript (its only imports are `supdb_host_len` and
    `supdb_host_read`), but every answer is the module's, so a module replaced
    on the server answers wrongly without saying so. `supdb.wasm` is not in
