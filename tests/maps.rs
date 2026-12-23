@@ -494,7 +494,7 @@ fn a_refused_shared_slab_block_refuses_a_handles_write() {
 #[test]
 fn a_refused_block_refuses_a_handles_read_modify_write() {
     let d = common::scratch("rmw-refused");
-    let db = Db::create(&d, shared_opts()).unwrap();
+    let mut db = Db::create(&d, shared_opts()).unwrap();
     let h = db.writer().unwrap();
     assert!(h.put(b"held", b"one").unwrap());
     db.refuse_blocks(BlockSite::Any, 0, 1);
