@@ -198,6 +198,10 @@ struct Sess {
     before_sync: Option<Hook>,
     /// The writes whose writeback fails, and the errors recorded on files.
     writeback: Option<WbFault>,
+    /// The pages a failure loses leave memory at the failure
+    /// (`Session::evict_lost`), and the files whose pages did.
+    evict: bool,
+    evicted: u64,
     wb: HashMap<Id, WbRecord>,
     /// Called outside the layer's lock with a sync's answer, before it
     /// returns to its caller (`Session::after_sync`).
@@ -724,6 +728,47 @@ fn covered(s: &Sess, id: Id) -> Vec<u8> {
     }
 }
 
+/// The files in `d` itself, one path a file: a second name of one is the
+/// first's bytes laid again, which changes nothing.
+fn list_files(d: &Path) -> Vec<PathBuf> {
+    list(d)
+        .into_iter()
+        .filter(|(_, e)| !e.dir)
+        .map(|(n, _)| d.join(n))
+        .collect()
+}
+
+/// The pages of `fd`'s file a failure lost, gone from memory: each page
+/// of `now` that differs from what the device holds laid back to it, in
+/// place, so that every mapping of the file reads it. The length stays,
+/// as the kernel's does, which the inode in memory holds.
+fn evict(s: &mut Sess, fd: c_int, synced: &[u8], now: &[u8]) {
+    if s.evict {
+        let by_fd = PathBuf::from(format!("/proc/self/fd/{fd}"));
+        s.evicted += u64::from(lay_lost(&by_fd, synced, now, now));
+    }
+}
+
+/// The pages of `p`'s file that are lost, `at` its bytes at the failure and
+/// `now` its bytes as they stand, laid back to what the device holds:
+/// whether any was.
+fn lay_lost(p: &Path, synced: &[u8], at: &[u8], now: &[u8]) -> bool {
+    use std::os::unix::fs::FileExt;
+    let laid = past_loss(synced, at, now.to_vec());
+    if laid == now {
+        return false;
+    }
+    // By an open of its own: the caller's may be one that only reads, or
+    // appends.
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(p)
+        .expect("the layer's own open of a file whose pages are lost");
+    f.write_all_at(&laid, 0)
+        .expect("the layer's own write of what the device holds");
+    true
+}
+
 /// A write the session's rule names: its writeback fails, recorded on the
 /// file as `WbFault` says.
 fn writeback_failed(fd: c_int, what: &str) {
@@ -763,6 +808,7 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
     let synced = covered(s, id);
     s.tick += 1;
     let t = s.tick;
+    evict(s, fd, &synced, &now);
     s.lossy.entry(id).or_insert((t, synced, now));
     for &o in &open_at {
         s.owed.push((o, id, e));
@@ -812,6 +858,7 @@ fn lose(sid: usize, fd: c_int, e: i32) {
             let synced = covered(s, id);
             s.tick += 1;
             let t = s.tick;
+            evict(s, fd, &synced, &now);
             s.lossy.entry(id).or_insert((t, synced, now));
             for o in others {
                 s.owed.push((o, id, e));
@@ -1648,6 +1695,8 @@ pub fn watch(roots: &[&Path]) -> Session {
             returned: None,
             before_sync: None,
             writeback: None,
+            evict: false,
+            evicted: 0,
             wb: HashMap::new(),
             after_sync: None,
             torn: Vec::new(),
@@ -1850,6 +1899,32 @@ impl Session {
     /// A rule naming writes whose writeback fails (`WbFault`).
     pub fn fail_writeback(&self, f: WbFault) {
         self.with(|s| s.writeback = Some(f));
+    }
+
+    /// From here the pages a failed sync or writeback loses leave memory
+    /// at the failure, and a read through any mapping or description of
+    /// the file has what the device holds; so do, at the call, those lost
+    /// before it. Linux marks such a page clean and may take it back at any
+    /// moment after: a test chooses the moment.
+    pub fn evict_lost(&self) {
+        enter(|| {
+            self.with(|s| {
+                s.evict = true;
+                for p in s.roots.iter().flat_map(|r| list_files(r)) {
+                    let Some(id) = id_of(&p) else { continue };
+                    let Some((_, synced, at)) = s.lossy.get(&id) else {
+                        continue;
+                    };
+                    let now = own_read("the pages lost", &p, false).unwrap_or_default();
+                    s.evicted += u64::from(lay_lost(&p, synced, at, &now));
+                }
+            });
+        });
+    }
+
+    /// The failures whose lost pages left memory (`evict_lost`).
+    pub fn evicted(&self) -> u64 {
+        self.with(|s| s.evicted)
     }
 
     /// The calls the rule failed.

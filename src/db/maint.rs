@@ -1658,13 +1658,8 @@ impl Maint {
         // The pending publish first, before anything else this landing does:
         // the slot naming the seal's segments as pending, written now and
         // made durable with the directory's entries by the sync helper, so
-        // that its fsyncs overlap the seal thread's fsync of the data -- the
-        // three wait on the one journal commit that fsync forces -- while
-        // this thread opens and publishes the segments. Written after the
-        // opens, the slot's fdatasync began as the seal's fsync ended and
-        // paid its own commit; handed to a thread spawned for it, the
-        // thread reached its first syscall a millisecond on, past that
-        // fsync too. The open takes a pending name only once the
+        // that its fsyncs run while this thread opens and publishes the
+        // segments. The open takes a pending name only once the
         // segment reads back whole, and the slot before otherwise, so a slot
         // that names a torn segment is the crash window's and not the
         // store's; the WAL retires only behind a durable slot that names the
@@ -1799,16 +1794,14 @@ impl Maint {
         } else {
             // The segments' directory entries -- the seal's renames, the
             // direct run's link -- made durable here, after the readers
-            // have them and while the seal's thread fsyncs the segments'
-            // data: the two wait on one journal commit where the
-            // filesystem orders them so, and the publish at phase D then
-            // writes its slot alone. An fsync that fails here
+            // have them, so that the publish at phase D writes its slot
+            // alone. An fsync that fails here
             // leaves the segments published and unnamed, which is the
             // state a crash before the publish leaves: the WAL holds the
             // writes, and the seal is wedged by the caller. Left to the
             // durable landing where the caller asks (`defer_dir`): a drain
             // answered here, whose writes no name of the seal's covers,
-            // returns without waiting on that journal commit, and the
+            // returns without waiting on that sync, and the
             // landing that writes the slot syncs the directory first.
             if defer_dir {
                 return Ok(true);
@@ -1880,7 +1873,7 @@ impl Maint {
         self.sync_dir_and_spare()
     }
 
-    /// Whether a seal's manifest rides its fsync (`Options::manifest_pending`).
+    /// Whether a seal's readable landing writes its manifest (`Options::manifest_pending`).
     pub(super) fn pending_on(&self) -> bool {
         self.opts.manifest_pending
     }
@@ -1960,8 +1953,7 @@ impl Maint {
         }
     }
 
-    /// Phase D of a seal's landing, once its thread has returned with the
-    /// segments' fsyncs paid: the manifest, then the WAL and the temp name
+    /// Phase D of a seal's landing, once its thread has returned: the manifest, then the WAL and the temp name
     /// it retires -- this seal's own, `wal` and `tmp`, and whatever the
     /// open left. `t` is when the landing began, for the counters. The
     /// seal's end and the decisions a landing makes are the caller's
@@ -3401,8 +3393,8 @@ impl Maint {
     /// disk that nothing reaches; everything after it is the store.
     ///
     /// Never while a seal is between its phases: the live set then holds
-    /// segments whose fsyncs are not paid, and a manifest naming them
-    /// covers a sequence the WAL still has to hold. `collect` holds a
+    /// segments whose seal has not ended, and may yet fail, and a manifest
+    /// naming them covers a sequence the WAL still has to hold. `collect` holds a
     /// merge's landing back for that window, and the seal's own phase D
     /// is the only landing that ends it.
     /// `publish` for a drain's landing: the slot written and the sequence named, the fdatasync owed

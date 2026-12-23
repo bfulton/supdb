@@ -1083,8 +1083,8 @@ pub(super) struct Shared {
     /// the store at a point of the seal and ask what it sees there.
     /// `SEAL_HOLD_LANDING` holds it before its segments are renamed into
     /// place, the frozen table still what reads see; `SEAL_HOLD_DURABLE`
-    /// between its two phases, the segments published and their fsyncs
-    /// not yet paid (`Db::hold_seal_landing`, `Db::hold_seal_durable`).
+    /// between its two phases, the segments published and no manifest
+    /// naming them (`Db::hold_seal_landing`, `Db::hold_seal_durable`).
     pub(super) seal_hold: std::sync::atomic::AtomicU8,
     /// A test's: the instant a hold of `SEAL_HOLD_LANDING` lifts itself,
     /// where one was set with a bound (`Db::hold_seal_landing_until`), and

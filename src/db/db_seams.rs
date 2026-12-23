@@ -1481,9 +1481,9 @@ impl Db {
         st.segs.len() + st.frozen.len() + usize::from(handed)
     }
 
-    /// A test's: while `on`, every seal thread waits between its two
-    /// phases -- its segments renamed into place and published to readers,
-    /// their fsyncs not yet paid -- so a test can hold the store in that
+    /// A test's: while `on`, every seal thread waits before its
+    /// job ends -- its segments synced and published to readers, no
+    /// manifest naming them yet -- so a test can hold the store in that
     /// window and ask what lands in it. A `settle`, a `flush` or the next
     /// seal waits for the release, so the caller lifts it before any of
     /// those.

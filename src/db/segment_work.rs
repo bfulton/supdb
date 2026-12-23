@@ -19,8 +19,8 @@ pub(super) struct MaintAway {
 }
 
 /// The names of a seal's segments, set by the seal thread once every one
-/// of them is renamed into place and complete: what the segment work
-/// lands for readers before the seal's fsyncs. Set once, read by polling,
+/// of them is renamed into place and synced: what the segment work lands
+/// for readers. Set once, read by polling,
 /// with the segment work's thread woken at the set; no lock, since the
 /// seal thread never waits on the segment work and the segment work never
 /// waits on it.
@@ -464,8 +464,9 @@ pub(super) fn landing_hold_expired(shared: &Shared) -> bool {
 
 /// Phase R of a seal's job: `names` handed to the segment work and its
 /// thread woken, then the hold a test may have set
-/// (`Db::hold_seal_durable`) waited out, so the job's fsyncs -- phase D --
-/// start only after it lifts.
+/// (`Db::hold_seal_durable`) waited out, so the job's end, which the
+/// durable landing -- phase D -- waits for, comes only after it lifts.
+/// Called once every sync of `names` has returned `Ok`, never before.
 pub(super) fn seal_readable(
     shared: &Shared,
     readable: &SealReadable,

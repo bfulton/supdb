@@ -5,16 +5,19 @@ use super::*;
 
 impl Db {
     /// Freeze the memtable and hand the frozen table to a thread that writes it as one immutable segment in today's store
-    /// format, in two phases. Readable: the segment's index and then the
+    /// format: its index and then the
     /// segment renamed into place (the name carrying the covered
-    /// end-sequence), unsynced, and the segment work told; it publishes
-    /// the segment to readers and retires the frozen table from there.
-    /// Durable: the fsyncs, then the segment work writes the manifest,
-    /// syncs the directory, and retires the log files it covers. A reader
-    /// waits for no fsync, and the WAL holds the writes until the
-    /// manifest names the segment; a crash before that leaves a segment
-    /// the manifest does not name, swept at open, and a WAL that replays
-    /// it. Commits continue into the log while it runs. A trigger
+    /// end-sequence) and synced, and the segment work told, which lands it
+    /// in two phases. Readable: it publishes the segment to readers and
+    /// retires the frozen table. Durable: it writes the manifest,
+    /// syncs the directory, and retires the log files it covers. Readers
+    /// have the frozen table until the segment's sync has returned `Ok`,
+    /// and for good where it fails: a reader is given bytes from memory,
+    /// or from a file whose sync has returned `Ok`, since the kernel drops
+    /// the pages of a write it could not make. The WAL holds the writes
+    /// until the manifest names the segment; a crash before that leaves a
+    /// segment the manifest does not name, swept at open, and a WAL that
+    /// replays it. Commits continue into the log while it runs. A trigger
     /// with `FROZEN_CAP` tables frozen waits for room, which the oldest
     /// seal's readable landing makes (`land_seal`, the writer's
     /// backpressure); a table a `sync` handed without a freeze
@@ -874,7 +877,7 @@ impl Db {
             };
             let mut names = Vec::new();
             let mut facts = Vec::new();
-            // The files of every piece, unsynced until phase D.
+            // The files of every piece, unsynced until all are in place.
             let mut files: Vec<(vault::File, vault::File)> = Vec::new();
             // In a store kept in one file each piece is given the room it
             // will fill, its share of the table's bytes by its keys with a
@@ -1081,10 +1084,6 @@ impl Db {
                 facts.push(fact);
                 files.push((seg, ordf));
             }
-            // Phase R: every piece is in place and complete, and the
-            // segment work may publish it to readers. Phase D: the
-            // fsyncs, which nothing but the manifest waits for.
-            seal_readable(&shared, readable, &names, facts);
             shared.drain_steps.stamp(6);
             // Under a cipher the pieces are memory files and their fsyncs
             // below are of nothing: what makes each durable is its
@@ -1102,6 +1101,12 @@ impl Db {
                     ordf.sync_all()?;
                 }
             }
+            // Every piece in place and synced: the segment work may publish
+            // it to readers. Never before the syncs' `Ok`: the kernel drops
+            // the pages of a write it could not make, and a read of a
+            // segment published over them has what the device holds. Until
+            // here, and for good where a sync fails, the table answers.
+            seal_readable(&shared, readable, &names, facts);
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,
             // at the readable landing, before the WAL retires.

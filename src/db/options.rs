@@ -2065,12 +2065,12 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub drain_names_partition: bool,
-    /// An arm: a seal's manifest riding its
-    /// fsync. At the seal's readable landing the segment work writes the
+    /// An arm: a seal's manifest written at
+    /// its readable landing. There the segment work writes the
     /// slot naming the seal's segments as PENDING, first thing, and hands
     /// its fdatasync and the directory's fsync to a thread kept for it, so
-    /// that they would share the journal commit the seal thread's fsync
-    /// forces beside them, and the durable landing writes nothing. The open
+    /// that they run beside the publish, and the durable landing writes
+    /// nothing. The open
     /// takes a pending name only once the segment reads back whole -- its
     /// key section's checksum row and every block's checksum, so never
     /// without block checksums (`SegmentOptions::checksums`), where it falls
@@ -2082,13 +2082,8 @@ pub struct Options {
     /// the newest slot's pending names are in doubt. The open and the close
     /// write a slot with every name durable, the open once it has fsynced
     /// the pending segments it read back, their ordered indexes under
-    /// `ord_durable`, and the directory. On this machine the shape
-    /// bought nothing: a thread woken from idle reaches its first syscall
-    /// about a millisecond on, past the seal's fsync it was to overlap,
-    /// spawned or parked alike, and three shapes read the drain at ten
-    /// thousand keys within a few percent either way. Off, the default: the
-    /// slot written after the seal's fsync returns, one round trip behind
-    /// it. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
+    /// `ord_durable`, and the directory. Off, the default: the
+    /// slot written at the durable landing. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
     #[doc(hidden)]
     pub manifest_pending: bool,
     /// A flush whose writes were all durable before it -- every commit
@@ -2097,7 +2092,7 @@ pub struct Options {
     /// closed one, has every commit synced and its name behind a barrier
     /// -- is answered once its seal's segments are published, and the
     /// rest of the seal's landing follows in the segment work's loop: the
-    /// directory's fsync of the segments' names, the seal's fsyncs, its
+    /// directory's fsync of the segments' names, its
     /// manifest slot and the retirement of the log and the temp name it
     /// covers. Its durability never rested on them: a run of ordered
     /// ingest synced its records and markers at every commit and keeps its
@@ -2146,14 +2141,14 @@ pub struct Options {
     #[doc(hidden)]
     pub drain_syncs_beside: bool,
     /// A drain's close of a direct run whose every commit is synced runs
-    /// on the writer up to the segment being readable -- the trailer, the
-    /// ordered index, the link, the readable signal -- with the seal's
-    /// thread spawned before it starts and left the fsyncs alone. The
+    /// on the writer up to the segment being in place -- the trailer, the
+    /// ordered index, the link -- with the seal's thread spawned before it
+    /// starts and left the fsyncs and the readable signal alone. The
     /// writer waits for the drain anyway, the run owes no records' sync to
     /// work beside, and the seal thread spawned at the hand-over cost the
     /// close its spawn and its first turn ahead of the finish, 120 µs of a
     /// 1.2 ms drain at ten thousand keys. Its readable signal
-    /// comes before the flush's ask for the drain, so the seal carries the
+    /// may come before the flush's ask for the drain, so the seal carries the
     /// ask's early answer as a hint and the loop leaves its readable
     /// landing to the ask (`SealJob::early_hint`). The drain is answered
     /// 0.12 ms sooner at ten thousand keys, and the ordered load reads

@@ -234,8 +234,8 @@ a thread that flushes it. This is a **seal**. Its output is cut at the
 partitions' boundaries into one level-0 file for each partition its keys
 touch, called a **piece**. The new files are then installed in the published
 version, a **landing**, in the order the seals were handed out and in two
-steps: readable, when readers see them and the frozen table is let go, and
-durable, when their syncs have returned and a manifest names them. Commits
+steps: readable, once their syncs have returned, when readers see them and
+the frozen table is let go, and durable, when a manifest names them. Commits
 go on while seals run. At most three frozen tables stand at once
 (`FROZEN_CAP`), and the writer waits when that list is full.
 
@@ -512,9 +512,9 @@ leaves a state the open understands.
 - **A commit** is a log append and one sync, or in a run of ordered ingest
   an append and a sync of the run's file. The batch is durable whole, or its
   frames fail their check and replay stops before it.
-- **A seal** writes its segment under a temporary name, renames it,
-  publishes it to readers, syncs it, and only then is a manifest written
-  that names it. A crash before the manifest leaves a file no manifest names
+- **A seal** writes its segment under a temporary name, renames it, syncs
+  it, publishes it to readers, and only then is a manifest written that
+  names it. A sync that fails leaves the table answering. A crash before the manifest leaves a file no manifest names
   beside a log that still holds its writes: the open removes the one and
   replays the other.
 - **A manifest** is written into whichever slot does not hold the newest
