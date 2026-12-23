@@ -26,7 +26,6 @@ Blob::z_source_facts	internal	called across the crate's modules and by the tests
 Db::crash	suite	the suite's recovery workloads end a store's process with it
 Db::piece_pool_counts	internal	called across the crate's modules and by the tests
 Db::zpages_settle	suite	the suite settles the compact form before an arm's timed reads with it
-Db::zpages_settle_with	internal	called across the crate's modules and by the tests
 Options::adaptive_shape	arm	supdb-ingestshape, supdb-shapeidle
 Options::asym_pins	arm	supdb-asympin, supdb-heldshared, supdb-heldsharedbig
 Options::bounds_by_heads	arm	supdb-boundsbyrecord, supdb-boundsold
@@ -140,7 +139,6 @@ StoreCipher::merges_beside_cache	arm	supdb-cipherautomergestream
 blob::ZSource	internal	what a form file's build reads of a segment (Blob::z_source_facts), named across the crate's modules
 db::JobBuffers	internal	the type of SegmentOptions::job_buffers, which a public struct carries, its fields the crate's
 db::ZCounts	internal	the compact form's counts the suite reads (Reader::zpage_counts)
-db::ZRound	internal	a settle's round, named by Db::zpages_settle_with
 db::ZStride	internal	the type of Options::zpages_stride, an arm's
 db::zlz4	internal	the compact form's codec, which the suite's probes call
 db::zpages	internal	the compact form's module, whose types the suite and the tests name

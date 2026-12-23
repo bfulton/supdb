@@ -196,7 +196,7 @@ impl Maint {
                 // turn's look; an unpark wakes the thread whichever slot
                 // named it. The ask is the segment work's own thread's
                 // alone: inline the writer builds each file itself
-                // (`Db::zpages_settle_with`). Where a seal's, a
+                // (`Db::zpages_settle`). Where a seal's, a
                 // merge's or the builder's thread has said its end and
                 // not yet exited, the landing's floor (`poll_floor`).
                 let shared = self.shared.clone();
@@ -2519,7 +2519,7 @@ impl Maint {
                     eprintln!(
                         "zretire t={:.1} {} form file unlinked with its segment",
                         self.z_epoch.elapsed().as_secs_f64(),
-                        name
+                        zfile::trace_name(name)
                     );
                 }
                 if self.wake.is_some() {

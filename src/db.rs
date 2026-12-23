@@ -134,7 +134,7 @@ mod write;
 use ahead::*;
 pub(crate) use block_cache::*;
 use build::*;
-pub use db_seams::*;
+use db_seams::*;
 pub use handle::*;
 pub use manifest::*;
 pub use memtable::*;
