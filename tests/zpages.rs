@@ -5067,6 +5067,28 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
             alone <= 8 * 4 && around >= 8 * 8,
             "{what}: eight reads brought in {around} pages in a fill and {alone} after it"
         );
+        if form {
+            // Form files attached while a fill stands, a rewrite's here,
+            // are read around as the rest are.
+            inject.set_slack(1 << 30);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (2, 1), "{what}: a second fill");
+            for i in 0..n / 8 {
+                db.append(&spaced_key(i * 8), &[7; 100]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            let whole = |c: &supdb::db::ZCounts| c.form_files == c.partitions;
+            assert!(tick_until(&db, 400, whole), "{:?}", db.zpage_counts());
+            assert!(files.iter().any(|p| !p.exists()), "premise: rewritten");
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (2, 1), "{what}: the same fill");
+            assert!(
+                advised(&dir, suffix).iter().all(|&r| !r),
+                "{what}: attached"
+            );
+        }
         drop(r);
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
