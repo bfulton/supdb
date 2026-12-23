@@ -440,6 +440,7 @@ impl Db {
         listed: &[String],
         cipher: bool,
         one: Option<&onefile::One>,
+        fell_back: bool,
     ) -> Result<()> {
         // In the clear the open's listing says which names the directory
         // holds. Under a cipher the listing is of the store's own names,
@@ -449,12 +450,15 @@ impl Db {
         // still holds it: the checksum of its first page, which a file
         // written there since does not have. A slot an open falls back to
         // past a damaged one may list room given away since, where a
-        // store of files finds a name gone.
+        // store of files finds a name gone. Files of two jobs differ in
+        // their first pages by the seed each job draws (`Db::segment_opts`),
+        // and two files of one job, which may have one first page, by their
+        // fences, so there the keys are asked too.
         let gone = |n: &&String| {
             if cipher {
                 !vault::on_device(dir.join(n))
             } else if let Some(there) = one.and_then(|o| o.on_device(n)) {
-                !there
+                !there || fell_back && !Db::holds_its_range(dir, n)
             } else {
                 listed.binary_search(n).is_err()
             }
@@ -467,6 +471,34 @@ impl Db {
             )));
         }
         Ok(())
+    }
+
+    /// Whether the segment named `name` holds keys of the range its name
+    /// gives, as one of another range does not: its first key where the name
+    /// takes it, and its last at or above the low fence, which the first of
+    /// a piece may lie below (`Seg::below_fence`). A run's piece, all of
+    /// whose keys may, is never in the data file. Each key is read through
+    /// its pieces' checksums and no other piece is read. A segment that does
+    /// not open, or a key whose piece fails, is damage, which the store's own
+    /// open or its reads answer as such; one with no key has none out of its
+    /// range.
+    fn holds_its_range(dir: &Path, name: &str) -> bool {
+        let unchecked = crate::blob::BlobOptions {
+            verify_index: false,
+            ..Default::default()
+        };
+        let Ok(Ok(mut b)) = vault::map(dir.join(name)).map(|m| Blob::open_with(m, unchecked))
+        else {
+            return true;
+        };
+        if b.check_as_read(Default::default(), None).is_err() {
+            return true;
+        }
+        let last = b.keys().checked_sub(1).and_then(|r| b.key_at(r));
+        let (Some(first), Some(last)) = (b.key_at(0), last) else {
+            return true;
+        };
+        Db::name_takes(name, first) && Db::name_low(name).is_none_or(|lo| last >= lo.as_slice())
     }
 
     /// The open's refusal of a segment the slot it takes does not name,

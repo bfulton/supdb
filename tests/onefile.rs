@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use supdb::{Db, Options};
+use supdb::{Db, KeyCheck, Options};
 
 mod common;
 use common::{kv, scratch, vf, wait_for, wait_past};
@@ -1395,6 +1395,279 @@ fn a_place_holding_another_files_first_page_is_refused_by_its_row_in(
         before,
         "a refused open leaves the directory as it was"
     );
+}
+
+/// Whether the partition `name` takes `k`, by the high fence of a first one.
+fn name_takes(name: &str, k: &[u8]) -> bool {
+    let hi = name.trim_end_matches(".sup").rsplit('-').next().unwrap();
+    let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
+    hex.as_str() < hi
+}
+
+/// The next publish into `d`, torn: it writes over the older slot, so an open
+/// passes the torn one over and takes the slot written last.
+fn tear_a_publish(d: &Path) {
+    let slots = ["manifest", "manifest.alt"].map(|n| d.join(n));
+    let bytes = slots.each_ref().map(|p| std::fs::read(p).unwrap());
+    let seq = |b: &[u8]| u64::from_le_bytes(b[9..17].try_into().unwrap());
+    let older = usize::from(seq(&bytes[1]) < seq(&bytes[0]));
+    let mut torn = bytes[1 - older].clone();
+    let next = seq(&torn) + 1;
+    torn[9..17].copy_from_slice(&next.to_le_bytes());
+    std::fs::write(&slots[older], torn).unwrap();
+}
+
+/// `bytes` written into `d`'s data file at `at`.
+fn write_place(d: &Path, at: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.join("store.one"))
+        .unwrap();
+    f.write_all_at(bytes, at).unwrap();
+}
+
+/// `d`'s segments of the kind `kind` by name, each with its place and its bytes.
+fn segments(d: &Path, kind: &str) -> Vec<(String, u64, Vec<u8>)> {
+    let data = std::fs::read(d.join("store.one")).unwrap();
+    Db::one_names(d)
+        .into_iter()
+        .filter(|n| n.starts_with(kind))
+        .map(|n| {
+            let (at, len) = Db::one_place(d, &n).unwrap();
+            let bytes = data[at as usize..(at + len) as usize].to_vec();
+            (n, at, bytes)
+        })
+        .collect()
+}
+
+/// What an open that refuses `name` as missing answers, and the directory
+/// left as found.
+#[track_caller]
+fn refused_as_missing(d: &Path, opts: Options, name: &str) {
+    let before = listing(d);
+    let e = match Db::open(d, opts) {
+        Err(e) => e.to_string(),
+        Ok(db) => panic!("opened with {} keys", dump(&db).len()),
+    };
+    assert!(
+        e.contains("refused: the manifest slot")
+            && e.contains(&format!("names {name}, which is missing"))
+            && e.contains("nothing was removed"),
+        "{e}"
+    );
+    assert_eq!(listing(d), before, "a refused open leaves the directory");
+}
+
+/// Two partitions of one merge may have one length and one first page, which
+/// is all a slot's row holds a file by. A place whose room was given to such
+/// a file holds the other's keys: an open that passes a torn
+/// slot over refuses it in the words a missing file is refused in, whatever the
+/// key check, and does not answer a store short of the keys that were there.
+/// With every place as it was the same open is whole, an emptied partition
+/// and a piece of deletes among them, and a place whose first key's piece is
+/// damaged is refused as damage.
+#[test]
+fn a_place_holding_another_partitions_keys_is_refused_past_a_torn_slot() {
+    let d = scratch("twin");
+    let c = scratch("twin-copy");
+    let mut model = BTreeMap::new();
+    // Sealed by the flush alone, so that one merge makes the partitions.
+    let with = |key_check: KeyCheck| Options {
+        key_check,
+        seal_bytes: 8 << 20,
+        ..small(false)
+    };
+    let mut db = Db::create(&d, with(KeyCheck::AtOpen)).unwrap();
+    // Values of one width: partitions of one key count and one length.
+    for j in 0..4000u32 {
+        let i = j * 7919 % 4000;
+        let v = format!("{i:0100}").into_bytes();
+        db.put(&key(i), &v);
+        model.insert(key(i), v);
+        if j % 50 == 49 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // The first partition emptied, and then a seal with a piece of
+    // deletes.
+    let hi = Db::one_names(&d);
+    let hi = hi
+        .iter()
+        .find(|n| n.starts_with("par-") && n.contains("--"));
+    let hi = hi.expect("premise: a first partition").clone();
+    let first: Vec<u32> = (0..4000).filter(|&i| name_takes(&hi, &key(i))).collect();
+    for _ in 0..2 {
+        for &i in &first {
+            db.delete(&key(i));
+            model.remove(&key(i));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    db.settle().unwrap();
+    drop(db);
+    // Sealed by the size of a commit from here, which calls for no merge
+    // below the trigger, so that the pieces stand.
+    let with = |key_check: KeyCheck| Options {
+        l0_trigger: 64,
+        seal_bytes: 32 << 10,
+        ..with(key_check)
+    };
+    let mut db = Db::open(&d, with(KeyCheck::AtOpen)).unwrap();
+    for i in 3400..3405 {
+        db.delete(&key(i));
+        model.remove(&key(i));
+    }
+    // And two pieces of one shape, in two partitions.
+    for i in (2800..2805).chain(3000..3005) {
+        let v = format!("{:0100}", i + 1).into_bytes();
+        db.put(&key(i), &v);
+        model.insert(key(i), v);
+    }
+    let v = vec![b'z'; 40 << 10];
+    db.put(b"zz", &v);
+    model.insert(b"zz".to_vec(), v);
+    db.commit().unwrap();
+    db.settle().unwrap();
+    let files = segments(&d, "par-");
+    let emptied = files.iter().find(|f| f.0.contains("--")).unwrap();
+    assert!(
+        !emptied.2.windows(4).any(|w| w == b"key-"),
+        "premise: emptied"
+    );
+    let pieces = segments(&d, "pcs-");
+    assert!(pieces.len() >= 4, "premise: a piece of deletes beside puts");
+    db.crash();
+    tear_a_publish(&d);
+    // Each given the other's bytes, the lower the higher's and the reverse.
+    let twins = |of: &[(String, u64, Vec<u8>)], n: usize| {
+        let mut of: Vec<_> = of.to_vec();
+        of.sort();
+        let mut found = Vec::new();
+        for (i, a) in of.iter().enumerate() {
+            for b in &of[i + 1..] {
+                if a.2.len() == b.2.len() && a.2[..4096] == b.2[..4096] && found.len() < n {
+                    found.push((a.clone(), b.2.clone()));
+                    found.push((b.clone(), a.2.clone()));
+                }
+            }
+        }
+        assert!(!found.is_empty(), "premise: two of one first page");
+        found
+    };
+    let mut pairs = twins(&files, 6);
+    pairs.extend(twins(&pieces, 2));
+    for check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead, KeyCheck::Never] {
+        copy_files(&d, &c);
+        let db = Db::open(&c, with(check)).unwrap();
+        assert!(db.slot_fell_back(), "premise: a slot was passed over");
+        assert_eq!(dump(&db), model, "whole under {check:?}");
+        drop(db);
+        for ((name, at, _), other) in &pairs {
+            copy_files(&d, &c);
+            write_place(&c, *at, other);
+            refused_as_missing(&c, with(check), name);
+        }
+    }
+    // A byte of the first key flipped, its piece's checksum left.
+    copy_files(&d, &c);
+    let (name, at, bytes) = &pairs[0].0;
+    let first = bytes.windows(4).position(|w| w == b"key-").unwrap();
+    assert!(first >= 4096, "premise: past the page the row holds");
+    write_place(&c, at + first as u64, b"zey-");
+    let e = Db::open(&c, with(KeyCheck::AtOpen))
+        .map(|_| ())
+        .expect_err("damage refused")
+        .to_string();
+    assert!(
+        e.contains(name.as_str()) && e.contains("checksum mismatch") && !e.contains("missing"),
+        "{e}"
+    );
+}
+
+/// Partitions whose names are longer than a directory takes, by fences of
+/// keys that share 250 bytes, are held to those fences whole past a torn
+/// slot: a store with nothing wrong opens with every key.
+#[test]
+fn a_store_of_names_past_what_a_directory_takes_opens_whole_past_a_torn_slot() {
+    let d = scratch("long-names");
+    let long = |i: u32| [&[b'p'; 250][..], &key(i)].concat();
+    let opts = Options {
+        seal_bytes: 8 << 20,
+        ..small(false)
+    };
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for j in 0..1000u32 {
+        let i = j * 7919 % 1000;
+        db.put(&long(i), &[b'v'; 100]);
+        model.insert(long(i), vec![b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = segments(&d, "par-");
+    let past = parts.iter().filter(|p| p.0.len() > 255).count();
+    assert!(past >= 3, "premise: names past 255 bytes: {past}");
+    db.crash();
+    tear_a_publish(&d);
+    let db = Db::open(&d, opts).unwrap();
+    assert!(db.slot_fell_back(), "premise: a slot was passed over");
+    assert_eq!(dump(&db), model);
+}
+
+/// A partition written again over its own fences at its own length is told
+/// from the older one by its first page, which carries the seed its job
+/// drew: put in the older one's place, under a slot and a log from before
+/// it, it is refused, where the log replayed over it would append a value
+/// it already holds.
+#[test]
+fn a_partition_written_again_at_its_length_is_not_taken_for_the_older_one() {
+    let d = scratch("again");
+    let c = scratch("again-copy");
+    let value = |i: u32, n: usize| vec![b'a' + (i % 26) as u8; n];
+    // One merge to a flush.
+    let opts = Options {
+        l0_trigger: 1,
+        seal_bytes: 8 << 20,
+        ..small(false)
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for j in 0..2000u32 {
+        let i = j * 7919 % 2000;
+        db.put(&key(i), &value(i, 300));
+        if i % 7 == 0 {
+            db.append(&key(i), &value(i + 1, 100));
+        }
+        if j % 20 == 19 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let older = segments(&d, "par-");
+    // One value of 100 bytes more, and one less in the same partition.
+    db.append(&key(500), &value(500, 100));
+    db.put(&key(511), &value(511, 300));
+    db.commit().unwrap();
+    copy_files(&d, &c);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let fences = |n: &str| n.splitn(4, '-').nth(3).unwrap().to_string();
+    let newer = segments(&d, "par-");
+    let (old, new) = older
+        .iter()
+        .filter(|o| o.2.windows(10).any(|w| w == key(500)))
+        .flat_map(|o| newer.iter().map(move |n| (o, n)))
+        .find(|(o, n)| fences(&o.0) == fences(&n.0) && o.0 != n.0 && o.2.len() == n.2.len())
+        .expect("premise: a partition written again at its length");
+    write_place(&c, old.1, &new.2);
+    refused_as_missing(&c, opts, &old.0);
 }
 
 // The data file's failures: a sync of it that fails, through a segment's

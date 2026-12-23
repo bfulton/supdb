@@ -6034,12 +6034,38 @@ impl File {
         Ok(d)
     }
 
+    /// `drop_held` for a range whose bytes no one is to read, clean pages of
+    /// it asked for first and the rest written back: the writeback's error
+    /// is of bytes no file has, and leaves their pages clean. The pages the
+    /// cache holds after, a byte a page as `pages_cached` has them, and none
+    /// where the filesystem has no device behind its cache (`in_memory`);
+    /// `None` where they could not be counted.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn let_go(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+        let mut pages = None;
+        for ask in 0..=DROP_ASKS {
+            if ask > 0 {
+                let _ = self.written_back(at, len);
+            }
+            self.drop_range(at, len);
+            pages = self.pages_cached(at, len);
+            if pages.as_ref().is_some_and(|p| p.iter().all(|b| b & 1 == 0)) {
+                break;
+            }
+            if self.in_memory() {
+                return Some(Vec::new());
+            }
+        }
+        pages
+    }
+
     /// The pages of `[at, at + len)` the page cache holds, a length of
     /// nothing reaching the file's end: `mincore` over a read-only shared
     /// mapping of the range's pages, which faults nothing in and is unmapped
     /// before the count returns, so the kernel's answer and not the store's
     /// record of what it asked. `None` where the count cannot be made, and
     /// off Linux.
+    #[inline(never)]
     pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
         let pages = self.pages_cached(at, len)?;
         Some(pages.iter().filter(|b| **b & 1 != 0).count() as u64)
@@ -6047,6 +6073,7 @@ impl File {
 
     /// `mincore`'s answer for each page of the range `cached_pages` counts:
     /// the low bit set where the page cache holds it.
+    #[inline(always)]
     fn pages_cached(&self, at: u64, len: u64) -> Option<Vec<u8>> {
         #[cfg(target_os = "linux")]
         {
@@ -6241,17 +6268,23 @@ impl File {
             for i in 0..n {
                 path[14 + i] = digits[n - 1 - i];
             }
-            // SAFETY: `path` is a NUL-terminated string on the stack; the
-            // descriptor returned is ours alone.
-            let fd = unsafe {
-                libc::open(
-                    path.as_ptr() as *const libc::c_char,
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
+            let fd = loop {
+                // SAFETY: `path` is a NUL-terminated string on the stack; the
+                // descriptor returned is ours alone.
+                let fd = unsafe {
+                    libc::open(
+                        path.as_ptr() as *const libc::c_char,
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    break fd;
+                }
+                let e = Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
             };
-            if fd < 0 {
-                return Err(Error::last_os_error());
-            }
             // SAFETY: a descriptor just opened, owned by nothing else.
             Ok(File::os(unsafe { OsFile::from_raw_fd(fd) }))
         }
@@ -6891,6 +6924,15 @@ pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> 
         return at.map_or(Ok(false), |p| taken(&p, HELD_ENVELOPE, synced));
     }
     taken(path, HELD, synced)
+}
+
+/// A store's one data file at `path`, whole, opened for the look its open
+/// takes at its free room (`onefile::One::still_held`).
+#[cfg(target_os = "linux")]
+pub(crate) fn data_file(path: &Path) -> Result<File> {
+    Ok(File::os(
+        OsFile::options().read(true).write(true).open(path)?,
+    ))
 }
 
 /// The temp names a held file is copied under (`copied_anew`): of a seal's
@@ -7923,18 +7965,22 @@ const DIR_SYNCS: &str = "a sync of its directory (fsync)";
 /// what a store reads its files through (`wanted`).
 #[inline]
 pub(crate) fn mapped<T>(made: Result<T>) -> Result<T> {
-    made.map_err(|e| wanted(e, "shared mappings of its files (mmap)"))
+    made.map_err(|e| wanted(e, MAPS))
 }
 
-/// `mapped` of the file at `path`: a directory standing where a file was is
-/// refused in the system's own words, since it says nothing of what is
-/// served here.
-#[inline]
-fn mapped_at<T>(path: &Path, made: Result<T>) -> Result<T> {
-    match made {
-        Err(e) if path.is_dir() => Err(e),
-        made => mapped(made),
+/// What a store reads its files through, in the words of `wanted`.
+const MAPS: &str = "shared mappings of its files (mmap)";
+
+/// The refusal `e` of a mapping of `file` in the words of `mapped`: a
+/// directory standing where a file was is refused in the system's own,
+/// since it says nothing of what is served here.
+#[cold]
+#[inline(never)]
+pub(crate) fn unmapped(file: &OsFile, e: Error) -> Error {
+    if file.metadata().is_ok_and(|m| m.is_dir()) {
+        return e;
     }
+    wanted(e, MAPS)
 }
 
 /// Whether `e` is a failed sync or barrier (`SyncFailed`).
@@ -8343,17 +8389,17 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => mapped_at(path, MmapBytes::open_store(path)),
+        Behind::Plain => MmapBytes::open_store(path),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => {
             let path = v.real().join(name);
-            mapped_at(&path, MmapBytes::open_store(&path))
+            MmapBytes::open_store(&path)
         }
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => mapped_at(path, MmapBytes::open_store(path)),
+            None => MmapBytes::open_store(path),
         },
     }
 }
@@ -8399,6 +8445,32 @@ pub(crate) fn hold(dir: impl AsRef<Path>) -> Option<pager::Hold> {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
+
+    /// A file that may not be opened is refused in the system's own words:
+    /// the words for a mapping (`unmapped`) are for the mapping's refusal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_may_not_be_opened_is_not_told_as_a_mapping_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("supdb-next-unread-{}", std::process::id()));
+        std::fs::write(&p, b"bytes").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // On a thread of its own, which the call is of: root reads any file
+        // until its file calls are made as another user.
+        let (at, q) = (p.clone(), p.clone());
+        let e = std::thread::spawn(move || {
+            // SAFETY: a call that takes a number and touches no memory.
+            unsafe { libc::setfsuid(65_534) };
+            assert!(std::fs::read(&at).is_err(), "premise: it may not be read");
+            map(&q).err()
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let e = e.expect("mapped a file that may not be read");
+        assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
+        assert!(!e.to_string().contains(MAPS), "{e}");
+    }
 
     /// A name past what a directory takes stands there under its kind,
     /// id and sequence and a hash of the whole; a name within it stands

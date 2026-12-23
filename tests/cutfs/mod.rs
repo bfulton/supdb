@@ -1861,13 +1861,34 @@ pub unsafe extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
 }
 
 /// # Safety
-/// libc's `fallocate`.
+/// libc's `fallocate`, the call "zero_range" where that is what it asks. A
+/// range zeroed is of blocks the file has as if none had been written,
+/// whatever a failed sync left of its pages.
 #[no_mangle]
 pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, at: i64, len: i64) -> c_int {
+    let zeroes = mode & libc::FALLOC_FL_ZERO_RANGE != 0;
+    let what = if zeroes { "zero_range" } else { "fallocate" };
     // SAFETY: as `fsync`.
-    ret_int(on_fd(fd, "fallocate", || unsafe {
+    let r = ret_int(on_fd(fd, what, || unsafe {
         libc::syscall(libc::SYS_fallocate, fd, mode, at, len)
-    }))
+    }));
+    if r == 0 && zeroes && ACTIVE.load(Ordering::Acquire) != 0 {
+        enter(|| {
+            let id = id_of_fd(fd)?;
+            for s in state().sessions.iter_mut().flatten() {
+                if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
+                    let end = ((at + len) as usize).min(lost.len());
+                    if synced.len() < end {
+                        synced.resize(end, 0);
+                    }
+                    let zeroed = (at as usize).min(end)..end;
+                    lost[zeroed.clone()].copy_from_slice(&synced[zeroed]);
+                }
+            }
+            Some(())
+        });
+    }
+    r
 }
 
 /// # Safety

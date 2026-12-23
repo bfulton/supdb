@@ -808,7 +808,10 @@ impl MmapBytes {
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
         let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the store's contract, above.
-        Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
+        match unsafe { memmap2::Mmap::map(&file) } {
+            Ok(map) => Ok(MmapBytes::from_map(map)),
+            Err(e) => Err(crate::db::vault::unmapped(&file, e)),
+        }
     }
 
     /// A mapping already made, under the contract `open` takes.

@@ -1163,8 +1163,8 @@ impl Pager {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "refused: this store is under a cipher and was opened by the process this one \
-                 was forked from: a child reads it by an open of its own, once its parent has \
-                 closed it",
+                 was forked from: a child that is to open a store is forked once its parent has \
+                 closed every one",
             ));
         }
         let what = lock(&self.poison).clone().unwrap_or_default();

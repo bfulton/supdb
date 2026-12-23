@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// What a creation asks of its directory first, as a refusal names it.
+const ATTRIBUTES: &str = "the attributes of its directory (statx)";
+
 impl Db {
     /// The new live WAL for a rotation: a recycled retiree when the pool
     /// has one, else a fresh file -- never over the live file's own name,
@@ -188,6 +191,14 @@ impl Db {
         hi.is_empty() || unhex(hi).is_none_or(|h| key < h.as_slice())
     }
 
+    /// The low fence a partition's or a piece's name gives.
+    pub(super) fn name_low(name: &str) -> Option<Vec<u8>> {
+        let rest = name
+            .strip_prefix("par-")
+            .or_else(|| name.strip_prefix("pcs-"))?;
+        unhex(rest.split('-').nth(2)?)
+    }
+
     pub(super) fn name_end_seq(name: &str) -> Option<u64> {
         Db::name_field(name, 1)
     }
@@ -197,7 +208,13 @@ impl Db {
         // A store's jobs map their large arrays whatever its memory.
         s.job_buffers.mapped = true;
         // A seed of the writer's own, drawn as its keys are about to be
-        // fixed: a seal's, a merge's and a run's alike.
+        // fixed: a seal's, a merge's and a run's alike. A one-file store's
+        // rows rest on it: a row holds a file by its length and its first
+        // page's CRC-32C, and of what tells one job's file from another's of
+        // that length the page holds this seed. A job that drew an earlier
+        // one's could have its file taken for that job's. The sequence in
+        // the page's note does not tell them apart: it stands beside its own
+        // CRC-32C, and a CRC-32C over both is the same whatever it is.
         s.seed = Some(opts.draw_seed());
         s
     }
@@ -226,10 +243,7 @@ impl Db {
         let starts_random = opts.read_advice.starts_random();
         // Whether something is at `p`; where the system does not say, that,
         // and never that nothing is there.
-        let there = |p: &Path| {
-            vault::try_exists(p)
-                .map_err(|e| vault::wanted(e, "the attributes of its directory (statx)"))
-        };
+        let there = |p: &Path| vault::try_exists(p).map_err(|e| vault::wanted(e, ATTRIBUTES));
         // The directories whose names the creation makes durable below:
         // the store's, whoever made it, since a creation killed before its
         // barrier leaves one the next finds standing, and each missing one
@@ -1300,7 +1314,6 @@ impl Db {
                 && slots.first().is_none_or(|o| o.seq <= manifest.seq),
             "the slot taken is the newest that checks and is not passed over"
         );
-        #[cfg(feature = "testing")]
         let slot_fell_back = passed_over.is_some()
             || (slots.is_empty()
                 && slot_files[1 - manifest.slot]
@@ -1372,6 +1385,7 @@ impl Db {
         // directory is listed, which the table's names are part of.
         // Nothing is written by it: the room no row holds is free in
         // memory alone until the open has taken the store.
+        let other = slots.first().map_or(&[][..], |o| &o.extents);
         let one = match &manifest {
             m if store_format_in_one(m.format) => {
                 let refused = |what: String| {
@@ -1390,7 +1404,7 @@ impl Db {
                     None => {
                         let one =
                             onefile::One::open(dir).map_err(|e| refused(format!("and {e}")))?;
-                        one.adopt(m.seq, &m.extents)
+                        one.adopt(m.seq, &m.extents, other)
                             .map_err(|e| refused(format!("and {e}")))?;
                         Some(vault::hold_one(one))
                     }
@@ -1403,7 +1417,7 @@ impl Db {
                         let v = h.vault();
                         let one = onefile::One::open(v.real_dir())
                             .map_err(|e| refused(format!("and {e}")))?;
-                        one.adopt(m.seq, &m.extents)
+                        one.adopt(m.seq, &m.extents, other)
                             .map_err(|e| refused(format!("and {e}")))?;
                         v.keep_in(one);
                         v.adopt_ords(&Db::with_ords(&m.names));
@@ -1518,6 +1532,7 @@ impl Db {
             &listed,
             held.is_some(),
             one.as_ref().map(|o| &**o.one()),
+            slot_fell_back,
         )?;
         Db::number_refusal(&live, &listed)?;
         let said = (told, manifest.has_log);
@@ -1621,6 +1636,9 @@ impl Db {
         }
         // The store is what the slot taken names: from here the open
         // removes what nothing names and writes what it owes.
+        if let Some(one) = vault::one_of(dir) {
+            one.zero_held();
+        }
         // A slot file made where a life under the shape before the slots
         // left one, the directory fsynced before it is made and after,
         // before anything is removed: the first fsync is what makes that
