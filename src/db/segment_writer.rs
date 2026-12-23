@@ -1499,6 +1499,55 @@ impl RunWalk {
         named
     }
 
+    /// From where the run's file at `path` may hold bytes a failed sync lost
+    /// while the page cache kept them, as `Wal::doubted` of a log's: the
+    /// place its last marker says a returned sync had covered
+    /// (`DIRECT_MARK_NAMED`), before which only the head is written again;
+    /// the section's start where it has none to say. A marker stands at the
+    /// end of what was committed, so it is looked for from the file's end,
+    /// past the zeroes of room made ahead and no further than
+    /// `LAST_MARK_REACH`.
+    // The door (tests/data/door.txt): a run's file mapped from a handle the door gave.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub(super) fn doubted(path: &Path) -> Result<u64> {
+        const LAST_MARK_REACH: usize = 1 << 20;
+        let base = RunWalk::BASE;
+        let file = vault::open(path)?;
+        if file.len()? <= base as u64 {
+            return Ok(0);
+        }
+        // SAFETY: a read-only view of a file this open holds the store's
+        // lock over, dropped before anything writes it.
+        let map = vault::mapped(unsafe { memmap2::Mmap::map(file.as_os()?) })?;
+        let buf: &[u8] = &map;
+        // A run with no seed has no marker a caller's value cannot forge.
+        let Some((_, _, seed)) = seeded_note_of(buf) else {
+            return Ok(0);
+        };
+        let written = buf.len()
+            - buf
+                .rchunks(8)
+                .take_while(|w| w.iter().all(|&b| b == 0))
+                .map(<[u8]>::len)
+                .sum::<usize>();
+        // The marker's own last bytes may be the zeroes stepped over.
+        let last = (written + DIRECT_MARK_LEN).min(buf.len());
+        let word = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().expect("four"));
+        // Values packed with what reads as a marker each name a batch to
+        // hash: no more is hashed for them than the file holds.
+        let mut left = buf.len();
+        let named = (base.max(last.saturating_sub(LAST_MARK_REACH))..=last - DIRECT_MARK_LEN)
+            .rev()
+            .filter(|&q| buf[q..q + 4] == [0; 4] && buf[q + 4..q + 8] == DIRECT_MARK_NAMED)
+            .find_map(|q| {
+                let batch = (q - base).checked_sub(word(q + 12) as usize)?;
+                left = left.checked_sub(q - base - batch)?;
+                let crc = block::crc32_resume(crc32(&buf[base + batch..q]), &buf[q + 12..q + 24]);
+                (word(q + 8) == crc ^ seed_crc(seed)).then(|| word(q + 20))
+            });
+        Ok(named.map_or(0, |n| base as u64 + n as u64))
+    }
+
     /// Whether the key section's header a close wrote stands, and the walk
     /// ended where it says the record section does.
     pub(super) fn reads_whole_section(&self) -> bool {

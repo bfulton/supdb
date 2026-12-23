@@ -1738,7 +1738,7 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
     let kept = enter(|| {
         let (p, id) = (fd_path(fd)?, id_of_fd(fd)?);
         let sid = find(&p)?;
-        step(sid, "dropped", &p);
+        step(sid, &format!("dropped({at},{len})"), &p);
         let mut st = state();
         let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
         if s.keeps {
@@ -2318,6 +2318,36 @@ impl Session {
     /// The calls the rule failed.
     pub fn faults(&self) -> u64 {
         self.with(|s| s.faults)
+    }
+
+    /// The pages of the watched directories' files that read otherwise than
+    /// the device holds them, for a sync or a writeback that failed: each
+    /// file's name and the page's place in it.
+    pub fn lost_and_read(&self) -> Vec<(String, u64)> {
+        let roots = self.with(|s| s.roots.clone());
+        let mut found = Vec::new();
+        for p in roots.iter().flat_map(|r| std::fs::read_dir(r).unwrap()) {
+            let p = p.unwrap().path();
+            let Some(id) = id_of(&p) else { continue };
+            let Some((synced, lost)) =
+                self.with(|s| s.lossy.get(&id).map(|(_, a, b)| (a.clone(), b.clone())))
+            else {
+                continue;
+            };
+            let now = std::fs::read(&p).unwrap();
+            let device = past_loss(&synced, &lost, now.clone(), false);
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            found.extend(
+                (0..now.len())
+                    .step_by(4096)
+                    .filter(|&i| {
+                        let page = i..(i + 4096).min(now.len());
+                        now[page.clone()] != device[page]
+                    })
+                    .map(|i| (name.clone(), i as u64)),
+            );
+        }
+        found
     }
 
     /// The syncs the rule took as not made.

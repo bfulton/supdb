@@ -654,21 +654,66 @@ impl Db {
     /// synced before it has its name, or any file of a store in one data
     /// file, which a slot lists once a sync has covered it. Under a cipher an
     /// index is its envelope, and each chunk read of it is held to its tag.
-    pub(super) fn drop_pages(dir: &Path) -> Result<Vec<String>> {
+    ///
+    /// The slots go first, alone (`Db::drop_slots`), since they say whether
+    /// the log's own words are to be taken for what a sync covered
+    /// (`Wal::doubted`, `RunWalk::doubted`): where `said` they are, and of
+    /// each file of the log and each run only what no returned sync covered
+    /// goes, with the first bytes, which are written again in place.
+    pub(super) fn drop_pages(dir: &Path, said: bool, kept: &mut Vec<String>) -> Result<()> {
         let clear = vault::under(dir).is_none();
         let names = vault::names(dir)?;
-        let mut kept = Vec::new();
+        let logs = Db::log_ids(&{
+            let mut l = names.clone();
+            l.sort_unstable();
+            l
+        });
+        let doubted = match said {
+            true => Wal::doubted(dir, &logs)?,
+            false => vec![0; logs.len()],
+        };
         for on_disk in &names {
             let name = on_disk.trim_end_matches(vault::GUARD_SUFFIX);
             if name != on_disk && names.iter().any(|m| m == name) {
                 continue;
             }
-            let ours = Db::log_id(name).is_some()
-                || Db::run_id(name).is_some()
-                || MANIFEST_SLOTS.contains(&name)
-                || Db::cov_range(name).is_some()
-                || clear && matches!(name_kind(name), Some((Named::Index, _)));
-            if ours && vault::drop_pages(dir.join(on_disk)).map_err(|e| not_taken(on_disk, &e))? {
+            let (head, from) = if let Some(id) = Db::log_id(name) {
+                let i = logs.binary_search(&id);
+                (WAL_PAGE, i.map_or(0, |i| doubted[i]))
+            } else if Db::run_id(name).is_some() {
+                let from = match said && name == on_disk {
+                    true => RunWalk::doubted(&dir.join(name))?,
+                    false => 0,
+                };
+                (RunWalk::BASE as u64, from)
+            } else if Db::cov_range(name).is_some()
+                || clear && matches!(name_kind(name), Some((Named::Index, _)))
+            {
+                (0, 0)
+            } else {
+                continue;
+            };
+            // The byte before the place is of the last write a sync
+            // covered, and its page the least the next one wrote.
+            let from = from.saturating_sub(1);
+            if vault::drop_pages_but(dir.join(on_disk), head, from)
+                .map_err(|e| not_taken(on_disk, &e))?
+            {
+                kept.push(name.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// `drop_pages` of the manifest's slots.
+    pub(super) fn drop_slots(dir: &Path) -> Result<Vec<String>> {
+        let mut kept = Vec::new();
+        for on_disk in vault::names(dir)? {
+            let name = on_disk.trim_end_matches(vault::GUARD_SUFFIX);
+            if MANIFEST_SLOTS.contains(&name)
+                && (name == on_disk || !vault::exists(dir.join(name)))
+                && vault::drop_pages(dir.join(&on_disk)).map_err(|e| not_taken(&on_disk, &e))?
+            {
                 kept.push(name.to_string());
             }
         }

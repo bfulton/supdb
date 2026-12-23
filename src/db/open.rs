@@ -1261,7 +1261,8 @@ impl Db {
         //
         // The files whose pages the kernel keeps are read as they are, and
         // copied once the open has decided (`kept`, below).
-        let mut kept = Db::drop_pages(dir)?;
+        let mut kept = Db::drop_slots(dir)?;
+        let slots_kept = !kept.is_empty();
         let (mut slots, mut slot_files) = manifest_read_all(dir)?;
         let read = |slots: &[Manifest]| -> Vec<(usize, u64)> {
             slots.iter().map(|m| (m.slot, m.seq)).collect()
@@ -1325,12 +1326,18 @@ impl Db {
                 && slots.first().is_none_or(|o| o.seq <= manifest.seq),
             "the slot taken is the newest that checks and is not passed over"
         );
-        #[cfg(feature = "testing")]
         let slot_fell_back = passed_over.is_some()
             || (slots.is_empty()
                 && slot_files[1 - manifest.slot]
                     .as_ref()
                     .is_some_and(|f| f.len().is_ok_and(|n| n > 0)));
+        // What the log says a sync covered counts what a slot on the device
+        // did (`Wal::name_covered`), whose segments hold it and not the
+        // log's frames: taken where the slot that covers it is this open's,
+        // and of a store this release has written alone.
+        let said =
+            !slot_fell_back && !slots_kept && !upgrade && slot_files.iter().all(Option::is_some);
+        Db::drop_pages(dir, said, &mut kept)?;
         // Both slots made durable as the page cache holds them before
         // anything below unlinks a file the slot read does not name or
         // writes over the other slot: a process kill leaves the page cache

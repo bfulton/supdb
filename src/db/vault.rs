@@ -6290,6 +6290,16 @@ impl File {
         }
     }
 
+    /// The filesystem's block, the least of a file it writes at once; a
+    /// page where it does not say.
+    fn block(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        match self.kept() {
+            Kept::Os(f) => f.metadata().map_or(4096, |m| m.blksize()),
+            _ => 4096,
+        }
+    }
+
     /// The file's inode number, for a test's seam that names which file a
     /// failure was made for; for a file of a store's data file, a number
     /// as much its own.
@@ -6857,6 +6867,14 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 ///
 /// Under a cipher a segment is its envelope, the file on the device.
 pub(crate) fn drop_pages(path: impl AsRef<Path>) -> Result<bool> {
+    drop_pages_but(path, 0, 0)
+}
+
+/// `drop_pages` of a file whose own words say that a sync covered what
+/// stands between its first `head` bytes and the place `from`: its pages
+/// there are left, and the rest given back, from the start of the
+/// filesystem's block that holds `from`, which is the least it writes.
+pub(crate) fn drop_pages_but(path: impl AsRef<Path>, head: u64, from: u64) -> Result<bool> {
     let Some((path, _)) = kept_as(path.as_ref()) else {
         return Ok(false);
     };
@@ -6867,12 +6885,34 @@ pub(crate) fn drop_pages(path: impl AsRef<Path>) -> Result<bool> {
     if cfg!(not(target_os = "linux")) {
         return Ok(f.len()? > 0);
     }
-    for ask in 0..=DROP_ASKS {
-        if ask > 0 {
-            let _ = f.written_back(0, 0);
+    let len = f.len()?;
+    // A range that ends or begins inside a folio, the run of pages the
+    // cache holds as one, leaves the folio whole, and a folio is aligned to
+    // its own size: where the count finds pages held, the range is taken to
+    // wider boundaries, and the file whole at the last.
+    let steps = [f.block(), 128 << 10, 2 << 20, u64::MAX];
+    let parts = |step: u64| {
+        let (upto, from) = match head {
+            0 => (0, 0),
+            _ => (head.div_ceil(step).saturating_mul(step), from - from % step),
+        };
+        match from <= upto || from == 0 {
+            // A length of nothing reaches the file's end, however it grew.
+            true => [None, Some((0, 0))],
+            false => [Some((0, upto.min(len))), (from < len).then_some((from, 0))],
         }
-        f.drop_all();
-        if f.cached_pages(0, 0) == Some(0) || f.in_memory() {
+    };
+    let whole = std::iter::repeat_n(u64::MAX, DROP_ASKS as usize);
+    for step in steps.into_iter().chain(whole) {
+        let mut out = true;
+        for (at, n) in parts(step).into_iter().flatten() {
+            f.drop_range(at, n);
+            if f.cached_pages(at, n) != Some(0) {
+                out = false;
+                let _ = f.written_back(at, n);
+            }
+        }
+        if out || f.in_memory() {
             return Ok(false);
         }
     }
