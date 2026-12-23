@@ -526,9 +526,9 @@ tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-fi
 tests/data/cost-entries.txt	Reader::release_shared_writes	0	1	a test seam (testing) that lifts the hold of the handles' writes from a handle's thread (tests/shared.rs, a freeze that waits for a held write), at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Reader::shared_grace_waits	0	1	a test seam (testing) that says a freeze waits for a handle's write in flight (tests/shared.rs), at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam (testing) that keeps a builder ahead waiting with the forms it has built in hand (tests/settle.rs, src/db/tests/race_held.rs), at no key, entry, block or step of an operation
-tests/data/couplings.txt	src/db.rs cipher test	55	65	the merge and the promotion that failed, made again under a cipher, and a last key's read failed under one: the test names the store's cipher in its options
-tests/data/couplings.txt	src/db.rs crypt test	26	32	the merge and the promotion that failed, made again under a cipher, and a last key's read failed under one: the test names the store's cipher in its options
-tests/data/couplings.txt	src/db.rs vault::tests test	20	23	the merge and the promotion that failed, made again under a cipher, and a last key's read failed under one: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs cipher test	55	63	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs crypt test	26	30	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	20	22	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs unlent/unlend code	27	29	a failed merge's outputs and a failed promotion's names are removed on the segment work's thread, each a file's work done holding nothing of the cache
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
@@ -539,3 +539,6 @@ tests/data/cost-entries.txt	Reader::form_bounds	0	1	a test seam that reads the b
 tests/data/cost-entries.txt	Reader::cache_page	0	1	a test seam: the page budget the block cache's room is reckoned from, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::hold_upkeep_unwanted	0	1	a test seam that holds a pass of the upkeep thread until the writer asks for its upkeep back, read by tests/db.rs, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Reader::build_kinds	0	1	a test seam that reads the forms a handle built by kind and the ones it shed, read by tests/db.rs, at no key, entry, block or step of an operation
+tests/data/couplings.txt	src/db.rs cipher test	63	65	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs crypt test	30	32	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	22	23	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
