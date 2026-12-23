@@ -4450,37 +4450,6 @@ fn seed_draws(seed: u64, want_cache: bool) -> (Cfg, Rng) {
     (cfg, rng)
 }
 
-/// The panics of threads the stores made (`supdb-*`, the names the engine
-/// gives its own) that no call has answered: such a panic ends that thread
-/// and is raised on whoever joins it, or on nobody. Kept for the process,
-/// whose tests run beside each other, so that one is answered by whichever
-/// seed ends next and is never lost.
-static PANICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-/// The hook that keeps them, set before a seed runs.
-fn keep_thread_panics() {
-    static HOOK: std::sync::Once = std::sync::Once::new();
-    HOOK.call_once(|| {
-        let said = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |p| {
-            let t = std::thread::current();
-            if let Some(name) = t.name().filter(|n| n.starts_with("supdb-")) {
-                let mut held = PANICS.lock().unwrap_or_else(|e| e.into_inner());
-                held.push(format!("{name}: {p}").replace('\n', " "));
-            }
-            said(p);
-        }));
-    });
-}
-
-/// What is kept, answered once (`PANICS`).
-fn thread_panics() -> Result<(), String> {
-    match std::mem::take(&mut *PANICS.lock().unwrap_or_else(|e| e.into_inner())).as_slice() {
-        [] => Ok(()),
-        some => Err(format!("a store's thread panicked: {}", some.join("; "))),
-    }
-}
-
 /// One seed, whose failure line carries the step it was at and the
 /// configuration it drew, whether the seed failed a check, returned an
 /// error or panicked. The record is the seed's from here, whatever ended
@@ -4489,7 +4458,7 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
     let (cfg0, _) = seed_draws(seed, want_cache);
     STEP.set(-1);
     LOG.with_borrow_mut(|l| *l = Log::default());
-    keep_thread_panics();
+    let heard = common::panics::seen();
     let run = std::panic::catch_unwind(|| run_seed_inner(seed, want_cache, verbose));
     power_end();
     let at = format!(
@@ -4507,10 +4476,10 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
         eprintln!("HISTORY seed {seed} {}", history(&k));
     }
     match run {
-        Ok(Ok(st)) => match thread_panics() {
-            Ok(()) => Ok(st),
-            Err(e) => Err(format!("{e} {at}")),
-        },
+        Ok(Ok(_)) if common::panics::seen() != heard => Err(format!(
+            "a thread of the store's panicked, and no step answered it {at}"
+        )),
+        Ok(Ok(st)) => Ok(st),
         Ok(Err(e)) => Err(format!("{e} {at}")),
         Err(p) => Err(format!("PANIC {} {at}", panic_text(p.as_ref()))),
     }
@@ -6156,6 +6125,7 @@ fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let errs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reads_done = Arc::new(AtomicU64::new(0));
+    let beside = Arc::new(common::beside::Beside::new(3));
     let mut threads = Vec::new();
     for t in 0..3u64 {
         let h = db.reader().map_err(|e| format!("reader: {e}"))?;
@@ -6167,7 +6137,9 @@ fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
             errs.clone(),
             reads_done.clone(),
         );
+        let beside = beside.clone();
         threads.push(std::thread::spawn(move || {
+            let _reading = beside.reader(t as usize, &stop);
             let mut rng = Rng::new(seed * 31 + t);
             let mut last = vec![0u64; keys.len()];
             let mut turn = 0u64;
@@ -6303,6 +6275,7 @@ fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
                     }
                 }
                 reads_done.fetch_add(1, Ordering::Relaxed);
+                beside.read(t as usize, turn);
             }
         }));
     }
@@ -6383,8 +6356,13 @@ fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
             }
             _ => {}
         }
-        if step % 64 == 0 && !errs.lock().unwrap().is_empty() {
-            break;
+        if step % 64 == 0 {
+            // Every stretch of the writes with reads of every reader's
+            // after it, whatever the machine gives their threads.
+            beside.through();
+            if !errs.lock().unwrap().is_empty() {
+                break;
+            }
         }
     }
     begin(&staged, &epoch, &n);
@@ -6457,6 +6435,9 @@ fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
             db.stats().one
         ));
     }
+    if reads_done.load(Ordering::Relaxed) == 0 {
+        return Err(format!("seed {seed} ({cfg:?}): the readers read nothing"));
+    }
     let (owned, given, _) = db.heads_owned_counts();
     let c = db.zpage_counts();
     if stride && (c.fallbacks, c.damaged, c.build_failed) != (0, 0, 0) {
@@ -6497,14 +6478,14 @@ fn concurrent_range() {
     let mut bad = Vec::new();
     let (mut stride_reads, mut moved_out) = (0u64, 0u64);
     for seed in from..to {
-        keep_thread_panics();
+        let heard = common::panics::seen();
         match std::panic::catch_unwind(|| run_concurrent(seed, ops)) {
+            Ok(Ok(_)) if common::panics::seen() != heard => {
+                bad.push(format!("seed {seed}: a thread of the store's panicked"))
+            }
             Ok(Ok((reads, out))) => {
                 stride_reads += reads;
                 moved_out += out;
-                if let Err(e) = thread_panics() {
-                    bad.push(format!("seed {seed}: {e}"));
-                }
             }
             Ok(Err(e)) => bad.push(e),
             Err(p) => bad.push(format!("seed {seed}: PANIC {}", panic_text(p.as_ref()))),

@@ -2627,6 +2627,53 @@ fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
     });
 }
 
+/// A seal over more partitions than it holds files open for syncs the
+/// pieces it closes on the way as it does the rest: once it is settled a
+/// power cut that leaves only what a sync covered takes none of them.
+#[test]
+fn a_seal_across_many_partitions_syncs_every_piece() {
+    const N: usize = 16_000;
+    let d = scratch("seal-many");
+    let opts = |l0_trigger| Options {
+        seal_bytes: 64 << 20,
+        l0_trigger,
+        direct_ingest: false,
+        ..common::files(base())
+    };
+    let key = |i: usize| format!("key {i:08}").into_bytes();
+    let mut db = Db::create(&d, opts(2)).unwrap();
+    for from in [0, 1] {
+        for i in (from..N).step_by(2) {
+            db.append(&key(i), &[7; 100]);
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    db.close().unwrap();
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::open(&d, opts(1000)).unwrap();
+    for i in (0..N).step_by(7) {
+        db.put(&key(i), b"over");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let pieces = db.levels().1;
+    assert!(pieces > 130, "premise: a seal of {pieces} pieces");
+    db.crash();
+    s.restore(Mode::Drop);
+    let db = Db::open(&d, opts(1000)).unwrap();
+    for i in 0..N {
+        let mut got = Vec::new();
+        db.read_all(&key(i), vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        let want: &[u8] = if i % 7 == 0 { b"over" } else { &[7; 100] };
+        assert_eq!(got, [want], "key {i}");
+    }
+    drop((db, s));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The syncs an open makes, by the layer's count at the libc call: the
 /// trail's lines of the open's steps that sync a file, and those that sync
 /// the directory.
@@ -5148,10 +5195,13 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
 /// -- the vault's marker, the data file of a store in one file, the log
 /// and its spare, the creation's temp name, the first slot and the second,
 /// the `LOCK` -- and answers the failure: a creation that answers it made
-/// no store. Each sync of a creation is failed in turn, in the clear and
-/// under a cipher, of files and in one file, until one creation succeeds:
-/// the refusal says the failure, and the directory is as it was found.
-/// (A directory the creation made, taken back, is `tests/cipher.rs`'s: the
+/// no store. Each step of a creation is failed in turn -- a file made, a
+/// write, a name changed or taken, a sync -- in the clear and under a
+/// cipher, of files and in one file, until one creation meets no failure:
+/// the refusal says the failure, and the directory is as it was found; a
+/// creation that goes on without the step makes a store that keeps what it
+/// is given. (The segment work's thread, which a creation starts last, is
+/// refused by `db::refused_threads`. A directory the creation made, taken back, is `tests/cipher.rs`'s: the
 /// layer keeps the names in a directory it watches, not that directory's
 /// own.)
 #[test]
@@ -5163,10 +5213,11 @@ fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
             ("lockfail-one-cipher", one(base())),
         ]))
     {
-        let mut failed: Vec<PathBuf> = Vec::new();
+        let mut failed: Vec<(String, PathBuf)> = Vec::new();
+        let mut went_on = std::collections::BTreeSet::new();
         let mut k = 0;
         let root = loop {
-            assert!(k < 64, "{name}: a creation of more than 64 syncs");
+            assert!(k < 200, "{name}: a creation of more than 200 steps");
             // As the kernel resolves it: the layer's paths are, and a
             // failed step is read by its path under the root.
             let root = std::fs::canonicalize(scratch(&format!("{name}-{k}"))).unwrap();
@@ -5174,35 +5225,42 @@ fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
             std::fs::create_dir(&d).unwrap();
             let before = root_names(&root);
             let s = cutfs::watch(&[&root]);
-            let syncs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
-            let seen = syncs.clone();
+            let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = steps.clone();
             s.fault(Box::new(move |w: &str, p: &Path| {
-                if w != "fsync" && w != "fdatasync" {
-                    return None;
-                }
                 let mut v = seen.lock().unwrap();
-                v.push(p.to_path_buf());
+                v.push((w.to_string(), p.to_path_buf()));
                 (v.len() == k + 1).then_some(libc::EIO)
             }));
             let made = Db::create(&d, opts.clone());
             drop(s);
             let e = match made {
-                Ok(db) => {
-                    // Past the creation's last sync: every one was failed.
-                    assert_eq!(
-                        syncs.lock().unwrap().len(),
-                        k,
-                        "{name}: the creation that succeeded made as many syncs as were failed"
-                    );
+                Ok(db) if steps.lock().unwrap().len() <= k => {
+                    // Past the creation's last step: every one was failed.
                     drop(db);
                     break root;
                 }
+                Ok(mut db) => {
+                    let (w, p) = steps.lock().unwrap()[k].clone();
+                    db.put(b"k", b"v");
+                    db.commit()
+                        .unwrap_or_else(|e| panic!("{name}: past {w} of {}: {e}", p.display()));
+                    db.close().unwrap();
+                    let db = Db::open(&d, opts.clone()).unwrap();
+                    assert_eq!(read_vec(&db, b"k"), [b"v".to_vec()], "{name}: past {w}");
+                    drop(db);
+                    went_on.insert(w);
+                    let _ = std::fs::remove_dir_all(&root);
+                    k += 1;
+                    continue;
+                }
                 Err(e) => e,
             };
-            let at = syncs.lock().unwrap().get(k).cloned();
-            let at = at.unwrap_or_else(|| panic!("{name} {k}: refused with no sync failed: {e}"));
+            let at = steps.lock().unwrap().get(k).cloned();
+            let (w, at) =
+                at.unwrap_or_else(|| panic!("{name} {k}: refused with no step failed: {e}"));
             // By its path under its own root: each step has a root of its own.
-            failed.push(at.strip_prefix(&root).unwrap_or(&at).to_path_buf());
+            failed.push((w, at.strip_prefix(&root).unwrap_or(&at).to_path_buf()));
             assert!(
                 e.to_string().contains("Input/output error")
                     && !e.to_string().contains("not all put back")
@@ -5212,8 +5270,8 @@ fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
             assert_eq!(
                 root_names(&root),
                 before,
-                "{name} {k}: the creation changed the directory, {}",
-                failed.last().unwrap().display()
+                "{name} {k}: the creation changed the directory, {:?}",
+                failed.last().unwrap()
             );
             let _ = std::fs::remove_dir_all(&root);
             k += 1;
@@ -5225,21 +5283,31 @@ fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
         let d = Path::new("store");
         let slot = failed
             .iter()
-            .position(|p| *p == d.join("manifest.tmp"))
+            .position(|(w, p)| w.contains("sync") && *p == d.join("manifest.tmp"))
             .unwrap_or_else(|| panic!("{name}: the first slot's sync was not failed: {failed:?}"));
         assert!(
-            failed[slot + 1..].iter().any(|p| *p == d),
+            failed[slot + 1..]
+                .iter()
+                .any(|(w, p)| w.contains("sync") && *p == d),
             "{name}: no directory's sync after the first slot's was failed: {failed:?}"
         );
+        let of = |what: &str| failed.iter().filter(|(w, _)| w.contains(what)).count();
+        assert!(
+            of("rename") > 0 && of("create") > 0 && of("write") > 0,
+            "{name}: a name changed, a file made and a write, each failed: {failed:?}"
+        );
+        // What a creation does without is its asks of the device alone.
+        eprintln!("{name}: {k} steps failed, gone on past {went_on:?}");
+        let synced = |f: &Path| failed.iter().any(|(w, p)| w.contains("sync") && p == f);
         if name.contains("cipher") {
             assert!(
-                failed.contains(&d.join("supdb.cipher.tmp")),
+                synced(&d.join("supdb.cipher.tmp")),
                 "{name}: the marker's sync was not failed: {failed:?}"
             );
         }
         if name.contains("one") {
             assert!(
-                failed.contains(&d.join("store.one")),
+                synced(&d.join("store.one")),
                 "{name}: the data file's sync was not failed: {failed:?}"
             );
         }

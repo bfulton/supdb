@@ -9058,7 +9058,7 @@ fn stretch_until(
 /// E2's footprint: a handle's distinct compact pages are counted while the
 /// form serves and the raw bound is drawn from them, a hot set of a few
 /// keys reading as a few pages and the whole store as all of them; the
-/// count goes when the form stops serving.
+/// count goes when the form stops serving, and with the handle.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_footprint_counts_the_compact_pages_a_handle_touched() {
@@ -9092,7 +9092,17 @@ fn the_footprint_counts_the_compact_pages_a_handle_touched() {
     hot_reads(&db, &r, &hot, &inject, 1, 0);
     let c = db.zpage_counts();
     assert!((1..=10).contains(&c.footprint_pages), "begun again: {c:?}");
+    // A handle that is gone touches no page: beside one that read the
+    // whole store and dropped, the count is the other's.
+    let last = db.reader().unwrap();
+    hot_reads(&db, &r, &spread, &inject, 4, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages >= c.pages / 2, "the premise: {c:?}");
     drop(r);
+    hot_reads(&db, &last, &hot, &inject, 1, 0);
+    let c = db.zpage_counts();
+    assert!((1..=10).contains(&c.footprint_pages), "one dropped: {c:?}");
+    drop(last);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -21698,6 +21708,9 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
     let what = "readers across conversions";
     let (dir, db, model, inject, keys) =
         convert_store("auto-convert-readers", ZStride::Chosen, true);
+    // A price the reads below pay in a few looks: the store's own is past
+    // what they pay before the selector's dwell ends (`until`).
+    inject.set_convert_price(std::time::Duration::from_millis(20));
     let total = db.zpage_counts().file_bytes;
     let model = Arc::new(model);
     let keys = Arc::new(keys);
@@ -21737,13 +21750,22 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
             }
         }));
     }
-    // Looks, a period of the injected clock apart, until `cond` holds or a
-    // minute of the wall has gone.
+    // Looks, a period of the injected clock apart, until `cond` holds or
+    // fifty were made: the four waits' looks stay inside the minute the
+    // selector dwells in the form (`zselect::DWELL_FLOOR`), past which it
+    // tries the other and no conversion starts. A move's rent is paid by
+    // the reads a look finds, so each look waits for its share of them,
+    // however little of the processor the readers get.
     let until = |cond: &dyn Fn(&supdb::db::ZCounts) -> bool| {
-        let t = std::time::Instant::now();
-        while !cond(&db.zpage_counts()) && t.elapsed().as_secs() < 60 {
+        for _ in 0..50 {
+            if cond(&db.zpage_counts()) {
+                return true;
+            }
+            let was = done.load(Ordering::Relaxed);
+            common::wait_past("the readers' reads before a look", was + 511, || {
+                done.load(Ordering::Relaxed)
+            });
             advance_tick(&db, std::time::Duration::from_millis(250));
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         cond(&db.zpage_counts())
     };

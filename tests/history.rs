@@ -20,7 +20,14 @@
 //! - Handles that write one live table beside the writer
 //!   (`handles_that_write_lose_nothing`): no update is lost under a
 //!   conditional write or a read-modify-write, no append is lost or handed
-//!   over twice, and a thread reads what it wrote, by key and by scan.
+//!   over twice, and a thread reads what it wrote, by key and by scan,
+//!   with a cursor of its own standing or a snapshot let go inside a scan,
+//!   and is refused once the store has ended.
+//! - Handles that read-modify-write one key at one moment
+//!   (`no_value_is_handed_to_two_read_modify_writes`): each value a key ever
+//!   held is handed to one of them or stands at the end, wherever the key's
+//!   older values lie, and no read beside them is of a state the key never
+//!   had.
 //!
 //! `SUPDB_HISTORY=FROM..TO` runs those seeds in place of the few the gate
 //! runs, and `SUPDB_HISTORY_SCALE=N` makes each history `N` times as long:
@@ -803,7 +810,7 @@ fn write_until_done(
     while !clock.stop.load(SeqCst) {
         let c = d.below(keys);
         let mine = format!("own-{t}-{:05}", d.below(own)).into_bytes();
-        match d.below(12) {
+        match d.below(14) {
             0 | 1 => loop {
                 // A counter by compare and swap: its number, then a tag no
                 // other write has, so no value stands twice.
@@ -876,6 +883,48 @@ fn write_until_done(
                 let v = vec![d.next() as u8; d.below(200) as usize];
                 until!(r.put(&mine, &v));
                 did.own.insert(mine, vec![v]);
+            }
+            // Writes made with a cursor of the handle's standing, over as
+            // many of the writer's freezes as they meet.
+            12 => {
+                let mut cursor = r.cursor(b"own-", 4);
+                cursor.next_value().map_err(|e| e.to_string())?;
+                for _ in 0..1 + d.below(4) {
+                    let v = vec![d.next() as u8; d.below(200) as usize];
+                    until!(r.append(&mine, &v));
+                    did.own.entry(mine.clone()).or_default().push(v);
+                }
+                if read(r, &mine) != did.own[&mine] {
+                    return Err("a write under a cursor does not read there".into());
+                }
+                drop(cursor);
+            }
+            // A put past a snapshot let go inside the scan it is made in.
+            13 if did.own.keys().next().is_some() => {
+                let v = vec![d.next() as u8; d.below(200) as usize];
+                let (mut put, mut full) = (None, 0);
+                r.snapshot();
+                let of = format!("own-{t}-").into_bytes();
+                r.scan_prefix(
+                    &of,
+                    1,
+                    kv(&mut |_, _| {
+                        r.release();
+                        let mut done = r.put(&mine, &v);
+                        while let Ok(false) = done {
+                            full += 1;
+                            std::thread::yield_now();
+                            done = r.put(&mine, &v);
+                        }
+                        put = Some(done);
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+                did.full += full;
+                match put {
+                    Some(Ok(_)) => did.own.insert(mine, vec![v]),
+                    other => return Err(format!("a put inside a scan: {other:?}")),
+                };
             }
             10 if d.one_in(1 + own / 50) => {
                 let mut got = Vec::new();
@@ -1055,7 +1104,16 @@ fn write_beside(name: &str, own_seeds: Range<u64>, o: impl Fn(&mut Draw) -> Opti
         );
         hold(&db, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         db.sync().unwrap();
-        drop(db);
+        // What is written past the store's end is refused, and not lost.
+        let r = db.reader().unwrap();
+        if seed % 2 == 0 {
+            db.close().unwrap();
+        } else {
+            drop(db);
+        }
+        assert!(r.put(b"own-w-late", b"v").is_err(), "seed {seed}");
+        hold(&r, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}, ended: {e}"));
+        drop(r);
         let db = Db::open(&dir, o).unwrap();
         hold(&db, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}, reopened: {e}"));
         drop(db);
@@ -1081,4 +1139,126 @@ fn handles_that_ask_to_write_lose_nothing() {
         share_on_write: true,
         ..small(d)
     });
+}
+
+/// Three handles on three threads meet at each key and each makes one
+/// read-modify-write of it with a token of its own, while a fourth reads
+/// it and counts it: over a key with values below the live table, in a
+/// piece or in a partition, and one or more than a frame keeps in it. Every
+/// value the key ever held is handed over once or stands at the end; the
+/// values from before are handed over together, to one; and a read is of
+/// those whole or of one token.
+#[test]
+fn no_value_is_handed_to_two_read_modify_writes() {
+    const THREADS: usize = 3;
+    const KEYS: usize = 400;
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    for shape in 0..4 {
+        let (flushed, live) = (shape & 1 != 0, if shape & 2 != 0 { 12 } else { 1 });
+        let what = format!("flushed {flushed}, {live} live");
+        let dir = scratch("history-meet");
+        let o = Options {
+            sync: SyncPolicy::Explicit,
+            held_frames: false,
+            shared_writers: true,
+            scan_block_cache: false,
+            direct_ingest: false,
+            upkeep: Upkeep::Inline,
+            seal_bytes: 64 << 20,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, o).unwrap();
+        for i in 0..KEYS {
+            db.put(&key(i), b"base");
+        }
+        db.commit().unwrap();
+        if flushed {
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+        let mut before = vec![b"base".to_vec()];
+        before.extend((0..live).map(|j| format!("appended-{j}").into_bytes()));
+        for i in 0..KEYS {
+            for v in &before[1..] {
+                db.append(&key(i), v);
+            }
+        }
+        db.commit().unwrap();
+        let met = std::sync::Barrier::new(THREADS + 1);
+        let (given, wrong) = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (r, met) = (db.reader().unwrap(), &met);
+                    s.spawn(move || {
+                        let mut given: Vec<Vec<Vec<u8>>> = Vec::new();
+                        for i in 0..KEYS {
+                            let mut got = Vec::new();
+                            met.wait();
+                            let made = r.rmw(
+                                &key(i),
+                                format!("token-{t}").as_bytes(),
+                                vf(&mut |v| got.push(v.to_vec())),
+                            );
+                            assert!(made.unwrap(), "a table with room");
+                            given.push(got);
+                        }
+                        given
+                    })
+                })
+                .collect();
+            let (r, met, before) = (db.reader().unwrap(), &met, &before);
+            let reader = s.spawn(move || {
+                let mut wrong = Vec::new();
+                let whole =
+                    |got: &[Vec<u8>]| got == before || got.len() == 1 && got[0].starts_with(b"tok");
+                for i in 0..KEYS {
+                    met.wait();
+                    for _ in 0..4 {
+                        let mut got = Vec::new();
+                        r.read_all(&key(i), vf(&mut |v| got.push(v.to_vec())))
+                            .unwrap();
+                        if !whole(&got) {
+                            wrong.push(format!("read_all of {i}: {} values", got.len()));
+                        }
+                        got.clear();
+                        r.scan(&key(i), 1, kv(&mut |_, v| got.push(v.to_vec())))
+                            .unwrap();
+                        if !whole(&got) {
+                            wrong.push(format!("scan of {i}: {} values", got.len()));
+                        }
+                        let n = r.count(&key(i)).unwrap() as usize;
+                        if n != 1 && n != before.len() {
+                            wrong.push(format!("count of {i}: {n}"));
+                        }
+                    }
+                }
+                wrong
+            });
+            let given: Vec<_> = writers.into_iter().map(|h| h.join().unwrap()).collect();
+            (given, reader.join().unwrap())
+        });
+        let mut twice = 0;
+        for i in 0..KEYS {
+            let mut all: Vec<Vec<u8>> = given.iter().flat_map(|g| g[i].clone()).collect();
+            db.read_all(&key(i), vf(&mut |v| all.push(v.to_vec())))
+                .unwrap();
+            let mut want = before.clone();
+            want.extend((0..THREADS).map(|t| format!("token-{t}").into_bytes()));
+            all.sort();
+            want.sort();
+            twice += usize::from(all != want);
+            let whole = given.iter().filter(|g| g[i] == before).count();
+            assert!(all != want || whole == 1, "{what}: key {i}, handed apart");
+        }
+        assert_eq!(twice, 0, "{what}: keys with a value given twice or lost");
+        assert!(
+            wrong.is_empty(),
+            "{what}: {} reads of no state the key had, the first {}",
+            wrong.len(),
+            wrong[0]
+        );
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
