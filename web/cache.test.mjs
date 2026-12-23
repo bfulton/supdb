@@ -1169,6 +1169,34 @@ for (const how of ["short", "offline", "refused", "full"]) {
       await rejects((await open(st3)).ensure([[1000, 100]]), "SupdbCacheStale");
     }
   }
+  // And by the bytes: an object republished under its name, of its length or
+  // another. The session that resumed over the old one and read from it is
+  // told once; the next open refuses nothing, fetches the first page again
+  // and every page asked for, and no byte it answers is the old object's.
+  for (const len of [9 * 256 + 7, 12 * 256]) {
+    const [was, now] = [new Obj(0, 9 * 256 + 7, 256), new Obj(1, len, 256)];
+    const open = (st, o, version, log) => {
+      mount(st);
+      const get = o.fetcher(st, log);
+      const fetcher = async (off, n) => ({ ...(await get(off, n)), version });
+      return CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * 256, pageSize: 256 });
+    };
+    const st = new Storage();
+    const c = await open(st, was, "a", []);
+    await c.ensure([[0, 3 * 256]]);
+    c.close();
+    const c2 = await open(st, now, "b", []);
+    assert.equal(unasked(c2, was, "resumed"), 3);
+    await rejects(c2.ensure([[4 * 256, 1]]), "SupdbCacheStale");
+    c2.close();
+    const log = [];
+    const c3 = await open(st, now, "b", log);
+    assert.deepEqual(log, [[0, 256]]);
+    assert.equal(c3.length, len);
+    await c3.ensure([[0, 4 * 256]]);
+    assert.equal(unasked(c3, now, "opened again"), 4);
+    c3.close();
+  }
   // Two servers of the same bytes, each with a tag of its own.
   const s3 = { region: "r", bucket: "b", key: "k", accessKeyId: "i", secretAccessKey: "s", versions: false };
   for (const stored of [httpRangeFetcher("h", {}, { versions: false }), s3RangeFetcher(s3)]) {
