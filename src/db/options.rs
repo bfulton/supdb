@@ -4159,6 +4159,13 @@ impl Options {
 }
 
 impl Options {
+    /// The most bytes a partition's file is to hold (`partition_bytes`).
+    pub(super) fn partition_limit(&self) -> usize {
+        self.partition_bytes
+            .unwrap_or(self.seal_bytes)
+            .max(PARTITION_LEAST)
+    }
+
     /// The store's kept mappings for its pieces' own buffers, where it
     /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store

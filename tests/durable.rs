@@ -17786,8 +17786,8 @@ fn a_write_that_leaves_a_run_whose_sync_failed_leaves_the_store_reading_and_refu
     }
 }
 
-/// The words the refusal below answers in: the open's word for a log file the slot it would fall back to needs and the
-/// directory does not hold.
+/// The words the refusal below answers in: the open's word for a log file
+/// the slot it would fall back to needs and the directory does not hold.
 const OO_LOG: &str = "needs the log file";
 
 /// A partition, then a seal of rewrites into a piece over it whose log

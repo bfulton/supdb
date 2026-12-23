@@ -88,13 +88,25 @@ fn a_store_opened_by_a_relative_path_stays_in_its_directory() {
             std::env::set_current_dir(&there).unwrap();
             fill(&mut db, "ours", 500, OURS);
             if shape == "files" {
+                // And in the middle of a checkpoint, at the slot of the
+                // flush it begins with, by another thread's change.
+                let to = here.clone();
+                db.watch_slot_writes(Some(std::sync::Arc::new(move |_| {
+                    std::env::set_current_dir(&to).unwrap();
+                })));
+                db.put(&key("ours", OURS), b"v");
+                db.commit().unwrap();
                 db.checkpoint(Path::new("copy")).unwrap();
+                db.watch_slot_writes(None);
+                let now = std::env::current_dir().unwrap();
+                assert_eq!(now, here.canonicalize().unwrap(), "premise: it moved");
             }
             db.close().unwrap();
+            let ours = OURS + u32::from(shape == "files");
             let what = format!("{shape}, reopened {reopened}");
             assert_eq!(
-                holds(&here.join("store"), opts.clone(), "ours", OURS),
-                (OURS as usize, OURS as usize),
+                holds(&here.join("store"), opts.clone(), "ours", ours),
+                (ours as usize, ours as usize),
                 "{what}: ours"
             );
             assert_eq!(
@@ -104,8 +116,8 @@ fn a_store_opened_by_a_relative_path_stays_in_its_directory() {
             );
             if shape == "files" {
                 assert_eq!(
-                    holds(&there.join("copy"), opts.clone(), "ours", OURS).1,
-                    OURS as usize,
+                    holds(&there.join("copy"), opts.clone(), "ours", ours).1,
+                    ours as usize,
                     "{what}: the checkpoint"
                 );
             }

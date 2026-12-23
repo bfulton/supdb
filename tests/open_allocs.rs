@@ -173,7 +173,7 @@ fn a_slot_is_read_and_expanded_no_further_than_its_store() {
     let head = &good[0][..9];
     assert_eq!(head, b"SUPDBMAN\x04", "premise: the head this writes");
 
-    let forged = long_fences(1 << 40, 4700);
+    let forged = long_fences(1 << 40, 600);
     assert!(forged.len() < 256 << 10, "premise: {}", forged.len());
     for p in &slots {
         std::fs::write(p, &forged).unwrap();

@@ -117,10 +117,7 @@ impl Db {
     /// The largest file a partition may be, in bytes, a kibibyte at the
     /// least (`Options::partition_bytes`).
     pub(super) fn partition_limit(&self) -> u64 {
-        self.opts
-            .partition_bytes
-            .unwrap_or(self.opts.seal_bytes)
-            .max(PARTITION_LEAST) as u64
+        self.opts.partition_limit() as u64
     }
 
     /// Both `seg-` and `par-` names carry id then covered end-sequence in

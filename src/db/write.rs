@@ -299,8 +299,8 @@ impl Db {
     /// Zero, where it says that none had retired (`told`), needs the
     /// store's first log file once there is a second: the first is named
     /// durably before a second is made, by the creation or by the
-    /// rotation (`Db::rotate_wal_as`), so a later one listed (`listed`) with the first gone says
-    /// a newer slot retired the first.
+    /// rotation (`Db::rotate_wal_as`), so a later one listed (`listed`)
+    /// with the first gone says a newer slot retired the first.
     pub(super) fn log_refusal(
         dir: &Path,
         slot: &str,
@@ -381,9 +381,10 @@ impl Db {
     /// or writes anything, so that a store it cannot read as the slot says
     /// is left as it was found. Every segment the slot names is in the
     /// directory, since a slot names only what is durable and a landing
-    /// removes nothing until the slot that stops naming it is: in the clear by the open's listing
-    /// (`listed`, sorted), under a cipher by each envelope looked for,
-    /// since the listing there is of the names a slot gave the store.
+    /// removes nothing until the slot that stops naming it is: in the clear
+    /// by the open's listing (`listed`, sorted), under a cipher by each
+    /// envelope looked for, since the listing there is of the names a slot
+    /// gave the store.
     pub(super) fn open_refusals(
         dir: &Path,
         slot: &str,

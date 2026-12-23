@@ -703,9 +703,42 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
         commit(&mut w, "c");
         assert!(named(&w) >= if again { covered } else { before });
         assert_eq!(replayed(&path, 0).unwrap(), ["a=v", "b=v", "c=v"]);
+        // A slot that covers less than the log's own syncs do takes nothing
+        // back: the page names the farther of the two.
+        w.sync().unwrap();
+        let synced = w.durable;
+        assert!(synced > 1, "premise");
+        w.name_covered(1).unwrap();
+        assert_eq!((named(&w), w.durable), (synced, synced));
         drop(w);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+}
+
+/// A sync after an open covers what the open replayed, which the log's file
+/// was handed by a process before: the next write's page says so, and a
+/// loss of any of it is then refused and not read as the log's end.
+#[test]
+fn a_sync_after_an_open_covers_what_it_replayed() {
+    let d = std::env::temp_dir().join(format!("supdb-next-wal-replayed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = || Options {
+        sync: SyncPolicy::EveryN(1000),
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    for k in [b"c", b"b", b"a"] {
+        db.put(k, b"v");
+        db.commit().unwrap();
+    }
+    db.crash();
+    let mut db = Db::open(&d, opts()).unwrap();
+    assert!(db.wal.durable < db.wal.seq, "premise: no sync covers them");
+    db.sync().unwrap();
+    assert_eq!(db.wal.durable, db.wal.seq);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A holding log spills once it holds more than its cap, at the commit
