@@ -209,7 +209,7 @@ pub(super) struct Wal {
     /// frame left in a recycled file by its previous life -- written under
     /// another id -- fails its check and replay stops at the true tail.
     pub(super) seed: u32,
-    /// Whether the header says the file before this one was left with
+    /// Whether the header says a file before this one was left with
     /// frames no sync had covered when this one began (`WAL_LOOSE`), or a
     /// run of ordered ingest before its first frame with records none had
     /// (`WAL_LOOSE_RUN`), so a gap at that boundary reads as the log's
@@ -336,7 +336,7 @@ pub(super) const WAL_AHEAD_COMMIT: u64 = 32 << 10;
 /// gap in the sequence at the file's start means. `WAL_CHAINED`: every
 /// frame of the file before it was behind a barrier when this one began,
 /// or there was no file before it, so a gap there is a record lost and the
-/// open refuses. `WAL_LOOSE`: the file before it still held frames no sync
+/// open refuses. `WAL_LOOSE`: a file before it still held frames no sync
 /// had covered when this one began, frames a power loss can take while
 /// keeping this file's, so a gap there is where the log ends. A rotation
 /// writes the kind the policy left it, and the first sync by policy after

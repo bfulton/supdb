@@ -2441,10 +2441,11 @@ impl Db {
         // refused at the open after as another history's.
         let after = links.get(live_wal).copied().flatten();
         // What the log's headers name from here: everything replayed, where
-        // the open made all of it durable (`SyncPolicy::Always`), so that the
-        // first commit names it. Otherwise what a header or the manifest
-        // named already: read back is not synced.
-        let durable = if sync_replays && settled && loose_wals.is_empty() && !replayed_dir_owed {
+        // this open synced all of it, by its policy or for the tail it
+        // cut, so that the first commit names it.
+        // Otherwise what a header or the manifest named already: read back
+        // is not synced.
+        let durable = if settled && loose_wals.is_empty() && !replayed_dir_owed {
             from
         } else {
             named.max(sealed)

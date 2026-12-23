@@ -322,7 +322,7 @@ The first 16 bytes are always `53 55 50 44 42 4f 4e 45 01 00 00 00 ef ac a7 c1`.
 | Byte 7 | Kind | Meaning for a gap in sequence at this file's start |
 |---|---|---|
 | `0x14` | `WAL_CHAINED` (4), paged | Every frame before this file was synced when it began. A gap is a lost record, and the open refuses. |
-| `0x15` | `WAL_LOOSE` (5), paged | The previous file held unsynced frames. A gap ends the log, except in the first file of the chain, which reads kind 5 as kind 4. |
+| `0x15` | `WAL_LOOSE` (5), paged | A file before this one still held unsynced frames when it began. A gap ends the log, except in the first file of the chain, which reads kind 5 as kind 4. |
 | `0x16` | `WAL_LOOSE_RUN` (6), paged | A run closed before this file with records no sync covered. A gap no run fills ends the log, even in the first file. |
 | `0x04`, `0x05`, `0x06` | the same kinds, unpaged | No page headers; frames start at byte 8. Never written for a new file. |
 

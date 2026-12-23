@@ -3773,12 +3773,15 @@ fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touche
 /// has made it durable: damage in a commit synced before a reopen is
 /// refused once one commit stands behind the sync that covered it, as it is
 /// without the reopen. Under `Always` the open itself is that sync; under
-/// `EveryN` the first `sync` is, with nothing written since the open.
+/// `EveryN` the first `sync` is, with nothing written since the open, or the
+/// open where it synced the log to cut a torn tail.
 #[test]
 fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
+    let count = SyncPolicy::EveryN(u32::MAX);
     for (what, reopened, syncs) in [
         ("always", SyncPolicy::Always, false),
-        ("by count", SyncPolicy::EveryN(u32::MAX), true),
+        ("by count", count, true),
+        ("torn tail", count, true),
     ] {
         let d = scratch("named-replayed");
         let opts = |sync| Options {
@@ -3794,7 +3797,21 @@ fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
         }
         db.sync().unwrap();
         db.crash();
+        let log = d.join(&names(&d, "wal-")[0]);
+        if what == "torn tail" {
+            // Half a record, past the last.
+            let mut torn = std::fs::read(&log).unwrap();
+            let end = torn.iter().rposition(|&b| b != 0).unwrap() + 1;
+            torn.truncate(end);
+            torn.extend([0xab; 40]);
+            std::fs::write(&log, &torn).unwrap();
+        }
+        let was = std::fs::read(&log).unwrap().len();
         let mut db = Db::open(&d, opts(reopened)).unwrap();
+        if what == "torn tail" {
+            let is = std::fs::read(&log).unwrap().len();
+            assert!(is < was, "premise: the open cut the tail");
+        }
         if syncs {
             db.sync().unwrap();
         }

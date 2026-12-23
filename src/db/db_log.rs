@@ -293,7 +293,7 @@ impl Db {
     /// sweep's one-percent burst at a million keys, in every rep, since
     /// the shuffled load leaves the live file within a few commits of the
     /// boundary at that rung and at three million. A sync is the
-    /// policy's to issue. The new file's header says the one before it
+    /// policy's to issue. The new file's header says a file before it
     /// was left loose, and the first sync by policy after it syncs that
     /// file and chains the header (`sync_wal`).
     pub(super) fn rotate_wal(&mut self) -> Result<()> {
