@@ -15127,7 +15127,7 @@ fn the_raw_files_come_back_into_the_room_of_forms_given_up() {
         );
         let before = db.zpage_counts();
         db.add_upkeep_wait(3_600_000_000_000);
-        assert_eq!(db.count(&keys[0]).unwrap() > 0, true);
+        assert!(db.count(&keys[0]).unwrap() > 0);
         db.put(&keys[1], b"b");
         db.commit().unwrap();
         common::wait_for(&format!("{what}: the refill's look"), || {
