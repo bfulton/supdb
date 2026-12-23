@@ -562,7 +562,8 @@ impl AlignedWriter {
     }
 
     /// A piece landed on the file: the helper, started the first time the
-    /// file is an `ahead` long, is told how far the file goes.
+    /// file is an `ahead` long, or two `back` for a run that gives its
+    /// blocks up (`set_gives_up`), is told how far the file goes.
     pub(super) fn landed(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
             let from = match self.back {
@@ -680,7 +681,7 @@ impl AlignedWriter {
     /// it. One open where the helper is spawned; its syncs and reads go
     /// through it, and it is closed with the thread.
     ///
-    /// Opened once `ahead` bytes are on the file, so after writes its syncs
+    /// Opened once bytes are on the file (`landed`), so after writes its syncs
     /// cover: the one open inside a process taken late, and sound for it.
     /// The writer's own description, open from the file's making, syncs the
     /// same bytes and is told any writeback error on them, and keeps it
@@ -699,7 +700,11 @@ impl AlignedWriter {
     /// The thread syncs on a description of its own, so the writer's
     /// fdatasync is told of the same writeback error whether or not the
     /// thread has stored its word yet; the word answers it where the
-    /// writer's description was not told.
+    /// writer's description was not told. A sync of the thread's still in
+    /// flight is not waited for: a failed writeback is told to both
+    /// descriptions, and a flush of the device's cache that fails there
+    /// covers no byte this sync's own flush, made after its pages were
+    /// written, did not.
     pub(super) fn synced_all(&mut self) -> std::io::Result<()> {
         if let Some(h) = &self.helper {
             let code = h.shared.error.load(AtomicOrdering::Acquire);
@@ -1183,10 +1188,14 @@ impl HelperShared {
         landed.saturating_sub(self.synced.load(AtomicOrdering::Acquire)) >= self.ahead
     }
 
-    /// Whether it has it a writeback to wait for.
-    fn owes_wait(&self, landed: u64) -> bool {
+    /// The writeback it has it to wait for, a range of `back` bytes, by
+    /// where it starts and its length. `taken` is read here alone: the
+    /// writer's own sync moves it, and a range from a later reading would
+    /// end past `landed`, over bytes nothing has written.
+    fn owes_wait(&self, landed: u64) -> Option<(u64, u64)> {
         let back = self.back.load(AtomicOrdering::Relaxed);
-        back > 0 && landed.saturating_sub(self.taken.load(AtomicOrdering::Acquire)) >= back
+        let taken = self.taken.load(AtomicOrdering::Acquire);
+        (back > 0 && landed.saturating_sub(taken) >= back).then_some((taken, back))
     }
 
     /// Whether it has it a buffer of the section to hash.
@@ -1203,7 +1212,7 @@ impl HelperShared {
     /// often and never once too few. A stop wakes it for the rest
     /// (`WriterHelper::request_stop`).
     pub(super) fn owes(&self, landed: u64) -> bool {
-        self.owes_wait(landed) || self.owes_sync(landed) || self.owes_hash(landed)
+        self.owes_wait(landed).is_some() || self.owes_sync(landed) || self.owes_hash(landed)
     }
 
     pub(super) fn set_section(&self, at: u64) {
@@ -1246,7 +1255,11 @@ impl HelperSeams {
         if self.fail.is_some() || self.fault.as_ref().is_some_and(|f| f.armed()) {
             return self.sync(dup).map(|()| true);
         }
-        dup.written_back(at, len)
+        if let Some(f) = &self.fault {
+            f.before_wait();
+        }
+        let ranges = self.fault.as_ref().is_some_and(|f| f.ranges());
+        dup.written_back(at, len).map(|alone| alone || ranges)
     }
 
     #[cold]
@@ -1408,9 +1421,8 @@ impl WriterHelper {
             }
             // After the sync, which is due by the bytes: a device no faster
             // than the writer has a wait due at every turn.
-            if !stop && s.owes_wait(landed) {
-                let back = s.back.load(AtomicOrdering::Relaxed);
-                let taken = s.taken.load(AtomicOrdering::Acquire);
+            let wait = if stop { None } else { s.owes_wait(landed) };
+            if let Some((taken, back)) = wait {
                 let r = match seams {
                     Some(m) => m.written_back(dup, taken, back),
                     None => dup.written_back(taken, back),
@@ -5029,10 +5041,10 @@ pub struct SegmentOptions {
     /// shape in two sittings. What the thread's sync saves the close, its
     /// presence beside the writer's last pieces and the finish costs
     /// more at those sizes, by a mechanism the stamps did not name.
-    /// A run whose commits are not synced starts the thread at two eighths of
-    /// this all the same, and syncs no sooner: the thread waits for
-    /// writebacks there, and what they give back is the memory of the run's
-    /// table (`RUN_BACK`).
+    /// On Linux a run whose commits are not synced starts the thread at two
+    /// megabytes, or a quarter of this where that is less, and syncs no
+    /// sooner: the thread waits for writebacks there, and what they give
+    /// back is the memory of the run's table (`RUN_BACK`).
     pub sync_ahead: u64,
     /// A test's: every fdatasync the helper thread of a writer made with
     /// these options would issue is skipped and reported as `EIO`, as a
@@ -5138,6 +5150,9 @@ pub struct HelperFault {
     pub(super) hold_row: std::sync::atomic::AtomicBool,
     pub(super) looked: std::sync::atomic::AtomicBool,
     pub(super) handed: std::sync::atomic::AtomicBool,
+    pub(super) hold_wait: std::sync::atomic::AtomicBool,
+    pub(super) waiting: std::sync::atomic::AtomicBool,
+    pub(super) ranges: std::sync::atomic::AtomicBool,
     /// A duplicate of the description the error was reported to, the
     /// helper's.
     pub(super) met: std::sync::Mutex<Option<vault::File>>,
@@ -5173,6 +5188,12 @@ impl HelperFault {
         match *self {}
     }
     pub(super) fn before_row(&self) {
+        match *self {}
+    }
+    pub(super) fn before_wait(&self) {
+        match *self {}
+    }
+    pub(super) fn ranges(&self) -> bool {
         match *self {}
     }
     pub(super) fn row_handed(&self) {
@@ -5244,10 +5265,40 @@ impl HelperFault {
         Ok(())
     }
 
-    /// Waits for `flag`, which a thread that runs sets.
-    fn wait(flag: &std::sync::atomic::AtomicBool) {
+    /// The helper waits, once it knows a writeback is owed and before it
+    /// asks for it, while `on`.
+    pub fn hold_wait(&self, on: bool) {
+        self.hold_wait.store(on, AtomicOrdering::Release);
+    }
+
+    /// Whether the helper is waiting there.
+    pub fn at_wait(&self) -> bool {
+        self.waiting.load(AtomicOrdering::Acquire)
+    }
+
+    pub(super) fn before_wait(&self) {
+        if self.hold_wait.load(AtomicOrdering::Acquire) {
+            self.waiting.store(true, AtomicOrdering::Release);
+            Self::wait(&self.hold_wait, false);
+            self.waiting.store(false, AtomicOrdering::Release);
+        }
+    }
+
+    /// The helper's waits for a range are answered as the range's alone
+    /// while `on`, on a filesystem or a system too that answers them by the
+    /// file's sync (`vault::File::written_back`).
+    pub fn answer_ranges(&self, on: bool) {
+        self.ranges.store(on, AtomicOrdering::Release);
+    }
+
+    pub(super) fn ranges(&self) -> bool {
+        self.ranges.load(AtomicOrdering::Acquire)
+    }
+
+    /// Waits for `flag` to be `on`, which a thread that runs makes it.
+    fn wait(flag: &std::sync::atomic::AtomicBool, on: bool) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !flag.load(AtomicOrdering::Acquire) {
+        while flag.load(AtomicOrdering::Acquire) != on {
             assert!(std::time::Instant::now() < until, "a seam nobody met");
             std::hint::spin_loop();
         }
@@ -5256,7 +5307,7 @@ impl HelperFault {
     /// The writer, its helper started and the row not handed over yet.
     pub(super) fn before_row(&self) {
         if self.hold_row.load(AtomicOrdering::Acquire) {
-            Self::wait(&self.looked);
+            Self::wait(&self.looked, true);
         }
     }
 
@@ -5270,7 +5321,7 @@ impl HelperFault {
         if self.hold_row.load(AtomicOrdering::Acquire) {
             self.looked.store(true, AtomicOrdering::Release);
             if found {
-                Self::wait(&self.handed);
+                Self::wait(&self.handed, true);
             }
         }
     }
