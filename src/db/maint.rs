@@ -1218,6 +1218,7 @@ impl Maint {
             sync_helper: None,
             slot_sync_due: None,
             slot_unsynced: false,
+            slot_covers: covered_seq,
             retiring_wals,
             needs_log,
             retiring_tmps: Vec::new(),
@@ -1809,7 +1810,7 @@ impl Maint {
             // what is covered whichever the open takes is what stood
             // before this landing.
             self.note_covered(covered_before);
-            self.retire_covered();
+            self.retire_covered(covered_before);
             SealCounts::add(
                 &self.shared.seal_counts.publish_ns,
                 tp.elapsed().as_nanos() as u64,
@@ -2031,7 +2032,7 @@ impl Maint {
             }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
-            self.retire_covered();
+            self.retire_covered(self.slot_covers);
         }
         SealCounts::add(
             &self.shared.seal_counts.seal_ns,
@@ -2040,9 +2041,13 @@ impl Maint {
         Ok(())
     }
 
-    /// The WAL files and temp names a durable manifest covers, retired:
-    /// one WAL kept as the spare where the writer recycles one.
-    pub(super) fn retire_covered(&mut self) {
+    /// The WAL files and temp names a durable manifest covers, `covered`
+    /// being the sequence it covers up to, retired: one WAL kept as the
+    /// spare where the writer recycles one. A file the open found whose
+    /// records end past it waits for the landing that covers them: an open
+    /// that replayed into several tables (`Db::seal_replayed`) seals them
+    /// one after another.
+    pub(super) fn retire_covered(&mut self, covered: u64) {
         let _io = self.r.unlend();
         for RetiringWal {
             path: old,
@@ -2050,12 +2055,14 @@ impl Maint {
             found,
         } in std::mem::take(&mut self.retiring_wals)
         {
-            debug_assert!(
-                end <= self.covered_seq,
-                "a log file retires ahead of the seal that covers it: {} ends at {end}, the live set covers {}",
-                old.display(),
-                self.covered_seq
-            );
+            if end > covered {
+                self.retiring_wals.push(RetiringWal {
+                    path: old,
+                    end,
+                    found,
+                });
+                continue;
+            }
             self.shared.note_retired(&old);
             // A file the open found before the live one is no spare
             // (`RetiringWal::found`).
@@ -3575,7 +3582,7 @@ impl Maint {
             self.slot.landed(slot);
             self.slot_unsynced = false;
             self.slot_synced(slot, self.manifest_seq);
-            self.retire_covered();
+            self.retire_covered(self.slot_covers);
         }
         Ok(())
     }
@@ -3623,6 +3630,7 @@ impl Maint {
                 |n| n.checked_sub(1),
             );
         }
+        self.slot_covers = covered;
         let needs_log = self.slot_needs_log(&[], covered);
         let f = manifest_write_slot_unsynced(
             &self.dir,
@@ -3870,7 +3878,7 @@ impl Maint {
             // Every name durable now, on the device: what waited for
             // it retires.
             self.pending.clear();
-            self.retire_covered();
+            self.retire_covered(self.slot_covers);
         }
         Ok(())
     }

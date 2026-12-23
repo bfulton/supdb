@@ -12,8 +12,8 @@
 //!   whichever handle, and no newer than the last one that began before the
 //!   read ended. A snapshot stays where it was taken, and is taken as a
 //!   read is made. Nothing taken back by a rollback is seen outside
-//!   `Isolation::Dirty`, which reads each key somewhere between the last
-//!   commit and the batch being staged.
+//!   `Isolation::Dirty`, whose answer is of one moment between the last
+//!   commit and the batch being staged, as far as the batch had come.
 //! - A handle under `Isolation::Dirty` on the writer's own thread
 //!   (`a_dirty_handle_reads_the_batch_being_staged`): its scans are the
 //!   model's, staged writes and all.
@@ -407,13 +407,24 @@ fn read_until_done(
                 .then(|| a.got.pop_if(|x| x.0 == VERSION).map(|x| x.1));
             if iso == Isolation::Dirty {
                 let mut at = a.got.iter().peekable();
+                let mut have = Vec::new();
                 for k in a.span.clone() {
                     for g in 0..h.groups {
-                        let have = at.next_if(|x| x.0 == History::key(k, g)).map(|x| x.1);
-                        if !h.some_holds(&(from..=to), g, have) {
-                            return Err(format!("{what}: key {k} of group {g} reads {have:?}"));
+                        let v = at.next_if(|x| x.0 == History::key(k, g)).map(|x| x.1);
+                        if !h.some_holds(&(from..=to), g, v) {
+                            return Err(format!("{what}: key {k} of group {g} reads {v:?}"));
                         }
+                        have.push((g, v));
                     }
+                }
+                // And all of one moment: a version, some of its writes
+                // made and the rest still the version's before it.
+                let of_one = |n: u64| {
+                    let may = n.saturating_sub(1).max(from)..=n;
+                    have.iter().all(|&(g, v)| h.some_holds(&may, g, v))
+                };
+                if !(from..=to).any(of_one) {
+                    return Err(format!("{what}: of no one moment, {have:?}"));
                 }
                 if let Some(x) = at.next() {
                     return Err(format!(
