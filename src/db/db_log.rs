@@ -390,7 +390,13 @@ impl Db {
         };
         let mut new_wal = self.next_wal(self.wal_id + 1, kind)?;
         new_wal.seq = self.wal.seq;
-        new_wal.run_end = if after_run { self.wal.seq } else { 0 };
+        // A run the old file was still to name is the new one's to: the
+        // first sync chains the live file alone.
+        new_wal.run_end = if after_run {
+            self.wal.seq
+        } else {
+            self.wal.run_end
+        };
         // What the old file was handed is the first sync's to make durable,
         // which syncs the old file before this one (`sync_wal`).
         new_wal.handed = self.wal.handed;

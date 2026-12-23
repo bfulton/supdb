@@ -365,7 +365,7 @@ Page header:
 | 4 | 8 | u64 | `durable` | Every commit with a sequence below this was on the device when the header was written, in the log or in a segment a slot on the device names. |
 | 12 | 4 | u32 | `check` | `crc32c(magic ‖ durable as u64 ‖ id as u64 ‖ page_index as u64) ^ wal_seed(id)`, where `page_index` = the header's page number (0 for the header at offset 8). |
 
-Page 0's header is written once more where the file began behind a run that closed unsynced (`WAL_LOOSE_RUN`). The first sync that covers the run writes the chained kind and, in the same sector, a page header whose `durable` is the file's first sequence.
+Page 0's header is written once more where the file began behind a run that closed unsynced (`WAL_LOOSE_RUN`), or behind such a file no sync had covered (`WAL_LOOSE`). The first sync that covers the run writes the chained kind and, in the same sector, a page header whose `durable` is at least the sequence the run ends at.
 
 The header of the last page is written again in place, alone or with the write that begins in its page, to name more.
 

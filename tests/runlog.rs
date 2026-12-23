@@ -2505,8 +2505,9 @@ fn a_closed_run_whose_synced_note_is_damaged_is_refused() {
 /// page says one covered it, written behind the first that returned, and
 /// where the run closed before its sync the header of the log file behind it
 /// says so. Its note damaged, the open refuses it and leaves the directory
-/// as it found it: with the run standing open, closed after the sync, and
-/// closed before the sync that covered it.
+/// as it found it: with the run standing open, closed after the sync,
+/// closed before the sync that covered it, and so with the log rotated
+/// between the two, past frames behind the run.
 #[test]
 fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -2514,13 +2515,15 @@ fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
         Open,
         Closed,
         Loose,
+        Rotated,
     }
-    for shape in [Shape::Open, Shape::Closed, Shape::Loose] {
+    for shape in [Shape::Open, Shape::Closed, Shape::Loose, Shape::Rotated] {
+        let loose = matches!(shape, Shape::Loose | Shape::Rotated);
         let d = scratch(&format!("noteless-one-{shape:?}"));
         let mut db = Db::create(&d, torn(buffered())).unwrap();
         db.hold_seal_durable(true);
         ordered_batch(&mut db, 0);
-        if shape != Shape::Loose {
+        if !loose {
             db.sync().unwrap();
         }
         if shape != Shape::Open {
@@ -2531,8 +2534,15 @@ fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
                     .any(|x| x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
             });
         }
-        if shape == Shape::Loose {
+        if loose {
             assert_eq!(db.runs_unsynced(), (None, 1), "premise: closed unsynced");
+            if shape == Shape::Rotated {
+                let log = db.wal_durable().0;
+                db.put(b"a", &vec![7u8; 1 << 20]);
+                db.commit().unwrap();
+                assert_ne!(db.wal_durable().0, log, "premise: the log rotated");
+                assert_eq!(db.runs_unsynced(), (None, 1), "premise: unsynced yet");
+            }
             db.sync().unwrap();
         }
         db.crash();
@@ -2544,7 +2554,7 @@ fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
             Err(e) => e.to_string(),
         };
         let words = match shape {
-            Shape::Loose => "a durable commit is missing",
+            Shape::Loose | Shape::Rotated => "a durable commit is missing",
             _ => "has no note to read",
         };
         assert!(e.contains(words), "{shape:?}: {e}");

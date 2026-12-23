@@ -235,9 +235,9 @@ pub(super) struct Wal {
     /// Whether the header is `WAL_LOOSE_RUN`, so a second run closing
     /// loose before the file's first frame rewrites nothing.
     pub(super) after_run: bool,
-    /// Where such a run this process closed ends, the file's first
-    /// sequence: what `chain` names in the file's first page. Zero for a
-    /// file behind none.
+    /// Where such a run this process closed ends, before this file or
+    /// before one rotated since with no sync between: what `chain` names in
+    /// the file's first page. Zero for a file behind none.
     pub(super) run_end: u64,
     /// Whether a sync of this file this process issued returned, which
     /// `synced` does not say of a file an open took on: what a place in it
