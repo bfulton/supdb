@@ -219,12 +219,9 @@ impl Reader {
     /// Will this scan walk enough contiguous bytes for readahead to pay?
     ///
     /// The span is the limit times what a key costs on disk, taken from the
-    /// segments themselves rather than assumed: `index_bytes / keys` over the
-    /// live set. That is the whole section per key -- records, directory and
-    /// hash -- where a scan walks only the records, so it reads high by about
-    /// a quarter on the shape measured. It does not need to be tight. The
-    /// crossing it is compared against is flat for a factor of three either
-    /// side, and a quarter is well inside that.
+    /// segments themselves rather than assumed (`Db::mean_key_bytes_of`). It
+    /// does not need to be tight: the crossing it is compared against is flat
+    /// for a factor of three either side.
     pub(super) fn scan_wants_readahead(&self, limit: usize) -> bool {
         let mean = self.state().mean_key_bytes;
         if mean == 0 {
@@ -3037,7 +3034,10 @@ impl Reader {
         while seen < limit {
             let want = (limit - seen).min(page);
             let (mut ended, mut first, mut kept) = (false, true, 0usize);
-            let n = self.scan_body(&next, want, want, |k, v| {
+            // The advice is judged by the walk so far and this page: the
+            // page alone never reaches the span readahead is asked from,
+            // and the limit says nothing of a range that ends sooner.
+            let n = self.scan_body(&next, want, seen.saturating_add(want), |k, v| {
                 if ended {
                     return;
                 }

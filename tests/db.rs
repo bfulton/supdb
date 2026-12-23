@@ -6286,6 +6286,93 @@ fn an_advising_store_advises_the_ordered_companions_too() {
     assert_eq!(advised, 0, "{advised} of {total} advised under Normal");
 }
 
+/// A scan with an end asks for readahead by what it has walked: a long range
+/// or prefix gives the random advice up on its way, asked with a limit or
+/// without one, and one that ends after a key keeps it however high its
+/// limit.
+#[test]
+fn a_long_range_gives_up_the_random_advice_and_a_short_one_keeps_it() {
+    let mut db = Db::create(
+        &scratch("range-advice"),
+        Options {
+            seal_bytes: 256 << 10,
+            partition_bytes: Some(512 << 10),
+            scan_readahead_bytes: 256 << 10,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    for k in 0u32..12_000 {
+        db.append(format!("key-{k:06}").as_bytes(), &[b'z'; 60]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for (what, long, limit) in [
+        ("a range", true, usize::MAX),
+        ("a range with a limit", true, 11_000),
+        ("a prefix", false, usize::MAX),
+    ] {
+        db.read_all(b"key-000001", vf(&mut |_| {})).unwrap();
+        assert!(db.advice_random(), "a point read advises random");
+        let n = if long {
+            db.scan_range(b"key-000000", b"key-999999", limit, kv(&mut |_, _| {}))
+        } else {
+            db.scan_prefix(b"key-", limit, kv(&mut |_, _| {}))
+        }
+        .unwrap();
+        assert_eq!(n, limit.min(12_000), "{what}");
+        assert!(!db.advice_random(), "{what} asked for no readahead");
+        db.read_all(b"key-000001", vf(&mut |_| {})).unwrap();
+        let n = db
+            .scan_prefix(b"key-000001", usize::MAX, kv(&mut |_, _| {}))
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(
+            db.advice_random(),
+            "a prefix of one key asked for readahead"
+        );
+    }
+}
+
+/// The span a scan's readahead is asked from counts the values a segment
+/// keeps in blocks: a thousand keys of four kilobytes, sixteen times the
+/// span, give the random advice up, and eight keys, an eighth of it, keep
+/// it; in the store that wrote them and in one opened over them.
+#[test]
+fn a_scan_over_values_in_blocks_counts_them_toward_readahead() {
+    let d = scratch("block-advice");
+    let opts = || Options {
+        seal_bytes: 4 << 20,
+        scan_readahead_bytes: 256 << 10,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    for k in 0u32..5_000 {
+        db.append(format!("key-{k:06}").as_bytes(), &[b'b'; 4096]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for opened in [false, true] {
+        assert_eq!(db.levels().1, 0, "partitions alone");
+        for (limit, random) in [(1000, false), (8, true)] {
+            db.read_all(b"key-000001", vf(&mut |_| {})).unwrap();
+            assert!(db.advice_random(), "a point read advises random");
+            db.scan(b"", limit, kv(&mut |_, _| {})).unwrap();
+            assert_eq!(
+                db.advice_random(),
+                random,
+                "opened {opened}: a scan of {limit} keys of 4 KiB"
+            );
+        }
+        if !opened {
+            drop(db);
+            db = Db::open(&d, opts()).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_short_scan_keeps_the_random_advice_and_a_long_one_gives_it_up() {
     // `Adaptive` put the segments on the kernel's default for every scan,

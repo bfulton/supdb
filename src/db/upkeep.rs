@@ -734,11 +734,11 @@ mod pace_runs_tests {
         );
     }
 }
-/// The steps a pass on the upkeep thread reads and settles in where it
-/// yields (`Options::upkeep_yields`): entries of the live log a step, and
-/// writes of the frozen tables' carried tails a step. A step is what a
-/// writer waits for, read at about a tenth of a microsecond an entry and
-/// settled at half to one and a half a write: a few milliseconds here.
+/// The entries of the live log a pass on the upkeep thread reads and
+/// settles in a step where it yields (`Options::upkeep_yields`). A step is
+/// what a writer waits for, read at about a tenth of a microsecond an entry
+/// and settled at half to one and a half a write: a few milliseconds here.
+/// The first step also settles whatever frozen tables left unsettled.
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
 
 impl Lend {

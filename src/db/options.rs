@@ -1164,10 +1164,11 @@ pub struct Options {
     /// Under `ReadAdvice::Adaptive`, the bytes a scan must expect to walk
     /// before the kernel's readahead is asked for it, 256 KiB by default. The
     /// span is the scan's limit times the mean bytes a key takes in the live
-    /// segments; a scan below it reads under `MADV_RANDOM`, where a short
-    /// scan's seeks pay for no readahead they never read, and one at or above
-    /// it under the kernel's default, where the readahead is what the scan goes
-    /// on to use. It is not the device's readahead window.
+    /// segments, and for a scan with an end (`Reader::scan_range`,
+    /// `Reader::scan_prefix`) the keys it has walked times that; a scan below
+    /// it reads under `MADV_RANDOM`, where a short scan's seeks pay for no
+    /// readahead they never read, and one at or above it under the kernel's
+    /// default, where the readahead is what the scan goes on to use. It is not the device's readahead window.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it
