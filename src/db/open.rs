@@ -1619,14 +1619,14 @@ impl Db {
         // left to refuse. What the open decided on is read again from the
         // copies: the kernel may have let a page go since, and the copy then
         // holds what the device does, which a failed writeback made another.
-        if !kept.is_empty() {
-            Db::copy_held(dir, &kept)?;
+        if !kept.is_empty() && Db::copy_held(dir, &kept)? {
             if read(&manifest_read_all(dir)?.0) != slots_read
                 || !Db::pending_whole(dir, &opts, &pending, &mut Vec::new())?
             {
                 return Err(crate::Error::from(err(
                     "refused: what the manifest's slots name read otherwise once the files the \
-                     kernel keeps in memory were read from the device; nothing was removed",
+                     kernel keeps in memory were copied; the copies stand in their places, \
+                     and nothing was removed",
                 )));
             }
             walked = walk(acts)?;

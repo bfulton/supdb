@@ -3344,12 +3344,13 @@ fn every_slot_and_run_a_failed_sync_lost_is_not_taken_by_the_next_open() {
 /// And of what an open or a seal leaves for the next open: the range a run
 /// was noted by, whose sync failed in the open that took the run, and a
 /// segment a slot names pending (`Options::manifest_pending`), whose fsync
-/// failed behind that slot.
+/// failed behind that slot. One cut short is passed over with its slot, and
+/// where its pages are held it is no file for the open to copy.
 #[test]
 fn an_open_after_a_failed_sync_makes_the_range_and_the_pending_segment_again() {
     let key = |i: usize| format!("k{i:06}").into_bytes();
     for kept in [false, true] {
-        for what in ["range", "pending"] {
+        for what in ["range", "pending", "short"] {
             let tag = &format!("{what}-{kept}");
             let d = scratch(&format!("lost-{tag}"));
             let runs = what == "range";
@@ -3382,17 +3383,44 @@ fn an_open_after_a_failed_sync_makes_the_range_and_the_pending_segment_again() {
                     Db::open(&d, opts.clone()).is_err(),
                     "{tag}: the range's sync"
                 );
+                assert!(names(&d).iter().any(|n| n.starts_with("cov-")), "{tag}");
+                // Another's, which no search for the range's run reads.
+                std::fs::create_dir(d.join("direct-x.tmp")).unwrap();
             } else {
                 let _ = db.flush().and_then(|()| db.settle());
                 db.crash();
             }
             assert_eq!(s.faults(), 1, "{tag}: premise");
+            let segs = |n: &String| n.starts_with("seg-") || n.starts_with("pcs-");
+            if what == "short" {
+                let cut: Vec<String> = names(&d).into_iter().filter(segs).collect();
+                assert_eq!(cut.len(), 1, "{tag}: premise: {cut:?}");
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(d.join(&cut[0]));
+                let f = f.unwrap();
+                f.set_len(f.metadata().unwrap().len() / 2).unwrap();
+            }
             if kept {
                 s.keep_pages();
             }
+            let steps = s.trail().len();
             let holds = |db: &Db| (0..400).all(|i| read_vec(db, &key(i)) == [[7; 100]]);
             let mut db = Db::open(&d, opts.clone()).expect(tag);
             assert!(holds(&db), "{tag}: after the failure");
+            let moved = |n: &str| {
+                let to = format!("/{n}");
+                let trail = s.trail();
+                let mut opened = trail[steps..].iter().take_while(|l| !l.contains("unlink"));
+                opened.any(|l| l.contains("rename") && l.contains(&to))
+            };
+            assert_eq!(moved("manifest"), kept, "{tag}: premise: a file copied");
+            if what == "short" {
+                assert!(
+                    !moved("seg-") && !moved("pcs-"),
+                    "{tag}: a cut segment copied"
+                );
+            }
             db.sync().unwrap();
             s.cut_now();
             gone(db, &opts);

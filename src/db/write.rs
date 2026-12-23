@@ -655,23 +655,30 @@ impl Db {
     /// the files they are held to, each durable but an
     /// ordered index, which need not be where it is first written either:
     /// torn, it is composed again from its segment (`Seg::open_ord`).
+    ///
+    /// Whether a copy was made, which may read otherwise than the open read:
+    /// off Linux each is written again where it lies, and none is.
     #[cold]
     #[inline(never)]
-    pub(super) fn copy_held(dir: &Path, names: &[String]) -> Result<()> {
+    pub(super) fn copy_held(dir: &Path, names: &[String]) -> Result<bool> {
+        let mut copied = false;
         let (slots, others): (Vec<&String>, Vec<&String>) = names
             .iter()
             .partition(|n| MANIFEST_SLOTS.contains(&n.as_str()));
         for name in slots.into_iter().chain(others) {
             let p = dir.join(name);
             vault::copy_held(&p, !name.ends_with(".oidx"))
-                .and_then(|written| match written {
-                    // Which no step after this syncs, written where it lies.
-                    true if Db::cov_range(name).is_some() => vault::open(&p)?.sync_data(),
-                    _ => Ok(()),
+                .and_then(|written| {
+                    copied |= !written;
+                    match written {
+                        // Which no step after this syncs, written where it lies.
+                        true if Db::cov_range(name).is_some() => vault::open(&p)?.sync_data(),
+                        _ => Ok(()),
+                    }
                 })
                 .map_err(|e| not_taken(name, &e))?;
         }
-        Ok(())
+        Ok(copied)
     }
 
     /// Whether every segment in `names` reads back whole: its superblock

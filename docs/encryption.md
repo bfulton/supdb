@@ -222,6 +222,10 @@ directory made without the key does, each held by the test named
   `a_log_file_from_another_history_behind_its_own_is_refused`); one from
   before the slot's place is not read
   (`a_retired_log_put_back_from_another_history_is_not_read`);
+- the empty file `dir-lost`, which is in the clear with no tag and says a
+  sync of the directory failed, put there: the next `open` makes the names of
+  the logs and runs anew and syncs the directory, and answers as it would
+  have;
 - with a mark you hold (below), another store under the same key put in
   this one's place, and the store taken back to a copy from before the
   mark, or its log cut at a record's end past it: the `open` is refused,
