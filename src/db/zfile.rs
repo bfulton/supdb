@@ -10981,6 +10981,10 @@ pub(super) const SAMPLE_GROUPS: usize = 32;
 /// from it. Three: the second fill grows by the slack the first's bytes
 /// leave and the third fits what the second compressed to.
 pub(super) const SAMPLE_CHAIN: usize = 3;
+/// The records no page holds a chain passes before its rank is given up:
+/// each is a fill's work, and a run this long at every rank is a partition
+/// with little for a page to hold.
+pub(super) const SAMPLE_PAST: usize = 64;
 
 /// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
 /// the partition is declined (`Options::zpages_min_bytes`).
@@ -11096,6 +11100,8 @@ fn sample_of<I: Images>(
     let wall0 = std::time::Instant::now();
     let mut last_nopage: Option<NoPage> = None;
     let mut key_bytes = 0u64;
+    // The records no page holds passed on the way to a counted page.
+    let mut pageless = 0u64;
     for i in 0..SAMPLE_GROUPS {
         let mut rank = i * nkeys / SAMPLE_GROUPS;
         if rank >= nkeys {
@@ -11103,15 +11109,19 @@ fn sample_of<I: Images>(
         }
         // The chain from this rank, each fill after the one before (the
         // one-group shape takes the count before as its hint) and only the
-        // last counted and timed (`SAMPLE_CHAIN`); a chain cut short by the
-        // partition's end or a record no page holds counts nothing for
-        // this rank.
-        for step in 1..=SAMPLE_CHAIN {
+        // last counted and timed (`SAMPLE_CHAIN`). A record no page holds
+        // is passed as the build passes one, up to `SAMPLE_PAST` a chain;
+        // a chain cut short there or by the partition's end counts nothing
+        // for this rank.
+        let (mut step, mut past, mut passed) = (1, 0usize, 0usize);
+        while step <= SAMPLE_CHAIN {
             let c0 = super::thread_cpu_ns();
             match fill_page(images, rank, bind, &mut scratch, &mut page) {
                 Fill::Page(g) => {
-                    if step < SAMPLE_CHAIN {
+                    step += 1;
+                    if step <= SAMPLE_CHAIN {
                         rank += g.count;
+                        past = 0;
                         continue;
                     }
                     let c1 = super::thread_cpu_ns();
@@ -11135,14 +11145,23 @@ fn sample_of<I: Images>(
                     s.groups += 1;
                     s.zgroups += view.groups() as u64;
                     s.records += g.count as u64;
+                    pageless += past as u64;
                     key_bytes += record_key(images.image(rank), 0).map_or(0, |k| k.len() as u64);
                 }
                 Fill::NoPage(np) => {
-                    s.fill_ns = s
-                        .fill_ns
-                        .saturating_add(super::thread_cpu_ns().saturating_sub(c0));
+                    // Beside the counted page alone, as its fill is.
+                    if step == SAMPLE_CHAIN {
+                        s.fill_ns = s
+                            .fill_ns
+                            .saturating_add(super::thread_cpu_ns().saturating_sub(c0));
+                    }
                     last_nopage = Some(np);
-                    break;
+                    passed += 1;
+                    past += 1;
+                    rank += 1;
+                    if passed > SAMPLE_PAST {
+                        break;
+                    }
                 }
                 Fill::End => break,
                 Fill::Mismatch => {
@@ -11158,7 +11177,8 @@ fn sample_of<I: Images>(
         s.declined = Some(last_nopage.map_or(Decline::Small(recs_len), Decline::NoPage));
         return Ok(s);
     }
-    let mean_count = s.records as f64 / s.groups as f64;
+    // The records the walk goes by a page.
+    let mean_count = (s.records + pageless) as f64 / s.groups as f64;
     s.pages_est = (nkeys as f64 / mean_count).ceil().max(1.0) as u64;
     let mean_key = key_bytes / s.groups;
     s.resident_est = s
@@ -12103,6 +12123,45 @@ mod tests {
             s.w_z,
             b.file_bytes
         );
+        // A record of random bytes over a page every five, which the build
+        // passes with an entry and no page and which ends the page before
+        // it: the sample passes it too, and its pages are the build's still.
+        let mut rng = Rng(0x5A5);
+        let mut recs = suite(5_000, 0x5A6);
+        for r in recs.iter_mut().step_by(5) {
+            r.1 = vec![rng.bytes(8 << 10)];
+        }
+        let mixed = Fixture::new("sample-pageless", recs, 1 << 16);
+        let Outcome::Built(b) = mixed.build() else {
+            panic!("the fixture with records no page holds builds")
+        };
+        let s = sample(&mixed.blob, ID, END, 0, FillShape::default()).unwrap();
+        assert_eq!(
+            (s.declined, s.groups),
+            (None, SAMPLE_GROUPS as u64),
+            "{s:?}"
+        );
+        let pages = s.pages_est as f64 / b.fill.pages as f64;
+        assert!(
+            (pages - 1.0).abs() < 0.1,
+            "{} pages estimated, {} built: {s:?}",
+            s.pages_est,
+            b.fill.pages
+        );
+        // Nothing but such records: declined, as the build declines it.
+        let recs = (0..200)
+            .map(|i| {
+                let v = rng.bytes(8 << 10);
+                (format!("{i:016}").into_bytes(), vec![v], false)
+            })
+            .collect();
+        let none = Fixture::new("sample-no-page", recs, 1 << 16);
+        assert!(matches!(
+            none.build(),
+            Outcome::Declined(Decline::NoPage(_))
+        ));
+        let s = sample(&none.blob, ID, END, 0, FillShape::default()).unwrap();
+        assert!(matches!(s.declined, Some(Decline::NoPage(_))), "{s:?}");
         // The builder's own declines, made first: the floor.
         let d = sample(&fx.blob, ID, END, usize::MAX, FillShape::default()).unwrap();
         assert!(matches!(d.declined, Some(Decline::Small(_))), "{d:?}");
