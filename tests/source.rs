@@ -6469,11 +6469,16 @@ esac
         said.contains("a read past an end was not stopped"),
         "{said}"
     );
+    // The library's own case joins no module, and a module's needs a test.
     std::fs::write(at.join("src/bytes.rs"), "// cfg!(miri)\n").expect("written");
+    let (code, said) = run("");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.ends_with("miri: ok (3 tests)\n"), "{said}");
+    std::fs::write(at.join("src/block.rs"), "// cfg!(miri)\n").expect("written");
     let (code, said) = run("");
     assert_eq!(code, Some(1), "{said}");
     assert!(
-        said.contains("src/bytes.rs has a case for Miri and no test"),
+        said.contains("src/block.rs has a case for Miri and no test"),
         "{said}"
     );
     std::fs::remove_dir_all(&at).expect("removed");

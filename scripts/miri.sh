@@ -76,7 +76,9 @@ cd "$root" || exit 1
 export CARGO_TARGET_DIR="$work/tree"
 tests
 : >"$logs/run"
-for f in $(grep -rl 'cfg!(miri)' src | grep -v '^src/db/tests/' | LC_ALL=C sort); do
+# Not src/bytes.rs, whose case is the library's own: a flag Miri's open does
+# not take (`store_open`). Its tests map files.
+for f in $(grep -rl 'cfg!(miri)' src | grep -v -e '^src/db/tests/' -e '^src/bytes\.rs$' | LC_ALL=C sort); do
   module=$(echo "${f#src/}" | sed 's/\.rs$//; s,/,::,g')
   grep "^$module::" "$logs/list" >>"$logs/run" || fail "$f has a case for Miri and no test"
 done

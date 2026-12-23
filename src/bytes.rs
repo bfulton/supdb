@@ -755,10 +755,9 @@ pub(crate) fn store_open(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let file = match how
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
+        // Miri opens nothing with O_NONBLOCK.
+        let unwaiting = if cfg!(miri) { 0 } else { libc::O_NONBLOCK };
+        let file = match how.custom_flags(libc::O_NOFOLLOW | unwaiting).open(path) {
             Ok(f) => f,
             Err(e) => {
                 return Err(match e.raw_os_error() {
