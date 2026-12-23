@@ -1182,21 +1182,22 @@ const FORM_BYTES_MAX: usize = 1 << 30;
 // unpacked beside at least a byte of its record, stay under 4 GiB.
 const _: () = assert!(FORM_BYTES_MAX as u64 * 2 + FORM_RUN_MAX as u64 <= u32::MAX as u64);
 
-/// Of the block cache's budget, the one part in this many a block past the
-/// wide bound may take: its copy with the lists the copy is merged through,
-/// and the copy as patches grow it (`Reader::copy_part`).
+/// Of the block cache's budget, the one part in this many the copy of a
+/// block past the wide bound may stay at, built and as patches grow it
+/// (`Reader::copy_part`).
 pub(super) const COPY_PART: usize = 8;
 
-/// What a wide block's copy takes an entry it merges while it is built
-/// (`BuildCtx::materialize`): the pieces' keys as they are read and as they
-/// are merged, each source's list of keys and the two they are folded into,
-/// and the room its buffers are made with (`BuildCtx::copy_block`).
-pub(super) const COPY_ENTRY_PEAK: usize = 2 * size_of::<(&[u8], usize, usize, u32)>()
-    + size_of::<(u64, u64)>()
-    + 3 * size_of::<Over<'_>>()
+/// The most a wide block's copy takes an entry it merges while it is built
+/// (`BuildCtx::materialize`), given back when it is, but for values longer
+/// than the room for them: the overlay's entry and its piece's key, and the
+/// copy's key, place and values, the values twice where a packed copy is
+/// unpacked (`CopyBuild`, whose buffers `BuildCtx::copy_block` sizes). The
+/// lists the overlay is merged from come to less, and are gone by then.
+pub(super) const COPY_ENTRY_PEAK: usize = size_of::<Over<'_>>()
+    + size_of::<(&[u8], usize, usize, u32)>()
     + 16
-    + 128
-    + size_of::<[u32; 4]>();
+    + size_of::<[u32; 4]>()
+    + 2 * 128;
 
 /// The most keys of a wide block a scan's walk assembles at once: a scan
 /// of more goes on from the last of them, as past any window cut short

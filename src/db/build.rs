@@ -1066,10 +1066,10 @@ impl<'s> BuildCtx<'s> {
     /// The rent a walk that merged `merged` keys pays toward the copy of
     /// the wide block it walked (`Reader::wide_copy_pays`): the keys, and
     /// nothing where they would pay for a copy that is not one the cache
-    /// can hold. What its build takes is known by its entries before the
-    /// first of its lists is made (`COPY_ENTRY_PEAK`), and past a block's
-    /// part of the budget the block is walked a window at a time for as
-    /// long as it stands so. Asked where the walk's window is made: a scan
+    /// can make. What its build takes is known by its entries before the
+    /// first of its lists is made (`COPY_ENTRY_PEAK`), and past the room for
+    /// it (`Reader::build_part`) the block is walked a window at a time for
+    /// as long as it stands so. Asked where the walk's window is made: a scan
     /// of any other block carries nothing of it (`cost`, the `scan` probe).
     fn rent_of(&self, src: Sources, table: &BlockTable, b: usize, merged: u64) -> u64 {
         let lo = b * CACHE_BLOCK;
@@ -1079,7 +1079,7 @@ impl<'s> BuildCtx<'s> {
             Some(Cached::Wide(w)) => w.rent_keys.saturating_add(merged) >= entries as u64,
             _ => false,
         };
-        if paid && entries.saturating_mul(COPY_ENTRY_PEAK) > self.rd.copy_part() {
+        if paid && entries.saturating_mul(COPY_ENTRY_PEAK) > self.rd.build_part() {
             return 0;
         }
         merged

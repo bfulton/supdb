@@ -1240,12 +1240,16 @@ pub struct Options {
     /// room for fewer than four blocks merges them all. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
     /// the cgroup's bound or of the machine's memory, none where neither can
-    /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least
-    /// recently touched of a few sampled blocks until it is under, and a shed
-    /// block is built again from the partition, the pieces and the memtables
-    /// when a scan next wants it. A budget below what the scans touch sheds
-    /// blocks the next pass builds again, so the bound is the caller's to set
-    /// from the memory it has.
+    /// be read, which the cache keeps to once it first passes it. A block
+    /// that collected far more keys than its records is copied where the copy
+    /// stays within an eighth of the budget and its build, whose memory is
+    /// given back, takes no more than is free of the budget nor than half of
+    /// it, or stays within the eighth itself; otherwise each scan merges it.
+    /// Past its budget a build sheds the least recently touched of a few
+    /// sampled blocks until it is under, and a shed block is built again from
+    /// the partition, the pieces and the memtables when a scan next wants it.
+    /// A budget below what the scans touch sheds blocks the next pass builds
+    /// again, so the bound is the caller's to set from the memory it has.
     pub scan_cache_bytes: usize,
     /// Whether a store with no `scan_cache_bytes` budgets its block cache
     /// from the memory available: `scan_cache_auto_bytes`, by default an

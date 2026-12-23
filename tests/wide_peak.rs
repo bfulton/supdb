@@ -160,6 +160,74 @@ fn a_tail_past_the_budget_is_walked_and_never_copied_whole() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A tail whose copy stays well inside a block's part of the budget is
+/// copied where the cache has the room its build takes: what the blocks it
+/// holds leave, half the budget at the most, and in a cache that has filled
+/// a copy's own part. Walked otherwise, a window at a time.
+#[test]
+fn a_copys_build_takes_what_the_budget_has_free() {
+    // Whether the cache holds most of its budget already and the tail lies
+    // in a piece, the tail's keys, and whether it is copied.
+    for (full, sealed, tail, copied) in [
+        (false, false, 4000, true),
+        (false, true, 4000, true),
+        (true, false, 4000, false),
+        (false, false, 8000, false),
+        (true, false, 600, true),
+    ] {
+        let what = format!("full {full}, sealed {sealed}, {tail} keys");
+        let (d, mut db) = store("wide-room", BUDGET);
+        if full {
+            // The partition's blocks copied, over long updates to the keys of
+            // every one but the last, which the tail falls in.
+            for k in 0..128 {
+                db.put(format!("a-{k:08}").as_bytes(), &[7; 32_000]);
+            }
+            db.commit().unwrap();
+            for _ in 0..3 {
+                db.scan(b"a-", 200, kv(&mut |_, _| {})).unwrap();
+            }
+        }
+        put_tail(&mut db, (0, tail), 8);
+        if sealed {
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        // The snapshot of the unsealed keys, which a scan takes once, first.
+        scan(&db, 0, 10, 8);
+        let before = db.block_cache_bytes();
+        assert!(
+            full == (before > BUDGET - 392 * 600) && full == (before > BUDGET / 8),
+            "{what}: the premise: {before} held"
+        );
+        let (held, _) = peak(|| {
+            for i in 0..100 {
+                assert_eq!(scan(&db, i * 3, 200, 8), 200);
+            }
+        });
+        let (_, recopies, _) = db.build_kinds();
+        assert_eq!(
+            (recopies, db.block_cache_wide()),
+            (u64::from(copied), usize::from(!copied)),
+            "{what}"
+        );
+        let part = BUDGET / 8;
+        if copied {
+            let copy = db.block_cache_bytes() - before;
+            assert!(copy < part, "{what}: the copy stays at {copy}");
+            assert!((held > part) == (tail == 4000), "{what}: built in {held}");
+            // What the build is priced at an entry, the block's records
+            // among them (`COPY_ENTRY_PEAK`).
+            let priced = 392 * (tail as usize + 200);
+            assert!(held <= priced, "{what}: built in {held} of {priced}");
+        } else {
+            assert!(held < part, "{what}: walked, and held {held}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Values longer than a copy is priced by make no copy past a block's part
 /// of the budget either: the build stops at it, and the block is walked.
 #[test]

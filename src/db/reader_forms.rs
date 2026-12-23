@@ -5477,21 +5477,36 @@ impl Reader {
     /// fifty, bought at a third of the copy's price; paired against it the
     /// scrambled E read 0.95-1.07x over four sittings with the unscrambled E,
     /// which walks nothing wide, leaning as far. A walk that would pay for a
-    /// copy the cache cannot hold pays nothing (`BuildCtx::rent_of`).
+    /// copy the cache has no room to make pays nothing (`BuildCtx::rent_of`).
     pub(super) fn wide_copy_pays(&self, w: &WideBlock, entries: usize) -> bool {
         w.walks >= 2 && w.rent_keys >= entries as u64
     }
 
-    /// The most bytes one block past the wide bound takes of the block
-    /// cache, its copy's build included: a part of the budget (`COPY_PART`),
-    /// a caller's handle's of its share, and no bound where there is no
-    /// budget.
+    /// The most bytes the copy of one block past the wide bound stays at in
+    /// the block cache: a part of the budget (`COPY_PART`), a caller's
+    /// handle's of its share, and no bound where there is no budget.
     #[cold]
     #[inline(never)]
     pub(super) fn copy_part(&self) -> usize {
         match self.cache_budget() {
             0 => usize::MAX,
             budget => budget / COPY_PART,
+        }
+    }
+
+    /// The most bytes the build of such a copy may take, which are given
+    /// back in the call that takes them: what this handle's blocks leave of
+    /// the budget, half of it at the most, and a copy's own part where they
+    /// leave less, as in a cache that has filled.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn build_part(&self) -> usize {
+        match self.cache_budget() {
+            0 => usize::MAX,
+            budget => budget
+                .saturating_sub(self.fs().cache_bytes.get())
+                .min(budget / 2)
+                .max(budget / COPY_PART),
         }
     }
 
