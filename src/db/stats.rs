@@ -625,7 +625,9 @@ pub struct Stats {
     /// Merges that failed for want of room, on the device, in a quota or in
     /// memory, over the store's life. Nothing is lost by one: the store
     /// makes it again after a while, and tells a `settle` or a `flush` that
-    /// waited for it and no other call.
+    /// waited for it and no other call. A program that calls neither learns
+    /// of a full device from this count, or from the next seal or sync the
+    /// device refuses, and not from a commit.
     pub merges_put_off: u64,
     /// The system's code for the last of them (`ENOSPC`, `EDQUOT`,
     /// `ENOMEM`), and `None` once a merge has landed since.
