@@ -207,3 +207,52 @@ fn a_window_beside_a_commit_waits_for_nothing_where_nothing_faulted() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The rests in SUSPECT double from the shortest to the longest, a read
+/// that ended one begins them again, and so does another phase; the
+/// group's refaults over a rest are no interval's.
+#[test]
+fn the_rests_in_suspect_double_until_a_read() {
+    let (d, mut db) = counted("rests", false);
+    db.with_maint(|m| {
+        let sec = std::time::Duration::from_secs;
+        // The controller's, which publishing inline leaves inert.
+        m.z_auto = true;
+        m.suspect_rest = sec(4);
+        let forever = m.fall_asleep().unwrap();
+        assert_eq!(forever, IDLE_FOREVER, "in FITS");
+        assert_eq!(m.suspect_rest, sec(0));
+        m.awake(true);
+        for i in 0..100 {
+            let input = zselect::Input {
+                now: std::time::Duration::from_secs(i),
+                model: Some(zselect::Model {
+                    phi_raw: 0.0,
+                    phi_z: None,
+                    phi_z_scan: None,
+                    refault_rate: 1000.0,
+                    budget: 1 << 50,
+                }),
+                ..Default::default()
+            };
+            m.zsel.step(&input);
+        }
+        assert_eq!(m.zsel.phase(), zselect::Phase::Suspect, "premise");
+        for want in [1, 2, 4, 8, 16, 32, 64, 64] {
+            m.z_census_refaults = Some(7);
+            assert_eq!(m.fall_asleep().unwrap(), sec(want));
+            assert_eq!(m.z_census_refaults, None);
+            m.awake(true);
+        }
+        m.fall_asleep().unwrap();
+        // A read's part (`Reader::wake_idle_work`).
+        m.shared.idle_asleep.0.store(false, AtomicOrdering::SeqCst);
+        m.awake(true);
+        assert_eq!(m.fall_asleep().unwrap(), sec(1), "after a read");
+        m.awake(true);
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

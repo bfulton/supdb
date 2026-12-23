@@ -636,6 +636,17 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 /// through the read that finds it asleep, and not once a read.
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The longest the segment work sleeps in SUSPECT: how late a store at
+/// rest may learn that it is no longer short.
+pub(super) const SUSPECT_REST_MAX: std::time::Duration = std::time::Duration::from_secs(64);
+
+/// The sleep in SUSPECT after one of `last` that no read ended: twice as
+/// long, so that what the selector waits a time for comes late by no more
+/// than about the time it waited.
+pub(super) fn suspect_rest_after(last: std::time::Duration) -> std::time::Duration {
+    (last * 2).clamp(SHORT_LOOK_PERIOD, SUSPECT_REST_MAX)
+}
+
 /// Who `Shared::slot_watching` tells of a slot's fdatasync
 /// (`Maint::slot_synced`): a test (`Db::watch_slot_writes`), and a store
 /// kept in one file.
@@ -1453,6 +1464,9 @@ pub(super) struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
+    /// The length of the last sleep in SUSPECT, nothing where a read or
+    /// another phase has ended the run of them (`suspect_rest_after`).
+    pub(super) suspect_rest: std::time::Duration,
     /// The last quiet sweep left something a read in flight holds, and
     /// the park it asked for is a look again at the floor, no sleep
     /// (`fall_asleep`).

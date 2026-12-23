@@ -7829,6 +7829,46 @@ fn blocked_store(name: &str) -> (PathBuf, Db, Model, std::sync::Arc<supdb::ZInje
     blocked_store_at(name, 1 << 20)
 }
 
+/// A store at rest sleeps beside a neighbour that refaults: the selector
+/// leaves FITS on the group's rate, and the segment work looks again at a
+/// clock whose rests double, where it polled for as long as the neighbour
+/// went on. A read wakes it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_at_rest_sleeps_beside_a_neighbour_that_refaults() {
+    let d = scratch("rest-neighbour");
+    let inject = std::sync::Arc::new(supdb::ZInject::default());
+    inject.set_budget(1 << 50);
+    inject.set_refault_rate(1000.0);
+    let mut db = Db::create(
+        &d,
+        Options {
+            zpages: ZPages::Auto,
+            zpages_inject: Some(inject),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    let rests = |least: u64| {
+        common::wait_for("rests at the clock", || {
+            h.idle_counts().clock_sleeps >= least
+        })
+    };
+    rests(3);
+    assert_eq!(db.zpage_counts().phase, 1, "SUSPECT, on the group's rate");
+    let c = h.idle_counts();
+    // Asleep now, for four seconds: a read ends it.
+    assert_eq!(h.count(b"k").unwrap(), 1);
+    assert_eq!(h.idle_counts().read_wakes, c.read_wakes + 1);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `blocked_store` under a budget of the caller's choosing, bytes.
 #[cfg(target_os = "linux")]
 fn blocked_store_at(

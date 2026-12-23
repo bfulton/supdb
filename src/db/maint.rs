@@ -505,7 +505,8 @@ impl Maint {
     /// Whether nothing is in flight and nothing is owed: no seal, merge,
     /// build, warm, sample or rewarm, no landing or look the loop would
     /// make again at its next turn whatever happened meanwhile, and the
-    /// controller (`ZPages::Auto`) at the raw gate, settled. Each word read
+    /// controller (`ZPages::Auto`) at the raw gate, settled, or watching a
+    /// store it suspects (`suspect_rest`). Each word read
     /// here is one whose change wakes the thread, or one the loop itself
     /// writes. Anything this does not know of keeps the loop polling.
     /// A stopped seal queue (`Shared::seal_wedged`, `seals_stopped`) is
@@ -577,8 +578,17 @@ impl Maint {
             return false;
         }
         if self.z_auto {
-            if self.shared.zgate.load() != zselect::GATE_RAW
-                || self.zsel.phase() != zselect::Phase::Fits
+            // In SUSPECT it looks at its clock (`clock_due`), and a read
+            // wakes it: a neighbour that refaults keeps the selector there
+            // for as long as it goes on, with nothing for this store to do.
+            let suspect = self.zsel.phase() == zselect::Phase::Suspect;
+            let gate = if suspect {
+                zselect::GATE_CENSUS
+            } else {
+                zselect::GATE_RAW
+            };
+            if self.shared.zgate.load() != gate
+                || !(suspect || self.zsel.phase() == zselect::Phase::Fits)
                 || self.z_past_fill
                 || self.z_ask_pending
                 || self.z_conv_waits
@@ -602,7 +612,8 @@ impl Maint {
     }
 
     /// Asleep with no deadline, or with only the clock's own work's
-    /// (`clock_due`): the flag raised and, under the controller, the raw
+    /// (`clock_due`) or the next look at a store the selector suspects
+    /// (`suspect_rest`): the flag raised and, under the controller, the raw
     /// gate marked (`ZGate::sleep`), so that the first read under the
     /// census wakes the thread; a job, a landing's thread, a read that
     /// asks for the store's shaping, a test's seam, the close and a crash
@@ -614,7 +625,16 @@ impl Maint {
         if self.plan_unlooked() {
             return None;
         }
-        let clock = self.clock_due();
+        let mut clock = self.clock_due();
+        if self.z_auto && self.zsel.phase() == zselect::Phase::Suspect {
+            self.suspect_rest = suspect_rest_after(self.suspect_rest);
+            clock = Some(clock.map_or(self.suspect_rest, |c| c.min(self.suspect_rest)));
+            // Read afresh at the next step: what the group refaulted while
+            // the store rested is no interval's (`z_refault_delta`).
+            self.z_census_refaults = None;
+        } else {
+            self.suspect_rest = std::time::Duration::ZERO;
+        }
         raise_asleep(&self.shared.idle_asleep.0);
         if self.z_auto {
             self.shared.zgate.sleep();
@@ -665,6 +685,7 @@ impl Maint {
         }
         if !mine {
             self.quiet_looks = 0;
+            self.suspect_rest = std::time::Duration::ZERO;
         }
     }
 
@@ -1255,6 +1276,7 @@ impl Maint {
             replan_owed: false,
             short_last: None,
             quiet_looks: 0,
+            suspect_rest: std::time::Duration::ZERO,
             floor_look: false,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
