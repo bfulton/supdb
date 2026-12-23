@@ -65,9 +65,11 @@ jobs:
 
   fuzz:
     needs: sets
+    # Six sets at once, a share of the runners: the rest of main.yml's run and
+    # a request's check want theirs beside them (main.yml's head).
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 6
       matrix:
         set: ${{ fromJSON(needs.sets.outputs.sets) }}
     runs-on: ubuntu-24.04

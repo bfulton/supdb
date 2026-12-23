@@ -32,16 +32,14 @@ use common::{kv, scratch, seg_names, vf};
 /// there (`vault::File::ride`, `One::sync`). A test about the files a store
 /// of files keeps in its directory names that store (`common::files`).
 ///
-/// The memory is stated, room for every table a test freezes: sized by a
-/// machine with little of it, the writer waited for room in the frozen list
-/// behind landings the test itself held, and never came back.
+/// The memory is stated, as in `common::options`.
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
         // A put here is a write to the log (`common::options`).
         direct_puts: false,
-        memory_budget: Some(8 << 30),
-        ..Options::default()
+        memory_budget: Some(common::ROOM),
+        ..common::defaults()
     }
 }
 
@@ -57,6 +55,42 @@ fn the_stores_here_are_kept_in_one_file_under_the_switch() {
         db.stats().one.is_some(),
         common::one_file_switch(),
         "a store built on base() keeps a data file only under the switch"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The switch's count: a store built on `base()` opens with its segments on
+/// their checks exactly where the switch says, so that the `firstread`
+/// group's green over this binary is read after a count that its stores
+/// were checked as they are read. The group asks for this test by name
+/// (`scripts/check.sh firstread`).
+#[test]
+fn the_stores_here_are_checked_as_they_are_read_under_the_switch() {
+    let d = scratch("dur-base-first-read");
+    // The segment work run by the writer's calls alone, so that none is
+    // returned to the plain mapping before the count.
+    let o = Options {
+        publish_in_background: false,
+        ..base()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.append(b"key", b"value");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let mut db = Db::open(&d, o).unwrap();
+    let on = common::first_read_switch();
+    assert_eq!(
+        db.segments_checked_as_read() > 0,
+        on,
+        "a store built on base() opens on its checks only under the switch"
+    );
+    db.settle().unwrap();
+    assert_eq!(
+        (db.segments_checked_as_read(), db.key_check_counts()[0] > 0),
+        (0, on),
+        "and is returned to the plain mapping"
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -4222,13 +4256,21 @@ fn a_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
 /// The same through the store: under `EveryN(2)` the second commit is the
 /// policy's sync of the run, and the helper's fdatasync of the first
 /// batch's pieces failed before it. The commit answers the failure, and
-/// every commit and sync after it answers it in the kept words.
+/// every commit and sync after it answers it in the kept words. So where
+/// the run closed by its size at the first commit, its file synced through
+/// another open, which nothing was told to.
 #[test]
 fn a_due_commit_is_not_acknowledged_over_a_failed_helper_sync() {
+    a_due_commit_over_a_failed_helper_sync(Options::default().seal_bytes, true);
+    a_due_commit_over_a_failed_helper_sync(64 << 10, false);
+}
+
+fn a_due_commit_over_a_failed_helper_sync(seal_bytes: usize, open: bool) {
     let d = scratch("dur-helper-commit");
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let opts = Options {
         sync: SyncPolicy::EveryN(2),
+        seal_bytes,
         segment: SegmentOptions {
             write_piece: 4096,
             sync_ahead: 16384,
@@ -4238,6 +4280,8 @@ fn a_due_commit_is_not_acknowledged_over_a_failed_helper_sync() {
         ..base()
     };
     let mut db = Db::create(&d, opts).unwrap();
+    // The seal's thread kept from its finish, which hears the helper too.
+    db.hold_seal_landing(true);
     // Ascending into an empty store: a direct run.
     for k in 0..3000u32 {
         db.append(&hkey(k), &hval(k));
@@ -4245,18 +4289,22 @@ fn a_due_commit_is_not_acknowledged_over_a_failed_helper_sync() {
     db.commit().unwrap(); // the policy's first of two: no sync
     wait_count(&failed, 1, "the run's helper never took its turn at a sync");
     let synced = db.run_synced_bytes();
+    assert_eq!(synced.is_some(), open, "premise: the run open, or closed");
     db.append(&hkey(3000), &hval(3000));
     assert!(
         db.commit().is_err(),
         "the policy's sync, after the run's records failed theirs, is not answered Ok"
     );
-    assert_eq!(
-        db.run_synced_bytes(),
-        synced,
-        "nothing counts as synced over the helper's failure"
-    );
+    if open {
+        assert_eq!(
+            db.run_synced_bytes(),
+            synced,
+            "nothing counts as synced over the helper's failure"
+        );
+    }
     kept(db.commit(), "a commit of nothing after");
     kept(db.sync(), "a sync after");
+    db.hold_seal_landing(false);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -6831,7 +6879,8 @@ fn a_sync_over_a_run_whose_helper_sync_failed_answers_it_and_keeps_it() {
         ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
     };
     let mut db = Db::create(&d, opts).unwrap();
-    sr_commits(&mut db, 0, 3000, 1000);
+    // One commit, since one after the failure would answer it.
+    sr_commits(&mut db, 0, 3000, 3000);
     wait_count(&failed, 1, "the run's helper never took its turn at a sync");
     assert!(db.run_synced_bytes().is_some(), "the run is open");
     assert!(
@@ -6864,7 +6913,8 @@ fn a_settle_after_a_run_helpers_failed_sync_answers_it_and_keeps_it() {
         ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
     };
     let mut db = Db::create(&d, opts).unwrap();
-    sr_commits(&mut db, 0, 3000, 1000);
+    // One commit, since one after the failure would answer it.
+    sr_commits(&mut db, 0, 3000, 3000);
     // The count follows the helper's store of the error.
     wait_count(&failed, 1, "the run's helper never took its turn at a sync");
     assert!(db.run_synced_bytes().is_some(), "premise: the run is open");
@@ -6908,7 +6958,16 @@ fn a_run_gives_up_no_block_a_sync_has_not_covered() {
         ("explicit", SyncPolicy::Explicit),
     ] {
         let d = scratch(&format!("dur-run-page-{tag}"));
-        let mut db = Db::create(&d, sr_opts(policy, base())).unwrap();
+        // No helper, so that no writeback is waited for and only the
+        // `sync` below covers the run.
+        let opts = Options {
+            segment: SegmentOptions {
+                sync_ahead: 0,
+                ..Default::default()
+            },
+            ..sr_opts(policy, base())
+        };
+        let mut db = Db::create(&d, opts).unwrap();
         let commit = |db: &mut Db, b: u32| {
             for i in b * N..(b + 1) * N {
                 db.append(&key(i), &val(i));
@@ -6938,6 +6997,51 @@ fn a_run_gives_up_no_block_a_sync_has_not_covered() {
             assert_eq!(read_vec(&r, &key(i)), [val(i)], "{tag}: from the file, {i}");
         }
         drop((r, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A block comes back once the device has taken its bytes, which the run's
+/// helper waits for a megabyte at a time under a policy that leaves commits
+/// unsynced, and long before it syncs: with no sync of the run made, all
+/// but its last blocks are given up and read from the file.
+#[test]
+fn a_run_gives_its_blocks_up_behind_their_writeback() {
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
+    for (tag, policy) in [
+        ("every", SyncPolicy::EveryN(u32::MAX)),
+        ("explicit", SyncPolicy::Explicit),
+    ] {
+        let d = scratch(&format!("dur-run-back-{tag}"));
+        let mut db = Db::create(&d, sr_opts(policy, base())).unwrap();
+        let mut n = 0;
+        let mut commit = |db: &mut Db, keys: u32| {
+            for i in n..n + keys {
+                db.append(&key(i), &val(i));
+            }
+            n += keys;
+            db.commit().unwrap();
+            n
+        };
+        (0..30).for_each(|_| _ = commit(&mut db, 1000));
+        let (written, _) = db.run_written_and_held().unwrap();
+        assert!(written > 6 << 20, "{tag}: premise: {written} bytes");
+        // Each commit gives up what the helper has waited for so far.
+        let mut last = 0;
+        wait_for("the blocks given up", || {
+            last = commit(&mut db, 1);
+            db.stream_recycled() >= 5
+        });
+        assert_eq!(
+            db.run_device_synced(),
+            Some((0, 0)),
+            "{tag}: the run was synced"
+        );
+        for i in 0..last {
+            assert_eq!(read_vec(&db, &key(i)), [val(i)], "{tag}: key {i}");
+        }
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
@@ -6974,13 +7078,18 @@ fn a_run_gives_up_no_block_behind_its_helpers_failed_sync() {
     wait_for("the helper's sync of the run", || {
         db.run_device_synced().unwrap().0 > 2 << 20
     });
-    commit(&mut db, 10);
+    // Held before its failure is stored, so that this commit is answered
+    // `Ok` and gives up the last of what was taken before.
+    fault.hold_store(true);
+    fault.arm(true);
+    let last = commit(&mut db, 15_000);
     let gone = db.stream_recycled();
     assert!(gone >= 1, "a block the helper synced kept");
-    fault.arm(true);
-    commit(&mut db, 15_000);
+    fault.hold_store(false);
     wait_count_fault(&fault, "the helper's failed sync");
-    let last = commit(&mut db, 10);
+    // The next commit answers the failure, and gives up nothing.
+    db.append(&key(last), &val(last));
+    kept(db.commit(), "the commit after the helper's failed sync");
     assert_eq!(db.stream_recycled(), gone, "a block behind a failed sync");
     lose_page(&d.join("direct-00000000.tmp"), 5 << 20);
     for i in 0..last {
@@ -14056,7 +14165,7 @@ fn a_fallback_past_a_merges_landing_opens_a_store_in_one_file_with_every_key() {
         "onefile",
         Options {
             one_file: true,
-            ..Options::default()
+            ..common::defaults()
         },
     );
 }
@@ -19177,7 +19286,7 @@ fn a_value_that_holds_a_forged_batch_in_a_torn_commit_does_not_refuse_the_store(
     let d = scratch("dur-forged-torn");
     let opts = Options {
         direct_ingest: false,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::create(&made(&d), opts.clone()).unwrap();
     for k in ["a", "b", "c"] {
@@ -19220,7 +19329,7 @@ fn a_last_lifes_value_that_holds_a_forged_batch_does_not_refuse_a_store_closed_c
         direct_ingest: false,
         seal_bytes: 64 << 10,
         seal_max_pct: 0,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut value = Vec::new();
     for id in 0..48 {
@@ -19284,7 +19393,7 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
         let opts = Options {
             direct_ingest: false,
             sync,
-            ..Options::default()
+            ..common::defaults()
         };
         let mut db = Db::create(&made(&d), opts.clone()).unwrap();
         for k in ["a", "b", "c"] {
@@ -21808,6 +21917,123 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
     }
 }
 
+/// Puts that overwrite where the value lay add nothing to the table, and
+/// their log is bounded all the same (`Options::put_in_place`): the table
+/// is sealed once a few files of the log have closed behind it.
+#[test]
+fn a_table_overwritten_in_place_is_sealed_by_its_log() {
+    let d = scratch("dur-in-place-log");
+    let o = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        wal_hold_bytes: 0,
+        seal_bytes: 64 << 10,
+        ..logged()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    let mut most = 0;
+    for i in 0..4_000u32 {
+        let v = [i as u8; 1_000];
+        db.put(format!("k{:02}", i % 20).as_bytes(), &v);
+        db.commit().unwrap();
+        // The seals handed so far landed, whose files of the log go.
+        if i % 50 == 49 {
+            db.settle().unwrap();
+            most = most.max(wal_names(&d).len());
+        }
+    }
+    assert!(db.puts_in_place() > 2_000, "premise: overwritten in place");
+    let rotated = db.seal_waits().wal_rotations;
+    assert!(rotated > 40, "premise: {rotated} files of the log closed");
+    assert!(most <= 6, "{most} files of the log at once");
+    db.put(b"k01", b"dropped");
+    db.rollback().unwrap();
+    assert_eq!(
+        read_vec(&db, b"k01"),
+        vec![vec![(3_981u32) as u8; 1_000]],
+        "the last committed value"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A segment's last key damaged on its file after the open is still the
+/// greatest the store counts from (`Db::recount_max_key`), at the open and
+/// where a seal published it, and past a promotion, which opens the file
+/// again: past a dropped batch, a put of a key the
+/// store holds replaces its values. Counted from the file, the store took a
+/// lower key as its greatest and laid the put in an ordered run, as an
+/// append.
+#[test]
+fn a_put_past_a_dropped_batch_and_a_damaged_last_key_replaces() {
+    for how in ["reopened", "published", "promoted"] {
+        let d = scratch("dur-recount-damaged");
+        let opts = Options {
+            sync: SyncPolicy::Always,
+            direct_puts: true,
+            ..common::files(base())
+        };
+        let key = |i: u32| format!("key-{i:05}").into_bytes();
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        // Above a partition a drain promotes a piece by its name alone.
+        let from = if how == "promoted" { 1_000 } else { 0 };
+        if from > 0 {
+            for i in 0..from {
+                db.append(&key(i), format!("again-{i:05}").as_bytes());
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        for i in from..3_000 {
+            db.append(&key(i), format!("again-{i:05}").as_bytes());
+        }
+        db.commit().unwrap();
+        if how == "promoted" {
+            db.seal().unwrap();
+            db.settle().unwrap();
+        } else {
+            db.flush().unwrap();
+        }
+        if how == "reopened" {
+            drop(db);
+            db = Db::open(&d, opts).unwrap();
+        }
+        let mut segs = common::seg_names(&d);
+        if how == "promoted" {
+            segs.retain(|n| !n.starts_with("par-"));
+        }
+        assert_eq!(segs.len(), 1, "premise: one segment: {segs:?}");
+        let bytes = std::fs::read(d.join(&segs[0])).unwrap();
+        let mut hit = 0;
+        for at in 0..bytes.len() - 9 {
+            if bytes[at..at + 9] == *key(2_999) {
+                use std::os::unix::fs::FileExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(d.join(&segs[0]))
+                    .unwrap()
+                    .write_at(b"aaa", at as u64)
+                    .unwrap();
+                hit += 1;
+            }
+        }
+        assert!(hit > 0, "premise: the last key damaged");
+        if how == "promoted" {
+            db.flush().unwrap();
+            assert_eq!(db.promotions().0, 1, "premise: promoted");
+        }
+        db.put(&key(9_999), b"dropped");
+        db.rollback().unwrap();
+        db.put(&key(2_500), b"new");
+        db.commit().unwrap();
+        assert_eq!(read_vec(&db, &key(2_500)), vec![b"new".to_vec()], "{how}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A batch dropped in a store opened over a run of ordered ingest between
 /// frames of the log, whose numbers the log does not hold: the open's
 /// table, which holds both sides of the run, is sealed at the open, and the
@@ -23183,7 +23409,7 @@ fn a_kept_slot_failure_with_no_frames(merge: bool) {
         // held landing would otherwise park the flush behind.
         partition_on_flush: false,
         flush_schedules: true,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert!(

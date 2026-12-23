@@ -53,6 +53,9 @@ fn life(name: &str, room: Option<(u64, u64, u64)>, sizes: (usize, usize)) -> Lif
             inject.set_room(limit, others, kernel);
             inject
         }),
+        // The seam is the platform's reading, which a memory stated takes no
+        // part of.
+        memory_budget: opts.memory_budget.filter(|_| room.is_none()),
         ..opts
     };
     let maps_before = Db::job_buffers_mapped();
@@ -194,7 +197,7 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     let d = common::scratch("jobsmapped-crash");
     let opts = || Options {
         zpages: supdb::ZPages::Off,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::create(&d, opts()).unwrap();
     for k in 0..60_000u32 {

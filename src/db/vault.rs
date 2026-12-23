@@ -368,17 +368,17 @@ pub struct StoreCipher {
     expect: Option<Arc<CipherMark>>,
     beside: bool,
     drops_keep: bool,
-    room: Option<Arc<RoomFn>>,
-    /// The room of a store whose memory its caller stated
-    /// (`Options::stated_room`), which the cache is sized by in the
-    /// platform's place (`within`).
-    stated: Option<u64>,
+    room: Option<StoreRoom>,
 }
 
 /// A room handed to a store in place of the platform's
 /// (`StoreCipher::cache_room`): what its plaintext may hold, given what it
 /// holds.
 type RoomFn = dyn Fn(u64) -> Option<u64> + Send + Sync;
+
+/// A store's own room, after the least its cache is given of it whatever is
+/// coming and whatever it lately held past its budget.
+type StoreRoom = (u64, Arc<RoomFn>);
 
 impl StoreCipher {
     /// A store's cipher from what wraps its key under the caller's -- a
@@ -406,16 +406,7 @@ impl StoreCipher {
             beside: false,
             drops_keep: false,
             room: None,
-            stated: None,
         }
-    }
-
-    /// The cipher of a store whose stated memory leaves it this room
-    /// (`Options::stated_room`), or whose memory is not stated.
-    #[cfg(feature = "cipher")]
-    pub(crate) fn within(mut self, stated: Option<u64>) -> StoreCipher {
-        self.stated = stated;
-        self
     }
 
     /// The plaintext of its files the store may hold in memory, in bytes:
@@ -428,9 +419,9 @@ impl StoreCipher {
     /// group's limit or the machine's) less what the process itself
     /// holds, less a margin, read again as the store runs, shared between
     /// the stores of the process that follow it, and sixty-four mebibytes
-    /// at least; or, where the store's memory is stated
-    /// (`Options::memory_budget`), that less a margin, whatever the
-    /// process holds. Plaintext the store holds is memory the kernel cannot
+    /// at least; or, where the caller states the memory
+    /// (`Options::memory_budget`), what that leaves beside the store's
+    /// tables and its block cache's share. Plaintext the store holds is memory the kernel cannot
     /// take back, where a store in the clear's page cache gives way to
     /// whatever the process allocates, so the store gives way itself: its
     /// cache shrinks as the process grows and grows as it shrinks. A size
@@ -468,7 +459,23 @@ impl StoreCipher {
         mut self,
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
-        self.room = Some(Arc::new(room));
+        self.room = Some((0, Arc::new(room)));
+        self
+    }
+
+    /// The cipher of a store whose caller states its memory
+    /// (`Options::memory_budget`), `room` the least of it the cache is given
+    /// and what the statement leaves a cache that holds so many bytes as
+    /// the store stands: the cache's room where neither a size nor a room
+    /// is set, and the platform is not read for it.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn within(
+        mut self,
+        room: Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)>,
+    ) -> StoreCipher {
+        if let (Some((least, room)), None, None) = (room, self.cache, &self.room) {
+            self.room = Some((least, Arc::new(move |held| Some(room(held)))));
+        }
         self
     }
 
@@ -550,7 +557,6 @@ impl Clone for StoreCipher {
             beside: self.beside,
             drops_keep: self.drops_keep,
             room: self.room.clone(),
-            stated: self.stated,
         }
     }
 }
@@ -1891,30 +1897,19 @@ impl Coming {
     }
 }
 
-/// The room a store's cache follows where its cipher names no size (`Of`),
+/// The room a store's cache follows where its cipher names no size: the
+/// platform's, or in its place the one a caller's statement leaves
+/// (`StoreCipher::within`) or a test handed it (`StoreCipher::cache_room`),
 /// less what the store's writers have said is coming (`Coming`).
 #[cfg(feature = "cipher")]
-struct PlatformRoom(Of, Arc<Coming>);
-
-/// What a store's room is read from.
-#[cfg(feature = "cipher")]
-enum Of {
-    /// The platform.
-    Platform,
-    /// The memory its caller stated (`Options::stated_room`): this
-    /// store's alone, and nothing the process holds is charged to it.
-    Stated(u64),
-    /// What a test handed it (`StoreCipher::cache_room`).
-    Test(Arc<RoomFn>),
-}
+struct PlatformRoom(Option<StoreRoom>, Arc<Coming>);
 
 #[cfg(feature = "cipher")]
 impl super::pager::Room for PlatformRoom {
     fn read(&self, held: u64) -> Option<u64> {
         let room = match &self.0 {
-            Of::Test(room) => room(held)?,
-            Of::Stated(room) => *room,
-            Of::Platform => PlatformRoom::platform(held)?,
+            Some((_, room)) => room(held)?,
+            None => PlatformRoom::platform(held)?,
         };
         // Less what this store's own writers have said is coming: each
         // store's off its own share.
@@ -1922,22 +1917,21 @@ impl super::pager::Room for PlatformRoom {
     }
     fn floor(&self) -> u64 {
         match &self.0 {
-            Of::Test(_) => 0,
-            Of::Stated(room) => ROOM_FLOOR.min(*room),
-            Of::Platform => ROOM_FLOOR,
+            Some((least, _)) => *least,
+            None => ROOM_FLOOR,
         }
     }
     /// What the cache gives way to at once: this store's announcements,
     /// and beside the platform's room the buffers the process has mapped
     /// -- none of those with a room stated or a test's, since they are every
     /// store's in the process, and beside a room that is one store's alone
-    /// they took its budget to nothing whenever another test mapped a
+    /// they took its budget to nothing whenever another store mapped a
     /// table.
     fn claimed(&self) -> u64 {
         let said = self.1.said.load(Ordering::Relaxed);
         match &self.0 {
-            Of::Test(_) | Of::Stated(_) => said,
-            Of::Platform => super::zfile::buffers_mapped().saturating_add(said),
+            Some(_) => said,
+            None => super::zfile::buffers_mapped().saturating_add(said),
         }
     }
 }
@@ -2784,16 +2778,12 @@ impl Vault {
             #[cfg(test)]
             fail_form: std::sync::atomic::AtomicU8::new(0),
             mapped: Mutex::new(Vec::new()),
-            follows: cipher.cache.is_none() && cipher.room.is_none() && cipher.stated.is_none(),
+            follows: cipher.cache.is_none() && cipher.room.is_none(),
             pager: {
                 let pager = match cipher.cache {
                     Some(bytes) => Pager::new(bytes),
                     None => Pager::following(Box::new(PlatformRoom(
-                        match (&cipher.room, cipher.stated) {
-                            (Some(room), _) => Of::Test(room.clone()),
-                            (None, Some(bytes)) => Of::Stated(bytes),
-                            (None, None) => Of::Platform,
-                        },
+                        cipher.room.clone(),
                         coming.clone(),
                     ))),
                 };
@@ -4442,8 +4432,9 @@ impl Vault {
         manifest: &[u8],
         files: &[FileKey],
         covered: u64,
+        needs_log: u64,
     ) -> Result<Vec<u8>> {
-        let place = lock(&self.places).of_slot(covered);
+        let place = lock(&self.places).of_slot(covered, needs_log);
         let mut body = crypt::Wiped(Vec::with_capacity(
             4 + manifest.len() + PLACE_BYTES + files.len() * (17 + WRAPPED),
         ));
@@ -4539,6 +4530,21 @@ impl Vault {
     /// before `place` holds sequences below `seq` alone.
     pub(crate) fn note_place(&self, seq: u64, place: Place) {
         lock(&self.places).at.insert(seq, place);
+    }
+
+    /// The place before the first record of a log file noted: what a slot
+    /// that needs that file and none before it says, where the place it
+    /// covers to is in one it lets go (`Places::of_slot`).
+    pub(crate) fn note_head(&self, head: Place) {
+        lock(&self.places).heads.insert(head.id, head);
+    }
+
+    /// A test's: the place a slot that covers up to `covered` and needs the
+    /// log from the file `needs_log` on would say. Its one caller is a Linux
+    /// test's.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn place_of_slot(&self, covered: u64, needs_log: u64) -> Option<Place> {
+        lock(&self.places).of_slot(covered, needs_log)
     }
 
     /// The nearest place noted at `seq` or below it: where a walk of the
@@ -4840,6 +4846,9 @@ struct Places {
     /// The sequence of the place the last slot said: those below it are
     /// nobody's, since no slot written later covers less.
     said: u64,
+    /// The head of each log file a slot may come to need, by its id
+    /// (`Vault::note_head`).
+    heads: std::collections::BTreeMap<u64, Place>,
 }
 
 #[cfg(feature = "cipher")]
@@ -4851,14 +4860,45 @@ impl Places {
         })
     }
 
-    /// The place a slot that covers up to `covered` says.
-    fn of_slot(&mut self, covered: u64) -> Option<Place> {
+    /// The place a slot that covers up to `covered`, and needs the log file
+    /// `needs_log` and those after it, says. Where the place noted is in a
+    /// file before that one, no file between them holds a record past it,
+    /// and the slot says the head of the file it needs: a place in a file
+    /// that goes would leave the open to tell files of no record, retired,
+    /// from files of the history lost (`Wal::walk_of`). A file a power loss
+    /// left with nothing in it has no head (`Wal::note_heads`), and the slot
+    /// says the next one's, which follows the same record: that no record
+    /// stands between them is what its tag says.
+    ///
+    /// Said here and not noted where the file is begun, whose name may not
+    /// be on the device yet: a slot that said its head while the file before
+    /// it stands would refuse, after a power cut that took the name, a store
+    /// that lost nothing. A slot that needs the file refuses without it
+    /// whatever place it says.
+    fn of_slot(&mut self, covered: u64, needs_log: u64) -> Option<Place> {
         let said = self.said;
         self.at.retain(|&s, _| s >= said);
         if let Some((&s, _)) = self.at.range(..=covered).next_back() {
             self.said = s;
         }
-        self.of(covered)
+        self.heads.retain(|&id, _| id >= needs_log);
+        let place = self.of(covered)?;
+        if place.id >= needs_log {
+            return Some(place);
+        }
+        let head = self.heads.range(needs_log..).next().map(|(_, h)| h);
+        debug_assert!(
+            head.is_some_and(|h| h.tag == place.tag),
+            "{head:?} is the first head noted from file {needs_log} on, and does not follow \
+             {place:?}, which a slot covers to {covered}"
+        );
+        Some(
+            head.filter(|h| h.tag == place.tag)
+                .map_or(place, |&head| Place {
+                    exact: place.exact,
+                    ..head
+                }),
+        )
     }
 }
 
@@ -5068,6 +5108,19 @@ impl LogCipher {
     /// this layout.
     pub(crate) fn link(&self) -> Option<Link> {
         self.link
+    }
+
+    /// The place before the file's first record, which stands at `at` of its
+    /// stream; none for a file whose header holds no link.
+    pub(crate) fn head(&self, at: u64, synced: bool) -> Option<Place> {
+        self.link.map(|link| Place {
+            id: self.id,
+            own: Some(link),
+            at,
+            tag: link,
+            exact: false,
+            synced,
+        })
     }
 
     /// The link of the file begun after this one: the tag of the last
@@ -6100,15 +6153,18 @@ impl File {
     }
 
     /// `[at, at + len)` written back and waited for, a length of nothing
-    /// reaching the file's end, and the writeback's error read:
+    /// reaching the file's end, and the writeback's error read: by
     /// `sync_file_range` with both waits, which reports a writeback error
     /// the descriptor has not yet seen as an fsync does, once, and asks
     /// the filesystem for no journal commit and the device for no flush,
-    /// as an fsync would. Off Linux, where nothing waits for a range, and
-    /// where the call is refused for good, the file's sync.
-    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<()> {
+    /// as an fsync would. By the file's sync where that call's answer says
+    /// nothing of the bytes: off Linux, on a filesystem not known to write
+    /// the range (`ranges_reach_the_device`), and where the system has no
+    /// such call or refuses it. The answer is whether it was the range
+    /// alone, and not all of the file by its sync.
+    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<bool> {
         #[cfg(target_os = "linux")]
-        {
+        if self.ranges_reach_the_device() {
             let rc = self.sync_range(
                 at,
                 len,
@@ -6117,19 +6173,37 @@ impl File {
                     | libc::SYNC_FILE_RANGE_WAIT_AFTER,
             );
             if rc == 0 {
-                return Ok(());
+                return Ok(true);
             }
             let e = Error::last_os_error();
-            if not_here(&e) {
-                return self.sync_data();
+            if !not_here(&e) {
+                return Err(sync_failed(e));
             }
-            Err(sync_failed(e))
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (at, len);
-            self.sync_data()
+        let _ = (at, len);
+        self.sync_data().map(|()| false)
+    }
+
+    /// Whether a waited `sync_file_range` of this file writes its pages:
+    /// on ext2, ext3, ext4, xfs and tmpfs. On overlayfs it answers `0` and
+    /// writes nothing, the pages being another inode's, so a filesystem is
+    /// named here once it is known to, and any other's files are synced.
+    #[cfg(target_os = "linux")]
+    fn ranges_reach_the_device(&self) -> bool {
+        let Some((fd, ..)) = self.fd_range(0, 0) else {
+            return false;
+        };
+        // SAFETY: plain integers, for which zeroes are a value.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: an open file, and a struct of the call's own to fill.
+        if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+            return false;
         }
+        const EXT: u32 = 0xef53;
+        const XFS: u32 = 0x5846_5342;
+        const TMPFS: u32 = 0x0102_1994;
+        matches!(st.f_type as u32, EXT | XFS | TMPFS)
     }
 
     /// Another open file description of the same file, for a thread that
@@ -8693,7 +8767,7 @@ pub(crate) mod tests {
             return;
         };
         assert!(c.cached >= 1 && c.busy() >= 1, "written, unsynced: {c:?}");
-        f.written_back(0, 0).unwrap();
+        _ = f.written_back(0, 0).unwrap();
         let c = f.cache_held(0, 0).unwrap();
         assert!(c.cached >= 1 && c.busy() == 0, "written back: {c:?}");
         // SAFETY: a name the call copies, and flags of none.
@@ -9161,6 +9235,25 @@ pub(crate) mod tests {
         assert_eq!(forms(&real), 0);
     }
 
+    /// A stated memory's room carries the least of it the cache is given,
+    /// which stands whatever is coming; a size or a room of the caller's
+    /// own is left as it was.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_stated_room_keeps_its_least() {
+        use super::super::pager::Room;
+        let stated = || Some((3 << 20, |held: u64| held + 1));
+        let coming = Arc::new(Coming::default());
+        let mem = Arc::new(Descriptor::new(memfile().unwrap()));
+        coming.expect(&mem, 1 << 30);
+        let own = cipher(7).within(stated()).room;
+        let room = PlatformRoom(own, coming);
+        assert_eq!((room.read(8), room.floor()), (Some(0), 3 << 20));
+        assert!(cipher(7).cache_bytes(1).within(stated()).room.is_none());
+        let given = cipher(7).cache_room(|_| None).within(stated()).room;
+        assert_eq!(given.map(|(least, _)| least), Some(0));
+    }
+
     /// A room gives way at once to what its store announces: the bytes
     /// said, every one ever, are what the cache's budget is lowered by
     /// between two readings (`Room::claimed`), a test's room carrying its
@@ -9172,8 +9265,9 @@ pub(crate) mod tests {
         use super::super::pager::Room;
         let coming = Arc::new(Coming::default());
         let mem = Arc::new(Descriptor::new(memfile().unwrap()));
-        let fixed: Arc<RoomFn> = Arc::new(|_| Some(1 << 30));
-        let room = PlatformRoom(Of::Test(fixed), coming.clone());
+        let fixed: StoreRoom = (7 << 20, Arc::new(|_| Some(1 << 30)));
+        let room = PlatformRoom(Some(fixed), coming.clone());
+        assert_eq!(room.floor(), 7 << 20, "the room's own least");
         assert_eq!(room.claimed(), 0);
         assert_eq!(room.read(0), Some(1 << 30));
         coming.expect(&mem, 5 << 20);
@@ -9182,8 +9276,8 @@ pub(crate) mod tests {
         // Beside the platform's room: over a room with nothing announced
         // by exactly what was, read where the buffers stood still.
         let (plat, bare) = (
-            PlatformRoom(Of::Platform, coming.clone()),
-            PlatformRoom(Of::Platform, Arc::default()),
+            PlatformRoom(None, coming.clone()),
+            PlatformRoom(None, Arc::default()),
         );
         let over = loop {
             let before = bare.claimed();
@@ -9781,7 +9875,7 @@ pub(crate) mod tests {
             ([5u8; 16], Wrapped::read(&[6u8; WRAPPED_V2]).unwrap()),
         ];
         let slot = v
-            .seal_manifest(9, b"the manifest's own bytes", &files, 3)
+            .seal_manifest(9, b"the manifest's own bytes", &files, 3, 0)
             .unwrap();
         assert!(!holds(&slot, b"manifest's own"));
         let (m, f, _) = v.open_manifest(&slot).unwrap();
@@ -9800,7 +9894,7 @@ pub(crate) mod tests {
         }
         assert!(v.open_manifest(&slot[..slot.len() - 1]).is_err());
         assert!(v.open_manifest(&[]).is_err());
-        let empty = v.seal_manifest(0, b"", &[], 0).unwrap();
+        let empty = v.seal_manifest(0, b"", &[], 0, 0).unwrap();
         assert_eq!(
             v.open_manifest(&empty).unwrap(),
             (Vec::new(), Vec::new(), None)
@@ -9831,7 +9925,7 @@ pub(crate) mod tests {
         assert_eq!(names(held.dir()).unwrap(), vec!["seg-1.sup"]);
         // Two seals of the same bytes are not the same bytes.
         assert_ne!(
-            v.seal_manifest(9, b"the manifest's own bytes", &files, 3)
+            v.seal_manifest(9, b"the manifest's own bytes", &files, 3, 0)
                 .unwrap(),
             slot
         );
@@ -10460,12 +10554,31 @@ pub(crate) mod tests {
         ] {
             assert_eq!(p.of(seq), Some(place(at, exact)), "{seq}");
         }
-        assert_eq!(p.of_slot(9), Some(place(900, false)));
-        assert_eq!(p.of_slot(9), Some(place(900, false)), "the same slot again");
+        assert_eq!(p.of_slot(9, 0), Some(place(900, false)));
+        assert_eq!(
+            p.of_slot(9, 0),
+            Some(place(900, false)),
+            "the same slot again"
+        );
         assert_eq!(p.of(5), None, "below what the last slot covers");
-        assert_eq!(p.of_slot(12), Some(place(1200, true)));
-        assert_eq!(p.of_slot(12).map(|p| p.at), Some(1200));
+        assert_eq!(p.of_slot(12, 0), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12, 0).map(|p| p.at), Some(1200));
         assert_eq!(p.of(9), None);
+        // A slot that needs a later file than the place's says the head of
+        // that one, as exact as the place it stands for.
+        let id = place(0, true).id;
+        let head = |id| Place {
+            id,
+            ..place(48, false)
+        };
+        for later in 1..=3 {
+            p.heads.insert(id + later, head(id + later));
+        }
+        let at = |id, exact| Place { exact, ..head(id) };
+        assert_eq!(p.of_slot(12, id), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12, id + 2), Some(at(id + 2, true)));
+        assert_eq!(p.of_slot(13, id + 2), Some(at(id + 2, false)));
+        assert!(!p.heads.contains_key(&(id + 1)), "a file let go");
     }
 
     /// A record of a log file opens only behind the record it was sealed

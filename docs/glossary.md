@@ -421,8 +421,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **cost.** The group that counts, by function, the instructions a store in
   the clear pays an operation, against the base (`scripts/cost.sh`).
 - **switch.** An environment variable that reruns the tests in another
-  shape: `SUPDB_TEST_STRIDE`, the stride form forced, or
-  `SUPDB_TEST_ONEFILE`, the store in one file.
+  shape: `SUPDB_TEST_STRIDE`, the stride form forced,
+  `SUPDB_TEST_ONEFILE`, the store in one file, or `SUPDB_TEST_FIRST_READ`,
+  the key sections checked as they are read.
 - **arm.** (1) An option kept so that the suite can price a shape against
   the default in one process (`Options`). (2) In the suite: see below.
 - **experiment, prototype.** Marks in an option's doc, `EXPERIMENT` and

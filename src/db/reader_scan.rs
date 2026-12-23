@@ -45,6 +45,7 @@ impl Reader {
             let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
             let again = match &walked {
                 Ok(n) => {
+                    self.note_walked(*n);
                     seen += n & !WALK_CUT;
                     n & WALK_CUT != 0
                 }
@@ -135,11 +136,11 @@ impl Reader {
         // that started it made four builds on the builder's core over
         // four passes at three hundred thousand keys that the eager
         // scan never made, twice what the lazy scans saved.
-        // A builder of another generation is none of this one's: a
+        // A builder over other sources is none of this state's: a
         // publish that leaves the builder running -- the segment work's,
         // or a freeze that leaves the upkeep away -- would otherwise keep
         // this state's one run from ever starting.
-        let gen = self.state().gen;
+        let gen = self.state().forms_gen;
         if self.opts.scan_cache_ahead()
             && self
                 .fs()
@@ -175,6 +176,7 @@ impl Reader {
             if signal {
                 st.scans.fetch_add(1, AtomicOrdering::Relaxed);
                 self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+                self.note_scanner();
                 if self.counted {
                     st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -219,12 +221,12 @@ impl Reader {
         // The partitions tile the key space in order, so the first that
         // may reach the start is found by binary search and every one
         // after it may; filtering each in turn was a fence compare per
-        // partition below the start, on every scan.
+        // partition below the start, on every scan. No scan is of no key
+        // (`Reader::scan_body`), so the limit is asked of as a partition is
+        // left, and a scan of one is asked nothing about the next.
+        debug_assert!(limit > 0);
         let first = self.first_reaching(np, from);
         for (pi, seg) in self.segs()[..np].iter().enumerate().skip(first) {
-            if seen >= limit {
-                break;
-            }
             let src = Sources { seg, l0 };
             // One cursor for the blocks this scan walks in the partition
             // (`Options::zpages_scan_cursor`); under the seam's off each
@@ -276,6 +278,10 @@ impl Reader {
                 match &seg.hi {
                     Some(h) => {
                         cursor = h.as_slice();
+                        if seen >= limit {
+                            break;
+                        }
+                        self.scan_enter(pi + 1);
                         continue;
                     }
                     None => break,
@@ -346,33 +352,17 @@ impl Reader {
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     w.walks = w.walks.saturating_add(1);
                     room = w.short && self.room_now();
+                    // No price asked: a covered block is under the wide bound in
+                    // every source, and past it none is built without `wide_copy`.
                     recopy = w.covered && w.walks >= 2;
-                    if hot_wide && self.wide_copy_pays(w, entries) {
-                        recopy = true;
-                        wide_copy = true;
-                    }
+                    wide_copy = hot_wide && self.wide_copy_pays(w, entries);
                 }
                 if room {
                     self.unlist(pi, b, table);
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
-                if recopy {
-                    self.unlist(pi, b, table);
-                    let built = std::sync::Arc::new(
-                        BuildCtx {
-                            dense_from: 1,
-                            copy_dense: true,
-                            wide_copy,
-                            ..self.build_ctx()
-                        }
-                        .materialize(src, None, table, b, unsealed)?,
-                    );
-                    self.fs().recopies.set(self.fs().recopies.get() + 1);
-                    self.count_built_kind(&built);
-                    let bytes = self.fbytes(&built);
-                    table.slots[b] = Some(built);
-                    self.list_built_bytes(pi, b, table, bytes);
-                    self.shed(pi, b, table);
+                if recopy || wide_copy {
+                    self.recopy_slot(src, table, (pi, b), unsealed, wide_copy.then_some(entries))?;
                 }
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     // Filed since the order was made: sorted and merged in.
@@ -623,7 +613,6 @@ impl Reader {
                         let priced = self.opts.forms_copy_hot_wide() && !w.covered;
                         let window = (from_key, limit - seen);
                         let ov = ctx.overlay_window(src, table, b, unsealed, w, window)?;
-                        let merged = ov.over.len() as u64;
                         seen += ctx
                             .walk_block(src, pr, start..hi, &ov, limit - seen, |_k| {}, &mut *f)?
                             .0;
@@ -631,7 +620,7 @@ impl Reader {
                         let fs = self.fs();
                         fs.wide_walks.set(fs.wide_walks.get() + 1);
                         if priced {
-                            wide_rent = Some(merged);
+                            wide_rent = Some(ov.over.len() as u64);
                         }
                     }
                 }
@@ -676,7 +665,13 @@ impl Reader {
             }
             self.count_takes(takes);
             match &seg.hi {
-                Some(h) => cursor = h.as_slice(),
+                Some(h) => {
+                    cursor = h.as_slice();
+                    if seen >= limit {
+                        break;
+                    }
+                    self.scan_enter(pi + 1);
+                }
                 None => break,
             }
         }
@@ -1053,13 +1048,13 @@ impl Reader {
         )
     }
 
-    /// A test's: the page cache's budget the cache's room is reckoned from
+    /// A test's: the memory's budget as the block cache reads it, less what
+    /// the store holds and before what the others are promised is out of it
     /// (`Reader::cache_page_budget`), `None` where nothing says.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cache_page(&self) -> Option<u64> {
-        let _e = self.entered();
-        self.cache_page_budget()
+        Some(self.shared.budget(&self.opts)?.budget)
     }
 
     /// A test's: `Db::build_kinds` of this handle's own builds.
@@ -1075,7 +1070,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn auto_cache_bytes(&self) -> usize {
-        self.shared.auto_cache_bytes
+        self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether the writer's block tables claim a form for every overlaid
@@ -1283,7 +1278,7 @@ impl Reader {
         put(
             &mut out,
             "tab_all",
-            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.own().block_tables.load(AtomicOrdering::Relaxed),
         );
         // The tables' blocks, every table the store has made and not yet
         // freed, and the top the live table was made with
@@ -1663,11 +1658,9 @@ impl Reader {
         let mut cursor: &[u8] = from;
         // Every segment is a partition here, and the first that may reach
         // the start is found by binary search; see `first_reaching`.
+        debug_assert!(limit > 0);
         let first = self.first_reaching(self.segs().len(), from);
-        for seg in &self.segs()[first..] {
-            if seen >= limit {
-                break;
-            }
+        for (pi, seg) in self.segs().iter().enumerate().skip(first) {
             cursor = seg.cursor_from(cursor);
             // A covered partition walks through a cursor that keeps its
             // group across the unsealed keys it meets
@@ -1686,7 +1679,13 @@ impl Reader {
                         &mut f,
                     )?;
                     match &seg.hi {
-                        Some(h) => cursor = h.as_slice(),
+                        Some(h) => {
+                            cursor = h.as_slice();
+                            if seen >= limit {
+                                break;
+                            }
+                            self.scan_enter(pi + 1);
+                        }
                         None => break,
                     }
                     continue;
@@ -1760,7 +1759,13 @@ impl Reader {
                 seen += usize::from(answered);
             }
             match &seg.hi {
-                Some(h) => cursor = h.as_slice(),
+                Some(h) => {
+                    cursor = h.as_slice();
+                    if seen >= limit {
+                        break;
+                    }
+                    self.scan_enter(pi + 1);
+                }
                 None => break,
             }
         }
@@ -2008,6 +2013,7 @@ impl Reader {
             }
             self.pwalk_close(pw.take());
             pi += 1;
+            self.scan_enter(pi);
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
         let tombs = self.cuts();
@@ -2026,6 +2032,7 @@ impl Reader {
                 }
                 while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
                     pi += 1;
+                    self.scan_enter(pi);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                 }
@@ -2036,6 +2043,7 @@ impl Reader {
                     && pi + 1 < np
                 {
                     pi += 1;
+                    self.scan_enter(pi);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                     l0 = seek_l0(pi, parts[pi].lo.as_slice());

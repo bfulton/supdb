@@ -272,10 +272,11 @@ impl Reader {
     /// alone and left to replace the answer itself, the read's end cost a
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
-    pub(super) fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
+    pub(super) fn end_slow<T: Answer>(&self, r: Result<T>) -> Result<T> {
         if self.depth_plain() == 1
             && (self.page_snap.get() || self.attn_open.get() & ATTN_COUNTING != 0)
         {
+            self.zcensus_walked(r.as_ref().map_or(0, Answer::keys));
             self.leave_slow();
         }
         // A handle of a store whose open left pieces of its key sections to
@@ -496,11 +497,13 @@ impl Reader {
         // outermost's stamp was taken again at its start, so that the
         // outermost's end read the span since the last operation inside
         // it and the window divided that by all of them.
-        if !self.zcensus_outermost() {
-            return;
-        }
+        // It wakes the segment work first, as any read does: a job of reads
+        // beside one standing cursor is all the controller may hear of.
         if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
             self.wake_idle_work();
+        }
+        if !self.zcensus_outermost() {
+            return;
         }
         let gate = self.shared.zgate.load();
         // The writer's reads are counted while the controller decides, under
@@ -581,10 +584,11 @@ impl Reader {
     /// start: a caller's, one deep, or one the writer's own operation
     /// makes, a conditional write's read, which stands deeper than any
     /// read in a callback does and under which no caller's callback runs
-    /// (`WRITER_OP`).
+    /// (`WRITER_OP`). By the depth less its marks, which stand above
+    /// `WRITER_OP`: a rest or a moved view makes no read the outermost.
     #[inline]
     pub(super) fn zcensus_outermost(&self) -> bool {
-        let depth = self.depth.get();
+        let depth = self.depth_plain();
         depth == 1 || depth > WRITER_OP
     }
 
@@ -643,13 +647,62 @@ impl Reader {
         // window has a stamped operation whose faults nobody knows.
         match f1 {
             Some(f1) if w.f0 != u64::MAX => {
-                w.opflt[h][c] = w.opflt[h][c].saturating_add(f1.saturating_sub(w.f0));
+                let flt = f1.saturating_sub(w.f0);
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(flt);
+                if flt > 0 && !w.scan {
+                    let wall = wall.as_nanos().min(u64::MAX as u128) as u64;
+                    let waited = match self.opts.inject().and_then(|i| i.fault_cost()) {
+                        Some(cost) => flt.saturating_mul(cost.as_nanos() as u64),
+                        None => wall.saturating_sub(cpu),
+                    };
+                    w.rwait[h] = w.rwait[h].saturating_add(waited);
+                }
             }
             _ => w.lost = true,
         }
         w.counting = false;
         self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         self.zwin.set(w);
+    }
+
+    /// The operation just begun, a cursor's, stands idle in its caller's
+    /// hands from here: its stamps are read up to now, and it is stamped
+    /// again for each page it walks (`zcensus_again`), so that what the
+    /// caller does between two values is no wait on a fault. Whether the
+    /// census stamps it at all: not one made inside another operation,
+    /// whose stamps stand.
+    #[inline]
+    pub(super) fn zcensus_lapse(&self) -> bool {
+        let stamped = self.attn_open.get() & ATTN_COUNTING != 0 && self.zcensus_outermost();
+        if stamped {
+            self.zcensus_end();
+        }
+        stamped
+    }
+
+    /// A lapsed operation's work goes on (`zcensus_lapse`): its thread's
+    /// faults and the two clocks read afresh, for the next end to add.
+    #[inline(never)]
+    pub(super) fn zcensus_again(&self) {
+        let mut w = self.zwin.get();
+        w.f0 = self.zcensus_faults().unwrap_or(u64::MAX);
+        w.counting = true;
+        self.attn_open.set(self.attn_open.get() | ATTN_COUNTING);
+        (w.c0, w.t0) = zstamp();
+        self.zwin.set(w);
+    }
+
+    /// The keys the census's operation in progress walked, as it ends, or
+    /// as a cursor's page does (`Cursor::fill`): a stamped scan's, onto its window's sums (`ZWindow::skeys`), and no
+    /// other's, so that they are of the operations their faults are.
+    #[inline(never)]
+    pub(super) fn zcensus_walked(&self, keys: u64) {
+        if keys > 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
+            let mut w = self.zwin.get();
+            let h = usize::from(w.tail);
+            w.skeys[h] = w.skeys[h].saturating_add(keys);
+            self.zwin.set(w);
+        }
     }
 
     /// The slot the census's words go to: a handle's own, or the writer's
@@ -693,23 +746,30 @@ impl Reader {
         w.tick = self.shared.z.ticks.load(AtomicOrdering::Relaxed);
         w.commit = (self.state().gen, self.mem().committed_log());
         w.lost = false;
-        w.skeys = 0;
+        w.skeys = [0; 2];
         w.opened = now;
         w.busy = [0; 2];
         w.opcpu = [[0; 2]; 2];
         w.opflt = [[0; 2]; 2];
+        w.rwait = [0; 2];
         w.t0 = now;
     }
 
     /// The footprint kept or dropped as the form starts or stops serving
     /// this handle: a switch of the memo's bitmap, and the slot's word
-    /// cleared with it, since the tick sums the words.
+    /// cleared with it, since the tick sums the words. Begun again where
+    /// the form stopped and started while the handle read nothing.
     #[inline]
     pub(super) fn zfootprint_track(&self, on: bool) {
-        if self.zmemo.tracking() == on {
+        let stretch = self.shared.zgate.stretch();
+        if self.zmemo.tracking() == on && (!on || self.zmemo.stretch() == stretch) {
             return;
         }
-        self.zmemo.track(on);
+        self.zmemo.track(false);
+        if on {
+            self.zmemo.set_stretch(stretch);
+            self.zmemo.track(true);
+        }
         if !on && self.zcensus_slot().is_some() {
             self.own().zcpages.store(0, AtomicOrdering::Relaxed);
         }
@@ -785,6 +845,9 @@ impl Reader {
         };
         let (rops, rflt) = by_class(0);
         let (sops, sflt) = by_class(1);
+        // The keys the counted scans walked, as their faults.
+        let drawn_scans = u64::from(w.sampled[1]);
+        let skeys = w.skeys[0].saturating_add(scale(w.skeys[1], tops[1], drawn_scans));
         let partial = (w.reads > 0 && rops == 0) || (w.scans > 0 && sops == 0);
         // The handle's scans ask ahead from here on where this window's
         // scans, as it counted them, took a fault in `ZSCAN_AHEAD_PER` or
@@ -827,12 +890,23 @@ impl Reader {
         bump(&s.zcrflt, rflt);
         bump(&s.zcscans, sops);
         bump(&s.zcsflt, sflt);
-        bump(&s.zcskeys, w.skeys);
+        bump(&s.zcskeys, skeys);
         bump(&s.zcwindows, 1);
         bump(&s.zcstamped, stamped);
         if gate == zselect::GATE_Z {
-            s.zcpages
-                .store(self.zmemo.footprint_pages(), AtomicOrdering::Relaxed);
+            // The files a merge or a conversion has replaced since the last
+            // look are no part of what the handle reads now.
+            self.zmemo.footprint_of(self.state().gen, || {
+                self.segs()
+                    .iter()
+                    .filter_map(|s| s.z.get())
+                    .map(|z| z.id())
+                    .collect()
+            });
+            s.zcpages.store(
+                footprint_word(self.zmemo.stretch(), self.zmemo.footprint_pages()),
+                AtomicOrdering::Relaxed,
+            );
         }
         if (self.state().gen, self.mem().committed_log()) != w.commit {
             bump(&s.zccommit, 1);
@@ -840,6 +914,12 @@ impl Reader {
             bump(&s.zcfwall, busy);
             bump(&s.zcfcpu, cpu);
             bump(&s.zcfflt, flt);
+        }
+        // No price of a fault is read off reads a commit ran beside, but
+        // what those that faulted waited is what they waited.
+        let waited = w.rwait[0].saturating_add(scale(w.rwait[1], tops[0], u64::from(w.sampled[0])));
+        if waited > 0 {
+            zfile::ZEvents::add(&self.shared.z.read_waits, waited);
         }
         // The least CPU an operation took, by class: the class's stamps'
         // CPU over their count, which is the window's CPU over its
@@ -1324,8 +1404,8 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: hold the state of generation `gen` at the commit `at`
-    /// names -- its watermark, log length and entry count -- named by the
+    /// PROTOTYPE: hold a state under the mark `gen` (`State::forms_gen`) at
+    /// the commit `at` names -- its watermark, log length and entry count -- named by the
     /// writer for its builder ahead, as `snapshot` holds the latest; false,
     /// and nothing held, when the state has moved on already.
     pub(super) fn pin_at(&self, at: &AtCommit) -> bool {
@@ -1337,7 +1417,7 @@ impl Reader {
         self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         // SAFETY: pinned above, so not freed under this handle.
-        if unsafe { &*p }.gen != gen {
+        if unsafe { &*p }.forms_gen != gen {
             self.shared.readers.unpin_at(self.own());
             return false;
         }
@@ -1389,6 +1469,9 @@ impl Reader {
         // work, gone quiet with only snapshots' pins holding what waits,
         // sleeps on this (`sweep_quiet_lists`).
         release_and_sweep(&self.shared.readers, self.own(), &self.shared.quiet_lists());
+        // Forms given up under the snapshot are free now, and nobody else
+        // may look: the store's threads sleep on this release.
+        self.shared.trim_swept();
         // After the unpin: the slot's pin says it all again.
         if snap {
             self.shared.readers.page_set_at(self.own(), 0);
@@ -1567,10 +1650,185 @@ impl Reader {
         &self.state().frozen
     }
 
-    pub(super) fn set_advice_random(&self, random: bool) {
-        self.shared
-            .advice_random
-            .store(random, AtomicOrdering::Relaxed);
+    /// The form files' mappings advised for reads far apart, or left the
+    /// kernel's advice while the page cache has room for what is read
+    /// around them (`ADVICE_FILL`): by the segment work alone.
+    pub(super) fn advise_forms(&self, random: bool) {
+        for z in self.segs().iter().filter_map(|s| s.z.get()) {
+            z.advise(random);
+        }
+    }
+
+    /// Partition `pi` entered by a scan that has left the one before it:
+    /// one test of the store's word, which says a phase of long scans.
+    #[inline(always)]
+    pub(super) fn scan_enter(&self, pi: usize) {
+        if self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR == 0 {
+            self.scan_enters(pi, false);
+        }
+    }
+
+    /// The segments a long scan reads as it enters partition `pi`, left the
+    /// kernel's advice: the partition, and the pieces over it. Each is
+    /// opened advised for reads far apart, so a scan advises what it walks
+    /// and lists it (`Shared::near`), and the point read that ends the phase
+    /// puts the listed ones back (`far_again`): a change of phase asks the
+    /// kernel of what the scans walked, whatever the store holds.
+    ///
+    /// The phase is read under the list's lock, which a point read takes
+    /// after it has set the phase: a segment is listed before that read's
+    /// last look at the list, or not advised at all. `first` where the scan
+    /// begins here: pieces not aligned to a partition are read whole by the
+    /// one scan, and asked of there alone.
+    ///
+    /// In a fill, which gives every segment the kernel's advice, they are
+    /// listed and nothing is asked of the kernel: the fill may end under
+    /// the scan, and leaves the listed ones their advice (`advise_fill`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn scan_enters(&self, pi: usize, first: bool) {
+        if self.opts.read_advice != ReadAdvice::Adaptive {
+            return;
+        }
+        let np = self.state().parts;
+        let pieces = if first || self.state().l0_aligned {
+            self.pieces_over(np, pi)
+        } else {
+            &[]
+        };
+        let part = self.segs()[..np].get(pi);
+        // Left it already, by this scan's word or another's: no lock. One
+        // being put back meanwhile is so for a phase that has ended, and the
+        // next long scan leaves it the advice again.
+        let left = |s: &std::sync::Arc<Seg>| s.near.load(AtomicOrdering::Relaxed);
+        if part.is_none_or(left) && pieces.iter().all(left) {
+            return;
+        }
+        let mut near = self.shared.near();
+        let word = self.shared.advice.load(AtomicOrdering::Relaxed);
+        if word & ADVICE_FAR != 0 {
+            return;
+        }
+        for s in part.into_iter().chain(pieces) {
+            // Of a state the segment has been returned since: its mapping
+            // is the one it was returned as's to list.
+            let heir = s.lazy.as_deref().and_then(|l| l.heir.get());
+            let heir = heir.and_then(|h| h.upgrade());
+            let s = heir.as_ref().unwrap_or(s);
+            if s.near.swap(true, AtomicOrdering::Relaxed) {
+                continue;
+            }
+            if word & ADVICE_FILL == 0 {
+                s.blob.advise_normal();
+                zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+            }
+            list_seg(&mut near, s);
+        }
+    }
+
+    /// Every segment a long scan left the kernel's advice (`scan_enters`)
+    /// advised for reads far apart again, while the word says so: a scan
+    /// that begins meanwhile keeps what is left of the list, and a fill has
+    /// no use for either. One segment a hold of the lock, so that no other
+    /// thread waits out more than one call of the kernel; and a segment
+    /// whose last state went meanwhile, which ends here, ends with the lock
+    /// given up.
+    pub(super) fn far_again(&self) {
+        while self.far_one().is_some() {}
+    }
+
+    /// One turn of `far_again`, `None` where nothing is left to do: the
+    /// segment put back, for its caller to let go, or none where it had
+    /// ended.
+    pub(super) fn far_one(&self) -> Option<Option<std::sync::Arc<Seg>>> {
+        let mut near = self.shared.near();
+        if !advice_maps_random(self.shared.advice.load(AtomicOrdering::Relaxed)) {
+            return None;
+        }
+        let s = near.pop()?.upgrade();
+        if let Some(s) = &s {
+            s.near.store(false, AtomicOrdering::Relaxed);
+            s.blob.advise_random();
+            zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+        }
+        Some(s)
+    }
+
+    /// Segment `s` and its form file left the kernel's advice for a stretch
+    /// of commits with no read between (`Maint::quiet_look`): whether they
+    /// were, and `quiet_ends` is owed. Not one a scan walked or a fill
+    /// covers, which has it already.
+    pub(super) fn quiet_begins(&self, s: &Seg) -> bool {
+        let _near = self.shared.near();
+        if !advice_maps_random(self.shared.advice.load(AtomicOrdering::Relaxed))
+            || s.near.swap(true, AtomicOrdering::Relaxed)
+        {
+            return false;
+        }
+        s.blob.advise_normal();
+        if let Some(z) = s.z.get() {
+            z.advise(false);
+        }
+        zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+        zfile::ZEvents::add(&self.shared.z.quiets, 1);
+        true
+    }
+
+    /// The stretch over for `s`: advised for reads far apart again, its
+    /// form file too; or, where a phase of scans began meanwhile, listed as
+    /// one a scan walked; or left to the fill that has.
+    pub(super) fn quiet_ends(&self, s: &std::sync::Arc<Seg>) {
+        let mut near = self.shared.near();
+        let word = self.shared.advice.load(AtomicOrdering::Relaxed);
+        let filling = word & ADVICE_FILL != 0;
+        if let Some(z) = s.z.get().filter(|_| !filling) {
+            z.advise(true);
+        }
+        if word & ADVICE_FAR == 0 {
+            list_seg(&mut near, s);
+            return;
+        }
+        s.near.store(false, AtomicOrdering::Relaxed);
+        if filling {
+            return;
+        }
+        s.blob.advise_random();
+        zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+    }
+
+    /// A fill begun or ended (`ADVICE_FILL`): the form files, and every
+    /// segment of the state, left the kernel's advice or advised for reads
+    /// far apart again. By the segment work alone, which also opens every
+    /// segment published while the store runs, so none is opened by one
+    /// word and published under another. The segments a phase of long scans
+    /// has listed stay theirs at its end; at its beginning they are asked
+    /// for with the rest, since a scan that lists one from here on leaves
+    /// the asking to this.
+    pub(super) fn advise_fill(&self, on: bool) {
+        let word = &self.shared.advice;
+        {
+            let _near = self.shared.near();
+            if on {
+                word.fetch_or(ADVICE_FILL, AtomicOrdering::AcqRel);
+            } else {
+                word.fetch_and(!ADVICE_FILL, AtomicOrdering::AcqRel);
+            }
+        }
+        self.advise_forms(!on);
+        for s in self.segs() {
+            let _near = self.shared.near();
+            if !on && s.near.load(AtomicOrdering::Relaxed) {
+                continue;
+            }
+            if on {
+                s.blob.advise_normal();
+            } else {
+                s.blob.advise_random();
+            }
+            zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+        }
+        // The point reads that came in the fill put nothing back.
+        self.far_again();
     }
 }
 
@@ -1890,6 +2148,13 @@ impl State {
     /// How many `replaced` holds, with no guard handed out.
     pub(super) fn replaced_kept(&self) -> usize {
         self.replaced().len()
+    }
+
+    /// Whether a level-0 piece stands: the last segment is one, or none is,
+    /// the partitions sorting first (`sort_segs`).
+    #[inline]
+    pub(super) fn pieces_stand(&self) -> bool {
+        self.segs.last().is_some_and(|s| s.is_piece())
     }
 
     /// The level-0 pieces a read of a key in partition `at` consults.

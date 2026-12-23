@@ -418,12 +418,26 @@ pub(super) fn zbuild_hold_wait(
     bit: u8,
     life: Option<&Life>,
 ) -> bool {
+    zbuild_hold_wait_unless(hold, bit, life, None)
+}
+
+/// `zbuild_hold_wait`, which a build cancelled under the hold leaves: it
+/// ends at its first look at the flag, and one parked beyond its cancel
+/// kept a test from holding the build after it.
+pub(super) fn zbuild_hold_wait_unless(
+    hold: &std::sync::atomic::AtomicU8,
+    bit: u8,
+    life: Option<&Life>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
     if hold.load(AtomicOrdering::Acquire) & bit == 0 {
         return false;
     }
     hold.fetch_or(bit << ZHOLD_WAITING, AtomicOrdering::AcqRel);
     let mut died = false;
-    while hold.load(AtomicOrdering::Acquire) & bit != 0 {
+    while hold.load(AtomicOrdering::Acquire) & bit != 0
+        && !cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+    {
         if life.is_some_and(Life::dead) {
             died = true;
             break;
@@ -557,13 +571,13 @@ impl MaintJob {
 /// the table it writes out -- the frozen one, or the live one a `sync`
 /// handed without a freeze (`Db::hand_tail`) -- which the readable
 /// landing retires from the front of the frozen list or from the live
-/// slot, whichever holds it; and the WAL and the temp name the durable
-/// landing retires. `draining` books the wait as a flush's.
+/// slot, whichever holds it, and lets go of; and the WAL and the temp
+/// name the durable landing retires. `draining` books the wait as a flush's.
 pub(super) struct SealJob {
     pub(super) handle: SealHandle,
     pub(super) readable: std::sync::Arc<SealReadable>,
     pub(super) landed: bool,
-    pub(super) table: std::sync::Arc<MemTable>,
+    pub(super) table: Option<std::sync::Arc<MemTable>>,
     pub(super) wal: Vec<PathBuf>,
     pub(super) tmp: Option<PathBuf>,
     pub(super) draining: bool,
@@ -635,6 +649,18 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 /// sleeps, so that a store under reads wakes it about once a period,
 /// through the read that finds it asleep, and not once a read.
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest the segment work sleeps while the controller watches the
+/// store (`Maint::fall_asleep`): how late a store at rest may learn that
+/// it is no longer short.
+pub(super) const WATCH_REST_MAX: std::time::Duration = std::time::Duration::from_secs(64);
+
+/// Such a sleep after one of `last` that no read ended: twice as long, so
+/// that what the selector waits a time for comes late by no more than
+/// about the time it waited.
+pub(super) fn watch_rest_after(last: std::time::Duration) -> std::time::Duration {
+    (last * 2).clamp(SHORT_LOOK_PERIOD, WATCH_REST_MAX)
+}
 
 /// Who `Shared::slot_watching` tells of a slot's fdatasync
 /// (`Maint::slot_synced`): a test (`Db::watch_slot_writes`), and a store
@@ -1220,6 +1246,14 @@ pub(super) enum Promotion {
     NoLinks,
 }
 
+/// A promotion linked and not yet published (`Maint::link_promoted`).
+pub(super) struct Linked {
+    /// The live set with each promoted segment in its place.
+    pub(super) segs: Vec<std::sync::Arc<Seg>>,
+    /// Each segment replaced, and the one in its place.
+    pub(super) replaced: Vec<(std::sync::Arc<Seg>, std::sync::Arc<Seg>)>,
+}
+
 /// A merge, or a promotion, that failed and may be made yet: its inputs,
 /// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
@@ -1464,6 +1498,9 @@ pub(super) struct Maint {
     /// at the last model reading, for the rate.
     pub(super) zsel: zselect::ZSelect,
     pub(super) z_auto: bool,
+    /// When a store with no controller last read its memory limit
+    /// (`Maint::limit_look`).
+    pub(super) limit_looked: Option<std::time::Instant>,
     pub(super) z_trace: bool,
     /// A line on stderr at every merge's start and landing, on the
     /// monotonic clock the suite's lag marks print (`SUPDB_MERGE_TRACE`):
@@ -1489,6 +1526,10 @@ pub(super) struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
+    /// The length of the last sleep of a store watched, nothing where a
+    /// read or having nothing to watch has ended the run of them
+    /// (`watch_rest_after`).
+    pub(super) watch_rest: std::time::Duration,
     /// The last quiet sweep left something a read in flight holds, and
     /// the park it asked for is a look again at the floor, no sleep
     /// (`fall_asleep`).
@@ -1508,6 +1549,21 @@ pub(super) struct Maint {
     pub(super) z_census_on: bool,
     pub(super) z_census_last: ZCensusSums,
     pub(super) z_census_refaults: Option<u64>,
+    /// The pages of forms given up whose room the page cache has yet to
+    /// fill (`Maint::z_refilling`).
+    pub(super) z_refill: u64,
+    /// The step that last had a page of them come, none until the next one.
+    pub(super) z_refill_came: Option<std::time::Duration>,
+    /// The upkeep's passes and the first step that read the count there,
+    /// and the store's scans at the last step
+    /// (`Maint::z_faults_are_the_caches`).
+    pub(super) z_kept: (u64, std::time::Duration),
+    /// What point reads waited on the block cache's faults against what
+    /// scans paid back, and the blocks walked at the last step.
+    pub(super) z_lately: Lately,
+    pub(super) z_walked: u64,
+    /// `ZEvents::read_waits` then.
+    pub(super) z_waited: u64,
     pub(super) z_census_slots: Vec<u64>,
     /// Whether the last decision wanted builds (`Decision::build`); the
     /// sample job in flight, with the generation it was started at and
@@ -1530,6 +1586,27 @@ pub(super) struct Maint {
     /// Whether the controller leaves the store raw at the census by its
     /// last steps (`heads_left_raw`): what `z_heads_look` copies heads on.
     pub(super) z_leaves_raw: bool,
+    /// The look at the page cache's unused room (`Maint::fill_look`):
+    /// whether the platform counts the cache against a limit, the looks to
+    /// put off, and the process's major faults as the last one read them.
+    pub(super) fill_bounded: bool,
+    pub(super) fill_wait: u32,
+    pub(super) fill_faults: u64,
+    /// Whether the writer committed since the step before, by the live
+    /// table's log as that step found it, and nobody read in it: no commit
+    /// of it found a read since the one before (`Shared::commits_read`, as
+    /// that step found it), none came since the last
+    /// (`Shared::write_quiet`), and no handle holds a snapshot, whose reads
+    /// no commit finds. A load, beside which one build ahead runs and not
+    /// two.
+    pub(super) z_loading: bool,
+    pub(super) z_commits_read: u64,
+    /// The segments left the kernel's advice for a stretch of commits with
+    /// no read between, and where the next step of it begins
+    /// (`Maint::quiet_look`).
+    pub(super) quiet: Vec<std::sync::Weak<Seg>>,
+    pub(super) quiet_at: usize,
+    pub(super) z_log_mark: usize,
     /// Whether the misfit the model last read is the block cache's own
     /// bytes (`z_misfit_is_the_caches`): with no point read near, the
     /// store reads as left raw for `z_heads_look` all the same.
@@ -1581,6 +1658,9 @@ pub(super) struct Maint {
     /// Whether the store's look past that line has swapped the partitions
     /// built ahead under it (`Maint::z_cross`): once a store.
     pub(super) z_crossed: bool,
+    /// The form files have been retired at a retention's end, once or more
+    /// (`Maint::z_prebuild_next`).
+    pub(super) z_retired: bool,
     /// The store has asked the kernel for form files since a settle last
     /// waited for them.
     pub(super) z_ask_pending: bool,
@@ -1767,8 +1847,18 @@ impl std::ops::Deref for Maint {
 }
 
 /// `old`, replaced in the state pointer by its caller, retired at an epoch
-/// the bump makes and freed once no reader is pinned before it.
+/// the bump makes and freed once no reader is pinned before it. Forms it
+/// holds with the store's given up are memory a trim is owed for, once the
+/// state is freed (`Shared::trim_swept`): the look that drops what a landing
+/// carried (`Reader::give_up_carried`) reads the state that stands.
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
+    if shared.outran() {
+        // SAFETY: the caller's until it is retired below.
+        let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
+        shared
+            .trim_waiting
+            .fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
     // SAFETY: the caller swapped it out of the state pointer and owns it.
     retire_in(&shared.readers, &shared.retired, unsafe {
         Box::from_raw(old)
@@ -1830,6 +1920,7 @@ impl Shared {
         if end != QuietEnd::Nothing {
             IdleCounts::add(&self.idle.quiet_sweeps);
         }
+        self.trim_swept();
         end
     }
 }

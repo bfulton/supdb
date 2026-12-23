@@ -28,11 +28,11 @@
 # group's time for no count. Its binary is built, since cargo builds every
 # target, and is left out of the run and of the binaries read.
 #
-# The test group's binaries and not the stride and onefile groups' runs of
-# them: those run the same binaries under a switch, twice the group's time
+# The test group's binaries and not the stride, onefile and firstread groups'
+# runs of them: those run the same binaries under a switch, twice the group's time
 # again. A line only a switch's group reaches is a row of the list that
-# says so. COVER_SWITCH names one (SUPDB_TEST_STRIDE or SUPDB_TEST_ONEFILE)
-# for a run with it set, whose report is that run's and is held to no list.
+# says so. COVER_SWITCH names one (SUPDB_TEST_STRIDE, SUPDB_TEST_ONEFILE or
+# SUPDB_TEST_FIRST_READ) for a run with it set, whose report is that run's and is held to no list.
 #
 # The verdict is the last line, and the exit:
 #   0  `cover: green: N lines unreached of M ..., every one in a row of
@@ -64,7 +64,7 @@ command -v python3 >/dev/null || {
 }
 
 # The report over a run's directory: its counts (raw/), the binaries they
-# are of (objects.txt), and the tree, held to the list where one is given.
+# are of (objects.txt), what the tests said (runs.log), and the tree, held to the list where one is given.
 # Apart from the run, so that the red inputs (scripts/cover-red.sh) hand it
 # counts that are missing or wrong.
 report() {
@@ -80,6 +80,15 @@ report() {
   done
   [ $# -gt 0 ] || {
     echo "cover: could not read the profile: no process left its counts in $dir/raw"
+    return 1
+  }
+  none=$(empty "$dir/runs.log") || {
+    echo "cover: could not read the profile: $dir/runs.log, what the tests said, does not read"
+    return 1
+  }
+  [ -z "$none" ] || {
+    echo "$none"
+    echo "cover: could not read the profile: no test of the binaries above passed"
     return 1
   }
   nraw=$#
@@ -128,25 +137,7 @@ report() {
     echo "cover: could not read the profile: it holds the counts of a binary the run does not name (build ID $other)"
     return 1
   }
-  "$bin/llvm-cov" export -format=lcov -instr-profile "$dir/cover.profdata" "$@" \
-    >"$dir/cover.lcov" 2>"$err" || {
-    cat "$err"
-    echo "cover: could not read the profile: llvm-cov read no counts for the binaries"
-    return 1
-  }
-  # One warning is the run's own: a function of the library that one
-  # binary calls and another does not has counts in the first's profile
-  # and a record of no counts in the second ("N functions have mismatched
-  # data"), and the line counts are the first's. That none was dropped is
-  # what the count of functions below holds; any other word from llvm-cov
-  # fails.
-  if grep -qv '^warning: [0-9]* functions have mismatched data$' "$err"; then
-    cat "$err"
-    echo "cover: could not read the profile: llvm-cov warned of the counts"
-    return 1
-  fi
-  sed 's/^warning: /cover: llvm-cov: /' "$err"
-  rm -f "$err"
+  exported "$dir/cover.profdata" "$dir/objects.txt" "$dir/cover.lcov" || return 1
   "$bin/llvm-profdata" show --all-functions "$dir/cover.profdata" >"$dir/functions.txt" 2>&1 || {
     tail -n 5 "$dir/functions.txt"
     echo "cover: could not read the profile: llvm-profdata named no functions"
@@ -156,6 +147,45 @@ report() {
   # shellcheck disable=SC2086
   python3 scripts/cover.py ${COVER_RELIST:+--relist} . "$dir/cover.lcov" "$dir/unreached.txt" $held || return 1
 }
+
+# PROFDATA read against each binary OBJECTS names, one at a time, into LCOV, a
+# record of every source for each. Of several binaries together llvm-cov takes
+# the first's record of a function and no other: a small function of the
+# library is compiled where it is called, a binary that calls it nowhere has a
+# record of it with no counts, and with that one first its lines can read as
+# unreached. A line or a function is reached where it is in any (cover.py).
+exported() {
+  : >"$3"
+  n=0
+  while IFS= read -r o; do
+    # A binary with nothing of the library in it has no record to read.
+    if "$bin/llvm-cov" export -format=lcov -instr-profile "$1" "$o" >"$3.one" 2>"$3.err"; then
+      n=$((n + 1))
+    elif ! grep -q ': no coverage data found$' "$3.err"; then
+      cat "$3.err"
+      echo "cover: could not read the profile: llvm-cov read no counts of $o"
+      return 1
+    fi
+    # A binary that has a function's record and calls it nowhere is warned of
+    # ("N functions have mismatched data"). That no count was dropped is what
+    # `cover.py --entered` holds; any other warning fails.
+    if grep '^warning: ' "$3.err" | grep -qv '^warning: [0-9]* functions have mismatched data$'; then
+      cat "$3.err"
+      echo "cover: could not read the profile: llvm-cov warned of the counts of $o"
+      return 1
+    fi
+    cat "$3.one" >>"$3"
+  done <"$2"
+  rm -f "$3.one" "$3.err"
+  [ "$n" -gt 0 ] || {
+    echo "cover: could not read the profile: llvm-cov read no counts for the binaries"
+    return 1
+  }
+}
+if [ "${1:-}" = exported ]; then
+  exported "$2" "$3" "$4"
+  exit $?
+fi
 
 # What a run's log says of each test that failed, in every binary of it: the
 # end of the log is of the last one alone.
@@ -196,7 +226,7 @@ mkdir -p "$target/raw"
 list=tests/data/unreached.txt
 case "${COVER_SWITCH:-}" in
   '') ;;
-  SUPDB_TEST_STRIDE | SUPDB_TEST_ONEFILE)
+  SUPDB_TEST_STRIDE | SUPDB_TEST_ONEFILE | SUPDB_TEST_FIRST_READ)
     export "$COVER_SWITCH=1"
     echo "cover: under $COVER_SWITCH=1, held to no list"
     list=
@@ -206,7 +236,7 @@ case "${COVER_SWITCH:-}" in
     }
     ;;
   *)
-    echo "cover: did not run: COVER_SWITCH is SUPDB_TEST_STRIDE or SUPDB_TEST_ONEFILE, not '$COVER_SWITCH'"
+    echo "cover: did not run: COVER_SWITCH is SUPDB_TEST_STRIDE, SUPDB_TEST_ONEFILE or SUPDB_TEST_FIRST_READ, not '$COVER_SWITCH'"
     exit 2
     ;;
 esac
@@ -270,7 +300,7 @@ run() {
   echo "cover: $*"
   LLVM_PROFILE_FILE="$profile" "$@" >"$target/run.log" 2>&1 || {
     failed "$target/run.log"
-    tail -n 20 "$target/run.log"
+    python3 scripts/said.py "$target/run.log"
     echo "cover: did not run: a test failed (above; $target/run.log)"
     exit 1
   }
@@ -288,17 +318,11 @@ range() {
 }
 # shellcheck disable=SC2086
 run cargo test --profile checked --features cipher --no-fail-fast $targets -- --color never
-# Every binary of the list ran, as cargo names each it starts, and every one
-# ran a test.
+# Every binary of the list ran, as cargo names each it starts. That each ran a
+# test is the report's to hold.
 ran=$(grep -c "^     Running " "$target/run.log" || true)
 [ "$ran" -eq "$nobj" ] || {
   echo "cover: did not run: cargo built $nobj test binaries and ran $ran"
-  exit 1
-}
-none=$(empty "$target/run.log")
-[ -z "$none" ] || {
-  echo "$none"
-  echo "cover: did not run: no test of the binaries above passed"
   exit 1
 }
 # The test group's ranges (scripts/check.sh, `fuzz_ranges`; tests/source.rs

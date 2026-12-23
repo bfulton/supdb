@@ -44,7 +44,7 @@ fn key(batch: u32, j: u32) -> Vec<u8> {
 fn options(round: u32) -> Options {
     Options {
         direct_puts: round % 2 == 1,
-        ..common::options()
+        ..common::machine_options()
     }
 }
 

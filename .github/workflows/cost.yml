@@ -1,15 +1,18 @@
 name: cost
 
 # What a store in the clear pays an operation, counted by function under
-# callgrind against a base (scripts/check.sh cost: scripts/cost.sh, after
-# the count has been shown red on a known-red input and green on the tree
-# against itself, scripts/cost-red.sh). main.yml calls it after every merge,
-# where the base is the last commit main passed at and red turns main red,
-# and it is run by hand on a branch: it builds the suite's probes three times
-# and runs them under valgrind, most of an hour. Instruction counts are the
-# same on any runner, so a hosted one serves. The base left empty is the
-# merge-base of the run's head and main on a branch (scripts/base.sh), and
-# main's last green commit on main (scripts/main-green.sh).
+# callgrind against a base, in jobs side by side: `cost` is the count
+# (scripts/check.sh cost-count: scripts/cost.sh), and `cost-red` its red
+# input (scripts/cost-red.sh), the count shown red on known-red inputs and
+# green on the tree against itself. The count's green stands only where every
+# leg of `cost-red` passed too, and a red leg makes the run red. main.yml
+# calls it after every merge, where the base is the last commit main passed
+# at and red turns main red, and it is run by hand on a branch. Each machine
+# builds the suite's probes for itself, RocksDB with them, and runs them
+# under valgrind. Instruction counts are the same on any runner, so a hosted
+# one serves. The base left empty is the merge-base of the run's head and
+# main on a branch (scripts/base.sh), and main's last green commit on main
+# (scripts/main-green.sh).
 
 on:
   workflow_dispatch:
@@ -34,7 +37,9 @@ env:
 jobs:
   cost:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    # In run 51359145585 the count took 20 minutes over a target that held
+    # RocksDB, whose build is about seven more.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,4 +70,35 @@ jobs:
       - name: The plain store's cost, by function
         env:
           SUPDB_PUSH_BEFORE: ${{ github.event.before }}
-        run: sh scripts/check.sh cost
+        run: sh scripts/check.sh cost-count
+
+  cost-red:
+    # The steps of scripts/cost-red.sh, each in one leg (tests/source.rs).
+    # They count edits of the tree against its own HEAD, whatever the base.
+    strategy:
+      fail-fast: false
+      matrix:
+        steps: [A G R V S B, W U, K T, C Q H]
+    runs-on: ubuntu-24.04
+    # In run 51359145585 A, G, R and V took seconds, the others 4 to 6
+    # minutes each and RocksDB's build, which each leg makes first, about
+    # seven: about 20 minutes a leg by their sums.
+    timeout-minutes: 40
+    steps:
+      # The whole history, which step G's base is found in (scripts/base.sh).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: libclang, for bindgen
+        run: sh bench/scripts/libclang.sh
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      - name: valgrind
+        run: sh scripts/apt.sh valgrind
+      - name: The count's red input
+        env:
+          COST_RED_STEPS: ${{ matrix.steps }}
+        run: sh scripts/check.sh cost-red

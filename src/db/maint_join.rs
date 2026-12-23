@@ -874,10 +874,11 @@ impl Maint {
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());
         let mut kept_seqs = 0u64;
         for name in &outputs {
+            let random = self.opens_random();
             let mut out = Seg::open(
                 &self.dir,
                 name,
-                self.advice_random(),
+                random,
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 // Verified whole at its landing, whatever the store does at
@@ -892,6 +893,11 @@ impl Maint {
                 &self.shared.store_checks,
             )?;
             self.count_install(&out);
+            // Of the partitions it was written from the output keeps no
+            // form file and nothing decided of one (`Seg::take_over`): it is
+            // another file, of other records, whose build is its own to
+            // make, decline or fail. What it may keep is the identity of
+            // the keys.
             // The key sequence of the partition this output rewrote, where
             // the merge wrote it no key that partition did not hold and it
             // holds as many: within one partition's fences every key a

@@ -72,6 +72,8 @@ fn a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher() {
             },
             zpages: ZPages::Auto,
             zpages_under_cipher: true,
+            // Room enough that the gate moves by the test alone.
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts).unwrap();
@@ -161,6 +163,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         mem: cur.mem.clone(),
         frozen: cur.frozen.clone(),
         gen: cur.gen + 1,
+        forms_gen: cur.gen + 1,
         lives: cur.lives,
         replaced: std::sync::Mutex::new(Vec::new()),
         mean_key_bytes: cur.mean_key_bytes,
@@ -708,6 +711,7 @@ fn a_form_built_before_its_segments_envelope_is_written_after_it() {
             zpages_min_bytes: 0,
             zpages_eager: true,
             scan_block_cache: false,
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let n = 20_000u32;
@@ -829,6 +833,7 @@ fn an_owed_forms_failed_sync_is_kept_and_a_failed_write_is_not() {
             zpages_eager: true,
             scan_block_cache: false,
             one_file: false,
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts).unwrap();
@@ -1594,7 +1599,7 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         let before = pager.counts().fills;
         let last = key(2 * KEYS - 4);
         assert_eq!(
-            advance_piece(p, 0, &last, &db.r),
+            advance_piece(p, 0, p.blob.keys(), &last, &db.r),
             p.blob.keys() - 2,
             "{what}"
         );
@@ -1617,6 +1622,64 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The bounds of a piece and of the snapshot against a partition whose keys
+/// are in two groups of one head each, under a cipher: a walk reads each of
+/// the source's keys once and a few a block, and finds what every boundary's
+/// record gives.
+#[test]
+fn a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once() {
+    const GROUP: usize = 16_000;
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-group-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(7)),
+        l0_trigger: 100,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let fill = |db: &mut Db, step: usize, tail: &str| {
+        for g in ["a", "b"] {
+            for i in (0..GROUP).step_by(step) {
+                db.put(format!("{g}/orders/{i:012}{tail}").as_bytes(), b"v");
+            }
+        }
+        db.commit().unwrap();
+    };
+    fill(&mut db, 1, "");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Keys of two lengths, so that each that ties is read, past a stride of
+    // the piece's heads between two boundaries' groups.
+    fill(&mut db, 7, "/x");
+    fill(&mut db, 5, "/line");
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let _op = db.op();
+    let segs = db.segs();
+    assert_eq!(
+        segs.iter().map(|s| s.level > 0).collect::<Vec<_>>(),
+        [true, false],
+        "the premise: a piece over one partition"
+    );
+    let (seg, p) = (&segs[0], &segs[1]);
+    assert!(p.blob.keys() > 4 * crate::ordindex::TOP_STRIDE);
+    let key_at = |r: usize, out: &mut Vec<u8>| db.r.cache_key_at(seg, r, out);
+    let counts = &db.shared.asks;
+    let walk = |by_heads| {
+        BOUNDS_READ.set(0);
+        let at = piece_bounds_rested(seg, p, (by_heads, counts), &db.r, &key_at).unwrap();
+        (at, BOUNDS_READ.get())
+    };
+    let (by_records, _) = walk(false);
+    let (at, read) = walk(true);
+    assert_eq!(at, by_records);
+    let most = p.blob.keys() + 4 * seg.blocks();
+    assert!(read <= most, "{read} keys read, past {most}");
+    drop(_op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The bounds a scan walks for a build rest, so the scan's cursor over the
@@ -1722,6 +1785,47 @@ fn a_scan_of_values_in_line_reads_no_record_to_be_sized() {
         assert_eq!(seen, n);
     }
     assert_eq!(looks(), before, "records read to size the scans");
+}
+
+/// A scan that asks ahead (`ReadAdvice::Prefetch`) hands over every key of a
+/// store under a cipher that holds deleted ones, whose walks stop at their
+/// bytes and say where (`Reader::scan_walk`): none is cut into the windows of
+/// the asks, whose walks say nothing of where they ended.
+#[test]
+fn a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end() {
+    const KEYS: u32 = 3 * SCAN_REST as u32;
+    let dir = std::env::temp_dir().join(format!("supdb-next-ask-stops-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(7)),
+        read_advice: ReadAdvice::Prefetch,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..KEYS {
+        db.put(&rest_key(i), &[7; 8000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for i in (0..KEYS).step_by(3) {
+        db.delete(&rest_key(i));
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    {
+        let _e = r.entered();
+        let fits = r.rest_keys(b"", SCAN_REST);
+        assert_eq!(fits, None, "premise: walks that stop at their bytes");
+    }
+    assert!(page_of(r.state().mean_key_bytes, 1) < SCAN_REST, "premise");
+    let mut seen = Vec::new();
+    r.scan(b"", usize::MAX, |k, _| seen.push(k.to_vec()))
+        .unwrap();
+    let want: Vec<_> = (0..KEYS).filter(|i| i % 3 != 0).map(rest_key).collect();
+    assert!(seen == want, "{} keys of {}", seen.len(), want.len());
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What `r`'s slot says of what it holds of the store's files
@@ -1938,6 +2042,13 @@ std::thread_local! {
     /// The most of the writer's operations this thread had nested
     /// (`nested`).
     static DEEPEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The keys this thread's bounds walks read (`bounds_read`).
+    static BOUNDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A bounds walk is to read a key (`Reader::bounds_rest`).
+pub(super) fn bounds_read() {
+    BOUNDS_READ.set(BOUNDS_READ.get() + 1);
 }
 
 /// One of the writer's operations begins, `deep` of them in progress with
@@ -2336,4 +2447,36 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
         steps += w.steps;
     }
     assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
+}
+
+/// A block's state asked while a cursor of the handle is at rest is a read
+/// like any other: it reads the partition's keys with the slot saying from
+/// where it may be lent them, and leaves the rest as it found it.
+#[test]
+fn a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest() {
+    let d = std::env::temp_dir().join(format!("supdb-next-state-rest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(13)),
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..4000u32 {
+        db.put(format!("k{k:05}").as_bytes(), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    let mut c = h.cursor(b"", usize::MAX);
+    c.next_value().unwrap();
+    let resting = || h.shared.readers.page_is_idle_at(h.own());
+    assert!(resting(), "the premise: the cursor rests");
+    // A read of the files with the slot saying it holds nothing panics in a
+    // build with assertions (`pager::debug_pinned`).
+    h.block_state(b"k00001");
+    assert!(resting(), "the rest, once it has answered");
+    drop(c);
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
 }

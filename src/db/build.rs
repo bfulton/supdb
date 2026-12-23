@@ -87,14 +87,16 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
 }
 
 /// The first rank of the piece `p` at or past `from` whose key is not below
-/// `bound`, in a store under a cipher: a bounds walk's step over it
-/// (`OrdIndex::advance_below`). The heads between are passed by the top
-/// level, which is in memory from the first seek on, so that a step reads a
-/// stride of them and the keys that tie however far it goes, with a rest
-/// before each key (`Reader::bounds_rest`).
-pub(super) fn advance_piece(p: &Seg, from: usize, bound: &[u8], rd: &Reader) -> usize {
+/// `bound`, or `end` where every key before it is, in a store under a cipher:
+/// a bounds walk's step over it (`OrdIndex::advance_below_to`). Where the
+/// bound's heads begin in a stride past `end`, it answers that stride's
+/// first rank. The heads between are passed by the top level, which is in
+/// memory from the first seek on, so that a step reads a stride of them and
+/// the keys that tie however far it goes, with a rest before each key
+/// (`Reader::bounds_rest`).
+pub(super) fn advance_piece(p: &Seg, from: usize, end: usize, bound: &[u8], rd: &Reader) -> usize {
     let from = p.ord.stride_window(bound).map_or(from, |w| from.max(w.0));
-    p.ord.advance_below(from, bound, |r| {
+    p.ord.advance_below_to(from, end, bound, |r| {
         rd.bounds_rest();
         p.raw().key_at(r)
     })
@@ -120,7 +122,7 @@ pub(super) fn piece_bounds_rested(
         p.blob.keys(),
         by_heads,
         |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-        |i, bound| advance_piece(p, i, bound, rd),
+        |i, end, bound| advance_piece(p, i, end, bound, rd),
         |r, out| {
             rd.bounds_rest();
             key_at(r, out)
@@ -139,7 +141,7 @@ fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec
         unsealed.len(),
         rd.bounds_by_heads(),
         |k| unsealed.seek(k),
-        |i, bound| unsealed.advance_below(i, bound),
+        |i, end, bound| unsealed.advance_below(i, end, bound),
         |r, out| {
             rd.bounds_rest();
             rd.cache_key_at(seg, r, out)
@@ -196,7 +198,7 @@ pub(super) fn bound_pieces_of(
                     p.blob.keys(),
                     by_heads,
                     |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                    |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                    |i, end, bound| p.ord.advance_below_to(i, end, bound, |r| p.raw().key_at(r)),
                     |r, out| raw_key_into(seg, r, out),
                 )?
             };
@@ -365,7 +367,9 @@ impl<'s> BuildCtx<'s> {
                             p.blob.keys(),
                             by_heads,
                             |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                            |i, bound| p.ord.advance_below(i, bound, |r| p.raw().key_at(r)),
+                            |i, end, bound| {
+                                p.ord.advance_below_to(i, end, bound, |r| p.raw().key_at(r))
+                            },
                             |r, out| self.rd.cache_key_at(seg, r, out),
                         )?
                     });
@@ -431,7 +435,7 @@ impl<'s> BuildCtx<'s> {
                 unsealed.len(),
                 rd.bounds_by_heads(),
                 |k| unsealed.seek(k),
-                |i, bound| unsealed.advance_below(i, bound),
+                |i, end, bound| unsealed.advance_below(i, end, bound),
                 |r, out| rd.cache_key_at(seg, r, out),
             )?
         };
@@ -1060,7 +1064,7 @@ impl<'s> BuildCtx<'s> {
         self.overlay_runs(src, mem, &pieces, unsealed, usize::MAX)
     }
     /// Every source's run over block `b`, summed: the entries a copy's
-    /// merge reads (`Reader::wide_copy_pays`).
+    /// merge reads (`Reader::copy_room`).
     pub(super) fn overlay_sum(table: &BlockTable, b: usize) -> usize {
         let bounds = table.snap_at.get();
         let snap = bounds.map_or(0, |sb| sb.live.over(b));
@@ -1098,10 +1102,12 @@ impl<'s> BuildCtx<'s> {
             .max(pieces.max().unwrap_or(0))
     }
     /// PROTOTYPE: a wide block's keys above the partition from `cursor`
-    /// on, at most `limit` from each source: each source seeked to the
-    /// cursor inside the block's run of it, and the runs merged as a
-    /// build merges whole ones. What a scan of a wide block walks, and
-    /// all it ever assembles of the block. Out of line, as `resnap` is: a
+    /// on, at most `limit` from each source and no more than
+    /// `WIDE_WINDOW`: each source seeked to the cursor inside the block's
+    /// run of it, and the runs merged as a build merges whole ones. What a
+    /// scan of a wide block walks, and all it ever assembles of the block,
+    /// whose length is the rent the walk pays (`Reader::wide_copy_pays`).
+    /// Out of line, as `resnap` is: a
     /// build without the `cipher` feature inlined both into
     /// `scan_blocks`, whose loop over the partitions then loaded and
     /// spilled their snapshot's fields ahead of every scan, used on paths
@@ -1116,10 +1122,16 @@ impl<'s> BuildCtx<'s> {
         wide: &WideBlock,
         window: (&[u8], usize),
     ) -> Result<Overlay<'a>> {
-        let (cursor, limit) = window;
+        let (cursor, limit) = (window.0, window.1.min(WIDE_WINDOW));
         let window_of =
             |s: &Snapshot, s0: usize, s1: usize| BuildCtx::window_of(s, s0, s1, cursor, limit);
         let mut frontier: Option<&[u8]> = None;
+        // Under a cipher the walk of the bounds rests, and the scan's cursor
+        // stands: they are walked before it (`Reader::snap_ahead`).
+        debug_assert!(
+            self.rd.shared.pager.is_none() || table.snap_at.get().is_some(),
+            "bounds walked under a standing cursor"
+        );
         let sb = table.snap_at(self.rd, src.seg, unsealed)?;
         let live = &sb.live;
         let snap = window_of(unsealed, live.at[b] as usize, live.at[b + 1] as usize);
@@ -1475,6 +1487,7 @@ impl<'s> BuildCtx<'s> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn materialize_with(
         &self,
         src: Sources,
@@ -1527,6 +1540,10 @@ impl<'s> BuildCtx<'s> {
             if let Cached::Wide(w) = &mut wide {
                 w.short = true;
             }
+            // The turn this ask took is the walk's to count, which comes
+            // next: a build and its first walk are one visit.
+            let turns = &self.rd.fs().short_turns;
+            turns.set(turns.get().saturating_sub(1));
             return Ok(wide);
         }
         if (floor > WIDE && !self.wide_copy) || covered {
@@ -1542,7 +1559,10 @@ impl<'s> BuildCtx<'s> {
                 None => self.wide_form(table, b, false, true),
             });
         }
-        let room = form_room(hi - lo + ov.over.len());
+        let mut room = form_room(hi - lo + ov.over.len());
+        if self.wide_copy {
+            room = room.min(self.rd.copy_part());
+        }
         let Some(mut cb) = self.copy_block(src, pr, lo..hi, &ov, room)? else {
             return Ok(self.wide_form(table, b, false, true));
         };
@@ -1825,7 +1845,10 @@ impl<'s> BuildCtx<'s> {
     /// PROTOTYPE: the merged copy of the ranks with the overlay laid over
     /// them; none where its keys and values come to more than `room` bytes
     /// or one key's to more than a form copies (`FORM_RUN_MAX`), and a copy
-    /// whatever they come to where `room` is `usize::MAX`.
+    /// whatever they come to where `room` is `usize::MAX`. A function of its
+    /// own in every build, so that its instructions are counted under its
+    /// name whatever its callers come to (`scripts/cost.sh`).
+    #[inline(never)]
     pub(super) fn copy_block(
         &self,
         src: Sources,

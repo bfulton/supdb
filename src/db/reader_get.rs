@@ -77,32 +77,18 @@ impl Reader {
     /// key, taken as a fence, must lie strictly above what came before it
     /// (the partition's last key, then the previous piece's last key) and
     /// inside the range. Returns each piece's fence boundary, or `None` when
-    /// something overlaps and a merge is what is needed.
+    /// something overlaps, or a piece's first or last key does not read, and
+    /// a merge is what is needed: it refuses a damaged input by its name.
     pub(super) fn promotion_chain(
         &self,
         range: &Fence,
         floor: Option<Vec<u8>>,
         pieces: &mut [usize],
     ) -> Option<Vec<Vec<u8>>> {
+        self.reads_pinned();
         if pieces.is_empty() {
             return None;
         }
-        let first_of = |si: usize| -> Option<Vec<u8>> {
-            let b = self.segs()[si].raw();
-            if b.keys() == 0 {
-                None
-            } else {
-                b.key_at(0).map(|k| k.to_vec())
-            }
-        };
-        let last_of = |si: usize| -> Option<Vec<u8>> {
-            let b = self.segs()[si].raw();
-            if b.keys() == 0 {
-                None
-            } else {
-                b.key_at(b.keys() - 1).map(|k| k.to_vec())
-            }
-        };
         // An empty piece has nothing to promote; leave it to the merge.
         if pieces.iter().any(|&si| self.segs()[si].blob.keys() == 0) {
             self.z_refused("promotion: an empty piece");
@@ -120,19 +106,39 @@ impl Reader {
             ));
             return None;
         }
-        pieces.sort_by_key(|&si| first_of(si));
-        let mut bounds = Vec::with_capacity(pieces.len());
-        let mut prev_last: Option<Vec<u8>> = floor;
+        // Each piece's first and last key where they lie, which the caller's
+        // pin holds, in the order of the first.
+        let mut ends = Vec::with_capacity(pieces.len());
         for &si in pieces.iter() {
-            let first = first_of(si)?;
+            let s = &self.segs()[si];
+            match (s.first_key(), s.last_key()) {
+                (Ok(Some(first)), Ok(last)) => ends.push((first, last, si)),
+                (first, last) => {
+                    self.z_refused(&format!(
+                        "promotion: an end of {} does not read: {:?} {:?}",
+                        s.name,
+                        first.err(),
+                        last.err()
+                    ));
+                    return None;
+                }
+            }
+        }
+        ends.sort_by_key(|&(first, ..)| first);
+        for (at, (_, _, si)) in pieces.iter_mut().zip(&ends) {
+            *at = *si;
+        }
+        let mut bounds = Vec::with_capacity(pieces.len());
+        let mut prev_last = floor.as_deref();
+        for (first, last, si) in ends {
             // Strictly above everything before it: the fence that opens
             // at the piece's first key above the last key before it.
-            if prev_last.as_ref().is_some_and(|pl| *pl >= first) {
+            if prev_last.is_some_and(|pl| pl >= first) {
                 self.z_refused(&format!(
                     "promotion: {} first {} not above {}",
                     self.segs()[si].name,
-                    String::from_utf8_lossy(&first),
-                    String::from_utf8_lossy(prev_last.as_deref().unwrap_or_default())
+                    String::from_utf8_lossy(first),
+                    String::from_utf8_lossy(prev_last.unwrap_or_default())
                 ));
                 return None;
             }
@@ -146,25 +152,25 @@ impl Reader {
             // (`tests/fences.rs`). So the fence is taken above whichever
             // of the two is higher, and a key that is the range's lower
             // fence, the empty key over the open one among them, has none.
-            let below: &[u8] = match &prev_last {
-                Some(pl) if pl.as_slice() > range.0.as_slice() => pl,
+            let below: &[u8] = match prev_last {
+                Some(pl) if pl > range.0.as_slice() => pl,
                 _ => &range.0,
             };
-            let b = match fence_above(below, &first) {
+            let b = match fence_above(below, first) {
                 Some(b) if range.1.as_ref().is_none_or(|h| b < h.as_slice()) => b.to_vec(),
                 Some(_) => {
                     self.z_refused(&format!(
                         "promotion: {} first {} outside the range",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
-                None if first.as_slice() <= range.0.as_slice() => {
+                None if first <= range.0.as_slice() => {
                     self.z_refused(&format!(
                         "promotion: {} first {} outside the range",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
@@ -172,13 +178,13 @@ impl Reader {
                     self.z_refused(&format!(
                         "promotion: {} first {} parts from the key before it past a fence's length",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
             };
             bounds.push(b);
-            prev_last = last_of(si);
+            prev_last = last;
         }
         Some(bounds)
     }
@@ -219,24 +225,24 @@ impl Reader {
     /// Put the segment mappings in `random` if they are not already there.
     ///
     /// A no-op unless the mode actually changes, so the steady state costs a
-    /// `Cell` load and a compare. On a change it is one `madvise` per live
-    /// segment -- a cost priced over a store of several segments, since the
-    /// earlier measurement was over a single mapping.
+    /// load and a compare. On a change it is one `madvise` for each segment
+    /// long scans walk or walked (`scan_enters`).
     /// Will this scan walk enough contiguous bytes for readahead to pay?
     ///
     /// The span is the limit times what a key costs on disk, taken from the
     /// segments themselves rather than assumed (`Db::mean_key_bytes_of`). It
     /// does not need to be tight: the crossing it is compared against is flat
     /// for a factor of three either side.
-    pub(super) fn scan_wants_readahead(&self, limit: usize) -> bool {
-        let mean = self.state().mean_key_bytes;
-        if mean == 0 {
-            // Nothing sealed: the scan is answered from the memtable and
-            // touches no mapping, so the advice is moot. Say no and leave the
-            // segments as they are rather than switching them for nothing.
-            return false;
+    ///
+    /// `None` where the span is nought, which one test asks of both: the
+    /// scan is of no key, or nothing is sealed, and a scan answered from the
+    /// memtable touches no mapping, so the segments are left as they are.
+    #[inline(always)]
+    pub(super) fn scan_wants_readahead(&self, limit: usize) -> Option<bool> {
+        match limit.saturating_mul(self.state().mean_key_bytes) {
+            0 => None,
+            n => Some(n >= self.opts.scan_readahead_bytes),
         }
-        limit.saturating_mul(mean) >= self.opts.scan_readahead_bytes
     }
 
     /// A read, scan or point, for the read mode the idle seals follow
@@ -286,11 +292,9 @@ impl Reader {
             }
             // A handle's read ends the write-only stretch too, said once a
             // commit as its count is.
-            if self.opts.merge_parallel_quiet > 0 {
-                self.shared
-                    .write_quiet
-                    .store(false, AtomicOrdering::Release);
-            }
+            self.shared
+                .write_quiet
+                .store(false, AtomicOrdering::Release);
         }
     }
 
@@ -308,28 +312,49 @@ impl Reader {
     #[cold]
     #[inline(never)]
     pub(super) fn advise_switch(&self, random: bool) {
-        self.set_advice_random(random);
-        // Segments only. A segment's pages are walked in whichever way the
-        // workload is walking them, so the advice follows the phase; the
-        // ordered companion is reached only by a binary search and a
-        // form file only by point reads and counts, and both are left on
-        // `MADV_RANDOM` in both.
-        for s in self.segs() {
-            if random {
-                s.blob.advise_random();
-            } else {
-                s.blob.advise_normal();
-            }
+        let word = &self.shared.advice;
+        if random {
+            word.fetch_or(ADVICE_FAR, AtomicOrdering::AcqRel);
+            self.far_again();
+        } else {
+            word.fetch_and(!ADVICE_FAR, AtomicOrdering::AcqRel);
         }
     }
 
-    /// Which mode the segment mappings are in: `true` is `MADV_RANDOM`.
+    /// The advice of a scan from `from`: the phase, and for a `long` one,
+    /// long enough to want readahead, the segments it reads first. Each
+    /// partition after them is asked of as the walk moves on to it
+    /// (`scan_enter`). The walk finds its first partition again: asked of
+    /// there, every short scan paid for the question.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn advise_scan(&self, long: bool, from: &[u8]) {
+        self.advise(!long);
+        if long {
+            let np = self.state().parts;
+            self.scan_enters(self.first_reaching(np, from), true);
+        }
+    }
+
+    /// Which phase the store advises its segment mappings by: `true` is
+    /// reads far apart, which are advised `MADV_RANDOM` but while the page
+    /// cache has room standing unused for what they bring in
+    /// (`Maint::fill_look`) or the writer commits with nobody reading
+    /// (`Maint::quiet_look`).
     ///
     /// The store's own record of what it last asked for, which is what a
     /// check needs to compare against the mappings themselves -- the
     /// interesting failure is the two disagreeing.
     pub fn advice_random(&self) -> bool {
-        self.shared.advice_random.load(AtomicOrdering::Relaxed)
+        self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
+    }
+
+    /// Whether a segment opened now is advised `MADV_RANDOM`: as the store's
+    /// first ones were, but while a fill stands. A long scan leaves the
+    /// kernel's advice to those it walks (`scan_enters`).
+    pub(super) fn opens_random(&self) -> bool {
+        self.opts.read_advice.starts_random()
+            && self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL == 0
     }
 
     /// Whether reads route to the pieces over their range, for a test to
@@ -686,6 +711,7 @@ impl Reader {
             convert_ask_unmoved: get(&ev.convert_ask_unmoved),
             job_end_drives: get(&ev.job_end_drives),
             cross_raw_asks: get(&ev.cross_raw_asks),
+            cross_ask_bytes: get(&ev.cross_ask_bytes),
             buy_crosses: get(&ev.buy_crosses),
             land_budget_reads: get(&ev.land_budget_reads),
             raw_redrops: get(&ev.raw_redrops),
@@ -731,9 +757,11 @@ impl Reader {
             census_read_faults: rd.stat(|s| &s.zcrflt),
             census_scans: rd.stat(|s| &s.zcscans),
             census_scan_faults: rd.stat(|s| &s.zcsflt),
+            census_scan_keys: rd.stat(|s| &s.zcskeys),
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
             census_cpu_ns: rd.stat(|s| &s.zcfcpu),
+            census_read_wait_ns: get(&ev.read_waits),
             census_t_f_ns: get(&ev.census_costs[0]),
             census_t_hit_ns: get(&ev.census_costs[1]),
             census_t_hit_scan_ns: get(&ev.census_costs[2]),
@@ -788,10 +816,17 @@ impl Reader {
             ask_join_ms: get(&ev.ask_join_ms),
             rewarm_trims: get(&ev.rewarm_trims),
             rewarm_trim_bytes: get(&ev.rewarm_trim_bytes),
+            fill_looks: get(&ev.fill_looks),
+            fills: get(&ev.fills),
+            fill_ends: get(&ev.fill_ends),
+            seg_advices: get(&ev.seg_advices),
+            quiets: get(&ev.quiets),
             raw_rewarms: get(&ev.raw_rewarms),
             raw_rewarm_files: get(&ev.raw_rewarm_files),
             raw_rewarm_bytes: get(&ev.raw_rewarm_bytes),
             raw_rewarm_short: get(&ev.raw_rewarm_short),
+            refills: get(&ev.refills),
+            refill_left: get(&ev.refill_left),
             raw_settles: get(&ev.raw_settles),
             raw_settle_ms: get(&ev.raw_settle_ms),
             raw_maps: get(&ev.raw_maps),
@@ -3027,6 +3062,13 @@ impl Reader {
         // the answer, four a key of the work probe's (`scripts/cost.sh`,
         // read by instruction).
         let entered = self.enter();
+        // In the library's own unit tests every callback through one
+        // pointer, so that they compile the scan once and not a copy for
+        // each closure of a test's.
+        #[cfg(test)]
+        let mut f = f;
+        #[cfg(test)]
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
         let r = entered.r.scan_in(from, limit, f);
         entered.finish(r).map_err(crate::Error::from)
     }
@@ -3243,6 +3285,7 @@ impl Reader {
         self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
+        let stamped = self.zcensus_lapse();
         Cursor {
             r: self,
             view,
@@ -3253,6 +3296,7 @@ impl Reader {
             page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
+            stamped,
         }
     }
 
@@ -3406,6 +3450,159 @@ impl Reader {
                 Unlent(Some((self.shared.clone(), slot)))
             }
             _ => Unlent(None),
+        }
+    }
+
+    /// What a scan that finds the log or the state moved settles before it
+    /// walks. A handle of the caller's has no commit to look at its grant of
+    /// the records' place at, and looks here. Out of line, so that a scan's
+    /// entry is what it was without the look (`cost`, the `scan` probe).
+    #[inline(never)]
+    fn settle_moved(&self) -> Result<()> {
+        if self.counted {
+            self.hold_copies_look();
+        }
+        self.settle_pending()
+    }
+
+    /// `scan_body` under `ReadAdvice::Prefetch`, which never changes mode:
+    /// the segments are asked for the value bytes the scan will walk, before
+    /// it walks them, and a scan longer than one window of the asks is walked
+    /// a window at a time, so that what is asked for is what is walked next.
+    /// Out of line, and `f` taken whole: a scan that lent it from its own
+    /// frame kept it in memory for every other advice as well (`cost`, the
+    /// `scan` probe). The walks are over a pointer to it, one type whatever
+    /// the caller's.
+    #[cold]
+    #[inline(never)]
+    fn scan_asked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        span: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
+        let window = page_of(self.state().mean_key_bytes, 1);
+        // A walk that stops at its bytes says where itself, and is one walk:
+        // its first window is asked for.
+        if !STOPS && limit > window {
+            return self.scan_windows(from, limit, window, f);
+        }
+        self.prefetch_walk(from, limit.min(window));
+        self.scan_walked::<_, STOPS>(from, limit, span, f)
+    }
+
+    /// Ask the segments for the value bytes a scan of `limit` keys from
+    /// `from` walks (`ReadAdvice::Prefetch`), and say how many were asked
+    /// for. The scan ends by the key that is `limit` past `from` in the
+    /// partitions, and by that key of each piece: the first of them ends
+    /// the ask in every segment. Keys deleted in a newer source take the
+    /// scan on past it, over bytes fetched as they are touched. A plan that
+    /// cannot be built is dropped with its error, and leaves a scan that
+    /// fetches as it goes and not one that fails.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn prefetch_walk(&self, from: &[u8], limit: usize) -> u64 {
+        let segs = self.segs();
+        let np = segs.partition_point(|s| s.level > 0);
+        let mut end: Option<&[u8]> = None;
+        let first = self.first_reaching(np, from);
+        let mut left = limit;
+        for seg in &segs[first..np] {
+            let at = seg.raw().seek(from);
+            let held = seg.blob.keys() - at;
+            if held > left {
+                end = seg.raw().key_at(at + left);
+                break;
+            }
+            left -= held;
+        }
+        for seg in &segs[np..] {
+            let at = seg.raw().seek(from).saturating_add(limit);
+            end = [end, seg.raw().key_at(at)].into_iter().flatten().min();
+        }
+        let mut asked = 0;
+        // The partitions the walk reaches, and every piece.
+        let ahead = segs[first..np]
+            .iter()
+            .take_while(|s| end.is_none_or(|e| s.lo.as_slice() < e));
+        for seg in ahead.chain(&segs[np..]) {
+            #[cfg(debug_assertions)]
+            self.fs().asked_segs.set(self.fs().asked_segs.get() + 1);
+            let raw = seg.raw();
+            let n = end.map_or(seg.blob.keys(), |e| raw.seek(e)) - raw.seek(from);
+            if n > 0 {
+                asked += raw.prefetch_scan(from, n).unwrap_or(0);
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let fs = self.fs();
+            fs.asked.set(fs.asked.get() + asked);
+            fs.asks.set(fs.asks.get() + 1);
+        }
+        asked
+    }
+
+    /// A scan of more than a window of the asks, over the one state and at
+    /// the one commit this read pinned, `window` keys at a time: each walk
+    /// asks for its own values as it starts, at the first key after the last
+    /// the walk before it gave; an error where a full one gave none. The
+    /// walks are one scan to whoever counts them.
+    fn scan_windows(
+        &self,
+        from: &[u8],
+        limit: usize,
+        window: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<usize> {
+        let mut seen = 0usize;
+        let mut next: Vec<u8> = from.to_vec();
+        let mut last: Vec<u8> = Vec::new();
+        let own = (self.counted && self.slot.is_some()).then(|| self.own());
+        let counts = || {
+            let (tick, s) = (self.fs().scan_tick.get(), self.slot.map(|_| self.own()));
+            (tick, s.map(|s| s.hit.load(AtomicOrdering::Relaxed)))
+        };
+        loop {
+            let want = (limit - seen).min(window);
+            let mut handed = false;
+            let before = counts();
+            // Each walk advised by the scan's whole span, as the scan in
+            // one walk is.
+            self.prefetch_walk(&next, want);
+            let n = self.scan_walked::<_, false>(&next, want, limit, |k, v| {
+                handed = true;
+                if last.as_slice() != k {
+                    last.clear();
+                    last.extend_from_slice(k);
+                }
+                f(k, v)
+            })?;
+            if seen > 0 {
+                let after = counts();
+                let blocks = after.0 != before.0;
+                if blocks {
+                    self.uncount_scan(after.1 != before.1);
+                }
+                if let Some(s) = own {
+                    s.scans.fetch_sub(1, AtomicOrdering::Relaxed);
+                    s.blockpath
+                        .fetch_sub(u64::from(blocks), AtomicOrdering::Relaxed);
+                }
+            }
+            seen += n;
+            if n < want || seen >= limit {
+                return Ok(seen);
+            }
+            if !handed {
+                return Err(page_of_no_values());
+            }
+            // The least key above the last: the last with a zero after it.
+            next.clear();
+            next.extend_from_slice(&last);
+            next.push(0);
         }
     }
 
@@ -3706,18 +3903,35 @@ impl Reader {
         from: &[u8],
         limit: usize,
         span: usize,
+        f: F,
+    ) -> Result<usize> {
+        if self.opts.read_advice == ReadAdvice::Prefetch {
+            return self.scan_asked::<F, STOPS>(from, limit, span, f);
+        }
+        self.scan_walked::<F, STOPS>(from, limit, span, f)
+    }
+
+    /// `scan_body` past what `ReadAdvice::Prefetch` asks for.
+    #[inline(always)]
+    fn scan_walked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        span: usize,
         mut f: F,
     ) -> Result<usize> {
-        self.advise(!self.scan_wants_readahead(span));
-        // `Prefetch` never changes mode, so `advise` above is a no-op for it.
-        // Instead the segments are told exactly which value bytes this scan
-        // will walk, before it walks them. Errors are dropped: a plan that
-        // cannot be built is a scan that fetches the way it always did, not a
-        // scan that fails.
-        if self.opts.read_advice == ReadAdvice::Prefetch {
-            for seg in self.segs() {
-                let _ = seg.raw().prefetch_scan(from, limit);
-            }
+        let long = match self.scan_wants_readahead(span) {
+            Some(long) => long,
+            // Asked of the span, which is the product's own: a walk of a
+            // longer scan (`scan_rested`, `scan_below`, `Cursor::fill`) is
+            // of one key at the least, so a limit of nought is a scan's
+            // whole span.
+            None if span == 0 => return Ok(0),
+            None => false,
+        };
+        debug_assert!(limit > 0, "a walk of no key in a scan of {span}");
+        if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
+            self.advise_scan(long, from);
         }
         let gen = self.state().gen;
         // The snapshot outlives writes on both paths. With the block
@@ -3813,7 +4027,7 @@ impl Reader {
         // short of every write this one's look took from the log.
         if (use_cache || STOPS) && moved {
             let t = self.tick_start();
-            self.settle_pending()?;
+            self.settle_moved()?;
             self.scan_tick(2, t);
         }
         let t = self.tick_start();
@@ -3833,6 +4047,7 @@ impl Reader {
         // three, for a number nothing read.
         if use_cache {
             let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
+            self.note_walked(seen);
             // A walk that stopped at a window cut short of its sources says
             // so in its count's top bit (`WALK_CUT`), which no count of keys
             // reaches: one test of the answer in hand, where a compare with
@@ -3860,7 +4075,7 @@ impl Reader {
         // routed flush this is the shape the store is in. An earlier
         // version had this path, a refactor dropped it, and the scan axis
         // paid for it.
-        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+        if !self.state().segs_bare && !self.state().pieces_stand() {
             return self.scan_partitions(from, limit, mc, unsealed, f);
         }
         self.scan_merged::<F, false>(from, limit, mc, unsealed, f)
@@ -3926,7 +4141,7 @@ impl Reader {
         if cfg!(feature = "cipher") && stops {
             return self.scan_merged::<_, true>(from, limit, mc, &unsealed, f);
         }
-        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+        if !self.state().segs_bare && !self.state().pieces_stand() {
             return self.scan_partitions(from, limit, mc, &unsealed, f);
         }
         self.scan_merged::<_, false>(from, limit, mc, &unsealed, f)
@@ -4012,18 +4227,13 @@ impl Reader {
         let mem = &st.mem;
         let mut n = mem.log_end(self.log_bound.get());
         let seen = self.fs().log_seen.get();
-        // In steps of `UPKEEP_YIELD_ENTRIES` where the pass yields
+        // In steps (`FormsState::yield_step`) where the pass yields
         // (`Options::upkeep_yields`): the caller settles each step before
         // it reads the next, and asks between them whether the writer
         // wants its upkeep back. A step is not a short pass.
-        // Nor is any of it read before what the frozen tables left is
-        // settled (`settle_pending_more`).
         if self.understudy && self.opts.upkeep_yields {
-            let step = if self.fs().pending_frozen.borrow().is_empty() {
-                UPKEEP_YIELD_ENTRIES
-            } else {
-                0
-            };
+            let step = self.fs().yield_step.get();
+            debug_assert_eq!(step == 0, !self.fs().pending_frozen.borrow().is_empty());
             n = n.min(seen.saturating_add(step));
         }
         if seen == n {
@@ -4047,6 +4257,17 @@ impl Reader {
             self.fs().log_seen.set(n);
             return true;
         }
+        self.file_log(mem, seen..n, file);
+        self.fs().log_seen.set(n);
+        true
+    }
+
+    /// `sync_log`'s walk over the log's entries `run`: the slots created
+    /// since the snapshot, the slots written since its runs were copied,
+    /// and with `file` every write for the settle. Out of line, a loop over
+    /// every entry of the log with the registers to itself.
+    #[inline(never)]
+    fn file_log(&self, mem: &MemTable, run: std::ops::Range<usize>, file: bool) {
         let covered = self.fs().snap_entries.get();
         let mut added = self.fs().snap_added.borrow_mut();
         let mut pending = self.fs().pending.borrow_mut();
@@ -4064,7 +4285,7 @@ impl Reader {
             .as_ref()
             .map_or(usize::MAX, |(_, s)| s.log_at);
         let mut stale = self.fs().snap_stale.borrow_mut();
-        for i in seen..n {
+        for i in run {
             let (id, new) = mem.log_at(i);
             if i >= run_at {
                 stale.insert(id as u32);
@@ -4094,8 +4315,6 @@ impl Reader {
                 }
             }
         }
-        self.fs().log_seen.set(n);
-        true
     }
 
     /// Whether this handle's scan snapshot stands in `st`, a state
