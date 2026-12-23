@@ -901,7 +901,8 @@ fn a_handles_grant_of_the_records_place_is_given_back() {
     db.commit().unwrap();
     scan(&a);
     assert_eq!(stand(&db), 0, "a grant past a point read come near");
-    assert_eq!(a.fs().auto_grown.get(), 4096, "the budget before the grant");
+    let before = db.shared.auto_cache_bytes;
+    assert_eq!(a.fs().auto_grown.get(), before, "the budget it was");
     assert_eq!(
         db.shared.cache_copies_revokes.load(AtomicOrdering::Relaxed),
         1
@@ -909,6 +910,48 @@ fn a_handles_grant_of_the_records_place_is_given_back() {
     drop(a);
     assert_eq!(stand(&db), 0, "a grant given back once");
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A grant is of the store's budget, of which a handle has what the others
+/// leave: held to its place, or given back, beside another handle's bytes it
+/// leaves the handle the share it had.
+#[test]
+fn a_grant_held_or_given_back_is_of_the_whole_budget() {
+    let d = std::env::temp_dir().join(format!("supdb-next-whole-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_copies_fit: true,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..3000 {
+        db.put(format!("k{k:05}").as_bytes(), &[b'x'; 96]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    assert_eq!(a.scan(b"", 100, |_, _| {}).unwrap(), 100);
+    let _in = a.entered();
+    let grown = db.shared.auto_cache_bytes + (600 << 20);
+    a.fs().auto_grown.set(grown);
+    b.set_cache_bytes(grown / 3);
+    let before = a.cache_budget();
+    assert_eq!(before, grown - grown / 3, "the premise: a share");
+    let room = 4 * grown as u64;
+    assert!(a.grant_copies(room, before), "the premise: a grant");
+    let granted = a.cache_budget();
+    assert!(granted > before);
+    a.hold_copies_place(room);
+    assert_eq!(a.cache_budget(), granted, "held to the same place");
+    assert!(a.give_copies_back());
+    assert_eq!(a.cache_budget(), before, "given back");
+    drop(_in);
+    drop((a, b, db));
     let _ = std::fs::remove_dir_all(&d);
 }
 

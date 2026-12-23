@@ -3617,7 +3617,8 @@ impl Reader {
         let place = place.saturating_add(self.others_bytes());
         let fs = self.fs();
         if !fs.auto_credit.replace(true) {
-            fs.auto_base.set(now);
+            // The whole budget, as the grant is: a share is of it.
+            fs.auto_base.set(self.whole_budget());
             self.shared
                 .copies_stand
                 .fetch_add(1, AtomicOrdering::Release);
@@ -3695,8 +3696,11 @@ impl Reader {
             return;
         }
         let (place, _) = self.copies_place(page_cache);
+        // And what the other handles hold, which this one's share leaves
+        // out, as where it was granted.
         let place = usize::try_from(place)
             .unwrap_or(usize::MAX)
+            .saturating_add(self.others_bytes())
             .max(fs.auto_base.get());
         if place != fs.auto_grown.get() {
             fs.auto_grown.set(place);

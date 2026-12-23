@@ -3048,6 +3048,12 @@ impl Reader {
             // Its own panic, if it had one, gives way to the pass's.
             let _ = self.end_builder(a);
         }
+        // Its grant of the records' place goes with it.
+        if half.auto_credit.get() {
+            self.shared
+                .copies_stand
+                .fetch_sub(1, AtomicOrdering::Release);
+        }
         drop(half);
         let _e = self.entered();
         self.forms_drop_all();
