@@ -5307,6 +5307,11 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
             errs.push(format!("main.yml: {job}: no `{}`", line.trim()));
         }
     }
+    // What scripts/main-green.sh knows a look against another base by.
+    let named = "run-name: ${{ inputs.base && format('against {0}', inputs.base) || '' }}";
+    if !bare(text("main.yml")).contains(&named) {
+        errs.push("main.yml: a run by hand is not named for its base".into());
+    }
     // The shares of the duets, first to last.
     let shards = main_jobs.get("perf").and_then(|b| {
         b.iter()
@@ -5536,6 +5541,12 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         ("ci.yml", ", edited]", "]", "ci.yml runs on"),
         ("fuzz.yml", "github.run_id", "github.run_number", "run's id"),
         (
+            "main.yml",
+            "format('against {0}'",
+            "format('at {0}'",
+            "named for",
+        ),
+        (
             "cover.yml",
             "    timeout-minutes: 150\n",
             "",
@@ -5569,6 +5580,22 @@ fn a_check_that_stops_running_in_ci_is_seen() {
     );
     let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
     assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
+}
+
+/// The oldest Rust the crate builds with, as a reader of the usage guide
+/// is told it.
+#[test]
+fn the_usage_guide_names_the_oldest_rust() {
+    let read = |f: &str| std::fs::read_to_string(root().join(f)).unwrap_or_else(|e| panic!("{e}"));
+    let manifest = read("Cargo.toml");
+    let oldest = manifest
+        .lines()
+        .find_map(|l| l.strip_prefix("rust-version = \"")?.strip_suffix('"'));
+    let said = format!(
+        "It needs Rust {} or later.",
+        oldest.expect("a rust-version")
+    );
+    assert!(read("docs/rust.md").contains(&said), "no {said:?}");
 }
 
 /// The gate's ranges of the fuzz go through one function of check.sh

@@ -21,7 +21,8 @@ timing run and needs the machine to itself, and `cells` runs the suite's
 engine stands against each comparator, cell by cell. On a host with no
 cargo, `sh scripts/deps.sh` comes first.
 
-Rust stable with `rustfmt` and `clippy`; the browser reader also wants the
+The Rust that `rust-toolchain.toml` pins, with `rustfmt` and `clippy`, which
+rustup installs by that file; the browser reader also wants the
 `wasm32-unknown-unknown` target (`web/build.sh`). The `bench` group builds
 the comparators, which is a ten-minute C++ build the first time and needs
 libclang; `bench/scripts/libclang.sh` checks the host has one and installs

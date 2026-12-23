@@ -1,4 +1,7 @@
 name: main
+# A run by hand on main against a base of its own is a look: its verdict is
+# not main's, nor its head the next base (scripts/main-green.sh reads this).
+run-name: ${{ inputs.base && format('against {0}', inputs.base) || '' }}
 
 # Everything this project checks and measures, on main after every merge, by
 # hand on a branch (`gh workflow run main.yml --ref BRANCH`) and on a tag:
