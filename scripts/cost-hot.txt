@@ -344,3 +344,16 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
+# A read-modify-write's closure runs once the put is made and nothing is held,
+# so it may read or write the key, flush, or wait for a thread that does. What
+# the put is written over is copied out first, and `Reader::rmw` takes in the
+# put `MemTable::rewrite_in_place` made: 24.0 an operation in all where the
+# value keeps its length, and 46.3 and 32.9 fewer where it does not and over a
+# key appended to.
++shared_rmw: supdb::db::Reader::rmw 5
++shared_rmw: __memcpy_avx_unaligned_erms 22
++shared_rmw_resized: supdb::db::Reader::rmw 34
++shared_rmw_appended: __memcpy_avx_unaligned_erms 8.1
+# The first lengths of a writer's ranges are walked in place of a tree looked
+# through twice, so a writer whose values change length reuses what it leaves.
++shared_rmw_appended: supdb::db::MemTable::chunks_shared 0.64
