@@ -8224,6 +8224,82 @@ fn a_merge_refuses_a_segment_whose_keys_share_a_blocks_bytes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every record of a segment but the last says its value goes on into the
+/// next: `forge_segment`'s change, for records of a nine-byte key and one
+/// value.
+fn runs_on(sec: &mut [u8], h: &supdb::flatindex::Header) {
+    for rank in 0..h.nkeys - 1 {
+        let word: [u8; 4] = sec[h.dir_off + rank * 4..][..4].try_into().unwrap();
+        // Past the lengths and nine bytes of key, to four.
+        let at = h.recs_off + u32::from_le_bytes(word) as usize + 16;
+        let len = u16::from_le_bytes(sec[at..at + 2].try_into().unwrap());
+        assert_eq!(len, 5, "premise: the values as written");
+        let left = (h.recs_len - (at + 4 - h.recs_off)).min(16_000) as u16;
+        sec[at..at + 2].copy_from_slice(&left.to_le_bytes());
+    }
+}
+
+/// A store whose segment's records run on into each other, under a row that
+/// matches: its scans are refused and hand out no more than the file holds,
+/// verified at its open or at first read, and once every form a settle
+/// builds of the segment is built.
+#[test]
+fn a_store_scans_no_record_that_runs_on_into_the_next() {
+    for zpages in [supdb::ZPages::Off, supdb::ZPages::Always] {
+        let d = scratch("runs-on");
+        let o = Options {
+            compact: false,
+            publish_in_background: false,
+            zpages,
+            ..common::files(common::options())
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for k in 0..3_000u32 {
+            db.append(format!("key-{k:05}").as_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+        for forged in [false, true] {
+            if forged {
+                forge_segment(&d, runs_on);
+            }
+            for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
+                let o = Options {
+                    key_check: check,
+                    ..o.clone()
+                };
+                let mut db = match Db::open(&d, o) {
+                    Ok(db) => db,
+                    // An open that walks the records meets it there.
+                    Err(e) => {
+                        assert!(forged && check == supdb::KeyCheck::AtOpen, "{e}");
+                        let e = e.to_string();
+                        assert!(e.contains("a key's record does not read"), "{e}");
+                        continue;
+                    }
+                };
+                for settled in [false, true] {
+                    let what = format!("{zpages:?}, {check:?}, {settled}");
+                    for from in [0u32, 1_001] {
+                        let mut out = 0;
+                        let r = db.scan(
+                            format!("key-{from:05}").as_bytes(),
+                            usize::MAX,
+                            kv(&mut |k, v| out += k.len() + v.len()),
+                        );
+                        assert_eq!(r.is_err(), forged, "{what}: {r:?}");
+                        assert!(out <= 3_000 * 32, "{what}: {out} bytes handed out");
+                    }
+                    let _ = db.settle();
+                    let _ = db.zpages_settle();
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The route a store checked at first read keeps while it keeps damage,
 /// whatever became of the segments: damage kept with no piece failed
 /// (`Db::keep_damage`, a liar, since a real failure keeps its segment on

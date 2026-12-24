@@ -424,6 +424,83 @@ fn a_scan_hands_out_no_bytes_for_two_keys() {
     assert!(blob.scan_at(0, 2, kv(&mut |_, _| ())).is_err());
 }
 
+/// Records that each say their run goes on over the ones after, in the three
+/// shapes a scan's own loop reads: one value under the compact form's bound,
+/// several under it, and one past it in a full record. A walk is refused at
+/// the second of them and has handed out no more than the file holds, where
+/// it handed out the rest of the file again for each key; and a walk that
+/// ends at the last of a run's keys is refused as one that goes on is.
+#[test]
+fn a_scan_is_refused_at_a_record_that_runs_on_into_the_next() {
+    let one = |len: usize, n: usize| (0..n).map(|_| vec![7u8; len]).collect::<Vec<_>>();
+    for (what, keys, vs) in [
+        ("one value", 200usize, one(60, 1)),
+        ("several values", 200, one(60, 4)),
+        ("a full record", 6, one(20_000, 1)),
+    ] {
+        let m: Model = (0..keys)
+            .map(|i| (format!("k{i:04}").into_bytes(), vs.clone()))
+            .collect();
+        let good = written("hostile-runs-on", &m, 40_000, |_| ());
+        assert_eq!(taken(&good, b"k0000").len(), 16, "premise: {what}");
+        let (ko, _) = key_section(&good);
+        let h = flatindex::Header::parse(&good[ko..]).unwrap();
+        let end = ko + h.recs_off + h.recs_len;
+        let mut b = good.clone();
+        let mut says = 0;
+        for rank in 0..keys {
+            let (at, e_at) = record_at(&b, rank);
+            let compact = b[at + 2..at + 4] == 0x8000u16.to_le_bytes();
+            assert_eq!(compact, vs[0].len() == 60, "premise: {what}");
+            let n = vs.len();
+            if compact {
+                let left = (end - e_at - 4).min(flatindex::COMPACT_RUN - 1);
+                let len = left / n * n;
+                b[e_at..e_at + 2].copy_from_slice(&(len as u16).to_le_bytes());
+                says += len;
+            } else {
+                let left = end - e_at - 20;
+                b[e_at + 8..e_at + 12].copy_from_slice(&(left as u32).to_le_bytes());
+                says += left;
+            }
+        }
+        forge_row(&mut b);
+        assert!(says > 2 * b.len(), "premise: {what}: {says}");
+        // By its key a record is read for itself, once, whatever follows it.
+        let mut t = taken(&b, b"k0000");
+        t.retain(|t| !t.0.contains("read_all"));
+        assert_eq!(t, [], "{what}");
+        fn walks<B: Bytes>(what: &str, blob: &Blob<B>, size: usize) {
+            let keys = blob.keys();
+            for from in [0, keys / 2, keys - 2] {
+                for limit in [1, 2, keys] {
+                    let mut out = 0;
+                    let r = blob.scan_at(from, limit, kv(&mut |k, v| out += k.len() + v.len()));
+                    assert!(r.is_err(), "{what}: {limit} keys from {from}: {r:?}");
+                    assert!(out <= size, "{what}: {out} bytes of {size}");
+                }
+            }
+        }
+        for verify_index in [true, false] {
+            let opts = supdb::blob::BlobOptions {
+                verify_index,
+                ..Default::default()
+            };
+            walks(
+                what,
+                &Blob::open_with(SliceBytes(&b), opts).unwrap(),
+                b.len(),
+            );
+            let copied = Blob::open_with(Copying(b.clone()), opts).unwrap();
+            walks(what, &copied, b.len());
+        }
+        // By rank too, for a caller of the extents alone.
+        let blob = Blob::open(SliceBytes(&b)).unwrap();
+        assert!(blob.exts_at(0).is_none(), "{what}");
+        assert!(blob.exts_at(keys - 1).is_some(), "{what}: the last");
+    }
+}
+
 /// A block of one LZ4 stream longer than a chunk, which no writer makes, is
 /// refused by every read of it: a stream is decoded whole for each key that
 /// names a part of it, so a long one of many keys was decoded for all of

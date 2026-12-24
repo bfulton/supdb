@@ -2052,10 +2052,16 @@ impl Images for SegImages<'_> {
             return &[];
         };
         let off = off as usize;
-        match record_key_next(self.recs, off) {
-            Some((_, next)) => self.recs.get(off..next).unwrap_or(&[]),
-            None => &[],
+        let Some((_, end)) = record_key_next(self.recs, off) else {
+            return &[];
+        };
+        // A record that runs on into the next is no image of a page: the
+        // reads of it refuse it, and a page would hand it out.
+        let last = rank + 1 >= self.nkeys;
+        if !last && crate::flatindex::word_at(self.dir, rank + 1).is_none_or(|next| end > next) {
+            return &[];
         }
+        self.recs.get(off..end).unwrap_or(&[])
     }
 }
 

@@ -1370,10 +1370,14 @@ fn run_at(at: usize, off: u32) -> usize {
 /// `Blob::scan_at`: the records `$words` name, each a directory word, read
 /// in place from `$recs` and handed to `$f`, `$seen` and `$rank` moved on
 /// by each, until the first record of another shape, where the caller's
-/// general walk goes on. `$place` is the statement that says where the
-/// word `$w` puts its record in `$recs`, as `$off`: the word itself for a
-/// reader that holds the region whole (`$whole`), and for one that holds
-/// it by the piece the word less where its window of the region begins.
+/// general walk goes on. `$past` is the end of the last run handed over: a
+/// record that begins before it takes bytes that were handed out, and is
+/// refused, so that a walk hands out no more than the region holds; what the
+/// last run of a walk ended past is the caller's to ask. `$place` is the
+/// statement that says where the word `$w` puts its record in `$recs`, as
+/// `$off`: the word itself for a reader that holds the region whole
+/// (`$whole`), and for one that holds it by the piece the word less where its
+/// window of the region begins.
 /// A macro and not a function, and the place a statement and not a
 /// closure, so the first is the loop as it was written, statement for
 /// statement: as a function taking the callback by reference it read
@@ -1382,7 +1386,7 @@ fn run_at(at: usize, off: u32) -> usize {
 /// callback's second pointer.
 macro_rules! walk_fixed {
     ($recs:ident, $whole:expr, $words:expr, $f:ident, $seen:ident, $rank:ident,
-     $w:ident, $off:ident, $place:stmt) => {
+     $past:ident, $w:ident, $off:ident, $place:stmt) => {
         // `$seen` and `$rank` move by a record each, so both are moved once
         // where the loop ends, by the words it went past, and not at every
         // record: an instruction an entry of the loop each. A word is gone
@@ -1393,6 +1397,9 @@ macro_rules! walk_fixed {
         while let Some($w) = words.as_slice().first() {
             // `$off`, the record's place in `$recs`, from the word `$w`.
             $place
+            if $off < $past {
+                return Err(out_of_place());
+            }
             let Some(h) = $recs.get($off..$off + 4) else {
                 break;
             };
@@ -1458,6 +1465,7 @@ macro_rules! walk_fixed {
             let Some(k) = $recs.get(key_at..key_at + klen) else {
                 break;
             };
+            $past = a + elen;
             // One value is the common record, and it is emitted
             // without a division: the general run below divided
             // twice an entry, once for the stride and once inside
@@ -1469,11 +1477,6 @@ macro_rules! walk_fixed {
             } else {
                 if !elen.is_multiple_of(records) {
                     return Err(corrupt("fixed run's length is not a multiple of its count"));
-                }
-                // Of a run no compact record holds the general walk asks
-                // where the next record begins (`FlatIndex::at_full_in`).
-                if elen >= flatindex::COMPACT_RUN {
-                    break;
                 }
                 let w = elen / records;
                 let mut p = 0usize;
@@ -3764,6 +3767,9 @@ impl<B: Bytes> Blob<B> {
                 break;
             };
             let before = seen;
+            // The window ends where the record after it begins, so its last
+            // run ends no later.
+            let mut past = 0usize;
             walk_fixed!(
                 win,
                 false,
@@ -3771,6 +3777,7 @@ impl<B: Bytes> Blob<B> {
                 f,
                 seen,
                 rank,
+                past,
                 w,
                 off,
                 let Some(off) = (u32::from_le_bytes(*w) as usize).checked_sub(first) else {
@@ -3989,6 +3996,7 @@ impl<B: Bytes> Blob<B> {
                 .unwrap_or(&[])
                 .as_chunks::<4>()
                 .0;
+            let mut past = 0usize;
             walk_fixed!(
                 recs,
                 true,
@@ -3996,10 +4004,14 @@ impl<B: Bytes> Blob<B> {
                 f,
                 seen,
                 rank,
+                past,
                 w,
                 off,
                 let off = u32::from_le_bytes(*w) as usize
             );
+            if past > 0 && flatindex::word_at(dir, rank).is_some_and(|next| next < past) {
+                return Err(out_of_place());
+            }
         } else if self.src.piecewise() {
             return Err(by_the_piece());
         }

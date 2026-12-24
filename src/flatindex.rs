@@ -988,6 +988,11 @@ fn full_exts(n: usize, rest: &[u8]) -> Option<(&[Ext], usize)> {
     (inline <= tail_len).then_some((exts, tail_len))
 }
 
+/// The directory's word at `rank`, `None` past its last.
+pub(crate) fn word_at(dir: &[u8], rank: usize) -> Option<usize> {
+    rd_u32(dir, rank.checked_mul(4)?).map(|w| w as usize)
+}
+
 /// Whether directory words each name a record past the one before.
 pub(crate) fn words_ascend(words: &[[u8; 4]]) -> bool {
     let of = |w: &[u8; 4]| u32::from_le_bytes(*w);
@@ -3594,9 +3599,9 @@ impl FlatIndex {
         Some(())
     }
 
-    /// Whether the directory names each record past the one before it, as the
-    /// walk of a scan's common records takes it to: their loop asks the next
-    /// word of none but those of several values (`blob::walk_fixed`).
+    /// Whether the directory names each record past the one before it, as an
+    /// open that verifies a section holds it to. Where each record ends is
+    /// asked by the walks (`blob::walk_fixed`, `ends_before_the_next`).
     pub(crate) fn ascends(&self, sec: &[u8]) -> bool {
         let Some(dir) = sec.get(self.dir.0..self.dir.1) else {
             return false;
