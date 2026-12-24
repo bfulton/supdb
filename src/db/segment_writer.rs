@@ -1144,6 +1144,9 @@ pub(super) const RUN_BACK: u64 = 2 << STREAM_SHIFT;
 pub(super) struct WriterHelper {
     pub(super) shared: std::sync::Arc<HelperShared>,
     pub(super) thread: Option<std::thread::JoinHandle<()>>,
+    /// The forks behind the process that spawned it: a child of it has a
+    /// copy of all this and no thread (`db::forked`).
+    pub(super) forks: u64,
     /// The landings that woke the thread (`AlignedWriter::landed`).
     #[cfg(test)]
     pub(super) wakes: u64,
@@ -1383,6 +1386,7 @@ impl WriterHelper {
         Ok(WriterHelper {
             shared,
             thread: Some(thread),
+            forks: forked::forks_now(),
             #[cfg(test)]
             wakes: 0,
         })
@@ -1489,8 +1493,14 @@ impl WriterHelper {
         self.unpark();
     }
 
+    /// Told to stop and joined. In a child its process forked there is
+    /// nothing to join, and the handle is left as it is.
     pub(super) fn stop(&mut self) {
         if let Some(t) = self.thread.take() {
+            if self.forks != forked::forks_now() {
+                std::mem::forget(t);
+                return;
+            }
             self.shared.stop.store(true, AtomicOrdering::Release);
             t.thread().unpark();
             let _ = t.join();
@@ -1500,6 +1510,11 @@ impl WriterHelper {
     /// The thread joined: the error any of its syncs met, else the section
     /// pieces it hashed, if it was given a section.
     pub(super) fn finish(mut self) -> std::io::Result<Option<HelperRow>> {
+        // Asked ahead of the row's lock, which the thread may have held at
+        // the fork.
+        if self.forks != forked::forks_now() {
+            return Err(forked::refusal());
+        }
         self.stop();
         match self.shared.error.load(AtomicOrdering::Acquire) {
             0 => {}
