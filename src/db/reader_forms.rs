@@ -5501,6 +5501,9 @@ impl Reader {
                     && !self.cache_over_binds()
                     // A damaged block's records are in no copy.
                     && !table.is_unbuildable(b)
+                    // And a write with its cut left, the last of its
+                    // block's as they sort, drops the form.
+                    && resolved[group_end - 1].2 != LAZY_CUT
                 {
                     self.convert_settled(at, b, table);
                     // The walk a patch left the fill where it left a form
@@ -5776,8 +5779,12 @@ impl Reader {
         }
         // The record the key falls at does not read, and neither does what a
         // form of the block would hold: the walks build it, and answer that.
+        // Or the settle had resolved as many cuts as it may
+        // (`HANDLE_EXACT_MOST`), and the next walk of the block builds it.
         if cut == LAZY_CUT {
             self.unlist(at, b, table);
+            let dropped = &self.fs().uncut_dropped;
+            dropped.set(dropped.get() + 1);
             return Ok(());
         }
         if self.opts.commit_forms() && self.slot.is_none() {

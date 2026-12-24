@@ -608,8 +608,8 @@ pub struct Options {
     /// `memo_misses`). `supdb-nocachezpagesnomemo` is the arm with it off.
     #[doc(hidden)]
     pub zpages_memo: bool,
-    /// A partition served raw files a written
-    /// key the same way, under the block the ordered index's top level
+    /// A partition served raw files a key the writer settles
+    /// the same way, as one a caller's handle settles always is, under the block the ordered index's top level
     /// names (`OrdIndex::floor_stride`, a sample every block's first rank)
     /// with its cut left for the build, where the key's head lies strictly
     /// between two samples and the block holds no form a patch would need
