@@ -14,14 +14,20 @@ pub(super) fn raw_ahead_on(data_bytes: u64) -> bool {
 
 /// The last-level cache's bytes as the platform reports them, read once:
 /// the line `raw_ahead_on` draws, past which a raw
-/// walk's records come from memory rather than the cache. The size of the
-/// highest-level data or unified cache under
-/// `/sys/devices/system/cpu/cpu0/cache`, and 32 MiB where nothing says.
+/// walk's records come from memory rather than the cache. What the C
+/// library learned of the processor as the process started, where it says
+/// (`libc_llc`), since an open asks this and the kernel's files are a dozen
+/// to open and read; else the size of the highest-level data or unified
+/// cache under `/sys/devices/system/cpu/cpu0/cache`, and 32 MiB where
+/// nothing says.
 // The door (tests/data/door.txt): a /sys read of the machine (G3: Memory).
 #[allow(clippy::disallowed_methods)]
 pub(super) fn llc_bytes() -> u64 {
     static LLC: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LLC.get_or_init(|| {
+        if let Some(bytes) = libc_llc() {
+            return bytes;
+        }
         let mut best: Option<(u32, u64)> = None;
         for i in 0..16 {
             let dir = format!("/sys/devices/system/cpu/cpu0/cache/index{i}");
@@ -40,6 +46,21 @@ pub(super) fn llc_bytes() -> u64 {
             }
         }
         best.map_or(32 << 20, |(_, b)| b)
+    })
+}
+
+/// The size of the last-level cache as glibc's `sysconf` has it: the third
+/// level's, else the second's. `None` where it names neither, as off x86,
+/// and under any other C library, whose numbers for the two are its own.
+pub(super) fn libc_llc() -> Option<u64> {
+    if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+        return None;
+    }
+    // `_SC_LEVEL3_CACHE_SIZE` and `_SC_LEVEL2_CACHE_SIZE` of `bits/confname.h`.
+    [194, 191].into_iter().find_map(|name| {
+        // SAFETY: a question of the C library, which writes nothing.
+        let n = unsafe { libc::sysconf(name) };
+        u64::try_from(n).ok().filter(|&n| n > 0)
     })
 }
 
