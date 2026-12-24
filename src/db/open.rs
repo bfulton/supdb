@@ -1098,10 +1098,10 @@ impl Db {
     /// run's from its temp name.
     ///
     /// What the open replays from the log is visible from the open on, and
-    /// is not taken as durable: after a process kill it is read out of the
-    /// page cache, where a power cut can still take it, so the first
-    /// `sync` or `flush` after an open that replayed frames makes them
-    /// durable as it would frames committed since. A log file that begins
+    /// under `SyncPolicy::Always` is durable when the open returns. Under the
+    /// other policies the first `sync` or `flush` makes it so: after a
+    /// process kill it is read out of the page cache, where a power cut can
+    /// still take it. A log file that begins
     /// with a sector of zeroes, the first page of a file no sync ever
     /// covered and a power cut lost, is a log with nothing in it; a header
     /// that is neither a log's nor zeroes over its first sector is refused.

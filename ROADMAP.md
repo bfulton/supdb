@@ -258,10 +258,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   tear the store down after whoever waited for it has returned; under a cipher
   that panics the thread. The form builders do not: they drop what they hold
   under the count. Done when every such closure does as they do.
-- **A staged batch a dirty handle scanned, after a failed sync.** A handle
-  under `Isolation::Dirty` that scanned a batch staged on an ordered run scans
-  it still after its commit failed, where every other read has lost it. Done
-  when it loses it too.
 - **The rest of the unsafe code under Miri.** The `miri` group runs the key
   index, the block decoder and a segment's reads. Not run under it: `reserve`,
   `crypt`, `ordindex`, `block`, and in the store the radix index, the memtable

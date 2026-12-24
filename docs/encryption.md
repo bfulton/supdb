@@ -238,7 +238,7 @@ found. `tests/cipher.rs` and the `vault` module's tests hold each row.
 | a byte of a log record no header names yet | the log ends before it, as at a torn write, or the `open` is refused where a mark names more |
 | a byte of a log file's header | the `open` is refused |
 | a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. A file from before the slot's place is not read |
-| the store replaced by another under the same key, or taken back to before a mark you hold, or its log cut before it | the `open` is refused |
+| with [a mark you hold](#a-mark-you-hold): the store replaced by another under the same key, or taken back to before the mark, or its log cut before it | the `open` is refused |
 
 A log header the store wrote for another file, which a crash at a rotation
 leaves, reads as a log with nothing in it.
@@ -256,8 +256,9 @@ reads the id without the key.
 
 #### What is not detected
 
-- without a mark, the store taken back to an earlier state of itself: the
-  directory put back from an older copy, or the log cut at a record's end.
+- without a mark, another store under the same key put in this one's place, or
+  the store taken back to an earlier state of itself: the directory put back
+  from an older copy, or the log cut at a record's end.
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
 - with a mark, another history of the same store. A mark names a store and a
