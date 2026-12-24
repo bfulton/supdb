@@ -74,21 +74,23 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
 /// merge's cut goes by is the file, and not the keys and values in it, of
 /// which a file of short ones is many times the bytes.
 ///
-/// `held` answers from memory, 0 for a partition of no key and `None` for one
-/// kept out. The pieces are placed and the files asked only where two side by
-/// side pass it, which over many partitions of a full size is never.
+/// `held` answers a partition's bytes from memory, 0 for one of no key, and
+/// `free` whether one that is small is kept out of no join. The pieces are
+/// placed and the files asked only where two side by side pass both, which
+/// over many partitions of a full size is never.
 fn join_sizes<'a, R: Ranged>(
     parts: &[R],
     pieces: impl Iterator<Item = (&'a [u8], &'a Option<Vec<u8>>)>,
     small: u64,
-    held: impl Fn(usize, &R) -> Option<u64>,
+    held: impl Fn(&R) -> u64,
+    free: impl Fn(usize, &R) -> bool,
     file: impl Fn(&R) -> Option<u64>,
 ) -> Vec<Option<u64>> {
     let under = |bytes: u64| bytes == 0 || bytes < small;
     let mut may: Vec<bool> = parts
         .iter()
         .enumerate()
-        .map(|(i, p)| held(i, p).is_some_and(under))
+        .map(|(i, p)| under(held(p)) && free(i, p))
         .collect();
     if !may.windows(2).any(|w| w[0] && w[1]) {
         return Vec::new();
@@ -101,7 +103,7 @@ fn join_sizes<'a, R: Ranged>(
         if !(may[i] && (near(i + 1) || (i > 0 && near(i - 1)))) {
             return None;
         }
-        match held(i, p)? {
+        match held(p) {
             0 => Some(0),
             _ => file(p).map(|b| b.max(1)).filter(|&b| b < small),
         }
@@ -152,12 +154,14 @@ impl Maint {
         let small = (held / JOIN_PARTS).clamp(least / JOIN_SMALL, most / JOIN_SMALL);
         let (parts, pieces) = segs.split_at(np);
         let pieces = pieces.iter().map(|s| (s.lo.as_slice(), &s.hi));
-        let held = |i: usize, p: &std::sync::Arc<Seg>| {
-            let may = (i + 1 < np || last) && !out.contains(&p.name);
-            may.then(|| if p.blob.keys() == 0 { 0 } else { p.data.max(1) })
+        let held = |p: &std::sync::Arc<Seg>| match p.blob.keys() {
+            0 => 0,
+            _ => p.data.max(1),
         };
+        let free =
+            |i: usize, p: &std::sync::Arc<Seg>| (i + 1 < np || last) && !out.contains(&p.name);
         let file = |p: &std::sync::Arc<Seg>| vault::len(self.dir.join(&p.name)).ok();
-        let sizes = join_sizes(parts, pieces, small, held, file);
+        let sizes = join_sizes(parts, pieces, small, held, free, file);
         if !sizes.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
             return Ok(false);
         }
@@ -1334,7 +1338,9 @@ mod join_runs {
             };
             let index = |p: &Fence| parts.iter().position(|q| q == p).unwrap();
             let over = pieces.iter().map(|s| (s.0.as_slice(), &s.1));
-            let mut got = join_sizes(&parts, over, SMALL, |i, _| held[i], |p| file[index(p)]);
+            let bytes = |p: &Fence| held[index(p)].unwrap_or(0);
+            let free = |i: usize, _: &Fence| held[i].is_some();
+            let mut got = join_sizes(&parts, over, SMALL, bytes, free, |p| file[index(p)]);
             if got.is_empty() {
                 none += 1;
                 got.resize(n, None);
