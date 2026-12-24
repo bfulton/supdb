@@ -5932,11 +5932,12 @@ impl File {
         }
     }
 
-    /// The pages of `len` bytes at `at` handed to the device, waiting for
-    /// nothing: `sync_file_range` with the write flag on Linux, where it
+    /// The pages of `len` bytes at `at` handed to the device, waiting for none
+    /// to be written: `sync_file_range` with the write flag on Linux, where it
     /// is a hint the later fsync is shorter for; nothing on another
     /// platform, and nothing on an error, since the fsync that follows
-    /// writes whatever this did not.
+    /// writes whatever this did not. A device with much to write already
+    /// makes the caller wait for room in its queue.
     #[inline]
     pub(crate) fn start_writeback(&self, at: u64, len: u64) {
         #[cfg(target_os = "linux")]

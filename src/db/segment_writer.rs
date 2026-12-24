@@ -44,9 +44,13 @@ pub(super) struct AlignedWriter {
     /// because every record written asks how far the boundary is, and
     /// worked out it is a divide a record.
     pub(super) bound: u64,
-    /// Start the device on each piece as it lands: not for a file of a
-    /// store's data file, which hands its writes to the device itself.
+    /// Start the device on each piece as it lands (`begin_writeback`): not for
+    /// a file of a store's data file, which hands its writes to the device
+    /// itself.
     pub(super) writeback: bool,
+    /// The bytes it started the device on.
+    #[cfg(test)]
+    pub(super) begun: std::cell::Cell<u64>,
     /// `SegmentOptions::sync_ahead`; the thread once the file is that
     /// long; how far the writer's own syncs reach, which the thread syncs
     /// nothing below; and where the key section starts, for the thread's
@@ -156,6 +160,8 @@ impl AlignedWriter {
             piece: piece as u64,
             bound: 0,
             writeback: !placed,
+            #[cfg(test)]
+            begun: Default::default(),
             ahead,
             back: 0,
             stock: None,
@@ -386,8 +392,8 @@ impl AlignedWriter {
             pwritev_all(&self.file, self.written, &parts, &mut self.fault)?;
             self.written = stop;
             self.held_from = to;
-            if self.writeback && stop % piece == 0 {
-                self.file.plain().start_writeback(stop - piece, piece);
+            if stop % piece == 0 {
+                self.begin_writeback(stop - piece, piece);
             }
         }
         if self.ahead > 0 {
@@ -528,6 +534,22 @@ impl AlignedWriter {
             dst[done..].copy_from_slice(buffered);
         }
         Ok(())
+    }
+
+    /// The device started on `len` bytes just written at `at`, for the sync
+    /// that follows to be shorter. Not by the writer of a run whose commits
+    /// wait for no sync: a commit would wait there wherever the device has
+    /// much to write already, since the kernel holds up who asks for more
+    /// (its queue's `wbt_lat_usec`), and on one of Intel's processors that
+    /// was the longest commit of half the loads (`PERF_BASE=eee5b8bca sh
+    /// bench/scripts/duet.sh all supdb-ingest:load:60000` at d52071356). The
+    /// run's helper starts what it waits for, and a sync the rest.
+    fn begin_writeback(&self, at: u64, len: u64) {
+        if self.writeback && self.back == 0 {
+            #[cfg(test)]
+            self.begun.set(self.begun.get() + len);
+            self.file.plain().start_writeback(at, len);
+        }
     }
 
     /// A piece landed on the file: the helper, started where the first of
@@ -715,7 +737,8 @@ impl AlignedWriter {
 
     /// The finish begins, behind the run's last commit: no block is taken or
     /// given up from here, so none is made and no writeback is waited for, by
-    /// the helper or by one the finish's own writes would start.
+    /// the helper or by one the finish's own writes would start. Those start
+    /// the device themselves, no commit behind them (`begin_writeback`).
     pub(super) fn end_waits(&mut self) {
         self.back = 0;
         self.stock = None;
@@ -849,8 +872,8 @@ impl AlignedWriter {
         }
         let total = (held + self.buf.len()) as u64;
         self.written += total;
-        if self.writeback && hint {
-            self.file.plain().start_writeback(at, total);
+        if hint {
+            self.begin_writeback(at, total);
         }
         self.buf.clear();
         if self.ahead > 0 {
@@ -1075,7 +1098,7 @@ pub(super) const RUN_STOCKS_FROM: u64 = 2 << STREAM_SHIFT;
 /// back from the page cache, so the finish takes its row from the thread
 /// and reads nothing.
 ///
-/// The writeback hint (`vault::File::start_writeback`) moves a piece from this guest's
+/// The writeback hint (`AlignedWriter::begin_writeback`) moves a piece from this guest's
 /// page cache to the device's, and the fsync that closed a 40 MB segment
 /// still paid 24 ms after every piece's writeback had finished: the device
 /// flushing its own cache to what is behind it, which nothing but an fsync
