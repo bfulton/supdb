@@ -121,14 +121,6 @@ const LEVELS: &[(&str, &[&str])] = &[
     ("aarch64-apple-darwin", &[]),
 ];
 
-/// The flags every engine of this build was compiled with, as the row's
-/// `build` records them: the Rust flags cargo passed and the C and C++ flags
-/// `cc` read for the target. Refused where `.cargo/config.toml` did not
-/// reach the build -- its flags absent, or the level missing from the Rust
-/// side because a `RUSTFLAGS` replaced them -- for a target it names: such a
-/// build compiles the C and C++ comparators with `cc`'s frame pointers and the
-/// host compiler's protections, and RocksDB without the CRC instruction the
-/// engine uses, and its rows would be read as this suite's.
 /// The engine's features this binary links: `cipher`, or `none` for the
 /// library as it ships.
 fn engine_features() -> &'static str {
@@ -139,6 +131,47 @@ fn engine_features() -> &'static str {
     }
 }
 
+/// The first line of what the C or the C++ compiler says of its version.
+fn compiler(cpp: bool) -> String {
+    let c = cc::Build::new().cpp(cpp).get_compiler();
+    let said = Command::new(c.path()).arg("--version").output();
+    said.ok()
+        .and_then(|o| {
+            String::from_utf8(o.stdout)
+                .ok()?
+                .lines()
+                .next()
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// The profile's level, and what the environment sets of the release
+/// profile over the manifest.
+fn profile() -> String {
+    let mut said = format!(
+        "opt-level {}",
+        std::env::var("OPT_LEVEL").unwrap_or_default()
+    );
+    for v in ["LTO", "CODEGEN_UNITS", "OPT_LEVEL"] {
+        let v = format!("CARGO_PROFILE_RELEASE_{v}");
+        println!("cargo:rerun-if-env-changed={v}");
+        if let Ok(set) = std::env::var(&v) {
+            said.push_str(&format!(" {v}={set}"));
+        }
+    }
+    said
+}
+
+/// The flags every engine of this build was compiled with, as the row's
+/// `build` records them: the Rust flags cargo passed and the C and C++ flags
+/// `cc` read for the target, with the compilers that took them and the
+/// profile where the environment moves it from the manifest's. Refused where `.cargo/config.toml` did not
+/// reach the build -- its flags absent, or the level missing from the Rust
+/// side because a `RUSTFLAGS` replaced them -- for a target it names: such a
+/// build compiles the C and C++ comparators with `cc`'s frame pointers and the
+/// host compiler's protections, and RocksDB without the CRC instruction the
+/// engine uses, and its rows would be read as this suite's.
 fn build_flags() -> Result<String, String> {
     let target = std::env::var("TARGET").unwrap_or_default();
     let under = target.replace('-', "_");
@@ -153,9 +186,13 @@ fn build_flags() -> Result<String, String> {
     // with the cipher is no row of the build without it.
     let features = engine_features();
     let stamp = format!(
-        "supdb features: {features}; rustflags: {rustflags}; {cflags}: {}; {cxxflags}: {}",
+        "supdb features: {features}; rustflags: {rustflags}; {cflags}: {}; {cxxflags}: {}; \
+         cc: {}; c++: {}; profile: {}",
         get(&cflags),
-        get(&cxxflags)
+        get(&cxxflags),
+        compiler(false),
+        compiler(true),
+        profile()
     );
     let Some((_, features)) = LEVELS.iter().find(|(t, _)| *t == target) else {
         return Ok(stamp);
@@ -203,10 +240,18 @@ fn whole() -> bool {
 /// The link of `bench` that does it: GCC's, through GNU ld, since the linker
 /// rustc brings reads none of GCC's objects of that kind and would link the
 /// ordinary ones beside them with no word. `check.sh figures` reads the
-/// binary for what the link leaves.
+/// binary for what the link leaves. GCC's warning of an allocation larger
+/// than any object can be is off at this link, where alone it sees across
+/// RocksDB's files: some thirty lines of it, all of RocksDB's own, at every
+/// link, cached builds too, would hide a warning that says something.
 fn whole_program() {
     if whole() {
-        for arg in ["-flto=auto", "-O3", "-fuse-ld=bfd"] {
+        for arg in [
+            "-flto=auto",
+            "-O2",
+            "-fuse-ld=bfd",
+            "-Wno-alloc-size-larger-than",
+        ] {
             println!("cargo:rustc-link-arg-bin=bench={arg}");
         }
     }

@@ -37,38 +37,36 @@ rocksdb-tuned-nosync rocksdb-tuned-nosync-smallbuffers SIZE --passes
 load,read,read-threaded,scan,mixes,beside`, `--reps 5`, `5` and `3`, at
 `90c9c0a5c`).
 
-**Level 0 and the level sizes**, of the arms of small buffers. At three
-million keys, ordered and shuffled loads of both arms, six rounds a sitting,
-eight files over four read 1.06x-1.33x on six of the eight cells by most
-rounds and level on the durable ordered load. Level sizes scaled to the
-buffer read the durable shuffled load 0.901 and 0.952 and are RocksDB's
-defaults (`SUPDB_ROCKS_L0=8` and `SUPDB_ROCKS_LEVELS=1` against none, `bench
-run --scale quick --top 3000000 --bottom 3000000 --reps 1 --passes load
---arms rocksdb-tuned,rocksdb-tuned-nosync`, the options rotated within each
-round, at `b5213446`). Two buffers merged at a flush, where RocksDB merges
-one, read the durable shuffled load faster by most rounds of both sittings
-and the buffered one slower by most of both, so the arm merges one
-(`SUPDB_ROCKS_MERGE=2` against none, the same command, at `d73932bc`). Level
-0's slowdown and stop keep RocksDB's distance from the trigger, sixteen and
-thirty-two files past it: at 20 and 36 over a trigger of eight, the buffered
-shuffled load meets the slowdown in two runs of six
-(`shuffled_stalls_l0_delays` 1, the same command, at `26e8d67a`). Level 0 at
-eight files beside RocksDB's own buffers (`l0eight`) reads level or slower on
-the durable loads at three million keys, 0.93x-0.98x, and level on the
-buffered, so the tuned arm keeps four (`bench/scripts/pair.sh rocksdb-tuned
-rocksdb-tuned-l0eight 3000000 --passes load,read,read-threaded,scan,mixes`,
-at `92e93ad8`).
+**Level 0 and the level sizes**, of the arms of small buffers. At three million
+keys, ordered and shuffled loads of both arms, six rounds a sitting, eight files
+over four read 1.06x-1.33x on six of the eight cells by most rounds and level on
+the durable ordered load. Level sizes are RocksDB's defaults, held in the same
+runs against sizes scaled to the buffer (`SUPDB_ROCKS_L0=8` and
+`SUPDB_ROCKS_LEVELS=1` against none, `bench run --scale quick --top 3000000
+--bottom 3000000 --reps 1 --passes load --arms
+rocksdb-tuned,rocksdb-tuned-nosync`, the options rotated within each round, at
+`b5213446`). Two buffers merged at a flush, where RocksDB merges one, read the
+durable shuffled load faster by most rounds of both sittings and the buffered
+one slower by most of both, so the arm merges one (`SUPDB_ROCKS_MERGE=2` against
+none, the same command, at `d73932bc`). Level 0's slowdown and stop keep
+RocksDB's distance from the trigger, sixteen and thirty-two files past it: at 20
+and 36 over a trigger of eight, the buffered shuffled load meets the slowdown in
+two runs of six (`shuffled_stalls_l0_delays` 1, the same command, at
+`26e8d67a`). Level 0 at eight files beside RocksDB's own buffers (`l0eight`)
+reads level or slower on the durable loads at three million keys, 0.93x-0.98x,
+and level on the buffered, so the tuned arm keeps four (`bench/scripts/pair.sh
+rocksdb-tuned rocksdb-tuned-l0eight 3000000 --passes
+load,read,read-threaded,scan,mixes`, at `92e93ad8`).
 
 **The pin of level 0's index and filter blocks.** With it over without: at a
-hundred thousand and a million keys, two sittings each, reads on three
-threads 1.22x-1.45x at the first and 1.18x-1.41x at the second, on two
-1.09x-1.54x and 0.99x-1.23x, and mixes B, C and D, with adjacent hot keys,
-1.06x-1.22x at the first.
-It costs at a million: scans 0.68x and 0.89x, the ordered load 0.88x and
-0.98x and mix A with adjacent hot keys 0.86x and 0.87x (`bench/scripts/pair.sh rocksdb-tuned
-rocksdb-tuned-nopin SIZE --passes load,read,read-threaded,scan,mixes`,
-`--reps 5` and `3`, at `90c9c0a5c`). The arm keeps it for the reads, and
-`rocksdb-tuned-nopin` is the arm without it.
+hundred thousand and a million keys, two sittings each, reads on three threads
+1.22x-1.45x at the first and 1.18x-1.41x at the second, on two 1.09x-1.54x and
+0.99x-1.23x, and mixes B, C and D, with adjacent hot keys, 1.06x-1.22x at the
+first. It costs at a million: scans 0.68x and 0.89x and mix A with adjacent hot
+keys 0.86x and 0.87x (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-nopin
+SIZE --passes load,read,read-threaded,scan,mixes`, `--reps 5` and `3`, at
+`90c9c0a5c`). The arm keeps it for the reads, and `rocksdb-tuned-nopin` is the
+arm without it.
 
 **Blocks of 16 KiB** over 4 KiB, at a hundred thousand and a million keys:
 reads on two threads 1.03x-1.22x in every sitting, scans 0.95x-1.47x and
@@ -155,7 +153,48 @@ hundred thousand (`SUPDB_MULTI_FORM=own` against `composite`, six alternated
 rounds a sitting, `bench run --scale quick --reps 1 --passes multi --arms
 lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync`, at `7501efd7`).
 
-## The store read through before each family of mixes
+**RocksDB's memtable kept.** `rocksdb-tuned-memtable` over `rocksdb-tuned`, and
+the same of the buffered pair, whose `sync` is otherwise RocksDB's flush: the
+two sittings of each cell, over one faster but for the open's time.
+
+| durable | 10K | 100K | 300K | 1M |
+|---|---|---|---|---|
+| Ordered load | 1.70 1.63 | 1.11 1.20 | 1.36 1.25 | 0.88 0.98 |
+| Shuffled load | 1.51 1.49 | 1.29 1.25 | 1.15 1.17 | 1.04 1.17 |
+| Point reads | 1.90 1.85 | 1.27 1.35 | 1.21 1.14 | 0.96 1.03 |
+| on three threads | 2.26 2.20 | 1.31 1.56 | 1.32 1.11 | 1.00 0.98 |
+| Scans | 1.23 1.31 | 1.22 1.26 | 1.16 1.64 | 0.77 0.78 |
+| on three threads | 1.49 1.33 | 1.07 1.24 | 1.36 1.11 | 1.01 0.97 |
+| Mix A | 1.13 0.91 | 1.07 1.04 | 1.02 0.93 | 1.21 1.11 |
+| Mix B | 1.52 1.39 | 1.19 1.22 | 1.16 1.04 | 1.05 1.13 |
+| Mix C | 1.74 1.76 | 1.30 1.35 | 1.19 1.15 | 1.05 1.11 |
+| Mix D | 1.02 0.99 | 1.28 1.38 | 1.44 1.38 | 1.26 1.25 |
+| Mix E | 1.38 1.26 | 1.26 1.40 | 1.39 1.29 | 1.08 1.13 |
+| Mix F | 1.14 1.03 | 1.28 1.16 | 1.27 1.02 | 1.08 1.23 |
+| Open after a crash, shuffled, its time | 1.11 1.00 | 1.25 1.05 | 0.92 0.94 | 0.97 1.02 |
+
+| buffered | 10K | 100K | 300K | 1M |
+|---|---|---|---|---|
+| Ordered load | 1.73 1.87 | 1.59 1.53 | 1.58 1.39 | 0.98 0.93 |
+| Shuffled load | 1.62 1.61 | 1.30 1.28 | 1.22 1.22 | 1.05 1.09 |
+| Point reads | 1.88 1.87 | 1.29 1.29 | 1.19 1.18 | 0.97 0.98 |
+| on three threads | 2.15 2.40 | 1.84 1.65 | 1.26 1.21 | 1.10 0.88 |
+| Scans | 1.09 1.33 | 1.15 1.30 | 0.90 1.20 | 1.10 1.08 |
+| on three threads | 1.03 1.37 | 1.12 1.22 | 1.21 1.17 | 1.06 1.04 |
+| Mix A | 0.82 1.06 | 1.10 1.04 | 0.91 0.89 | 1.03 0.97 |
+| Mix B | 1.20 1.55 | 1.60 1.03 | 1.16 1.12 | 1.04 1.04 |
+| Mix C | 1.31 2.38 | 1.54 1.01 | 1.19 1.08 | 1.00 0.99 |
+| Mix D | 1.05 0.96 | 1.39 1.33 | 1.55 1.50 | 1.22 1.15 |
+| Mix E | 1.49 1.55 | 1.24 1.24 | 1.36 1.39 | 1.08 1.10 |
+| Mix F | 0.84 0.99 | 1.26 1.62 | 1.24 1.23 | 1.06 1.04 |
+| Open after a crash, shuffled, its time | 1.09 0.97 | 1.02 1.14 | 0.98 0.94 | 0.94 0.95 |
+
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-memtable SIZE --passes
+load,read,read-threaded,scan,scan-threaded,mixes-scrambled,recover`, `--reps
+6` and 4 at a million, and the same of `rocksdb-tuned-nosync`, at
+`75fc5592c`).
+
+## The store read through before the mixes and the bursts
 
 FASTER runs no scans, so its first mix would follow its point reads where
 every other arm's follows threaded scans that have pushed the store's index
@@ -175,8 +214,9 @@ orders (`SUPDB_REWARM=none` against `SUPDB_REWARM=mixes,scrambled,lag`,
 | B and scrambled B | 1.00-1.22x | 0.84-1.19x, as every mix |
 | the lag bursts | level | 1.09-1.69x, faster in every pair |
 
-So the step leaves FASTER's mixes as they were. It would change FASTER's
-bursts, so no arm's store is read through before them. The effect on C
+So the step leaves FASTER's mixes as they were and makes its bursts faster,
+and every arm's store is read through before both, by the rule that a phase
+whose predecessor differs by arm begins from one state. The effect on C
 resolves at thirty reps and not at ten: C is a pass of some 17 ms at this
 size, and reads two speeds of the host by rep. The threaded mixes run on a
 store loaded for them, and are not read through.

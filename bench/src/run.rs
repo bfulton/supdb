@@ -10075,8 +10075,8 @@ impl Drop for FreshPages {
 }
 
 /// Where the runner reads every arm's store through before a timed phase
-/// (`rewarm`): before each mix family, the phases whose predecessor
-/// differs by arm and whose cells move with it. An arm with no ordered
+/// (`rewarm`): before every phase whose predecessor
+/// differs by arm. Before each mix family: an arm with no ordered
 /// scan runs neither the scan passes nor E nor the lag sweep's scans, so
 /// FASTER's first mix follows its threaded reads where every other arm's
 /// follows its threaded scans, and its scrambled family follows its D
@@ -10084,13 +10084,11 @@ impl Drop for FreshPages {
 /// scanning the store a hundred times over push out of the last-level
 /// cache what scans never read, a point read's slot table among it, and
 /// the first touches of the mix after them wait on memory where the arm
-/// with no scans has its index in the cache. A lag point's burst follows the
-/// scans of the point before, or for FASTER the burst before, and is not read
-/// through: the scanning arm's bursts read the same with or without it, and
-/// FASTER's read a half to two thirds faster after one, so there it would be a
-/// condition added and not one taken away. `SUPDB_REWARM` prices it,
-/// never set for a row: `none`, or the places to read through at,
-/// comma-separated, of `mixes`, `scrambled` and `lag`.
+/// with no scans has its index in the cache. And before each of the lag
+/// sweep's bursts that writes, which follows the scans of the point before,
+/// or for FASTER the burst before. `SUPDB_REWARM` prices it, never set for a
+/// row: `none`, or the places to read through at, comma-separated, of
+/// `mixes`, `scrambled` and `lag`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RewarmAt {
     mixes: bool,
@@ -10103,14 +10101,14 @@ impl RewarmAt {
         RewarmAt::parse(std::env::var("SUPDB_REWARM").ok().as_deref())
     }
 
-    /// The two families where the variable is unset, and the places it
+    /// Every place where the variable is unset, and the places it
     /// names where it is set, so that `none` or an empty value names none.
     fn parse(v: Option<&str>) -> RewarmAt {
         match v {
             None => RewarmAt {
                 mixes: true,
                 scrambled: true,
-                lag: false,
+                lag: true,
             },
             Some(v) => {
                 let has = |p: &str| v.split(',').any(|x| x.trim() == p);
@@ -14451,11 +14449,10 @@ mod tests {
     }
 
     /// Every arm's pass reads its store through before each mix family
-    /// (`RewarmAt`), two a pass, whether or not the arm scans -- the arm with
-    /// no ordered scan is the one whose predecessors differ -- and a pass of
-    /// neither family reads nothing through, the lag sweep's bursts
-    /// included; asked for them as well, the pass reads through before each
-    /// of the three bursts that write.
+    /// and each of the lag sweep's three bursts that write (`RewarmAt`), five
+    /// a pass, whether or not the arm scans -- the arm with no ordered scan is
+    /// the one whose predecessors differ -- and a pass of none of them reads
+    /// nothing through.
     #[test]
     fn a_pass_reads_its_store_through_before_each_phase_an_arm_reaches_by_another_road() {
         let root = std::env::temp_dir().join(format!("supdb-bench-rewarm-{}", std::process::id()));
@@ -14469,11 +14466,13 @@ mod tests {
         arms.push("faster");
         for arm in arms {
             let one = one_pass(arm, &root.join(arm), 2_000, 1, &plan, &payload, None).unwrap();
-            assert_eq!(one.rewarms, 2, "{arm}: the two families");
+            assert_eq!(one.rewarms, 5, "{arm}: two families and three bursts");
         }
-        plan.passes = Passes::parse("load,read,scan,scan-threaded,lag").unwrap();
-        let none = one_pass("supdb", &root.join("none"), 2_000, 1, &plan, &payload, None).unwrap();
-        assert_eq!(none.rewarms, 0, "no family");
+        for (passes, want) in [("load,read,scan,scan-threaded", 0), ("load,lag", 3)] {
+            plan.passes = Passes::parse(passes).unwrap();
+            let one = one_pass("supdb", &root.join("few"), 2_000, 1, &plan, &payload, None);
+            assert_eq!(one.unwrap().rewarms, want, "{passes}");
+        }
         let places = RewarmAt::parse(Some("mixes,scrambled,lag"));
         assert!(places.lag);
         // The lag sweep's bursts, read through where asked: those that write.
@@ -14857,12 +14856,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The places the variable names, and the two families where it is
-    /// unset.
+    /// The places the variable names, and all of them where it is unset.
     #[test]
-    fn the_read_throughs_places_are_the_families_unless_named() {
+    fn the_read_throughs_places_are_all_unless_named() {
         let unset = RewarmAt::parse(None);
-        assert!(unset.mixes && unset.scrambled && !unset.lag);
+        assert!(unset.mixes && unset.scrambled && unset.lag);
         for none in ["none", ""] {
             assert_eq!(
                 RewarmAt::parse(Some(none)),

@@ -40,9 +40,9 @@ pub struct Features {
     /// Whether a read checks what it fetches against a checksum the engine
     /// could have been opened to leave unchecked. Matched downward, since
     /// LMDB has none, so false for every arm of the rosters.
-    /// What no setting takes back -- a log's CRC at a replay, a segment's
+    /// What is checked elsewhere -- a log's CRC at a replay, a segment's
     /// row at an open, a cipher's tag at a decryption -- is not this axis;
-    /// `bench/DESIGN.md` lists it per engine (what each engine verifies).
+    /// `bench/ARMS.md` lists it per engine (*What each engine verifies*).
     pub checksums: bool,
     pub reopen_for_write: bool,
     pub read_your_writes: bool,
@@ -771,13 +771,19 @@ pub trait ThreadWriter {
 /// write through for as long as their handles live.
 pub type WriterOpener<'a> = Box<dyn FnOnce() -> Res<Box<dyn ThreadWriter + 'a>> + Send + 'a>;
 
-/// Every file under `p` at any depth, in the blocks the filesystem has
-/// given them rather than their lengths: a file's length can run past what
-/// was ever written to it, and a store that reserves a map it has not
-/// filled would be charged for the reservation. Measured on the arms here
-/// the two agree within a thousandth, so this is robustness against a
-/// sparse file rather than a correction to one -- but `du` is what a user
-/// checks, and `du` counts blocks.
+/// The bytes a file holds of what was written to it: the lesser of the
+/// blocks the filesystem has given it and its length to the end of a page.
+/// Its length alone runs past them where a store reserves a map it has not
+/// filled, as LMDB's writable one, and its blocks alone where a store
+/// allocates ahead of its writes, as RocksDB does for its log and its
+/// manifest and gives back when it closes the file. Neither is a price of
+/// what the store holds, so neither is counted, for any engine.
+fn held_bytes(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    (m.blocks() * 512).min(m.len().next_multiple_of(4096))
+}
+
+/// Every file under `p` at any depth, each by `held_bytes`.
 pub(crate) fn dir_size(p: &Path) -> u64 {
     let mut seen = std::collections::HashSet::new();
     dir_size_into(p, &mut seen)
@@ -796,11 +802,11 @@ fn dir_size_into(p: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> 
             if m.is_dir() {
                 total += dir_size_into(&e.path(), seen);
             } else if seen.insert((m.dev(), m.ino())) {
-                total += m.blocks() * 512;
+                total += held_bytes(&m);
             }
         }
     } else if let Ok(m) = std::fs::metadata(p) {
-        total = m.blocks() * 512;
+        total = held_bytes(&m);
     }
     total
 }
@@ -7698,13 +7704,13 @@ const ROCKS_WB_COMMITS: u64 = 4;
 
 /// The buffers RocksDB is given where a buffer is small: enough that a
 /// load at the suite's rate never has a buffer to wait for while the ones
-/// before it flush (`bench/ARMS.md`, the stall count).
+/// before it flush (`bench/EVIDENCE.md`, the stall count).
 const ROCKS_BUFFERS: u64 = 32;
 
 /// The files level 0 holds before RocksDB compacts it, where its default is
 /// four, in the arm of the small write buffers: paired beside them at three
 /// million keys, both loads of both arms read faster or level at eight in
-/// two sittings (`bench/ARMS.md`).
+/// two sittings (`bench/EVIDENCE.md`).
 const ROCKS_L0_TRIGGER: i32 = 8;
 
 /// The files level 0 takes past its compaction trigger before RocksDB slows
@@ -7840,8 +7846,8 @@ fn rocks_block_cache(bound: u64) -> Res<u64> {
 /// (`ROCKS_PRICED`): what the tuned arm's settings were chosen by, and what
 /// anyone who doubts one can pair again (`bench/ARMS.md`, *RocksDB's
 /// settings*). The rosters hold what shows the other side of a choice no
-/// one setting serves, `SmallBuffers`, and `Block4k` with LZ4 under a bound,
-/// and `--arms` opens the rest.
+/// one setting serves, `SmallBuffers`, `Memtable` in core, and `Block4k` with
+/// LZ4 under a bound, and `--arms` opens the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moved {
     /// Write buffers sized to the store (`rocks_write_side`) with level 0
@@ -7885,6 +7891,10 @@ enum Moved {
     /// The compactions its load queued left running at its `sync`, which
     /// flushes the memtables alone, as supdb's leaves a merge in flight.
     NoCompactionWait,
+    /// The memtable left as the load leaves it: a `sync` that syncs the log
+    /// and flushes nothing, so that a store no larger than a write buffer
+    /// is read from memory and a crashed one is replayed from its log.
+    Memtable,
 }
 
 /// The tuned arm a priced one is, but for the setting it moves.
@@ -7900,8 +7910,9 @@ enum Tuned {
 
 /// The arms that price one setting of the tuned RocksDB: the arm, the one
 /// it differs from, and the setting it moves. The rosters hold
-/// `-smallbuffers` everywhere and `rocksdb-tuned-lz4-block4k` under a bound.
-const ROCKS_PRICED: [(&str, Tuned, Moved); 26] = [
+/// `-smallbuffers` everywhere, `-memtable` in core and
+/// `rocksdb-tuned-lz4-block4k` under a bound.
+const ROCKS_PRICED: [(&str, Tuned, Moved); 29] = [
     (
         "rocksdb-tuned-smallbuffers",
         Tuned::Durable,
@@ -7980,6 +7991,12 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 26] = [
         Tuned::Buffered,
         Moved::NoCompactionWait,
     ),
+    ("rocksdb-tuned-memtable", Tuned::Durable, Moved::Memtable),
+    (
+        "rocksdb-tuned-nosync-memtable",
+        Tuned::Buffered,
+        Moved::Memtable,
+    ),
     (
         "rocksdb-tuned-norecyclelog",
         Tuned::Durable,
@@ -7992,6 +8009,7 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 26] = [
         Moved::RecycleOne,
     ),
     ("rocksdb-tuned-lz4-block4k", Tuned::Lz4, Moved::Block4k),
+    ("rocksdb-tuned-lz4-memtable", Tuned::Lz4, Moved::Memtable),
 ];
 
 /// `arm`'s row of `ROCKS_PRICED`.
@@ -8280,12 +8298,9 @@ impl Rocks {
     }
 
     /// The tuned configuration with commits that do not reach the device:
-    /// the buffered group's RocksDB. The buffered group ran RocksDB as it
-    /// ships (`rocksdb-nosync`: its 32 MB default block cache and no Bloom filter)
-    /// while the durable group ran it tuned, so every buffered cell
-    /// against RocksDB was read against a configuration no deployment
-    /// would choose; this is the one stated configuration in both groups,
-    /// differing from `rocksdb-tuned` in the sync alone.
+    /// the buffered group's RocksDB, in the durable group's configuration.
+    /// It differs from `rocksdb-tuned` in the sync and in what a sync
+    /// decides, the logs recycled in core.
     pub fn create_tuned_nosync(path: &Path) -> Res<Rocks> {
         Rocks::with(
             path,
@@ -8514,7 +8529,6 @@ impl Rocks {
     /// and, where its memtables hold nothing, every one, the log it is to
     /// write next being a retired file still of its old length.
     fn retired_logs_bytes(&self) -> u64 {
-        use std::os::unix::fs::MetadataExt;
         let of = |p: &rocksdb::properties::PropName| self.db.property_int_value(p).ok().flatten();
         let least = match self.memtable_entries() {
             Some(0) => u64::MAX,
@@ -8531,7 +8545,7 @@ impl Rocks {
             .flat_map(|files| files.flatten())
             .filter(|f| retired(&f.file_name()))
             .filter_map(|f| f.metadata().ok())
-            .map(|m| m.blocks() * 512)
+            .map(|m| held_bytes(&m))
             .sum()
     }
 }
@@ -8613,7 +8627,7 @@ pub fn opened_with(arms: &[String], bound: Option<u64>) -> Vec<(String, String)>
     said.extend(
         arms.iter()
             .filter(|a| a.starts_with("faster") && *a != "faster-smallpages")
-            .map(|a| (a.clone(), "pages of 2 MiB".to_string())),
+            .map(|a| (a.clone(), "asked for pages of 2 MiB".to_string())),
     );
     said
 }
@@ -8649,8 +8663,8 @@ fn rocksdb_settings(arms: &[String], bound: Option<u64>) -> Vec<(String, String)
 /// RocksDB's setting for it: a block a read fetches from a table file goes
 /// unchecked, where a block in the block cache is checked by no read and
 /// the memtable carries nothing to check. What it still checks, and what
-/// the option reaches in the suite's shape, is `bench/DESIGN.md`'s, what
-/// each engine verifies.
+/// the option reaches in the suite's shape, is in `bench/ARMS.md`, *What
+/// each engine verifies*.
 #[cfg(feature = "rocksdb")]
 fn rocks_read() -> rocksdb::ReadOptions {
     let mut read = rocksdb::ReadOptions::default();
@@ -8682,7 +8696,9 @@ fn rocks_range(db: &rocksdb::DB, from: &[u8], n: usize) -> Res<usize> {
     while it.valid() && seen < n {
         bytes += it.value().map(consume).unwrap_or(0);
         seen += 1;
-        it.next();
+        if seen < n {
+            it.next();
+        }
     }
     it.status().map_err(|e| e.to_string())?;
     Ok(bytes)
@@ -8877,6 +8893,10 @@ impl Engine for Rocks {
         }
         if self.moved == Some(Moved::NoCompactionWait) {
             return self.db.flush().map_err(|e| e.to_string());
+        }
+        if self.moved == Some(Moved::Memtable) {
+            self.db.flush_wal(true).map_err(|e| e.to_string())?;
+            return self.settle();
         }
         if self.tuned {
             let mut w = rocksdb::WaitForCompactOptions::default();
@@ -9112,15 +9132,9 @@ pub struct Lmdb {
     path: PathBuf,
     /// A read transaction held across operations, dropped when a write makes
     /// it stale.
-    ///
-    /// This adapter opened one per `get` and one per `range`. The comment
-    /// where it did called that "conservative against LMDB", which is exactly
-    /// backwards -- it is a cost LMDB pays and Supdb does not, since Supdb's
-    /// adapter caches its `Reader` across calls and rebuilds it only when
-    /// dirty. Worse, a transaction per lookup is the specific handicap the
-    /// architecture review criticised the design document's own LMDB adapter
-    /// for, and removing it there was worth 2.3x. Reproducing it here put the
-    /// same thumb on the same scale.
+    /// One for each `get` or `range` would be a cost LMDB pays and Supdb
+    /// does not, whose adapter keeps its `Reader` across calls and makes it
+    /// again only when dirty.
     txn: Option<heed::RoTxn<'static>>,
     /// MDB_NOSYNC: commit stops reaching the device.
     ///
@@ -9837,7 +9851,7 @@ mod faster_ffi {
 /// and it has no atomic batch: `write_batch` is its records upserted one
 /// by one.
 ///
-/// Sized as FASTER's own benchmark sizes it: a hash index of half the
+/// Sized with FASTER's own benchmark in view: its hash index, half the
 /// store's keys in buckets, rounded up to a power of two, and the hybrid
 /// log's memory at four times the store's records, so every rung the
 /// in-memory scales run stays in memory. A `sync` is a fold-over checkpoint,
@@ -10483,25 +10497,27 @@ macro_rules! roster {
             "supdb-cache256",
             "lmdb",
             "rocksdb-tuned",
+            "rocksdb-tuned-memtable",
             "rocksdb-tuned-smallbuffers",
             "rocksdb-plain",
             "supdb-nosync",
             "supdb-ingest",
             "lmdb-nosync-writemap",
             "rocksdb-tuned-nosync",
+            "rocksdb-tuned-nosync-memtable",
             "rocksdb-tuned-nosync-smallbuffers",
             $($also),*
         ]
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 18] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 20] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 16] = roster!();
+pub const ARMS: [&str; 18] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 18] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 20] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -14046,6 +14062,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// What a store's files are said to hold while it is open is what they
+    /// hold once it is closed, but for a tenth: what it allocates ahead of its
+    /// writes, or maps and has not filled, is no part of either.
+    #[test]
+    fn a_stores_bytes_are_those_it_holds_once_closed() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let keys: Vec<Vec<u8>> = (0..10_000)
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        let arms = ["supdb", "supdb-ingest"].into_iter();
+        #[cfg(feature = "lmdb")]
+        let arms = arms.chain(["lmdb", "lmdb-nosync-writemap"]);
+        #[cfg(feature = "rocksdb")]
+        let arms = arms.chain([
+            "rocksdb-tuned",
+            "rocksdb-tuned-nosync",
+            "rocksdb-tuned-memtable",
+            "rocksdb-tuned-nosync-memtable",
+        ]);
+        #[cfg(faster)]
+        let arms = arms.chain(["faster"]);
+        for arm in arms {
+            let dir = root.join(arm);
+            let mut e = open(arm, &dir, 1).unwrap();
+            for chunk in keys.chunks(1000) {
+                let items: Vec<(&[u8], &[u8])> =
+                    chunk.iter().map(|k| (&k[..], &[9u8; 100][..])).collect();
+                e.write_batch(&items).unwrap();
+            }
+            e.sync().unwrap();
+            e.settle().unwrap();
+            let open = dir_size(&dir);
+            assert!(e.size_bytes() <= open, "{arm}");
+            // FASTER's checkpoint writes its index whole, which is sized
+            // here to no count of keys.
+            let most = if arm == "faster" {
+                1 << 28
+            } else {
+                3 * 10_000 * 116
+            };
+            assert!(open < most, "{arm}: {open}");
+            drop(e);
+            let closed = dir_size(&dir);
+            eprintln!("{arm}: {open} open, {closed} closed");
+            assert!(
+                open.abs_diff(closed) * 10 < closed,
+                "{arm}: {open}, {closed}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The arm that keeps its memtable reads what a `sync` left there and
+    /// no file, and has it back from the log after a crash's copy.
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn a_sync_that_keeps_the_memtable_flushes_nothing() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-memt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for of in [Tuned::Durable, Tuned::Buffered] {
+            let (live, copy) = (root.join("live"), root.join("copy"));
+            let mut e = Rocks::create_moved(&live, of, Moved::Memtable).unwrap();
+            e.write_batch(&[(b"k", b"vv"), (b"l", b"v")]).unwrap();
+            e.sync().unwrap();
+            assert_eq!(e.memtable_entries(), Some(2), "{of:?}");
+            assert_eq!(e.sst_levels(), Some((0, 0)), "{of:?}");
+            assert_eq!(e.get(b"k").unwrap(), 2);
+            std::fs::create_dir_all(&copy).unwrap();
+            for f in std::fs::read_dir(&live).unwrap().flatten() {
+                std::fs::copy(f.path(), copy.join(f.file_name())).unwrap();
+            }
+            let mut back = Rocks::create_moved(&copy, of, Moved::Memtable).unwrap();
+            assert_eq!(back.get(b"k").unwrap(), 2, "{of:?}");
+            drop((e, back));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// What the row says a RocksDB arm was opened with is what the arm
     /// opens with that a stock store does not, and moves with a setting.
     #[test]
@@ -14068,7 +14163,7 @@ mod tests {
         let lz4 = of("rocksdb-tuned-lz4", None);
         for (arm, of_, moved) in ROCKS_PRICED {
             // A wait is no option of RocksDB's.
-            let same = moved == Moved::NoCompactionWait;
+            let same = matches!(moved, Moved::NoCompactionWait | Moved::Memtable);
             let base = match of_ {
                 Tuned::Durable => &tuned,
                 Tuned::Buffered => &buffered,
@@ -14082,8 +14177,11 @@ mod tests {
         assert_eq!(of("rocksdb-nosync", None), "block cache 33554432");
         assert!(of("rocksdb-none", None).starts_with("not read: "));
         // And FASTER's arms their pages, but the one on FASTER's own.
-        assert_eq!(of("faster", None), "pages of 2 MiB");
-        assert_eq!(of("faster-readcache", Some(1 << 30)), "pages of 2 MiB");
+        assert_eq!(of("faster", None), "asked for pages of 2 MiB");
+        assert_eq!(
+            of("faster-readcache", Some(1 << 30)),
+            "asked for pages of 2 MiB"
+        );
         assert_eq!(opened_with(&["faster-smallpages".to_string()], None), []);
     }
 
@@ -14290,6 +14388,7 @@ mod tests {
             ),
             // A wait is no option of RocksDB's.
             (Moved::NoCompactionWait, &[]),
+            (Moved::Memtable, &[]),
         ];
         for (m, _) in moves {
             assert!(ROCKS_PRICED.iter().any(|(.., of)| of == m), "{m:?}");
@@ -14313,9 +14412,11 @@ mod tests {
             assert_eq!(e.features().durable_commit, sync, "{arm}");
             assert_eq!(arm.contains("-nosync-"), !sync, "{arm}");
             assert!(crate::gate::is_comparator(arm), "{arm}");
-            // The two that show a setting's other answer are rostered: the
-            // write side's, and the blocks' under a bound and LZ4.
-            let shown = moved == Moved::SmallBuffers;
+            // Those that show a setting's other answer are rostered: the
+            // write side's, the kept memtable's in core, and the blocks'
+            // under a bound and LZ4.
+            let shown =
+                moved == Moved::SmallBuffers || (moved == Moved::Memtable && of != Tuned::Lz4);
             assert_eq!(ARMS.contains(&arm), shown, "{arm} in the roster");
             let shown = matches!(
                 (moved, of),
@@ -14346,13 +14447,11 @@ mod tests {
     }
 
     /// The buffered comparators are the durable ones with commits that do
-    /// not reach the device, and nothing else: `rocksdb-tuned-nosync` is
-    /// `rocksdb-tuned` in every option but the sync, and `lmdb-nosync` is
-    /// `lmdb` with `NO_SYNC` over its flags. The roster's LMDB writes through
-    /// its map as well, which only a commit with no sync gains by. The buffered RocksDB the
-    /// roster ran before was RocksDB as it ships beside a tuned durable
-    /// one: a difference that was not the one the group is for, and the
-    /// roster holds the tuned one now.
+    /// not reach the device, and what a sync decides: `rocksdb-tuned-nosync`
+    /// is `rocksdb-tuned` in every option but the sync and the logs recycled,
+    /// and `lmdb-nosync` is `lmdb` with `NO_SYNC` over its flags. The
+    /// roster's LMDB writes through its map as well, which only a commit with
+    /// no sync gains by.
     #[cfg(all(feature = "lmdb", feature = "rocksdb"))]
     #[test]
     fn the_buffered_comparators_differ_from_the_durable_ones_in_the_sync() {

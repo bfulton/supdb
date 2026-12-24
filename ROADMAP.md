@@ -223,6 +223,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **RocksDB under a bound, read directly.** Its block cache and the page cache
   can hold a block twice. Done when an arm with `use_direct_reads` is priced
   against the tuned one.
+- **LMDB's form for several values of one length.** The suite keeps them as
+  sorted duplicates; `MDB_DUPFIXED` read by `MDB_GET_MULTIPLE` is unpriced. Done
+  when an arm with it is paired against `lmdb` and `lmdb-nosync-writemap` over
+  the passes that read several values of a key, and the pairing has said which
+  form stands.
 - **A larger-than-memory B-tree in the roster.** LMDB is the only B-tree here,
   and it reads through a mapping. Done when one with a buffer pool of its own,
   such as WiredTiger, is a bounded comparator, or the owner turns it down.

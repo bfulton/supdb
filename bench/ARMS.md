@@ -33,10 +33,12 @@ process's death alone, or neither until the arm's `sync`.
 | `lmdb-nordahead` | bounded | a crash | `MDB_NORDAHEAD` |
 | `lmdb-nosync-writemap` | in core | its process | `MDB_NOSYNC` and `MDB_WRITEMAP` |
 | `rocksdb-tuned` | both | a crash | [the settings below](#rocksdbs-settings) |
+| `rocksdb-tuned-memtable` | in core | a crash | the same, its `sync` flushing nothing |
 | `rocksdb-tuned-smallbuffers` | both | a crash | the same, its write buffers sized to the store |
 | `rocksdb-tuned-lz4` | bounded | a crash | the same as `rocksdb-tuned` with LZ4 |
 | `rocksdb-tuned-lz4-block4k` | bounded | a crash | that in blocks of 4 KiB |
 | `rocksdb-tuned-nosync` | in core | its process | `rocksdb-tuned` with no sync at a commit |
+| `rocksdb-tuned-nosync-memtable` | in core | its process | that, its `sync` flushing nothing |
 | `rocksdb-tuned-nosync-smallbuffers` | in core | its process | that, its write buffers sized to the store |
 | `rocksdb-plain` | in core | a crash | PlainTable files |
 | `faster` | both | neither | FASTER as released, its memory on pages of 2 MiB |
@@ -116,9 +118,11 @@ bound the durable LMDB is `lmdb-nordahead`, with `MDB_NORDAHEAD`, which
 `lmdb.h` says "may help random read performance when the DB is larger than
 RAM": at ten million keys under 1 GiB it reads points at 79,000 a second
 against 33,000 with the readahead, scans at 2.06 million entries a second
-against 2.11 on one thread and 4.68 against 3.39 on three, and loads in
-order at 0.92 million keys a second against 0.97 (one rep, `docs/engine.md`
-at `37ea8f2a9`).
+against 2.11 on one thread and 4.68 against 3.39 on three, loads in order at
+0.92 million keys a second against 0.97 and shuffled at 24,000 against
+19,000, and runs every mix faster, A at 64,000 operations a second against
+54,000 and C at 239,000 against 175,000 (one rep, the table of
+`docs/engine.md` at `37ea8f2a9`).
 
 Every LMDB arm loads in order with `MDB_APPEND`, the verb LMDB has for keys
 that come in order, as a user who knows they do would set it: each key goes
@@ -139,7 +143,8 @@ the compactions its writes queued, a wait that costs its loads nothing the
 pairing resolves: without it they read 0.98x-1.06x at three million keys,
 both guarantees, in order and shuffled (`bench/scripts/pair.sh rocksdb-tuned
 rocksdb-tuned-nowait 3000000 --passes load --reps 5`, and the same of
-`rocksdb-tuned-nosync`, at `90c9c0a5c`). Supdb's waits for its seals:
+`rocksdb-tuned-nosync`, at `90c9c0a5c`). Supdb's returns once its seals'
+segments are published, their fsyncs still to come (*What a `sync` leaves*):
 `supdb` partitions what it sealed before it answers
 (`Options::partition_on_flush`), and `supdb-ingest` does not, and leaves a
 merge in flight whose work is after the window. LMDB has no background work.
@@ -153,14 +158,16 @@ and `rocksdb-tuned-lz4-block4k`, the tuned durable arm with
 is what a read costs, and an uncompressed RocksDB there is a shape no
 deployment would run. Every arm runs RocksDB on the system allocator, its
 own guidance being jemalloc; the `rocksdb-alloc` workflow builds the suite
-with and without the crate's prefixed jemalloc, runs `rocksdb-tuned` over
-the quick ladder from each on one hosted runner, and prints the two beside
-each other with the reps' spread. Neither is ahead throughout: jemalloc over
-glibc at ten, thirty, a hundred and three hundred thousand keys loads in
-order at 1.08x, 1.05x, 1.09x and 0.85x, reads points at 1.08x, 1.03x, 1.06x
-and 0.90x and scans at 0.99x, 1.21x, 0.79x and 1.09x (`gh workflow run
-rocksdb-alloc.yml`, at `4e65e9f74`). A switch of the suite's RocksDB to
-jemalloc is made with the row that priced it, never by the table alone.
+with and without the crate's jemalloc, which on Linux is `malloc` for the
+whole process, the harness's allocations with RocksDB's, runs
+`rocksdb-tuned` over the quick ladder from each on one hosted runner, and
+prints the two beside each other with the reps' spread. Neither is ahead
+throughout: jemalloc over glibc at ten, thirty, a hundred and three hundred
+thousand keys loads in order at 1.08x, 1.05x, 1.09x and 0.85x, reads points
+at 1.08x, 1.03x, 1.06x and 0.90x and scans at 0.99x, 1.21x, 0.79x and 1.09x
+(`gh workflow run rocksdb-alloc.yml`, at `4e65e9f74`). A switch of the
+suite's RocksDB to jemalloc is made with the row that priced it, never by
+the table alone.
 
 ## RocksDB's settings
 
@@ -172,13 +179,13 @@ have had others ([which](README.md#what-the-readme-counts)).
 | setting | RocksDB opens with | the tuned arms | source |
 |---|---|---|---|
 | Bloom filter | none | 10 bits a key | the guide: "a good value is `10`" |
-| index and filter blocks | outside the block cache | inside it, level 0's pinned | the guide; the pin paired |
+| index and filter blocks | outside the block cache | inside it, level 0's pinned | the guide; the pin paired, an exception to the rule below |
 | `max_background_jobs` | 2 | 6 | the guide |
 | `block_size` | 4 KiB | 16 KiB | the guide; paired |
 | `bytes_per_sync` | 0 | 1 MiB | the guide; paired |
 | block cache size | 32 MiB | a third of the machine's memory in core, a third of the bound under one | the guide: "about 1/3 of your total memory budget"; paired |
 | block cache kind | LRU | HyperClockCache in core, LRU under a bound | paired; an exception to the rule below |
-| `recycle_log_file_num` | 0 | 1 where commits are durable and the store is in core, 0 elsewhere | `options.h`; paired |
+| `recycle_log_file_num` | 0 | 1 where commits are durable and the store is in core, 0 elsewhere | `options.h`; paired in core, and not under a bound |
 | write buffers and level 0 | two of 64 MiB; compacted at 4 files, slowed at 20, stopped at 36 | the same | paired; the arms of small buffers show the other answer |
 | compression | Snappy where it is linked | none; LZ4 at every level in `rocksdb-tuned-lz4` | the build links no Snappy; the guide has LZ4, and ZSTD at the last level |
 
@@ -192,7 +199,11 @@ moves each of the others by itself (`engines::ROCKS_PRICED`), but the buffers
 and level 0, which `-smallbuffers` moves together. [`EVIDENCE.md`
 ](EVIDENCE.md#rocksdbs-settings-paired) has the pairings.
 
-**The block cache is an exception to it.** RocksDB's `HISTORY.md` calls
+**The pin is an exception to it.** At a million keys reads on three threads
+gain by it, and scans, the ordered load and mix A lose
+([`EVIDENCE.md`](EVIDENCE.md#rocksdbs-settings-paired)).
+
+**So is the block cache.** RocksDB's `HISTORY.md` calls
 HyperClockCache a "production-ready alternative" to the LRU cache "with some
 documented caveats and limitations", its Block Cache page says it is "for
 advanced usage only", and the entry charge of 0 that lets it size itself is
@@ -240,14 +251,28 @@ before the kernel writes it back, where one kept is written to the device.
 A retired log holds nothing of the store and is not among its bytes on disk.
 
 **Keys of several values** (`multi`) are kept in the faster of two forms for
-each comparator: LMDB's duplicates (`MDB_DUPSORT`), and for RocksDB composite
-keys read by an ordered scan. LMDB's form for values of one length,
-`MDB_DUPFIXED` read by `MDB_GET_MULTIPLE`, is not tried.
+each comparator: LMDB's duplicates (`MDB_DUPSORT`), and for RocksDB
+composite keys read by an ordered scan. LMDB's form for values of one
+length, `MDB_DUPFIXED` read by `MDB_GET_MULTIPLE`, is not tried. LMDB
+returns a key's values in the order of their bytes, and Supdb in the order
+they were added.
 
 The options the guide lists that RocksDB already opens with
 (`format_version` but for its newest, which changes custom compression
 alone, `optimize_filters_for_memory`, dynamic level sizes, the compaction
 priority) are left as they are.
+
+**What Supdb has on that a comparator ships off.** Each of these is on in
+`supdb`, and a comparator has its own, off as it opens.
+
+| in Supdb | the comparator's | as it opens | in the arms |
+|---|---|---|---|
+| a hash table over a segment's keys | RocksDB's hash index in each data block (`data_block_index_type`) | off | off; `rocksdb-tuned-datahash` |
+| a Bloom filter for each file of level 0 | RocksDB's (`filter_policy`), for each file of any level | none | on |
+| a hash table over the live writes | RocksDB's filter over its memtable's keys (`memtable_whole_key_filtering`) | off | off; `rocksdb-tuned-pointlookup`, with the hash index |
+| files read through a mapping | RocksDB's (`allow_mmap_reads`) | off | off; `rocksdb-tuned-mmapreads` |
+| a retired log written over | RocksDB's (`recycle_log_file_num`) | none kept | one kept where commits are durable and the store is in core |
+| the shared table on pages of 2 MiB | RocksDB's memtable on them (`memtable_huge_page_size`), which wants pages the machine has set aside | off | off, and unpriced |
 
 ## FASTER
 
@@ -473,6 +498,20 @@ queue. So the reads at every rung are of each engine's files and neither's
 memory tables (`memtable_entries` in the audit, zero for both after every
 load).
 
+**A RocksDB that flushes nothing.** Nothing asks RocksDB to flush, and its
+write buffers of 64 MiB hold a store of a few hundred thousand records
+whole. `rocksdb-tuned-memtable` and `rocksdb-tuned-nosync-memtable` are the
+two arms with a `sync` that syncs the log, waits for what the writes queued
+and flushes nothing, so that a small store is read from memory and a larger
+one's newest records are. LMDB's `sync` has no such step, FASTER's is a
+checkpoint that leaves its log in memory, and supdb's seals. The flushing
+arms are the ones of every row from before these, chosen so that each engine
+was read from its files. Over them the arms that keep the memtable are
+faster at ten thousand to three hundred thousand keys on loads, point reads,
+scans and most mixes, by the most at the smallest, and at a million level
+but for the durable scan on one thread, which is slower, and mix D, which is
+faster ([`EVIDENCE.md`](EVIDENCE.md#rocksdbs-settings-paired)).
+
 **What is not waited for.** A load's cell ends where the engine's `sync`
 returns, and what the engine still runs there is recorded, for every engine
 alike: supdb's seal and merge in flight, RocksDB's compactions and flushes
@@ -498,13 +537,12 @@ tree as well: the levels holding a file and the files below level 0
 
 ## What each engine verifies
 
-The checksum axis is matched downward: LMDB has
-no checksum to turn on, so every arm that can leave one off at a read does
-(`Features::checksums`, false for every arm of the rosters). The supdb arms
-write their blocks with no CRC (`SegmentOptions::checksums` off) and
-RocksDB reads with `ReadOptions::verify_checksums` off (`rocks_read`).
-What each engine checks beside that is what it has no setting to leave
-off:
+The checksum axis is matched downward: LMDB has no checksum to turn on, so
+every arm that can leave one off at a read does (`Features::checksums`,
+false for every arm of the rosters). The supdb arms write their blocks with
+no CRC (`SegmentOptions::checksums` off) and RocksDB reads with
+`ReadOptions::verify_checksums` off (`rocks_read`). What each engine checks
+beside that, at its defaults:
 
 - supdb. Every commit's batch in the log carries a CRC-32C, checked where an
   open replays it, which is the recovery workloads' open, as an ordered
@@ -526,52 +564,52 @@ off:
   --example check_reach -- 3000000
   supdb,supdb-ingest,rocksdb-tuned,rocksdb-tuned-nosync,lmdb`, and the
   control `-- 30000 supdb 300`, at `2a502e8`). So it reaches no cell.
-- supdb under a cipher (`supdb-cipher` and its family). Every chunk of
-  every file is under a GCM tag, checked as the chunk is decrypted into
-  the store's cache: at its first read, and again at a read after the
-  cache gave it back. A read of a chunk the cache holds checks nothing.
-  A log record, a manifest slot and an envelope's header are checked as
-  they are read. The key section's row and the ordered index's CRC are
-  not taken, the tags having covered every byte they cover; a form
-  file's page CRC is, as it is in the clear.
-- RocksDB. Every log record carries a CRC-32C, checked where an open
-  replays the log whatever the read's options say (`log::Reader` is made
-  with its checksum on in `db_impl_open.cc`). Every block of a table
-  carries an XXH3 checksum written at the flush (`checksum` is `kXXH3` at
-  10.4.2, the version the suite links), and the flush that wrote a table
-  opens it with checks on, its footer, index and filter included. With
-  `verify_checksums` off, a block a read fetches from a table file is not
-  checked (`BlockFetcher::ProcessTrailerIfPresent`); a block found in the
-  block cache is checked by no read, whatever the option says; and the
-  memtable carries no protection (`memtable_protection_bytes_per_key` is
-  0). A load's `sync` flushes, so every RocksDB store a quick pass reads
-  is of table files (`check_reach SIZE rocksdb-tuned` lists them); a
-  block a read fetches from them past the block cache is one the option
-  leaves unchecked, and out of core every block-cache miss is such a
-  read.
-- `rocksdb-tuned-enc`. The same, under an Env whose AES-256-CTR has no
-  tag: a changed byte decrypts to a changed byte, and the block checksums
-  over the plaintext, which would see it, are the ones its reads leave
-  unchecked (`shim/rocks_enc.cc`). The arm authenticates nothing. Its
-  tables are the plain arm's (the same example in the encrypted build,
-  `cargo run --release --no-default-features --features enc,cipher
-  --target-dir target-enc --example check_reach -- SIZE
-  rocksdb-tuned-enc`).
+- supdb under a cipher (`supdb-cipher` and its family). Every chunk of every
+  file is under a GCM tag, checked as the chunk is decrypted into the
+  store's cache: at its first read, and again at a read after the cache gave
+  it back. A read of a chunk the cache holds checks nothing. A log record, a
+  manifest slot and an envelope's header are checked as they are read. The
+  key section's row and the ordered index's CRC are not taken, the tags
+  having covered every byte they cover; a form file's page CRC is, as it is
+  in the clear.
+- RocksDB. Every log record carries a CRC-32C, checked where an open replays
+  the log whatever the read's options say (`log::Reader` is made with its
+  checksum on in `db_impl_open.cc`). Every block of a table carries an XXH3
+  checksum written at the flush (`checksum` is `kXXH3` at 10.4.2, the
+  version the suite links), and the flush that wrote a table opens it with
+  checks on, its footer, index and filter included. With `verify_checksums`
+  off, a block a read fetches from a table file is not checked
+  (`BlockFetcher::ProcessTrailerIfPresent`), but a compaction checks every
+  block it reads; a block found in the block cache is checked by no read,
+  whatever the option says; and the memtable carries no protection
+  (`memtable_protection_bytes_per_key` is 0). A load's `sync` flushes, so
+  every RocksDB store a quick pass reads is of table files (`check_reach
+  SIZE rocksdb-tuned` lists them); a block a read fetches from them past the
+  block cache is one the option leaves unchecked, and out of core every
+  block-cache miss is such a read.
+- `rocksdb-tuned-enc`. The same, under an Env whose AES-256-CTR has no tag:
+  a changed byte decrypts to a changed byte, and the block checksums over
+  the plaintext, which would see it, are the ones its reads leave unchecked
+  (`shim/rocks_enc.cc`). The arm authenticates nothing. Its tables are the
+  plain arm's (the same example in the encrypted build, `cargo run --release
+  --no-default-features --features enc,cipher --target-dir target-enc
+  --example check_reach -- SIZE rocksdb-tuned-enc`).
 - LMDB. Nothing: its pages carry no checksum. `lmdb3-enc` checks a page's
   GCM tag at every decryption LMDB asks of its hook, and refuses a page
   whose tag does not match (`shim/lmdb_enc.c`); LMDB decrypts a page, and
   checks its tag, once for each transaction that reads it.
 - FASTER. Nothing: its log records carry no checksum.
 
-What the matching leaves is the work no setting removes, and it falls on
-the arms that do it: supdb's checks at an open, at a replay and at a form
-page's first decode, and RocksDB's at its replay, are each engine's price
-for refusing a damaged file rather than answering from it, a price no
-setting of theirs takes back and LMDB's cells do not pay. In the encrypted
-roster, `supdb-cipher` and `lmdb3-enc` authenticate every byte they
-decrypt and `rocksdb-tuned-enc` authenticates none, so a cell of
-`supdb-cipher` against it prices an authenticated store against one that
-is not, and is read so.
+What the matching leaves falls on the arms that do it: supdb's checks at an
+open, at a replay and at a form page's first decode, and RocksDB's at its
+replay, are each engine's price for refusing a damaged file rather than
+answering from it, which LMDB's cells do not pay. Two settings would take
+back a part of it and are left as they ship: Supdb's `KeyCheck::Never`,
+which opens a segment with its key section unchecked, and RocksDB's
+`kNoChecksum`, which writes its blocks with none. In the encrypted roster,
+`supdb-cipher` and `lmdb3-enc` authenticate every byte they decrypt and
+`rocksdb-tuned-enc` authenticates none, so a cell of `supdb-cipher` against
+it prices an authenticated store against one that is not, and is read so.
 
 ## One build
 
@@ -616,19 +654,16 @@ Linux it leaves out the files' preallocation, the range sync, the adaptive
 mutex, the caches' charge of the bytes an allocation was given and the
 128-bit arithmetic. `.cargo/config.toml` gives RocksDB every macro its own
 build defines on the target, and `scripts/rocksdb_platform.py`, in `lint`,
-holds that list to RocksDB's own detection run on the host. On Linux the
-preallocation moves one quantity: RocksDB allocates its files ahead
-(`fallocate` with `FALLOC_FL_KEEP_SIZE`) and gives back what it did not
-write when it closes one, so the store's blocks after the load, read while
-it is open, count the whole allocation. The memtables flushed at `sync`, no
-log holds a record of the store and none is counted (`Rocks::size_bytes`),
-and the MANIFEST's 4 MiB allocation is most of a small store: 4.65, 2.21,
-1.36 and 1.11 bytes a byte of either guarantee at ten, thirty, a hundred and
+holds that list to RocksDB's own detection run on the host. RocksDB
+allocates its files ahead (`fallocate` with `FALLOC_FL_KEEP_SIZE`) and gives
+back what it did not write when it closes one. A store's bytes on disk count
+none of it, for any engine: a file is counted at the lesser of its blocks
+and its length (`engines::held_bytes`), which is what stands once the store
+is closed. Rows from before this counted the blocks, and at small sizes the
+MANIFEST's 4 MiB allocation was most of RocksDB's figure: 4.65, 2.21, 1.36
+and 1.11 bytes a byte of either guarantee at ten, thirty, a hundred and
 three hundred thousand keys (`bench run --scale quick --reps 1 --passes load
---arms rocksdb-tuned,rocksdb-tuned-nosync`, at `1a0ad76e1`). `check_reach
-SIZE rocksdb-tuned` lists the files beside the tables. The quantity is the
-store as RocksDB holds it open, preallocation and all, and falls toward the
-stored bytes as the store grows past the MANIFEST's allocation.
+--arms rocksdb-tuned,rocksdb-tuned-nosync`, at `1a0ad76e1`).
 
 ## The first version
 

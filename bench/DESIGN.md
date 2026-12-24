@@ -237,13 +237,14 @@ keys are the row's. They read an engine whose application batches its writes.
 A mix named alone, as *mix A* or *the scrambled A*, is of the second family.
 *Mix A with adjacent hot keys*, or *the plain A*, is of the first.
 
-Before each family the store is read through by the arm's own reads, outside
-the clock (`run::rewarm`): as many point reads of keys drawn at random as the
-read pass makes. FASTER has no ordered scan, so its first mix would
-follow its point reads where every other arm's follows threaded scans that
-have pushed the store's index out of the last-level cache. The step brings
-every arm to the state the arm with no scans already begins in, and
-[`EVIDENCE.md`](EVIDENCE.md) has what it moves.
+Before each family, and before each burst of the lag sweep that writes, the
+store is read through by the arm's own reads, outside the clock (`run::rewarm`):
+as many point reads of keys drawn at random as the read pass makes. FASTER has
+no ordered scan, so its first mix would follow its point reads where every other
+arm's follows threaded scans that have pushed the store's index out of the
+last-level cache, and its bursts a burst where every other arm's follow scans.
+The step brings every arm to the state the arm with no scans already begins in,
+and [`EVIDENCE.md`](EVIDENCE.md) has what it moves.
 
 A row from before the families had these names calls them `ycsb-A..F` and
 `ycsbs-A..F`, and is read under these (`Row::read`): the cells are the same.
@@ -309,6 +310,15 @@ charged to the group as shared memory, which the kernel cannot take back: they
 are in neither, and are `shmem_bytes_*` where an arm has some. The kernel's own
 memory, page tables among it, is in none of the three, though a limit counts
 it.
+
+**The bytes on disk** are the store's files, each at the lesser of the
+blocks the filesystem gave it and its length (`engines::held_bytes`), so
+that neither what an engine allocates ahead of its writes nor a map it has
+not filled counts, for any engine: it is what a file holds once the store is
+closed. Bytes an engine has written ahead, as zeros, count. RocksDB's figure
+leaves out its retired logs. A row banked by a build that counted the blocks
+alone has in RocksDB's figure what RocksDB allocated ahead, and is no series
+with a later one in this quantity.
 
 In memory the group's limit is the machine's memory. The run makes it for its
 memory passes and removes it at its end. A run has no cell of the page cache
@@ -670,16 +680,17 @@ link, as the engine is, and LMDB is not, which is slower so
 RocksDB is given every platform macro its own build would define. Each row
 records the flags, and a build the file did not reach refuses to run.
 
-**The comparators' cells are held to their own tools** by a workflow run by hand
-(`comparators.yml`), where a change moves a comparator's version, its options or
-its build flags: db_bench, whose keys are the index in binary, built from the
-source the suite links and run with the options the tuned arm's own code prints
-(`bench db-bench-flags`) and told to flush after its load as the arm's `sync`
-does, and a C program against the same LMDB, over the quick ladder. The suite's
-cell must be at least 0.7 times the tool's on the load, the point reads and the
-scans at every rung, or the job fails. The two are run once, one after the
-other, so a quantity is believed under the margin where it is under in run after
-run.
+**LMDB's and RocksDB's cells are held to their own tools** by a workflow run by
+hand (`comparators.yml`), where a change moves a comparator's version, its
+options or its build flags: db_bench, whose keys are the index in binary, built
+from the source the suite links and run with the options the tuned arm's own
+code prints (`bench db-bench-flags`) and told to flush after its load as the
+arm's `sync` does, and a C program against the same LMDB, over the quick ladder.
+The suite's cell must be at least 0.7 times the tool's on the load, the point
+reads and the scans at every rung, or the job fails. The two are run once, one
+after the other, so a quantity is believed under the margin where it is under in
+run after run. The check does not pass reliably yet, and FASTER has none
+([ROADMAP.md](../ROADMAP.md#evidence)).
 
 **All arms run together, a rep at a time,** so a machine that drifts
 drifts across all of them: five or seven reps in one process in memory, and
