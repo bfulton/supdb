@@ -586,7 +586,7 @@ impl Db {
                     0
                 }),
                 near: Default::default(),
-                retired_forms: RetireList::of_forms(own.forms_kept.clone()),
+                retired_forms: RetireList::of_forms(&own),
                 retired_snaps: RetireList::new(),
                 snap_builds: AtomicU64::new(0),
                 snap_stood: AtomicU64::new(0),
@@ -666,6 +666,10 @@ impl Db {
                 finish_end_pause: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 ahead_gate: Default::default(),
+                #[cfg(test)]
+                joins_begun: AtomicUsize::new(0),
+                #[cfg(all(test, feature = "cipher"))]
+                grace_hold: Default::default(),
                 #[cfg(test)]
                 trim_gate: Default::default(),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
@@ -820,6 +824,7 @@ impl Db {
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
                 cache_growths: AtomicU64::new(0),
+                cache_cuts: Default::default(),
                 cache_copies_grants: AtomicU64::new(0),
                 cache_copies_revokes: AtomicU64::new(0),
                 copies_stand: std::sync::atomic::AtomicUsize::new(0),
@@ -880,9 +885,7 @@ impl Db {
             // under a pin nobody waited for.
             #[cfg(feature = "cipher")]
             if let Some(p) = &shared.pager {
-                p.set_grace(Some(std::sync::Arc::new(PagerGrace(
-                    std::sync::Arc::downgrade(&shared),
-                ))));
+                p.set_grace(Some(std::sync::Arc::new(PagerGrace(shared.clone()))));
             }
             let writer_pin = shared
                 .readers
@@ -2769,7 +2772,7 @@ impl Db {
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
             advice: std::sync::atomic::AtomicU8::new(if starts_random { ADVICE_FAR } else { 0 }),
             near: Default::default(),
-            retired_forms: RetireList::of_forms(own.forms_kept.clone()),
+            retired_forms: RetireList::of_forms(&own),
             retired_snaps: RetireList::new(),
             snap_builds: AtomicU64::new(0),
             snap_stood: AtomicU64::new(0),
@@ -2847,6 +2850,10 @@ impl Db {
             finish_end_pause: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             ahead_gate: Default::default(),
+            #[cfg(test)]
+            joins_begun: AtomicUsize::new(0),
+            #[cfg(all(test, feature = "cipher"))]
+            grace_hold: Default::default(),
             #[cfg(test)]
             trim_gate: Default::default(),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
@@ -3005,6 +3012,7 @@ impl Db {
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),
+            cache_cuts: Default::default(),
             cache_copies_grants: AtomicU64::new(0),
             cache_copies_revokes: AtomicU64::new(0),
             copies_stand: std::sync::atomic::AtomicUsize::new(0),
@@ -3065,9 +3073,7 @@ impl Db {
         // under a pin nobody waited for.
         #[cfg(feature = "cipher")]
         if let Some(p) = &shared.pager {
-            p.set_grace(Some(std::sync::Arc::new(PagerGrace(
-                std::sync::Arc::downgrade(&shared),
-            ))));
+            p.set_grace(Some(std::sync::Arc::new(PagerGrace(shared.clone()))));
         }
         let writer_pin = shared
             .readers

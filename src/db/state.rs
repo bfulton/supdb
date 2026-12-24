@@ -954,6 +954,11 @@ pub(super) struct Shared {
     /// as the store goes, which `ahead_hold` holds no builder through.
     #[cfg(test)]
     pub(super) ahead_gate: std::sync::Arc<std::sync::Mutex<()>>,
+    /// A test's: the merges the segment work has gone to join (`join_merge`).
+    #[cfg(test)]
+    pub(super) joins_begun: AtomicUsize,
+    #[cfg(all(test, feature = "cipher"))]
+    pub(super) grace_hold: std::sync::Arc<GraceHold>,
     /// A test's: the trim's thread passes this as it ends.
     #[cfg(test)]
     pub(super) trim_gate: std::sync::Arc<std::sync::Mutex<()>>,
@@ -1498,6 +1503,9 @@ pub(super) struct Shared {
     /// The times a handle's automatic budget grew into the room the
     /// partitions leave instead of binding (`Options::scan_cache_auto_room`).
     pub(super) cache_growths: AtomicU64,
+    /// Looks that cut a grown budget for want of memory, and cuts given back
+    /// whole (`Reader::hold_grown`).
+    pub(super) cache_cuts: [AtomicU64; 2],
     /// The times a handle's automatic budget was granted the raw records'
     /// place (`Options::scan_cache_copies_fit`), and the times a grant was
     /// taken back for a point read come near.
@@ -2663,6 +2671,13 @@ pub(super) struct RetireList<T> {
     /// What of an item is handed over by itself, before the item is freed
     /// where it was found (`State::hand_parts`).
     pub(super) part: fn(&mut T, &Freer),
+    /// The bytes of what is handed over, until it is freed: in `bytes`, and
+    /// in no pin's hold.
+    pub(super) given_bytes: AtomicUsize,
+    /// The bytes the last sweep left in the list, and of them the ones the
+    /// sweep before it had left too.
+    pub(super) left: AtomicUsize,
+    pub(super) twice: std::sync::Arc<AtomicUsize>,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2742,8 +2757,9 @@ impl RetireList<Box<State>> {
 impl RetireList<RetiredForm> {
     /// The replaced forms' list, which counts their bytes for the writer to
     /// hold them to (`Reader::held_forms_past`).
-    /// `bytes` is the store's count of them (`StoreBytes::forms_kept`).
-    pub(super) fn of_forms(bytes: std::sync::Arc<AtomicUsize>) -> RetireList<RetiredForm> {
+    /// `own` has the store's counts of them (`StoreBytes::forms_kept`,
+    /// `StoreBytes::forms_held`).
+    pub(super) fn of_forms(own: &StoreBytes) -> RetireList<RetiredForm> {
         let mut l: RetireList<RetiredForm> = RetireList::new();
         // SAFETY: the list's own until it drops it.
         l.weight = |f| unsafe { &*f.0 }.bytes;
@@ -2756,7 +2772,8 @@ impl RetireList<RetiredForm> {
             }
             f.bytes
         };
-        l.bytes = bytes;
+        l.bytes = own.forms_kept.clone();
+        l.twice = own.forms_held.clone();
         l
     }
 }
@@ -2780,6 +2797,9 @@ impl<T> RetireList<T> {
             given: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             cost: |_| 0,
             part: |_, _| {},
+            given_bytes: AtomicUsize::new(0),
+            left: AtomicUsize::new(0),
+            twice: Default::default(),
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
@@ -2993,22 +3013,31 @@ impl<T> RetireList<T> {
     #[cold]
     #[inline(never)]
     pub(super) fn hand(&self, first: *mut RetireNode<T>, freer: &Freer) {
-        let mut last = first;
+        let (mut last, mut bytes) = (first, 0);
         // SAFETY: the caller's chain, off the list, until the splice.
-        while let Some(next) = unsafe { (*last).next.as_mut() } {
+        while let Some(next) = unsafe {
+            bytes += (self.weight)(&(*last)._item);
+            (*last).next.as_mut()
+        } {
             last = next;
         }
+        self.given_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
         RetireList::splice_onto(&self.given, first, last);
         freer.given(|| self.free_given());
     }
 
     /// What was handed over, freed.
     pub(super) fn free_given(&self) {
-        self.free(
-            self.given
-                .swap(std::ptr::null_mut(), AtomicOrdering::SeqCst),
-            None,
-        );
+        let first = (self.given).swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+        let (mut p, mut bytes) = (first, 0);
+        while !p.is_null() {
+            // SAFETY: taken off by the swap, so this thread's alone.
+            let node = unsafe { &*p };
+            bytes += (self.weight)(&node._item);
+            p = node.next;
+        }
+        self.free(first, None);
+        self.given_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
     }
 
     /// The chain from `p`, which no pin holds, freed, one after another:
@@ -3085,11 +3114,11 @@ impl<T> RetireList<T> {
     }
 
     /// The sweep, which takes the list whatever holds it where it is to be
-    /// asked of (`asked`).
+    /// asked of (`asked`), and what it leaves (`RetireList::twice`).
     fn sweep_taking(
         &self,
         pins: &impl PinTable,
-        mut holds: impl FnMut(&T) -> bool,
+        holds: impl FnMut(&T) -> bool,
         asked: bool,
     ) -> bool {
         // Nothing retired, in the list or in a sweep's hands: acquired, so
@@ -3097,6 +3126,30 @@ impl<T> RetireList<T> {
         if self.len.load(AtomicOrdering::Acquire) == 0 {
             return false;
         }
+        // What waits in the list: what a sweep handed over waits for no pin
+        // and is in `bytes` until the trim thread has freed it.
+        let bytes = || {
+            let given = self.given_bytes.load(AtomicOrdering::Relaxed);
+            (self.bytes.load(AtomicOrdering::Relaxed)).saturating_sub(given)
+        };
+        let was = bytes();
+        let held = self.sweep_list(pins, holds, asked);
+        if was > 0 {
+            let now = bytes();
+            let left = self.left.swap(now, AtomicOrdering::Relaxed);
+            let since = was.saturating_sub(left);
+            self.twice
+                .store(now.saturating_sub(since), AtomicOrdering::Relaxed);
+        }
+        held
+    }
+
+    fn sweep_list(
+        &self,
+        pins: &impl PinTable,
+        mut holds: impl FnMut(&T) -> bool,
+        asked: bool,
+    ) -> bool {
         // Said before the list is taken, and so after the unpin this sweep
         // follows (`asks`).
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
@@ -3263,6 +3316,11 @@ unsafe impl Send for RetiredZ {}
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        #[cfg(all(test, feature = "cipher"))]
+        {
+            let on = std::thread::current().name().map(String::from);
+            *self.grace_hold.ended_on.lock().unwrap() = Some(on.unwrap_or_default());
+        }
         self.unlist();
         let p = self.state.load(AtomicOrdering::Relaxed);
         if !p.is_null() {

@@ -2901,6 +2901,15 @@ pub fn grow_step(page: u64, own: u64) -> u64 {
     (page / 8).max(own / 8).max(1)
 }
 
+/// How many files of `part` bytes a store whose files are memory files until
+/// they are durable writes at once under `limit` bytes: an eighth of the
+/// limit's worth, and one.
+pub fn outputs_most(limit: u64, part: u64) -> usize {
+    usize::try_from(limit / 8 / part.max(1))
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
 /// The least of a stated memory a store's plaintext is given, and the block
 /// caches' share before they grow: an eighth.
 pub fn stated_least(memory: u64) -> u64 {

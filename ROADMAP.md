@@ -63,6 +63,12 @@ such citation to its commit.
   keys under 1.25 GiB (`26315ea`). Done when ten sittings of the lag sweep
   and the mixes, over numbered keys and ids, kill nothing at three and ten
   million keys under 1 GiB and 1.25 GiB.
+- [ ] **A neighbour's shared memory beside a store under a cipher.** A store
+  under a cipher that reads its limit from the platform does not take a
+  neighbour's shared memory off its room (`Db::room_of`), since it cannot
+  tell it from its own plaintext. It needs a count of its own memory files,
+  those being written included. Done when a neighbour that takes shared
+  memory lowers the room of such a store by as much.
 - [ ] **A rotation of a cipher store's own key.** `cipher_rewrap` moves a
   store to another of the caller's keys and leaves the store's key as it
   was, so whoever holds the old caller key and an earlier copy of the

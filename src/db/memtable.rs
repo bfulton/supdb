@@ -143,20 +143,29 @@ pub(super) struct StoreBytes {
     pub(super) cache_floor: AtomicUsize,
     /// Of a memory stated, what each of the two caches may hold of its floor
     /// as the room was last read (`StoreBytes::grant`), the writer's and the
-    /// handles'.
+    /// handles'; no bound where none is.
     pub(super) cache_grants: [AtomicUsize; 2],
-    /// What the block caches were granted past their own budget and have
-    /// not filled, together (`Reader::grant_to`): memory no reading of the
-    /// process sees and that a cache takes without asking.
-    pub(super) unfilled: OwnLine,
+    /// What the callers' handles were granted past the caches' own budget
+    /// and have not filled, together (`Reader::grant_to`), and the writer's
+    /// budget as it has grown and was cut, zero where it has not: the forms
+    /// that stand beside its cache are of it (`StoreBytes::unfilled`).
+    pub(super) handles_unfilled: OwnLine,
+    pub(super) writer_grown: OwnLine,
     /// The bytes of the canonical forms the writer replaced that wait for a
     /// pin (`Shared::retired_forms`).
     pub(super) forms_kept: std::sync::Arc<AtomicUsize>,
+    /// Of `forms_kept`, what two sweeps have left waiting, and so what a
+    /// pin holds: what one leaves the first time may be held by the
+    /// operation the sweep is made in (`RetireList::sweep`).
+    pub(super) forms_held: std::sync::Arc<AtomicUsize>,
     /// The bytes of the published forms the writer's table has replaced
     /// with copies of its own and no publish has retired yet: what a pass
     /// has made beside what stands, counted with the retired ones against
     /// the bound on both (`Reader::held_forms_past`).
     pub(super) forms_over: AtomicUsize,
+    /// The bytes of the forms the builder ahead has made and the writer has
+    /// not taken (`FormsMade`).
+    pub(super) forms_made: AtomicUsize,
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -166,6 +175,35 @@ pub(super) struct StoreBytes {
     pub(super) memos_most: AtomicU64,
     /// The pools of given-back blocks: the tables' and the pieces'.
     pub(super) pools: [std::sync::OnceLock<std::sync::Arc<blocks::BlockPool>>; 2],
+}
+
+/// Forms made that no cache counts yet, in the store's count of them
+/// (`StoreBytes::forms_made`) until a cache takes them or they are dropped,
+/// whichever thread does either.
+pub(super) struct FormsMade {
+    pub(super) own: std::sync::Arc<StoreBytes>,
+    pub(super) bytes: usize,
+}
+
+impl FormsMade {
+    pub(super) fn add(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        let all = &self.own.forms_made;
+        all.fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
+
+    /// `bytes` of them a cache's, which counts them from here.
+    pub(super) fn taken(&mut self, bytes: usize) {
+        self.bytes -= bytes;
+        let all = &self.own.forms_made;
+        all.fetch_sub(bytes, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Drop for FormsMade {
+    fn drop(&mut self) {
+        self.taken(self.bytes);
+    }
 }
 
 /// A count on a line of its own: the writer's thread and the handles' each
@@ -252,8 +290,14 @@ impl StoreBytes {
         self.cache_floor.store(floor, AtomicOrdering::Relaxed);
         let memos = opts.memory_budget.map_or(0, zselect::stated_memos);
         self.memos_most.store(memos, AtomicOrdering::Relaxed);
-        // A store that keeps no room grants nothing by its readings.
-        let first = if opts.seal_room { floor / 16 } else { floor };
+        // A store that keeps no room grants nothing by its readings, and one
+        // with no memory stated, or a budget given, nothing at all.
+        let granted = opts.memory_budget.is_some() && opts.scan_cache_bytes == 0;
+        let first = match granted {
+            true if opts.seal_room => floor / 16,
+            true => floor,
+            false => usize::MAX,
+        };
         for grant in &self.cache_grants {
             grant.store(first, AtomicOrdering::Relaxed);
         }
@@ -264,7 +308,7 @@ impl StoreBytes {
     /// one of them took is in the forms' count and its cache's both, and of
     /// a memory stated a file its writer announced and reads back is in the
     /// plaintext and in what was announced: counted twice, to the safe side.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 9] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 10] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -283,12 +327,57 @@ impl StoreBytes {
                 "forms pins keep",
                 ld(&self.forms_kept) + ld(&self.forms_over),
             ),
+            ("forms being made", ld(&self.forms_made)),
         ]
     }
 
     /// Every owner's bytes together.
     pub(super) fn total(&self) -> u64 {
         self.by_owner().iter().map(|(_, n)| n).sum()
+    }
+
+    /// What the canonical forms beside the writer's cache take of its
+    /// budget: the ones pins hold, up to the quarter of `own` that
+    /// `Reader::held_forms_past` holds those to, or of what a stated memory
+    /// has granted of it, and the ones being made. Not the ones that wait
+    /// for a sweep: a form the cache has shed is one of them until it comes,
+    /// and counted, each shed would ask for another.
+    #[inline]
+    pub(super) fn forms_beside(&self, own: usize) -> usize {
+        self.held_beside(own) + self.forms_made.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Of `forms_beside`, the ones pins hold.
+    #[inline]
+    pub(super) fn held_beside(&self, own: usize) -> usize {
+        match self.forms_held.load(AtomicOrdering::Relaxed) {
+            0 => 0,
+            held => self.held_of(held, own),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn held_of(&self, held: usize, own: usize) -> usize {
+        let grant = self.cache_grants[0].load(AtomicOrdering::Relaxed);
+        held.min(own.min(grant) / 4)
+    }
+
+    /// What the block caches were granted and have not filled: memory no
+    /// reading of the process sees and that a cache takes without asking.
+    /// Of the writer's budget it is what its cache and the forms beside it
+    /// leave, so that forms dropped before the cache took them are its to
+    /// fill again. The cache is read first: a form taken meanwhile is in
+    /// neither reading, and never in both.
+    pub(super) fn unfilled(&self) -> usize {
+        let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Acquire);
+        let handles = ld(&self.handles_unfilled);
+        let grown = ld(&self.writer_grown);
+        if grown == 0 {
+            return handles;
+        }
+        let held = ld(&self.writers) + self.forms_beside(ld(&self.cache_floor));
+        handles + grown.saturating_sub(held)
     }
 
     /// The memory as the store reads it: the caller's statement
@@ -3911,20 +4000,51 @@ impl<T> Drop for Slab<T> {
 /// A store's reader table as its cache of plaintext asks of it
 /// (`pager::Grace`): the cache marks what it means to give back, moves the
 /// epoch on, and gives back once no reader is pinned before the move,
-/// whatever end its pin has. Weak, since the cache is held by
-/// the segments the shared state holds.
+/// whatever end its pin has. A share of the store for as long as the evictor
+/// runs, so that the evictor is never the last to let go of it: the store
+/// would end on the evictor's thread, which no crash waits for and which
+/// the store's closer may be joining. The cache is itself held by the
+/// store, and the round is broken by the last user of the cache once the
+/// evictor is joined (`Pager::leave`).
 #[cfg(feature = "cipher")]
-pub(super) struct PagerGrace(pub(super) std::sync::Weak<Shared>);
+pub(super) struct PagerGrace(pub(super) std::sync::Arc<Shared>);
+
+/// A test's hold on the evictor inside a question of the reader table, and
+/// the thread the store ended on.
+#[cfg(all(test, feature = "cipher"))]
+#[derive(Default)]
+pub(super) struct GraceHold {
+    pub(super) held: std::sync::atomic::AtomicU8,
+    pub(super) ended_on: std::sync::Mutex<Option<String>>,
+}
+
+/// `GraceHold::held`: asked, and the evictor held.
+#[cfg(all(test, feature = "cipher"))]
+pub(super) const GRACE_HOLD: u8 = 1;
+#[cfg(all(test, feature = "cipher"))]
+pub(super) const GRACE_HELD: u8 = 2;
+
+#[cfg(all(test, feature = "cipher"))]
+impl GraceHold {
+    fn wait(&self) {
+        let (from, to) = (GRACE_HOLD, GRACE_HELD);
+        let (won, lost) = (AtomicOrdering::AcqRel, AtomicOrdering::Relaxed);
+        let _ = self.held.compare_exchange(from, to, won, lost);
+        while self.held.load(AtomicOrdering::Acquire) == GRACE_HELD {
+            std::thread::yield_now();
+        }
+    }
+}
 
 #[cfg(feature = "cipher")]
 impl pager::Grace for PagerGrace {
     fn bump(&self) -> u64 {
-        self.0.upgrade().map_or(0, |s| s.readers.bump())
+        self.0.readers.bump()
     }
     fn oldest(&self) -> u64 {
-        self.0
-            .upgrade()
-            .map_or(u64::MAX, |s| s.readers.oldest_lent())
+        #[cfg(test)]
+        self.0.grace_hold.wait();
+        self.0.readers.oldest_lent()
     }
 }
 

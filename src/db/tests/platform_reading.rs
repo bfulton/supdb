@@ -126,7 +126,7 @@ fn a_caches_grant_is_no_step_of_the_others() {
     let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
     let read = |others: u64, unfilled: u64| {
         inject.set_room(1000 * MB, others * MB, 0);
-        own.unfilled.store((unfilled * MB) as usize, at);
+        own.handles_unfilled.store((unfilled * MB) as usize, at);
         let top = opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Unread(&own));
         let room = pool.2.as_ref().unwrap();
         let (held, step) = (room.held.load(at), room.step.load(at));
@@ -278,7 +278,7 @@ fn every_owner_is_out_of_the_memory_stated() {
         unsafe { src.free(block, bytes) };
     }
     let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
-    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128, 0]);
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128, 0, 0]);
     // The replaced forms, those a pin keeps and those the next publish
     // retires.
     own.forms_kept.store(256 * MB, at);
@@ -858,7 +858,7 @@ fn a_table_a_pin_holds_and_a_grant_not_taken_are_out_of_the_tables_room() {
     let of = &db.shared.retired_forms.bytes;
     assert!(std::sync::Arc::ptr_eq(of, &db.shared.own().forms_kept));
     let (_, all) = named(&db);
-    let unfilled = &db.shared.own().unfilled;
+    let unfilled = &db.shared.own().handles_unfilled;
     unfilled.fetch_add(90 << 20, AtomicOrdering::Relaxed);
     let less = all - named(&db).1;
     unfilled.fetch_sub(90 << 20, AtomicOrdering::Relaxed);

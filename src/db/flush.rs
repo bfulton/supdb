@@ -2393,10 +2393,11 @@ impl Db {
             Db::resolve_frozen_bytes(opts, platform),
             AtomicOrdering::Relaxed,
         );
-        shared.auto_cache_bytes.store(
-            Db::resolve_auto_cache(opts, platform),
-            AtomicOrdering::Relaxed,
-        );
+        let own = Db::resolve_auto_cache(opts, platform);
+        shared.auto_cache_bytes.store(own, AtomicOrdering::Relaxed);
+        let floor = own.max(opts.scan_cache_bytes);
+        let caches = &shared.own().cache_floor;
+        caches.store(floor, AtomicOrdering::Relaxed);
         let most = Db::trim_most_of(Some(limit));
         shared.trim_most.store(most, AtomicOrdering::Relaxed);
         {

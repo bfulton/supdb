@@ -314,7 +314,7 @@ pub struct Options {
     /// for the file pages. A handle opened once the sixteenth is taken
     /// keeps no group, and decodes one at each read.
     ///
-    /// Four things may pass it. The block a memtable takes as it comes to its
+    /// Five things may pass it. The block a memtable takes as it comes to its
     /// part, four megabytes at most, and what the commit it is in writes
     /// after. What no owner counts, which a twentieth is
     /// left for: the segments' own structures, the kernel's part, and what
@@ -329,7 +329,10 @@ pub struct Options {
     /// each that lands for as long as a sync of its segments, a pass of the
     /// upkeep thread or a read holds it; an eighth for
     /// the writer's block cache and one for the handles' together, and
-    /// under a cipher an eighth for the plaintext. And under a cipher the
+    /// under a cipher an eighth for the plaintext. The block forms that only
+    /// a snapshot's state still has, once the writer has replaced them: for
+    /// each state a held snapshot keeps, as much as the writer's block cache
+    /// held. And under a cipher the
     /// plaintext, which gives way to the others at its cache's next look, a
     /// fraction of a second behind them.
     pub memory_budget: Option<u64>,
@@ -3676,7 +3679,7 @@ impl Options {
         };
         // What the block caches were granted and have not taken is in no
         // reading, and theirs to take unasked.
-        let unfilled = pool.3.unfilled.load(AtomicOrdering::Relaxed) as u64;
+        let unfilled = pool.3.unfilled() as u64;
         let others = anon.saturating_sub(tables).saturating_add(unfilled);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they

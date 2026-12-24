@@ -736,6 +736,10 @@ pub struct ReaderStats {
     /// The times a handle's cache budget grew into the room the partitions
     /// leave.
     pub cache_growths: u64,
+    /// The looks that cut a budget grown past the store's own, the memory
+    /// come short, and the cuts given back whole since.
+    pub cache_cuts: u64,
+    pub cache_cuts_returned: u64,
     /// The times a handle's cache budget was granted the raw records'
     /// place.
     pub cache_copies_grants: u64,

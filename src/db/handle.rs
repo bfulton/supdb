@@ -711,8 +711,8 @@ pub(super) struct FormsState {
     /// eviction and drop, for the budget.
     pub(super) cache_bytes: std::cell::Cell<usize>,
     /// The bytes this cache was last granted to hold, zero for none past the
-    /// store's own budget, and what it lacks of them, which is its part of
-    /// `StoreBytes::unfilled`.
+    /// store's own budget, and what a caller's handle's lacks of them, which
+    /// is its part of `StoreBytes::handles_unfilled`.
     pub(super) granted_to: std::cell::Cell<usize>,
     pub(super) unfilled: std::cell::Cell<usize>,
     /// Bytes of forms this handle has freed since the segment work's
@@ -804,7 +804,11 @@ pub(super) struct FormsState {
     /// The automatic budget (`Options::scan_cache_auto`) has bound: the
     /// cache passed it once, and from then on this handle keeps it as a
     /// budget it was given keeps it.
+    /// But not where `bound_beside` says the forms beside the writer's
+    /// cache bound it, whose own were within the budget: then until none
+    /// stand (`Reader::unbind_cache`).
     pub(super) cache_bound: std::cell::Cell<bool>,
+    pub(super) bound_beside: std::cell::Cell<bool>,
     /// The automatic budget as this handle has grown it into the room the
     /// partitions leave (`Options::scan_cache_auto_room`), zero until it
     /// has: a handle's own, since each handle's cache is its own and the
@@ -1071,6 +1075,7 @@ impl FormsState {
             reuse: std::cell::Cell::new((0, 0)),
             forms_off: std::cell::Cell::new(false),
             cache_bound: std::cell::Cell::new(false),
+            bound_beside: std::cell::Cell::new(false),
             auto_grown: std::cell::Cell::new(0),
             auto_cut: std::cell::Cell::new(0),
             auto_own: std::cell::Cell::new(0),
@@ -3254,8 +3259,8 @@ impl Reader {
             .fetch_sub(gone, AtomicOrdering::Relaxed);
         self.shared
             .own()
-            .unfilled
-            .fetch_sub(half.unfilled.get(), AtomicOrdering::Relaxed);
+            .writer_grown
+            .store(0, AtomicOrdering::Release);
         drop(half);
         let _e = self.entered();
         self.forms_drop_all(false);

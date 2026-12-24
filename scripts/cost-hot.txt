@@ -930,3 +930,13 @@ scan_at_probe::scans
 +land: <<supdb::db::RetireList>::new::{closure#2} as core::ops::function::FnOnce>::call_once (over the engine) 0.0011
 +land: core::ptr::drop_glue (over the engine) 0.1435
 +land: supdb::db::Reader::abandon_forms 0.0009
+# What a pin holds beside the writer's cache is asked for where a stated
+# memory's grant is, and a sweep notes what it leaves twice; a merge's start
+# asks whether a build is to stop.
++land: supdb::db::Maint::z_give_way 0.0015
++land_many: supdb::db::Reader::cache_budget 0.0565
++land: supdb::db::Reader::cache_budget 0.0645
++land_many: supdb::db::Reader::granted 0.335
++land: supdb::db::Reader::granted 0.385
++land: supdb::db::RetireList::sweep_taking 0.0055
++land_many: supdb::db::RetireList::sweep_taking 0.0085

@@ -2736,6 +2736,11 @@ fn an_inline_store_frees_its_replaced_states_itself() {
 /// A form of `bytes`, as the count has it, retired with no pin to hold it,
 /// and swept.
 pub(super) fn form_swept(sh: &Shared, bytes: usize) {
+    form_retired(sh, bytes);
+    swept(sh, &sh.retired_forms);
+}
+
+fn form_retired(sh: &Shared, bytes: usize) {
     let form = std::sync::Arc::new(Cached::Wide(WideBlock {
         sorted: Vec::new(),
         seen: 0,
@@ -2748,7 +2753,34 @@ pub(super) fn form_swept(sh: &Shared, bytes: usize) {
     let form = Box::into_raw(Box::new(CanonicalForm { form, bytes, at: 0 }));
     let list = &sh.retired_forms;
     list.push(REACHED_OPEN, sh.readers.bump(), RetiredForm(form));
-    swept(sh, list);
+}
+
+/// What is handed over waits for no pin: the writer's cache makes room for
+/// what one holds (`StoreBytes::forms_held`), and not for what the trim
+/// thread has yet to free beside it.
+#[test]
+fn forms_handed_over_are_not_what_a_pin_holds() {
+    let (dir, db) = fixture("aside-held", threaded());
+    let sh = db.shared.clone();
+    let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+    let sweeps = || (0..3).for_each(|_| sh.retired_forms.sweep(&sh.readers));
+    let counts = || (ld(&sh.own().forms_kept), ld(&sh.own().forms_held));
+    hold_frees(&sh, true);
+    form_swept(&sh, FREED_HERE);
+    assert_eq!(counts(), (FREED_HERE, 0), "handed over, and no pin's");
+    let op = db.op();
+    form_retired(&sh, 1000);
+    sweeps();
+    assert_eq!(counts(), (FREED_HERE + 1000, 1000), "a pin's beside it");
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("what was handed over freed", || counts().0 == 1000);
+    sweeps();
+    assert_eq!(counts(), (1000, 1000), "the pin's alone");
+    drop(op);
+    swept(&sh, &sh.retired_forms);
+    assert_eq!(counts(), (0, 0));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What is handed over is counted until it is freed, by the bound on the
