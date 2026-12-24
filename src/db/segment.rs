@@ -947,6 +947,8 @@ pub(super) fn z_dead_rename(shared: &Shared, dir: &Path, seg: &Seg) -> Option<Pa
 /// makes through the form file's door (`ZFile::raw_reads`), which holds
 /// no value in a block for the door to be for; `tests/zpages.rs` holds the
 /// sum to zero over a covered partition's reads and scans.
+/// Aligned to a line, as the segment that holds it is.
+#[repr(align(64))]
 pub(super) struct SegBlob(pub(super) Blob<MmapBytes>);
 
 impl SegBlob {
@@ -1050,51 +1052,33 @@ impl SegLazy {
     }
 }
 
+/// A segment as a store reads it, its fields in the order they lie in: what
+/// a point read touches first, on three lines of the cache, then the blob and
+/// the ordered index, and behind them what an open, a merge and the segment
+/// work alone ask for (`a_point_read_of_a_segment_touches_three_lines_of_it`).
+/// Aligned to a line, and so is an `Arc` of it: which line a field is on is
+/// then this order's to say and not the allocator's.
+#[repr(C, align(64))]
 pub(super) struct Seg {
-    pub(super) blob: SegBlob,
-    /// The identity of this partition's key sequence: its own blob's id,
-    /// or the key sequence of the partition a merge rewrote it from where
-    /// the merge wrote that partition's keys and no others
-    /// (`Options::identity_by_keys`, `Maint::join_merge`). Two partitions
-    /// of one key sequence hold the same key at every rank, which is what
-    /// a copy's claim to its entries' ranks is of
-    /// (`CachedBlock::identity_for`). In memory alone: a store opened
-    /// again holds no copy to claim anything.
-    pub(super) keyseq: KeySeq,
-    /// Touches of the raw form through `Seg::raw` while a form file is
-    /// installed, under debug assertions; `Reader::raw_touches` sums it.
-    #[cfg(feature = "testing")]
-    pub(super) raw_touches: AtomicU64,
-    pub(super) name: String,
-    /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
-    /// keys' rank in that partition, shifted left one, with the low bit
-    /// set when the partition holds the key: where the key cuts a block's
-    /// walk, found once when the piece is published instead of by a
-    /// search over the block's records at every build. Keyed by the
-    /// partition's blob id: a piece sealed while a merge of its range ran
-    /// is kept across the merge's publish, under a new partition, and
-    /// ranks taken against the old one are behind by every key the merge
-    /// folded in below. Taken once per table made, which clones the
-    /// shared vector and reads it at every block build after: a lookup
-    /// per block build and piece, when it was a lock, bounced the lock's
-    /// word between a builder's thread and the scan's, twenty-two pieces
-    /// a block at three million keys. No path ranks a piece whole now, the
-    /// shape that stalled the first scan after a full rewrite; a piece
-    /// without them has each key's cut found at the build, where the walk
-    /// stops at the key.
-    pub(super) ranks: IdCache<Vec<u32>>,
-    /// Where this piece's positions fall against a partition's block
-    /// boundaries, by the partition's blob id: a function of two sealed
-    /// files, so taken once and shared by every table made over the
-    /// pair. Every table -- the writer's at each state a seal or a merge
-    /// published, the builder's, and each handle's at its first scan --
-    /// walked the piece against the boundaries again: a handle's first
-    /// scan after the mixes at three hundred thousand keys walked one
-    /// piece for 360 us of a pass of 7 ms, and the writer walked every
-    /// piece for each new one. Keyed by the partition's identity for the
-    /// reason `ranks` is.
-    pub(super) bounds: BoundsById,
-    pub(super) level: u8,
+    /// The key index's slot table, the address of its first slot and the
+    /// mask a hash takes a slot by (`Blob::slot_table`), or zeros for an
+    /// index without one: taken at the open, so a read's ask for its slot
+    /// (`Seg::prefetch_slot`) is an add and a mask where finding the
+    /// section through the blob at every read was thirty-two instructions
+    /// of a get. An address and not a pointer: the mapping lives as long
+    /// as the segment, and a hint faults on no address anyway.
+    pub(super) slot_ask: [usize; 2],
+    /// The partition's form file (`Options::zpages`), once one is attached:
+    /// set once, never cleared, freed with the segment. A segment that
+    /// replaces another -- a merge's output, a promotion's re-open -- starts
+    /// with an empty cell, and its reads go to the raw form until the
+    /// form file is attached again.
+    pub(super) z: zfile::ZCell,
+    /// What an open that left the segment's checks to its reads keeps of
+    /// them (`KeyCheck::AtFirstRead`), and what a segment nothing checks
+    /// keeps for its form builds (`KeyCheck::Never`, `SegLazy::unverified`);
+    /// none where the open checked it.
+    pub(super) lazy: Option<Box<SegLazy>>,
     /// The WAL sequence the segment's name carries: what orders the
     /// level-0 pieces that meet oldest to newest, which a read's tombstone
     /// rule and a merge's value order both rest on (`sort_segs`). Ordered by
@@ -1104,25 +1088,20 @@ pub(super) struct Seg {
     /// a reader thread saw a version go backwards, and the writer's own
     /// reads would have too.
     pub(super) seq: u64,
-    pub(super) lo: Vec<u8>,
-    pub(super) hi: Option<Vec<u8>>,
-    pub(super) bloom: Option<BlockedBloom>,
-    /// The segment's ordered index, mapped. Not optional: it is written
-    /// before its segment is renamed into place, so a segment a reader can
-    /// see always has one, and one missing or damaged at open is rebuilt
-    /// from the segment's keys and written back (`Seg::open_ord`) rather
-    /// than sending the seek to `Blob::seek`. A fallback would be the slow
-    /// path taken silently, which is the shape of every gate this
-    /// repository has broken; the rebuild is the fast path restored, and
-    /// `ord_rebuilt` says it happened.
-    pub(super) ord: crate::ordindex::OrdIndex,
-    /// Whether `open` rebuilt the index, for `Db::ord_rebuilt`.
-    pub(super) ord_rebuilt: bool,
-    /// What an open that left the segment's checks to its reads keeps of
-    /// them (`KeyCheck::AtFirstRead`), and what a segment nothing checks
-    /// keeps for its form builds (`KeyCheck::Never`, `SegLazy::unverified`);
-    /// none where the open checked it.
-    pub(super) lazy: Option<Box<SegLazy>>,
+    /// The identity of this partition's key sequence: its own blob's id,
+    /// or the key sequence of the partition a merge rewrote it from where
+    /// the merge wrote that partition's keys and no others
+    /// (`Options::identity_by_keys`, `Maint::join_merge`). Two partitions
+    /// of one key sequence hold the same key at every rank, which is what
+    /// a copy's claim to its entries' ranks is of
+    /// (`CachedBlock::identity_for`). In memory alone: a store opened
+    /// again holds no copy to claim anything.
+    pub(super) keyseq: KeySeq,
+    /// The key and value bytes the segment holds, as its writer recorded
+    /// them; for a segment that recorded none, two thirds of its file,
+    /// the ratio `seal_threshold` is calibrated at.
+    pub(super) data: u64,
+    pub(super) level: u8,
     /// Whether any extent here carries the tombstone flag. A read consults
     /// it before paying the newest-first pass that tombstones require.
     ///
@@ -1151,16 +1130,6 @@ pub(super) struct Seg {
     /// (`Seg::walk_bare`), and while one that does stands the scans take
     /// the merge paths (`State::segs_bare`).
     pub(super) bare: bool,
-    /// The key and value bytes the segment holds, as its writer recorded
-    /// them; for a segment that recorded none, two thirds of its file,
-    /// the ratio `seal_threshold` is calibrated at.
-    pub(super) data: u64,
-    /// The partition's form file (`Options::zpages`), once one is attached:
-    /// set once, never cleared, freed with the segment. A segment that
-    /// replaces another -- a merge's output, a promotion's re-open -- starts
-    /// with an empty cell, and its reads go to the raw form until the
-    /// form file is attached again.
-    pub(super) z: zfile::ZCell,
     /// Why a partition was given no form file, for the life of the segment,
     /// as `zfile::Decline::code` numbers the reasons (`zfile::DECLINED_FAILED`
     /// a build that failed), or zero: what keeps a settle from looking
@@ -1168,6 +1137,60 @@ pub(super) struct Seg {
     /// reads to tell a sliver left raw for its size from one that could not
     /// be covered.
     pub(super) z_declined: std::sync::atomic::AtomicU8,
+    /// The first key's length: with the key count, what the partition's
+    /// values alone come to where its keys are one width, as the stride
+    /// form asks (`Seg::stride_bytes`).
+    pub(super) key0_len: u32,
+    /// How the segment's key index hashes a key (`Blob::key_hash`).
+    pub(super) key_hash: flatindex::KeyHash,
+    /// Where this piece's positions fall against a partition's block
+    /// boundaries, by the partition's blob id: a function of two sealed
+    /// files, so taken once and shared by every table made over the
+    /// pair. Every table -- the writer's at each state a seal or a merge
+    /// published, the builder's, and each handle's at its first scan --
+    /// walked the piece against the boundaries again: a handle's first
+    /// scan after the mixes at three hundred thousand keys walked one
+    /// piece for 360 us of a pass of 7 ms, and the writer walked every
+    /// piece for each new one. Keyed by the partition's identity for the
+    /// reason `ranks` is.
+    pub(super) bounds: BoundsById,
+    pub(super) lo: Vec<u8>,
+    pub(super) hi: Option<Vec<u8>>,
+    pub(super) bloom: Option<BlockedBloom>,
+    pub(super) blob: SegBlob,
+    /// The segment's ordered index, mapped. Not optional: it is written
+    /// before its segment is renamed into place, so a segment a reader can
+    /// see always has one, and one missing or damaged at open is rebuilt
+    /// from the segment's keys and written back (`Seg::open_ord`) rather
+    /// than sending the seek to `Blob::seek`. A fallback would be the slow
+    /// path taken silently, which is the shape of every gate this
+    /// repository has broken; the rebuild is the fast path restored, and
+    /// `ord_rebuilt` says it happened.
+    pub(super) ord: crate::ordindex::OrdIndex,
+    /// Touches of the raw form through `Seg::raw` while a form file is
+    /// installed, under debug assertions; `Reader::raw_touches` sums it.
+    #[cfg(feature = "testing")]
+    pub(super) raw_touches: AtomicU64,
+    pub(super) name: String,
+    /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
+    /// keys' rank in that partition, shifted left one, with the low bit
+    /// set when the partition holds the key: where the key cuts a block's
+    /// walk, found once when the piece is published instead of by a
+    /// search over the block's records at every build. Keyed by the
+    /// partition's blob id: a piece sealed while a merge of its range ran
+    /// is kept across the merge's publish, under a new partition, and
+    /// ranks taken against the old one are behind by every key the merge
+    /// folded in below. Taken once per table made, which clones the
+    /// shared vector and reads it at every block build after: a lookup
+    /// per block build and piece, when it was a lock, bounced the lock's
+    /// word between a builder's thread and the scan's, twenty-two pieces
+    /// a block at three million keys. No path ranks a piece whole now, the
+    /// shape that stalled the first scan after a full rewrite; a piece
+    /// without them has each key's cut found at the build, where the walk
+    /// stops at the key.
+    pub(super) ranks: IdCache<Vec<u32>>,
+    /// Whether `open` rebuilt the index, for `Db::ord_rebuilt`.
+    pub(super) ord_rebuilt: bool,
     /// Which of this partition's pages the hot-raw policy had asked the
     /// kernel for and not yet acted on at its last look: `HOT_ASKED_RAW`
     /// its raw records, ahead of a release, `HOT_ASKED_FILE` its form file,
@@ -1189,10 +1212,6 @@ pub(super) struct Seg {
     /// and a partition the stride form declines is one the block form
     /// serves.
     pub(super) z_stride_no: std::sync::atomic::AtomicU8,
-    /// The first key's length: with the key count, what the partition's
-    /// values alone come to where its keys are one width, as the stride
-    /// form asks (`Seg::stride_bytes`).
-    pub(super) key0_len: u32,
     /// The last key as it read at the open, or as the segment was published:
     /// the greatest the segment holds, whatever its file has become since
     /// (`Db::recount_max_key`).
@@ -1203,16 +1222,6 @@ pub(super) struct Seg {
     /// where the open reads the first key anyway, and answered by the
     /// store's open (`Db::widen_below_fence`).
     pub(super) below_fence: bool,
-    /// The key index's slot table, the address of its first slot and the
-    /// mask a hash takes a slot by (`Blob::slot_table`), or zeros for an
-    /// index without one: taken at the open, so a read's ask for its slot
-    /// (`Seg::prefetch_slot`) is an add and a mask where finding the
-    /// section through the blob at every read was thirty-two instructions
-    /// of a get. An address and not a pointer: the mapping lives as long
-    /// as the segment, and a hint faults on no address anyway.
-    pub(super) slot_ask: [usize; 2],
-    /// How the segment's key index hashes a key (`Blob::key_hash`).
-    pub(super) key_hash: flatindex::KeyHash,
     /// Reads of the raw form while the hot-raw policy holds this partition
     /// there (`zfile::DECLINED_HOT_RAW`), one in sixteen per thread
     /// (`Seg::hot_read`): the partition's heat, as a form file's opens are
@@ -1238,6 +1247,40 @@ pub(super) struct Seg {
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
     pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use std::mem::{align_of, offset_of};
+
+    /// The lines a read of a key in a partition asks of its `Seg`: where its
+    /// slot is, its form file and its flags on the first, how its keys hash
+    /// on the second, its fences on the third. No field lies over two of
+    /// them, the blob begins a line of its own, and a segment begins one
+    /// wherever it is allocated.
+    #[test]
+    fn a_point_read_of_a_segment_touches_three_lines_of_it() {
+        fn size<T>(_: fn(&Seg) -> &T) -> usize {
+            std::mem::size_of::<T>()
+        }
+        macro_rules! on {
+            ($line:literal: $($f:ident)*) => {$(
+                let (at, len) = (offset_of!(Seg, $f), size(|s| &s.$f));
+                assert_eq!(
+                    (at / 64, (at + len - 1) / 64),
+                    ($line, $line),
+                    "{} lies at {at}, {len} bytes",
+                    stringify!($f)
+                );
+            )*};
+        }
+        on!(0: slot_ask z lazy seq keyseq data level tombs bare z_declined key0_len);
+        on!(1: key_hash bounds);
+        on!(2: lo hi);
+        assert_eq!(offset_of!(Seg, blob) % 64, 0);
+        assert_eq!(align_of::<Seg>(), 64);
+    }
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing
