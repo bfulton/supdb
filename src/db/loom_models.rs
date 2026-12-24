@@ -779,7 +779,7 @@ fn a_leave_that_reads_no_list_beside_another_leaves_nothing_behind() {
         rd.pin(old);
         let young = rd.claim_in(0..2).expect("a slot");
         rd.pin(young);
-        list.push(rd.bump(), 0);
+        list.push(0, rd.bump(), 0);
         list.sweep(&*rd);
         assert_eq!(list.len(), 1, "premise: kept past the pins");
         let (r, l) = (rd.clone(), list.clone());
