@@ -677,9 +677,8 @@ pub struct Header {
     pub dir_cap: usize,
     pub recs_off: usize,
     pub recs_len: usize,
-    /// Content end of the record region: past `recs_len` when in-place
-    /// updates have written records into the slack.
-    pub bump: usize,
+    /// The record region's length, slack past its records included.
+    pub recs_cap: usize,
     pub fence_offs_off: usize,
     pub fence_n: usize,
     pub fence_stride: usize,
@@ -730,7 +729,7 @@ impl Header {
             dir_cap,
             recs_off: rd_usize(sec, 88)?,
             recs_len,
-            bump: rd_usize(sec, 112)?.max(recs_len).min(recs_cap),
+            recs_cap,
             fence_offs_off: rd_usize(sec, 120)?,
             fence_n: rd_usize(sec, 128)?,
             fence_stride: rd_usize(sec, 136)?,
@@ -771,6 +770,16 @@ pub(crate) fn regions_apart(sec: &[u8], len: usize) -> Option<[(usize, usize); 3
             if a0 < b1 && b0 < a1 && a0 != a1 && b0 != b1 {
                 return None;
             }
+        }
+    }
+    let crc_off = rd_usize(sec, W_CRC_OFF)?;
+    if crc_off != 0 {
+        let fence = match rd_usize(sec, 128)? {
+            0 => 0,
+            n => (rd_usize(sec, 120)?).checked_add(n.checked_add(1)?.checked_mul(4)?)?,
+        };
+        if fence > crc_off || regions.iter().any(|r| r.1 > crc_off) {
+            return None;
         }
     }
     Some(regions)
@@ -952,7 +961,10 @@ pub fn parse_record_tail(header: [u8; 4], rest: &[u8]) -> Option<(Exts<'_>, &[u8
 }
 
 /// The `n` extents of a full record whose aligned tail start is `rest`, and
-/// the length of the inline tail their runs lie in.
+/// the length of the inline tail their runs lie in. `None` for extents that
+/// name the same bytes twice: a record's runs are laid one after another, and
+/// what a key hands out is no more than its file holds. `None` too for a run
+/// of bytes said to hold no value.
 #[inline(always)]
 fn full_exts(n: usize, rest: &[u8]) -> Option<(&[Ext], usize)> {
     let bytes = rest.get(..n.checked_mul(EXT_BYTES)?)?;
@@ -960,13 +972,57 @@ fn full_exts(n: usize, rest: &[u8]) -> Option<(&[Ext], usize)> {
         return None;
     }
     let exts = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const Ext, n) };
-    let mut tail_len = 0usize;
+    let (mut tail_len, mut inline) = (0usize, 0usize);
+    let mut blocks = RunsApart::default();
     for e in exts {
+        if e.len > 0 && e.records() == 0 {
+            return None;
+        }
         if e.is_inline() {
             tail_len = tail_len.max((e.off as usize).checked_add(e.len as usize)?);
+            inline = inline.checked_add(e.len as usize)?;
+        } else if !blocks.takes(e) {
+            return None;
         }
     }
-    Some((exts, tail_len))
+    (inline <= tail_len).then_some((exts, tail_len))
+}
+
+/// Whether directory words each name a record past the one before.
+pub(crate) fn words_ascend(words: &[[u8; 4]]) -> bool {
+    let of = |w: &[u8; 4]| u32::from_le_bytes(*w);
+    // Every pair, with no way out at the first: a loop the compiler takes
+    // several words a turn.
+    (words.iter().zip(words.get(1..).unwrap_or(&[]))).fold(true, |up, (a, b)| up & (of(a) < of(b)))
+}
+
+/// The blocks' bytes a walk has gone past: a writer appends the runs of one
+/// record, and those of the records after it, block after block and end to
+/// end, so a run that begins before the last one's end names bytes twice.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RunsApart {
+    block: u32,
+    end: u64,
+}
+
+impl RunsApart {
+    /// Whether `e`, a run in a block, lies past every run taken before it.
+    #[inline(always)]
+    pub(crate) fn takes(&mut self, e: &Ext) -> bool {
+        let off = u64::from(e.off);
+        let past = e.block > self.block || e.block == self.block && off >= self.end;
+        *self = RunsApart {
+            block: e.block,
+            end: off + u64::from(e.len),
+        };
+        past
+    }
+
+    /// `takes` of each of a record's runs that lies in a block.
+    #[inline(always)]
+    pub(crate) fn takes_all(&mut self, exts: &[Ext]) -> bool {
+        exts.iter().all(|e| e.is_inline() || self.takes(e))
+    }
 }
 
 /// How many bytes from its start the record that `buf` begins with is known
@@ -1701,7 +1757,13 @@ fn compact_ext(h: [u8; 4], run: &[u8]) -> Option<Ext> {
     let c = u16::from_le_bytes([h[2], h[3]]);
     let records = (c & !(C_FIXED | C_TOMB)) as u32;
     let fixed = c & C_FIXED != 0;
-    if run.len() != len || records as usize > len.max(1) {
+    if run.len() != len {
+        return None;
+    }
+    // A value of a run takes a byte or more, and a run of bytes holds a
+    // value: in one compare. A run of none is a count of nothing, or of the
+    // one empty value of a fixed run.
+    if records.wrapping_sub(1) as usize >= len && (len != 0 || records > 1) {
         return None;
     }
     let last = if records <= 1 {
@@ -2970,7 +3032,9 @@ impl FlatIndex {
         let recs_off = rd_usize(sec, 88)?;
         let recs_len = rd_usize(sec, 96)?;
         let recs_cap = rd_usize(sec, 104)?.max(recs_len);
-        let bump = rd_usize(sec, 112)?.max(recs_len).min(recs_cap);
+        // Where the next in-place update lands, which no reader asks: any
+        // number, and one past what a 32-bit host counts is no refusal there.
+        let bump = (rd_u64(sec, 112)?.min(recs_cap as u64) as usize).max(recs_len);
         let fence_offs_off = rd_usize(sec, 120)?;
         let fence_n = rd_usize(sec, 128)?;
         let fence_stride = rd_usize(sec, 136)?;
@@ -3045,7 +3109,8 @@ impl FlatIndex {
         // verifies. Here: the row starts inside the section, past the header.
         let (crc_off, piece_shift) = match checksum_words(sec).ok()? {
             Some((off, shift)) => {
-                if off < HEADER || off > len {
+                // The fence's keys too are bytes the row covers.
+                if off < HEADER || off > len || fence_blob.1 > off {
                     return None;
                 }
                 (off, shift)
@@ -3352,9 +3417,16 @@ impl FlatIndex {
     /// Byte offset of the publish word within the section.
     pub const DIR_STATE_AT: usize = 152;
 
-    /// The record at `rank` in key order.
+    /// The record at `rank` in key order, not held to the next one's place
+    /// (`at_full_in`): for a caller that asks the extents alone, or reads the
+    /// values by `with_record_at`.
     pub fn at<'a, S: Sect<'a>>(&self, sec: S, rank: usize) -> Option<(&'a [u8], Exts<'a>)> {
-        self.at_full(sec, rank).map(|(k, e, _)| (k, e))
+        if rank >= self.nkeys {
+            return None;
+        }
+        let (recs, dir) = self.regions(sec)?;
+        let off = dir.u32_at(rank * 4)? as usize;
+        recs.record(off).map(|(k, e, _, _)| (k, e))
     }
 
     /// The extents and tail of the record at `rank`, handed to `f` rather
@@ -3376,7 +3448,8 @@ impl FlatIndex {
         let recs = sec.part(self.recs.0, self.recs.1)?;
         let dir = sec.part(self.dir.0, self.dir.1)?;
         let off = dir.u32_at(rank * 4)? as usize;
-        let (_, exts, tail, _) = recs.record(off)?;
+        let (_, exts, tail, len) = recs.record(off)?;
+        self.ends_before_the_next(dir, rank, off + len)?;
         Some(match exts {
             Exts::One(e) => f(std::slice::from_ref(&e), tail),
             Exts::Borrowed(exts) => f(exts, tail),
@@ -3494,10 +3567,8 @@ impl FlatIndex {
     }
 
     /// `at_full` against regions `regions` already sliced. The directory is
-    /// still the authority for where a record lies: records happen to ascend
-    /// with rank in a segment, but a store's index republishes a grown record
-    /// into the section's slack, so a cursor that advanced by record length
-    /// would read the wrong bytes there.
+    /// the authority for where a record lies, and the next one begins at its
+    /// end or past it.
     #[inline]
     pub fn at_full_in<'a, S: Sect<'a>>(
         &self,
@@ -3509,7 +3580,30 @@ impl FlatIndex {
             return None;
         }
         let off = dir.u32_at(rank * 4)? as usize;
-        recs.record(off).map(|(k, e, t, _)| (k, e, t))
+        let (key, exts, tail, len) = recs.record(off)?;
+        self.ends_before_the_next(dir, rank, off + len)?;
+        Some((key, exts, tail))
+    }
+
+    /// Whether the record at `rank` ends, at `end`, where the next one begins
+    /// or before: a walk that goes from each to the next is handed no bytes
+    /// twice, however many ranks name them.
+    #[inline(always)]
+    fn ends_before_the_next<'a, S: Sect<'a>>(&self, dir: S, rank: usize, end: usize) -> Option<()> {
+        if rank + 1 < self.nkeys && end > dir.u32_at(rank * 4 + 4)? as usize {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Whether the directory names each record past the one before it, as the
+    /// walk of a scan's common records takes it to: their loop asks the next
+    /// word of none but those of several values (`blob::walk_fixed`).
+    pub(crate) fn ascends(&self, sec: &[u8]) -> bool {
+        let Some(dir) = sec.get(self.dir.0..self.dir.1) else {
+            return false;
+        };
+        words_ascend(dir.as_chunks::<4>().0)
     }
 
     /// Where in the section a key's hash slot lives, if the key is present.

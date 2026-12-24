@@ -549,9 +549,19 @@ impl Seg {
                 return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
             }
         }
-        let (mut ord, ord_rebuilt) =
-            Seg::open_ord(dir, name, &oname, &blob, random, row == KeyRow::Landing)
-                .map_err(|e| Seg::refused(dir, name, e))?;
+        let (mut ord, ord_rebuilt) = {
+            let ends = (first.unwrap_or_default(), last);
+            Seg::open_ord(
+                dir,
+                name,
+                &oname,
+                &blob,
+                ends,
+                random,
+                row == KeyRow::Landing,
+            )
+        }
+        .map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -769,7 +779,8 @@ impl Seg {
     }
 
     /// The segment's ordered index, mapped, and whether it had to be
-    /// rebuilt: an index missing, damaged, describing another segment or
+    /// rebuilt: an index missing, damaged, describing another segment, of a
+    /// prefix that is not its `(first_key, last_key)`'s (`of_ends`) or
     /// named unsynced -- what a power cut before the name was durable
     /// leaves, an orphan a crashed merge left under an id handed out again,
     /// or an older release's (`ordindex::SOURCE_SYNCED`) -- is composed again from the
@@ -783,12 +794,16 @@ impl Seg {
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
+        (first_key, last_key): (&[u8], &[u8]),
         random: bool,
         landing: bool,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         let path = dir.join(oname);
         let row = key_row_crc(blob)?;
-        let at = |p: &Path| crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row);
+        let at = |p: &Path| {
+            crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row)
+                .and_then(|ord| ord.of_ends(first_key, last_key))
+        };
         // The temp name first: the seal's thread takes the one away as it
         // gives the other.
         let found = if landing {

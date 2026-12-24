@@ -598,12 +598,12 @@ The key section starts at `key_off`. Offsets in this section are from the sectio
 | 136 | 8 | u64 | `fence_stride` | Section 6.8; 16 when `nkeys` is 0 | See section 6.8. |
 | 144 | 8 | u64 | `dir_cap` | 0 | 0: one directory at `dir_off`. Non-zero: see section 6.13. |
 | 152 | 8 | u64 | `dir_state` | 0 | Read only when `dir_cap` is not 0. |
-| 160 | 8 | u64 | `crc_off` | Checksum row offset = length of the content it covers | Must lie in `[192, len]`, with `len` as for `hash_off`. 0 (no row) is refused. |
+| 160 | 8 | u64 | `crc_off` | Checksum row offset = length of the content it covers | Must lie in `[192, len]`, with `len` as for `hash_off`, and past every region it covers. 0 (no row) is refused. |
 | 168 | 8 | u64 | `piece_shift` | 14 | Must be in 10..=24. |
 | 176 | 8 | u64 | `seed_w0` | Seed word 0 | Used by the seeded hash. |
 | 184 | 8 | u64 | `seed_w1` | Seed word 1 | Used by the seeded hash. |
 
-The hash table, the directory (`[dir_off, dir_off + 4·nkeys)`) and the record region must each lie in `[192, len]`, and no two of them may overlap. Otherwise the section is refused.
+The hash table, the directory (`[dir_off, dir_off + 4·nkeys)`) and the record region must each lie in `[192, len]`, and no two of them may overlap. Each of them, and the fence, must end at or before `crc_off`. Otherwise the section is refused.
 
 ### 6.5 Key section: region order
 
@@ -622,7 +622,9 @@ Gaps between regions are zero and are covered by the checksum row. The section's
 
 ### 6.6 Records
 
-A key has exactly one record. Records are 4-aligned, each a multiple of 4 bytes long, and appear in key order. The directory and the hash table give their offsets. The order of the keys is the writer's word. A reader holds the section to its checksum and not to its order, so a file whose keys are out of order under checksums made to match opens; a reader that holds the section whole, the native one or the browser's, reads it without an error and finds only some of its keys, and one that reads the dictionary by range refuses a range where it meets keys out of order. No reader leaves the file for it.
+A key has exactly one record. Records are 4-aligned, each a multiple of 4 bytes long, and appear in key order. The directory and the hash table give their offsets. Each record ends at or before the next one's offset. A reader that verifies a section it holds whole refuses one whose directory does not ascend, and any reader refuses a read that meets a record running over the next, or two keys naming the same bytes of a block.
+
+The order of the keys is the writer's word. A reader holds the section to its checksum and not to its order, so a file whose keys are out of order under checksums made to match opens; a reader that holds the section whole, the native one or the browser's, reads it without an error and finds only some of its keys, and one that reads the dictionary by range refuses a range where it meets keys out of order. No reader leaves the file for it.
 
 Every record starts:
 
@@ -644,7 +646,7 @@ If bit 15 of `n` is set and `n` is not exactly `0x8000`, the record is malformed
 | E + 4 | `L` | bytes | The run (section 6.7) |
 | E + 4 + `L` | | zero | Pad to a multiple of 4 |
 
-The record's length is `align4(4 + klen) + 4 + align4(L)`. Bit 14 maps to the extent's FIXED flag and bit 15 to TOMBSTONE. A count greater than `max(L, 1)` is malformed. A delete with no values is `L` = 0 and `c` = `0x8000`.
+The record's length is `align4(4 + klen) + 4 + align4(L)`. Bit 14 maps to the extent's FIXED flag and bit 15 to TOMBSTONE. A count greater than `max(L, 1)`, or 0 beside a run that is not empty, is malformed. A delete with no values is `L` = 0 and `c` = `0x8000`.
 
 Examples:
 
@@ -686,6 +688,8 @@ A **run** is a key's values in order.
 | prefixed | Otherwise (mixed widths, an empty value, no values) | Per value: uvarint length, then the bytes. The values must end exactly at `len`, and their number must equal `count`. |
 
 A single non-empty value is FIXED. A record with no values has an empty run.
+
+A record's block extents ascend by block and offset, and none begins before the last one's end. Its inline extents' lengths come to no more than T. A run that is not empty has a count of at least 1. Otherwise the record is malformed.
 
 When a key has several extents, its values are the runs read in extent order and concatenated. A TOMBSTONE flag on any of them marks the record as a tombstone.
 
@@ -739,7 +743,7 @@ The table entry tells the block's form. There is no codec byte.
 | Form | Test | Stored bytes |
 |---|---|---|
 | plain | `stored == uncompressed` | The payload. Every block a store writes is plain. |
-| LZ4 | `stored ≠ uncompressed`, flag bit 1 clear | One LZ4 block (section 1.2) of `stored` bytes, decoding to `uncompressed` bytes |
+| LZ4 | `stored ≠ uncompressed`, flag bit 1 clear | One LZ4 block (section 1.2) of `stored` bytes, decoding to `uncompressed` bytes, which are at most a chunk size (`cs` below); a longer one is refused |
 | chunked | `stored ≠ uncompressed`, flag bit 1 set | Chunk header, then chunks (below) |
 
 Chunked layout, with `cs` the file's chunk size (superblock flags bits 8-15; 4096 in a store) and `n` = ⌈uncompressed / cs⌉:
@@ -782,7 +786,7 @@ Entry `i`, at `16 + 32i`:
 
 Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of at most 16 × 4096 bytes, with block CRCs on, word `j` is the CRC-32C of stored bytes `[4096j, min(4096(j + 1), stored))`, flag bit 2 is set, and unused words are 0. Otherwise bit 2 is clear, bit 3 is set, word 0 is the CRC-32C of the entry's 32 bytes and the other words are 0; a segment written by an earlier build may have bits 2 and 3 both clear and a row of zeros. A reader may verify a part of a plain block by the chunks it spans, or the whole block by `crc`.
 
-No block takes bytes of the key section. A reader refuses a file in which a block's row names such bytes and a checksum of the block holds there. Where none holds, the row is damaged, and the reads of that block fail.
+No block takes bytes of the key section. Where a block's row names such bytes, the reads of that block fail, whatever checksums hold there.
 
 The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. Where superblock flag bit 0 is clear, an entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
 
@@ -912,7 +916,7 @@ The finished file is linked under a `seg-`, `pcs-` or `par-` name, and gets its 
 |---|---|---|---|---|---|
 | 0 | 8 | u64 | magic | `0x3244524F44505553`; bytes `"SUPDORD2"` | Must equal it. |
 | 8 | 8 | u64 | `n` | Key count | Must equal the segment's `nkeys`. |
-| 16 | 8 | u64 | `pfx` | Common prefix length of the first and last key; 0 when `n` is 0 | Used. |
+| 16 | 8 | u64 | `pfx` | Common prefix length of the first and last key; 0 when `n` is 0 | Must be that of the segment's first and last key. |
 | 24 | 8 | u64 | `heads_at` | 64 | Must be 64. |
 | 32 | 8 | u64 | `uniform` | `L + 1` when every key has one length `L` and `L ≤ pfx + 8`; else 0 | 0 = none. Otherwise `pfx ≤ uniform − 1 ≤ pfx + 8`. |
 | 40 | 8 | u64 | `facts_at` | 0, or `64 + 8n` when facts follow | Both facts words 0: no facts. |

@@ -799,7 +799,7 @@ impl OrdIndex {
             0 => None,
             w => {
                 let l = (w - 1) as usize;
-                if l < pfx || l > pfx + HEAD {
+                if l < pfx || pfx.checked_add(HEAD).is_some_and(|most| l > most) {
                     return Err(bad("uniform length is outside the prefix and the head"));
                 }
                 Some(l)
@@ -945,6 +945,17 @@ impl OrdIndex {
     /// so a seek reads no record.
     pub fn uniform(&self) -> bool {
         self.uniform_len.is_some()
+    }
+
+    /// The index, where its prefix is the one its segment's `first` and `last`
+    /// keys share, as its writer took it. Under any other the heads are of
+    /// other bytes than a seek takes from its query, and a scan would begin
+    /// past keys it was asked for.
+    pub(crate) fn of_ends(self, first: &[u8], last: &[u8]) -> crate::Result<OrdIndex> {
+        if self.n > 0 && self.pfx != common_prefix(first, last) {
+            return Err(bad("its prefix is not the one its segment's keys share").into());
+        }
+        Ok(self)
     }
 
     /// Learn the common prefix from the segment's first key, which every
@@ -2019,6 +2030,52 @@ mod tests {
         let p = std::env::temp_dir().join(format!("ordidx-{name}-{}", std::process::id()));
         std::fs::write(&p, bytes).expect("write");
         p
+    }
+
+    /// An index of another prefix than its segment's keys share, its checksum
+    /// made to match, seeks past keys: it is refused beside those keys, and a
+    /// prefix no length can lie past is refused at the open.
+    #[test]
+    fn an_index_of_another_prefix_than_its_keys_share_is_refused() {
+        let owned: Vec<Vec<u8>> = (0u32..100)
+            .map(|i| format!("key-{i:05}").into_bytes())
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let good = build(&keys);
+        let shared = u64::from_le_bytes(good[16..24].try_into().unwrap());
+        assert_eq!(shared, 7, "premise: `key-000`");
+        let open = |pfx: u64| {
+            let mut b = good.clone();
+            b[16..24].copy_from_slice(&pfx.to_le_bytes());
+            let body = b.len() - 4;
+            let crc = crc32(&b[..body]).to_le_bytes();
+            b[body..].copy_from_slice(&crc);
+            let p = write(&b, &format!("pfx-{pfx}"));
+            let ord = OrdIndex::open(&p, keys.len());
+            let _ = std::fs::remove_file(&p);
+            ord
+        };
+        let (first, last) = (keys[0], keys[99]);
+        let ord = open(shared).unwrap().of_ends(first, last).unwrap();
+        assert_eq!(ord.seek_exact(keys[50], resolver(&keys)).0, 50);
+        for pfx in [6, 8] {
+            let ord = open(pfx).expect("the open has no keys to hold it to");
+            let at = ord.seek_exact(keys[50], resolver(&keys)).0;
+            assert_ne!(at, 50, "premise: a seek under {pfx} errs");
+            assert!(ord.of_ends(first, last).is_err(), "{pfx}");
+        }
+        assert!(open(u64::MAX).is_err());
+        // And one the word of the keys' one length agrees with.
+        let mut b = good.clone();
+        b[16..24].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        b[UNIFORM_AT..UNIFORM_AT + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let body = b.len() - 4;
+        let crc = crc32(&b[..body]).to_le_bytes();
+        b[body..].copy_from_slice(&crc);
+        let p = write(&b, "pfx-uniform");
+        let ord = OrdIndex::open(&p, keys.len());
+        let _ = std::fs::remove_file(&p);
+        assert!(ord.unwrap().of_ends(first, last).is_err());
     }
 
     /// An index whose checksum holds over facts that do not lie where the

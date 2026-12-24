@@ -85,6 +85,16 @@ fn segment(seed: u64) -> (Vec<u8>, Vec<Vec<u8>>) {
     (bytes, keys)
 }
 
+/// `bytes` opened without its key section verified, as a store opens one it
+/// has just written: what the reads themselves are held to.
+fn unasked(bytes: &[u8]) -> supdb::Result<Blob<SliceBytes<'_>>> {
+    let opts = supdb::blob::BlobOptions {
+        verify_index: false,
+        ..Default::default()
+    };
+    Blob::open_with(SliceBytes(bytes), opts)
+}
+
 /// Every reader over `bytes`, to its end: the open, every key it was
 /// written with and some it was not, the walks by rank, the scans and the
 /// counts, through a source that lends and one that copies, and the sparse
@@ -130,6 +140,9 @@ fn read_everything(bytes: &[u8], keys: &[Vec<u8>], seed: u64) {
         run(&blob, &probes);
     }
     if let Ok(blob) = Blob::open(Copying(bytes.to_vec())) {
+        run(&blob, &probes);
+    }
+    if let Ok(blob) = unasked(bytes) {
         run(&blob, &probes);
     }
     if let Ok(sparse) = SparseBlob::open(SliceBytes(bytes)) {
@@ -208,7 +221,7 @@ fn a_key_section_forged_under_a_valid_row_panics_and_stalls_no_reader() {
         let Some(bytes) = forge(&pristine, seed) else {
             panic!("the pristine segment has no row to forge");
         };
-        if Blob::open(SliceBytes(&bytes)).is_ok() {
+        if unasked(&bytes).is_ok() {
             opened += 1;
         }
         let keys = keys.clone();
@@ -232,7 +245,7 @@ fn a_key_section_forged_under_a_valid_row_panics_and_stalls_no_reader() {
         }
     }
     eprintln!(
-        "forged {from}..{to}: {opened} opened under their rows, {} failures",
+        "forged {from}..{to}: {opened} opened, {} failures",
         bad.len()
     );
     for b in &bad {
@@ -259,7 +272,7 @@ impl Bytes for Held {
 }
 
 /// The order of the keys is the writer's word, as docs/layout.md 6.6 says: a
-/// section whose directory names two keys in each other's place, under a row
+/// section with two keys of one length in each other's place, under a row
 /// that matches, opens, and a reader that holds it whole reads it without an
 /// error: a key's own read finds every key, and a walk from a key passes over
 /// some. One that reads the directory by range refuses a range where
@@ -273,13 +286,52 @@ fn a_section_whose_keys_are_out_of_order_is_read_and_finds_some() {
     let (base, len) = (facts.key_off as usize, facts.crc_off as usize);
     let hdr = flatindex::Header::parse(&pristine[base..]).unwrap();
     let (mut missed, mut dict_refused) = (0, 0);
+    let word = |at: usize| u32::from_le_bytes(pristine[at..at + 4].try_into().unwrap()) as usize;
+    let off = |rank: usize| word(base + hdr.dir_off + rank * 4);
+    let recs = base + hdr.recs_off;
+    // Two ranks whose keys are of one length and of as many values: each
+    // key's record is the other's but for the key.
+    let pair = |ranks: &mut dyn Iterator<Item = (usize, usize)>| {
+        let like = |r: usize| (keys[r].len(), blob.count(&keys[r]).unwrap());
+        Iterator::find(&mut &mut *ranks, |&(a, b)| a < b && like(a) == like(b))
+            .expect("two keys alike")
+    };
+    let near = |a: usize| {
+        (a + 1..keys.len())
+            .filter(|b| b % 16 != 0)
+            .map(move |b| (a, b))
+    };
     // Pairs a fence samples neither of, one of, and both of: every 16th.
-    for (a, b) in [(3, 301), (8, 9), (160, 161), (16, 320), (0, 399)] {
+    let pairs = [
+        pair(&mut (1..keys.len()).filter(|a| a % 16 != 0).flat_map(near)),
+        pair(&mut (161..keys.len()).filter(|a| a % 16 != 0).flat_map(near)),
+        pair(&mut (0..keys.len()).step_by(16).flat_map(near)),
+        pair(
+            &mut (0..keys.len())
+                .step_by(16)
+                .flat_map(|a| (a + 16..keys.len()).step_by(16).map(move |b| (a, b))),
+        ),
+    ];
+    for (a, b) in pairs {
         let mut bytes = pristine.clone();
-        for i in 0..4 {
-            let dir = base + hdr.dir_off + i;
-            bytes.swap(dir + a * 4, dir + b * 4);
+        for i in 0..keys[a].len() {
+            bytes.swap(recs + off(a) + 4 + i, recs + off(b) + 4 + i);
         }
+        // The hash finds each where it lies now.
+        let mut moved = 0;
+        for slot in 0..hdr.hash_cap {
+            let at = base + hdr.hash_off + slot * 8;
+            let entry = u64::from_le_bytes(pristine[at..at + 8].try_into().unwrap());
+            let to = match entry as u32 as usize {
+                _ if entry == 0 => continue,
+                o if o == off(a) => off(b),
+                o if o == off(b) => off(a),
+                _ => continue,
+            };
+            bytes[at..at + 4].copy_from_slice(&(to as u32).to_le_bytes());
+            moved += 1;
+        }
+        assert_eq!(moved, 2, "ranks {a} and {b}");
         let row = flatindex::checksum_row(
             &bytes[base..base + len],
             flatindex::PIECE_SHIFT,

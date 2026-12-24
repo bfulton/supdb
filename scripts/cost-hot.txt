@@ -716,7 +716,6 @@ scan_at_probe::scans
 # landings over many partitions count 136,769 fewer an operation in all.
 +land_many: core::slice::memchr::memchr_aligned 26.1
 +land_many: core::str::iter::Split::try_fold 149
-+land_many: supdb::blob::Blob::blocks_apart 0.589
 +land_many: supdb::blob::Blob::open_with 18.3
 +land_many: supdb::blob::Sec::get 0.295
 +land_many: supdb::blob::ext_holds 2.14
@@ -796,3 +795,33 @@ scan_at_probe::scans
 # none, where it answered for its own part alone.
 +land: supdb::db::Reader::sweep_retired_snaps 0.00084
 +land: supdb::db::retire_state 0.0009
++land_many: core::ptr::drop_glue (over the engine) 0.092
+# A block over the key section is refused by its place where it is looked up,
+# a run in a block that begins before the last one ended is refused where the
+# runs are walked, a run of bytes that counts no value where it is parsed, and
+# a record that ends past the next one's start in the walks. A read of a run
+# in a block pays the first, a merge all four a key.
++read_z: supdb::blob::Blob::read_exts 2.01
++scan_s,scan_long_s: supdb::db::zfile::ZCursor::walk_impl 1.01
++scan_at: supdb::blob::Blob::scan_at_in 5.01
++merge: supdb::db::compact_run 88.01
++merge: supdb::blob::Blob::values_at_pieces::{closure#0} 4.01
++land: supdb::db::BuildCtx::materialize_with 3.88
++land_many: supdb::db::BuildCtx::materialize_with 7.47
+# Once an open: the directory's words are asked to ascend, the checksum row to
+# begin past what it covers, and the ordered index to share the prefix its
+# segment's first and last key do.
++merge: supdb::blob::Blob::open_with 4.87
++land: supdb::blob::Blob::open_with 0.98
++land_many: supdb::blob::Blob::open_with 3.87
++load_buffered: supdb::db::Seg::open_ord::{closure#0} 0.017
++merge: supdb::db::Seg::open_ord::{closure#0} 0.016
++land: supdb::db::Seg::open_ord::{closure#0} 0.017
++land_many: supdb::db::Seg::open_ord::{closure#0} 18.08
++land: supdb::db::Seg::open_full 0.0065
++land_many: supdb::db::Seg::open_full 6.66
++land: supdb::flatindex::regions_apart 0.004
++land_many: supdb::flatindex::regions_apart 3.38
++land: supdb::blob::ext_in_place 0.001
++land_many: supdb::blob::ext_in_place 0.74
++land_many: supdb::ordindex::OrdIndex::over 0.37
