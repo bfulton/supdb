@@ -877,10 +877,11 @@ impl Maint {
         let mut kept_keys = kept_keys.iter().peekable();
         for name in &outputs {
             let keeps_keys = kept_keys.next_if(|n| *n == name).is_some();
+            let random = self.opens_random();
             let mut out = Seg::open(
                 &self.dir,
                 name,
-                self.advice_random(),
+                random,
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 // Verified whole at its landing, whatever the store does at
@@ -895,6 +896,11 @@ impl Maint {
                 &self.shared.store_checks,
             )?;
             self.count_install(&out);
+            // Of the partitions it was written from the output keeps no
+            // form file and nothing decided of one (`Seg::take_over`): it is
+            // another file, of other records, whose build is its own to
+            // make, decline or fail. What it may keep is the identity of
+            // the keys.
             // The key sequence of the partition this output rewrote, where
             // the merge wrote it no key that partition did not hold and it
             // holds as many: within one partition's fences every key a
@@ -962,6 +968,8 @@ impl Drop for Db {
         // work writing the directory of a store whose lock was given up.
         let upkeeps = self.stop_upkeep();
         self.stop_trimmer();
+        let left = self.shared.handles_freed.load(AtomicOrdering::Relaxed);
+        self.trim_at_close.own = self.shared.own_bytes(left + self.fs().cache_bytes.get());
         let ahead = self.fs().ahead.borrow_mut().take();
         let builders = ahead.and_then(|a| self.end_builder(a));
         // The segment work's stop joins every seal and merge in flight,

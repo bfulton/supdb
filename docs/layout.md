@@ -1,6 +1,6 @@
 # File layout
 
-This document gives the byte layout of every file a supdb store writes in the clear. Store format 4 is a store of files. Store format 5 is a store kept in one file. [`scripts/layout.py`](../scripts/layout.py) is a reader written from this document alone, and the checks hold it to every checked-in store in the clear, those of formats 2 and 3 (section 11) included.
+This document gives the byte layout of every file a supdb store writes in the clear. Store format 4 is a store of files. Store format 5 is a store kept in one file. [`scripts/layout.py`](../scripts/layout.py) is a reader of the two written from this document alone, and the checks hold it to the stores in the clear under [`tests/data/v4`](../tests/data/v4).
 
 Under a cipher, segments, ordered indexes and form files are envelopes. [`tests/data/crypt-v2.bin`](../tests/data/crypt-v2.bin) holds the envelope's layout on record, and [`src/crypt.rs`](../src/crypt.rs) writes it. The plaintext inside an envelope is the layout given here. The log and the slots are sealed in layouts of their own, which [`src/db/vault.rs`](../src/db/vault.rs) gives and this document does not. Section 2.4 names the cipher's own files.
 
@@ -345,7 +345,7 @@ The first 16 bytes are always `53 55 50 44 42 4f 4e 45 01 00 00 00 ef ac a7 c1`.
 | Byte 7 | Kind | Meaning for a gap in sequence at this file's start |
 |---|---|---|
 | `0x14` | `WAL_CHAINED` (4), paged | Every frame before this file was synced when it began. A gap is a lost record, and the open refuses. |
-| `0x15` | `WAL_LOOSE` (5), paged | The previous file held unsynced frames. A gap ends the log, except in the first file of the chain, which reads kind 5 as kind 4. |
+| `0x15` | `WAL_LOOSE` (5), paged | A file before this one still held unsynced frames when it began. A gap ends the log, except in the first file of the chain, which reads kind 5 as kind 4. |
 | `0x16` | `WAL_LOOSE_RUN` (6), paged | A run closed before this file with records no sync covered. A gap no run fills ends the log, even in the first file. |
 | `0x04`, `0x05`, `0x06` | the same kinds, unpaged | No release writes one in a file; the open refuses it. |
 
@@ -370,7 +370,7 @@ Page header:
 | 4 | 8 | u64 | `durable` | Every commit with a sequence below this was on the device when the header was written, in the log or in a segment a slot on the device names. |
 | 12 | 4 | u32 | `check` | `crc32c(magic ‖ durable as u64 ‖ id as u64 ‖ page_index as u64) ^ wal_seed(id)`, where `page_index` = the header's page number (0 for the header at offset 8). |
 
-Page 0's header is written once more where the file began behind a run that closed unsynced (`WAL_LOOSE_RUN`). The first sync that covers the run writes the chained kind and, in the same sector, a page header whose `durable` is the file's first sequence.
+Page 0's header is written once more where the file began behind a run that closed unsynced (`WAL_LOOSE_RUN`), or behind such a file no sync had covered (`WAL_LOOSE`). The first sync that covers the run writes the chained kind and, in the same sector, a page header whose `durable` is at least the sequence the run ends at.
 
 The header of the last page is written again in place, alone or with the write that begins in its page, to name more.
 
@@ -451,13 +451,15 @@ A segment (`seg-`, `par-` and `pcs-` files, and a finished run) is one file:
 | Region | Start | Length |
 |---|---|---|
 | Superblock page | 0 | 4096 |
-| Key section, its checksum row last | `key_off` = 4096 | superblock field 4 |
-| Data blocks, in table order, unpadded | right after the key section | each block's stored length |
+| Data blocks 0 to `m` − 1, in table order, each at its table offset, up to 7 zero bytes between two of them | 4096 | each block's stored length |
+| Zero padding | | to a multiple of 8 |
+| Key section, its checksum row last | `key_off` | superblock field 4 |
+| Data blocks `m` to the last, in table order, unpadded | right after the key section | each block's stored length |
 | Zero padding | | to a multiple of 8 |
 | Block table | `blk_off` | `16 + 96·nblocks` |
 | End of file | superblock field 12 | |
 
-Every segment a store writes has this order, called *records first*, but for a store opened with `Options::inline_bytes` at 0, whose segments are blocks first. Section 6.13 gives that shape and the others a reader accepts.
+Every segment a store writes has this order. `m` is 0, and `key_off` 4096, in a run and in a segment whose blocks, as it was written, never came to more than both its records and the lesser of a mebibyte and sixteen times the block size: this order is called *records first*. A store opened with `Options::inline_bytes` at 0 writes its segments blocks first. No field names `m`: a reader takes each region from its offset. Section 6.13 gives the other shapes a reader accepts.
 
 ### 6.1 Superblock page
 
@@ -485,7 +487,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 0 | 8 | u64 | 0 `generation` | 1 in a store's segments | Picks the slot. |
 | 8 | 8 | u64 | 1 `history_from` | = generation | Ignored. |
 | 16 | 8 | u64 | 2 `timestamp` | Unix time in seconds | Bound into the form file (section 9.1). |
-| 24 | 8 | u64 | 3 `key_off` | 4096 | Used. |
+| 24 | 8 | u64 | 3 `key_off` | 4096, or past the blocks ahead of the section | Used. |
 | 32 | 8 | u64 | 4 `key_stored` | Key section length, checksum row included | Used. |
 | 40 | 8 | u64 | 5 `key_uncompressed` | = field 4 | Must equal field 4. |
 | 48 | 8 | u64 | 6 `blk_off` | Block table offset, a multiple of 8 | Used. |
@@ -1160,7 +1162,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Gaps between key-section regions | 0 | ignored, under a checksum |
 | segment | Fence pad up to the next region | 0 | ignored, under a checksum |
 | segment | `Ext.last` | Set | used only to read the last value; not checked against the run |
-| segment | Zero pad before the block table | 0 | ignored, under the rule below |
+| segment | Zero pads between two blocks, before the key section and before the block table | 0 | ignored, under the rule below |
 | segment | Block entry `cap` | = `stored` | ignored, under the rule below |
 | segment | Block entry flags bit 0 | 0 | ignored, under the rule below |
 | segment | Block entry flags bits 3-7 | 0 | ignored, under the rule below |

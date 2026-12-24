@@ -570,9 +570,9 @@ fn a_section_verified_at_first_read_answers_the_same() {
 }
 
 /// A section's checks say every piece is verified (`PieceChecks::all`) at
-/// the verification of its last piece and not one piece before: what a
-/// promotion asks before it opens a segment's new name unchecked
-/// (`db::Seg::key_checks_pending`), so a piece left over would be read
+/// the verification of its last piece and not one piece before: what the
+/// segment work asks before it returns a segment to the plain mapping
+/// (`Maint::key_check_step`), so a piece left over would be read
 /// unchecked after it. Each piece verified on its own, in order, the count
 /// rising one a piece.
 #[test]
@@ -2978,6 +2978,32 @@ fn a_read_inside_a_read_leaves_every_later_read_right() {
         assert_eq!(walked, want, "{}: a walk with reads inside it", r.name());
         all_right(r, "reads inside a walk");
     }
+}
+
+/// A read made as its thread ends, by a local that outlived the reader's
+/// buffers, decodes into buffers of its own and answers.
+#[test]
+fn a_read_at_its_threads_end_answers() {
+    common::a_read_at_the_threads_end("a_read_at_its_threads_end_answers", || {
+        let path = common::scratch("at-exit").join("segment.supdb");
+        let want = build_chunked(&path, 40);
+        let bytes = std::fs::read(&path).unwrap();
+        let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
+        let copying = Blob::open(common::Copying(bytes)).expect("open");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        Box::new(move || {
+            want.iter().all(|(k, v)| {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                mapped
+                    .read_all(k, common::vf(&mut |x| a.push(x.to_vec())))
+                    .unwrap();
+                copying
+                    .read_all(k, common::vf(&mut |x| b.push(x.to_vec())))
+                    .unwrap();
+                a == [v.clone()] && a == b
+            })
+        })
+    });
 }
 
 /// Where each compressed block of the file lies and how long it is stored,

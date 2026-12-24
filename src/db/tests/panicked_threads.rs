@@ -89,6 +89,29 @@ fn pass_panics(db: &mut Db) {
     crate::bytes::wait_for("the pass's panic kept", || kept(&sh));
 }
 
+/// A grant of the raw records' place that the pass which panicked held for
+/// the writer goes with the upkeep it was kept in.
+#[test]
+fn a_panicked_passes_grant_is_not_left_standing() {
+    let d = scratch("grant");
+    let mut db = store(&d);
+    db.take_back_upkeep();
+    {
+        let _in = db.r.entered();
+        assert!(db.r.grant_copies(1 << 30, 4096), "premise: a grant");
+    }
+    let stand = |db: &Db| db.shared.copies_stand.load(AtomicOrdering::Acquire);
+    let unfilled = |db: &Db| db.shared.own().unfilled.load(AtomicOrdering::Acquire);
+    pass_panics(&mut db);
+    assert_eq!(stand(&db), 1, "premise: the grant stands at the panic");
+    assert!(unfilled(&db) > 0, "premise: and is not filled");
+    said(catch_unwind(AssertUnwindSafe(|| db.take_back_upkeep())));
+    assert_eq!(stand(&db), 0, "after the upkeep is given up");
+    assert_eq!(unfilled(&db), 0, "nor what it lacked");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A drop joins every thread of the store's before it raises the panic of
 /// the upkeep's pass or of the builder ahead, here with a seal in flight:
 /// raised first, it left the segment work and the seal writing the
@@ -176,6 +199,37 @@ fn a_store_goes_on_past_a_caught_panic_of_its_upkeep() {
         assert_eq!(got, [b"after-19".to_vec()]);
         drop(db);
         assert_eq!(threads(&sh), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    })
+}
+
+/// The forms a pass that panicked left are out of what the store counts its
+/// writer's cache to hold, which is what the cache holds after.
+#[test]
+fn a_caught_panic_of_a_pass_leaves_the_caches_count_true() {
+    ends("the store", || {
+        let d = scratch("counted");
+        let mut db = store(&d);
+        let sh = db.shared.clone();
+        let counted = || sh.own().writers.load(AtomicOrdering::Relaxed);
+        let write = |db: &mut Db, by: &[u8]| {
+            for i in (0..KEYS).step_by(7) {
+                db.put(&key(i), by);
+            }
+            db.commit().unwrap();
+            assert_eq!(db.scan(b"", usize::MAX, |_, _| ()).unwrap(), KEYS as usize);
+        };
+        write(&mut db, b"over");
+        let was = counted();
+        assert!(was > 0, "a cache for the pass to leave");
+        pass_panics(&mut db);
+        let r = catch_unwind(AssertUnwindSafe(|| write(&mut db, b"beside")));
+        assert!(said(r).contains("a test's panic"));
+        write(&mut db, b"after");
+        let held = db.block_cache_bytes();
+        assert!(held > 0, "a cache built again");
+        assert_eq!(counted(), held);
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     })
 }

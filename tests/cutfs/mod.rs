@@ -238,6 +238,8 @@ struct Sess {
     /// Called outside the layer's lock as a sync begins, before its step
     /// is counted or its fault asked (`Session::before_sync`).
     before_sync: Option<Hook>,
+    /// The roots stand as an overlay mount's (`Session::overlay`).
+    overlay: bool,
     /// The writes whose writeback fails, and the errors recorded on files.
     writeback: Option<WbFault>,
     wb: HashMap<Id, WbRecord>,
@@ -984,6 +986,22 @@ fn owed_error(s: &mut Sess, fd: c_int, id: Id, what: &str) -> Option<i32> {
     Some(libc::EIO)
 }
 
+/// The session's hook called as the sync `what` of `fd` begins
+/// (`Session::before_sync`).
+fn begins(fd: c_int, what: &str) {
+    let early = enter(|| {
+        let p = fd_path(fd)?;
+        let sid = find(&p)?;
+        let st = state();
+        let h = st.sessions.get(sid)?.as_ref()?.before_sync.clone()?;
+        Some((h, p))
+    })
+    .flatten();
+    if let Some((h, p)) = early {
+        h(what, &p);
+    }
+}
+
 /// A `sync_file_range`. With a wait (`SYNC_FILE_RANGE_WAIT_BEFORE` or
 /// `_AFTER`) it is a step named `sync_file_range` that reads the file's
 /// writeback error as an `fsync` does: a rule's failure of it loses what a
@@ -1004,6 +1022,9 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
     } else {
         "writeback"
     };
+    if waits {
+        begins(fd, what);
+    }
     let at = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
@@ -1014,9 +1035,18 @@ fn on_range(fd: c_int, flags: c_uint, real: impl FnOnce() -> c_long) -> c_long {
     let Some((sid, fault)) = at else {
         return real();
     };
+    let overlay = |s: &mut Sess| s.overlay;
+    if waits
+        && enter(|| state().sessions.get_mut(sid)?.as_mut().map(overlay)).flatten() == Some(true)
+    {
+        return 0;
+    }
     if let Some(e) = fault {
         if waits {
-            lose(sid, fd, e);
+            // A system without the call says so and touches nothing.
+            if e != libc::ENOSYS && e != libc::EINVAL {
+                lose(sid, fd, e);
+            }
             return failed(e);
         }
         enter(|| {
@@ -1072,17 +1102,7 @@ fn on_sync(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
 
 /// `on_sync` up to the answer the call returns with.
 fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_long {
-    let early = enter(|| {
-        let p = fd_path(fd)?;
-        let sid = find(&p)?;
-        let st = state();
-        let h = st.sessions.get(sid)?.as_ref()?.before_sync.clone()?;
-        Some((h, p))
-    })
-    .flatten();
-    if let Some((h, p)) = early {
-        h(what, &p);
-    }
+    begins(fd, what);
     let at = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
@@ -1582,21 +1602,6 @@ pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
 }
 
 /// # Safety
-/// libc's `fstatfs`: a watched file stands on a device, whatever the
-/// filesystem the test's directory is on.
-#[no_mangle]
-pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
-    // SAFETY: the system call of the function's own contract.
-    let rc = unsafe { libc::syscall(libc::SYS_fstatfs, fd, st) } as c_int;
-    let watched = || enter(|| find(&fd_path(fd)?)).flatten().is_some();
-    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 && watched() {
-        // SAFETY: the caller's buffer, which the call filled.
-        unsafe { (*st).f_type = libc::EXT4_SUPER_MAGIC };
-    }
-    rc
-}
-
-/// # Safety
 /// libc's `syncfs`: a sync of the directory it is asked through, and of
 /// nothing else here, which is less than the call promises.
 #[no_mangle]
@@ -1615,6 +1620,32 @@ pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_
     ret_int(on_range(fd, flags, || unsafe {
         libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags)
     }))
+}
+
+/// # Safety
+/// libc's `fstatfs`: a watched file stands on a device, whatever the
+/// filesystem the test's directory is on, or on an overlay mount
+/// (`Session::overlay`).
+#[no_mangle]
+pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
+    // SAFETY: the system call of the function's own contract.
+    let rc = unsafe { libc::syscall(libc::SYS_fstatfs, fd, st) } as c_int;
+    if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 {
+        let on = enter(|| {
+            let sid = find(&fd_path(fd)?)?;
+            state().sessions.get_mut(sid)?.as_ref().map(|s| s.overlay)
+        });
+        if let Some(overlay) = on.flatten() {
+            let stands_on = if overlay {
+                libc::OVERLAYFS_SUPER_MAGIC
+            } else {
+                libc::EXT4_SUPER_MAGIC
+            };
+            // SAFETY: the caller's buffer, which the call filled.
+            unsafe { (*st).f_type = stands_on };
+        }
+    }
+    rc
 }
 
 /// # Safety
@@ -2050,6 +2081,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             in_flight: None,
             returned: None,
             before_sync: None,
+            overlay: false,
             writeback: None,
             wb: HashMap::new(),
             after_sync: None,
@@ -2213,6 +2245,13 @@ impl Session {
     /// A rule naming syncs to take as not made, for a control.
     pub fn skip(&self, f: Skip) {
         self.with(|s| s.skip = Some(f));
+    }
+
+    /// The session's files as an overlay mount gives them: `fstatfs` names
+    /// the filesystem, and a waited `sync_file_range` answers `0` with
+    /// nothing written, since the pages are another inode's.
+    pub fn overlay(&self) {
+        self.with(|s| s.overlay = true);
     }
 
     /// From here an ask for a file's pages gives back none.

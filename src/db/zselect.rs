@@ -71,7 +71,12 @@
 //! refaults it counts. The model's word that the store fits is checked
 //! against the raw form's measured faults when the compact form takes over
 //! (see the bullet on the model's error), and a form bought against that
-//! word is left by E3 or by a trial.
+//! word is left by E3 or by a trial. Refaults the store's own block cache
+//! makes are the exception: while its copies keep the records out and are on
+//! the way to standing down ([`Input::displaced`]) nothing is bought, and
+//! while the records come back into the room they leave
+//! ([`Input::refilling`]) the term is off and the rent forgiven, since the
+//! room answers them and a form does not.
 //!
 //! The caller steps once per [`CENSUS_INTERVAL`]. The rings that hold a
 //! window of history are sized for that cadence; a caller that steps faster
@@ -82,7 +87,7 @@
 //! | from | to | condition |
 //! |---|---|---|
 //! | FITS | SUSPECT | `phi_raw >= theta_sus` or the pressure term, on [`FITS_TO_SUSPECT_TICKS`] consecutive S1 ticks |
-//! | SUSPECT | FITS | `phi_raw < theta_sus / 2` and no pressure, on [`SUSPECT_TO_FITS_TICKS`] consecutive ticks |
+//! | SUSPECT | FITS | `phi_raw < theta_sus / 2` and no pressure, on [`SUSPECT_TO_FITS_TICKS`] consecutive ticks, or on one after a refill |
 //! | SUSPECT | building | all of (a) `excess >= C_build`, or, eager ([`ZSelect::set_eager`]) and no build cancelled nor COMPACT left yet, the partitions unchanged and the segment work idle ([`Input::rewriting`]) for [`EAGER_SETTLE`], in which case the measured half of (b) is waived too, the first build being bought on the prediction before any read has wasted its price; (b) the predicted saving `phi_raw - phi_z >= theta_enter`, unless the pressure term is on, and the measured saving `phi_meas - phi_z >= theta_enter` in some class; (c) `phi_raw >= theta_sus` or the pressure term; (d) a [`ZSelect::dwell`] since the last switch; (e) the sampler has a reading of the partitions as they are, has not declined them, and the wasted-build budget has not suspended building |
 //! | building | SUSPECT | the measured saving is under `theta_enter / 2` in every class with evidence, on [`VANISH_INTERVALS`] evidence intervals; or the budget trips; or the sampler declines the partitions. The build is cancelled and **counts as a switch** |
 //! | building | COMPACT | form files attached for at least [`COVERED_ENOUGH`] of the covered footprint |
@@ -221,6 +226,11 @@ pub const DISPLACEMENT_FACTOR: f64 = 0.5;
 /// a form measured to cost no more than a hit makes every threshold zero,
 /// and a model that reads exactly zero for a store that fits would be hot.
 pub const SAVING_FLOOR_SHARE: f64 = 0.25;
+/// The most the census's price of a fault is taken for, by the sampler's
+/// price of one, which timed reads of its own with no caller in them. The
+/// census prices a fault by what its operations waited, and a scan's
+/// callback waits inside the scan.
+pub const FAULT_PRICE_CAP: f64 = 8.0;
 
 // ---- evidence ----------------------------------------------------------
 
@@ -939,9 +949,9 @@ pub struct Model {
     /// it: the store's own refaults are in it, and none are subtracted, since
     /// the counter does not say whose they are.
     pub refault_rate: f64,
-    /// The cache budget `B`, bytes: the limit less the anonymous memory less
-    /// the margin, and no more than the machine has available less the
-    /// margin (`Budget::within_available`).
+    /// The cache budget `B`, bytes: the limit less the anonymous memory,
+    /// the shared memory and the margin, and no more than the machine has
+    /// available less the margin (`Budget::within_available`).
     pub budget: u64,
 }
 
@@ -1100,6 +1110,21 @@ pub struct Input {
     /// was set, since a build bought under a merge is one the landing
     /// supersedes. The selector as shipped reads nothing of it.
     pub rewriting: bool,
+    /// The interval's refaults are of records the block cache's copies keep
+    /// out, and the forms are on the way to standing down for it. Rent is
+    /// paid as ever and nothing is bought: given up, their room answers the
+    /// faults ([`Input::refilling`]); kept, the rent stands.
+    pub displaced: bool,
+    /// The interval's refaults are records coming back into the room of
+    /// forms given up: no evidence is taken of it, its refaults are no
+    /// pressure, and the rent paid does not age over it.
+    pub refilling: bool,
+    /// That room is what the store lacked: the misfit read before it was the
+    /// forms' own bytes. The rent paid up to it was for a misfit that is
+    /// over, and is forgiven; and a model that reads the store to fit in
+    /// that room is believed at its first reading, since the readings that
+    /// suspected were of the forms' room. Elsewhere both stand.
+    pub cures: bool,
 }
 
 // ---- what comes back ----------------------------------------------------
@@ -1479,6 +1504,11 @@ pub struct ZSelect {
     excess: f64,
     /// When evidence was last added or the excess last halved.
     excess_anchor: Duration,
+    /// Records have come back into the room of forms given up
+    /// ([`Input::refilling`]) since the model was last read.
+    regained: bool,
+    /// The last step whose refaults were a refill ([`Input::refilling`]).
+    refilled: Option<Duration>,
     last_switch: Option<Duration>,
     /// Whether the first build is bought at SUSPECT on the model's
     /// prediction once the sampler has priced it and the partitions have
@@ -1565,6 +1595,8 @@ impl ZSelect {
             faults_since_suspect: 0,
             excess: 0.0,
             excess_anchor: Duration::ZERO,
+            regained: false,
+            refilled: None,
             last_switch: None,
             eager: false,
             attach_eager: false,
@@ -1794,6 +1826,13 @@ impl ZSelect {
                 .ops
                 .saturating_add(input.census.scans.ops)
                 >= MIN_EVIDENCE_OPS;
+        if input.refilling {
+            self.refilled = Some(now);
+            if input.cures {
+                self.excess = 0.0;
+            }
+        }
+        self.regained |= input.refilling && input.cures;
         let tick = self.absorb(input, now);
         if tick {
             self.read_s1(now);
@@ -1810,6 +1849,10 @@ impl ZSelect {
             Phase::Compact => self.compact(input, now, tick, tripped),
             Phase::Trial => self.trial_step(input, now),
         };
+        // The reading the mark is for has been taken, whatever the phase.
+        if tick {
+            self.regained = false;
+        }
         if tripped && !matches!(phase, Phase::Building | Phase::Compact) {
             // Not building, so there is nothing to cancel: building is held
             // off for a dwell, which is all the budget asks.
@@ -1938,8 +1981,12 @@ impl ZSelect {
             .measured
             .or(self.sampler.map_or(Costs::default(), |s| s.costs))
             .or(Costs::PRIOR);
+        let cap = self
+            .sampler
+            .and_then(|s| s.costs.t_f)
+            .map_or(f64::INFINITY, |t| t * FAULT_PRICE_CAP);
         Priced {
-            t_f: c.t_f.unwrap_or(PRIOR_T_F),
+            t_f: c.t_f.unwrap_or(PRIOR_T_F).min(cap),
             hit: [
                 c.t_hit.unwrap_or(PRIOR_T_HIT),
                 c.t_hit_scan.unwrap_or(PRIOR_T_HIT_SCAN),
@@ -2007,10 +2054,16 @@ impl ZSelect {
     }
 
     /// The pressure term: the group's refaults are above the threshold at the
-    /// latest reading.
+    /// latest reading, and the second it was taken over held no refill
+    /// ([`Input::refilling`]).
     fn pressure(&self) -> bool {
-        self.model
-            .is_some_and(|m| m.refault_rate > PRESSURE_REFAULTS_PER_S)
+        let refilled = self
+            .refilled
+            .is_some_and(|t| self.now.saturating_sub(t) <= S1_PERIOD);
+        !refilled
+            && self
+                .model
+                .is_some_and(|m| m.refault_rate > PRESSURE_REFAULTS_PER_S)
     }
 
     /// Whether a dwell has passed since the last switch.
@@ -2035,6 +2088,10 @@ impl ZSelect {
     /// for evidence needs: the trailing refault share, and the faults since
     /// SUSPECT where the platform has no refault counter.
     fn evidence(&mut self, census: &Census, now: Duration) -> Evidence {
+        if self.refilled == Some(now) {
+            self.last_evidence = Evidence::default();
+            return self.last_evidence;
+        }
         let faults = census.reads.faults.saturating_add(census.scans.faults);
         self.faults_since_suspect = self.faults_since_suspect.saturating_add(faults);
         self.share.push(
@@ -2094,6 +2151,11 @@ impl ZSelect {
                 }
             }
             self.excess = (self.excess + delta).max(0.0);
+            self.excess_anchor = now;
+            return;
+        }
+        // A refill's interval is one nobody asked: the rent stands as it is.
+        if self.refilled == Some(now) {
             self.excess_anchor = now;
             return;
         }
@@ -2171,6 +2233,12 @@ impl ZSelect {
         self.last_trial_end = None;
     }
 
+    /// Whether the last reading in SUSPECT found the store to fit: a few
+    /// more in a row leave it.
+    pub fn calming(&self) -> bool {
+        self.phase == Phase::Suspect && self.calm_ticks > 0
+    }
+
     fn suspect(&mut self, input: &Input, now: Duration, tick: bool) -> Option<Event> {
         if tick {
             let calm = self
@@ -2182,14 +2250,14 @@ impl ZSelect {
             } else {
                 0
             };
-            if self.calm_ticks >= SUSPECT_TO_FITS_TICKS {
+            if self.calm_ticks >= SUSPECT_TO_FITS_TICKS || (calm && self.regained) {
                 self.enter_fits();
                 return Some(Event::Relax);
             }
         }
         let ev = self.evidence(&input.census, now);
         self.accumulate(&ev, now);
-        if self.build_clause(now, &ev) {
+        if !input.displaced && self.build_clause(now, &ev) {
             self.phase = Phase::Building;
             self.build_started = now;
             self.vanished = 0;
@@ -2285,8 +2353,10 @@ impl ZSelect {
         }
         if tripped {
             if self.attach_bought {
-                // The files are on disk and nothing of theirs is wasted:
-                // what the budget holds off is the building of the rest.
+                // The files are on disk and nothing of theirs is wasted,
+                // and the rest are still built (`decide`): they are what
+                // turns the purchase into an install. What the budget holds
+                // off is the building after it, and the next purchase.
                 self.suspend(now);
                 return Some(Event::BuildsSuspended);
             }
@@ -2661,12 +2731,138 @@ pub struct Budget {
     /// does not say: the kernel's own memory, which a bound kills on as it
     /// does on the process's (`Reader::room_top`).
     pub kernel: Option<u64>,
+    /// What the budget leaves of the limit for the kernel's own and the page
+    /// cache's slack: `margin`'s, or of a stated memory its twentieth
+    /// (`Budget::stated`).
+    pub margin: u64,
+    /// Of `anon`, what its owner gives back as the others take: of a stated
+    /// memory the files' plaintext past its least (`stated_room`), which the
+    /// tables' room is not shortened by (`Options::room_top`).
+    pub gives: u64,
 }
 
-/// A twentieth of the limit, and sixty-four mebibytes at least: what the
-/// model leaves for the kernel's own and the page cache's slack.
+/// The least room a fill is begun for (`fill_begins`).
+pub const FILL_LEAST: u64 = 16 << 20;
+
+/// Whether point reads of `total` bytes of files, `held` of them in the
+/// page cache, are read around while `room` more fits it: a page a read
+/// did not ask for costs it a longer transfer now and saves a later read a
+/// round trip where it is still held then, so it is taken where the cache
+/// would hold half the files or more once its room is full, and where the
+/// room is worth a change of advice.
+pub fn fill_begins(total: u64, held: u64, room: u64) -> bool {
+    let takes = total.saturating_sub(held).min(room);
+    takes >= FILL_LEAST && held.saturating_add(takes) >= total / 2
+}
+
+/// Whether a fill's look is worth the count of the files' pages: not where
+/// `most`, all the page cache can be holding of them, would not have one
+/// begun.
+pub fn fill_may_begin(total: u64, most: u64, room: u64) -> bool {
+    room >= FILL_LEAST && most.saturating_add(room) >= total / 2
+}
+
+/// The pieces of files of `lens` bytes, laid end to end, that `ranges`
+/// (`fill_ranges`) fall on: each file by its place, the offset in it and
+/// the length.
+pub fn fill_pieces(
+    ranges: impl Iterator<Item = (u64, u64)>,
+    lens: impl Iterator<Item = u64>,
+    mut each: impl FnMut(usize, u64, u64),
+) {
+    let mut lens = lens.enumerate();
+    let (mut file, mut base) = (lens.next(), 0u64);
+    for (mut at, end) in ranges {
+        while let Some((i, len)) = file.filter(|_| at < end) {
+            if at >= base + len {
+                base += len;
+                file = lens.next();
+                continue;
+            }
+            let n = end.min(base + len) - at;
+            each(i, at - base, n);
+            at += n;
+        }
+    }
+}
+
+/// The ranges a fill's look counts the pages of, of `total` bytes of files
+/// laid end to end: all of it where that is little, else as many bytes in
+/// `FILL_RANGES` ranges spread evenly, so that a look at a large store asks
+/// for no more pages than one at a small one.
+pub fn fill_ranges(total: u64) -> impl Iterator<Item = (u64, u64)> {
+    let whole = total <= FILL_RANGES * FILL_RANGE;
+    let (n, len) = if whole {
+        (1, total)
+    } else {
+        (FILL_RANGES, FILL_RANGE)
+    };
+    (0..n).map(move |i| {
+        let at = (u128::from(total) * u128::from(i) / u128::from(n)) as u64;
+        (at, at + len)
+    })
+}
+
+/// How many ranges `fill_ranges` spreads, and the bytes of each.
+const FILL_RANGES: u64 = 64;
+const FILL_RANGE: u64 = 2 << 20;
+
+/// Whether a fill begun ends at `room`: what is read around from here on
+/// pushes out what the reads before it brought in.
+pub fn fill_ends(room: u64) -> bool {
+    room < FILL_LEAST / 4
+}
+
+/// What the model leaves for the kernel's own and the page cache's slack: a
+/// twentieth of the limit, and sixty-four mebibytes at least, or a tenth
+/// where that is less. Under 276 MiB of ten million keys written, read,
+/// scanned and deleted, the kernel held 15 MiB at most, and sixty-four left
+/// a store that fitted read as one that did not.
 pub fn margin(limit: u64) -> u64 {
-    (limit / 20).max(64 << 20)
+    (limit / 20).max((64 << 20).min(limit / 10))
+}
+
+/// What a store's own files hold of the memory where they are memory files,
+/// whose pages the kernel cannot take back: none for a store whose files are
+/// the page cache's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemFiles {
+    /// The pages the store's reads go through, which a partition's part of
+    /// the budget pays for already.
+    pub held: u64,
+    /// What the files in their writers' hands are to hold.
+    pub announced: u64,
+    /// Of `announced`, what is not written yet, and so in no reading of the
+    /// shared memory.
+    pub coming: u64,
+}
+
+/// The step a block cache's budget grows by: an eighth of the budget
+/// `page` read now, and no less than an eighth of the cache's `own`.
+pub fn grow_step(page: u64, own: u64) -> u64 {
+    (page / 8).max(own / 8).max(1)
+}
+
+/// The least of a stated memory a store's plaintext is given, and the block
+/// caches' share before they grow: an eighth.
+pub fn stated_least(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 8
+}
+
+/// What the handles' memos of decoded groups have of a stated memory
+/// between them: a sixteenth.
+pub fn stated_memos(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 16
+}
+
+/// What a stated memory (`Options::memory_budget`) leaves of itself to a
+/// store that holds its files' bytes in the process, where its other owners
+/// hold `others` or may take it unasked: the statement less the twentieth
+/// left for the kernel's own (`Budget::stated`) and the others; and an eighth
+/// at least, under which a store reads at the rate of its misses.
+pub fn stated_room(memory: u64, others: u64) -> u64 {
+    let least = stated_least(memory);
+    Budget::stated(memory, others).budget.max(least)
 }
 
 impl Budget {
@@ -2679,7 +2875,55 @@ impl Budget {
             cache: None,
             shmem: None,
             kernel: None,
+            margin: margin(limit),
+            gives: 0,
         }
+    }
+
+    /// The budget of a caller who states the memory
+    /// (`Options::memory_budget`), charged with the `held` bytes the store
+    /// counts as its own: a twentieth left for the kernel's own and none of
+    /// the margin's least, which is for a limit the process shares with what
+    /// the store does not see and would leave a small statement no page. No
+    /// statement is past what a signed count holds, which the rooms are
+    /// taken in.
+    pub fn stated(limit: u64, held: u64) -> Budget {
+        let limit = limit.min(i64::MAX as u64);
+        let margin = limit / 20;
+        Budget {
+            budget: limit.saturating_sub(margin).saturating_sub(held),
+            margin,
+            kernel: Some(margin),
+            ..Budget::of(limit, held, None)
+        }
+    }
+
+    /// The budget with `plaintext` of what is held the files' (`gives`).
+    pub fn giving(self, plaintext: u64) -> Budget {
+        let gives = plaintext.saturating_sub(stated_least(self.limit));
+        Budget { gives, ..self }
+    }
+
+    /// The budget of a store whose own files are memory files (`files`,
+    /// read before this reading was): with the pages its reads go through
+    /// given back to it, which are of the shared memory taken out
+    /// (`with_shmem`) and which its files' part of the budget pays for; and
+    /// without what is still to be written. A memory stated reads no shared
+    /// memory, and is charged what its writers announced.
+    pub fn beside(self, files: MemFiles) -> Budget {
+        let signed = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let budget = match self.shmem {
+            Some(shmem) => {
+                let taken = self.anon.saturating_add(self.margin).saturating_add(shmem);
+                (signed(self.limit) - signed(taken))
+                    .min(signed(self.budget))
+                    .saturating_add(signed(files.held))
+                    .saturating_sub(signed(files.coming))
+            }
+            None => signed(self.budget) - signed(files.announced),
+        };
+        let budget = u64::try_from(budget).unwrap_or(0);
+        Budget { budget, ..self }
     }
 
     /// The budget with the group's file pages read beside it.
@@ -2687,9 +2931,15 @@ impl Budget {
         Budget { cache, ..self }
     }
 
-    /// The budget with the shared memory charged read beside it.
+    /// The budget with the shared memory charged read beside it, and out of
+    /// it: memory files' pages, whoever's, which no page of a file can have.
     pub fn with_shmem(self, shmem: Option<u64>) -> Budget {
-        Budget { shmem, ..self }
+        let budget = self.budget.saturating_sub(shmem.unwrap_or(0));
+        Budget {
+            shmem,
+            budget,
+            ..self
+        }
     }
 
     /// The budget with the group's usage read beside it: the kernel's
@@ -2713,7 +2963,7 @@ impl Budget {
             self.limit
                 .saturating_sub(self.anon)
                 .saturating_sub(c)
-                .saturating_sub(margin(self.limit))
+                .saturating_sub(self.margin)
         })
     }
 
@@ -2731,7 +2981,7 @@ impl Budget {
             return self;
         };
         Budget {
-            budget: self.budget.min(avail.saturating_sub(margin(self.limit))),
+            budget: self.budget.min(avail.saturating_sub(self.margin)),
             ..self
         }
     }
@@ -2749,7 +2999,7 @@ impl Budget {
         self.budget.min(
             self.limit
                 .saturating_sub(anon.max(self.anon))
-                .saturating_sub(margin(self.limit)),
+                .saturating_sub(self.margin),
         )
     }
 }
@@ -2829,31 +3079,101 @@ pub fn parse_cgroup_v2_path(text: &str) -> Option<String> {
     None
 }
 
-/// Where a cgroup mount of `kind` (`cgroup` with the `memory` option, or
-/// `cgroup2`) is, from `/proc/mounts` text: the mount point is the second
-/// field, as the text has it.
-pub fn parse_mount(text: &str, kind: &str) -> Option<String> {
+/// Where the group `path` names (`/proc/self/cgroup`'s) stands under a
+/// cgroup mount of `kind` (`cgroup` with the `memory` option, or
+/// `cgroup2`), from `/proc/self/mountinfo` text: the mount point, and the
+/// group's directory at or under it. A mount shows a hierarchy from its
+/// `root` down, which in a container is often the container's own group, so
+/// the directory is what `path` has past the root, by whole components. A
+/// mount whose root `path` is not under is taken only where no other is,
+/// and the whole path is then looked for under it.
+pub fn parse_mount(text: &str, kind: &str, path: &str) -> Option<(String, String)> {
+    let mut other = None;
     for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 || f[2] != kind {
+        // `id parent dev root point options [optional ...] - type source
+        // super-options`: how many optional fields there are varies.
+        let Some((mount, fs)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fs = fs.split_whitespace();
+        if fs.next() != Some(kind) {
             continue;
         }
-        if kind == "cgroup" && !f[3].split(',').any(|o| o == "memory") {
+        if kind == "cgroup"
+            && !fs
+                .nth(1)
+                .is_some_and(|o| o.split(',').any(|o| o == "memory"))
+        {
             continue;
         }
-        return Some(f[1].to_string());
+        let mut mount = mount.split_whitespace().skip(3);
+        let (Some(root), Some(point)) = (mount.next(), mount.next()) else {
+            continue;
+        };
+        let plain = |field: &str| match field.contains('\\') {
+            true => unescaped(field),
+            false => field.to_string(),
+        };
+        let (root, point) = (plain(root), plain(point));
+        let under = |rest: &str| {
+            let rest = rest.trim_matches('/');
+            if rest.is_empty() {
+                point.clone()
+            } else {
+                format!("{}/{rest}", point.trim_end_matches('/'))
+            }
+        };
+        // A hierarchy's own root is `/`, which every path is under.
+        let rest = path
+            .strip_prefix(root.trim_end_matches('/'))
+            .filter(|r| r.is_empty() || r.starts_with('/'));
+        if let Some(rest) = rest {
+            let dir = under(rest);
+            return Some((point, dir));
+        }
+        if other.is_none() {
+            let dir = under(path);
+            other = Some((point, dir));
+        }
     }
-    None
+    other
+}
+
+/// A path as `/proc/self/mountinfo` writes it, with the characters it
+/// escapes put back: a space, a tab, a newline and a backslash stand there
+/// as a backslash and three octal digits, and a systemd unit's group often
+/// has a backslash in its name.
+#[cold]
+#[inline(never)]
+fn unescaped(field: &str) -> String {
+    let mut parts = field.split('\\');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        match p.get(..3).and_then(|d| u8::from_str_radix(d, 8).ok()) {
+            Some(c) => {
+                out.push(char::from(c));
+                out.push_str(&p[3..]);
+            }
+            None => {
+                out.push('\\');
+                out.push_str(p);
+            }
+        }
+    }
+    out
 }
 
 /// What a v1 group's `memory.stat` says: the limit in effect through the
-/// hierarchy, the anonymous memory (`rss` and `rss_huge`) and the file
-/// refaults, each `None` where the key is absent.
+/// hierarchy, the anonymous memory (`rss`, which has the huge pages of
+/// `rss_huge` in it) and the file refaults, each `None` where the key is
+/// absent. The memory is the group's with the groups under it (`total_rss`
+/// and its like), which is what a limit is held against and what the
+/// group's usage counts, and the group's own where the kernel says no
+/// total.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatV1 {
     pub limit: Option<u64>,
     pub rss: u64,
-    pub rss_huge: u64,
     pub refaults: Option<u64>,
     /// The page cache the group holds (`cache`), `None` where absent.
     pub cache: Option<u64>,
@@ -2863,6 +3183,7 @@ pub struct StatV1 {
 
 pub fn parse_stat_v1(text: &str) -> StatV1 {
     let mut s = StatV1::default();
+    let (mut rss, mut cache, mut shmem) = (None, None, None);
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let (Some(k), Some(v)) = (it.next(), it.next()) else {
@@ -2872,13 +3193,18 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
         match k {
             "hierarchical_memory_limit" => s.limit = Some(v),
             "rss" => s.rss = v,
-            "rss_huge" => s.rss_huge = v,
             "cache" => s.cache = Some(v),
             "shmem" => s.shmem = Some(v),
+            "total_rss" => rss = Some(v),
+            "total_cache" => cache = Some(v),
+            "total_shmem" => shmem = Some(v),
             "workingset_refault_file" | "workingset_refault" => s.refaults = Some(v),
             _ => {}
         }
     }
+    s.rss = rss.unwrap_or(s.rss);
+    s.cache = cache.or(s.cache);
+    s.shmem = shmem.or(s.shmem);
     s
 }
 
@@ -3086,33 +3412,54 @@ mod tests {
             parse_cgroup_v2_path(v2only).as_deref(),
             Some("/user.slice/s")
         );
-        let mounts = "sysfs /sys sysfs rw 0 0\n\
-                      cgroup /sys/fs/cgroup/cpu cgroup rw,cpu 0 0\n\
-                      cgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\n\
-                      cgroup2 /sys/fs/cgroup/unified cgroup2 rw,nsdelegate 0 0\n";
+        let mounts = "24 1 0:22 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n\
+                      42 41 0:30 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu\n\
+                      45 41 0:33 / /sys/fs/cgroup/memory rw shared:9 master:2 - cgroup cgroup rw,memory\n\
+                      51 41 0:39 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw,nsdelegate\n";
+        let at = |point: &str, dir: &str| Some((point.to_string(), dir.to_string()));
         assert_eq!(
-            parse_mount(mounts, "cgroup").as_deref(),
-            Some("/sys/fs/cgroup/memory")
+            parse_mount(mounts, "cgroup", "/a/b"),
+            at("/sys/fs/cgroup/memory", "/sys/fs/cgroup/memory/a/b")
         );
         assert_eq!(
-            parse_mount(mounts, "cgroup2").as_deref(),
-            Some("/sys/fs/cgroup/unified")
+            parse_mount(mounts, "cgroup2", "/"),
+            at("/sys/fs/cgroup/unified", "/sys/fs/cgroup/unified")
         );
-        assert_eq!(parse_mount("none /x tmpfs rw 0 0\n", "cgroup"), None);
-        let stat = "cache 1024\nrss 2048\nrss_huge 4096\nshmem 512\nmapped_file 7\n\
+        assert_eq!(
+            parse_mount("9 1 0:5 / /x rw - tmpfs none rw\n", "cgroup", "/a"),
+            None
+        );
+        // The two paths of a mount as the kernel escapes them.
+        let named = "45 41 0:33 /a\\134x2d /mnt/of\\040groups rw - cgroup2 cgroup2 rw\n";
+        assert_eq!(
+            parse_mount(named, "cgroup2", "/a\\x2d/b"),
+            at("/mnt/of groups", "/mnt/of groups/b")
+        );
+        assert_eq!(
+            unescaped("/a\\040b\\134x2d\\12"),
+            "/a b\\x2d\\12",
+            "three octal digits, and anything else as it stands"
+        );
+        let stat = "cache 1024\nrss 4096\nrss_huge 2048\nshmem 512\nmapped_file 7\n\
                     workingset_refault_file 99\nhierarchical_memory_limit 1073741824\n";
         assert_eq!(
             parse_stat_v1(stat),
             StatV1 {
                 limit: Some(1 << 30),
-                rss: 2048,
-                rss_huge: 4096,
+                rss: 4096,
                 refaults: Some(99),
                 cache: Some(1024),
                 shmem: Some(512),
             }
         );
         assert_eq!(parse_stat_v1("rss 5\n").refaults, None);
+        let under =
+            parse_stat_v1("total_rss 9\ntotal_cache 8\ntotal_shmem 7\nrss 5\ncache 4\nshmem 3\n");
+        assert_eq!(
+            (under.rss, under.cache, under.shmem),
+            (9, Some(8), Some(7)),
+            "with the groups under it, where the kernel says"
+        );
         assert_eq!(
             parse_stat_v2("anon 123\nfile 9\nshmem 3\nworkingset_refault_file 4\n"),
             StatV2 {
@@ -3146,10 +3493,128 @@ mod tests {
         assert_eq!(parse_status_rss_anon("Name:\tx\n"), None);
     }
 
+    /// A stated budget leaves room at both ends of what can be stated: the
+    /// rooms are signed differences, which a budget past a signed count
+    /// turned negative, and a statement under the margin's least left none.
+    #[test]
+    fn a_stated_budget_leaves_room_however_large_or_small() {
+        for stated in [u64::MAX, i64::MAX as u64, 1 << 40, 64 << 20, 10 << 20, 100] {
+            let b = Budget::stated(stated, 0);
+            assert!(
+                i64::try_from(b.budget).is_ok_and(|n| n > 0),
+                "{stated}: {b:?}"
+            );
+            assert!(b.budget >= b.limit / 20 * 19 && b.budget < b.limit, "{b:?}");
+            assert_eq!((b.anon, b.refaults, b.slack()), (0, None, None));
+        }
+        assert_eq!(Budget::stated(0, 0).budget, 0);
+    }
+
+    /// The pages a look asks the kernel about are the store's while it is
+    /// small and never more than a hundred and twenty-eight mebibytes of
+    /// them, spread over the whole of it, in order and apart.
+    #[test]
+    fn a_fills_look_asks_for_a_bounded_number_of_pages() {
+        const MOST: u64 = 128 << 20;
+        for total in [
+            0,
+            1,
+            4096,
+            MOST - 1,
+            MOST,
+            MOST + 1,
+            1 << 30,
+            120 << 30,
+            1 << 50,
+        ] {
+            let ranges: Vec<(u64, u64)> = fill_ranges(total).collect();
+            let asked: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+            assert_eq!(asked, total.min(MOST), "{total}");
+            assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0), "{total}");
+            assert!(ranges.iter().all(|r| r.1 <= total), "{total}");
+            if total >= 1 << 30 {
+                assert_eq!(ranges.len(), 64, "{total}");
+                let gap = total / 64 + 1;
+                assert!(ranges.windows(2).all(|w| w[1].0 - w[0].0 <= gap), "{total}");
+                assert!(total - ranges[63].0 <= gap, "{total}");
+            }
+        }
+    }
+
+    /// A fill is begun for room worth it, by the files' own missing bytes
+    /// where those are fewer, and only where the cache will hold half the
+    /// files; it ends well under the room one is begun for, so that no
+    /// reading of the room is both.
+    #[test]
+    fn a_fill_is_begun_where_the_cache_will_hold_half_the_files() {
+        const M: u64 = 1 << 20;
+        assert!(fill_begins(1000 * M, 300 * M, 200 * M));
+        assert!(!fill_begins(1000 * M, 300 * M, 199 * M));
+        // The files' missing bytes, not the room, are what it takes.
+        assert!(fill_begins(100 * M, 84 * M, 1000 * M));
+        assert!(!fill_begins(100 * M, 85 * M, 1000 * M));
+        assert!(!fill_begins(100 * M, 100 * M, 1000 * M));
+        assert!(!fill_begins(0, 0, 1000 * M));
+        assert!(fill_begins(100 * M, 60 * M, FILL_LEAST));
+        assert!(!fill_begins(100 * M, 60 * M, FILL_LEAST - 1));
+        assert!(fill_ends(0) && fill_ends(4 * M - 1));
+        assert!(!fill_ends(4 * M) && !fill_ends(FILL_LEAST));
+    }
+
+    /// The files' pages are counted only where the answer can turn on them.
+    #[test]
+    fn a_fills_look_counts_pages_only_where_a_fill_could_begin() {
+        const M: u64 = 1 << 20;
+        assert!(fill_may_begin(1000 * M, 300 * M, 200 * M));
+        assert!(!fill_may_begin(1000 * M, 299 * M, 200 * M));
+        assert!(fill_may_begin(1000 * M, u64::MAX, FILL_LEAST));
+        assert!(!fill_may_begin(10 * M, u64::MAX, FILL_LEAST - 1));
+        // Whatever is held, up to `most`, one it refuses would not begin.
+        for held in (0..300).step_by(7) {
+            assert!(!fill_begins(1000 * M, held * M, 199 * M));
+        }
+    }
+
+    /// A range falls on the files it covers, at its own offset in each, an
+    /// empty file on none.
+    #[test]
+    fn a_fills_ranges_fall_on_the_files_at_their_offsets() {
+        let pieces = |ranges: &[(u64, u64)], lens: &[u64]| {
+            let mut got = Vec::new();
+            fill_pieces(ranges.iter().copied(), lens.iter().copied(), |i, at, n| {
+                got.push((i, at, n))
+            });
+            got
+        };
+        assert_eq!(
+            pieces(&[(3, 5), (8, 25)], &[10, 0, 10, 10]),
+            [(0, 3, 2), (0, 8, 2), (2, 0, 10), (3, 0, 5)]
+        );
+        assert_eq!(
+            pieces(&[(12, 14), (15, 16)], &[10, 10]),
+            [(1, 2, 2), (1, 5, 1)]
+        );
+        assert_eq!(pieces(&[(0, 0)], &[10]), []);
+        // Every range of a store past the sample, whole.
+        let total = 5u64 << 30;
+        let mut asked = 0;
+        fill_pieces(
+            fill_ranges(total),
+            [total / 5; 5].into_iter(),
+            |i, at, n| {
+                assert!(at + n <= total / 5 && i < 5);
+                asked += n;
+            },
+        );
+        assert_eq!(asked, FILL_RANGES * FILL_RANGE);
+    }
+
     #[test]
     fn the_budget_takes_the_margin_and_the_anon_off_the_limit() {
-        // A small limit keeps the sixty-four mebibyte floor; a large one a
-        // twentieth.
+        // A large limit's is a twentieth; a smaller one's sixty-four
+        // mebibytes, and a tenth where that is over one.
+        assert_eq!(margin(276 << 20), (276 << 20) / 10);
+        assert_eq!(margin(640 << 20), 64 << 20);
         assert_eq!(margin(1 << 30), 64 << 20);
         assert_eq!(margin(16 << 30), (16 << 30) / 20);
         let b = Budget::of(1 << 30, 100 << 20, Some(7));
@@ -3195,6 +3660,56 @@ mod tests {
         assert_eq!(g.within_available(Some(10 << 20)).budget, 0);
         // A kernel that does not say leaves the budget.
         assert_eq!(g.within_available(None), g);
+    }
+
+    /// The memory files a store has in hand are out of what its caches may
+    /// grow into: the shared memory charged, but for the pages its reads go
+    /// through, and what is announced and not written; bytes written move
+    /// from the one to the other and leave the room as it was.
+    #[test]
+    fn memory_files_are_out_of_the_room() {
+        const M: u64 = 1 << 20;
+        let b = Budget::of(1000 * M, 300 * M, None);
+        let room = 1000 * M - 300 * M - margin(1000 * M);
+        assert_eq!(b.budget, room, "the premise");
+        let files = |coming: u64| MemFiles {
+            held: 64 * M,
+            announced: 50 * M,
+            coming,
+        };
+        let at = |shmem: u64, coming: u64| b.with_shmem(Some(shmem)).beside(files(coming)).budget;
+        assert_eq!(at(64 * M, 0), room, "the reads' pages are the partitions'");
+        assert_eq!(at(64 * M, 50 * M), room - 50 * M);
+        assert_eq!(at(84 * M, 30 * M), room - 50 * M, "written, once");
+        assert_eq!(at(114 * M, 0), room - 50 * M);
+        assert_eq!(at(2000 * M, 0), 0, "past the limit");
+        // The machine's available has the shared memory out of it already.
+        let tight = b
+            .with_shmem(Some(114 * M))
+            .within_available(Some(100 * M + margin(1000 * M)));
+        assert_eq!(tight.beside(files(10 * M)).budget, 154 * M);
+        // A memory stated reads no shared memory.
+        let stated = Budget::stated(1000 * M, 300 * M);
+        assert_eq!(stated.beside(files(10 * M)).budget, stated.budget - 50 * M);
+        // A step is an eighth of what is left, and where little is left
+        // no less than the cache's own, which bounds the readings.
+        assert_eq!(grow_step(800 * M, 80 * M), 100 * M);
+        assert_eq!(grow_step(8 * M, 80 * M), 10 * M);
+        // Another program's, beside a store whose files are the page
+        // cache's: out whole, and none is the budget as it was.
+        let b = Budget::of(3500 * M, 400 * M, None);
+        assert_eq!(
+            b.with_shmem(Some(0)),
+            Budget {
+                shmem: Some(0),
+                ..b
+            }
+        );
+        assert_eq!(b.with_shmem(None), b);
+        assert_eq!(
+            b.with_shmem(Some(2224 * M)).budget,
+            3500 * M - 400 * M - 2224 * M - margin(3500 * M)
+        );
     }
 
     #[test]
@@ -4361,6 +4876,10 @@ mod tests {
         assert_eq!(tight.budget, (500 << 20) - (64 << 20));
         assert_eq!(tight.held_at(100 << 20), tight.budget);
         assert_eq!(tight.held_at(900 << 20), gib - (900 << 20) - (64 << 20));
+        // A stated memory leaves its twentieth there too, and no least.
+        let small = Budget::stated(40 << 20, 0);
+        assert_eq!(small.held_at(0), 38 << 20);
+        assert_eq!(small.held_at(10 << 20), 28 << 20);
     }
 
     /// The model over any populations: one population is the compact form's
@@ -4479,6 +4998,22 @@ mod tests {
             ..Costs::default()
         };
         assert_eq!(s.saving_star(Class::Read), star / 2.0);
+        // But for a price of a fault far past the sampler's, which holds
+        // something that is no fault's.
+        for (measured, taken) in [(7.0, 7.0), (50.0, FAULT_PRICE_CAP)] {
+            s.measured.t_f = Some(measured * PRIOR_T_F);
+            s.sampler = Some(Sampler {
+                costs: Costs {
+                    t_f: Some(PRIOR_T_F),
+                    ..Costs::default()
+                },
+                c_build: 1.0,
+                declined: false,
+                generation: 0,
+                attach: false,
+            });
+            assert!((s.saving_star(Class::Read) * taken / star - 1.0).abs() < 1e-9);
+        }
         // A form measured to cost no more CPU than a hit is not free: two
         // instruments measured the two costs, and a difference they cannot
         // resolve stands for a quarter of the prior's. (The share is the
@@ -7325,6 +7860,9 @@ mod tests {
                     footprint: (rng.below(3) == 0).then(|| rng.next() >> rng.below(40)),
                     generation: rng.below(3),
                     rewriting: rng.below(4) == 0,
+                    displaced: rng.below(16) == 0,
+                    refilling: rng.below(16) == 0,
+                    cures: rng.below(2) == 0,
                 };
                 let d = sel.step(&input);
                 let r = Rec {
@@ -7577,6 +8115,7 @@ mod tests {
             if attach {
                 assert_eq!(d.event, Some(Event::BuildsSuspended), "attach {attach}");
                 assert_eq!(sel.phase(), Phase::Building);
+                assert!(d.build, "the rest is built, or no install comes");
             } else {
                 assert_eq!(d.event, Some(Event::BuildAbandoned), "attach {attach}");
                 assert_ne!(sel.phase(), Phase::Building);
@@ -7688,6 +8227,155 @@ mod tests {
         step += 1;
         let d = hand(&mut sel, step, 1, Some(reading(0.1, false, 1)));
         assert_eq!(d.event, Some(Event::BuildStart));
+    }
+
+    /// One step of reads that fault on 40% of them and refault, under a
+    /// model that reads the store to fit where the room given up `cures` it,
+    /// and a group past the pressure line, the sampler's price a tenth of a
+    /// second.
+    fn pressed(sel: &mut ZSelect, step: u64, refilling: bool, cures: bool) -> Decision {
+        sel.step(&Input {
+            now: DT * step as u32,
+            model: step.is_multiple_of(10).then_some(Model {
+                phi_raw: if cures { 0.0 } else { 0.5 },
+                phi_z: Some(0.0),
+                phi_z_scan: Some(0.0),
+                refault_rate: 100.0 * PRESSURE_REFAULTS_PER_S,
+                budget: 870_000_000,
+            }),
+            census: Census {
+                reads: Window {
+                    ops: 5000,
+                    faults: 2000,
+                },
+                refaults: Some(2000),
+                ..Census::default()
+            },
+            sampler: Some(reading(0.1, false, 0)),
+            refilling,
+            cures,
+            ..Input::default()
+        })
+    }
+
+    #[test]
+    fn a_refill_of_room_given_up_pays_no_rent_and_is_no_pressure() {
+        // Pressure alone, against a model that says the store fits, buys.
+        let bought = |refill: std::ops::Range<u64>| {
+            let mut sel = ZSelect::new();
+            (1..=200).find(|&step| {
+                let paid = sel.excess();
+                let d = pressed(&mut sel, step, refill.contains(&step), true);
+                if refill.start == step && step > 1 {
+                    assert!(paid > 0.0, "rent was paid by step {step}");
+                }
+                if refill.contains(&step) {
+                    assert_eq!(sel.excess(), 0.0, "step {step}");
+                    assert!(!sel.pressure(), "step {step}");
+                }
+                d.event == Some(Event::BuildStart)
+            })
+        };
+        let alone = bought(0..0).expect("the pressure buys");
+        // A refill from the start keeps it in FITS and buys nothing.
+        assert_eq!(bought(1..201), None);
+        // One that begins at the buy forgives the rent paid by
+        // then, and refaults that go on past it buy as they did, no sooner
+        // than a second on.
+        let after = bought(alone..alone + 20).expect("a loss that goes on buys");
+        assert!(after >= alone + 20 + 10, "{alone} {after}");
+        assert!(after <= alone + 20 + 40, "{alone} {after}");
+    }
+
+    #[test]
+    fn a_refill_that_cures_nothing_leaves_the_rent_paid() {
+        let alone = {
+            let mut sel = ZSelect::new();
+            (1..=200)
+                .find(|&s| pressed(&mut sel, s, false, false).event == Some(Event::BuildStart))
+                .expect("the pressure buys")
+        };
+        // Over a refill of two dwells the rent does not age.
+        let mut sel = ZSelect::new();
+        let begun = (1..alone)
+            .find(|&step| {
+                pressed(&mut sel, step, false, false);
+                sel.excess() > 0.0
+            })
+            .expect("premise: rent is paid before the buy");
+        let paid = sel.excess();
+        let dwells = (sel.dwell().as_nanos() / DT.as_nanos()) as u64 * 2;
+        for step in begun + 1..=begun + 1 + dwells {
+            pressed(&mut sel, step, true, false);
+        }
+        assert_eq!(sel.excess(), paid);
+        // Forms given up and taken back again and again, the reads asking in
+        // one step of ten: a refill is no more than a pause where the store
+        // did not fit without them either, and a buy comes with the rent.
+        let mut sel = ZSelect::new();
+        let mut stood = 0;
+        let paused = (1..=2_000)
+            .find(|&step| {
+                let refilling = step % 10 != 5;
+                let paid = sel.excess();
+                let d = pressed(&mut sel, step, refilling, false);
+                if refilling {
+                    assert_eq!(sel.excess(), paid, "step {step}");
+                    assert!(!sel.pressure(), "step {step}");
+                    stood += u32::from(paid > 0.0);
+                }
+                d.event == Some(Event::BuildStart)
+            })
+            .expect("so do the reads between the pauses");
+        assert!(stood > 0, "premise: a pause with rent paid");
+        assert!(paused <= 10 * alone, "{alone} {paused}");
+    }
+
+    #[test]
+    fn a_store_that_fits_the_room_a_refill_gave_it_is_believed_at_one_reading() {
+        // The steps from a suspicion to FITS under a model that reads the
+        // store to fit, with a refill, or the cache's own faults, over the
+        // one step before the model's next reading; `hot`, that one reading
+        // says it does not fit.
+        let steps = |displaced: bool, refilling: bool, hot: bool| {
+            let (mut sel, start) = suspect_by_hand();
+            assert_eq!(sel.phase(), Phase::Suspect);
+            let (mut refill, mut read) = (false, false);
+            (1..=100)
+                .find(|&k| {
+                    let step = start + k;
+                    let tick = step.is_multiple_of(10);
+                    let marked = (step + 1).is_multiple_of(10) && !refill;
+                    let misfit = hot && tick && refill && !read;
+                    read |= tick && refill;
+                    refill |= marked;
+                    let d = sel.step(&Input {
+                        now: DT * step as u32,
+                        model: tick.then_some(Model {
+                            phi_raw: if misfit { 0.5 } else { 0.0 },
+                            phi_z: Some(0.0),
+                            phi_z_scan: Some(0.0),
+                            refault_rate: 0.0,
+                            budget: 870_000_000,
+                        }),
+                        displaced: marked && displaced,
+                        refilling: marked && refilling,
+                        cures: !displaced,
+                        ..Input::default()
+                    });
+                    d.event == Some(Event::Relax)
+                })
+                .expect("a store that fits is found to")
+        };
+        let slow = steps(false, false, false);
+        assert_eq!(steps(true, false, false), slow, "the forms still stand");
+        assert_eq!(steps(true, true, false), slow, "and were not the misfit");
+        // The mark is for the one reading after the refill and no later.
+        assert_eq!(steps(false, true, true), steps(false, false, true));
+        assert_eq!(
+            steps(false, true, false) + 10 * u64::from(SUSPECT_TO_FITS_TICKS - 1),
+            slow
+        );
     }
 
     #[test]

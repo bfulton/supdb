@@ -547,6 +547,10 @@ mod panics;
 mod streaming_writes;
 
 #[cfg(test)]
+#[path = "db/tests/held_part.rs"]
+mod held_part;
+
+#[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;
 
@@ -612,6 +616,14 @@ mod owed_slot;
 #[path = "db/tests/merge_runs.rs"]
 mod merge_runs;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/census_ops.rs"]
+mod census_ops;
+
+#[cfg(test)]
+#[path = "db/tests/forms_room.rs"]
+mod forms_room;
+
 #[cfg(test)]
 #[path = "db/tests/trim_stride.rs"]
 mod trim_stride;
@@ -619,6 +631,10 @@ mod trim_stride;
 #[cfg(test)]
 #[path = "db/tests/sweep_gate.rs"]
 mod sweep_gate;
+
+#[cfg(test)]
+#[path = "db/tests/snapshot_ends.rs"]
+mod snapshot_ends;
 
 #[cfg(test)]
 #[path = "db/tests/finish_coding.rs"]

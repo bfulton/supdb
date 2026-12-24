@@ -42,6 +42,12 @@ flags="-Zsanitizer=address -Cforce-frame-pointers=yes"
 # leaves allocated at its end is not looked for.
 export ASAN_OPTIONS="detect_leaks=0:allocator_may_return_null=1"
 
+# show LOG [REPORT]: what a log says of its failure (scripts/said.py), since a
+# hosted machine's files go with it.
+show() {
+  python3 "$root/scripts/said.py" "$@" >&2
+}
+
 # 1. The red input.
 cat > "$work/red.rs" <<'RED'
 fn main() {
@@ -56,8 +62,10 @@ rustc +"$NIGHTLY" $flags --target $host -o "$work/red" "$work/red.rs" ||
 if "$work/red" > "$work/red.log" 2>&1; then
   fail "the red input: a read of a freed box ended well"
 fi
-grep -q "ERROR: AddressSanitizer: heap-use-after-free" "$work/red.log" ||
+grep -q "ERROR: AddressSanitizer: heap-use-after-free" "$work/red.log" || {
+  show "$work/red.log" "ERROR: AddressSanitizer"
   fail "the red input: a read of a freed box was not reported ($work/red.log)"
+}
 echo "asan: the red input's read of a freed box is reported"
 
 # 2. The tree.
@@ -78,6 +86,7 @@ python3 scripts/sanbins.py asan "ERROR: AddressSanitizer" "$work/logs" \
   "lib::db::pager::tests::pairs::*=$litmus" \
   "lib::db::room_order::*=$litmus" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
+  "trims=$trim" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
   "power=$cuts" "everysync=$cuts" "zpages=$long" \

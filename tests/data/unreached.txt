@@ -27,7 +27,6 @@
 # The group runs by hand (.github/workflows/cover.yml) while a race row
 # stands. It goes back to every change once three whole runs in a row on an
 # unchanged tree agree on every row.
-src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_scan	16	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn intersect_fixed	15	untested
 src/blob.rs	impl<B:Bytes>Blob<B>::fn prefetch_ranks	10	untested
 src/blob.rs	impl<B:Bytes>SparseBlob<B>::fn open_with	10	untested
@@ -222,8 +221,8 @@ src/db.rs	impl MemTable::fn unpush_record	5	untested
 src/db.rs	impl Reader::fn abandon_by_writer	5	untested
 src/db.rs	impl Reader::fn read_layers	5	untested
 src/db.rs	impl Reader::fn start_ahead	5	untested
-src/db.rs	impl Readers::fn oldest_walk	5	untested
 src/db.rs	impl Readers::fn pin	5	untested
+src/db.rs	impl Readers::fn pins_walk	5	untested
 src/db.rs	fn ask_bounds_heads	4	untested
 src/db.rs	fn manifest_parse	4	untested
 src/db.rs	impl ByteArena::fn block_at	4	untested

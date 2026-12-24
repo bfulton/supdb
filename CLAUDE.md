@@ -112,8 +112,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - `lint` type-checks every target for macOS from Linux. A Linux-only call,
   and a test that makes a store under a cipher, go behind
   `cfg(target_os = "linux")`.
-- A switch's green (`SUPDB_TEST_STRIDE`, `SUPDB_TEST_ONEFILE`) is read after
-  a count that its mechanism fired. The fuzz runs past the gate's ranges
+- A switch's green (`SUPDB_TEST_STRIDE`, `SUPDB_TEST_ONEFILE`,
+  `SUPDB_TEST_FIRST_READ`) is read after a count that its mechanism fired. The fuzz runs past the gate's ranges
   under `ZFUZZ_CIPHER=1` and `ZFUZZ_ONEFILE=1` before a change is called
   done.
 - A merge clean by text is read for where one side's mechanism answers an
@@ -285,10 +285,11 @@ them as the owner's word, whatever else its brief says.
 - **Two publishers, one pointer.** The writer and the segment work publish
   one `State` by compare-and-swap. Nothing a reader follows moves, except
   what an epoch licenses. Every reader pins; a replaced state is freed only
-  past every pin, and nobody waits for a reader, except under a cipher,
-  where the evictor waits out pins before it frees. A read takes the state
-  once. A `#[cfg(test)]` check holds `State: Send + Sync` and `Reader: Send`,
-  which keeps cells out of shared structures.
+  past every pin that could have loaded it (`Pins::holds`), and nobody waits
+  for a reader, except under a cipher, where the evictor waits out pins
+  before it frees. A read takes the state once. A `#[cfg(test)]` check holds
+  `State: Send + Sync` and `Reader: Send`, which keeps cells out of shared
+  structures.
 - **The writer's upkeep is lent, never shared.** One word says which thread
   holds it; every hand-over is one operation on that word. The writer never
   takes a lock the upkeep thread holds. `settle` joins the upkeep before

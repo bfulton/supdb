@@ -198,7 +198,7 @@ fn the_pieces_of_every_partition_are_found_in_one_walk() {
                 most = most.max(p.blob.keys() + met);
             }
             let mut reserved = 0;
-            let reserve = fences_read(|| reserved = merge_reserve(&st.segs));
+            let reserve = fences_read(|| reserved = merge_reserve(&st.segs, 0, 1));
             let each = (FENCE_MAX + std::mem::size_of::<usize>()) as u64;
             assert_eq!(reserved, most as u64 * each);
             (bounds, reserve)
@@ -371,10 +371,11 @@ fn a_publish_of_the_forms_goes_over_the_blocks_marked() {
     assert!(many <= few + 4, "{many} blocks asked, {few} of few");
 }
 
-/// An operation's end under a standing cursor reads none of what was
-/// replaced since the cursor began: there is nothing there to free.
+/// An operation's end beside a scan that goes on reads none of what was
+/// replaced since the scan began: there is nothing there to free. What a
+/// cursor holds is what stood when it was made, and no more waits for it.
 #[test]
-fn an_operation_beside_a_cursor_reads_none_of_the_replaced_states() {
+fn an_operation_beside_a_long_scan_reads_none_of_the_replaced_states() {
     let opts = Options {
         upkeep: Upkeep::Inline,
         publish_in_background: false,
@@ -382,11 +383,7 @@ fn an_operation_beside_a_cursor_reads_none_of_the_replaced_states() {
         zpages: ZPages::Off,
         ..Options::default()
     };
-    let (mut db, d, _) = partitioned("standing", 2, opts);
-    let h = db.reader().unwrap();
-    let mut c = h.cursor(b"", usize::MAX);
-    let mut held = Vec::new();
-    for _ in 0..2 {
+    let publish = |db: &mut Db| {
         for i in 0..20 {
             db.put(&key(i), b"again");
             db.commit().unwrap();
@@ -395,26 +392,45 @@ fn an_operation_beside_a_cursor_reads_none_of_the_replaced_states() {
         }
         // The first end after a publish may look for the pin once.
         db.put(&key(3), b"again");
-        held.push(db.shared.retired.len());
-        let read = over(&SWEPT_READ, || {
+        db.shared.retired.len()
+    };
+    let ops = |db: &mut Db| {
+        over(&SWEPT_READ, || {
             for i in 0..50 {
                 db.put(&key(i), b"again");
             }
             assert!(db.count(&key(3)).unwrap() > 0);
-        });
-        assert_eq!(read, 0, "over {held:?} replaced");
-    }
+        })
+    };
+    let (mut db, d, _) = partitioned("standing", 2, opts);
+    let h = db.reader().unwrap();
+    let mut held = Vec::new();
+    let mut n = 0;
+    h.scan(b"", 100, |_, _| {
+        n += 1;
+        if n == 10 || n == 20 {
+            held.push(publish(&mut db));
+            assert_eq!(ops(&mut db), 0, "over {held:?} replaced");
+        }
+    })
+    .unwrap();
+    assert_eq!(n, 100, "the scan reads on");
     assert!(
         held[0] >= 10 && held[1] >= held[0] + 10,
         "premise: {held:?}"
     );
-    assert!(c.next_value().unwrap().is_some(), "the cursor reads on");
-    drop(c);
-    drop(h);
     db.put(&key(3), b"again");
     db.commit().unwrap();
     db.put(&key(3), b"again");
-    assert_eq!(db.shared.retired.len(), 0, "freed once the cursor is gone");
+    assert_eq!(db.shared.retired.len(), 0, "freed once the scan is over");
+    let mut c = h.cursor(b"", usize::MAX);
+    for _ in 0..2 {
+        assert!(publish(&mut db) <= 1, "held by a cursor");
+        assert!(ops(&mut db) <= 51, "one item an operation");
+    }
+    assert!(c.next_value().unwrap().is_some(), "the cursor reads on");
+    drop(c);
+    drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

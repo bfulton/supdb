@@ -387,6 +387,145 @@ fn a_form_over_a_damaged_block_fails_the_scan_that_walks_it_and_no_commit() {
     }
 }
 
+/// A form of a damaged block's updates alone, which a scan makes without a
+/// look at the block's records, is read into a copy once and never again
+/// after that read met the damage: the form stands, and every pass after
+/// fills past it.
+#[test]
+fn a_form_read_past_its_line_over_a_damaged_block_is_converted_once() {
+    const WALK: usize = 12;
+    assert!((8..CACHE_DENSE).contains(&WALK));
+    let d = scratch("form-light");
+    let o = || Options {
+        forms_convert_from: 8,
+        forms_convert_reads: 1,
+        l0_trigger: 100,
+        upkeep: Upkeep::Inline,
+        ..opts()
+    };
+    let mut db = Db::create(&d, o()).unwrap();
+    let mut model = Model::new();
+    write(&mut db, &mut model, 0..2000, 0);
+    db.flush().unwrap();
+    let last = live(&db).pop().unwrap();
+    drop(db);
+    damage(&d, &last);
+    let db = Db::open(&d, o()).unwrap();
+    // The block of the damaged records, and some of its keys to one side of
+    // them, more than a form's reads convert it from and fewer than make it
+    // dense.
+    let from = {
+        let _op = db.op();
+        let parts = db.segs();
+        parts.iter().rfind(|s| s.level > 0).unwrap().lo.clone()
+    };
+    let keys: Vec<Vec<u8>> = model.into_keys().filter(|k| *k >= from).collect();
+    let bad = |k: &Vec<u8>| db.read_all(k, |_| ()).is_err();
+    let first = keys
+        .iter()
+        .position(bad)
+        .expect("premise: a damaged record");
+    let start = first - first % CACHE_BLOCK;
+    let block = &keys[start..keys.len().min(start + CACHE_BLOCK)];
+    let good = |r: &&[Vec<u8>]| !r.iter().any(bad);
+    let run = block
+        .windows(WALK)
+        .find(good)
+        .expect("premise: a sound run");
+    drop(db);
+    let mut db = Db::open(&d, o()).unwrap();
+    let h = db.reader().unwrap();
+    for k in run {
+        db.put(k, b"now");
+    }
+    db.commit().unwrap();
+    let walk = |r: &Reader| {
+        let got = r.scan(&run[0], WALK, |_, v| assert_eq!(v, b"now"));
+        assert_eq!(got.unwrap(), WALK);
+    };
+    let mut tried = Vec::new();
+    for i in 0..10u32 {
+        walk(&h);
+        walk(&db);
+        db.append(&key(i), b"late");
+        db.commit().unwrap();
+        tried.push(db.shared.forms_not_made.load(AtomicOrdering::Relaxed));
+    }
+    assert!(tried[9] > 0, "premise: a pass met the damage: {tried:?}");
+    assert_eq!(tried[9], 1, "read again at a pass: {tried:?}");
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The settle that would make a copy of such a form, dense by the writes it
+/// files, leaves the form as it was where the block's records do not read:
+/// a scan of another block answers, and the form's own keys as well.
+#[test]
+fn a_settle_over_a_damaged_block_leaves_the_form_it_would_copy() {
+    const WALK: usize = 12;
+    const { assert!(WALK < CACHE_DENSE && WALK + 4 >= CACHE_DENSE) };
+    let d = scratch("form-settle");
+    let o = || Options {
+        l0_trigger: 100,
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..opts()
+    };
+    let mut db = Db::create(&d, o()).unwrap();
+    let mut model = Model::new();
+    write(&mut db, &mut model, 0..2000, 0);
+    db.flush().unwrap();
+    let last = live(&db).pop().unwrap();
+    drop(db);
+    damage(&d, &last);
+    let db = Db::open(&d, o()).unwrap();
+    let from = {
+        let _op = db.op();
+        let parts = db.segs();
+        parts.iter().rfind(|s| s.level > 0).unwrap().lo.clone()
+    };
+    let keys: Vec<Vec<u8>> = model.into_keys().collect();
+    let part = &keys[keys.partition_point(|k| *k < from)..];
+    let bad = |k: &Vec<u8>| db.read_all(k, |_| ()).is_err();
+    let first = part
+        .iter()
+        .position(bad)
+        .expect("premise: a damaged record");
+    let start = first - first % CACHE_BLOCK;
+    assert!(
+        from > keys[0] || start > 0,
+        "premise: the first key is in another block"
+    );
+    let block = &part[start..part.len().min(start + CACHE_BLOCK)];
+    let run = block
+        .windows(WALK)
+        .find(|r| !r.iter().any(bad))
+        .expect("premise: a sound run");
+    drop(db);
+    let mut db = Db::open(&d, o()).unwrap();
+    for k in run {
+        db.put(k, b"now");
+    }
+    db.commit().unwrap();
+    let not_made = |db: &Db| db.shared.forms_not_made.load(AtomicOrdering::Relaxed);
+    for round in 0..3 {
+        let walk = |db: &Db| {
+            db.scan(&run[0], WALK, |_, v| assert!(v == b"now" || v == b"new"))
+                .unwrap()
+        };
+        assert_eq!(walk(&db), WALK, "round {round}");
+        for k in &run[..4] {
+            db.put(k, b"new");
+        }
+        assert_eq!(db.scan(b"", 1, |_, _| ()).unwrap(), 1, "round {round}");
+        assert_eq!(walk(&db), WALK, "round {round}: the form's own keys");
+        assert_eq!(not_made(&db), 1, "round {round}: met once and passed by");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// And over a damaged block of a piece, whose partition is sound: the
 /// forms are not called whole over the block that has none, which would
 /// have a handle read it as one no piece writes to.

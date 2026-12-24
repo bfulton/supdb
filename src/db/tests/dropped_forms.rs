@@ -96,10 +96,16 @@ fn dropped_mid_settle(name: &str, call: impl FnOnce(Db) -> Option<Db>) {
 #[test]
 fn a_rollback_does_not_wait_out_a_settle() {
     dropped_mid_settle("rollback", |mut db| {
-        for k in 0..38 {
+        // More than the live table holds, and than may stand in it as a
+        // hole: the table is made again, and the forms go with it.
+        for k in 10_000..13_000 {
             db.put(&key(k), b"staged");
         }
+        let sh = db.shared.clone();
+        let made = || sh.seal_counts.tables_remade.load(AtomicOrdering::Relaxed);
+        let before = made();
         db.rollback().unwrap();
+        assert_eq!(made(), before + 1, "premise");
         Some(db)
     });
 }

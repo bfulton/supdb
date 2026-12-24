@@ -585,6 +585,10 @@ impl NoPager {
     pub(crate) fn restart_peak(&self) {
         match *self {}
     }
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_evictor(&self, _hold: bool) {
+        match *self {}
+    }
     pub(crate) fn breathe_swamped(&self) {
         match *self {}
     }
@@ -592,6 +596,9 @@ impl NoPager {
         match *self {}
     }
     pub(crate) fn budget(&self) -> u64 {
+        match *self {}
+    }
+    pub(crate) fn mem_files(&self) -> [u64; 3] {
         match *self {}
     }
     pub(crate) fn check(&self) -> Result<()> {
@@ -644,6 +651,9 @@ pub(crate) struct Pager {
     hard: AtomicU64,
     /// Where it is `swamped`.
     swamp: AtomicU64,
+    /// A test's hold on the evictor (`hold_evictor`): asked, and taken.
+    #[cfg(feature = "testing")]
+    hold_evictor: [AtomicBool; 2],
     /// The room the budget follows, where it follows one.
     follow: Option<Follow>,
     limit: AtomicU64,
@@ -704,10 +714,28 @@ pub(crate) struct Pager {
     /// Linux.
     tid: AtomicI64,
     counts: Counts,
+    /// What the store's writers have said is coming (`mem_files`).
+    coming: std::sync::OnceLock<Arc<super::vault::Coming>>,
 }
 
 #[cfg(feature = "cipher")]
 impl Pager {
+    /// The store's writers say what is coming to `coming`: once, as the
+    /// store's vault is made.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn hears(&self, coming: Arc<super::vault::Coming>) {
+        let _ = self.coming.set(coming);
+    }
+
+    /// What the store's files hold of the memory now, bytes: the cache,
+    /// what the files its writers have in hand are to hold, and the part
+    /// of that still to come.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn mem_files(&self) -> [u64; 3] {
+        let (announced, coming) = self.coming.get().map_or((0, 0), |c| c.sums());
+        [self.held(), announced, coming]
+    }
+
     /// A cache that may hold `limit` bytes of plaintext, with its evictor
     /// started.
     #[cfg(feature = "cipher")]
@@ -760,6 +788,8 @@ impl Pager {
         let p = Arc::new(Pager {
             hard: AtomicU64::new(0),
             swamp: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            hold_evictor: Default::default(),
             follow,
             told: Flag(AtomicBool::new(false)),
             limit: AtomicU64::new(limit),
@@ -788,6 +818,7 @@ impl Pager {
             pid: std::process::id(),
             forks: super::forked::forks_now(),
             tid: AtomicI64::new(0),
+            coming: std::sync::OnceLock::new(),
             counts: Counts::default(),
         });
         p.set_budget(limit);
@@ -1298,6 +1329,26 @@ impl Pager {
         }
     }
 
+    /// A test's: the evictor held between two passes, or let go. Returns
+    /// once it is held: from there nothing is given back.
+    #[cfg(all(feature = "cipher", feature = "testing"))]
+    pub(crate) fn hold_evictor(&self, hold: bool) {
+        self.hold_evictor[1].store(false, Ordering::SeqCst);
+        self.hold_evictor[0].store(hold, Ordering::SeqCst);
+        while hold && !self.stopped() && !self.hold_evictor[1].load(Ordering::SeqCst) {
+            self.nudge();
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Whether a test holds the evictor, which is told that it is held.
+    #[cfg(all(feature = "cipher", feature = "testing"))]
+    fn evictor_held(&self) -> bool {
+        let held = self.hold_evictor[0].load(Ordering::SeqCst);
+        self.hold_evictor[1].store(held, Ordering::SeqCst);
+        held
+    }
+
     /// Whether the evictor is gone, or going: a store left as a crash
     /// leaves it (`vault::crash`). Nobody waits for it to give back.
     fn stopped(&self) -> bool {
@@ -1310,9 +1361,10 @@ impl Pager {
     fn run(me: Weak<Pager>) {
         #[cfg(target_os = "linux")]
         if let Some(p) = me.upgrade() {
+            // By its number: a glibc before 2.30 has no `gettid`.
             // SAFETY: a call with no arguments that only reads.
-            p.tid
-                .store(i64::from(unsafe { libc::gettid() }), Ordering::Release);
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            p.tid.store(tid as i64, Ordering::Release);
         }
         loop {
             let Some(p) = me.upgrade() else {
@@ -1325,7 +1377,11 @@ impl Pager {
             // what the look reads, and one after it tells again (`nudge`).
             clear_told::<true, _>(&p.told);
             p.follow_room();
-            let idle = !p.pass();
+            #[cfg(feature = "testing")]
+            let held = p.evictor_held();
+            #[cfg(not(feature = "testing"))]
+            let held = false;
+            let idle = held || !p.pass();
             if idle {
                 // Nothing to give back, or nothing that may be: wait to be
                 // told, and look again before long in case the telling was
@@ -2780,6 +2836,11 @@ impl Paging for Paged {
             }
         }
         Some(have as f64 / (b - a + 1) as f64)
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
+    fn given_back(&self, off: u64) -> bool {
+        self.state[(off / CHUNK as u64) as usize].load(Ordering::SeqCst) == EMPTY
     }
 }
 

@@ -45,6 +45,7 @@ impl Reader {
             let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
             let again = match &walked {
                 Ok(n) => {
+                    self.note_walked(*n);
                     seen += n & !WALK_CUT;
                     n & WALK_CUT != 0
                 }
@@ -108,6 +109,48 @@ impl Reader {
         self.shared.resume_forms.store(on, AtomicOrdering::Relaxed);
     }
 
+    /// Block `b` of partition `p` as published, for a snapshot's handle to
+    /// file into its own table where it would build one, or none where the
+    /// block is the handle's own to build. A snapshot's scan walks its own
+    /// table alone, so that no callback runs with a published form in hand
+    /// for a pin to hold: it takes the form's own `Arc`, under a look's pin
+    /// (`reach`), or the clean form where the table is complete and holds
+    /// none. The published forms are current to the handle's position once
+    /// the table's has reached it: what was replaced since says the later
+    /// position it was published at and is not taken, nor is a wide one,
+    /// which names what its maker holds.
+    pub(super) fn adopt_form(&self, p: usize, b: usize) -> Option<std::sync::Arc<Cached>> {
+        if self.reaches() || !self.opts.commit_forms() {
+            return None;
+        }
+        self.adopt_published(p, b)
+    }
+
+    /// `adopt_form` past its test, for a snapshot's handle alone.
+    #[cold]
+    #[inline(never)]
+    fn adopt_published(&self, p: usize, b: usize) -> Option<std::sync::Arc<Cached>> {
+        let bound = self.forms_bound()?;
+        let _reach = self.reach();
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
+        let st = self.state();
+        let at = st.forms_at.load(AtomicOrdering::Acquire);
+        if at == FORMS_AT_NONE || at < bound {
+            return None;
+        }
+        // Read before the slot: a block published after this, with the word
+        // it makes true, is not one that was empty for being clean.
+        let complete = st.forms_complete.load(AtomicOrdering::Acquire);
+        let e = st.forms.get(p)?.get(b)?.load(AtomicOrdering::Acquire);
+        if e.is_null() {
+            return complete.then(|| self.fs().clean.clone());
+        }
+        // SAFETY: loaded under the look's pin, and a form replaced in its
+        // slot is freed only past every pin with no end, as the look's is.
+        let e = unsafe { &*e };
+        (e.at <= bound && !matches!(*e.form, Cached::Wide(_))).then(|| e.form.clone())
+    }
+
     /// PROTOTYPE: the scan over partitions and everything above them,
     /// block by block: a cached copy is walked, a clean block is walked in
     /// the partition, a sparse one with its deltas, and a block not yet
@@ -135,11 +178,11 @@ impl Reader {
         // that started it made four builds on the builder's core over
         // four passes at three hundred thousand keys that the eager
         // scan never made, twice what the lazy scans saved.
-        // A builder of another generation is none of this one's: a
+        // A builder over other sources is none of this state's: a
         // publish that leaves the builder running -- the segment work's,
         // or a freeze that leaves the upkeep away -- would otherwise keep
         // this state's one run from ever starting.
-        let gen = self.state().gen;
+        let gen = self.state().forms_gen;
         if self.opts.scan_cache_ahead()
             && self
                 .fs()
@@ -175,23 +218,28 @@ impl Reader {
             if signal {
                 st.scans.fetch_add(1, AtomicOrdering::Relaxed);
                 self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+                self.note_scanner();
                 if self.counted {
                     st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
                 }
             }
         }
-        let canonical = self.opts.commit_forms()
+        let mut canonical = self.opts.commit_forms()
             && self
                 .forms_bound()
                 .is_some_and(|n| st.forms_at.load(AtomicOrdering::Acquire) == n);
+        let hit = canonical;
         if self.opts.commit_forms() && self.forms_bound().is_some() {
             match self.slot {
                 Some(_) => {
                     let s = self.own();
-                    s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                     if canonical {
                         s.hit.fetch_add(1, AtomicOrdering::Relaxed);
+                        // A snapshot's takes each into its own table
+                        // (`adopt_form`) and none in place.
+                        canonical = self.reaches();
                     }
+                    s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                 }
                 None => {
                     self.shared
@@ -219,12 +267,12 @@ impl Reader {
         // The partitions tile the key space in order, so the first that
         // may reach the start is found by binary search and every one
         // after it may; filtering each in turn was a fence compare per
-        // partition below the start, on every scan.
+        // partition below the start, on every scan. No scan is of no key
+        // (`Reader::scan_body`), so the limit is asked of as a partition is
+        // left, and a scan of one is asked nothing about the next.
+        debug_assert!(limit > 0);
         let first = self.first_reaching(np, from);
         for (pi, seg) in self.segs()[..np].iter().enumerate().skip(first) {
-            if seen >= limit {
-                break;
-            }
             let src = Sources { seg, l0 };
             // One cursor for the blocks this scan walks in the partition
             // (`Options::zpages_scan_cursor`); under the seam's off each
@@ -276,6 +324,10 @@ impl Reader {
                 match &seg.hi {
                     Some(h) => {
                         cursor = h.as_slice();
+                        if seen >= limit {
+                            break;
+                        }
+                        self.scan_enter(pi + 1);
                         continue;
                     }
                     None => break,
@@ -346,33 +398,18 @@ impl Reader {
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     w.walks = w.walks.saturating_add(1);
                     room = w.short && self.room_now();
-                    recopy = w.covered && w.walks >= 2;
-                    if hot_wide && self.wide_copy_pays(w, entries) {
-                        recopy = true;
-                        wide_copy = true;
-                    }
+                    wide_copy = hot_wide && self.wide_copy_pays(w, entries);
+                    // No price asked of a covered block, which is under the wide
+                    // bound in every source, and past it none is built without
+                    // `wide_copy`.
+                    recopy = wide_copy || w.covered && w.walks >= 2;
                 }
                 if room {
                     self.unlist(pi, b, table);
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
                 if recopy {
-                    self.unlist(pi, b, table);
-                    let built = std::sync::Arc::new(
-                        BuildCtx {
-                            dense_from: 1,
-                            copy_dense: true,
-                            wide_copy,
-                            ..self.build_ctx()
-                        }
-                        .materialize(src, None, table, b, unsealed)?,
-                    );
-                    self.fs().recopies.set(self.fs().recopies.get() + 1);
-                    self.count_built_kind(&built);
-                    let bytes = self.fbytes(&built);
-                    table.slots[b] = Some(built);
-                    self.list_built_bytes(pi, b, table, bytes);
-                    self.shed(pi, b, table);
+                    self.recopy_slot(src, table, (pi, b), unsealed, wide_copy.then_some(entries))?;
                 }
                 let mut grew = 0;
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
@@ -628,7 +665,6 @@ impl Reader {
                         let priced = self.opts.forms_copy_hot_wide() && !w.covered;
                         let window = (from_key, limit - seen);
                         let ov = ctx.overlay_window(src, table, b, unsealed, w, window)?;
-                        let merged = ov.over.len() as u64;
                         seen += ctx
                             .walk_block(src, pr, start..hi, &ov, limit - seen, |_k| {}, &mut *f)?
                             .0;
@@ -636,7 +672,7 @@ impl Reader {
                         let fs = self.fs();
                         fs.wide_walks.set(fs.wide_walks.get() + 1);
                         if priced {
-                            wide_rent = Some(merged);
+                            wide_rent = Some(ov.over.len() as u64);
                         }
                     }
                 }
@@ -673,7 +709,7 @@ impl Reader {
                 if resumed {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
-                    self.fs().walk_cut.set(1 | (u8::from(canonical) << 1));
+                    self.fs().walk_cut.set(1 | (u8::from(hit) << 1));
                     return Ok(seen | WALK_CUT);
                 }
                 b += 1;
@@ -681,7 +717,13 @@ impl Reader {
             }
             self.count_takes(takes);
             match &seg.hi {
-                Some(h) => cursor = h.as_slice(),
+                Some(h) => {
+                    cursor = h.as_slice();
+                    if seen >= limit {
+                        break;
+                    }
+                    self.scan_enter(pi + 1);
+                }
                 None => break,
             }
         }
@@ -847,13 +889,15 @@ impl Reader {
                     );
                 }
             }
+            let _reach = self.reach();
             let published = st.forms.get(p).and_then(|f| f.get(b)).map(|s| {
                 let ptr = s.load(AtomicOrdering::Acquire);
                 if ptr.is_null() {
                     "null"
                 } else {
-                    // SAFETY: this handle is pinned, and a form retired
-                    // from a slot is freed only past every pin.
+                    // SAFETY: this handle is pinned with no end (`reach`),
+                    // and a form retired from a slot is freed only past
+                    // every such pin.
                     match &*unsafe { &*ptr }.form {
                         Cached::Clean => "clean",
                         Cached::Sparse(_) => "sparse",
@@ -1059,13 +1103,13 @@ impl Reader {
         )
     }
 
-    /// A test's: the page cache's budget the cache's room is reckoned from
+    /// A test's: the memory's budget as the block cache reads it, less what
+    /// the store holds and before what the others are promised is out of it
     /// (`Reader::cache_page_budget`), `None` where nothing says.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cache_page(&self) -> Option<u64> {
-        let _e = self.entered();
-        self.cache_page_budget()
+        Some(self.shared.budget(&self.opts)?.budget)
     }
 
     /// A test's: `Db::build_kinds` of this handle's own builds.
@@ -1081,7 +1125,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn auto_cache_bytes(&self) -> usize {
-        self.shared.auto_cache_bytes
+        self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether the writer's block tables claim a form for every overlaid
@@ -1290,7 +1334,7 @@ impl Reader {
         put(
             &mut out,
             "tab_all",
-            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.own().block_tables.load(AtomicOrdering::Relaxed),
         );
         // The tables' blocks, every table the store has made and not yet
         // freed, and the top the live table was made with
@@ -1434,10 +1478,11 @@ impl Reader {
                 s.census(&mut seen, &mut snaps[0]);
             }
         }
-        let sp = st.snap.load(AtomicOrdering::Acquire);
+        let _reach = self.reach();
+        let sp = self.snap_of(st);
         if !sp.is_null() && seen.snaps.insert(sp as usize) {
-            // SAFETY: published into the state, which this read holds,
-            // and freed only past every pinned reader.
+            // SAFETY: published into the state, which this read holds
+            // with no end (`reach`), and freed only past every such pin.
             unsafe { &*sp }.census(&mut seen, &mut snaps[1]);
         }
         // The published forms: those a table shares, and those only the
@@ -1465,8 +1510,7 @@ impl Reader {
         let (mut retf_n, mut retf_shared) = (0u64, 0u64);
         self.shared.retired_forms.census(|rf| {
             retf_n += 1;
-            // SAFETY: held by the list until a sweep past every pinned
-            // reader drops it.
+            // SAFETY: held by the list until a sweep drops it.
             let cf = unsafe { &*rf.0 };
             if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
                 retf.add(&cf.form);
@@ -1581,6 +1625,11 @@ impl Reader {
         put(&mut out, "pub_n", pub_n);
         put(&mut out, "pub_shared_n", pub_shared);
         put(&mut out, "retf_n", retf_n);
+        put(
+            &mut out,
+            "forms_over",
+            self.shared.forms_over.load(AtomicOrdering::Relaxed) as u64,
+        );
         put(&mut out, "retf_shared_n", retf_shared);
         put(&mut out, "rets_n", rets_n);
         let mut cap_total = tab.cap_total()
@@ -1670,11 +1719,9 @@ impl Reader {
         let mut cursor: &[u8] = from;
         // Every segment is a partition here, and the first that may reach
         // the start is found by binary search; see `first_reaching`.
+        debug_assert!(limit > 0);
         let first = self.first_reaching(self.segs().len(), from);
-        for seg in &self.segs()[first..] {
-            if seen >= limit {
-                break;
-            }
+        for (pi, seg) in self.segs().iter().enumerate().skip(first) {
             cursor = seg.cursor_from(cursor);
             // A covered partition walks through a cursor that keeps its
             // group across the unsealed keys it meets
@@ -1693,7 +1740,13 @@ impl Reader {
                         &mut f,
                     )?;
                     match &seg.hi {
-                        Some(h) => cursor = h.as_slice(),
+                        Some(h) => {
+                            cursor = h.as_slice();
+                            if seen >= limit {
+                                break;
+                            }
+                            self.scan_enter(pi + 1);
+                        }
                         None => break,
                     }
                     continue;
@@ -1767,7 +1820,13 @@ impl Reader {
                 seen += usize::from(answered);
             }
             match &seg.hi {
-                Some(h) => cursor = h.as_slice(),
+                Some(h) => {
+                    cursor = h.as_slice();
+                    if seen >= limit {
+                        break;
+                    }
+                    self.scan_enter(pi + 1);
+                }
                 None => break,
             }
         }
@@ -2015,6 +2074,7 @@ impl Reader {
             }
             self.pwalk_close(pw.take());
             pi += 1;
+            self.scan_enter(pi);
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
         let tombs = self.cuts();
@@ -2033,6 +2093,7 @@ impl Reader {
                 }
                 while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
                     pi += 1;
+                    self.scan_enter(pi);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                 }
@@ -2043,6 +2104,7 @@ impl Reader {
                     && pi + 1 < np
                 {
                     pi += 1;
+                    self.scan_enter(pi);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                     l0 = seek_l0(pi, parts[pi].lo.as_slice());
@@ -2314,10 +2376,16 @@ impl Reader {
     }
 
     /// Keys held by the unsealed sources: the live memtable and, while a
-    /// seal is in flight, the frozen one. A key in both counts twice.
+    /// seal is in flight, the frozen one. A key in both counts twice, and a
+    /// key only a dropped batch wrote not at all.
     pub fn unsealed_keys(&self) -> usize {
         let _entered = self.entered();
-        self.mem().len() + self.frozen().iter().map(|f| f.len()).sum::<usize>()
+        self.mem().entries_held()
+            + self
+                .frozen()
+                .iter()
+                .map(|f| f.entries_held())
+                .sum::<usize>()
     }
 
     pub fn levels(&self) -> (usize, usize) {

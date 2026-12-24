@@ -448,6 +448,20 @@ fn arms() -> Vec<Arm> {
     wide.shape.fixed = true;
     wide.kinds.extend(KINDS_WIDE);
     v.push(wide);
+    // A run whose commits are unsynced, waited for behind its writer.
+    let mut back = arm(
+        "back",
+        Options {
+            segment: supdb::SegmentOptions {
+                sync_ahead: 8192,
+                ..base(SyncPolicy::EveryN(3)).segment
+            },
+            ..base(SyncPolicy::EveryN(3))
+        },
+    );
+    back.shape.commits = 60;
+    back.kinds.push("sync_file_range direct by supdb-helper");
+    v.push(back);
     // The form under the controller, as shipped, past a budget nothing
     // fits: a merge builds each output's form file as the output is
     // finished, on a thread of the merge's making that no collector of
@@ -1319,11 +1333,12 @@ fn library_lines(needle: &str) -> Vec<String> {
 
 /// `syscall` and `ioctl` are libc's own under the layer
 /// (`CHANGES_NOTHING`), so a write, a sync or a change of names made
-/// through either would pass it by. The library names six system calls
+/// through either would pass it by. The library names eight system calls
 /// by number, none of which changes a file -- the fifth a test's, the
-/// vault's copy of its process for a snapshot's resume, and the sixth the
+/// vault's copy of its process for a snapshot's resume, the sixth the
 /// page cache's count of a file's pages (`cachestat`, `File::cache_held`),
-/// which reads -- and makes one `ioctl`.
+/// which reads, as the seventh does (`statx`, a directory's attributes),
+/// and the eighth a thread's own number -- and makes one `ioctl`.
 #[test]
 fn the_library_makes_no_raw_call_that_changes_a_file() {
     const RAW: &[&str] = &[
@@ -1333,6 +1348,8 @@ fn the_library_makes_no_raw_call_that_changes_a_file() {
         "SYS_kcmp",
         "SYS_clone",
         "SYS_CACHESTAT",
+        "SYS_statx",
+        "SYS_gettid",
     ];
     let named = library_lines("SYS_");
     assert!(

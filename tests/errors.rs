@@ -172,8 +172,9 @@ fn a_segment_the_open_cannot_map_is_that_failure_and_not_a_missing_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An open that refuses a segment's bytes answers the refusal's kind in
-/// the segment's words, with the refusal under them.
+/// An open that refuses a segment's bytes, its keys checked at the open,
+/// answers the refusal's kind in the segment's words, with the refusal under
+/// them.
 #[test]
 fn an_open_refusing_a_segment_carries_the_refusal() {
     let (dir, seg) = settled("refused");
@@ -182,7 +183,11 @@ fn an_open_refusing_a_segment_carries_the_refusal() {
     let at = bytes.len() / 2;
     bytes[at] ^= 0x5a;
     std::fs::write(&path, &bytes).unwrap();
-    let e = Db::open(&dir, plain())
+    let at_open = Options {
+        key_check: supdb::KeyCheck::AtOpen,
+        ..plain()
+    };
+    let e = Db::open(&dir, at_open)
         .err()
         .expect("the premise: the open refuses the byte");
     assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
@@ -541,6 +546,27 @@ fn the_error_is_an_io_error_both_ways() {
     assert_eq!(back.kind(), ErrorKind::NoStore, "the kind kept: {back}");
     assert_eq!(back.to_string(), words);
     assert_eq!(back.raw_os_error(), Some(libc::ENOENT));
+}
+
+/// The two limits a store of many partitions meets are named behind the
+/// system's words, which name neither; and no other code's error says a
+/// word more than the system's.
+#[test]
+fn an_error_at_a_limit_of_the_process_names_the_limit() {
+    let words = |code: i32| {
+        let e = supdb::Error::from(std::io::Error::from_raw_os_error(code));
+        (e.to_string(), e.as_io().to_string())
+    };
+    let names = |code: i32, limit: &str| {
+        let (said, system) = words(code);
+        assert!(!system.contains(limit), "premise: {system}");
+        assert!(said.starts_with(&system) && said.contains(limit), "{said}");
+    };
+    names(libc::EMFILE, "ulimit -n");
+    #[cfg(target_os = "linux")]
+    names(libc::ENOMEM, "vm.max_map_count");
+    let (said, system) = words(libc::EIO);
+    assert_eq!(said, system);
 }
 
 /// A copy of a running store's directory, and the places of its files,
