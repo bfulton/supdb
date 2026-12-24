@@ -1793,6 +1793,12 @@ fn a_held_commit_whose_spill_at_the_cap_fails_drops_its_batch() {
     }
 }
 
+fn held_reads_once(db: &Db, k: &str, v: &str, tag: &str) {
+    let mut got = Vec::new();
+    db.read_all(k.as_bytes(), |x| got.push(x.to_vec())).unwrap();
+    assert_eq!(got, [v.as_bytes().to_vec()], "{tag}: {k}");
+}
+
 /// A `sync` whose write of the held batches fails after `after` bytes
 /// answers the error and promises nothing; the batches stay held, the
 /// commits after it are answered, and the next `sync` writes them and
@@ -1817,6 +1823,15 @@ fn a_sync_whose_write_of_the_held_log_fails_is_answered_and_made_by_the_next() {
         assert_eq!(db.wal_held().held, held, "{tag}: every batch still held");
         held_commit(&mut db, "k2").unwrap();
         held_reads(&db, "k1", &tag);
+        // A batch staged for the sync that fails is committed before its
+        // write: a commit first answers for the batch alone, so that a
+        // caller knows not to stage it again.
+        db.append(b"staged", b"once");
+        db.fail_next_wal_write(after);
+        put_back(db.sync(), &format!("{tag}: a sync with a batch staged"));
+        db.commit()
+            .expect("the batch is committed: nothing is staged");
+        held_reads_once(&db, "staged", "once", &tag);
         copy_live(&db, &d, &crash);
         {
             let db = Db::open(&crash, opts.clone()).unwrap();
