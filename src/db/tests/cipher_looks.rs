@@ -2000,6 +2000,8 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     db.settle().unwrap();
     let handle = db.reader().unwrap();
     let pager = db.shared.pager.clone().unwrap();
+    let hold = |on| pager.hold_evictor(on);
+    let counts = || pager.counts();
     db.scan(b"", usize::MAX, |_, _| ()).unwrap();
     // Full, with the evictor through with what the scan read.
     let mut from = 0;
@@ -2009,17 +2011,17 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
         // The evictor held from the look on: a turn of it begun over what
         // the scan read gives back under the commit, and the cache is full
         // no longer.
-        pager.hold_evictor(true);
+        hold(true);
         let full = pager.pressed() && !pager.crowded();
-        pager.hold_evictor(full);
+        hold(full);
         full
     });
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
     }
-    let (was, put) = (pager.counts(), pager::put_here());
+    let (was, put) = (counts(), pager::put_here());
     db.commit().unwrap();
-    let now = pager.counts();
+    let now = counts();
     assert!(pager.pressed(), "premise: full through the commit");
     assert_eq!(
         pager::put_here(),
@@ -2028,7 +2030,7 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     );
     assert_eq!(now.breaths, was.breaths, "waits");
     assert_eq!(now.given_up, was.given_up + 1);
-    pager.hold_evictor(false);
+    hold(false);
     for r in [&*db, &handle] {
         let mut i = 0;
         r.scan(b"", usize::MAX, |key, v| {

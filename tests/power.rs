@@ -4078,11 +4078,16 @@ fn commits_synced_behind_frames_only_a_slot_covers_stand_past_a_cut() {
                     db.put(&k(i), &vec![i as u8; size]);
                     db.commit().unwrap();
                 };
-                // The kernel's own writeback of the log's files.
+                // The kernel's own writeback of the log's files, less one the
+                // store has retired since the listing, as it may behind the
+                // answer of a flush.
                 let written_back = || {
                     for n in names(&d) {
                         if n.starts_with("wal-") || n.starts_with("direct-") {
-                            let _ = std::fs::File::open(d.join(n)).unwrap().sync_data();
+                            match std::fs::File::open(d.join(n)) {
+                                Ok(f) => drop(f.sync_data()),
+                                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+                            }
                         }
                     }
                 };
