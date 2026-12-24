@@ -625,7 +625,7 @@ impl Db {
                 as_older: std::sync::atomic::AtomicBool::new(false),
                 cond_hold: std::sync::atomic::AtomicU8::new(0),
                 z: zfile::ZEvents::default(),
-                retired_z: RetireList::new(),
+                retired_z: RetireList::of_files(),
                 retired_heads: RetireList::new(),
                 heads_events: [
                     AtomicU64::new(0),
@@ -2806,7 +2806,7 @@ impl Db {
             as_older: std::sync::atomic::AtomicBool::new(false),
             cond_hold: std::sync::atomic::AtomicU8::new(0),
             z: zev,
-            retired_z: RetireList::new(),
+            retired_z: RetireList::of_files(),
             retired_heads: RetireList::new(),
             heads_events: [
                 AtomicU64::new(0),

@@ -451,37 +451,44 @@ impl State {
 
 impl State {
     /// What of a state no pin holds takes long to free, handed over where it
-    /// is more than a sweep frees itself: its forms, and the segments that
-    /// go with it, whose files a merge has unlinked and whose last mapping
-    /// gives their blocks back to the device. The tables go with the state:
-    /// a table's blocks are the next table's.
-    pub(super) fn hand_parts(&mut self, freer: &Freer) {
+    /// is past `room`, what is left of what its sweep frees itself
+    /// (`FREED_HERE`), and taken off that where it is not: its forms, and
+    /// the segments that go with it, whose files a merge has unlinked and
+    /// whose last mapping gives their blocks back to the device. Nothing is
+    /// left once a state's went over, so a segment two states of a sweep
+    /// hold goes over with both and is never the sweep's to let go last. The
+    /// tables go with the state: a table's blocks are the next table's.
+    pub(super) fn hand_parts(&mut self, freer: &Freer, room: &mut usize) {
         #[cfg(test)]
         PARTS_READ.with(|n| n.set(n.get() + 1));
-        let forms = self.forms_bytes.load(AtomicOrdering::Relaxed) >= FREED_HERE;
-        let last = |s: &&std::sync::Arc<Seg>| std::sync::Arc::strong_count(s) == 1;
-        let segs = self.segs.iter().filter(last).map(|s| s.file_bytes());
-        let segs = segs.sum::<u64>() >= FREED_HERE as u64;
-        if !(forms || segs) || !freer.ready() {
+        let bytes = self.forms_bytes.load(AtomicOrdering::Relaxed);
+        if *room > 0 {
+            let last = |s: &&std::sync::Arc<Seg>| std::sync::Arc::strong_count(s) == 1;
+            let segs = self.segs.iter().filter(last).map(|s| s.file_bytes());
+            let cost = bytes.saturating_add(segs.sum::<u64>() as usize);
+            if cost < *room {
+                *room -= cost;
+                return;
+            }
+        }
+        if !freer.ready() {
             return;
         }
-        let mut parts = StateParts {
-            forms: StateForms(Vec::new()),
-            _segs: Vec::new(),
+        *room = 0;
+        let parts = StateParts {
+            forms: StateForms(std::mem::take(&mut self.forms)),
+            bytes,
+            _segs: std::mem::take(&mut self.segs),
         };
-        if forms {
-            parts.forms.0 = std::mem::take(&mut self.forms);
-        }
-        if segs {
-            parts._segs = std::mem::take(&mut self.segs);
-        }
         freer.states.hand(RetireNode::alone(parts), freer);
     }
 }
 
-/// What a state hands over of itself (`State::hand_parts`).
+/// What a state hands over of itself (`State::hand_parts`): its forms, of
+/// `bytes`, and its segments.
 pub(super) struct StateParts {
     pub(super) forms: StateForms,
+    pub(super) bytes: usize,
     pub(super) _segs: Vec<std::sync::Arc<Seg>>,
 }
 
@@ -2468,11 +2475,16 @@ pub(super) trait PinTable {
     }
 }
 
-/// What a sweep frees itself at most (`RetireList::dear`), in bytes: a
+/// What a sweep of one list frees itself at most, in bytes, of the lists
+/// that hand over (`RetireList::dear`, `State::hand_parts`): a
 /// replaced state goes with a form for every block an unsealed key overlays,
 /// each some frees of its own, and with the files of the segments merged
 /// since, and the sweep is the end of a commit or a read.
 pub(super) const FREED_HERE: usize = 1 << 20;
+
+/// The least a form counts for toward it: a mark has no bytes, nor one the
+/// writer's cache keeps any to give back, and each is a free all the same.
+pub(super) const FREED_LEAST: usize = 256;
 
 /// Whom a sweep hands what it is not to free itself (`RetireList::see_off`):
 /// the trim thread, started by the first sweep that asks. Not where the
@@ -2652,7 +2664,7 @@ pub(super) struct RetireList<T> {
     pub(super) cost: fn(&T) -> usize,
     /// What of an item is handed over by itself, before the item is freed
     /// where it was found (`State::hand_parts`).
-    pub(super) part: fn(&mut T, &Freer),
+    pub(super) part: fn(&mut T, &Freer, &mut usize),
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2724,7 +2736,7 @@ impl RetireList<Box<State>> {
     pub(super) fn of_states() -> RetireList<Box<State>> {
         let mut l: RetireList<Box<State>> = RetireList::new();
         l.alone = |st| st.replaced().clear();
-        l.part = |st, freer| st.hand_parts(freer);
+        l.part = |st, freer, room| st.hand_parts(freer, room);
         l
     }
 }
@@ -2742,11 +2754,23 @@ impl RetireList<RetiredForm> {
             let f = unsafe { &*f.0 };
             // The writer's cache may share the block, and keep it.
             if std::sync::Arc::strong_count(&f.form) > 1 {
-                return 0;
+                return FREED_LEAST;
             }
-            f.bytes
+            f.bytes.max(FREED_LEAST)
         };
         l.bytes = bytes;
+        l
+    }
+}
+
+impl RetireList<RetiredZ> {
+    /// The form files' list: the last hold of one unmaps its file, unlinked
+    /// by then or not. One handed over is not taken back (`z_take_back`),
+    /// and is attached from its name again.
+    pub(super) fn of_files() -> RetireList<RetiredZ> {
+        let mut l: RetireList<RetiredZ> = RetireList::new();
+        // SAFETY: the list's own until it drops it.
+        l.cost = |r| unsafe { &*r.z }.file_bytes() as usize;
         l
     }
 }
@@ -2769,7 +2793,7 @@ impl<T> RetireList<T> {
             bytes: Default::default(),
             given: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             cost: |_| 0,
-            part: |_, _| {},
+            part: |_, _, _| {},
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
@@ -3005,6 +3029,7 @@ impl<T> RetireList<T> {
     /// what two items hold goes with the later, which has it alone by then
     /// and hands it to `freer` where there is one (`RetireList::part`).
     fn free(&self, mut p: *mut RetireNode<T>, freer: Option<&Freer>) {
+        let mut room = FREED_HERE;
         while !p.is_null() {
             // SAFETY: made by `push`, taken off the list by one swap, and in
             // nobody else's hands.
@@ -3012,7 +3037,7 @@ impl<T> RetireList<T> {
             p = node.next;
             let bytes = (self.weight)(&node._item);
             if let Some(f) = freer {
-                (self.part)(&mut node._item, f);
+                (self.part)(&mut node._item, f, &mut room);
             }
             drop(node);
             if bytes > 0 {
@@ -3499,6 +3524,7 @@ impl Shared {
     /// What the sweeps handed over (`Freer`), freed.
     pub(super) fn free_given(&self) {
         self.retired_forms.free_given();
+        self.retired_z.free_given();
         self.readers.freer.states.free_given();
     }
 

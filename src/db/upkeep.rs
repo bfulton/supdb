@@ -2771,7 +2771,7 @@ impl Db {
             retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0;
         });
         let given = &self.shared.readers.freer.states;
-        given.census(&self.shared.readers, |p| retired |= !p.forms.0.is_empty());
+        given.census(&self.shared.readers, |p| retired |= p.bytes > 0);
         (
             self.state().forms_bytes.load(AtomicOrdering::Relaxed),
             retired,

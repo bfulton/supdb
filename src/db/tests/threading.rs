@@ -135,6 +135,7 @@ fn a_forked_child_gives_up_what_was_handed_over() {
     let freer = &sh.readers.freer;
     let parts = super::StateParts {
         forms: super::StateForms(Vec::new()),
+        bytes: 0,
         _segs: Vec::new(),
     };
     freer.states.hand(super::RetireNode::alone(parts), freer);
