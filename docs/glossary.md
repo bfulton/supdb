@@ -236,7 +236,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of
   segments: landings, merges, promotions, manifests (`Maint`).
-- **settle.** (1) Wait for the seals and merges in flight (`Db::settle`).
+- **settle.** (1) Wait for the seals and merges in flight, and merge what
+  was put off and what is due by its deletes (`Db::settle`).
   (2) File recent writes into the block cache (`Reader::settle_pending`,
   `tests/settle.rs`).
 - **retire.** Take out of use what something newer has replaced

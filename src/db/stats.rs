@@ -622,17 +622,21 @@ pub struct Stats {
     pub merges_in_flight: usize,
     /// The bytes of those merges' inputs.
     pub merge_in_flight_bytes: u64,
-    /// Merges that failed for want of room, on the device, in a quota or in
-    /// memory, over the store's life. Nothing is lost by one: it is
-    /// made again at a `flush` or a `settle`, or, once a while has passed,
-    /// when a seal or a merge lands or a scan asks, and is told to a
-    /// `settle` or a `flush` that waited for it and to no other call. A
-    /// failed sync is none of these: the store keeps it. A program that calls neither learns
-    /// of a full device from this count, or from the next seal or sync the
-    /// device refuses, and not from a commit.
+    /// Merges and promotions (a piece made a partition by a link) that
+    /// failed for want of room, on the device, in a quota or in memory,
+    /// over the store's life. Nothing is lost by one: a `flush` or a
+    /// `settle` makes it again, and so, once a while has passed, does the
+    /// next plan its range is due in, at a seal's or a merge's landing or a
+    /// scan. It is told to a `flush` or a `settle` that waited for it and
+    /// to no other call; a join of small partitions, which is optional, is
+    /// counted here and told to none. A failed sync is none of these: the
+    /// store keeps it. A program that calls neither learns of a full device
+    /// from this count, or from the next seal or sync the device refuses,
+    /// and not from a commit.
     pub merges_put_off: u64,
     /// The system's code for the last of them (`ENOSPC`, `EDQUOT`,
-    /// `ENOMEM`), and `None` once a merge has landed since.
+    /// `ENOMEM`), and `None` once a merge or a promotion has been made
+    /// since.
     pub merge_put_off_for: Option<i32>,
     /// The bytes the open walked of the log (the WAL's valid frames and the
     /// runs of ordered ingest it took), zero for a store `Db::create` made.

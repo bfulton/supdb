@@ -1267,14 +1267,17 @@ impl Db {
         Ok(())
     }
 
-    /// Wait for whatever seal and merge are in flight, and merge every range
-    /// due by the deletes sealed over it, so that a store that stands still
-    /// after it holds none of their dead values. Nothing else is started (a
+    /// Wait for whatever seal and merge are in flight, make again every merge
+    /// that failed for what may pass (`Stats::merges_put_off`), and merge
+    /// every range due by the deletes sealed over it, so that a store that
+    /// stands still after it holds none of their dead values. Nothing else is
+    /// started (a
     /// joined seal may still trigger a merge when compaction is on and the
     /// level-0 count says so), and what is in memory is not sealed. For an
     /// experiment that wants a store in a known shape before it measures.
     ///
-    /// An `Ok` leaves no range due: as long as one is and cannot be merged,
+    /// An `Ok` leaves no range due by its deletes and no merge put off: as
+    /// long as one is and cannot be merged,
     /// for a full disk or a damaged segment, every settle tries it and
     /// answers why, and reads, commits and flushes elsewhere go on.
     ///

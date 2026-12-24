@@ -575,3 +575,4 @@ tests/data/couplings.txt	src/db.rs vault::under code	15	16	a sync of a log file 
 tests/data/door.txt	cfgout src/wasmapi.rs supdb_guided_scan	0	1	the walk of a key's values in the module web/forged.test.mjs is run over, in no build but the coverage-guided fuzzers' (supdb_guided)
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	216	220	an ordered index composed again under a view of the one before: the test names the segment and the index it persists twice
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	72	73	an ordered index composed again under a view of the one before: the test names the segment and the index it persists twice
+tests/data/sleeps.txt	tests/fences.rs a_store_opened_for_a_moment_begins_no_merge	0	1	a program's short life, over which nothing is to begin: the look at what is due is by the clock
