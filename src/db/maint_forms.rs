@@ -4005,8 +4005,9 @@ impl Maint {
 
     /// The codings of the form files built at a merge's output finish,
     /// taken into the record the builds ahead keep (`z_ahead_coding`), and
-    /// the record held to the live partitions' names once it outgrows them
-    /// by a factor, since a file whose partition a merge retired never
+    /// the record held to the names of the live partitions and of the
+    /// outputs of the merges in flight once it outgrows the live ones by a
+    /// factor, since a file whose partition a merge retired never
     /// reaches the attach that takes its entry out. A file no segment has
     /// by now, live or of a merge in flight, is removed: its output was
     /// retired, or its merge failed, while the file was being built, and
@@ -4057,9 +4058,18 @@ impl Maint {
                     .filter_map(|s| zfile::zpg_name_for(&s.name))
                     .collect()
             };
-            self.z_ahead_coding.retain(|n, _| names.contains(n));
-            self.z_finish_stride.retain(|n, _| names.contains(n));
-            seals.retain(|n, _| names.contains(n));
+            // And what a merge in flight may hand over, as `z_claimed` has
+            // it: the coding of a file whose partition is not live yet.
+            let mut taken = std::collections::HashSet::<u64>::new();
+            for m in &self.compacting {
+                taken.extend(m.taken.lock().unwrap_or_else(|e| e.into_inner()).iter());
+            }
+            let claimed = |n: &String| {
+                names.contains(n) || zfile::zpg_id(n).is_some_and(|id| taken.contains(&id))
+            };
+            self.z_ahead_coding.retain(|n, _| claimed(n));
+            self.z_finish_stride.retain(|n, _| claimed(n));
+            seals.retain(|n, _| claimed(n));
         }
     }
 
@@ -5514,6 +5524,9 @@ impl Maint {
         if !convert && self.z_attach_on_disk(&seg, id, end, dormant, refused) {
             return;
         }
+        // Read again, since the attach just asked may be the one that
+        // refused the file: the build that declines removes it.
+        let refused = seg.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_REFUSED;
         let failed = |why: u8| {
             if convert {
                 // The partition is served as it was.

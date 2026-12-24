@@ -3063,6 +3063,9 @@ impl Db {
         {
             return;
         }
+        // Read again, since the attach just asked may be the one that
+        // refused the file: the build that declines removes it.
+        let refused = seg.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_REFUSED;
         let out = self.dir.join(zfile::zpg_name(id, end));
         let made = if self.shared.fail_zbuild.swap(false, AtomicOrdering::AcqRel) {
             Err(err("the form file's build was made to fail"))
