@@ -3150,3 +3150,56 @@ fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The list of the segments scans walked lets the dead go where it is full:
+/// it is bounded by twice what was alive, what replaced states hold until the
+/// trim thread frees them among that, and comes down again after them.
+#[test]
+fn the_list_of_walked_segments_is_bounded_by_those_alive() {
+    let (dir, mut db) = fixture(
+        "aside-walked",
+        Options {
+            partition_bytes: Some(64 << 10),
+            scan_readahead_bytes: 16 << 10,
+            ..threaded()
+        },
+    );
+    let sh = db.shared.clone();
+    // Each round's segments beside those alive before it, and the listed.
+    let round = |db: &mut Db, round: u8| {
+        for i in 0..4_000u32 {
+            db.put(&i.to_be_bytes(), &[round; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let alive = db.near_alive() + db.segments();
+        db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+        (alive, db.near_listed())
+    };
+    let (mut most, mut listed) = (4, 0);
+    for n in 0..12 {
+        hold_frees(&sh, n > 3);
+        let (alive, l) = round(&mut db, n);
+        (most, listed) = (most.max(alive), l);
+        assert!(l <= 2 * most, "{l} listed, {most} alive");
+    }
+    let stands = db.segments();
+    assert!(listed > 6 * stands, "premise: {listed} beside {stands}");
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || db.near_alive() <= 2 * stands);
+    // Full once more, and then as long as what is alive now calls for.
+    for n in 0..listed / stands + 4 {
+        round(&mut db, n as u8);
+    }
+    let mut most = 4;
+    for n in 0..20 {
+        let (alive, l) = round(&mut db, n);
+        most = most.max(alive);
+        assert!(l <= 4 * most, "{l} listed, {most} alive");
+        assert!(l < listed, "{l} listed, as beside the held");
+    }
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}

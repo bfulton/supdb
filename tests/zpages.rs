@@ -5605,7 +5605,7 @@ fn a_long_scan_under_a_spanning_piece_advises_each_partition_it_comes_to() {
 
 /// The segments scans walked are listed for the point read that ends their
 /// phase, and with none the list lets go what merges have retired: it is
-/// bounded by the segments standing, whatever has been rewritten.
+/// bounded by the segments alive, whatever has been rewritten.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_list_of_what_scans_walked_is_bounded_by_what_stands() {
@@ -5619,7 +5619,7 @@ fn the_list_of_what_scans_walked_is_bounded_by_what_stands() {
         }),
     )
     .unwrap();
-    let mut most = 0;
+    let (mut most, mut alive) = (0, 4);
     for round in 0..40u8 {
         for i in 0..4_000 {
             db.put(&spaced_key(i), &[round; 100]);
@@ -5628,6 +5628,9 @@ fn the_list_of_what_scans_walked_is_bounded_by_what_stands() {
         db.flush().unwrap();
         db.settle().unwrap();
         most = most.max(db.segments());
+        // What replaced states hold until they are freed, and what the scan
+        // lists beside them.
+        alive = alive.max(db.near_alive() + db.segments());
         db.scan(b"", 4_000, common::kv(&mut |_, _| ())).unwrap();
         assert!(!db.advice_random(), "premise: a phase of scans");
     }
@@ -5637,7 +5640,7 @@ fn the_list_of_what_scans_walked_is_bounded_by_what_stands() {
         "premise: {given} advised, {most} at once"
     );
     let listed = db.near_listed();
-    assert!(listed <= 4 * most.max(4), "{listed} listed, {most} at once");
+    assert!(listed <= 2 * alive, "{listed} listed, {alive} alive");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

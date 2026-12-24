@@ -2231,10 +2231,15 @@ impl Reader {
             .bytes
             .load(AtomicOrdering::Relaxed);
         let over = self.shared.own().forms_over.load(AtomicOrdering::Relaxed);
-        if retired + over <= most {
-            return false;
-        }
-        // What no pin holds is the trim thread's to free, and no pin's price.
+        retired + over > most && self.pins_hold_past(most, retired, over)
+    }
+
+    /// `held_forms_past` once the counts are past `most`: whether they are
+    /// without what no pin holds, which is the trim thread's to free. Out of
+    /// line, being asked at every write filed.
+    #[cold]
+    #[inline(never)]
+    fn pins_hold_past(&self, most: usize, retired: usize, over: usize) -> bool {
         let given = &self.shared.retired_forms.given_bytes;
         let kept = retired.saturating_sub(given.load(AtomicOrdering::Relaxed));
         kept + over > most && (kept > most || self.shared.readers.a_caller_stands())
