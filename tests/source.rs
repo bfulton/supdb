@@ -5882,20 +5882,20 @@ fn the_guided_fuzzers_corpus_is_small_and_their_build_their_own() {
     }
     assert!(named >= 3, "{targets}");
     assert!(bytes < 1_000_000, "fuzz/corpus holds {bytes} bytes");
+    // Every file a build is configured in, whatever the spelling: the two
+    // manifests name the word to the lint of unknown ones, and the module's
+    // red input is told of the build by what it reads.
     let out = std::process::Command::new("git")
-        .args([
-            "grep",
-            "-l",
-            "-e",
-            "--cfg supdb_guided",
-            "--",
-            ":!tests/source.rs",
-        ])
+        .args(["grep", "-l", "supdb_guided", "--"])
+        .args(["*.toml", "*.sh", "*.yml", "*.mjs", "*build.rs", ":!src"])
         .current_dir(root)
         .output()
         .unwrap();
     let asks = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(asks, "scripts/check.sh\nscripts/guided.sh\n");
+    assert_eq!(
+        asks,
+        "Cargo.toml\nfuzz/Cargo.toml\nscripts/check.sh\nscripts/guided.sh\nweb/forged.test.mjs\n"
+    );
 }
 
 #[test]

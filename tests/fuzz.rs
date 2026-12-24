@@ -1034,6 +1034,40 @@ fn write(op: Op, staged: &mut Vec<Op>, z: &mut Db, r: &mut Db) {
     staged.push(op);
 }
 
+/// A run of appends, or of puts, written to both stores in one call
+/// (`Db::append_batch`, `Db::put_batch`), and staged and noted as `write`
+/// does each.
+fn write_batch(ops: Vec<Op>, staged: &mut Vec<Op>, z: &mut Db, r: &mut Db) {
+    power_beside_shared(z, r);
+    let mut puts = 0;
+    let items: Vec<(&[u8], &[u8])> = ops
+        .iter()
+        .map(|op| match op {
+            Op::Append(k, v) => (&k[..], &v[..]),
+            Op::Put(k, v) => {
+                puts += 1;
+                (&k[..], &v[..])
+            }
+            Op::Delete(_) => unreachable!("a batch appends or puts"),
+        })
+        .collect();
+    assert!(puts == 0 || puts == items.len(), "a batch of one kind");
+    for d in [z, r] {
+        match puts {
+            0 => d.append_batch(&items),
+            _ => d.put_batch(&items),
+        }
+    }
+    drop(items);
+    for op in ops {
+        note(Rec::Write {
+            step: STEP.get(),
+            op: op.clone(),
+        });
+        staged.push(op);
+    }
+}
+
 /// Whether a seed runs with the block cache on. The chance is drawn whenever
 /// the cache is wanted, so `all` and `off` leave the rest of a seed's stream
 /// as `1` has it.
@@ -4198,8 +4232,10 @@ struct Stats {
     /// The cursors held across a commit and read after it, the
     /// transactions committed and aborted, the checkpoints opened and
     /// scanned, and the checks through a handle that reads the staged batch
-    /// with one staged (`Beside`).
-    aside: [u64; 5],
+    /// with one staged (`Beside`); the batches of appends and of puts
+    /// written in one call (`write_batch`); and the reopens under other
+    /// options (`open_both`).
+    aside: [u64; 8],
     /// Under `ZFUZZ_ROLLBACK`, the dropped batches that had overwritten a
     /// put's value where it lay (`Cfg::in_place`): where the held log builds
     /// frames, from which the table is made again, and where it builds none,
@@ -4412,15 +4448,41 @@ fn bank(st: &mut Stats, (z, dz): (&Db, &std::path::Path), (r, dr): (&Db, &std::p
 }
 
 /// Both stores opened at a seed's directories after `why`, set as the
-/// seed's stores are, and counted.
+/// seed's stores are, some of them but for the options a store may be
+/// opened again under, and counted.
 fn open_both(
     cfg: &Cfg,
     (dz, dr): (&std::path::Path, &std::path::Path),
     why: &str,
     st: &mut Stats,
 ) -> Result<(Db, Db), String> {
-    let z = Db::open(dz, opts_z(cfg)).map_err(|e| format!("open z after {why}: {e}"))?;
-    let r = Db::open(dr, opts(cfg)).map_err(|e| format!("open r after {why}: {e}"))?;
+    let mut now = [opts_z(cfg), opts(cfg)];
+    // Some under other options than the stores were written with, by a
+    // generator of their own: the sizes a seal and a merge go by, and what
+    // a flush makes of its pieces.
+    let mut rng = Rng::new(cfg.seal_bytes as u64 ^ (STEP.get() as u64) << 20 ^ st.reopens << 40);
+    if rng.chance(25) {
+        st.aside[7] += 1;
+        let (up, l0, promote, flush) = (
+            rng.chance(50),
+            1 + rng.below(4),
+            rng.chance(50),
+            rng.chance(50),
+        );
+        for o in &mut now {
+            o.seal_bytes = if up {
+                o.seal_bytes * 2
+            } else {
+                o.seal_bytes / 2
+            };
+            o.l0_trigger = l0;
+            o.promote = promote;
+            o.partition_on_flush = flush;
+        }
+    }
+    let [oz, or] = now;
+    let z = Db::open(dz, oz).map_err(|e| format!("open z after {why}: {e}"))?;
+    let r = Db::open(dr, or).map_err(|e| format!("open r after {why}: {e}"))?;
     set_both(cfg, &z, &r);
     st.reopens += 1;
     st.lazy += z.segments_checked_as_read();
@@ -4636,7 +4698,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_steps_unreached: [0; 4],
         seal_steps_frameless: 0,
         seal_slots_back: [0; 3],
-        aside: [0; 5],
+        aside: [0; 8],
         placed_drops: [0; 2],
         held_due: 0,
         power: [0; 5],
@@ -4707,8 +4769,14 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         }
         let k = pool[rng.below(pool.len())].clone();
         if let Some(s) = &cfg.stride {
-            for op in s.ops(&mut rng, &k) {
-                write(op, &mut staged, &mut z, &mut r);
+            let ops = s.ops(&mut rng, &k);
+            if ops.len() > 1 && beside.rng.chance(50) {
+                st.aside[5] += 1;
+                write_batch(ops, &mut staged, &mut z, &mut r);
+            } else {
+                for op in ops {
+                    write(op, &mut staged, &mut z, &mut r);
+                }
             }
         } else {
             match rng.below(100) {
@@ -4724,6 +4792,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     write(Op::Append(k.clone(), v), &mut staged, &mut z, &mut r);
                 }
                 45..=52 => {
+                    let mut run = Vec::new();
                     for _ in 0..2 + rng.below(8) {
                         let v = if rng.chance(50) {
                             // a fixed width run
@@ -4731,13 +4800,34 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         } else {
                             value(&mut rng, step, cfg.big)
                         };
-                        write(Op::Append(k.clone(), v), &mut staged, &mut z, &mut r);
+                        run.push(Op::Append(k.clone(), v));
+                    }
+                    if beside.rng.chance(50) {
+                        st.aside[5] += 1;
+                        write_batch(run, &mut staged, &mut z, &mut r);
+                    } else {
+                        for op in run {
+                            write(op, &mut staged, &mut z, &mut r);
+                        }
                     }
                 }
                 53..=60 => write(Op::Delete(k.clone()), &mut staged, &mut z, &mut r),
                 61..=65 if !env_flag("ZFUZZ_NOPUT") => {
                     let v = value(&mut rng, step, cfg.big);
-                    write(Op::Put(k.clone(), v), &mut staged, &mut z, &mut r);
+                    let put = Op::Put(k.clone(), v);
+                    if beside.rng.chance(50) {
+                        // Beside puts of other keys, the same one among them
+                        // as it may be.
+                        let mut run = vec![put];
+                        for _ in 0..1 + beside.rng.below(4) {
+                            let k = pool[beside.rng.below(pool.len())].clone();
+                            run.push(Op::Put(k, value(&mut beside.rng, step, cfg.big)));
+                        }
+                        st.aside[6] += 1;
+                        write_batch(run, &mut staged, &mut z, &mut r);
+                    } else {
+                        write(put, &mut staged, &mut z, &mut r);
+                    }
                 }
                 _ => {}
             }
@@ -5708,7 +5798,7 @@ fn run_range() {
     let (mut seal_steps, mut seal_unreached, mut frameless_steps) = ([0u64; 4], [0u64; 4], 0u64);
     let mut slots_back = [0u64; 3];
     let mut power = [0u64; 5];
-    let mut aside = [0u64; 5];
+    let mut aside = [0u64; 8];
     let mut placed_drops = [0u64; 2];
     let mut placed_due = [0u64; 2];
     let ran = seeds.len();
@@ -5847,17 +5937,27 @@ fn run_range() {
         bad.push(format!("no empty range went to a neighbour in {ran} seeds"));
     }
     eprintln!(
-        "seeds {from}..{to}: cursors read past a commit {}, transactions committed {} aborted {}, checkpoints scanned {}, checks through a handle of the staged batch {}",
-        aside[0], aside[1], aside[2], aside[3], aside[4]
+        "seeds {from}..{to}: cursors read past a commit {}, transactions committed {} aborted {}, checkpoints scanned {}, checks through a handle of the staged batch {}, runs of appends in one call {} of puts {}, reopens under other options {}",
+        aside[0], aside[1], aside[2], aside[3], aside[4], aside[5], aside[6], aside[7]
     );
     // Each reached in a range of the gate's length: a store under a cipher
     // makes no checkpoint, and one whose handles all write shares its table,
-    // over which no cursor is made.
-    let skipped = [share_mode() == 2, false, false, under_cipher(), false];
+    // over which no cursor is made. A seed with a stride of its own draws
+    // its puts one at a time.
+    let skipped = [
+        share_mode() == 2,
+        false,
+        false,
+        under_cipher(),
+        false,
+        false,
+        env_flag("ZFUZZ_NOPUT") || env_flag("ZFUZZ_STRIDE"),
+        false,
+    ];
     if bad.is_empty() && ran >= GATE_SEEDS && aside.iter().zip(skipped).any(|(n, s)| *n == 0 && !s)
     {
         bad.push(format!(
-            "no cursor, transaction, checkpoint or dirty handle of one kind in {ran} seeds: {aside:?}"
+            "no cursor, transaction, checkpoint, dirty handle, run of one call or reopen under other options of one kind in {ran} seeds: {aside:?}"
         ));
     }
     // With the block cache on and the options varied, a copy's block forms
