@@ -1383,19 +1383,21 @@ impl Wal {
     }
 
     /// Whether the first log file, or its spare, at `path` holds no frame
-    /// and no word of one: nothing, or zeroes, or a header whose page names
-    /// no durable sequence with zeroes behind it. A header that does not
-    /// check out is a file something was lost from.
+    /// and no word of one: nothing, or zeroes, or a header, a plain log's or
+    /// a sealed one's of either form, whose page names no durable sequence
+    /// with zeroes behind it. A header that does not check out is a file
+    /// something was lost from. A sealed header's key is not asked for: a
+    /// record behind it is no zeroes.
     pub(super) fn holds_nothing(path: &Path) -> Result<bool> {
         let mut f = vault::open(path)?;
         let zero = |b: &[u8]| b.iter().all(|&b| b == 0);
         let mut head = Vec::new();
-        (&mut f)
-            .take(8 + WAL_PAGE_HEAD as u64)
-            .read_to_end(&mut head)?;
-        let fresh = head.starts_with(WAL_HEAD)
-            && wal_page_durable(head.get(8..).unwrap_or_default(), 0, 0) == Some(0);
-        if !fresh && !zero(&head) {
+        (&mut f).take(WAL_PAGE).read_to_end(&mut head)?;
+        let own = Wal::head_len(&head).unwrap_or(0);
+        let rest = head.split_off((own + WAL_PAGE_HEAD).min(head.len()));
+        let fresh =
+            own > 0 && wal_page_durable(head.get(own..).unwrap_or_default(), 0, 0) == Some(0);
+        if !(fresh || zero(&head)) || !zero(&rest) {
             return Ok(false);
         }
         let mut b = vec![0u8; 1 << 16];
