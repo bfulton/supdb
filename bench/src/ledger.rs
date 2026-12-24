@@ -20,7 +20,8 @@
 //! since a kill is the bound's and no retake undoes it; the rep's own file (`rep-<size>-<rep>.json`, the
 //! floors sampled after it, written last) is what says a rep is whole.
 //! `--resume-passes` keeps a cut rep's passes instead, for a loop where
-//! the interleaving is not the point, and the row says so. The floors
+//! the interleaving is not the point: the row says so and is written under
+//! `passes/`, which the series does not read. The floors
 //! are taken again at every sitting, since the host may have moved
 //! between them, and the row records where each later sitting began
 //! (`row::Resumption`).
@@ -742,6 +743,7 @@ mod tests {
             utc: "later".into(),
             size: 3_000_000,
             rep: 2,
+            passes_kept: true,
         });
         l.write_head(&h).unwrap();
         let (_, back) = Ledger::open(l.dir()).unwrap();

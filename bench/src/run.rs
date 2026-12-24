@@ -2489,6 +2489,7 @@ pub fn run(
         }
     }
     let mut todo: Vec<(u64, usize, Vec<String>)> = Vec::new();
+    let mut passes_kept = false;
     for &size in &rungs {
         for rep in first..=plan.reps {
             let Some(l) = &ledger else {
@@ -2498,6 +2499,7 @@ pub fn run(
             match l.rep_state(size, rep, &plan.arms) {
                 RepState::Whole => {}
                 RepState::Cut(done) if passes_only => {
+                    passes_kept |= !done.is_empty();
                     let left: Vec<String> = plan
                         .arms
                         .iter()
@@ -2538,6 +2540,7 @@ pub fn run(
                 utc: crate::row::utc_now(),
                 size: *size,
                 rep: *rep,
+                passes_kept,
             });
             if let Some(l) = &ledger {
                 l.write_head(&Head {
@@ -8207,6 +8210,24 @@ impl AbQuantity {
     }
 }
 
+/// Whether a quantity of a pairing's table says how a pass went and nothing
+/// of how good an arm is: its operations, seconds and commits, the pool's
+/// priming and the audit. It is printed and marked by nothing, and is no
+/// member of the family a mark holds for (`holm`).
+pub fn is_a_record(quantity: &str) -> bool {
+    let (workload, q) = quantity.split_once(' ').unwrap_or(("", quantity));
+    ["prime", AUDIT_WORKLOAD].contains(&workload) || is_ops(q) || is_secs(q) || q == "commits"
+}
+
+/// The pairs a family of `m` wants before any of it can be marked for the
+/// whole table: the fewest whose sign test, every pair one way, is within
+/// Holm's first bound.
+pub fn pairs_wanted(m: usize) -> usize {
+    (1..)
+        .find(|n| sign_p(*n, *n) <= SIGN_ALPHA / m.max(1) as f64)
+        .unwrap_or(1)
+}
+
 /// Which of `ps` hold at `alpha` for the family as a whole, by Holm's
 /// step-down: the smallest against `alpha / m`, the next against
 /// `alpha / (m - 1)`, and so on until one fails, which is valid however
@@ -11501,6 +11522,43 @@ mod tests {
         let mut ps = vec![0.5; 36];
         ps[7] = p6;
         assert!(holm(&ps, 0.05).iter().all(|h| !h));
+        // The fewest pairs that can hold one, and one fewer that cannot.
+        for (m, n) in [(1, 6), (36, 11), (100, 12), (110, 13), (400, 14)] {
+            assert_eq!(pairs_wanted(m), n, "{m}");
+            let mut ps = vec![1.0; m];
+            ps[0] = sign_p(n, n);
+            assert!(holm(&ps, SIGN_ALPHA)[0]);
+            ps[0] = sign_p(n - 1, n - 1);
+            assert!(!holm(&ps, SIGN_ALPHA)[0]);
+        }
+    }
+
+    /// What a pass records of itself is no quantity a pairing marks.
+    #[test]
+    fn a_pairings_records_are_told_from_its_quantities() {
+        for q in [
+            "read ops",
+            "scan ops_3t",
+            "load secs",
+            "scan-lag secs_upd1pct",
+            "load commits",
+            "load-put commits",
+            "prime us_per_page",
+        ] {
+            assert!(is_a_record(q), "{q}");
+        }
+        assert!(is_a_record(&format!("{AUDIT_WORKLOAD} group_bytes")));
+        for q in [
+            "read reads_per_s_1t",
+            "load ops_per_s",
+            "threads-A ops_per_s_3t",
+            "load commit_p99_us",
+            "count upkeep_cpu_us",
+            "recover open_ms",
+            "load cpu_us_per_op",
+        ] {
+            assert!(!is_a_record(q), "{q}");
+        }
     }
 
     /// The guard in `Samples::push` is the whole reason a quantity cannot be

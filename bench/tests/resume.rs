@@ -196,6 +196,7 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
     assert_eq!(r.len(), 1);
     assert_eq!(r[0]["size"], 10000);
     assert_eq!(r[0]["rep"], 2);
+    assert!(r[0].get("passes_kept").is_none());
     assert!(row.get("killed").is_none());
 
     // Against the same run in one sitting.
@@ -278,7 +279,10 @@ fn a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept() {
     assert!(err.contains("rep 1  lmdb"), "lmdb ran: {err}");
     assert!(!err.contains("rep 1  supdb"), "supdb was kept: {err}");
     assert!(!err.contains("taken again whole"), "{err}");
-    let row = row_in(&kept_out.join("quick"));
+    // Its rep is of two sittings, so it is no row of the series.
+    assert!(!kept_out.join("quick").exists());
+    let row = row_in(&kept_out.join("passes").join("quick"));
+    assert_eq!(row["resumptions"][0]["passes_kept"], true);
     let c = counts(&row);
     assert_eq!(
         c[&("read".into(), "supdb".into(), "reads_per_s_1t".into())],

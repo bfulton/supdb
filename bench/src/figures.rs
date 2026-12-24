@@ -547,7 +547,8 @@ fn overview_panels((family, name): (&str, &str)) -> Vec<(String, String, String)
 /// Small multiples of the durable engines over the ladder, from the newest
 /// row of the suite's shape that holds every panel for every arm over the
 /// scale's whole ladder, into `LATEST`, and from the newest such row of ids
-/// into `LATEST_IDS`: one panel a workload, one machine, one sitting.
+/// into `LATEST_IDS`: one panel a workload, one machine, and the sittings said
+/// where there was more than one.
 /// Nothing where no row holds it.
 fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rendered>> {
     let Ok(rd) = std::fs::read_dir(runs.join(scale.as_str())) else {
@@ -678,12 +679,16 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
             }
         )),
         esc(&format!(
-            "{} · {} · {}-{}-{}",
+            "{} · {} · {}-{}-{}{}",
             row.class(),
             &row.sha[..row.sha.len().min(7)],
             &row.utc[..4],
             &row.utc[4..6],
-            &row.utc[6..8]
+            &row.utc[6..8],
+            match row.resumptions.len() {
+                0 => String::new(),
+                n => format!(" · {} sittings, each round of one", n + 1),
+            }
         ))
     );
     let (lx0, lx1) = ((smin as f64).log10(), (smax as f64).log10());
@@ -1062,11 +1067,31 @@ fn ratio_figure(
         LEFT - 62.0,
         esc(&provenance)
     );
+    let mut notes = Vec::new();
     if rows > 1 {
+        notes.push(
+            "A line joins the sizes of one row; two rows may be of two machines of the class."
+                .to_string(),
+        );
+    }
+    let sittings: Vec<usize> = drawn_rows.iter().map(|r| r.resumptions.len() + 1).collect();
+    let most = sittings.iter().max().copied().unwrap_or(1);
+    if most > 1 {
+        notes.push(format!(
+            "A row is of {} sittings, each round of one.",
+            if sittings.iter().all(|n| *n == most) {
+                most.to_string()
+            } else {
+                format!("up to {most}")
+            }
+        ));
+    }
+    if !notes.is_empty() {
         let _ = writeln!(
             s,
-            r#"<text x="{LEFT}" y="{}" font-size="11" fill="{MUTED}">A line joins the sizes of one row; two rows may be of two machines of the class.</text>"#,
-            TOP - 8.0
+            r#"<text x="{LEFT}" y="{}" font-size="11" fill="{MUTED}">{}</text>"#,
+            TOP - 8.0,
+            esc(&notes.join(" "))
         );
     }
     let _ = writeln!(
@@ -2462,6 +2487,15 @@ mod tests {
             ("20260102T030000Z", "bbbbbbb", 1106, 0.0, 4.0e5),
         ] {
             let mut r = row(utc, sha, mib, c, v);
+            // One row was taken up again.
+            if (mib, c) == (553, 0.5) && sha == "bbbbbbb" {
+                r.resumptions = vec![crate::row::Resumption {
+                    utc: utc.to_string(),
+                    size: 10_000_000,
+                    rep: 2,
+                    passes_kept: false,
+                }];
+            }
             // Every comparator, and one that prices a setting, in the figure
             // of the values that do not compress.
             for (arm, by) in [
@@ -2558,6 +2592,8 @@ mod tests {
         assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
         let c0 = std::fs::read_to_string(&c0).unwrap();
         assert!(c0.contains("/c0"));
+        assert!(text.contains("A row is of up to 2 sittings"), "{text}");
+        assert!(!c0.contains("sittings"), "{c0}");
         // The title names each comparator that stands for its engine.
         let title = "supdb reads 2.0× ahead of LMDB (no readahead), 4.0× of RocksDB, \
                      3.0× of RocksDB (LZ4)<";

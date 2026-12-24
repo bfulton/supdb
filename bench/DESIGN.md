@@ -654,7 +654,7 @@ the point reads and the scans at every rung, or the job fails. The two are
 run once, one after the other, so a quantity is believed under the margin
 where it is under in run after run.
 
-**All arms run in one sitting, a rep at a time,** so a machine that drifts
+**All arms run together, a rep at a time,** so a machine that drifts
 drifts across all of them: seven reps in one process in memory, and three under
 a bound, where each arm's rep is [a process of its
 own](#the-bounded-scale). Each rep takes the arms in an order of its own
@@ -750,10 +750,13 @@ rep by rep and reports a sign test over the pairs. It also reports what the
 engine counts, since a count is exact where a rate is not.
 
 - `--arms supdb,supdb` is its control: every difference it reports is the
-  instrument's. Over three dozen quantities a test at one in twenty marks one
-  or two by chance, so a quantity is marked once at p < 0.05 and twice only
-  where Holm's step-down holds it for the whole table. A single mark is a
-  place to look (`--pairs`), not a result.
+  instrument's. A test at one in twenty marks one quantity in twenty by
+  chance, so a quantity is marked once at p < 0.05 and twice only where Holm's
+  step-down holds it for the whole table. A single mark is a place to look
+  (`--pairs`), not a result. What a pass records of itself (its operations,
+  seconds and commits, the priming, the audit) is printed and marked by
+  nothing. A table of a hundred quantities wants 12 pairs before one can be
+  marked twice; the default is 16, and a pairing of too few says so.
 - `--len` sweeps the scan's length and separates what a scan pays once from
   what it pays an entry.
 - `scripts/zram.sh` runs it with the stores on a RAM-backed device, for a
@@ -1031,7 +1034,8 @@ the same to a build in either order.
 - **Unresolved**: anything else, printed with its half-width, the smallest
   loss the rounds could have seen there.
 
-Every cell is printed, the worst median first. A pass claims that the rounds
+Every rate and every time is printed, the worst median first; the bytes are
+printed and judged by nothing. A pass claims that the rounds
 saw no loss, and a tenth only of the cells counted within one. A pairing in
 which not one engine cell was held within a tenth judged nothing, and fails
 as a check that did not run. So does a sitting that did not run, a row that
@@ -1201,7 +1205,9 @@ one differs from its rows. The commit that banks a row redraws them.
 
 The overview is the durable engines over the ladder, a panel a workload, from
 the newest full row that holds every rung for each of them, so it is of one
-machine and one sitting. A size measured in a row of its own is not in it. Its
+machine. Each round is of one sitting; a run that was taken up again has its
+rounds from more than one, and the caption says of how many. A size measured
+in a row of its own is not in it. Its
 mixes are YCSB's own workloads (`ycsb1-*`) where the row holds them whole, and
 otherwise the mixes drawn as YCSB draws (`mix100s-*`). Its second line says
 what a commit holds:
@@ -1221,7 +1227,7 @@ panels differ by how RocksDB was configured as well as by the keys:
 One figure is drawn across rows: a bounded point read against the store's
 records over its bound (`figures::render_ratios`), from the rows of one class
 of machine, one shape of keys and values and one commit, which its caption
-names. A line joins the sizes of one row and never two rows, which may be of
+names, with the sittings of a row that was taken up again. A line joins the sizes of one row and never two rows, which may be of
 two machines of the class, so marks with no line between them are compared
 within a row alone. Where two rows hold a size, the newer's is drawn. The store is at 0.26 to 1.08 times
 its bound here, and no row of values that do not compress is banked:

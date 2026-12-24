@@ -45,8 +45,10 @@ row from that, so a run that was cut is resumed rather than repeated;
 a bounded row with a pass the bound killed lands under `runs/killed/`
 instead, with the kill named, and the command exits 137.
 
-The rows the README counts are taken by name, each whole on a machine of its
-own: `python3 scripts/final_rows.py --list` prints them. The call that takes
+The rows counted here were run by the commands in their table; the two under
+a limit were each taken up twice at ten million keys. The next are taken by
+name, each whole on a machine of its own:
+`python3 scripts/final_rows.py --list` prints them. The call that takes
 one checks the machine first, starts it apart from the shell, and is the call
 that says how it stands, takes it up after a restart and reads `bench gate` at
 its end.

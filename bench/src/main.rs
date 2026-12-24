@@ -105,7 +105,7 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        between them rather than for the series: the order swaps every other rep
        so neither stands first more often, and the verdict is a sign test over
        the pairs. Reports the counts an engine keeps beside the timings.
-       --size  keys (default 100000)   --reps  pairs after the warmup (default 12)
+       --size  keys (default 100000)   --reps  pairs after the warmup (default 16)
        --len   entries a scan takes (default 100). Swept, it separates what a
                scan pays once from what it pays per entry.
        --pairs every pair, rep by rep, of each quantity whose name holds TEXT.
@@ -944,7 +944,7 @@ fn cmd_ab(a: Args) -> i32 {
         }
     }
     let size = a.num("--size").unwrap_or(100_000);
-    let reps = a.num("--reps").unwrap_or(12).max(1) as usize;
+    let reps = a.num("--reps").unwrap_or(16).max(1) as usize;
     let passes = match a.get("--passes") {
         Some(list) => match run::Passes::parse(list) {
             Ok(p) => p,
@@ -1094,16 +1094,16 @@ fn cmd_ab(a: Args) -> i32 {
         "\n{:<34} {:>13} {:>13} {:>8} {:>9} {:>8}",
         "quantity", a0, b0, "B/A", "B above A", "sign p"
     );
-    let held = run::holm(
-        &got.iter().map(|q| q.p).collect::<Vec<_>>(),
-        run::SIGN_ALPHA,
-    );
-    for (q, held) in got.iter().zip(&held) {
+    let judged = |q: &&run::AbQuantity| !run::is_a_record(&q.quantity);
+    let ps: Vec<f64> = got.iter().filter(judged).map(|q| q.p).collect();
+    let held = run::holm(&ps, run::SIGN_ALPHA);
+    let mut each = held.iter();
+    for q in &got {
+        let held = judged(&q).then(|| *each.next().expect("a verdict for each"));
         // A ratio is only the size of the thing; the sign test is whether
         // there is a thing. Marked where a coin would give this or worse
         // less than one time in twenty, and marked twice where that holds
-        // for the table as a whole: an arm against itself marks one or
-        // two of its three dozen quantities once.
+        // for the table as a whole; a record of the pass is not marked.
         let ratio = if q.a != 0.0 { q.b / q.a } else { f64::NAN };
         println!(
             "{:<34} {:>13.4} {:>13.4} {:>7.3}x {:>5}/{:<3} {:>8.3}{}",
@@ -1115,20 +1115,28 @@ fn cmd_ab(a: Args) -> i32 {
             q.n,
             q.p,
             match (held, q.p < 0.05) {
-                (true, _) => "  **",
-                (false, true) => "  *",
+                (Some(true), _) => "  **",
+                (Some(false), true) => "  *",
                 _ => "",
             }
         );
     }
-    let marked = got.iter().filter(|q| q.p < 0.05).count();
+    let marked = ps.iter().filter(|p| **p < 0.05).count();
     println!(
-        "\n{} quantities: {marked} marked *, where a coin marks about {:.1}; {} marked **, \
-         which holds for the table as a whole (Holm)",
+        "\n{} quantities: {} are the pass's own records, and of the rest {marked} are marked *, \
+         where a coin marks about {:.1}; {} marked **, which holds for the table as a whole (Holm)",
         got.len(),
-        got.len() as f64 * 0.05,
+        got.len() - ps.len(),
+        ps.len() as f64 * 0.05,
         held.iter().filter(|h| **h).count()
     );
+    let wanted = run::pairs_wanted(ps.len());
+    if reps < wanted {
+        println!(
+            "{reps} pairs can mark nothing **, every pair one way or not: {} quantities want {wanted}",
+            ps.len()
+        );
+    }
     if let Some(text) = a.get("--pairs") {
         for q in got.iter().filter(|q| q.quantity.contains(text)) {
             println!("\n{} by rep (A first on even reps):", q.quantity);
@@ -1725,7 +1733,11 @@ fn cmd_run(a: Args) -> i32 {
     if let Some(p) = passes {
         plan.passes = p;
     }
-    let out = if some_passes { out.join("passes") } else { out };
+    let out = if some_passes {
+        out.join(row::PASSES_DIR)
+    } else {
+        out
+    };
     let out = if pass_limit.is_some() {
         out.join(run::LIMITED_DIR)
     } else {

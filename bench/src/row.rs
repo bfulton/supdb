@@ -283,11 +283,20 @@ pub struct Resumption {
     pub utc: String,
     pub size: u64,
     pub rep: usize,
+    /// Whether the sitting kept passes of a rep that was cut
+    /// (`--resume-passes`): its arms then took turns over two sittings, and
+    /// the row is no row of the series.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passes_kept: bool,
 }
 
 /// The directory under the runs directory a row with a kill goes to,
 /// beside `<scale>/` and never in it.
 pub const KILLED_DIR: &str = "killed";
+
+/// The directory under the runs directory a row of some passes goes to
+/// (`bench run --passes`), beside `<scale>/` too.
+pub const PASSES_DIR: &str = "passes";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Row {
@@ -411,25 +420,40 @@ impl Row {
     /// `runs/killed/<scale>/`, where neither the gate's history nor the
     /// figures read: the other arms' cells are kept for whoever reads
     /// them, and the series never sees a row of a roster its bound did
-    /// not fit. A run banks its row after every rung, so the copy an
-    /// earlier rung left in the other place is removed here, and the row
+    /// not fit. A row that kept a cut rep's passes (`Resumption::
+    /// passes_kept`) goes under `runs/passes/`, as a row of some passes
+    /// does. A run banks its row after every rung, so the copy an
+    /// earlier rung left in another place is removed here, and the row
     /// on disk is in one place and whole.
     pub fn write(&self, runs: &Path) -> io::Result<PathBuf> {
-        let banked = runs.join(self.scale.as_str());
-        let killed = runs.join(KILLED_DIR).join(self.scale.as_str());
-        let (dir, other) = if self.killed.is_empty() {
-            (banked, killed)
+        let at = |root: PathBuf| root.join(self.scale.as_str());
+        let series = at(runs.to_path_buf());
+        let killed = at(runs.join(KILLED_DIR));
+        let some = if runs.ends_with(PASSES_DIR) {
+            series.clone()
         } else {
-            (killed, banked)
+            at(runs.join(PASSES_DIR))
+        };
+        let dir = if !self.killed.is_empty() {
+            killed.clone()
+        } else if self.resumptions.iter().any(|r| r.passes_kept) {
+            some.clone()
+        } else {
+            series.clone()
         };
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(self.file_name());
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         std::fs::write(&path, text + "\n")?;
-        match std::fs::remove_file(other.join(self.file_name())) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        for other in [series, killed, some] {
+            if other == dir {
+                continue;
+            }
+            match std::fs::remove_file(other.join(self.file_name())) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(path)
     }

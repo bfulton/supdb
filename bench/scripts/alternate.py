@@ -93,7 +93,8 @@ the one cell withheld: the same cell with no comparator moved, or a
 later phase, or an arm further down the order, is judged as any other.
 A sitting that recorded no order withholds nothing, and says so.
 
-Every cell is printed, worst median first. A cell only the head's rows
+Every cell is printed, worst median first; the bytes a phase wrote and kept
+are printed after them, head's over base's, and judged by nothing. A cell only the head's rows
 hold is printed as new and judged by nothing; one the base's rows hold
 and the head's hold in no round is a check that did not run, unless
 --removed names its quantity with a reason. The exit is 1 where an engine
@@ -449,6 +450,9 @@ class Sitting:
         size = ab_size(rec["args"]) if rec["kind"] == "ab" else None
         nums = sorted({int(f.split("-")[0]) for f in os.listdir(out) if re.match(r"^\d+-(base|head)\.(out|ok)$", f)})
         self.ratios = {}
+        # The bytes a phase wrote and kept, head's over base's, a round at a
+        # time: printed, and judged by nothing.
+        self.bytes = {}
         # Every cell a build's rounds held a value of, and the rounds of
         # each cell a build's row refused its cold reads in.
         self.seen = {"base": set(), "head": set()}
@@ -501,6 +505,8 @@ class Sitting:
                 self.seen[name] |= {k for k, v in cells.items() if measured(k[1], v)}
             for k in sorted(b.keys() & h.keys()):
                 up = higher_is_better(k[1])
+                if k[1].endswith("_per_byte") and valid(b[k]) and valid(h[k]):
+                    self.bytes.setdefault(k, []).append(h[k] / b[k])
                 if up is None or not valid(b[k]) or not valid(h[k]):
                     named = [n for n in ("base", "head") if (k[0], k[2]) in cold[n]]
                     if up is not None and k[1].startswith(COLD_WORKLOAD + " ") and named:
@@ -738,6 +744,7 @@ def held_cells(dirs, removed=None, itself=None):
         "removed": sorted(k for k in base - head),
         "excused": excused,
         "sources": {k: frozenset(v) for k, v in sources.items()},
+        "bytes": {k: [r for s in sittings for r in s.bytes.get(k, [])] for k in sorted(set().union(*(s.bytes for s in sittings)))},
     }
     return held, notes
 
@@ -853,6 +860,10 @@ def read(dirs, removed_path=None, itself=False, suites="differ", control=False):
             by = leaned[k]
             mark = f", no further than {by[1]}'s {by[2]} at {by[0]:.3f}x in its pass"
         print(f"{k[0]:<22} {k[1]:<40} {k[2]:>8} {med:7.3f}x {ivs:>17} {hw:>7} {n:>4}  {verd}{mark}")
+    if notes["bytes"]:
+        print(f"\n{len(notes['bytes'])} cells of bytes, head's over base's: judged by nothing")
+        for k, rs in notes["bytes"].items():
+            print(f"  {k[0]:<22} {k[1]:<40} {k[2]:>8} {median(rs):7.3f}x")
     for word, ks in (("new, with no base to pair it with", notes["new"]), ("removed, declared", notes["removed"])):
         if ks:
             print(f"\n{len(ks)} cells {word}: judged by nothing")
@@ -1087,6 +1098,19 @@ def self_test():
     assert quiet(read, sittings(0.85, 0.01)) == EXIT_WORSE
     assert quiet(read, sittings(1.0, 0.01)) == 0
     assert quiet(read, sittings(0.95, 0.05)) == EXIT_WORSE
+    # Bytes that doubled are said, and are no cell of the family.
+    doubled = sittings(1.0, 0.01)
+    for d in doubled:
+        for f in os.listdir(d):
+            if f.endswith(".out"):
+                n = 2 if "head" in f else 1
+                text = open(os.path.join(d, f)).read()
+                row = f"load device_bytes_per_byte    {n:.4f}   1.0000   1.0x 0/1 1.000\n"
+                open(os.path.join(d, f), "w").write(text.replace("read p99_us", row + "read p99_us"))
+    said = said_by(read, doubled)
+    assert re.search(r"supdb +load device_bytes_per_byte +10000 +2\.000x\n", said), said
+    assert "cells of bytes" in said and "2 engine cells: 0 worse" in said, said
+    assert "cells of bytes" not in said_by(read, sittings(1.0, 0.01))
     # With every engine cell unresolved the read saw a tenth nowhere: not
     # judged to a tenth, and no pass. With one cell held, it passes, and
     # says the widths of the rest.
