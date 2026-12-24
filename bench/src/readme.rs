@@ -3520,8 +3520,8 @@ impl Band {
 /// The rows a README names, by the comment that names each, with each one's
 /// path from the suite's directory. A row that counts nothing against RocksDB
 /// in a guarantee where it holds another comparator, or that holds less than
-/// its run was asked for, is refused by name, whatever the others hold. `dir` is the README's, from which its
-/// paths are read.
+/// its run was asked for, is refused by name, whatever the others hold. `dir`
+/// is the README's, from which its paths are read.
 fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
     let mut out = Named::new();
     for key in ["rows", "ids", "numbered", "first-version", "band"] {
