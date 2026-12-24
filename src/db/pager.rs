@@ -4541,6 +4541,7 @@ mod tests {
     }
 
     /// Whether the kernel has `vm_flag` on the mapping that holds `at`.
+    #[cfg(not(supdb_emulated))]
     fn has_flag(at: *const u8, vm_flag: &str) -> bool {
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut inside = false;
@@ -6269,6 +6270,7 @@ mod tests {
     }
 
     /// The flags `smaps` gives the mapping that holds `at`.
+    #[cfg(not(supdb_emulated))]
     fn flags_at(at: usize) -> Vec<String> {
         let text = std::fs::read_to_string("/proc/self/smaps").unwrap();
         let mut inside = false;

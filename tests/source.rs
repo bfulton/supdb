@@ -7214,7 +7214,16 @@ fn asked_under_cover(text: &str) -> Vec<usize> {
 /// attribute, the assertion's or its function's, holds `kept`.
 fn asked_but_under(text: &str, kept: &str) -> Vec<usize> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let both = |attr: String| attr.contains(kept);
+    (0..lines.len())
+        .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
+        .filter(|&i| !stands_under(&lines, i, kept))
+        .map(|i| i + 1)
+        .collect()
+}
+
+/// Whether an attribute of the statement at `i` of `lines`, each trimmed, or
+/// of the function it stands in holds `kept`.
+fn stands_under(lines: &[&str], i: usize, kept: &str) -> bool {
     // The attributes of the item or the statement that ends at line `to`:
     // up to the end of what stands before it, less the comments.
     let above = |to: usize| {
@@ -7224,14 +7233,9 @@ fn asked_but_under(text: &str, kept: &str) -> Vec<usize> {
         let own = lines[from..to].iter().filter(|l| !l.starts_with("//"));
         own.copied().collect::<String>()
     };
-    (0..lines.len())
-        .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
-        .filter(|&i| {
-            let item = lines[..i].iter().rposition(|l| l.starts_with("fn "));
-            !both(above(i)) && !item.is_some_and(|f| both(above(f)))
-        })
-        .map(|i| i + 1)
-        .collect()
+    let is_fn = |l: &&str| l.starts_with("fn ") || l.starts_with("pub") && l.contains(" fn ");
+    let item = lines[..i].iter().rposition(is_fn);
+    above(i).contains(kept) || item.is_some_and(|f| above(f).contains(kept))
 }
 
 #[test]
@@ -8732,18 +8736,19 @@ fn a_seals_token_spelled_another_way_fails() {
 }
 
 // The cross-arm group (scripts/check.sh) runs the library's unit tests under
-// qemu-user 8.2, which fakes /proc/self/maps from its own record of the
-// guest's mappings and dies reading it ("QEMU internal SIGSEGV") while
-// another thread maps or unmaps: one read in a run beside the tests that map
-// killed it at a rate. A panic's backtrace is symbolized by reading that
-// file, and the group runs with RUST_BACKTRACE=0 for it; what the variable
+// qemu-user 8.2, which fakes /proc/self/maps and /proc/self/smaps from its own
+// record of the guest's mappings and dies reading it ("QEMU internal SIGSEGV")
+// while another thread maps or unmaps: one read in a run beside the tests that
+// map killed it at a rate. A panic's backtrace is symbolized by reading the
+// first, and the group runs with RUST_BACKTRACE=0 for it; what the variable
 // cannot reach is the library's own code, a unit test's included, reading
-// the file, making a backtrace of its own (`std::backtrace`) or setting the
+// either file, making a backtrace of its own (`std::backtrace`) or setting the
 // variable back, and that is held here, so the crash comes back as a red
 // that names the line and not as a run that dies one time in three.
 
 /// Each line of the library's code, unit tests included, that reads
-/// `/proc/self/maps`, names `std::backtrace`'s `Backtrace` (a capture is
+/// `/proc/self/maps`, or `/proc/self/smaps` in a function that qemu-user's
+/// build has (`supdb_emulated`), names `std::backtrace`'s `Backtrace` (a capture is
 /// made by naming it, an alias's `use` included) or writes `RUST_BACKTRACE`
 /// (`RUST_LIB_BACKTRACE` with it): `file:line: what`. Comments are not
 /// code; a path put together by `concat!` is refused by the door outside
@@ -8751,9 +8756,15 @@ fn a_seals_token_spelled_another_way_fails() {
 fn maps_readers(src: &BTreeMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
     for (f, text) in src {
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
         for (i, l) in lex::regions(text).iter().enumerate() {
             if l.code.contains("/proc/self/maps") {
                 out.push(format!("{f}:{}: reads /proc/self/maps", i + 1));
+            }
+            if l.code.contains("/proc/self/smaps")
+                && !stands_under(&lines, i, "not(supdb_emulated)")
+            {
+                out.push(format!("{f}:{}: reads /proc/self/smaps", i + 1));
             }
             if l.code.contains("RUST_BACKTRACE") || l.code.contains("RUST_LIB_BACKTRACE") {
                 out.push(format!("{f}:{}: names RUST_BACKTRACE", i + 1));
@@ -8772,8 +8783,9 @@ fn the_library_reads_no_maps_and_makes_no_backtrace() {
     let hits = maps_readers(&sources(&root()));
     assert!(
         hits.is_empty(),
-        "under qemu-user a read of /proc/self/maps beside a thread that maps kills the \
-         cross-arm run (scripts/check.sh), and a backtrace is symbolized by reading it:\n{}",
+        "under qemu-user a read of /proc/self/maps or smaps beside a thread that maps kills \
+         the cross-arm run (scripts/check.sh), and a backtrace is symbolized by reading the \
+         first:\n{}",
         hits.join("\n")
     );
 }
@@ -8781,11 +8793,13 @@ fn the_library_reads_no_maps_and_makes_no_backtrace() {
 #[test]
 fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
     let file = "src/crypt.rs";
+    let with = |attr: &str, line: &str| {
+        maps_readers(&edited(file, |t| {
+            format!("{t}\n#[cfg(test)]\nmod maps_probe {{\n    {attr}\n    #[test]\n    pub(crate) fn p() {{\n        {line}\n    }}\n}}\n")
+        }))
+    };
     let red = |line: &str, want: &str| {
-        let src = edited(file, |t| {
-            format!("{t}\n#[cfg(test)]\nmod maps_probe {{\n    #[test]\n    fn p() {{\n        {line}\n    }}\n}}\n")
-        });
-        let hits = maps_readers(&src);
+        let hits = with("", line);
         assert!(
             hits.iter()
                 .any(|h| h.starts_with(&format!("{file}:")) && h.ends_with(want)),
@@ -8796,6 +8810,11 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
         "let _ = std::fs::read_to_string(\"/proc/self/maps\");",
         "reads /proc/self/maps",
     );
+    let smaps = "let _ = std::fs::read_to_string(\"/proc/self/smaps\");";
+    red(smaps, "reads /proc/self/smaps");
+    let native = "#[cfg(all(target_os = \"linux\", not(supdb_emulated)))]";
+    assert_eq!(with(native, smaps), Vec::<String>::new());
+    assert_eq!(with(&format!("// {native}"), smaps).len(), 1);
     red(
         "let _ = std::backtrace::Backtrace::force_capture().to_string();",
         "names std::backtrace",

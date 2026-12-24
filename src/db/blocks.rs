@@ -2128,9 +2128,16 @@ unsafe fn unmap(p: *mut u8, len: usize) {
     unsafe { std::alloc::dealloc(p, layout) };
 }
 
+/// `vm_flags` where it must not be asked: qemu-user dies of the file's read
+/// while another thread maps, naming no test.
+#[cfg(all(test, target_os = "linux", supdb_emulated))]
+pub(crate) fn vm_flags(_: *const u8) -> String {
+    panic!("a mapping's flags read under qemu-user");
+}
+
 /// The flags the kernel keeps for the mapping that holds `p`, from
 /// `/proc/self/smaps`: `hg` where it was advised onto huge pages.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(supdb_emulated)))]
 pub(crate) fn vm_flags(p: *const u8) -> String {
     let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
     let mut inside = false;
