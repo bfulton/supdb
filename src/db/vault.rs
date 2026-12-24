@@ -6930,15 +6930,40 @@ pub(crate) const GUARD_SUFFIX: &str = ".guard";
 /// the inode under another name, and an open that finds a guard whose
 /// file is not there gives the file its name back from it. Nothing is made
 /// where links are refused for good.
+///
+/// The name is on the list, and the count up, before the link is made, and
+/// the list is held until it is: another thread's removal or rename of the
+/// file finds the name and waits for the link, or has gone by, and its look
+/// after its own change finds it (`unguard`'s callers). Listed after the
+/// link, a file retired between the two kept a guard, which the next open
+/// gave its name back from.
 pub(crate) fn guard(path: &Path) -> Result<Linked> {
     let g = guard_path(path);
-    match hard_link(path, &g) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Ok(Linked::Made) => {}
-        r => return r,
+    let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    let listed = list_guard(&mut gs, path);
+    let r = match hard_link(path, &g) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(Linked::Made),
+        r => r,
+    };
+    #[cfg(all(test, target_os = "linux"))]
+    tests::guard_linked(path);
+    if listed && !matches!(r, Ok(Linked::Made)) {
+        gs.pop();
+        GUARDED.store(gs.len(), Ordering::SeqCst);
     }
-    adopt_guard(path);
-    Ok(Linked::Made)
+    r
+}
+
+/// `path` put on the list of the names guarded, last: whether it was not
+/// there.
+fn list_guard(gs: &mut Vec<PathBuf>, path: &Path) -> bool {
+    let path = own(path);
+    let new = !gs.iter().any(|p| *p == *path);
+    if new {
+        gs.push(path.to_path_buf());
+        GUARDED.store(gs.len(), Ordering::SeqCst);
+    }
+    new
 }
 
 /// The entry of the file at `path` made anew, where links are refused and
@@ -6959,13 +6984,7 @@ pub(crate) fn renew_entry(path: &Path) -> Result<()> {
 
 /// A guard an open found beside its file, kept as `guard` keeps one.
 pub(crate) fn adopt_guard(path: &Path) {
-    let fitted = own(path);
-    let path: &Path = &fitted;
-    let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
-    if !gs.iter().any(|p| p == path) {
-        gs.push(path.to_path_buf());
-        GUARDED.store(gs.len(), Ordering::Relaxed);
-    }
+    list_guard(&mut GUARDS.lock().unwrap_or_else(|e| e.into_inner()), path);
 }
 
 /// The guards of the files in `dir` forgotten, unlinked nowhere: a store's
@@ -6973,7 +6992,7 @@ pub(crate) fn adopt_guard(path: &Path) {
 pub(crate) fn forget_guards(dir: &Path) {
     let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     gs.retain(|p| p.parent() != Some(dir));
-    GUARDED.store(gs.len(), Ordering::Relaxed);
+    GUARDED.store(gs.len(), Ordering::SeqCst);
 }
 
 /// Whether `path` stands guarded, for a test.
@@ -6997,6 +7016,8 @@ pub(crate) fn guarded(path: &Path) -> bool {
 fn unguard(path: &Path) -> Result<()> {
     let fitted = own(path);
     let path: &Path = &fitted;
+    #[cfg(all(test, target_os = "linux"))]
+    tests::UNGUARDED.lock().unwrap().push(path.to_path_buf());
     let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(i) = gs.iter().position(|p| p == path) else {
         return Ok(());
@@ -7012,17 +7033,28 @@ fn unguard(path: &Path) -> Result<()> {
         _ => {}
     }
     gs.swap_remove(i);
-    GUARDED.store(gs.len(), Ordering::Relaxed);
+    GUARDED.store(gs.len(), Ordering::SeqCst);
     Ok(())
 }
 
-/// `std::fs::rename`.
+/// `std::fs::rename`. The file's guard goes before its old name does, and
+/// is looked for again once that has gone, as at a removal.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     door("renames a file");
     let (from, to) = (from.as_ref(), to.as_ref());
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(from)?;
     }
+    #[cfg(all(test, target_os = "linux"))]
+    tests::between_unlinks(from);
+    rename_only(from, to)?;
+    if GUARDED.load(Ordering::SeqCst) != 0 {
+        unguard(from)?;
+    }
+    Ok(())
+}
+
+fn rename_only(from: &Path, to: &Path) -> Result<()> {
     match (behind(from), behind(to)) {
         // A file the table holds keeps its home under its new name, whole.
         (Behind::One(o, a), Behind::Fitted(_)) if o.holds(&a) && from.parent() == to.parent() => {
@@ -7031,8 +7063,8 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
                 .map(|_| ())
                 .ok_or_else(|| Error::other("a rename of a file the table lost"))
         }
-        (Behind::Fitted(f), _) => rename(f, to),
-        (_, Behind::Fitted(t)) => rename(from, t),
+        (Behind::Fitted(f), _) => rename_only(&f, to),
+        (_, Behind::Fitted(t)) => rename_only(from, &t),
         (Behind::Plain, Behind::Plain) => std::fs::rename(from, to),
         #[cfg(feature = "cipher")]
         (Behind::Vault(v, a), Behind::Vault(w, b))
@@ -7214,7 +7246,11 @@ fn link(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-/// `std::fs::remove_file`.
+/// `std::fs::remove_file`. The file's guard goes first, and is looked for
+/// again once the file has gone: one made in between was made of a file
+/// that stood, and names it still. The kernel orders the link before the
+/// unlink, and the count goes up before the link (`guard`), so the second
+/// look sees it.
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     door("removes a file");
     let path = path.as_ref();
@@ -7222,13 +7258,21 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
         unguard(path)?;
     }
     #[cfg(all(test, target_os = "linux"))]
-    if tests::fails_after_unguard(path) {
+    if tests::between_unlinks(path) {
         return Err(Error::other(
             "a test's failure between the guard's unlink and the file's",
         ));
     }
+    remove_only(path)?;
+    if GUARDED.load(Ordering::SeqCst) != 0 {
+        unguard(path)?;
+    }
+    Ok(())
+}
+
+fn remove_only(path: &Path) -> Result<()> {
     match behind(path) {
-        Behind::Fitted(p) => remove_file(p),
+        Behind::Fitted(p) => remove_only(&p),
         Behind::Plain => std::fs::remove_file(path),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => std::fs::remove_file(v.real().join(name)),
@@ -8251,6 +8295,9 @@ pub(crate) mod tests {
     /// the one that fails.
     static FAIL_AFTER_UNGUARD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
+    /// The files whose guard was looked for past the count (`unguard`).
+    pub(crate) static UNGUARDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
     /// A test's: the directories of the stores whose next segment envelope
     /// waits, just before it is written, until the test lets it go, each
     /// with whether one has got there. By directory, for the tests that
@@ -8369,13 +8416,112 @@ pub(crate) mod tests {
         through.join().unwrap();
     }
 
-    pub(crate) fn fails_after_unguard(path: &Path) -> bool {
+    /// What a test does at a removal between the guard's unlink and the
+    /// file's, or once a guard's link is made.
+    type GuardHook = Box<dyn FnOnce() + Send>;
+    static AT_LINK: Mutex<Option<(PathBuf, GuardHook)>> = Mutex::new(None);
+    static BETWEEN_UNLINKS: Mutex<Option<(PathBuf, GuardHook)>> = Mutex::new(None);
+
+    fn take_hook(at: &Mutex<Option<(PathBuf, GuardHook)>>, path: &Path) -> Option<GuardHook> {
+        let mut h = at.lock().unwrap_or_else(|e| e.into_inner());
+        match &*h {
+            Some((p, _)) if p == path => h.take().map(|(_, f)| f),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn guard_linked(path: &Path) {
+        if let Some(f) = take_hook(&AT_LINK, path) {
+            f();
+        }
+    }
+
+    /// Whether the removal of `path` is to stop here.
+    pub(crate) fn between_unlinks(path: &Path) -> bool {
+        if let Some(f) = take_hook(&BETWEEN_UNLINKS, path) {
+            f();
+        }
         let mut f = FAIL_AFTER_UNGUARD.lock().unwrap_or_else(|e| e.into_inner());
         if f.as_deref() == Some(path) {
             *f = None;
             return true;
         }
         false
+    }
+
+    /// A file removed, or renamed, by one thread as another guards it is
+    /// left no guard, wherever the two cross: the removal whole between the
+    /// guard's link and its end, and the guard whole between the removal's
+    /// look for one and its unlink. A guard left behind gave the file its
+    /// name back at the next open.
+    #[test]
+    fn a_file_removed_as_it_is_guarded_leaves_no_guard() {
+        let d = std::env::temp_dir().join(format!("supdb-vault-guard-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for renamed in [false, true] {
+            let f = d.join(format!("direct-0000000{}.tmp", 8 + usize::from(renamed)));
+            let to = d.join(format!("renamed-{renamed}"));
+            let go = {
+                let (f, to) = (f.clone(), to.clone());
+                move || match renamed {
+                    true => rename(&f, &to),
+                    false => remove_file(&f),
+                }
+            };
+            // The removal beside the guard, from its link on.
+            std::fs::write(&f, b"run").unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let beside = go.clone();
+            let at = f.clone();
+            *AT_LINK.lock().unwrap() = Some((
+                f.clone(),
+                Box::new(move || {
+                    assert!(GUARDS.try_lock().is_err(), "the list is held at the link");
+                    let h = std::thread::spawn(beside);
+                    crate::bytes::wait_for("the removal through, or at the guards", || {
+                        h.is_finished() || UNGUARDED.lock().unwrap().contains(&at)
+                    });
+                    tx.send(h).unwrap();
+                }),
+            ));
+            assert!(matches!(guard(&f), Ok(Linked::Made)), "renamed {renamed}");
+            rx.recv().unwrap().join().unwrap().unwrap();
+            assert!(!f.exists(), "premise: the file has gone");
+            assert!(
+                !guard_path(&f).exists() && !guarded(&f),
+                "renamed {renamed}: a guard whose file went at its link"
+            );
+            // The guard whole inside the removal.
+            std::fs::write(&f, b"run").unwrap();
+            let g = f.clone();
+            *BETWEEN_UNLINKS.lock().unwrap() = Some((
+                f.clone(),
+                Box::new(move || assert!(matches!(guard(&g), Ok(Linked::Made)))),
+            ));
+            go().unwrap();
+            assert!(
+                BETWEEN_UNLINKS.lock().unwrap().is_none() && !f.exists(),
+                "premise: guarded between, and gone"
+            );
+            assert!(
+                !guard_path(&f).exists() && !guarded(&f),
+                "renamed {renamed}: a guard made past the removal's look"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A guard whose link fails is on no list.
+    #[test]
+    fn a_guard_that_is_not_made_is_not_kept() {
+        let d = std::env::temp_dir().join(format!("supdb-vault-no-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("direct-00000005.tmp");
+        assert_eq!(guard(&f).err().unwrap().kind(), ErrorKind::NotFound);
+        assert!(!guarded(&f));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A guarded file's removal unlinks the guard first: stopped between
