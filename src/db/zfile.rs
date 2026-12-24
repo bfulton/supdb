@@ -5157,17 +5157,11 @@ impl ZFile {
             return Locate::Fallback;
         };
         let j = view.group_of_index(rank - first);
-        let Some((opened, gfirst, count, decoded)) =
+        let Some((opened, gfirst, _, decoded)) =
             self.open_group(memo, &entry, j, buf, Some(&view), false, true)
         else {
             return Locate::Fallback;
         };
-        // The group the directory names for the rank holds it, unless the page
-        // changed after its first check.
-        if rank.wrapping_sub(first + gfirst) >= count {
-            self.fail(p);
-            return Locate::Fallback;
-        }
         let mut off = 0usize;
         for _ in first + gfirst..rank {
             let Some((_, next)) = record_key_next(opened.bytes(), off) else {
@@ -5692,13 +5686,6 @@ impl ZFile {
                     out.end = ScanEnd::Fallback;
                     return Ok(());
                 };
-                // The group holds the rank, unless the page changed after its
-                // first check.
-                if rank.wrapping_sub(first + gfirst) >= count {
-                    self.fail(p);
-                    out.end = ScanEnd::Fallback;
-                    return Ok(());
-                }
                 if matches!(opened, Opened::Coded(_)) {
                     // A raw-tail coded group read where it lies: the
                     // records from the one the rank names, each handed
@@ -16775,7 +16762,8 @@ mod tests {
 
     #[test]
     fn a_stored_group_off_its_word_is_its_pages_damage() {
-        // The group's offset in the page changed by one: no source lends it,
+        // The offset of a group past the first, whose own is held to the keys
+        // before it, changed by one: no source lends it,
         // and it stayed in service, asked again at every read.
         let mut rng = Rng(0x1e4d);
         let mut recs: Vec<Rec> = (0..600)
@@ -16786,7 +16774,7 @@ mod tests {
         let mut c = Changed::new(fx);
         let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
         let view = page_view(page).unwrap();
-        let j = (0..view.groups())
+        let j = (1..view.groups())
             .find(|&j| view.group(j).unwrap().stored)
             .expect("noise is stored");
         let (at, first, _) = c.group(j);
@@ -16914,10 +16902,129 @@ mod tests {
         }
     }
 
+    /// A key and its values.
+    type Kv = (Vec<u8>, Vec<Vec<u8>>);
+
+    /// `n` records of the segment from `rank`.
+    fn segments(raw: &Blob<MmapBytes>, rank: usize, n: usize) -> Vec<Kv> {
+        (rank..rank + n)
+            .map_while(|rank| {
+                let (key, mut vals) = (raw.key_at(rank)?.to_vec(), Vec::new());
+                raw.values_at(rank, |v: &[u8]| vals.push(v.to_vec()))
+                    .unwrap();
+                Some((key, vals))
+            })
+            .collect()
+    }
+
+    /// Read `read` of nine at the record `rank`, the segment's where the form
+    /// answers that it cannot, as the reader above it has it: whether it gave
+    /// what the segment gives, `model` from the page's first record, or the damage of a page out of service.
+    fn holds(c: &Changed, model: &[Kv], memo: &ZMemo, rank: usize, read: usize) -> Result<bool> {
+        let (zfile, raw) = (&c.zfile, &c.fx.blob);
+        let key = &c.fx.recs[rank].0[..];
+        let one = &model[rank - c.first];
+        // A record's values handed over one by one, and the records of a walk,
+        // a key with no value counted by the walk alone.
+        let mut vals: Vec<Vec<u8>> = Vec::new();
+        let mut kvs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let flat = |got: &[(Vec<u8>, Vec<u8>)], from: usize, n: usize| {
+            (model[from - c.first..][..n].iter())
+                .flat_map(|(k, vals)| vals.iter().map(move |v| (k, v)))
+                .eq(got.iter().map(|(k, v)| (k, v)))
+        };
+        let long = c.count + 2;
+        Ok(match read {
+            0 | 1 => {
+                let r = if read == 0 {
+                    zfile.read_all(memo, raw, key, &mut |v: &[u8]| vals.push(v.to_vec()))?
+                } else {
+                    zfile.values_at(memo, raw, rank, &mut |v: &[u8]| vals.push(v.to_vec()))?
+                };
+                match r {
+                    ZRead::Served { n, .. } => {
+                        assert_eq!(n as usize, vals.len(), "the count of a read");
+                        vals == one.1
+                    }
+                    _ => {
+                        assert!(vals.is_empty(), "a value before a fallback");
+                        true
+                    }
+                }
+            }
+            2 => {
+                let mut kv = |k: &[u8], v: &[u8]| kvs.push((k.to_vec(), v.to_vec()));
+                let out = zfile.scan_at(memo, raw, rank, long, &mut kv)?;
+                assert!(out.seen == long || out.end != ScanEnd::Served);
+                flat(&kvs, rank, out.seen)
+            }
+            3 => {
+                let mut at = Vec::new();
+                let keyed = match zfile.key_at_into(memo, rank, &mut at) {
+                    ZRead::Served { .. } => at == key,
+                    _ => true,
+                };
+                let count = match zfile.count(memo, key) {
+                    ZRead::Served { n, .. } => n as usize == one.1.len(),
+                    _ => true,
+                };
+                let sought = match zfile.seek(memo, key) {
+                    ZSeek::Served { rank: r, at, .. } => (r, at) == (rank, KeyOrder::Equal),
+                    _ => true,
+                };
+                keyed && count && sought
+            }
+            4 => {
+                let mut cur = ZCursor::at(memo, zfile, raw, rank);
+                let mut same = true;
+                for want in &model[rank - c.first..][..6] {
+                    same &= cur.key() == Some(&want.0[..]);
+                    vals.clear();
+                    let n = cur.values(&mut |v: &[u8]| vals.push(v.to_vec()))?;
+                    assert_eq!(n as usize, vals.len(), "the count of a cursor");
+                    same &= vals == want.1;
+                    cur.advance();
+                }
+                same
+            }
+            5..=7 => {
+                let mut kv = |k: &[u8], v: &[u8]| kvs.push((k.to_vec(), v.to_vec()));
+                let (from, n, until) = match read {
+                    5 => (c.first, rank - c.first, Some(key)),
+                    6 => (rank, 4, None),
+                    _ => (rank, 2, None),
+                };
+                let limit = if read == 5 { long } else { n };
+                let mut cur = if read == 7 {
+                    match ZCursor::seek(memo, zfile, raw, key) {
+                        Ok(cur) => cur,
+                        Err(_) => return Ok(true),
+                    }
+                } else {
+                    ZCursor::at(memo, zfile, raw, from)
+                };
+                cur.walk_until(until, limit, &mut kv)?;
+                flat(&kvs, from, n) && cur.rank() == from + n
+            }
+            _ => {
+                let mut cur = ZCursor::unplaced(memo, zfile, raw);
+                let order = cur.skip_to(key);
+                order.is_none()
+                    || (order, cur.rank(), cur.key()) == (Some(KeyOrder::Equal), rank, Some(key))
+            }
+        })
+    }
+
     /// A page changed after its check may give a changed byte: never a panic,
-    /// and no error but the damage, whichever byte it is and whatever is asked. One
+    /// and no error but the damage, whichever byte it is and whatever is asked.
+    /// Of the header and the directory never a wrong answer either, but where
+    /// the first rank of a group of whole images changed: that group's records
+    /// may take ranks beside their own, short of its end, and a read by key has
+    /// its key's values still. A byte of a record's may be read as it is. One
     /// page of each shape, its header, its directory and the bytes after them,
-    /// and bytes from the rest of it, each changed four ways under every read.
+    /// and bytes from the rest of it, each changed four ways under every read,
+    /// by the plain paths and by those a store sets. A stride file is not here:
+    /// it has no directory, no count and no length to change.
     #[test]
     fn no_byte_of_a_page_that_changed_after_its_check_is_a_panic() {
         let mut rng = Rng(5);
@@ -16934,73 +17041,68 @@ mod tests {
         ] {
             let mut c = Changed::new(Fixture::with_shape(name, recs, 1 << 20, coding, raw));
             let (first, count) = (c.first, c.count);
-            let mut damaged = 0;
-            let bytes = (0..320).chain((320..ZPAGE).step_by(19));
-            for at in bytes {
-                for flip in [0x01u8, 0x04, 0x40, 0xff] {
-                    c.set(at, c.good(at) ^ flip);
-                    for read in 0..9 {
-                        for rank in [first, first + count / 3, first + count - 1] {
-                            let what = format!("{name}: byte {at} ^ {flip:#x}, read {read}");
-                            let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
-                            let key = &c.fx.recs[rank].0;
-                            let mut v = |_: &[u8]| ();
-                            let mut kv = |_: &[u8], _: &[u8]| ();
-                            let r = match read {
-                                0 => zfile.read_all(memo, raw, key, &mut v).map(|_| ()),
-                                1 => zfile.values_at(memo, raw, rank, &mut v).map(|_| ()),
-                                2 => zfile
-                                    .scan_at(memo, raw, rank, count + 2, &mut kv)
-                                    .map(|_| ()),
-                                3 => {
-                                    let _ = (zfile.count(memo, key), zfile.seek(memo, key));
-                                    let _ = zfile.owner_span(key);
-                                    let _ = zfile.key_at_into(memo, rank, &mut Vec::new());
-                                    Ok(())
+            let model = segments(&c.fx.blob, first, 2 * count + 6);
+            let groups = page_view(&c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE])
+                .unwrap()
+                .groups();
+            let head = crate::db::zpages::ZHDR + groups * crate::db::zpages::ZDIR_ENTRY;
+            for store in [false, true] {
+                let set = |z: &mut ZFile| {
+                    z.own_decoder = store;
+                    z.flat_decoder = store;
+                    z.flat_slack = store;
+                    z.cursor_view = store;
+                    z.group_ahead = store;
+                };
+                let plain = ZMemo::new();
+                let handle = crate::db::Options::default().handle_memo(&Default::default());
+                let memo = if store { &handle } else { &plain };
+                c.fresh();
+                set(&mut c.zfile);
+                let mut damaged = 0;
+                let bytes = (0..320).chain((320..ZPAGE).step_by(37));
+                for at in bytes {
+                    for flip in [0x01u8, 0x04, 0x40, 0xff] {
+                        c.set(at, c.good(at) ^ flip);
+                        for read in 0..9 {
+                            for rank in [first, first + count / 3, first + count - 1] {
+                                let what = format!(
+                                    "{name} {store}: byte {at} ^ {flip:#x}, read {read}, {}",
+                                    rank - first
+                                );
+                                match holds(&c, &model, memo, rank, read) {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        let moved = coding == ZCODING_BLOCK
+                                            && at >= crate::db::zpages::ZHDR
+                                            && (at - crate::db::zpages::ZHDR) % 8 < 2
+                                            && read != 0;
+                                        assert!(at >= head || moved, "{what}");
+                                    }
+                                    // An error is the damage of a page out of service.
+                                    Err(e) => {
+                                        let e = crate::Error::from(e);
+                                        assert_eq!(
+                                            e.kind(),
+                                            crate::ErrorKind::Damaged,
+                                            "{what}: {e}"
+                                        );
+                                        assert!(c.zfile.damaged(), "{what}: {e}");
+                                    }
                                 }
-                                4 => {
-                                    let mut cur = ZCursor::at(memo, zfile, raw, rank);
-                                    (0..6).try_for_each(|_| {
-                                        let _ = cur.key();
-                                        let r = cur.values(&mut v).map(|_| ());
-                                        cur.advance();
-                                        r
-                                    })
+                                if c.zfile.damaged() {
+                                    damaged += 1;
+                                    c.fresh();
+                                    set(&mut c.zfile);
+                                    c.set(at, c.good(at) ^ flip);
                                 }
-                                5 => ZCursor::at(memo, zfile, raw, first)
-                                    .walk_until(Some(key), count + 2, &mut kv)
-                                    .map(|_| ()),
-                                6 => ZCursor::at(memo, zfile, raw, rank)
-                                    .walk_until(None, 4, &mut kv)
-                                    .map(|_| ()),
-                                7 => match ZCursor::seek(memo, zfile, raw, key) {
-                                    Ok(mut cur) => cur.walk_until(None, 2, &mut kv).map(|_| ()),
-                                    Err(_) => Ok(()),
-                                },
-                                _ => {
-                                    let mut cur = ZCursor::unplaced(memo, zfile, raw);
-                                    let _ = cur.skip_to(key);
-                                    let _ = cur.key();
-                                    Ok(())
-                                }
-                            };
-                            // An error is the damage of a page out of service.
-                            if let Err(e) = r {
-                                let e = crate::Error::from(e);
-                                assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{what}: {e}");
-                                assert!(c.zfile.damaged(), "{what}: {e}");
                             }
                         }
-                        if c.zfile.damaged() {
-                            damaged += 1;
-                            c.fresh();
-                            c.set(at, c.good(at) ^ flip);
-                        }
                     }
+                    c.set(at, c.good(at));
                 }
-                c.set(at, c.good(at));
+                assert!(damaged > 1000, "{name}: {damaged} changes met as damage");
             }
-            assert!(damaged > 1000, "{name}: {damaged} changes met as damage");
         }
     }
 
