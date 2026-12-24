@@ -7040,17 +7040,17 @@ fn long_commit(db: &mut Db, n: &mut usize, keys: usize) -> supdb::Result<()> {
     Ok(())
 }
 
-/// The bytes of a block of a run's table, and of its file a run's helper
-/// waits for at a time (`RUN_BACK`).
+/// The megabytes of its file a run's helper waits for at a time
+/// (`RUN_BACK`), a block of the run's table each.
 #[cfg(target_os = "linux")]
-const RUN_BLOCK: u64 = 2 << 20;
+const RUN_WAIT: u64 = 2;
 
 /// The blocks of a run's table that lie whole below `waits` waits: the
 /// first block begins behind the file's head, so the last of them ends past
 /// what was waited for.
 #[cfg(target_os = "linux")]
 fn blocks_below(waits: u64) -> u64 {
-    waits.saturating_sub(1)
+    (waits * RUN_WAIT).saturating_sub(1)
 }
 
 /// A run's blocks are given up behind a writeback its helper waited for,
@@ -7136,7 +7136,7 @@ fn a_runs_blocks_go_behind_a_sync_where_no_wait_for_a_range_is_believed() {
         });
         while db.run_written_and_held().unwrap().0 < 20 << 20 {
             long_commit(&mut db, &mut n, 1000).unwrap();
-            let gone = db.stream_recycled() * RUN_BLOCK;
+            let gone = db.stream_recycled() << 20;
             let (synced, _) = db.run_device_synced().unwrap();
             assert!(gone <= synced, "{tag}: {gone} given up, {synced} synced");
         }
@@ -7160,7 +7160,7 @@ fn a_runs_blocks_go_behind_a_sync_where_no_wait_for_a_range_is_believed() {
 /// a range: on a device no faster than the writer a wait is due at every
 /// turn, and the sync would be left to the run's close. The third wait is
 /// held until the writer is past `sync_ahead`, and the call after it is the
-/// sync. Each wait covers the bytes it was made of (`RUN_BLOCK`) and gives up
+/// sync. Each wait covers the bytes it was made of (`RUN_WAIT`) and gives up
 /// no block past them, whatever has landed.
 #[test]
 #[cfg(target_os = "linux")]

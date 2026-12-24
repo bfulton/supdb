@@ -53,29 +53,6 @@ fn a_streams_fresh_blocks_are_given_their_pages_a_step_at_a_time() {
     }
 }
 
-/// The blocks past a run's first are mapped for the kernel to back each with
-/// one page; the first, which is all that a run of a few records has, is not.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_streams_blocks_past_its_first_are_mapped_on_huge_pages() {
-    let thp = !cfg!(supdb_emulated)
-        && std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists();
-    let a = stream();
-    let block = a.block_len();
-    // SAFETY: the arena is this test's own, written on its thread.
-    let writing = unsafe { Writing::for_test() };
-    a.reserve_contig(writing, 3 * block).unwrap();
-    for (i, p) in a.blocks[..3].iter().enumerate() {
-        let p = p.load(AtomicOrdering::Relaxed);
-        let huge = blocks::vm_flags(p).split_whitespace().any(|f| f == "hg");
-        assert_eq!(huge, thp && i > 0, "block {i}");
-        assert!(
-            i == 0 || p as usize % blocks::HUGE == 0,
-            "block {i} at {p:?}"
-        );
-    }
-}
-
 /// What is made is past everything reserved before, whatever the lengths, so
 /// that a kernel without the call (`blocks::populate_write`), whose pages are
 /// made by a store on each, loses no byte; and it reaches past the tail.

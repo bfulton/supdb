@@ -218,17 +218,17 @@ fn a_refused_stream_block_refuses_a_runs_batch() {
         0,
         &|db, d| {
             for i in 0..10 {
-                db.append(format!("run-{i:05}").as_bytes(), b"v");
+                db.append(format!("run-{i:04}").as_bytes(), b"v");
             }
             db.commit().unwrap();
             assert!(run_open(d), "the premise, a run");
         },
         &|db| {
-            for i in 10..12010 {
-                db.append(format!("run-{i:05}").as_bytes(), &val);
+            for i in 10..6010 {
+                db.append(format!("run-{i:04}").as_bytes(), &val);
             }
         },
-        &[b"run-00010", b"run-12009"],
+        &[b"run-0010", b"run-6009"],
     );
 }
 

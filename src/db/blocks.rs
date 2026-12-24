@@ -691,26 +691,14 @@ impl Source {
     /// the allocator will not give is `alloc`'s error, and nothing is
     /// taken or charged.
     pub(crate) fn alloc(&self, len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
-        self.alloc_as(len, zeroed, false)
-    }
-
-    /// `alloc(len, zeroed)`, a block that must be mapped for it mapped on
-    /// huge pages where `large` and it has the bytes of one (`map_huge`).
-    /// The pool takes it back as any other of its length.
-    pub(crate) fn alloc_as(
-        &self,
-        len: usize,
-        zeroed: bool,
-        large: bool,
-    ) -> std::io::Result<*mut u8> {
-        let p = self.alloc_uncharged(len, zeroed, large)?;
+        let p = self.alloc_uncharged(len, zeroed)?;
         if let Some(c) = &self.charge {
             c.add(len);
         }
         Ok(p)
     }
 
-    fn alloc_uncharged(&self, len: usize, zeroed: bool, large: bool) -> std::io::Result<*mut u8> {
+    fn alloc_uncharged(&self, len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
         if self.maps_huge(len) {
             self.ask(BY_HUGE)?;
             let p = alloc_huge(len)?;
@@ -735,10 +723,7 @@ impl Source {
                 }
                 pool.missed(len);
             }
-            let p = match large && len >= HUGE {
-                true => alloc_huge(len)?,
-                false => alloc(len, zeroed, true)?,
-            };
+            let p = alloc(len, zeroed, true)?;
             if zeroed && self.populate {
                 // SAFETY: the `len` bytes just mapped, nobody's yet.
                 unsafe { populate_write(p, len) };
