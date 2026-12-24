@@ -1025,3 +1025,11 @@ scan_at_probe::scans
 +land: supdb::db::Reader::cache_budget 0.0025
 +land,land_many: supdb::db::Reader::cache_over_binds 0.165 adds
 +land: supdb::db::Reader::shed 0.063 adds
+# The form the fill makes a copy of is taken from its slot by a call of its
+# own (`Reader::unlist_to_copy`), which holds a register of the walk over the
+# blocks, and a settle's conversion stands out of line
+# (`Reader::convert_settled`), where the settle's loop is shorter without it.
++land: supdb::db::Reader::complete_forms 0.0547 adds
++land_many: supdb::db::Reader::complete_forms 0.1094 adds
++land: supdb::db::Reader::convert_settled 0.0026
++land_many: supdb::db::Reader::convert_settled 0.0411
