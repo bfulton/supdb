@@ -1900,13 +1900,10 @@ impl Db {
             // (`run_refusals`): it stands past where the history ends, and
             // goes with the runs that stand past it, once every run is
             // asked.
-            let mut note = SegmentWriter::run_start_of(&tmp)?;
+            let note = Db::run_placed(&tmp, &listed, &live, id, run_walks.get(&id))?;
             if note.is_none() && !named {
-                note = Db::run_start_by_name(&listed, id, run_walks.get(&id)).map(|s| (s, false));
-                if note.is_none() {
-                    noteless.push(tmp);
-                    continue;
-                }
+                noteless.push(tmp);
+                continue;
             }
             match note {
                 // A temp file whose id the manifest names is a close that
@@ -2016,35 +2013,15 @@ impl Db {
             // What is left starts past where the history ends: commits a
             // crash kept without the ones before them. Gone before the
             // store takes a write, and durably, since a write could bring
-            // the log to such a run's start. Unless such a run says it
-            // began with everything before it behind a sync
-            // (`RUN_NOTE_CHAINED`): then what is missing before it was
-            // promised, a record lost and not a tail a crash may take, and
-            // the open refuses as it refuses a gap at a chained file of
-            // the log. A run inside the log's frames that holds no commit
-            // claims no number: an open before this one removed it and a
-            // cut lost the removal, and it goes with the rest. Every run
-            // left is asked before any is removed, so a refusal takes
-            // nothing with it.
+            // the log to such a run's start; unless one says a commit
+            // before it was promised (`runs_left`), which the walk ahead
+            // asked before anything was removed or written.
+            let mut left = Vec::with_capacity(runs.len());
             for (&start, (id, tmp, chained)) in &runs {
-                if start < at {
-                    if !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty() {
-                        return Err(crate::Error::from(err(
-                            "a run of ordered ingest starts inside the sequence the log's frames hold",
-                        )));
-                    }
-                    continue;
-                }
-                if *chained {
-                    return Err(crate::Error::from(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "a record is lost: the history ends at sequence {at}, and a run of \
-                             ordered ingest that began at {start} says everything before it was synced"
-                        ),
-                    )));
-                }
+                let holds = !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty();
+                left.push((start, holds, *chained));
             }
+            Db::runs_left(at, left.into_iter())?;
             let cut = !runs.is_empty() || !noteless.is_empty();
             for (_, (_, tmp, _)) in std::mem::take(&mut runs) {
                 vault::remove_file(&tmp)?;

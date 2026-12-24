@@ -4050,6 +4050,319 @@ fn an_open_walks_its_log_ahead_only_where_a_run_or_a_range_stands() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A run of ordered ingest damaged in its last commit, with synced frames
+/// of the log behind it and no page header that names past the slot: the
+/// open refuses, since the frames begin past where the run now ends and
+/// say everything before them was synced, and leaves the directory byte
+/// for byte as it found it. The walk that finds it is made touching
+/// nothing wherever a run stands (`Db::log_named_past_runs`); found by the
+/// replay, the run's whole commits were a piece by then, its file and the
+/// damaged commit's bytes gone, and every open after it refused too.
+#[test]
+fn a_run_damaged_behind_synced_frames_is_refused_and_nothing_touched() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        ..common::options()
+    };
+    // Over nothing, and over a table whose frames the log holds.
+    for logged_first in [false, true] {
+        let d = scratch(&format!("run-damaged-{logged_first}"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.hold_seal_landing(true);
+        if logged_first {
+            logged_batch(&mut db, 0);
+            db.seal().unwrap();
+        }
+        for b in 1_001..1_004 {
+            ordered_batch(&mut db, b);
+        }
+        let runs = begun_runs(&d);
+        assert_eq!(runs.len(), 1, "premise: a run opened");
+        db.put(b"a", b"behind the run");
+        db.commit().unwrap();
+        db.crash();
+        let run = d.join(&runs[0]);
+        let whole = std::fs::read(&run).unwrap();
+        let marks = marks_of(&whole);
+        assert_eq!(marks.len(), 3, "premise: a marker a commit");
+        let mut bad = whole.clone();
+        bad[(marks[1] + marks[2]) / 2] ^= 1;
+        std::fs::write(&run, &bad).unwrap();
+        let found = files_of(&d);
+        for _ in 0..2 {
+            let e = Db::open(&d, opts.clone())
+                .err()
+                .expect("a synced commit of the run is gone")
+                .to_string();
+            assert!(e.contains("a durable record is missing"), "{e}");
+            assert!(files_of(&d) == found, "the refusal changed the directory");
+        }
+        // The bytes put back, every commit reads.
+        std::fs::write(&run, &whole).unwrap();
+        let db = Db::open(&d, opts.clone()).unwrap();
+        assert!((1_001..1_004).all(|b| holds(&db, b)));
+        assert_eq!(values(&db, b"a"), vec![b"behind the run".to_vec()]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The same with a run behind the damage in place of a frame of the log: it
+/// began with everything before it synced and says so, and the open refuses
+/// for it before it takes the damaged run's whole commits. The byte put
+/// back, every commit reads.
+#[test]
+fn a_run_damaged_before_a_chained_run_is_refused_and_nothing_touched() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
+        ..common::options()
+    };
+    let d = scratch("run-damaged-chained");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    for b in 0..3 {
+        ordered_batch(&mut db, b);
+    }
+    db.seal().unwrap();
+    for b in 3..5 {
+        ordered_batch(&mut db, b);
+    }
+    db.crash();
+    let runs = begun_runs(&d);
+    assert_eq!(runs.len(), 2, "premise: two runs stand: {runs:?}");
+    let run = d.join(&runs[0]);
+    let whole = std::fs::read(&run).unwrap();
+    let marks = marks_of(&whole);
+    assert_eq!(marks.len(), 3, "premise: a marker a commit");
+    let mut bad = whole.clone();
+    bad[(marks[1] + marks[2]) / 2] ^= 1;
+    std::fs::write(&run, &bad).unwrap();
+    let found = files_of(&d);
+    for _ in 0..2 {
+        let e = Db::open(&d, opts.clone())
+            .err()
+            .expect("a synced commit of the run is gone")
+            .to_string();
+        assert!(e.contains("a record is lost"), "{e}");
+        assert!(files_of(&d) == found, "the refusal changed the directory");
+    }
+    std::fs::write(&run, &whole).unwrap();
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert!((0..5).all(|b| holds(&db, b)));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A sealed segment no slot names yet may be the one whole copy of commits
+/// whose log is damaged: an open refused for a run behind them, which says
+/// they were synced, leaves the directory byte for byte as it found it, in
+/// the clear and under a cipher, the log damaged in a byte, or in the clear
+/// cut to its first bytes: under a cipher the frames that say it was synced
+/// are in the same file. The log put back, every commit reads.
+#[test]
+fn an_open_refused_for_a_lost_record_removes_no_segment() {
+    let under = |clear: bool| {
+        #[allow(unused_mut)]
+        let mut o = Options {
+            sync: SyncPolicy::Always,
+            partition_bytes: Some(1 << 30),
+            ..common::options()
+        };
+        #[cfg(all(feature = "cipher", target_os = "linux"))]
+        if !clear {
+            use common::Gcm;
+            let key = supdb::StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7);
+            o.encryption = supdb::Encryption::Cipher(key);
+        }
+        let _ = clear;
+        o
+    };
+    let ciphers = cfg!(all(feature = "cipher", target_os = "linux"));
+    for clear in [true, false].into_iter().filter(|&c| c || ciphers) {
+        let opts = under(clear);
+        let d = scratch(&format!("refused-lost-{clear}"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        ordered_batch(&mut db, 1_000);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let before = names(&d, "");
+        logged_batch(&mut db, 100);
+        // The kill between the segment's name and the slot that says it: the
+        // slots as they stand before the seal, and the log file the seal
+        // retires, put back over a life that sealed and went on.
+        let kept: Vec<_> = files_of(&d)
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("wal-") || n.starts_with("manifest"))
+            .collect();
+        assert!(kept.len() >= 3, "premise: two slots and a log file");
+        db.seal().unwrap();
+        db.settle().unwrap();
+        ordered_batch(&mut db, 2_000);
+        // Under a cipher the log holds a run's commits until it closes, and
+        // its frames are what stands past the damage.
+        assert_eq!(db.runs_unsynced().0, Some(!clear), "premise: the run");
+        db.crash();
+        for (n, bytes) in &kept {
+            // A log file that still stands has gone on.
+            if n.starts_with("wal-") && d.join(n).exists() {
+                continue;
+            }
+            std::fs::write(d.join(n), bytes).unwrap();
+        }
+        let new = names(&d, "").iter().filter(|n| !before.contains(n)).count();
+        assert!(
+            new > usize::from(clear),
+            "premise: a segment no slot names, beside the run in the clear"
+        );
+        let log = names(&d, "wal-").remove(0);
+        let whole = std::fs::read(d.join(&log)).unwrap();
+        let mut flipped = whole.clone();
+        flipped[whole.len() / 2] ^= 1;
+        for bad in [&flipped[..], &whole[..24]]
+            .iter()
+            .take(1 + usize::from(clear))
+        {
+            std::fs::write(d.join(&log), bad).unwrap();
+            let found = files_of(&d);
+            let e = Db::open(&d, opts.clone())
+                .err()
+                .expect("a store with a record lost")
+                .to_string();
+            assert!(
+                e.contains(if clear {
+                    "a record is lost"
+                } else {
+                    "commit is missing"
+                }),
+                "{e}"
+            );
+            assert!(
+                files_of(&d) == found,
+                "{clear}: the refusal changed the directory"
+            );
+        }
+        std::fs::write(d.join(&log), &whole).unwrap();
+        let db = Db::open(&d, opts.clone()).unwrap();
+        assert!([900, 1_000, 2_000].iter().all(|&b| holds(&db, b)));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A run copied in from another store, where it does not fit: one that
+/// starts inside the log's frames, and one of more records than the frames
+/// behind it leave it numbers. Each is refused with the directory as
+/// found, a temp name the open would have swept with it.
+#[test]
+fn a_run_that_does_not_fit_the_log_is_refused_and_nothing_touched() {
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        ..common::options()
+    };
+    // `logged` keys in one commit of the log, a run of `batches`, and a
+    // commit of the log behind it.
+    let make = |what: &str, logged: u64, batches: u64, behind: bool| {
+        let d = scratch(what);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.hold_seal_landing(true);
+        for j in (0..logged).rev() {
+            db.put(&key(j), &VALUE);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        for b in 1_000..1_000 + batches {
+            ordered_batch(&mut db, b);
+        }
+        if behind {
+            db.put(b"a", b"behind the run");
+            db.commit().unwrap();
+        }
+        db.crash();
+        let runs = begun_runs(&d);
+        assert_eq!(runs.len(), usize::from(batches > 0), "{what}: {runs:?}");
+        (d, runs)
+    };
+    for (what, to, from, words) in [
+        (
+            "inside",
+            (20, 0, false),
+            (10, 2, false),
+            "starts inside the sequence the log's frames hold",
+        ),
+        (
+            "too-long",
+            (10, 2, true),
+            (10, 3, true),
+            "more records than the log leaves it numbers",
+        ),
+    ] {
+        let (d, had) = make(&format!("misfit-{what}"), to.0, to.1, to.2);
+        let (other, runs) = make(&format!("misfit-{what}-from"), from.0, from.1, from.2);
+        assert!(had.iter().all(|n| *n == runs[0]), "premise: one name");
+        std::fs::copy(other.join(&runs[0]), d.join(&runs[0])).unwrap();
+        std::fs::write(d.join("seal-00009998.tmp"), b"left").unwrap();
+        let found = files_of(&d);
+        let e = Db::open(&d, opts.clone())
+            .err()
+            .expect("a run of another store")
+            .to_string();
+        assert!(e.contains(words), "{what}: {e}");
+        assert!(
+            files_of(&d) == found,
+            "{what}: the refusal changed the directory"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+}
+
+/// A run an open took and named in its slot, killed before it noted the
+/// run's range, and then the run's one commit damaged: no commit of it
+/// reads, and the open says so and returns, the directory as found. Asked
+/// on a thread of its own, so that an open that never returns ends the test.
+#[test]
+fn a_named_run_no_commit_of_which_reads_is_refused() {
+    let opts = || inline(buffered());
+    let open = |d: &Path| {
+        let (d, o) = (d.to_path_buf(), opts());
+        let (said, says) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = said.send(match Db::open(&d, o) {
+                Ok(db) => Ok(holds(&db, 0)),
+                Err(e) => Err(e.to_string()),
+            });
+        });
+        says.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the open returns")
+    };
+    let d = scratch("named-unread");
+    let mut db = Db::create(&d, buffered()).unwrap();
+    db.hold_seal_landing(true);
+    ordered_batch(&mut db, 0);
+    db.crash();
+    // The premise: the open that took the run, its range gone, and the
+    // run's name back on the piece's file.
+    Db::open(&d, opts()).unwrap().crash();
+    let covs = names(&d, "cov-");
+    assert_eq!(covs.len(), 1, "premise: the run's range");
+    std::fs::remove_file(d.join(&covs[0])).unwrap();
+    let piece = names(&d, "")
+        .into_iter()
+        .find(|n| (n.starts_with("pcs-") || n.starts_with("seg-")) && n.ends_with(".sup"))
+        .expect("the run's piece");
+    std::fs::hard_link(d.join(&piece), run_file(&d, 0)).unwrap();
+    let mut bytes = std::fs::read(run_file(&d, 0)).unwrap();
+    let mark = marks_of(&bytes)[0];
+    bytes[mark - 40] ^= 1;
+    std::fs::write(run_file(&d, 0), &bytes).unwrap();
+    let found = files_of(&d);
+    let e = open(&d).expect_err("the run's one commit does not read");
+    assert!(e.contains("no commit of it reads"), "{e}");
+    assert!(files_of(&d) == found, "the refusal changed the directory");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Damage a page header names, in a store with no run and the empty temp
 /// name alone: refused by the replay itself, in the headers' words, with
 /// no walk ahead of it, and the directory left byte for byte as found, the
