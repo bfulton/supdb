@@ -378,11 +378,16 @@ def take(name, cpu):
     cmd = command(row, arms, bench, out, ledger)
     with open(log, "a") as f:
         f.write("+ " + " ".join(cmd) + "\n")
+    # Its stores in a directory of its own, emptied first: what a run that a
+    # restart cut left of them is gigabytes, and `bench long` sweeps none.
+    stores = os.path.join(dir_, "stores")
+    shutil.rmtree(stores, ignore_errors=True)
+    os.makedirs(stores)
     # Its own session, so that neither the end of this call nor of the shell
     # it was made from ends it; it writes the run's exit last.
     child = subprocess.Popen(
         [sys.executable, "-I", os.path.realpath(__file__), "--run", said, log, *cmd],
-        cwd=HERE, start_new_session=True,
+        cwd=HERE, start_new_session=True, env={**os.environ, "TMPDIR": stores},
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     with open(pid, "w") as f:
