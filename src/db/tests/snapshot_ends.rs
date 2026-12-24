@@ -2598,7 +2598,7 @@ fn a_commit_frees_no_replaced_states_forms_itself() {
         assert_eq!(FORMS_FREED.get(), 0, "forms freed by the commit's thread");
         crate::bytes::wait_for("the table freed", || table.strong_count() == 0);
         assert!(states_forms_waiting(&sh) > 0, "handed over");
-        assert_eq!(db.forms_in_states().1, true, "and said to be held");
+        assert!(db.forms_in_states().1, "and said to be held");
         hold_frees(&sh, false);
         crate::bytes::wait_for("the frees", || states_forms_waiting(&sh) == 0);
         assert_eq!(FORMS_FREED.get(), 0);
@@ -2863,7 +2863,8 @@ fn a_sweep_waits_for_no_start_of_the_trim_thread() {
 /// A close waits for the trim thread holding nothing of the store's cache.
 #[test]
 fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
-    for (name, opts) in each_store() {
+    // In the clear there is no cache to hold.
+    for (name, opts) in each_store().into_iter().skip(1) {
         let opts = Options {
             forms_to_fit: true,
             publish_in_background: true,
@@ -2871,12 +2872,6 @@ fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
         };
         let (dir, db) = fixture(&format!("aside-join-{name}"), opts);
         let sh = db.shared.clone();
-        if sh.pager.is_none() {
-            // No cache of the store's to hold.
-            drop(db);
-            let _ = std::fs::remove_dir_all(&dir);
-            continue;
-        }
         assert!(sh.trim_thread.get().is_some(), "premise: the thread");
         let slot = db.pin_slot.expect("the writer's slot");
         let (gate, gone) = (

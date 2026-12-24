@@ -601,3 +601,4 @@ tests/data/couplings.txt	src/db.rs cipher test	110	112	the tests of what a pin k
 tests/data/couplings.txt	src/db.rs crypt test	62	64	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs vault::tests test	41	42	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
 tests/data/sleeps.txt	src/db.rs a_paced_commits_wait_has_an_end_until_the_backlog_has_none	0	2	the wait's most is a wall-clock bound (PACE_WAIT_MOST): one sleep holds the thread past it, for a commit that must wait on, and the other ends a wait that has no end, which only a wrong build has
+tests/data/couplings.txt	src/db.rs unlent/unlend code	29	30	the close joins the thread that frees what replaced states leave with the writer's operation pinned: the join holds no pin, as the segment work's a few lines on

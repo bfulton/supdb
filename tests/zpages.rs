@@ -10151,7 +10151,12 @@ fn a_merge_after_the_form_is_left_builds_no_form_file() {
             (left.finish_builds, 0, left.builds),
             "{tag}: {c:?}"
         );
-        assert!(form_files(&dir).is_empty(), "{tag}: {:?}", form_files(&dir));
+        // A dead name goes at the segment work's next turn, past its answer
+        // to the settle.
+        common::wait_for_with(
+            || form_files(&dir).is_empty(),
+            || format!("{tag}: no form file: {:?}", form_files(&dir)),
+        );
         wait_secs(&db, 700, 10);
     }
     assert_eq!(db.zpage_counts().sel_retired, 1);
