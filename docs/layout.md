@@ -912,7 +912,7 @@ The finished file is linked under a `seg-`, `pcs-` or `par-` name, and gets its 
 | 40 | 8 | u64 | `facts_at` | 0, or `64 + 8n` when facts follow | Both facts words 0: no facts. |
 | 48 | 8 | u64 | `facts_len` | 0, or the facts' length | Otherwise `facts_at == 64 + 8n` and `facts_at + facts_len == length − 4`. |
 | 56 | 8 | u64 | `source` | `(1 << 32) \| row CRC` of the segment (section 6.10) | Must equal it as a whole `u64`. |
-| 64 | 8·`n` | u64 **big-endian** | heads | Head of the key of each rank | Used. |
+| 64 | 8·`n` | u64 **big-endian** | heads | Head of the key of each rank | In order: none below the one before it, and none equal to it when `uniform` is not 0. Asked when a store is opened, and not under a cipher, whose envelope is checked. |
 | 64 + 8n | `facts_len` | | facts | Section 8.1 | |
 | length − 4 | 4 | u32 | `crc` | CRC-32C of bytes `[0, length − 4)` | Must match. |
 
