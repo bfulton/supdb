@@ -2359,7 +2359,10 @@ impl Drop for Reader {
             self.shared.readers.release(slot);
         }
         if let Some(slot) = self.slot {
-            if self.wrote_shared.get() {
+            // In a forked child the list stays as it is: a thread of the
+            // parent's may have held its lock at the fork, and no freeze or
+            // count there reads it.
+            if self.wrote_shared.get() && !self.shared.forked.here() {
                 let mut w = self
                     .shared
                     .writer_slots

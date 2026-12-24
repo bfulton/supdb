@@ -923,6 +923,11 @@ pub(super) struct SparseBlock {
     /// Every delta's values, each behind a u32 length, as `CachedBlock`
     /// holds its runs.
     pub(super) vals: FormBuf<u8>,
+    /// The deltas and the bytes of their values the form held when a copy of
+    /// its block came to more than a form holds; none where no copy was
+    /// refused over the records the form's cuts name
+    /// (`SparseBlock::refuse_copy`).
+    pub(super) refused: Option<(u32, u32)>,
 }
 
 /// Room for `need` more in a buffer that is full, for a form kept to fit
@@ -1007,7 +1012,29 @@ impl SparseBlock {
             keys: FormBuf::with_capacity(n * key_len.max(16), pool),
             ents: FormBuf::with_capacity(n, pool),
             vals: FormBuf::with_capacity((n * (run_len + 8)).min(FORM_HEADROOM).max(run_len), pool),
+            refused: None,
         }
+    }
+    /// The deltas held and the bytes of their runs, a replaced run's not
+    /// counted.
+    fn holds(&self) -> (u32, u32) {
+        let bytes = self.ents.iter().map(|e| e.run.1).sum();
+        (self.ents.len() as u32, bytes)
+    }
+    /// A copy of the block came to more than a form holds: none is asked
+    /// for again until one could come to less (`copy_refused`).
+    pub(super) fn refuse_copy(&mut self) {
+        self.refused = Some(self.holds());
+    }
+    /// Whether a copy of the block was refused for its bytes and would be
+    /// again: the form holds the keys it held then, in as many bytes or
+    /// more. A key more may mask a longer record, and a rewrite of the
+    /// partition clears the refusal with the cuts (`Reader::recut_sparse`).
+    pub(super) fn copy_refused(&self) -> bool {
+        self.refused.is_some_and(|(ents, bytes)| {
+            let now = self.holds();
+            now.0 == ents && now.1 >= bytes
+        })
     }
     /// Room for one more delta of a key and a run like these: a buffer
     /// that is full grows to the dense count at once, and past it by
@@ -1394,6 +1421,10 @@ pub(super) struct BlockTable {
     /// again while this table stands (`Reader::block_not_made`), and a
     /// scan that walks one reads it and answers the damage.
     pub(super) unbuildable: Vec<u32>,
+    /// The blocks a filed key may stand in that no record which reads places,
+    /// each with the first of the partition's records it may be: a build of
+    /// one answers that record's damage (`Reader::unplaced`).
+    pub(super) unplaced: Vec<(u32, u32)>,
     /// The layout (`State::layout`) and the blob this table was built
     /// over: carried to a later state's partition of the same layout, and
     /// rebased where the blob is another -- a merge's rewrite over the
@@ -1483,6 +1514,24 @@ impl BlockTable {
     #[inline]
     pub(super) fn is_unbuildable(&self, b: usize) -> bool {
         !self.unbuildable.is_empty() && self.unbuildable.contains(&(b as u32))
+    }
+
+    /// The keys filed since a snapshot that a newer one holds let go, and what
+    /// was kept about them.
+    pub(super) fn unfile(&mut self) {
+        for list in &mut self.added {
+            list.clear();
+        }
+        self.filed = 0;
+        self.unplaced.clear();
+    }
+
+    /// The lost record that keeps block `b` from being built, where a key filed
+    /// may stand in the block and none says so (`unplaced`).
+    #[inline]
+    pub(super) fn lost_over(&self, b: usize) -> Option<usize> {
+        let at = self.unplaced.iter().find(|&&(u, _)| u as usize == b)?;
+        Some(at.1 as usize)
     }
 
     /// PROTOTYPE: nothing above the partition anywhere in its range: no

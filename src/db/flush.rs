@@ -2571,10 +2571,7 @@ impl Db {
             t.touched.fill(0);
             // Across a freeze the snapshot takes every key of the table it
             // froze, and the lists, which name that table's slots, go.
-            for list in &mut t.added {
-                list.clear();
-            }
-            t.filed = 0;
+            t.unfile();
         }
         self.fs().log_gen.set(next.gen);
         self.note_over(next);

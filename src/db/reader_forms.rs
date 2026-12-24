@@ -1,6 +1,7 @@
 //! The forms a reader keeps beside the records -- the overlay's snapshot and
 //! the block cache -- built, brought up to date and given up.
 
+use super::reader_get::blocks_past_lost;
 use super::*;
 
 /// The partition of `parts` table `t`, which stood at place `p`, is over:
@@ -478,6 +479,7 @@ impl Reader {
                 // itself after its successors. Each filed key is resolved
                 // again against the partition as it stands; its block is
                 // the same, since the boundaries are.
+                t.unplaced.clear();
                 if keep_snap {
                     let filed: Vec<u32> = t
                         .added
@@ -487,6 +489,9 @@ impl Reader {
                     for slot in filed {
                         let key = st.mem.key_of(st.mem.entry(slot as usize));
                         let (b, cut) = self.cache_owner_of(seg, key, 0);
+                        if cut == LAZY_CUT {
+                            blocks_past_lost(seg, key, &mut t.unplaced);
+                        }
                         if let Some(list) = t.added.get_mut(b) {
                             list.push((slot, cut));
                         }
@@ -514,10 +519,7 @@ impl Reader {
             t.reads.fill(0);
             t.touched.fill(0);
             if !keep_snap {
-                for list in &mut t.added {
-                    list.clear();
-                }
-                t.filed = 0;
+                t.unfile();
             }
         }
         // A partition this handle carries no table to holds no form of
@@ -1229,6 +1231,9 @@ impl Reader {
             {
                 let b = b as usize;
                 if b >= table.slots.len() || BuildCtx::overlay_count(table, b) > WIDE {
+                    continue;
+                }
+                if table.lost_over(b).is_some() {
                     continue;
                 }
                 // A form the writer holds stands.
@@ -2232,7 +2237,18 @@ impl Reader {
             .bytes
             .load(AtomicOrdering::Relaxed);
         let over = self.shared.own().forms_over.load(AtomicOrdering::Relaxed);
-        retired + over > most && (retired > most || self.shared.readers.a_caller_stands())
+        retired + over > most && self.pins_hold_past(most, retired, over)
+    }
+
+    /// `held_forms_past` once the counts are past `most`: whether they are
+    /// without what no pin holds, which is the trim thread's to free. Out of
+    /// line, being asked at every write filed.
+    #[cold]
+    #[inline(never)]
+    fn pins_hold_past(&self, most: usize, retired: usize, over: usize) -> bool {
+        let given = &self.shared.retired_forms.given_bytes;
+        let kept = retired.saturating_sub(given.load(AtomicOrdering::Relaxed));
+        kept + over > most && (kept > most || self.shared.readers.a_caller_stands())
     }
 
     /// `form`, the writer's own for block `b` of partition `p`, about to be
@@ -3000,10 +3016,7 @@ impl Reader {
             let tables = self.fs().tables.borrow();
             for p in 0..np {
                 if let Some(t) = tables[p].borrow_mut().as_mut() {
-                    for list in &mut t.added {
-                        list.clear();
-                    }
-                    t.filed = 0;
+                    t.unfile();
                     for b in 0..t.slots.len() {
                         if matches!(t.slots[b].as_deref(), Some(Cached::Wide(_))) {
                             self.unlist(p, b, t);
@@ -3787,7 +3800,8 @@ impl Reader {
                 // (`Options::forms_convert_yield`). Not one whose block a
                 // fill found damaged: the form reads none of the block's
                 // records, so a scan makes it again after each conversion
-                // that failed on them.
+                // that failed on them. Nor one whose copy came to more than
+                // a form holds, and would again.
                 let dense = matches!(
                     table.slots[b].as_deref(),
                     Some(Cached::Sparse(sb)) if sb.ents.len() >= self.convert_from()
@@ -3795,6 +3809,7 @@ impl Reader {
                             || (table.reads[b] >= self.opts.forms_convert_reads
                                 && !self.burst_pass()
                                 && self.shared.zgate.is_raw()))
+                        && !sb.copy_refused()
                 ) && !table.is_unbuildable(b);
                 if dense {
                     if self.held_forms_past() {
@@ -3860,9 +3875,15 @@ impl Reader {
                         match copied {
                             Some(copied) => Cached::Block(copied),
                             // More bytes than a form holds: the block is
-                            // its sources' to walk.
+                            // its sources' to walk, or its deltas', which
+                            // no later fill copies again as they are.
                             None => match ctx.materialize(src, None, table, b, unsealed) {
-                                Ok(form) => form,
+                                Ok(mut form) => {
+                                    if let Cached::Sparse(sb) = &mut form {
+                                        sb.refuse_copy();
+                                    }
+                                    form
+                                }
                                 Err(e) if self.block_not_made(table, b, &e) => {
                                     whole = false;
                                     continue;
@@ -5179,6 +5200,9 @@ impl Reader {
                         }
                         None => self.cache_owner_of(seg, key, floor),
                     };
+                    if cut == LAZY_CUT {
+                        self.unplaced(at, seg, key);
+                    }
                     floor = (cut >> 1) as usize;
                     (b, cut)
                 }
@@ -5751,6 +5775,12 @@ impl Reader {
         if matches!(table.slots[b].as_deref(), None | Some(Cached::Wide(_))) {
             return Ok(());
         }
+        // The record the key falls at does not read, and neither does what a
+        // form of the block would hold: the walks build it, and answer that.
+        if cut == LAZY_CUT {
+            self.unlist(at, b, table);
+            return Ok(());
+        }
         if self.opts.commit_forms() && self.slot.is_none() {
             self.mark_dirty(at, b, table);
         }
@@ -5900,8 +5930,16 @@ impl Reader {
             for &(j, _) in &table.pieces {
                 let p = &l0[j];
                 let r = p.ord.seek(key, |i| p.raw().key_at(i));
-                if r < p.blob.keys() && p.raw().key_at(r) == Some(key) {
-                    held.push((key, j, r, u32::MAX));
+                if r < p.blob.keys() {
+                    match p.raw().key_at(r) {
+                        Some(k) if k == key => held.push((key, j, r, u32::MAX)),
+                        Some(_) => {}
+                        // The lost record may be the key's.
+                        None => {
+                            self.unlist(at, b, table);
+                            return Ok(());
+                        }
+                    }
                 }
             }
             let slot_in =
@@ -6322,12 +6360,16 @@ impl Reader {
         };
         let (pieces, piece_ranks) = ctx.table_bounds(seg, l0, met)?;
         let mut added: Vec<Vec<(u32, u32)>> = (0..nblocks).map(|_| Vec::new()).collect();
+        let mut unplaced: Vec<(u32, u32)> = Vec::new();
         for &slot in self.fs().snap_added.borrow().iter() {
             let key = self.mem().key_of(self.mem().entry(slot as usize));
             if seg.below_lo(key) || seg.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
                 continue;
             }
             let (b, cut) = self.cache_owner_of(seg, key, 0);
+            if cut == LAZY_CUT {
+                blocks_past_lost(seg, key, &mut unplaced);
+            }
             added[b].push((slot, cut));
         }
         let filed = added.iter().map(Vec::len).sum();
@@ -6355,6 +6397,7 @@ impl Reader {
             dirty: vec![false; nblocks],
             marked: vec![false; nblocks],
             unbuildable: Vec::new(),
+            unplaced,
             layout: self.layout_of_seg(seg),
             blob: seg.blob.id(),
             keyseq: seg.keyseq,

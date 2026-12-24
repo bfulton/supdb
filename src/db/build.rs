@@ -1,6 +1,7 @@
 //! Building a block of the cache from the segments and the memtable.
 
 use super::*;
+use std::cell::Cell;
 
 /// `Blob::key_at` through the door, copied into `out`: the boundary key of
 /// a join the segment work makes with no handle in hand
@@ -14,6 +15,29 @@ pub(super) fn raw_key_into(seg: &Seg, rank: usize, out: &mut Vec<u8>) -> bool {
         }
         None => false,
     }
+}
+
+/// The key at `r` of the piece `p` for a walk that lays its ranks against a
+/// partition's blocks, `lost` told of a rank whose record does not read: the
+/// walk stops there as if the key were not below the boundary, and what it
+/// answers is no bound for this block or a later one (`bounds_read`). In
+/// place at each call, as the walk's own read of the key was.
+#[inline(always)]
+pub(super) fn key_or_lost<'a>(
+    p: &'a Seg,
+    r: usize,
+    lost: &Cell<Option<usize>>,
+) -> Option<&'a [u8]> {
+    let key = p.raw().key_at(r);
+    if key.is_none() {
+        lost.set(Some(r));
+    }
+    key
+}
+
+/// The damage of the record a walk by `key_or_lost` met, where it met one.
+pub(super) fn bounds_read(p: &Seg, lost: &Cell<Option<usize>>) -> Result<()> {
+    lost.get().map_or(Ok(()), |r| lost_at(p, r))
 }
 
 /// Counts of the out-of-core asks a handle's slot has no room for: each is
@@ -94,11 +118,18 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
 /// memory from the first seek on, so that a step reads a stride of them and
 /// the keys that tie however far it goes, with a rest before each key
 /// (`Reader::bounds_rest`).
-pub(super) fn advance_piece(p: &Seg, from: usize, end: usize, bound: &[u8], rd: &Reader) -> usize {
+pub(super) fn advance_piece(
+    p: &Seg,
+    from: usize,
+    end: usize,
+    bound: &[u8],
+    rd: &Reader,
+    lost: &Cell<Option<usize>>,
+) -> usize {
     let from = p.ord.stride_window(bound).map_or(from, |w| from.max(w.0));
     p.ord.advance_below_to(from, end, bound, |r| {
         rd.bounds_rest();
-        p.raw().key_at(r)
+        key_or_lost(p, r, lost)
     })
 }
 
@@ -116,18 +147,21 @@ pub(super) fn piece_bounds_rested(
     rd: &Reader,
     key_at: &dyn Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
-    block_bounds_of(
+    let lost = Cell::new(None);
+    let at = block_bounds_of(
         seg,
         seg.blocks(),
         p.blob.keys(),
         by_heads,
-        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-        |i, end, bound| advance_piece(p, i, end, bound, rd),
+        |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
+        |i, end, bound| advance_piece(p, i, end, bound, rd, &lost),
         |r, out| {
             rd.bounds_rest();
             key_at(r, out)
         },
-    )
+    )?;
+    bounds_read(p, &lost)?;
+    Ok(at)
 }
 
 /// `piece_bounds_rested` for the snapshot's keys (`BuildCtx::snap_bounds`),
@@ -176,20 +210,31 @@ pub(super) fn bound_pieces_of(
                 ask_bounds_heads(shared, seg, p);
             }
             walks.fetch_add(1, AtomicOrdering::Relaxed);
+            let lost = Cell::new(None);
             let at = if rd.shared.pager.is_some() {
-                piece_bounds_rested(seg, p, by_heads, rd, &|r, out| raw_key_into(seg, r, out))?
+                piece_bounds_rested(seg, p, by_heads, rd, &|r, out| raw_key_into(seg, r, out))
             } else {
                 block_bounds_of(
                     seg,
                     nblocks,
                     p.blob.keys(),
                     by_heads,
-                    |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                    |i, end, bound| p.ord.advance_below_to(i, end, bound, |r| p.raw().key_at(r)),
+                    |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
+                    |i, end, bound| {
+                        p.ord
+                            .advance_below_to(i, end, bound, |r| key_or_lost(p, r, &lost))
+                    },
                     |r, out| raw_key_into(seg, r, out),
-                )?
+                )
             };
-            p.bounds.put(against, std::sync::Arc::new(at));
+            match at {
+                Ok(at) if lost.get().is_none() => p.bounds.put(against, std::sync::Arc::new(at)),
+                Ok(_) => {}
+                // A landing is not refused over a standing piece's damage:
+                // the scan that needs the bounds takes them, and answers it.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
@@ -337,17 +382,21 @@ impl<'s> BuildCtx<'s> {
                         let key_at = |r, out: &mut _| self.rd.cache_key_at(seg, r, out);
                         piece_bounds_rested(seg, p, by_heads, self.rd, &key_at)?
                     } else {
-                        block_bounds_of(
+                        let lost = Cell::new(None);
+                        let at = block_bounds_of(
                             seg,
                             nblocks,
                             p.blob.keys(),
                             by_heads,
-                            |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                            |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
                             |i, end, bound| {
-                                p.ord.advance_below_to(i, end, bound, |r| p.raw().key_at(r))
+                                p.ord
+                                    .advance_below_to(i, end, bound, |r| key_or_lost(p, r, &lost))
                             },
                             |r, out| self.rd.cache_key_at(seg, r, out),
-                        )?
+                        )?;
+                        bounds_read(p, &lost)?;
+                        at
                     });
                     p.bounds.put(against, at.clone());
                     at
@@ -994,7 +1043,10 @@ impl<'s> BuildCtx<'s> {
                 n += 1;
                 let key = self.mem.key_of(self.mem.entry(slot as usize));
                 let (bb, cut) = self.rd.cache_owner_of(src.seg, key, 0);
-                debug_assert_eq!(bb, b, "a key filed by its span resolved to another block");
+                debug_assert!(
+                    bb == b || cut == LAZY_CUT,
+                    "a key filed by its span resolved to another block"
+                );
                 (slot, cut)
             })
             .collect();
@@ -1148,10 +1200,11 @@ impl<'s> BuildCtx<'s> {
             .map(|((j, at), ranks)| {
                 let p = &src.l0[*j];
                 let (r0, r1) = (at[b] as usize, at[b + 1] as usize);
-                let r = p
-                    .ord
-                    .seek(p.cursor_from(cursor), |i| p.raw().key_at(i))
-                    .clamp(r0, r1);
+                // In the block's own run, by the records it is made of alone:
+                // one the search stops at that does not read is the first the
+                // merge below reads, and its damage.
+                let (r, _) =
+                    (p.ord).seek_in_exact(r0, r1, p.cursor_from(cursor), |i| p.raw().key_at(i));
                 let end = r1.min(r.saturating_add(limit));
                 Self::cut_last(
                     &mut frontier,
@@ -1446,6 +1499,9 @@ impl<'s> BuildCtx<'s> {
         b: usize,
         unsealed: &Snapshot,
     ) -> Result<Cached> {
+        if let Some(lost) = table.lost_over(b) {
+            lost_at(src.seg, lost)?;
+        }
         // Through the cursor a caller lends, else through one of this
         // build's own. The scan's walk lends none, though it holds one
         // across the partition (`Options::zpages_scan_cursor`): a build
@@ -1593,6 +1649,7 @@ impl<'s> BuildCtx<'s> {
             keys: FormBuf::with_capacity(ov.over.len() * 24, pool),
             ents: FormBuf::with_capacity(ov.over.len(), pool),
             vals: FormBuf::with_capacity(ov.over.len() * 128, pool),
+            refused: None,
         };
         let mut rank = ranks.start;
         let mut fits = true;
@@ -1604,6 +1661,9 @@ impl<'s> BuildCtx<'s> {
                 pr.cut(rank, hi, o.key)
             };
             let same = cut < hi && at == Ordering::Equal;
+            if !same && at == Ordering::Less {
+                lost_at(src.seg, cut)?;
+            }
             if same && blocks && !pr.run_fits(cut, &mut left) {
                 fits = false;
                 break;
@@ -1999,8 +2059,10 @@ impl<'s> BuildCtx<'s> {
     }
     /// The first rank in `rank..end` whose key is not below `uk`, or `end`,
     /// with how that rank's key compares to `uk` -- `Equal` for the key
-    /// itself, `Greater` for a key past it or a rank that does not resolve,
-    /// which sorts as "not less" the way the seek's damage rule has it.
+    /// itself, `Greater` for a key past it, and `Less`, which no cut is, for
+    /// a rank whose record does not read, which sorts as "not less" the way
+    /// the seek's damage rule has it and whose caller answers the damage
+    /// (`cut_reads`).
     ///
     /// Searched over the ordered index's heads for the window -- sixty-four
     /// eight-byte heads in eight lines, hot after the block's first build
@@ -2033,11 +2095,30 @@ impl<'s> BuildCtx<'s> {
             Some(true) => ((r, Ordering::Equal), false),
             Some(false) => ((r, Ordering::Greater), false),
             None => {
-                let at = seg.raw().key_at(r).map_or(Ordering::Greater, |k| k.cmp(uk));
+                let at = seg.raw().key_at(r).map_or(Ordering::Less, |k| k.cmp(uk));
                 ((r, at), true)
             }
         }
     }
+}
+
+/// A cut found in `seg` (`BuildCtx::cut_at`, `Reader::cache_cut`), or the
+/// damage where the record it stands at does not read: a key put before that
+/// record may belong after it.
+#[inline]
+pub(super) fn cut_reads(seg: &Seg, cut: (usize, Ordering)) -> Result<(usize, Ordering)> {
+    if cut.1 == Ordering::Less {
+        lost_at(seg, cut.0)?;
+    }
+    Ok(cut)
+}
+
+/// The damage of the record at `rank` of `seg`, where a walk read no key and
+/// `rank` is not past the last one.
+#[cold]
+#[inline(never)]
+pub(super) fn lost_at(seg: &Seg, rank: usize) -> Result<()> {
+    (seg.raw().ends_at(rank)).map_err(|e| vault::context(e, "segment scan read"))
 }
 
 /// The bytes of the runs a record's extents name.
@@ -2230,7 +2311,7 @@ impl<'a> PartReader<'a> {
         }
         let want = self.want_for(end - rank);
         let Some(c) = self.cursor_at(rank, want) else {
-            let (cut, at) = self.rd.cache_cut(self.seg, rank, end, key);
+            let (cut, at) = cut_reads(self.seg, self.rd.cache_cut(self.seg, rank, end, key))?;
             if cut > rank {
                 self.rd.cache_scan(self.seg, rank, cut - rank, f)?;
             }
@@ -2378,7 +2459,20 @@ pub(super) enum PartVals<'a, 'b> {
 }
 
 impl PWalk<'_> {
-    /// The key at the position, `None` past the partition's end.
+    /// The damage where the position has no key and is not past the
+    /// partition's end: asked wherever the walk is placed or moved, so that
+    /// `key` is `None` at the end alone.
+    #[inline]
+    pub(super) fn stands(&self) -> Result<()> {
+        match self {
+            PWalk::Raw { key: Some(_), .. } => Ok(()),
+            PWalk::Raw { seg, rank, .. } => lost_at(seg, *rank),
+            PWalk::Z(c) if c.key().is_some() => Ok(()),
+            PWalk::Z(c) => c.ends().map_err(|e| vault::context(e, "segment scan read")),
+        }
+    }
+
+    /// The key at the position, `None` past the partition's end (`stands`).
     pub(super) fn key(&self) -> Option<&[u8]> {
         match self {
             PWalk::Raw { key, .. } => *key,
@@ -2398,15 +2492,24 @@ impl PWalk<'_> {
         .map_err(|e| vault::context(e, "segment scan read"))
     }
 
-    /// One key on.
-    pub(super) fn advance(&mut self) {
+    /// One key on, or the damage as `stands` has it.
+    pub(super) fn advance(&mut self) -> Result<()> {
         match self {
             PWalk::Raw { seg, rank, key } => {
                 let s = *seg;
                 *rank += 1;
                 *key = s.raw().key_at(*rank);
+                if key.is_none() {
+                    return lost_at(s, *rank);
+                }
             }
-            PWalk::Z(c) => c.advance(),
+            PWalk::Z(c) => {
+                c.advance();
+                if c.key().is_none() {
+                    return c.ends().map_err(|e| vault::context(e, "segment scan read"));
+                }
+            }
         }
+        Ok(())
     }
 }

@@ -11113,7 +11113,8 @@ fn given_up_beside_a_landing(case: Landed) {
         Landed::BeforeAFreeze => {
             r.snapshot();
             db.flush().unwrap();
-            assert_eq!(db.forms_in_states(), (0, true), "the snapshot's state");
+            // A sweep on another thread has the list in its hands a moment.
+            wait_for("the snapshot's state", || db.forms_in_states() == (0, true));
             assert!(db.forms_waiting_trim() > 0, "a trim is owed for it");
             r.release();
             db.put(&key(4), b"e");
@@ -11126,7 +11127,8 @@ fn given_up_beside_a_landing(case: Landed) {
     wait_past("the trim", asked, || db.forms_trim_asked());
     wait_for("nothing owed", || db.forms_waiting_trim() == 0);
     assert!(db.upkeep_outran(), "the forms were given up");
-    assert_eq!(db.forms_in_states(), (0, false), "free before the trim");
+    // The thread asked frees what it was handed first, and then looks.
+    wait_for("the forms free", || db.forms_in_states() == (0, false));
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
@@ -12526,6 +12528,105 @@ fn a_copy_converted_from_updates_alone_is_its_partitions_records() {
         claimed >= 1 && holds == claimed,
         "the converted copies are their partition's records: {claimed} claimed, {holds} of it"
     );
+}
+
+/// A copy of a light form's block that comes to more than a form holds is
+/// refused, and the fills after it do not ask for it again while the block is
+/// as it was: only once the form holds a key more, or fewer bytes, or the
+/// block's records are a merge's. Every record holds forty kibibytes, so a
+/// block's sixty-four come past a form's two mebibytes; the fourteen the
+/// merge folds short values over leave fifty, which a form holds, and the
+/// block is a copy at the fill after it. A write a round into a block with no
+/// form has the fill walk the table.
+#[test]
+fn a_copy_refused_for_its_bytes_is_not_asked_for_again_until_the_block_changes() {
+    let d = scratch("convert-refused");
+    let opts = Options {
+        seal_bytes: 1 << 26,
+        partition_bytes: Some(1 << 26),
+        scan_block_cache: true,
+        // A light form converts only while the gate is at the raw form.
+        zpages: supdb::ZPages::Auto,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let key = |k: u32| format!("key-{k:05}");
+    let mut model = std::collections::BTreeMap::new();
+    let mut put = |db: &mut Db, k: u32, v: String| {
+        db.put(key(k).as_bytes(), v.as_bytes());
+        model.insert(key(k).into_bytes(), vec![v.into_bytes()]);
+    };
+    // Ten blocks of long records and thirty of short ones.
+    for k in 0..40 * 64u32 {
+        let width = if k < 640 { 40960 } else { 8 };
+        put(&mut db, k, format!("{k:0width$}"));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "one partition");
+    // A scan, so that the commits after it maintain the forms.
+    db.scan(b"", 70, kv(&mut |_, _| {})).unwrap();
+    let mut fresh = 20u32;
+    // The copies asked for by the fill after these writes into block one.
+    let mut round = |db: &mut Db, writes: &[(u32, usize)]| {
+        let (asked, passes) = (db.forms_events()[13], db.upkeep_counts()[0]);
+        for &(i, width) in writes {
+            put(db, 64 + i * 4, format!("{:0width$}", fresh * 100 + i));
+        }
+        put(db, fresh * 64 + 5, format!("fresh-{fresh}"));
+        fresh += 1;
+        db.commit().unwrap();
+        // Not taken back meanwhile: a conversion yields to that.
+        wait_for("the pass ended", || db.upkeep_at_rest());
+        assert!(
+            db.upkeep_counts()[0] > passes,
+            "premise: a pass on the thread"
+        );
+        db.forms_events()[13] - asked
+    };
+    let four = [(0, 100), (1, 100), (2, 100), (3, 100)];
+    assert_eq!(
+        round(&mut db, &four),
+        1,
+        "a light form's copy asked for once"
+    );
+    assert_eq!(db.stats().settle_converted, 0, "premise: by the fill");
+    for _ in 0..3 {
+        assert_eq!(round(&mut db, &[]), 0, "refused, over nothing new");
+        assert_eq!(round(&mut db, &four[..2]), 0, "over the same bytes");
+        assert_eq!(round(&mut db, &[(1, 200)]), 0, "over as many or more");
+    }
+    assert_eq!(round(&mut db, &[(1, 10)]), 1, "over fewer bytes");
+    assert_eq!(round(&mut db, &[]), 0, "refused again");
+    let more: Vec<(u32, usize)> = (4..14).map(|i| (i, 100)).collect();
+    assert_eq!(round(&mut db, &more), 1, "over more keys");
+    assert_eq!(round(&mut db, &[]), 0, "and again");
+    assert_eq!(db.block_cache_kinds().2, 0, "no block is a copy");
+
+    // The merge folds the fourteen into the block's records.
+    let recut = db.stats().forms_recut;
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (1, 0), "premise: merged");
+    let asked = round(&mut db, &[]);
+    assert!(
+        db.stats().forms_recut > recut,
+        "premise: the form was kept across the merge"
+    );
+    assert_eq!(asked, 1, "over the records of a merge");
+    assert_eq!(db.block_cache_kinds().2, 1, "and the block is a copy");
+    assert_eq!(round(&mut db, &four), 0, "which is a light form no more");
+    let mut got = std::collections::BTreeMap::new();
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| {
+            let vals: &mut Vec<Vec<u8>> = got.entry(k.to_vec()).or_default();
+            vals.push(v.to_vec());
+        }),
+    )
+    .unwrap();
+    assert!(got == model, "the scan is not the model's");
 }
 
 /// A light sparse form -- under the dense count, at least

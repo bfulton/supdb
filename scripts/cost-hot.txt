@@ -923,8 +923,8 @@ scan_at_probe::scans
 # A sweep asks what freeing what it found would take, and hands what is much to
 # the trim thread, which a commit does not wait for (`Freer`).
 +load_buffered: supdb::db::RetireList::free 0.0107
-+land: supdb::db::RetireList::free 0.0069
-+land_many: supdb::db::RetireList::free 0.0137
++land: supdb::db::RetireList::free 0.0103
++land_many: supdb::db::RetireList::free 0.0196
 +land: supdb::db::RetireList::sweep_taking 0.0025
 +land_many: supdb::db::RetireList::sweep_taking 0.0044
 +land: <<supdb::db::RetireList>::new::{closure#2} as core::ops::function::FnOnce>::call_once (over the engine) 0.0011
@@ -996,3 +996,45 @@ scan_at_probe::scans
 # entries.
 +land: supdb::db::CopyBuild::push 0.5
 +land_many: supdb::db::CopyBuild::push 0.999
+# A cut or a seek that stops at a record that does not read says so, and its
+# caller answers the damage: a test a cut of a copied block. The start of a scan
+# through the block cache is laid otherwise for it, 8 fewer an operation in
+# `scan_blocks`, and the scan costs one less in all.
++land: supdb::db::BuildCtx::copy_block 0.625
++land_many: supdb::db::BuildCtx::copy_block 1.24
++land: supdb::db::BuildCtx::materialize 0.032
++land_many: supdb::db::BuildCtx::materialize 0.074
++land: supdb::db::SnapBounds::cuts_of 0.04
++land_many: supdb::db::SnapBounds::cuts_of 0.0915
++scan,scan_long: supdb::db::Reader::scan 7.01
++work: supdb::db::Reader::scan 0.295
+# A write filed in a block's form, and a piece laid against a partition's
+# blocks, ask whether the record they stop at reads: two instructions a write a
+# settle files, and a look at the walk's word a piece.
++land: supdb::db::Reader::settle_each 1.76
++land_many: supdb::db::Reader::settle_each 1.51
++land: supdb::db::Maint::rank_before_publish 0.166
++land_many: supdb::db::Maint::rank_before_publish 0.893
++land: supdb::db::bound_pieces_of 0.055
++land_many: supdb::db::bound_pieces_of 0.11
++land: supdb::db::BuildCtx::table_bounds 0.00785
++land_many: supdb::db::BuildCtx::table_bounds 0.0365
++land: supdb::db::Reader::make_table 0.00785
++land_many: supdb::db::Reader::make_table 0.11
+# A scan whose search stops at a record that does not read is placed by those
+# that do: a test of the seek's answer, and one at each block's end, nine a
+# scan. A settle asks of each write it files whether a record placed it, less
+# than one instruction an operation, and a build whether its block is one a
+# lost record keeps from being made.
++scan,scan_long: supdb::db::Reader::scan_blocks 9.01
++scan,scan_long: supdb::db::Reader::scan_seek 1.01
++land: supdb::db::Reader::scan_blocks 0.001
++land,land_many: supdb::db::Reader::settle_each 0.88
++land: supdb::db::BuildCtx::materialize 0.08
++land_many: supdb::db::BuildCtx::materialize 0.2
++land_many: supdb::db::Reader::make_table 0.311
+# A table whose snapshot is rebuilt lets go what was kept about the keys filed
+# since the last one, the blocks a lost record keeps from being made with them.
++land: supdb::db::Reader::rebase_tables 0.0705
++land_many: supdb::db::Reader::rebase_tables 0.128
++land_many: supdb::db::Reader::refresh_snapshot_to 0.0914

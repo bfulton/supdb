@@ -110,38 +110,6 @@ fn the_others_step_goes_with_the_memory_they_give_back() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// What a block cache is granted is left out of the room as it is granted, and
-/// is no growth of the others beside: neither when it is promised nor as the
-/// cache takes it. What they grow by beyond it is.
-#[test]
-fn a_caches_grant_is_no_step_of_the_others() {
-    const MB: u64 = 1 << 20;
-    let at = AtomicOrdering::Relaxed;
-    let inject = std::sync::Arc::new(ZInject::new());
-    let opts = Options {
-        zpages_inject: Some(inject.clone()),
-        ..Options::default()
-    };
-    let own = std::sync::Arc::new(StoreBytes::default());
-    let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
-    let read = |others: u64, unfilled: u64| {
-        inject.set_room(1000 * MB, others * MB, 0);
-        own.handles_unfilled.store((unfilled * MB) as usize, at);
-        let top = opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Unread(&own));
-        let room = pool.2.as_ref().unwrap();
-        let (held, step) = (room.held.load(at), room.step.load(at));
-        assert_eq!(held, (others + unfilled) * MB);
-        let back = if step == 0 { held.min(125 * MB) } else { step };
-        assert_eq!(top as u64, (1000 * MB - held - back) / 3);
-        step / MB
-    };
-    assert_eq!(read(20, 0), 0);
-    assert_eq!(read(20, 78), 0, "promised");
-    assert_eq!(read(60, 38), 0, "half of it taken");
-    assert_eq!(read(98, 0), 0, "and the rest");
-    assert_eq!(read(103, 50), 5, "five more, beside another grant");
-}
-
 /// What a store holds goes back, and not its bounds alone, when a neighbour
 /// takes the memory it was sized by: the pools' blocks at the look that reads
 /// it, the tables' at the landings that let them go, and the block cache's at

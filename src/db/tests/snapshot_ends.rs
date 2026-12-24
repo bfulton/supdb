@@ -2586,7 +2586,7 @@ pub(super) fn threaded() -> Options {
 /// The trim thread held at the head of its turn, before it frees or takes an
 /// ask, and standing there once this returns where one runs; or let go.
 pub(super) fn hold_frees(sh: &Shared, on: bool) {
-    let [hold, stands] = &sh.free_hold;
+    let [hold, stands, _] = &sh.free_hold;
     hold.store(on, AtomicOrdering::Release);
     if let Some(t) = sh.trim_thread.get() {
         t.unpark();
@@ -2670,9 +2670,71 @@ fn a_close_frees_what_was_handed_over() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Two states with one segment between them, which a merge has replaced and
-/// nothing else holds: a commit that finds both frees neither the segment
-/// nor its file's blocks, whichever state goes first.
+/// A segment of `keys` thousand bytes that a merge has replaced, held by
+/// this answer alone.
+fn replaced_seg(db: &mut Db, keys: u32) -> std::sync::Arc<Seg> {
+    let round = |db: &mut Db| {
+        for k in 0..keys {
+            db.put(&k.to_be_bytes(), &[1; 1000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+    };
+    round(db);
+    let seg = {
+        let _op = db.op();
+        db.segs()[0].clone()
+    };
+    for _ in 0..50 {
+        round(db);
+        if std::sync::Arc::strong_count(&seg) == 1 {
+            break;
+        }
+    }
+    assert_eq!(std::sync::Arc::strong_count(&seg), 1, "premise: the last");
+    seg
+}
+
+/// Replaced states of the segments given, which a commit finds no pin to
+/// hold: each segment's holds after it, the frees held.
+fn holds_past_a_commit(db: &mut Db, of: Vec<Vec<std::sync::Arc<Seg>>>) -> Vec<usize> {
+    let sh = db.shared.clone();
+    let mut weak: Vec<std::sync::Weak<Seg>> = Vec::new();
+    for seg in of.iter().flatten() {
+        let w = std::sync::Arc::downgrade(seg);
+        if !weak.iter().any(|x| x.ptr_eq(&w)) {
+            weak.push(w);
+        }
+    }
+    let states: Vec<_> = {
+        let _op = db.op();
+        let fresh = db.state().mem.clone();
+        let made = of.into_iter().map(|segs| {
+            let mut st = Db::frozen_over(db.state(), &fresh, None);
+            st.segs = segs;
+            Box::new(st)
+        });
+        made.collect()
+    };
+    hold_frees(&sh, true);
+    for st in states {
+        sh.retired.push(0, sh.readers.bump(), st);
+    }
+    db.put(&1u32.to_be_bytes(), &[3; 100]);
+    db.commit().unwrap();
+    swept(&sh, &sh.retired);
+    let holds = weak.iter().map(|w| w.strong_count()).collect();
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || weak.iter().all(|w| w.strong_count() == 0));
+    holds
+}
+
+/// Replaced states whose segments a merge has replaced and nothing else
+/// holds: a commit that finds them frees no more of the segments than a
+/// megabyte together, nor their files' blocks. One two states hold it lets
+/// go last whichever state goes first, and once one state's went over the
+/// next one's do, held by the first still or not.
 #[test]
 fn a_commit_frees_no_replaced_segments_itself() {
     let (dir, mut db) = fixture(
@@ -2682,55 +2744,126 @@ fn a_commit_frees_no_replaced_segments_itself() {
             ..threaded()
         },
     );
-    let round = |db: &mut Db| {
-        for k in 0..4000u32 {
-            db.put(&k.to_be_bytes(), &[1; 1000]);
-        }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        db.settle().unwrap();
-    };
-    round(&mut db);
+    let much = |s: &Seg| s.file_bytes() >= FREED_HERE as u64;
+    let seg = replaced_seg(&mut db, 4000);
+    assert!(much(&seg), "premise: much");
+    let of = vec![vec![seg.clone()], vec![seg]];
+    assert_eq!(holds_past_a_commit(&mut db, of), [1], "with the second");
+    // The state in the middle holds nothing alone, and is swept past one that
+    // does from either end: what it shares goes over with it.
+    let both = [(); 2].map(|()| replaced_seg(&mut db, 4000));
+    let mut of = vec![both.to_vec(), both.to_vec(), both.to_vec()];
+    of[0].push(replaced_seg(&mut db, 4000));
+    of[2].push(replaced_seg(&mut db, 4000));
+    drop(both);
+    assert_eq!(holds_past_a_commit(&mut db, of), [3, 3, 1, 1]);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Segments of little each and much together: a commit frees those that fit
+/// in the megabyte, and hands the last over.
+#[test]
+fn a_commit_frees_a_megabyte_of_replaced_segments_together() {
+    let (dir, mut db) = fixture(
+        "aside-segs-few",
+        Options {
+            direct_ingest: false,
+            ..threaded()
+        },
+    );
+    let few: Vec<_> = (0..3).map(|_| replaced_seg(&mut db, 450)).collect();
+    assert!(
+        few.iter().all(|s| s.file_bytes() < FREED_HERE as u64),
+        "premise: little each"
+    );
+    let of = few.into_iter().map(|s| vec![s]).collect();
+    let mut holds = holds_past_a_commit(&mut db, of);
+    holds.sort();
+    assert_eq!(holds, [0, 0, 1]);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A form file past a megabyte that nothing walks any more is unmapped by
+/// the trim thread, and not by the commit that finds it.
+#[test]
+fn a_commit_unmaps_no_large_form_file_itself() {
+    let (dir, mut db) = fixture(
+        "aside-form-file",
+        Options {
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            partition_bytes: Some(32 << 20),
+            ..threaded()
+        },
+    );
+    let mut x = 1u64;
+    for k in 0..40_000u32 {
+        // Half of each byte is what no coding makes less of.
+        let v: Vec<u8> = (0..100)
+            .map(|_| {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+                (x >> 40) as u8 & 15
+            })
+            .collect();
+        db.put(&k.to_be_bytes(), &v);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
     let sh = db.shared.clone();
     let seg = {
         let _op = db.op();
         db.segs()[0].clone()
     };
-    // Its count as this test's alone: replaced, and every state that held it
-    // gone.
-    for _ in 0..50 {
-        round(&mut db);
-        if std::sync::Arc::strong_count(&seg) == 1 {
-            break;
-        }
-    }
-    assert_eq!(std::sync::Arc::strong_count(&seg), 1, "premise: the last");
-    assert!(seg.file_bytes() >= FREED_HERE as u64, "premise: much");
-    let states: Vec<_> = {
-        let _op = db.op();
-        let fresh = db.state().mem.clone();
-        let made = (0..2).map(|_| {
-            let mut st = Db::frozen_over(db.state(), &fresh, None);
-            st.segs = vec![seg.clone()];
-            Box::new(st)
-        });
-        made.collect()
-    };
-    let weak = std::sync::Arc::downgrade(&seg);
-    drop(seg);
     hold_frees(&sh, true);
-    for st in states {
-        sh.retired.push(0, sh.readers.bump(), st);
-    }
+    let bytes = seg.z.get().expect("premise: attached").file_bytes();
+    assert!(bytes >= FREED_HERE as u64, "premise: much, {bytes}");
+    assert!(z_take_cell(&sh, &seg, false));
     db.put(&1u32.to_be_bytes(), &[3; 100]);
     db.commit().unwrap();
-    swept(&sh, &sh.retired);
-    assert_eq!(weak.strong_count(), 1, "handed over");
+    swept(&sh, &sh.retired_z);
+    let given = || !sh.retired_z.given.load(AtomicOrdering::Relaxed).is_null();
+    assert!(given(), "handed over");
     hold_frees(&sh, false);
-    crate::bytes::wait_for("the frees", || weak.strong_count() == 0);
+    crate::bytes::wait_for("the unmapping", || !given());
+    drop(seg);
     db.close().unwrap();
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Marks have no bytes, and a form the writer's cache shares gives none
+/// back: a hundred thousand of either are not the sweep's to free.
+#[test]
+fn a_sweep_frees_no_hundred_thousand_marks_itself() {
+    for shared in [false, true] {
+        let (dir, db) = fixture(&format!("aside-marks-{shared}"), threaded());
+        let sh = db.shared.clone();
+        FORMS_FREED.set(0);
+        let slot = sh.readers.claim().unwrap();
+        sh.readers.pin(slot);
+        let one = std::sync::Arc::new(Cached::Clean);
+        for _ in 0..100_000 {
+            let form = match shared {
+                true => one.clone(),
+                false => std::sync::Arc::new(Cached::Clean),
+            };
+            let (bytes, at) = (0, 0);
+            let form = Box::into_raw(Box::new(CanonicalForm { form, bytes, at }));
+            let list = &sh.retired_forms;
+            list.push(REACHED_OPEN, sh.readers.bump(), RetiredForm(form));
+        }
+        sh.readers.unpin(slot);
+        sh.readers.release(slot);
+        swept(&sh, &sh.retired_forms);
+        assert_eq!(FORMS_FREED.get(), 0, "freed by the sweep's thread");
+        db.close().unwrap();
+        drop(sh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A store with no thread of its own frees them where it finds them.
@@ -2756,6 +2889,7 @@ pub(super) fn form_swept(sh: &Shared, bytes: usize) {
     swept(sh, &sh.retired_forms);
 }
 
+/// A form of `bytes`, by its own word, retired.
 fn form_retired(sh: &Shared, bytes: usize) {
     let form = std::sync::Arc::new(Cached::Wide(WideBlock {
         sorted: Vec::new(),
@@ -2796,6 +2930,64 @@ fn forms_handed_over_are_not_what_a_pin_holds() {
     swept(&sh, &sh.retired_forms);
     assert_eq!(counts(), (0, 0));
     drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The forms no pin holds are not what one costs, however long the thread
+/// that frees them takes: the writer makes copies and publishes forms beside
+/// them, and beside as many that a pin holds it does not.
+#[test]
+fn forms_handed_over_are_no_pins_to_answer_for() {
+    let opts = Options {
+        scan_cache_bytes: 4 << 20,
+        ..threaded()
+    };
+    let (dir, db) = fixture("aside-bound", opts);
+    let sh = db.shared.clone();
+    let counts = || {
+        let list = &sh.retired_forms;
+        let at = |n: &std::sync::atomic::AtomicUsize| n.load(AtomicOrdering::Relaxed);
+        (at(&list.bytes), at(&list.given_bytes))
+    };
+    hold_frees(&sh, true);
+    let slot = sh.readers.claim().unwrap();
+    sh.readers.pin(slot);
+    form_retired(&sh, 1 << 20);
+    form_retired(&sh, 1 << 20);
+    sh.retired_forms.sweep(&sh.readers);
+    assert_eq!(counts(), (2 << 20, 0), "premise: a pin's");
+    assert!(db.r.held_forms_past(), "past the quarter, for a pin");
+    sh.readers.unpin(slot);
+    sh.readers.release(slot);
+    swept(&sh, &sh.retired_forms);
+    assert_eq!(counts(), (2 << 20, 2 << 20), "premise: handed over");
+    assert!(!db.r.held_forms_past(), "for the thread");
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || counts() == (0, 0));
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A trim thread that a panic ended is handed nothing more: a sweep frees
+/// what it finds itself, and the close what the thread was handed.
+#[test]
+fn a_trim_thread_gone_by_a_panic_is_handed_nothing() {
+    let (dir, db) = fixture("aside-panic", threaded());
+    let sh = db.shared.clone();
+    sh.free_hold[2].store(true, AtomicOrdering::Release);
+    FORMS_FREED.set(0);
+    form_swept(&sh, FREED_HERE);
+    assert!(sh.trim_thread.get().is_some(), "premise: handed over");
+    crate::bytes::wait_for("the panic", || {
+        !sh.readers.freer.open.load(AtomicOrdering::Acquire)
+    });
+    let before = FORMS_FREED.get();
+    form_swept(&sh, FREED_HERE);
+    assert_eq!(FORMS_FREED.get(), before + 1, "freed where it was found");
+    db.close().unwrap();
+    assert_eq!(FORMS_FREED.get(), 2, "and the first by the close");
+    drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2880,7 +3072,7 @@ fn a_look_begun_before_the_frees_leaves_their_refill_to_the_next() {
         sh.trim_begun.load(AtomicOrdering::Acquire) > was
     });
     // Past the frees of its turn, and to stand at the head of the next.
-    let [hold, stands] = &sh.free_hold;
+    let [hold, stands, _] = &sh.free_hold;
     hold.store(true, AtomicOrdering::Release);
     form_swept(&sh, FREED_HERE);
     sh.owe_trim(1);
@@ -2973,4 +3165,57 @@ fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
         drop(sh);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The list of the segments scans walked lets the dead go where it is full:
+/// it is bounded by twice what was alive, what replaced states hold until the
+/// trim thread frees them among that, and comes down again after them.
+#[test]
+fn the_list_of_walked_segments_is_bounded_by_those_alive() {
+    let (dir, mut db) = fixture(
+        "aside-walked",
+        Options {
+            partition_bytes: Some(64 << 10),
+            scan_readahead_bytes: 16 << 10,
+            ..threaded()
+        },
+    );
+    let sh = db.shared.clone();
+    // Each round's segments beside those alive before it, and the listed.
+    let round = |db: &mut Db, round: u8| {
+        for i in 0..4_000u32 {
+            db.put(&i.to_be_bytes(), &[round; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let alive = db.near_alive() + db.segments();
+        db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+        (alive, db.near_listed())
+    };
+    let (mut most, mut listed) = (4, 0);
+    for n in 0..12 {
+        hold_frees(&sh, n > 3);
+        let (alive, l) = round(&mut db, n);
+        (most, listed) = (most.max(alive), l);
+        assert!(l <= 2 * most, "{l} listed, {most} alive");
+    }
+    let stands = db.segments();
+    assert!(listed > 6 * stands, "premise: {listed} beside {stands}");
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || db.near_alive() <= 2 * stands);
+    // Full once more, and then as long as what is alive now calls for.
+    for n in 0..listed / stands + 4 {
+        round(&mut db, n as u8);
+    }
+    let mut most = 4;
+    for n in 0..20 {
+        let (alive, l) = round(&mut db, n);
+        most = most.max(alive);
+        assert!(l <= 4 * most, "{l} listed, {most} alive");
+        assert!(l < listed, "{l} listed, as beside the held");
+    }
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
 }

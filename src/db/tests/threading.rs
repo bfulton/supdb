@@ -170,6 +170,37 @@ fn a_forked_child_leaves_the_long_forms_mappings_to_its_parent() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same of a handle that has written to a table it shares with the
+/// writer, which leaves the list of those that have.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_drop_of_a_handle_that_wrote_waits_for_nothing() {
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-wrote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        share_on_write: true,
+        sync: super::SyncPolicy::Explicit,
+        held_frames: false,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    while !h.put(b"b", b"2").unwrap() {
+        db.commit().unwrap();
+    }
+    assert!(h.wrote_shared.get(), "premise: a write of the handle's");
+    forked_beside_held_locks(&(&db, &h), |(_, h)| {
+        // SAFETY: the child's copy, which ends with it.
+        drop(unsafe { std::ptr::read(h) });
+    });
+    drop(h);
+    assert_eq!(db.shared.writer_slots.lock().unwrap().len(), 0);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The same of what the writer alone holds: its memo of decoded groups, whose
 /// slab is a mapped block where a memory is stated, and a table a `sync`
 /// handed to a seal, which the landing has replaced.
@@ -223,6 +254,8 @@ fn a_forked_child_gives_up_what_was_handed_over() {
     let freer = &sh.readers.freer;
     let parts = super::StateParts {
         forms: super::StateForms(Vec::new()),
+        #[cfg(feature = "testing")]
+        bytes: 0,
         _segs: Vec::new(),
     };
     freer.states.hand(super::RetireNode::alone(parts), freer);
@@ -271,6 +304,7 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
                 blocks.as_ref().map(|p| p.hold()),
                 pieces.as_ref().map(|p| p.hold()),
                 shared.trimmer.lock().unwrap(),
+                shared.writer_slots.lock().unwrap(),
             );
             held.wait();
             while waited() == before && !over.load(super::AtomicOrdering::SeqCst) {
