@@ -68,11 +68,10 @@ impl Db {
         dir.join(format!("direct-{id:08}.tmp"))
     }
 
-    /// The end-of-covered-sequence rides the file name so the rename that
-    /// publishes a segment also publishes, atomically, which WAL records it
-    /// covers. A crash between the rename and the WAL reset then leaves a
-    /// WAL whose covered prefix is skipped by sequence on replay instead of
-    /// replayed into duplicates.
+    /// The sequence a segment covers the log to rides its file's name, so the
+    /// manifest slot that names the segment says that of it too. A crash after
+    /// the slot and before the log files it covers are retired leaves records
+    /// that replay skips by sequence rather than takes twice.
     pub(super) fn seg_name(n: u64, end_seq: u64) -> String {
         format!("seg-{n:08}-{end_seq:016}.sup")
     }
