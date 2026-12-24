@@ -713,8 +713,13 @@ impl Reader {
     #[doc(hidden)]
     pub fn debug_key(&self, key: &[u8]) -> String {
         use std::fmt::Write as _;
-        let _e = self.entered();
+        let entered = self.entered();
+        // A read of the store's files as any: under a cipher a handle with a
+        // snapshot holds the cache for one from here.
+        self.zcensus_begin(false);
         let mut out = String::new();
+        let held = self.slot.is_some() && !self.shared.readers.page_is_idle_at(self.own());
+        let _ = write!(out, "cache held {held}; ");
         let mem = self.mem();
         let live = mem.slot_of(key, usize::MAX);
         let live_bound = mem.slot_of(key, self.len_bound.get());
@@ -865,6 +870,8 @@ impl Reader {
                 self.forms_bound()
             );
         }
+        // The sources are asked for of a store that failed, too.
+        let _ = entered.finish(Ok(()));
         out
     }
 

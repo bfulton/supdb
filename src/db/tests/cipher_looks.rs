@@ -2821,3 +2821,34 @@ fn an_open_looks_at_a_few_files_a_segment() {
         assert!(looked <= 16 * segs, "{looked} looks at {segs} segments");
     }
 }
+
+/// A handle asked where a key stands reads the store's files as its reads
+/// do: holding the cache for it, beside a snapshot too, whose handle holds
+/// nothing between its operations.
+#[test]
+fn a_keys_sources_are_read_under_a_hold_of_the_cache() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-debug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(4)),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..2_000u32 {
+        db.put(format!("k{i:08}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    let idle = || r.shared.readers.page_is_idle_at(r.own());
+    r.snapshot();
+    assert!(idle(), "premise: nothing held between two operations");
+    let said = r.debug_key(b"k00001000");
+    assert!(said.contains("partition 0"), "premise: {said}");
+    assert!(said.contains("cache held true"), "{said}");
+    assert!(idle(), "held past its end");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
