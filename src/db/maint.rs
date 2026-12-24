@@ -1352,6 +1352,7 @@ impl Maint {
             z_leaves_raw: false,
             fill_bounded: false,
             fill_wait: 0,
+            fill_refused: 0,
             fill_faults: 0,
             z_loading: false,
             z_commits_read: 0,
