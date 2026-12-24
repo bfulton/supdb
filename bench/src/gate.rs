@@ -250,6 +250,7 @@ pub fn is_comparator(arm: &str) -> bool {
             | "faster"
             | "faster-readcache"
             | "faster-smallpages"
+            | "faster-nocheckpoint"
     ) || crate::engines::prices_rocksdb(arm)
 }
 
