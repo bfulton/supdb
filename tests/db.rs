@@ -11084,9 +11084,14 @@ fn given_up_beside_a_landing(case: Landed) {
         ask(&mut db);
         assert!(db.upkeep_outran(), "the commit gave them up");
     }
+    let ended = r.upkeep_passes_ended();
     db.hold_upkeep_pinned(false);
     if !during {
         wait_for("the forms given up", || db.upkeep_outran());
+        if !writers {
+            // The pass drops what a landing carried as it ends.
+            wait_past("the pass's end", ended, || r.upkeep_passes_ended());
+        }
         db.hold_landing_swap(false);
         wait_past("the frozen table's landing", landed, || db.tables_landed());
         assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
@@ -11104,7 +11109,8 @@ fn given_up_beside_a_landing(case: Landed) {
         Landed::BeforeAFreeze => {
             r.snapshot();
             db.flush().unwrap();
-            assert_eq!(db.forms_in_states(), (0, true), "the snapshot's state");
+            // A sweep on another thread has the list in its hands a moment.
+            wait_for("the snapshot's state", || db.forms_in_states() == (0, true));
             assert!(db.forms_waiting_trim() > 0, "a trim is owed for it");
             r.release();
             db.put(&key(4), b"e");
@@ -11113,7 +11119,8 @@ fn given_up_beside_a_landing(case: Landed) {
     }
     wait_past("the trim", asked, || db.forms_trim_asked());
     assert!(db.upkeep_outran(), "the forms were given up");
-    assert_eq!(db.forms_in_states(), (0, false), "free before the trim");
+    // The thread asked frees what it was handed first, and then looks.
+    wait_for("the forms free", || db.forms_in_states() == (0, false));
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
