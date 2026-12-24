@@ -646,6 +646,134 @@ fn a_builders_job_that_panics_is_said_ended() {
     }
 }
 
+/// What the selector sizes its dwell by is reported by the collect of every
+/// build: how long each ran on its thread (`zselect::Build::spent`), one
+/// cancelled for the merge that took its partition too.
+#[test]
+fn the_builds_time_is_reported_to_the_selector() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-zspent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        zpages: ZPages::Always,
+        publish_in_background: false,
+        zpages_build_at_finish: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..40_000u32 {
+        db.append(format!("key-{i:06}").as_bytes(), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let MaintHome::Here(m) = &mut db.maint else {
+        panic!("the segment work is the writer's here");
+    };
+    let op = m.op();
+    let part = (m.segs().iter().find(|s| s.level > 0)).cloned();
+    drop(op);
+    let part = part.expect("a partition");
+    m.z_start(part.clone(), ZKind::Build, false);
+    let b = m.zbuild.take().expect("a build started");
+    crate::bytes::wait_for("the build's end", || b.job.is_finished());
+    let op = m.op();
+    m.z_collect(b);
+    drop(op);
+    let wall = m.shared.z.build_wall_us.load(AtomicOrdering::Relaxed);
+    assert!(wall > 0, "the premise: a build timed");
+    let spent = m.z_report.spent.as_micros() as u64;
+    assert_eq!(spent, wall);
+
+    m.z_report = zselect::Build::default();
+    Db::set_zhold(&m.shared.zbuild_hold, ZHOLD_START, true);
+    m.z_start(part, ZKind::Build, false);
+    let b = m.zbuild.take().expect("a build started");
+    b.cancel.store(true, AtomicOrdering::Release);
+    Db::set_zhold(&m.shared.zbuild_hold, ZHOLD_START, false);
+    crate::bytes::wait_for("the cancelled build's end", || b.job.is_finished());
+    let ran = b.started.elapsed();
+    let cancelled = |m: &Maint| m.shared.z.build_cancelled.load(AtomicOrdering::Relaxed);
+    let before = cancelled(m);
+    let op = m.op();
+    m.z_collect(b);
+    drop(op);
+    assert_eq!(cancelled(m), before + 1, "the premise: a build cancelled");
+    assert!(m.z_report.spent >= ran, "{:?}", m.z_report.spent);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The room of the stride form is weighed at the store's own prices as soon
+/// as it has them: the conversion's of a decode, the census's of a fault.
+#[test]
+fn the_stride_forms_room_is_weighed_at_the_stores_own_prices() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-zprice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let MaintHome::Here(m) = &mut db.maint else {
+        panic!("the segment work is the writer's here");
+    };
+    let prior = m.z_stride_price();
+    assert_eq!(
+        (prior.t_decode, prior.t_fault),
+        (
+            zselect::PRIOR_T_Z - zselect::PRIOR_T_HIT,
+            zselect::PRIOR_T_F
+        )
+    );
+    m.z_conv_decode = Some(3e-6);
+    m.shared.z.census_costs[0].store(200_000, AtomicOrdering::Relaxed);
+    let own = m.z_stride_price();
+    assert_eq!(own.t_decode, 3e-6);
+    assert!((own.t_fault - 219e-6).abs() < 1e-12, "{own:?}");
+
+    // A wait shorter than a decode is no fault cheaper than one: a store of
+    // ten times its room does not fit.
+    m.shared.z.census_costs[0].store(2_000, AtomicOrdering::Relaxed);
+    let own = m.z_stride_price();
+    let wait = zselect::FormCosts {
+        t_fault: 2e-6,
+        ..own
+    };
+    assert!(zselect::stride_fits(100, 1000, 0, wait), "the premise");
+    assert!(!zselect::stride_fits(100, 1000, 0, own), "{own:?}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store at rest that keeps the form files of a form it left wakes to
+/// retire them: a sleep with no deadline would keep them for good.
+#[test]
+fn a_store_at_rest_wakes_to_retire_the_form_files_it_kept() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-zretire-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let MaintHome::Here(m) = &mut db.maint else {
+        panic!("the segment work is the writer's here");
+    };
+    assert_eq!(m.clock_due(), None, "the premise: nothing else is due");
+    let hour = std::time::Duration::from_secs(3600);
+    let at = m.z_now() + hour;
+    m.zsel = zselect::ZSelect::retaining(at);
+    let due = m.clock_due().expect("a deadline");
+    assert!(
+        due <= hour && due >= at.saturating_sub(m.z_now()),
+        "{due:?}"
+    );
+    m.zsel = zselect::ZSelect::retaining(std::time::Duration::ZERO);
+    assert_eq!(m.clock_due(), Some(std::time::Duration::ZERO));
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A build at a merge's finish that panics gives its slot back as it
 /// unwinds (`ZFinishEnd`): the count of builds in flight is back to
 /// nothing, its name off the list, the wait for every build ends, and

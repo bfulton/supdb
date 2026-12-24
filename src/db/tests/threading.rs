@@ -51,8 +51,9 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
 
 /// The same of the memory a scan of the writer's left with it, the last
 /// holder of a frozen table's snapshot, and of what the parent had replaced
-/// and a handle still held: a commit refused in the child sweeps it, and the
-/// handle's leave does, which starts no trim thread there either.
+/// and a handle still held: a commit refused in the child sweeps, with that
+/// handle's pin gone, and the handle's leave does, which starts no trim thread
+/// there either.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_child_frees_nothing_its_parent_had_replaced() {
@@ -105,9 +106,14 @@ fn a_forked_child_frees_nothing_its_parent_had_replaced() {
     db.append(b"z", b"z");
     // A child each.
     forked_beside_held_locks(&db, drop);
-    forked_beside_held_locks(&(&db, &h), |(db, _)| {
+    forked_beside_held_locks(&(&db, &h), |(db, h)| {
         // SAFETY: the child's copy, which ends with it.
         let mut db = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(db) });
+        // What the snapshot holds is any sweep's to free from here.
+        let pin = h.slot.expect("a handle's slot");
+        db.shared
+            .readers
+            .unpin_snapshot(&db.shared.readers.slots[pin]);
         assert!(db.commit().is_err());
     });
     forked_beside_held_locks(&(&db, &h), |(_, h)| {
@@ -164,23 +170,113 @@ fn a_forked_child_leaves_the_long_forms_mappings_to_its_parent() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same of what the writer alone holds: its memo of decoded groups, whose
+/// slab is a mapped block where a memory is stated, and a table a `sync`
+/// handed to a seal, which the landing has replaced.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_drop_leaves_the_memo_and_a_handed_table() {
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-memo-{}", std::process::id()));
+    for memo in [true, false] {
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = super::Options {
+            memory_budget: memo.then_some(1 << 30),
+            adaptive_shape: !memo,
+            seal_bytes: 1 << 40,
+            ..super::Options::default()
+        };
+        let mut db = super::Db::create(&d, opts).unwrap();
+        for i in 0..4000u32 {
+            db.put(&(i * 7919 % 4000).to_be_bytes(), &[1; 100]);
+        }
+        db.commit().unwrap();
+        if memo {
+            let held = db.r.zmemo.slab_made();
+            assert!(held >= 128 << 10, "premise: a mapped slab: {held}");
+        } else {
+            db.sync().unwrap();
+            crate::bytes::wait_for("the handed table's replacing", || {
+                db.tail_swaps() != (0, 0) && db.shared.retired.len() == 0 && {
+                    let handed = db.mem_handed.as_ref().expect("premise: a table handed");
+                    std::sync::Arc::strong_count(handed) == 1
+                }
+            });
+        }
+        forked_beside_held_locks(&db, drop);
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// And of what the parent's sweeps had handed to its trim thread, which the
+/// child has not: it gives that up, and hands over nothing of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_child_gives_up_what_was_handed_over() {
+    use super::snapshot_ends::{form_swept, hold_frees, threaded};
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-given-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let db = super::Db::create(&d, threaded()).unwrap();
+    let sh = db.shared.clone();
+    hold_frees(&sh, true);
+    form_swept(&sh, super::FREED_HERE);
+    let freer = &sh.readers.freer;
+    let parts = super::StateParts {
+        forms: super::StateForms(Vec::new()),
+        _segs: Vec::new(),
+    };
+    freer.states.hand(super::RetireNode::alone(parts), freer);
+    let none = || {
+        let forms = sh.retired_forms.given.load(super::AtomicOrdering::Relaxed);
+        let states = freer.states.given.load(super::AtomicOrdering::Relaxed);
+        forms.is_null() && states.is_null()
+    };
+    assert!(!none(), "premise: handed over, and not freed");
+    forked_beside_held_locks(&db, |db| {
+        let left = none();
+        form_swept(&sh, super::FREED_HERE);
+        drop(db);
+        if !(left && none()) {
+            // SAFETY: the child's end, with nothing run on the way.
+            unsafe { libc::_exit(1) };
+        }
+    });
+    hold_frees(&sh, false);
+    db.close().unwrap();
+    assert!(none(), "the parent's own are freed");
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `child` run on a copy of `of` in a forked child, every lock the store's
 /// memory goes back through, and its trim thread's, held by another thread of
-/// this process at the fork.
+/// this process at the fork: the lists of mapped blocks until the fork waits
+/// for them, or has returned. One such fork at a time: a second thread that
+/// took the lists as the first let them go would hold them from a fork that has
+/// the lock its own waits for.
 #[cfg(target_os = "linux")]
 fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let shared = of.store();
     let (blocks, pieces) = (shared.block_pool.clone(), shared.piece_pool.clone());
     let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let waited = || super::blocks::LIVE_WAITED.load(super::AtomicOrdering::SeqCst);
     let status = std::thread::scope(|s| {
         s.spawn(|| {
+            let lists = (super::blocks::refused_ones(), super::blocks::live());
+            let before = waited();
             let _locks = (
-                super::blocks::hold_live(),
                 blocks.as_ref().map(|p| p.hold()),
                 pieces.as_ref().map(|p| p.hold()),
                 shared.trimmer.lock().unwrap(),
             );
             held.wait();
+            while waited() == before && !over.load(super::AtomicOrdering::SeqCst) {
+                std::thread::yield_now();
+            }
+            drop(lists);
             forked.wait();
         });
         held.wait();
@@ -190,10 +286,14 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
             // SAFETY: calls with no memory of this process's in them.
             unsafe {
                 libc::alarm(10);
+                if !super::blocks::lists_are_free() {
+                    libc::_exit(2);
+                }
                 child(std::ptr::read(of));
                 libc::_exit(0);
             }
         }
+        over.store(true, super::AtomicOrdering::SeqCst);
         forked.wait();
         let mut status = 0;
         // SAFETY: this test's own child, waited for once.

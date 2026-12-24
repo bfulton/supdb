@@ -1535,21 +1535,26 @@ impl Reader {
         mems.extend(st.replaced().iter().map(|m| (3, m.clone())));
         let mut rets = FormTally::default();
         let mut rets_n = 0u64;
-        self.shared.retired.census(rd, |b| {
-            rets_n += 1;
-            if !b.forms_moved.load(AtomicOrdering::Relaxed) {
-                for slot in b.forms.iter().flat_map(|f| f.iter()) {
-                    let p = slot.load(AtomicOrdering::Relaxed);
-                    if p.is_null() {
-                        continue;
-                    }
-                    // SAFETY: held by the retired state until it is freed.
-                    let cf = unsafe { &*p };
-                    if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
-                        rets.add(&cf.form);
-                    }
+        let mut of_state = |seen: &mut CensusSeen, forms: &[Box<[AtomicPtr<CanonicalForm>]>]| {
+            for slot in forms.iter().flat_map(|f| f.iter()) {
+                let p = slot.load(AtomicOrdering::Relaxed);
+                if p.is_null() {
+                    continue;
+                }
+                // SAFETY: held by the retired state until it is freed, or by
+                // what it handed over of itself (`State::hand_parts`).
+                let cf = unsafe { &*p };
+                if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
+                    rets.add(&cf.form);
                 }
             }
+        };
+        rd.freer
+            .states
+            .census(rd, |f| of_state(&mut seen, &f.forms.0));
+        self.shared.retired.census(rd, |b| {
+            rets_n += 1;
+            of_state(&mut seen, &b.forms);
             let sp = b.snap.load(AtomicOrdering::Relaxed);
             if !sp.is_null() && seen.snaps.insert(sp as usize) {
                 // SAFETY: as the state's forms above.
@@ -2298,14 +2303,28 @@ impl Reader {
         }
         let fr_ix = 1 + l0.len();
         let mem_ix = fr_ix + st.frozen.len();
+        // The live table first and once: a tombstone there ends the key.
+        let (mut n, mut ended) = (0, false);
+        if !mem_empty {
+            if let Some(l) = mem
+                .get_with(hash, key, self.len_bound.get())
+                .map(|e| mem.look(e))
+            {
+                (n, ended) = match &l.copy {
+                    Some(c) => (c.0.len() as u64, c.1),
+                    None => mem.chain_counted(hash, key, l.e, self.wm()),
+                };
+            }
+        }
         // The newest-first pass tombstones require, and what it found of
         // each source it probed.
-        let (start, probed) = if tombs {
-            self.tomb_pass(st, l0, key, kw, hash, mem_empty, &words)
+        let (start, probed) = if ended {
+            (mem_ix, Probed::default())
+        } else if tombs {
+            self.tomb_below::<true>(st, l0, key, kw, &words, Probed::default())
         } else {
             (0, Probed::default())
         };
-        let mut n = 0u64;
         if start == 0 {
             if let Some(seg) = part {
                 // As the read's dispatch: the gate asked here, so that the
@@ -2346,31 +2365,7 @@ impl Reader {
                 _ => fr.get_with(Reader::frozen_hash(fr, key, kw), key, MemTable::ALL),
             };
             if let Some(e) = got {
-                n += u64::from(e.count);
-            }
-        }
-        if mem_ix >= start && !mem_empty {
-            let got = match probed.mem {
-                Some(got) => got,
-                None => mem
-                    .get_with(hash, key, self.len_bound.get())
-                    .map(|e| mem.look(e)),
-            };
-            if let Some(l) = got {
-                let (live, tomb) = match &l.copy {
-                    Some(c) => (c.0.len(), c.1),
-                    None => {
-                        let (live, tomb) = mem.live_chain(l.e, self.wm());
-                        (live.len(), tomb)
-                    }
-                };
-                // A tombstone ends the key here: also one a handle's write
-                // of the key laid in a shared table after the read asked
-                // whether the store had any.
-                if tomb {
-                    n = 0;
-                }
-                n += live as u64;
+                n += u64::from(e.values());
             }
         }
         Ok(n)

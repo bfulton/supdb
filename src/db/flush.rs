@@ -414,7 +414,6 @@ impl Db {
         );
         let old = self.publish_writer(|cur| State {
             forms: Reader::forms_for(&cur.segs),
-            forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
             forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -1527,8 +1526,9 @@ impl Db {
             if replaced {
                 break;
             }
-            let (ahead, room) = self.frozen_room();
-            by_bytes |= !room && ahead < FROZEN_CAP;
+            let short = self.frozen_room().1;
+            let room = short.is_none();
+            by_bytes |= short == Some(Short::Bytes);
             // Before the freeze, not only before the wait: frozen under a
             // fresh table with its seal failed and the queue going on, the
             // handed table would sit in the list for no landing to retire,
@@ -2178,7 +2178,6 @@ impl Db {
     ) -> State {
         State {
             forms: Reader::forms_for(&cur.segs),
-            forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
             forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -2394,10 +2393,11 @@ impl Db {
             Db::resolve_frozen_bytes(opts, platform),
             AtomicOrdering::Relaxed,
         );
-        shared.auto_cache_bytes.store(
-            Db::resolve_auto_cache(opts, platform),
-            AtomicOrdering::Relaxed,
-        );
+        let own = Db::resolve_auto_cache(opts, platform);
+        shared.auto_cache_bytes.store(own, AtomicOrdering::Relaxed);
+        let floor = own.max(opts.scan_cache_bytes);
+        let caches = &shared.own().cache_floor;
+        caches.store(floor, AtomicOrdering::Relaxed);
         let most = Db::trim_most_of(Some(limit));
         shared.trim_most.store(most, AtomicOrdering::Relaxed);
         {
@@ -2612,7 +2612,6 @@ impl Db {
         let old = self.publish_writer(|cur| {
             let mut next = State {
                 forms: Reader::forms_for(&cur.segs),
-                forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
                 forms_at: AtomicUsize::new(FORMS_AT_NONE),

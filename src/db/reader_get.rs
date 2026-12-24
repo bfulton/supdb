@@ -919,6 +919,8 @@ impl Reader {
             cond_again: self.cond_again.get(),
             cache_bindings: ld(&sh.cache_bindings),
             cache_growths: ld(&sh.cache_growths),
+            cache_cuts: ld(&sh.cache_cuts[0]),
+            cache_cuts_returned: ld(&sh.cache_cuts[1]),
             cache_copies_grants: ld(&sh.cache_copies_grants),
             cache_copies_revokes: ld(&sh.cache_copies_revokes),
             forms_trims: ld(&sh.trims),
@@ -1939,6 +1941,113 @@ impl Reader {
         }
     }
 
+    /// Whether the newest value `key` holds is `expect` (`None` for a key
+    /// that holds none): what a conditional write asks.
+    pub(super) fn holds_newest(&self, key: &[u8], expect: Option<&[u8]>) -> Result<bool> {
+        let entered = self.entered();
+        self.read_begin();
+        let mut got = Vec::new();
+        let n = self.newest_in::<false>(self.state(), key, &mut got);
+        let n = entered.finish(n)?;
+        Ok((n > 0).then_some(got.as_slice()) == expect)
+    }
+
+    /// The newest value `key` holds in `st`, into `out`, and one for it, or
+    /// zero for a key that holds none. The sources are asked newest first,
+    /// and the first that holds a value of the key or a tombstone over it
+    /// answers, from that one value: what this costs does not follow what
+    /// the key holds. With `BELOW` the live table is left out, its caller
+    /// having found the key in it nowhere.
+    #[inline(never)]
+    pub(super) fn newest_in<const BELOW: bool>(
+        &self,
+        st: &State,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<u64> {
+        let mut found = |v: Option<&[u8]>| {
+            out.clear();
+            out.extend_from_slice(v.unwrap_or_default());
+            Ok(u64::from(v.is_some()))
+        };
+        let (segs, mem) = (&st.segs, &*st.mem);
+        let mem_empty = BELOW || mem.is_empty();
+        let kw = Reader::table_word(st, mem_empty, key);
+        let np = segs.partition_point(|s| s.level > 0);
+        let at = st.part_of(key);
+        if np == 0 {
+            self.count_unshaped();
+        }
+        if !mem_empty {
+            let hash = kw.map_or(0, |kw| mem.prefetch_hashed(mem.hash_with(key, kw)));
+            let look = mem
+                .get_with(hash, key, self.len_bound.get())
+                .map(|e| mem.look(e));
+            if let Some(l) = look {
+                let newest = match &l.copy {
+                    Some(c) => match c.0.values().next_back() {
+                        None => c.1.then_some(None),
+                        v => Some(v),
+                    },
+                    None => mem.chain_newest(l.e, self.wm()),
+                };
+                if let Some(v) = newest {
+                    return found(v);
+                }
+            }
+        }
+        for fr in st.frozen.iter().rev() {
+            let e = fr.get_with(Reader::frozen_hash(fr, key, kw), key, MemTable::ALL);
+            if let Some(v) = e.and_then(|e| fr.chain_newest(e, SEE_ALL)) {
+                return found(v);
+            }
+        }
+        let raw = |seg: &Seg, w: SegWord, out: &mut Vec<u8>| {
+            seg.raw()
+                .newest_hashed(key, seg.bits(w), out)
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
+        };
+        let l0 = st.pieces_over(np, at);
+        let mut words = PieceWords::unasked();
+        words.ask_all(l0, key);
+        for (j, seg) in l0.iter().rev().enumerate() {
+            if let Some(w) = words.held(j, seg, key) {
+                if let Some(is) = raw(seg, w, out)? {
+                    return Ok(u64::from(is));
+                }
+            }
+        }
+        let mut word = None;
+        let part = segs[..np]
+            .get(at)
+            .filter(|s| s.may_hold_lazy(key, &mut word));
+        let Some(seg) = part else { return Ok(0) };
+        // Through its form file where that serves it, whose block holds
+        // the few values most keys have: the raw form's pages may be out.
+        if self.opts.zpages != ZPages::Off && self.z_on() {
+            let n = self.part_count_z(seg, key)?;
+            if n <= u64::from(super::memtable::COUNT_WALKED) {
+                return self.newest_z(seg, key, out).map(|n| n.min(1));
+            }
+        }
+        let w = word.unwrap_or_else(|| seg.word(key));
+        Ok(u64::from(raw(seg, w, out)? == Some(true)))
+    }
+
+    /// The last of the values of `key` that a read of its partition hands
+    /// over, through the partition's form file, into `out`, and how many.
+    fn newest_z(&self, seg: &Seg, key: &[u8], out: &mut Vec<u8>) -> Result<u64> {
+        let mut last = |v: &[u8]| {
+            out.clear();
+            out.extend_from_slice(v);
+        };
+        self.part_read_z(seg, key, &mut last, |seg, f| {
+            seg.raw()
+                .read_all_fixed_hashed(key, seg.bits(seg.word(key)), f)
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
+        })
+    }
+
     /// The key's word under the live table's seed for a read over every
     /// source (`read_sources`, `count_in`), taken only where a table will
     /// ask for it. With the live table empty and no frozen table standing,
@@ -1966,7 +2075,6 @@ impl Reader {
         words: &PieceWords,
     ) -> (usize, Probed<'s>) {
         let mem = &*st.mem;
-        let fr_ix = 1 + l0.len();
         let mut probed = Probed::default();
         if !mem_empty {
             let got = mem
@@ -1975,9 +2083,26 @@ impl Reader {
             let masked = got.as_ref().is_some_and(|l| mem.look_tomb(l, self.wm()));
             probed.mem = Some(got);
             if masked {
-                return (fr_ix + st.frozen.len(), probed);
+                return (1 + l0.len() + st.frozen.len(), probed);
             }
         }
+        self.tomb_below::<false>(st, l0, key, kw, words, probed)
+    }
+
+    /// `tomb_pass` below the live table, for a read (`COUNT` false) and for
+    /// a count, which reads no value and so walks no long chain of a frozen
+    /// table for its tombstone.
+    #[inline(always)]
+    pub(super) fn tomb_below<'s, const COUNT: bool>(
+        &self,
+        st: &'s State,
+        l0: &[std::sync::Arc<Seg>],
+        key: &[u8],
+        kw: Option<KeyWord>,
+        words: &PieceWords,
+        mut probed: Probed<'s>,
+    ) -> (usize, Probed<'s>) {
+        let fr_ix = 1 + l0.len();
         // The frozen tables newest first: the newest holding a tombstone is
         // the cut.
         for (i, fr) in st.frozen.iter().enumerate().rev() {
@@ -1985,7 +2110,15 @@ impl Reader {
             if let Some(slot) = probed.frozen.get_mut(i) {
                 *slot = Some(got);
             }
-            if got.is_some_and(|e| fr.has_tomb(e, SEE_ALL)) {
+            let tomb = |e: Entry<'_>| {
+                if COUNT {
+                    fr.chain_counted(Reader::frozen_hash(fr, key, kw), key, e, SEE_ALL)
+                        .1
+                } else {
+                    fr.has_tomb(e, SEE_ALL)
+                }
+            };
+            if got.is_some_and(tomb) {
                 return (fr_ix + i, probed);
             }
         }

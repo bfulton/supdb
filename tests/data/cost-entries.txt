@@ -203,8 +203,8 @@ Reader::delete	-	main #30: a write through a handle under the held log (Options:
 Reader::rmw	shared_rmw,shared_rmw_resized,shared_rmw_appended
 Reader::put_if	-	a write on condition through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put, as Reader::put
 Reader::delete_if	-	the same write's delete, as Reader::delete
-Db::put_if	-	a write on condition: a point read, which the read probes count through read_all, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
-Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, which work counts
+Db::put_if	-	a write on condition: a look at the key's newest value (Reader::holds_newest), the gap, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
+Db::delete_if	-	the same write's delete: the same look, and Db::delete's path, which work counts
 Blob::key_row_crc	-	the row an ordered index is bound to, read at a segment's open and a merge input's, once a segment, at no key or step of an operation
 Blob::check_as_read	-	an opened segment's source made the checked one in place (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 Blob::verify_key_pieces	-	the segment work's verify ahead of the reads under KeyCheck::AtFirstRead, a batch at a time off every read's path, at no key, entry, block or step of an operation

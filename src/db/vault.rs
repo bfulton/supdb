@@ -7489,6 +7489,21 @@ fn link(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
+/// The file at `from` taken out of service: renamed to `dead`, for its
+/// caller to unlink later, and true; or removed now, and false, where the
+/// rename fails or the store is under a cipher. A form file's envelope is
+/// found there by its segment's (`Vault::companion`), so one kept under
+/// another name would be taken back into service, and the unlink of that
+/// name could fall on the envelope of the file built in its place.
+pub(crate) fn put_aside(from: impl AsRef<Path>, dead: &Path) -> bool {
+    let from = from.as_ref();
+    if under(from.parent().unwrap_or(from)).is_none() && rename(from, dead).is_ok() {
+        return true;
+    }
+    let _ = remove_file(from);
+    false
+}
+
 /// `std::fs::remove_file`.
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     door("removes a file");

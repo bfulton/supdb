@@ -143,20 +143,29 @@ pub(super) struct StoreBytes {
     pub(super) cache_floor: AtomicUsize,
     /// Of a memory stated, what each of the two caches may hold of its floor
     /// as the room was last read (`StoreBytes::grant`), the writer's and the
-    /// handles'.
+    /// handles'; no bound where none is.
     pub(super) cache_grants: [AtomicUsize; 2],
-    /// What the block caches were granted past their own budget and have
-    /// not filled, together (`Reader::grant_to`): memory no reading of the
-    /// process sees and that a cache takes without asking.
-    pub(super) unfilled: OwnLine,
+    /// What the callers' handles were granted past the caches' own budget
+    /// and have not filled, together (`Reader::grant_to`), and the writer's
+    /// budget as it has grown and was cut, zero where it has not: the forms
+    /// that stand beside its cache are of it (`StoreBytes::unfilled`).
+    pub(super) handles_unfilled: OwnLine,
+    pub(super) writer_grown: OwnLine,
     /// The bytes of the canonical forms the writer replaced that wait for a
     /// pin (`Shared::retired_forms`).
     pub(super) forms_kept: std::sync::Arc<AtomicUsize>,
+    /// Of `forms_kept`, what two sweeps have left waiting, and so what a
+    /// pin holds: what one leaves the first time may be held by the
+    /// operation the sweep is made in (`RetireList::sweep`).
+    pub(super) forms_held: std::sync::Arc<AtomicUsize>,
     /// The bytes of the published forms the writer's table has replaced
     /// with copies of its own and no publish has retired yet: what a pass
     /// has made beside what stands, counted with the retired ones against
     /// the bound on both (`Reader::held_forms_past`).
     pub(super) forms_over: AtomicUsize,
+    /// The bytes of the forms the builder ahead has made and the writer has
+    /// not taken (`FormsMade`).
+    pub(super) forms_made: AtomicUsize,
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -171,6 +180,35 @@ pub(super) struct StoreBytes {
     /// the writer's and the handles', by the count the caches are held to
     /// (`Reader::fbytes`), and what is idle or a slab's free parts here.
     pub(super) forms: std::sync::OnceLock<Pool>,
+}
+
+/// Forms made that no cache counts yet, in the store's count of them
+/// (`StoreBytes::forms_made`) until a cache takes them or they are dropped,
+/// whichever thread does either.
+pub(super) struct FormsMade {
+    pub(super) own: std::sync::Arc<StoreBytes>,
+    pub(super) bytes: usize,
+}
+
+impl FormsMade {
+    pub(super) fn add(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        let all = &self.own.forms_made;
+        all.fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
+
+    /// `bytes` of them a cache's, which counts them from here.
+    pub(super) fn taken(&mut self, bytes: usize) {
+        self.bytes -= bytes;
+        let all = &self.own.forms_made;
+        all.fetch_sub(bytes, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Drop for FormsMade {
+    fn drop(&mut self) {
+        self.taken(self.bytes);
+    }
 }
 
 /// A count on a line of its own: the writer's thread and the handles' each
@@ -260,8 +298,14 @@ impl StoreBytes {
         }
         let memos = opts.memory_budget.map_or(0, zselect::stated_memos);
         self.memos_most.store(memos, AtomicOrdering::Relaxed);
-        // A store that keeps no room grants nothing by its readings.
-        let first = if opts.seal_room { floor / 16 } else { floor };
+        // A store that keeps no room grants nothing by its readings, and one
+        // with no memory stated, or a budget given, nothing at all.
+        let granted = opts.memory_budget.is_some() && opts.scan_cache_bytes == 0;
+        let first = match granted {
+            true if opts.seal_room => floor / 16,
+            true => floor,
+            false => usize::MAX,
+        };
         for grant in &self.cache_grants {
             grant.store(first, AtomicOrdering::Relaxed);
         }
@@ -283,7 +327,7 @@ impl StoreBytes {
     /// one of them took is in the forms' count and its cache's both, and of
     /// a memory stated a file its writer announced and reads back is in the
     /// plaintext and in what was announced: counted twice, to the safe side.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 10] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 11] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -307,12 +351,57 @@ impl StoreBytes {
                 "forms pins keep",
                 ld(&self.forms_kept) + ld(&self.forms_over),
             ),
+            ("forms being made", ld(&self.forms_made)),
         ]
     }
 
     /// Every owner's bytes together.
     pub(super) fn total(&self) -> u64 {
         self.by_owner().iter().map(|(_, n)| n).sum()
+    }
+
+    /// What the canonical forms beside the writer's cache take of its
+    /// budget: the ones pins hold, up to the quarter of `own` that
+    /// `Reader::held_forms_past` holds those to, or of what a stated memory
+    /// has granted of it, and the ones being made. Not the ones that wait
+    /// for a sweep: a form the cache has shed is one of them until it comes,
+    /// and counted, each shed would ask for another.
+    #[inline]
+    pub(super) fn forms_beside(&self, own: usize) -> usize {
+        self.held_beside(own) + self.forms_made.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Of `forms_beside`, the ones pins hold.
+    #[inline]
+    pub(super) fn held_beside(&self, own: usize) -> usize {
+        match self.forms_held.load(AtomicOrdering::Relaxed) {
+            0 => 0,
+            held => self.held_of(held, own),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn held_of(&self, held: usize, own: usize) -> usize {
+        let grant = self.cache_grants[0].load(AtomicOrdering::Relaxed);
+        held.min(own.min(grant) / 4)
+    }
+
+    /// What the block caches were granted and have not filled: memory no
+    /// reading of the process sees and that a cache takes without asking.
+    /// Of the writer's budget it is what its cache and the forms beside it
+    /// leave, so that forms dropped before the cache took them are its to
+    /// fill again. The cache is read first: a form taken meanwhile is in
+    /// neither reading, and never in both.
+    pub(super) fn unfilled(&self) -> usize {
+        let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Acquire);
+        let handles = ld(&self.handles_unfilled);
+        let grown = ld(&self.writer_grown);
+        if grown == 0 {
+            return handles;
+        }
+        let held = ld(&self.writers) + self.forms_beside(ld(&self.cache_floor));
+        handles + grown.saturating_sub(held)
     }
 
     /// The memory as the store reads it: the caller's statement
@@ -503,10 +592,11 @@ pub(super) struct Room {
     /// be, and left out of the room ahead of it (`Options::room_top`).
     pub(super) copy_most: AtomicUsize,
     /// The readings made; what the other owners and the kernel held at
-    /// the last; and the step, the most that grew from one reading to the
-    /// next.
+    /// the last, and of it what the block caches were promised and had not
+    /// taken; and the step, the most that grew from one reading to the next.
     pub(super) reads: AtomicU64,
     pub(super) held: AtomicU64,
+    pub(super) promised: AtomicU64,
     pub(super) step: AtomicU64,
     /// The store's landings at the last reading (`Room::stepped`).
     pub(super) landings: AtomicU64,
@@ -515,8 +605,8 @@ pub(super) struct Room {
     pub(super) fell: std::sync::atomic::AtomicBool,
     /// The level-0 pieces that may stand unmerged before the writer waits
     /// on the merges (`Db::pieces_over`): one table's share of the room,
-    /// the top last read at `vault::PIECE_STANDING_BYTES` a piece, `usize::MAX`
-    /// with no top.
+    /// the top last read or `SEAL_CAP_FLOOR` where that is more, at
+    /// `vault::piece_standing_bytes` a piece; `usize::MAX` with no top.
     pub(super) piece_allow: AtomicUsize,
     /// The readings with the fewest pieces standing and the most, each
     /// with what the others and the kernel held at it: the store's own
@@ -580,6 +670,7 @@ impl Default for Room {
             copy_most: AtomicUsize::new(0),
             reads: AtomicU64::new(0),
             held: AtomicU64::new(0),
+            promised: AtomicU64::new(0),
             step: AtomicU64::new(0),
             landings: AtomicU64::new(0),
             fell: std::sync::atomic::AtomicBool::new(false),
@@ -612,19 +703,23 @@ impl Room {
     /// A reading's `held`, what the other owners and the kernel hold,
     /// taken into the step: the most it has grown since the reading
     /// before, over every pair of readings with at most one landing
-    /// between them. `landings`: the store's landings so far. Readings in
+    /// between them. What of the growth is `promised`, memory a block
+    /// cache was granted since and has not taken, is no growth: it is in
+    /// `held` ahead of its taking, and left out of the room by that.
+    /// `landings`: the store's landings so far. Readings in
     /// reach come at every landing, so two with more landings between
     /// them were apart for a stretch out of reach, and what grew over that
     /// stretch is no measure of what grows between two readings.
-    pub(super) fn stepped(&self, held: u64, landings: u64) -> u64 {
-        let was_at = self.landings.swap(landings, AtomicOrdering::Relaxed);
-        if self.reads.fetch_add(1, AtomicOrdering::Relaxed) > 0 && landings <= was_at + 1 {
-            let was = self.held.load(AtomicOrdering::Relaxed);
-            self.step
-                .fetch_max(held.saturating_sub(was), AtomicOrdering::Relaxed);
+    pub(super) fn stepped(&self, held: u64, promised: u64, landings: u64) -> u64 {
+        let at = AtomicOrdering::Relaxed;
+        let was_at = self.landings.swap(landings, at);
+        let was = self.held.swap(held, at);
+        let promised = promised.saturating_sub(self.promised.swap(promised, at));
+        if self.reads.fetch_add(1, at) > 0 && landings <= was_at + 1 {
+            let grew = held.saturating_sub(was).saturating_sub(promised);
+            self.step.fetch_max(grew, at);
         }
-        self.held.store(held, AtomicOrdering::Relaxed);
-        self.step.load(AtomicOrdering::Relaxed)
+        self.step.load(at)
     }
 
     /// A reading's pieces: the allowance its top gives them, the two
@@ -640,9 +735,15 @@ impl Room {
     /// writer waits sooner. Of a stated memory, whose owners are counted
     /// without the pieces, `part` is theirs whatever is left the tables:
     /// a cache that filled took the allowance with the tops, and a commit
-    /// waited for every piece standing to be merged beside its scans.
-    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize, part: u64) {
-        let allow = (top as u64).max(part) / self.piece_bytes.max(1);
+    /// waited for every piece standing to be merged beside its scans. And
+    /// never less than the least a table is sealed at (`SEAL_CAP_FLOOR`),
+    /// which the store takes whatever the top: a reading that left no top
+    /// had the writer wait on the merges for a few dozen pieces, whose
+    /// bytes are less than a merge itself takes. `each`: what a piece costs
+    /// where a test's seam says so, at least the store's own figure.
+    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize, part: u64, each: u64) {
+        let share = (top as u64).max(part).max(SEAL_CAP_FLOOR as u64);
+        let allow = share / self.piece_bytes.max(each).max(1);
         let allow = usize::try_from(allow).unwrap_or(usize::MAX);
         self.piece_allow.store(allow, AtomicOrdering::Relaxed);
         if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {
@@ -1739,16 +1840,6 @@ pub(super) enum SharedIf {
     Vacant(usize),
 }
 
-/// The newest of the values `vals` holds, the end of each in `ends`
-/// (`Reader::read_values`): none where the key read no value.
-pub(super) fn newest_of<'v>(vals: &'v [u8], ends: &[usize]) -> Option<&'v [u8]> {
-    match *ends {
-        [] => None,
-        [end] => Some(&vals[..end]),
-        [.., start, end] => Some(&vals[start..end]),
-    }
-}
-
 /// The bits of `Shared::cond_hold`: the two hold points a test may set
 /// (`Reader::hold_cond_inserts`, `Reader::hold_rmw_reads`), and the one a
 /// write held at either sets while it waits; and the writer's own hold past
@@ -2041,6 +2132,10 @@ pub(super) const HOLLOW_FREE: usize = 64;
 pub(super) const HOLLOW_SHARE: usize = 100;
 pub(super) const HOLE_SHARE: usize = 16;
 
+/// The values of a chain a count walks sooner than ask the entry a second
+/// time (`MemTable::chain_counted`).
+pub(super) const COUNT_WALKED: u32 = 16;
+
 pub(super) struct MemEntry {
     /// The high half of the key's hash: what the index derives a slot
     /// and its tag from, and what a rebuild reinserts by. The low half
@@ -2053,8 +2148,15 @@ pub(super) struct MemEntry {
     /// chunk's bytes; 0 = no chunk, which of the published entries only a
     /// key a dropped batch brought has (`MemTable::unlink_staged`).
     pub(super) head: AtomicU64,
-    pub(super) count: AtomicU32,
+    /// The chain's live values, and in `TOMB_BELOW` whether a tombstone
+    /// sits in it: the one writer's hashed table keeps the mark
+    /// (`MemTable::count_kept`), a shared table does not. One word, so that
+    /// the mark costs a write no store of its own.
+    pub(super) kept: AtomicU32,
 }
+
+/// The mark in `MemEntry::kept` of a chain a tombstone sits in.
+pub(super) const TOMB_BELOW: u32 = 1 << 31;
 
 impl MemEntry {
     /// The chain's newest chunk, `NO_CHUNK` for none.
@@ -2076,7 +2178,8 @@ pub(super) struct Entry<'a> {
     pub(super) head: u64,
     pub(super) key_off: u32,
     pub(super) klen: u16,
-    pub(super) count: u32,
+    /// `MemEntry::kept`, read by `Entry::values`.
+    pub(super) kept: u32,
     pub(super) _table: std::marker::PhantomData<&'a MemTable>,
 }
 
@@ -2121,13 +2224,18 @@ impl<'a> Entry<'a> {
             head: e.chain_head(),
             key_off: e.key_off,
             klen: e.klen,
-            count: e.count.load(AtomicOrdering::Relaxed),
+            kept: e.kept.load(AtomicOrdering::Relaxed),
             _table: std::marker::PhantomData,
         }
     }
 
     pub(super) fn key_len(&self) -> u32 {
         u32::from(self.klen)
+    }
+
+    /// The live values of the chain, as the entry counts them.
+    pub(super) fn values(&self) -> u32 {
+        self.kept & !TOMB_BELOW
     }
 }
 
@@ -2418,6 +2526,9 @@ pub(super) const ARENA_SHIFT: u32 = 22;
 /// many as it takes where it does not, to the run's seal. The arena addresses `ARENA_BLOCKS`
 /// of them, four gigabytes of one run.
 pub(super) const STREAM_SHIFT: u32 = 20;
+/// What of a fresh block of a record stream is given its pages in one call
+/// (`ByteArena::pages_to`).
+pub(super) const STREAM_STEP: usize = 64 << 10;
 /// A streamed table reading its keys in place marks an entry whose key is a copy in `keys` after all -- one that
 /// straddles two of the stream's blocks, or sits past two gigabytes of the
 /// run -- by this bit in its key offset, which no stream offset below it
@@ -2497,6 +2608,12 @@ pub(super) struct ArenaTail {
     pub(super) next_block: usize,
     /// The tail's block: its logical start.
     pub(super) block_start: usize,
+    /// `reserve_contig` alone: where the pages of the tail's block end that
+    /// need no making, its end for a block used before.
+    pub(super) ready: usize,
+    /// `reserve_contig` alone: the blocks mapped fresh that the tail has not
+    /// entered yet.
+    pub(super) fresh: Vec<usize>,
     /// Blocks below this were offered to `recycle_below` already.
     pub(super) recycled: usize,
     /// Blocks taken out of the arena under an epoch, their memory handed
@@ -2894,25 +3011,10 @@ impl ByteArena {
         n: usize,
     ) -> std::io::Result<usize> {
         let off = t.at;
-        let room = t.block_end - t.at;
-        if n <= room && t.block_end > 0 {
+        if t.at + n <= t.ready && t.ready > 0 {
             t.at += n;
         } else {
-            self.contig_blocks(t, n - room)?;
-            let mut left = n - room;
-            loop {
-                let b = t.next_block;
-                self.block_at(&mut t.free, b)
-                    .expect("made by contig_blocks above");
-                t.block_start = b << self.shift;
-                t.block_end = t.block_start + self.block_len();
-                t.next_block = b + 1;
-                if left <= self.block_len() {
-                    t.at = t.block_start + left;
-                    break;
-                }
-                left -= self.block_len();
-            }
+            self.contig_past(t, n)?;
         }
         // One writer, so a load and a store: the locked add was twenty
         // cycles a reservation, three or four a put.
@@ -2921,6 +3023,71 @@ impl ByteArena {
             AtomicOrdering::Relaxed,
         );
         Ok(off)
+    }
+
+    /// Writer: the tail moved over `n` bytes that end past `ready`, through
+    /// the blocks they run into, each given its pages as far as the tail goes
+    /// in it (`pages_to`).
+    #[cold]
+    #[inline(never)]
+    fn contig_past(&self, t: &mut ArenaTail, n: usize) -> std::io::Result<()> {
+        let room = t.block_end - t.at;
+        if n <= room && t.block_end > 0 {
+            t.at += n;
+            self.pages_to(t);
+            return Ok(());
+        }
+        let mut left = n - room;
+        self.contig_blocks(t, left)?;
+        if t.block_end > 0 {
+            t.at = t.block_end;
+            self.pages_to(t);
+        }
+        loop {
+            let b = t.next_block;
+            t.block_start = b << self.shift;
+            t.block_end = t.block_start + self.block_len();
+            t.next_block = b + 1;
+            t.ready = match t.fresh.iter().position(|&f| f == b) {
+                Some(i) => {
+                    t.fresh.swap_remove(i);
+                    t.block_start
+                }
+                None => t.block_end,
+            };
+            t.at = t.block_start + left.min(self.block_len());
+            self.pages_to(t);
+            if left <= self.block_len() {
+                return Ok(());
+            }
+            left -= self.block_len();
+        }
+    }
+
+    /// Writer: a fresh block's pages made as far as the tail has come, a
+    /// `STREAM_STEP` in one call where each was a fault of its own at its
+    /// first byte. A run keeps its blocks until the device has their bytes
+    /// (`recycle_below`), so a load writes most of its records to fresh ones.
+    fn pages_to(&self, t: &mut ArenaTail) {
+        if t.at <= t.ready {
+            return;
+        }
+        let step = Self::step(t);
+        if self.src.mapped && self.block_len() >= blocks::MAP_FROM && !step.is_empty() {
+            let p = self.blocks[t.block_start >> self.shift].load(AtomicOrdering::Relaxed);
+            // SAFETY: inside the tail's block, and past every range reserved
+            // in it before this one (`step`), so nobody's bytes yet.
+            unsafe { blocks::populate_write(p.add(step.start - t.block_start), step.len()) };
+        }
+        t.ready = step.end;
+    }
+
+    /// The pages `pages_to` makes for a tail past `ready`: from there to the
+    /// end of the step the tail is in, less the arena's first step, since a
+    /// run of a few records touches a page or two.
+    pub(super) fn step(t: &ArenaTail) -> std::ops::Range<usize> {
+        let end = t.at.next_multiple_of(STREAM_STEP).min(t.block_end);
+        t.ready.max(STREAM_STEP.min(end))..end
     }
 
     /// Writer: the blocks past the tail's that `left` bytes run into made,
@@ -2934,7 +3101,7 @@ impl ByteArena {
             if b >= self.top {
                 return Err(past_a_table());
             }
-            self.block_at(&mut t.free, b)?;
+            self.block_at(t, b)?;
             if left <= self.block_len() {
                 return Ok(());
             }
@@ -2946,7 +3113,7 @@ impl ByteArena {
     /// Writer: block `b`, a plain `self.block_len()` one: the one there if a
     /// rewind left it, else allocated and published. A block the kernel or
     /// the allocator will not give is the error.
-    pub(super) fn block_at(&self, free: &mut Vec<*mut u8>, b: usize) -> std::io::Result<*mut u8> {
+    pub(super) fn block_at(&self, t: &mut ArenaTail, b: usize) -> std::io::Result<*mut u8> {
         let p = self.blocks[b].load(AtomicOrdering::Acquire);
         if !p.is_null() {
             debug_assert_eq!(
@@ -2959,10 +3126,14 @@ impl ByteArena {
         // A block given back by `recycle_below` first: its pages were
         // touched already, and a fresh page costs this host up to tens of
         // microseconds at its first touch.
-        let p = match free.pop() {
+        let p = match t.free.pop() {
             Some(p) => p,
             // Freed by `Drop`.
-            None => self.src.alloc(self.block_len(), false)?,
+            None => {
+                let p = self.src.alloc(self.block_len(), false)?;
+                t.fresh.push(b);
+                p
+            }
         };
         self.caps[b].store(self.block_len(), AtomicOrdering::Release);
         self.blocks[b].store(p, AtomicOrdering::Release);
@@ -3029,6 +3200,8 @@ impl ByteArena {
             t.block_start = b << self.shift;
             t.block_end = t.block_start + self.block_len();
             t.next_block = b + 1;
+            // The tail has been through it.
+            t.ready = t.block_end;
         }
         t.at = to;
     }
@@ -3851,20 +4024,51 @@ impl<T> Drop for Slab<T> {
 /// A store's reader table as its cache of plaintext asks of it
 /// (`pager::Grace`): the cache marks what it means to give back, moves the
 /// epoch on, and gives back once no reader is pinned before the move,
-/// whatever end its pin has. Weak, since the cache is held by
-/// the segments the shared state holds.
+/// whatever end its pin has. A share of the store for as long as the evictor
+/// runs, so that the evictor is never the last to let go of it: the store
+/// would end on the evictor's thread, which no crash waits for and which
+/// the store's closer may be joining. The cache is itself held by the
+/// store, and the round is broken by the last user of the cache once the
+/// evictor is joined (`Pager::leave`).
 #[cfg(feature = "cipher")]
-pub(super) struct PagerGrace(pub(super) std::sync::Weak<Shared>);
+pub(super) struct PagerGrace(pub(super) std::sync::Arc<Shared>);
+
+/// A test's hold on the evictor inside a question of the reader table, and
+/// the thread the store ended on.
+#[cfg(all(test, feature = "cipher"))]
+#[derive(Default)]
+pub(super) struct GraceHold {
+    pub(super) held: std::sync::atomic::AtomicU8,
+    pub(super) ended_on: std::sync::Mutex<Option<String>>,
+}
+
+/// `GraceHold::held`: asked, and the evictor held.
+#[cfg(all(test, feature = "cipher"))]
+pub(super) const GRACE_HOLD: u8 = 1;
+#[cfg(all(test, feature = "cipher"))]
+pub(super) const GRACE_HELD: u8 = 2;
+
+#[cfg(all(test, feature = "cipher"))]
+impl GraceHold {
+    fn wait(&self) {
+        let (from, to) = (GRACE_HOLD, GRACE_HELD);
+        let (won, lost) = (AtomicOrdering::AcqRel, AtomicOrdering::Relaxed);
+        let _ = self.held.compare_exchange(from, to, won, lost);
+        while self.held.load(AtomicOrdering::Acquire) == GRACE_HELD {
+            std::thread::yield_now();
+        }
+    }
+}
 
 #[cfg(feature = "cipher")]
 impl pager::Grace for PagerGrace {
     fn bump(&self) -> u64 {
-        self.0.upgrade().map_or(0, |s| s.readers.bump())
+        self.0.readers.bump()
     }
     fn oldest(&self) -> u64 {
-        self.0
-            .upgrade()
-            .map_or(u64::MAX, |s| s.readers.oldest_lent())
+        #[cfg(test)]
+        self.0.grace_hold.wait();
+        self.0.readers.oldest_lent()
     }
 }
 
@@ -3910,6 +4114,8 @@ pub(crate) struct Readers {
     /// walks of the table the sweeps made.
     pub(super) block_hits: AtomicU64,
     pub(super) block_walks: AtomicU64,
+    /// Who frees what a sweep's own thread is not to (`RetireList::see_off`).
+    pub(super) freer: Freer,
 }
 
 /// The pins a sweep judges what was retired by, as one walk of the slots
@@ -4606,6 +4812,7 @@ impl Readers {
             block_epoch: crate::sync::AtomicU64::new(0),
             block_hits: AtomicU64::new(0),
             block_walks: AtomicU64::new(0),
+            freer: Freer::default(),
         }
     }
 
@@ -5405,7 +5612,7 @@ impl MemTable {
             },
             key_off: (r + REC_HDR) as u32,
             klen,
-            count: self.rec_word32(r + REC_COUNT).load(AtomicOrdering::Relaxed),
+            kept: self.rec_word32(r + REC_COUNT).load(AtomicOrdering::Relaxed),
             _table: std::marker::PhantomData,
         }
     }
@@ -5701,7 +5908,7 @@ impl MemTable {
             head: REF_STREAM | ref_pack((rec + tail_at) as u64, vlen),
             key_off: (rec + flatindex::RECORD_KEY_AT) as u32,
             klen,
-            count: 1,
+            kept: 1,
             _table: std::marker::PhantomData,
         }
     }
@@ -6003,15 +6210,21 @@ impl MemTable {
                 None => self.push_tomb(w.by_ref(), prev),
             };
             e.head.store(off + 1, AtomicOrdering::Release);
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::HeadStored);
+            // After the head and before the log, with a release
+            // (`count_kept`). One value more leaves the mark as it stands.
             match value {
                 Some(_) => {
-                    e.count.store(
-                        e.count.load(AtomicOrdering::Relaxed) + 1,
-                        AtomicOrdering::Relaxed,
+                    e.kept.store(
+                        e.kept.load(AtomicOrdering::Relaxed) + 1,
+                        AtomicOrdering::Release,
                     );
                 }
-                None => e.count.store(0, AtomicOrdering::Relaxed),
+                None => e.kept.store(TOMB_BELOW, AtomicOrdering::Release),
             }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::Counted);
             self.log_write(w, id, false);
             return;
         }
@@ -6152,7 +6365,9 @@ impl MemTable {
                 }
                 let off = self.push_tomb_chunk(w.by_ref(), head, value);
                 e.head.store(off + 1, AtomicOrdering::Release);
-                e.count.store(1, AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                super::dirty::look(super::dirty::At::HeadStored);
+                e.kept.store(TOMB_BELOW | 1, AtomicOrdering::Release);
                 self.log_write(w, id, false);
                 return false;
             }
@@ -6366,19 +6581,23 @@ impl MemTable {
                 above = at;
                 at = self.chunk_prev(at);
             }
-            let count = if ended {
+            let kept = if ended {
                 // The batch ended the key's values, so the entry's count is
                 // of the batch's alone.
-                let (mut n, mut c) = (0, at);
+                let (mut n, mut c) = (0u32, at);
                 while c != NO_CHUNK && !self.is_tomb(c) {
                     n += 1;
                     c = self.chunk_prev(c);
                 }
-                n
+                if c == NO_CHUNK {
+                    n
+                } else {
+                    TOMB_BELOW | n
+                }
             } else {
-                e.count.load(AtomicOrdering::Relaxed) - values
+                e.kept.load(AtomicOrdering::Relaxed) - values
             };
-            e.count.store(count, AtomicOrdering::Relaxed);
+            e.kept.store(kept, AtomicOrdering::Release);
             e.head.store(at.wrapping_add(1), AtomicOrdering::Release);
             #[cfg(test)]
             super::dirty::look(super::dirty::At::HeadBack);
@@ -6519,7 +6738,7 @@ impl MemTable {
             !self.stream && !self.slim_entries,
             "a hashed table's entry; an ordered table's is append_ordered's"
         );
-        let (off, count, key_off) = match value {
+        let (off, kept, key_off) = match value {
             Some(v) => (
                 self.push_chunk(w.by_ref(), NO_CHUNK, v),
                 1,
@@ -6527,7 +6746,7 @@ impl MemTable {
             ),
             None => (
                 self.push_tomb(w.by_ref(), NO_CHUNK),
-                0,
+                TOMB_BELOW,
                 self.copy_key(w.by_ref(), key),
             ),
         };
@@ -6542,7 +6761,7 @@ impl MemTable {
                 key_off,
                 klen: key.len() as u16,
                 head: AtomicU64::new(off + 1),
-                count: AtomicU32::new(count),
+                kept: AtomicU32::new(kept),
             },
         )
     }
@@ -6619,7 +6838,7 @@ impl MemTable {
                         key_off,
                         klen: key.len() as u16,
                         head: AtomicU64::new(off + 1),
-                        count: AtomicU32::new(1),
+                        kept: AtomicU32::new(1),
                     },
                 );
                 self.slim.push(w.by_ref(), SLIM_FAT | fat as u64)
@@ -6674,7 +6893,7 @@ impl MemTable {
                 key_off,
                 klen: key.len() as u16,
                 head: AtomicU64::new(off + 1),
-                count: AtomicU32::new(1),
+                kept: AtomicU32::new(TOMB_BELOW | 1),
             },
         )
     }
@@ -7204,6 +7423,8 @@ impl MemTable {
     }
 
     pub(super) fn chunk_prev(&self, off: u64) -> u64 {
+        #[cfg(test)]
+        super::count_kept::stepped();
         if self.stream {
             // One value a key, in its record: no chain.
             return NO_CHUNK;
@@ -7326,7 +7547,7 @@ impl MemTable {
     /// source, is dead. Chunks at or past `wm` are skipped: a reader's
     /// watermark, or `SEE_ALL`.
     pub(super) fn live_chain(&self, e: Entry<'_>, wm: u64) -> (Vec<usize>, bool) {
-        let mut offs = Vec::with_capacity(e.count as usize);
+        let mut offs = Vec::with_capacity(e.values() as usize);
         let tomb = self.live_offs_into(e, &mut offs, wm);
         (offs, tomb)
     }
@@ -7351,6 +7572,78 @@ impl MemTable {
         }
         out.reverse();
         tomb
+    }
+
+    /// The newest of `e`'s chain under `wm`: `Some(None)` where it is a
+    /// tombstone, `None` where the chain has nothing there.
+    pub(super) fn chain_newest(&self, e: Entry<'_>, wm: u64) -> Option<Option<&[u8]>> {
+        let mut at = MemTable::head(e);
+        while at != NO_CHUNK && at >= wm {
+            at = self.chunk_prev(at);
+        }
+        if at == NO_CHUNK {
+            return None;
+        }
+        Some((!self.is_tomb(at)).then(|| self.value_at(at as usize)))
+    }
+
+    /// The live values of `e`'s chain and whether a tombstone ends it, as
+    /// `live_chain` finds them, for a caller that wants their number: a
+    /// long chain's from what the entry keeps (`count_kept`), a short one's
+    /// by its walk.
+    pub(super) fn chain_counted(
+        &self,
+        hash: u64,
+        key: &[u8],
+        e: Entry<'_>,
+        wm: u64,
+    ) -> (u64, bool) {
+        if e.values() > COUNT_WALKED {
+            if let Some(kept) = self.count_kept(hash, key, wm) {
+                return kept;
+            }
+        }
+        let (live, tomb) = self.live_chain(e, wm);
+        (live.len() as u64, tomb)
+    }
+
+    /// The live values of `key`'s chain and whether a tombstone ends it,
+    /// from the entry; `None` where the entry does not say it of `wm`: a
+    /// chunk at or past `wm` heads the chain, or for a handle one at or
+    /// past the last commit's watermark, another thread writes the key, or
+    /// the table is not the one writer's hashed one.
+    ///
+    /// The head and the count with its tombstone's mark are two words, and
+    /// a handle reads them beside the writer. A head below a commit's
+    /// watermark was logged, its count stored, before the watermark was
+    /// published, so the count read is of that head or of a later write. A
+    /// dirty handle's `wm` says less: it may end at a write still being
+    /// made (`written_at`), whose count is not stored yet, so a staged head
+    /// is walked. A later write's count is seen by its head, which was
+    /// stored before it -- or, where a rollback has put the old head back
+    /// since, by the log, which had the write before the rollback began.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn count_kept(&self, hash: u64, key: &[u8], wm: u64) -> Option<(u64, bool)> {
+        if self.ordered || self.stream || self.slim_entries || self.shared.is_some() {
+            return None;
+        }
+        let e = self.fat(self.probe(hash, key)?);
+        let log = self.log_len();
+        let head = e.chain_head();
+        if head == NO_CHUNK || head >= wm {
+            return None;
+        }
+        if wm != SEE_ALL && head >= self.committed_at().2 {
+            return None;
+        }
+        #[cfg(test)]
+        super::dirty::look(super::dirty::At::CountHead);
+        let kept = e.kept.load(AtomicOrdering::Acquire);
+        #[cfg(test)]
+        super::dirty::look(super::dirty::At::CountRead);
+        (e.chain_head() == head && self.log_len() == log)
+            .then_some((u64::from(kept & !TOMB_BELOW), kept & TOMB_BELOW != 0))
     }
 
     /// The chunk of a put's one value: `e`'s chain under `wm` where it is
@@ -8045,7 +8338,7 @@ impl MemTable {
         KeyCells {
             lock: &st.vers[id & (SHARED_STRIPES - 1)],
             head: &f.head,
-            count: &f.count,
+            count: &f.kept,
         }
     }
 
@@ -8724,7 +9017,7 @@ impl MemTable {
             std::ptr::addr_of_mut!((*p).hash).write((hash >> 32) as u32);
             std::ptr::addr_of_mut!((*p).key_off).write(key_off);
             std::ptr::addr_of_mut!((*p).klen).write(key.len() as u16);
-            (*p).count.store(
+            (*p).kept.store(
                 u32::from(!matches!(w, SharedWrite::Delete)),
                 AtomicOrdering::Relaxed,
             );

@@ -971,8 +971,10 @@ at `--bound 1342177280`, the row's passes, `--reps 3 --ops-div 10`, at
 For a partition whose keys are a fixed prefix and a run of numbers, each
 with one value of one width, the stride form holds the values alone at
 their stride, so a point read parses the key's number and reads one or two
-pages. A build asks for it only where the partitions' values fit the
-budget read at that build (`Options::zpages_stride_room`); with the form
+pages. A build asks for it where the partitions' values and the level-0
+pieces fit the budget read at that build, or are past it by no more than
+the block form's decodes are worth, where the block form is no smaller,
+and where no budget can be read (`Options::zpages_stride_room`); with the form
 installed a look converts a partition between forms once the saving would
 repay the build (`Options::zpages_stride_convert`), the conversion's file
 dropped as written and asked back where it is taken in
@@ -1135,9 +1137,12 @@ keys 6.0-9.3 ms a hundred milliseconds after the burst against 7.2-9.6 for
 
 A syncing commit's batch of a burst near reads returns after its fsync
 once the upkeep thread trails by at most a quarter of a percent of the
-store's keys (`Options::upkeep_pace_syncs_bp`), while the store is in core;
-the pace stops only at the compact form's gate. The mixes' batches are
-under `UPKEEP_WAKE_WRITES` and never hold.
+store's keys or by its own batch, whichever is more
+(`Options::upkeep_pace_syncs_bp`), while the store is in core; the pace
+stops only at the compact form's gate. A commit that has waited fifty
+milliseconds returns with at most four times that behind. Where a scan is
+the likelier next operation it waits for the whole of its batch, a small
+one too.
 
 At three million keys under 1.25 GiB the full rewrite's pass reads 3.29x
 and 2.43x, after ten percent 1.02x and 1.41x, after one percent 1.20x and

@@ -63,6 +63,12 @@ such citation to its commit.
   keys under 1.25 GiB (`26315ea`). Done when ten sittings of the lag sweep
   and the mixes, over numbered keys and ids, kill nothing at three and ten
   million keys under 1 GiB and 1.25 GiB.
+- [ ] **A neighbour's shared memory beside a store under a cipher.** A store
+  under a cipher that reads its limit from the platform does not take a
+  neighbour's shared memory off its room (`Db::room_of`), since it cannot
+  tell it from its own plaintext. It needs a count of its own memory files,
+  those being written included. Done when a neighbour that takes shared
+  memory lowers the room of such a store by as much.
 - [ ] **A rotation of a cipher store's own key.** `cipher_rewrap` moves a
   store to another of the caller's keys and leaves the store's key as it
   was, so whoever holds the old caller key and an earlier copy of the
@@ -1434,6 +1440,14 @@ such citation to its commit.
 
 ### Performance past memory
 
+- [ ] **The free lists count against a stated memory.** Beside handles that
+  scan, a store of a stated memory holds up to its half again and more in the
+  allocator's free lists between two trims: 250 MiB resident for 128 stated,
+  78 of it tables and 57 other bytes in use. Done when the free lists are
+  drawn from the stated memory or stay under a tenth of it.
+- [ ] **A sample's costs follow the values.** The compact form's costs are of
+  the last sample, and a store is sampled again only when it suspects: values
+  that turn cheaper to decode keep the dearer line until then.
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.
@@ -1451,7 +1465,11 @@ such citation to its commit.
   served faulted, the least CPU a raw read took carries it: MySup under a
   1 GiB limit read 17-19 us for a raw read that hit beside 1.9 us through
   the form (`bench/runs/m2-first` of that repository at `76d9bda`; the
-  thresholds sat at their floor either way). Done when the cost of a read
+  thresholds sat at their floor either way). The price a build and a
+  conversion weigh the stride form's room by has it added
+  (`zselect::FAULT_CPU`, 19 us), so once a store's faults are timed a
+  conversion counts each that much dearer than the selector does; no row of
+  the suite has been read for it. Done when the cost of a read
   that hit is taken from operations that took no fault, or the fault's CPU
   is priced with the fault, and a store under a limit is held to it.
 - [ ] **The stamps' readings of the faults, priced.** A stamped operation

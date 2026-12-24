@@ -929,18 +929,9 @@ impl Maint {
             }
             return None;
         }
-        let t_fault = inject
-            .as_ref()
-            .and_then(|i| i.fault_cost())
-            .map(|c| c.as_secs_f64())
-            .or_else(|| {
-                let ns = self.shared.z.census_costs[0].load(AtomicOrdering::Relaxed);
-                (ns > 0).then_some(ns as f64 * 1e-9)
-            })
-            .unwrap_or(zselect::PRIOR_T_F);
         let costs = zselect::FormCosts {
             t_decode: per_decode,
-            t_fault,
+            t_fault: self.z_fault_price(),
         };
         let (capacity, fill) = zselect::conversion_room(budget, other);
         let moves = zselect::conversions_priced(capacity, fill, &parts, costs);
@@ -1198,7 +1189,7 @@ impl Maint {
     /// settle's wait for the asked files, a reopen -- would then take for
     /// the served one.
     pub(super) fn z_convert(&mut self, seg: std::sync::Arc<Seg>) {
-        if self.zbuild.is_none() {
+        if self.zbuild.is_none() && self.z_build_room() {
             // What the move had been paid is spent on it: the form the
             // partition lands in starts its own balance from nothing.
             self.z_conv_rent.remove(&seg.name);
@@ -2090,7 +2081,7 @@ impl Maint {
         let paths: Vec<PathBuf> = names.iter().map(|n| self.dir.join(n)).collect();
         zfile::ZEvents::add(&self.shared.z.rewarms, 1);
         zfile::ZEvents::add(&self.shared.z.rewarm_files, paths.len() as u64);
-        self.z_ask_pending = true;
+        self.z_ask_pending.get_or_insert(AskedInto::Budget);
         let (trims, shared, trace) = (
             self.opts.zpages_rewarm_trims,
             self.shared.clone(),
@@ -2501,20 +2492,30 @@ impl Maint {
     /// looks with no page more after the last of them -- a device that has
     /// stopped, or a page cache giving the pages up as fast as they come
     /// -- or at `ASK_JOIN_CAP`. Files the page cache cannot hold together
-    /// beside what else of the store stands in it are not asked for again
-    /// (`z_cache_holds`), since what the kernel left short it had no page
-    /// for: the ordered indexes, and the raw records no ask drops. Once an
+    /// beside what else of the store stands in it, by the room the ask was
+    /// made into (`AskedInto`), are not asked for again, since what the
+    /// kernel left short it had no page for: the ordered indexes, and the raw records no ask drops. Once an
     /// ask: a settle after it finds nothing pending.
     pub(super) fn z_join_asks(&mut self) {
-        if !std::mem::take(&mut self.z_ask_pending) {
+        let Some(into) = self.z_ask_pending.take() else {
             return;
-        }
+        };
         struct Asked {
             seg: PathBuf,
             records: Option<(u64, u64)>,
             drop_records: bool,
             form: PathBuf,
             map: MmapBytes,
+        }
+        impl Asked {
+            /// Whether asking for the file drops the records it stands for.
+            fn drops(&self) -> bool {
+                self.drop_records && self.records.is_some()
+            }
+            /// Whether the file is in already, and not asked for.
+            fn is_in(&self) -> bool {
+                map_resident_share(&self.map) >= HOT_RAW_RESIDENT
+            }
         }
         // Before any install a partition past the line has its records
         // dropped for its form file, as the crossing left it; after one,
@@ -2524,13 +2525,7 @@ impl Maint {
         let mut beside = 0.0f64;
         let asked: Vec<Asked> = {
             let _op = self.op();
-            for s in self.segs().iter() {
-                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
-                if s.level == 0 || (installed && s.z.get().is_none()) {
-                    beside += s.records_resident() * s.foot().1 as f64;
-                }
-            }
-            self.segs()
+            let asked: Vec<Asked> = (self.segs())
                 .iter()
                 .filter(|s| {
                     s.level > 0
@@ -2548,7 +2543,20 @@ impl Maint {
                         map,
                     })
                 })
-                .collect()
+                .collect();
+            let dropped: std::collections::HashSet<&Path> = asked
+                .iter()
+                .filter(|a| a.drops() && !a.is_in())
+                .map(|a| a.seg.as_path())
+                .collect();
+            for s in self.segs().iter() {
+                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
+                if !dropped.contains(self.dir.join(&s.name).as_path()) {
+                    let (hash, records) = s.foot();
+                    beside += s.records_resident() * hash.saturating_add(records) as f64;
+                }
+            }
+            asked
         };
         let size: u64 = asked.iter().map(|a| map_len(&a.map) as u64).sum();
         if size == 0 {
@@ -2566,7 +2574,7 @@ impl Maint {
         };
         let ask_again = || {
             for a in &asked {
-                if map_resident_share(&a.map) >= HOT_RAW_RESIDENT {
+                if a.is_in() {
                     continue;
                 }
                 match (a.drop_records, a.records, vault::open(&a.seg)) {
@@ -2579,7 +2587,12 @@ impl Maint {
                 }
             }
         };
-        let reask_most = if self.z_cache_holds(size.saturating_add(beside as u64)) {
+        let room = match into {
+            AskedInto::Budget => self.z_budget(),
+            AskedInto::ColdRoom => self.z_cold_room(),
+        };
+        let all = size.saturating_add(beside as u64);
+        let reask_most = if room.is_none_or(|room| all <= room) {
             ASK_JOIN_REASKS
         } else {
             0
@@ -2805,7 +2818,7 @@ impl Maint {
         if !self.z_crossed && matches!(d.event, Some(zselect::Event::BuildStart)) {
             self.z_crossed = true;
             self.z_cross();
-            self.z_ask_pending = true;
+            self.z_ask_pending = Some(AskedInto::ColdRoom);
             zfile::ZEvents::add(&self.shared.z.buy_crosses, 1);
         }
         // Whether the controller is leaving the store raw at the census
@@ -3827,7 +3840,7 @@ impl Maint {
                 let _op = self.op();
                 self.segs().len()
             };
-            while self.zbuild.is_none() && turns > 0 {
+            while self.zbuild.is_none() && turns > 0 && self.z_build_room() {
                 turns -= 1;
                 let next = {
                     let _op = self.op();
@@ -4321,6 +4334,34 @@ impl Maint {
         }
     }
 
+    /// What a fault costs, seconds: a test's, the census's with the fault's
+    /// own CPU, or the prior.
+    fn z_fault_price(&self) -> f64 {
+        let set = self.opts.inject().and_then(|i| i.fault_cost());
+        set.map(|c| c.as_secs_f64())
+            .or_else(|| {
+                let ns = self.shared.z.census_costs[0].load(AtomicOrdering::Relaxed);
+                (ns > 0).then_some(ns as f64 * 1e-9 + zselect::FAULT_CPU)
+            })
+            .unwrap_or(zselect::PRIOR_T_F)
+    }
+
+    /// What `zselect::stride_fits` weighs: a decode as the conversion has
+    /// timed it, and before it has timed one, a read through the block form
+    /// over one that hits as the selector prices it. A fault nobody has
+    /// timed is the prior's: on a device several times as slow, the store
+    /// kept a tenth past its room pays that many times the decodes it saves
+    /// until the census has a price.
+    pub(super) fn z_stride_price(&self) -> zselect::FormCosts {
+        let set = self.opts.inject().and_then(|i| i.decode_cost());
+        zselect::FormCosts {
+            t_decode: (set.map(|c| c.as_secs_f64()))
+                .or(self.z_conv_decode)
+                .unwrap_or(zselect::PRIOR_T_Z - zselect::PRIOR_T_HIT),
+            t_fault: self.z_fault_price(),
+        }
+    }
+
     /// Whether the store in the stride form fits the room as it is now
     /// (`Options::zpages_stride_room`, `zselect::stride_fits`): every
     /// partition's values alone, a sparse form's keys' numbers with them
@@ -4341,7 +4382,7 @@ impl Maint {
                 }
             })
         };
-        let fits = zselect::stride_fits(budget, stride, pieces);
+        let fits = zselect::stride_fits(budget, stride, pieces, self.z_stride_price());
         if self.z_trace {
             eprintln!(
                 "zstrideroom t={:.1} fits {fits} budget_mb {} stride_mb {} pieces_mb {}",
@@ -4354,14 +4395,46 @@ impl Maint {
         fits
     }
 
-    /// Whether the block builds so far came out no smaller than the stride
-    /// form of their partitions, as they do over values that do not
-    /// compress. The stride form then takes no more of the cache than the
-    /// block form, and its reads decode nothing, so the room does not say
-    /// which to build.
+    /// Whether the block form is no smaller than the stride form of the same
+    /// partitions, as it is over values that do not compress: by the block
+    /// builds so far, and before one by a sample of a partition. The stride
+    /// form then takes no more of the cache than the block form, and its
+    /// reads decode nothing, so the room does not say which to build.
     pub(super) fn z_block_no_smaller(&self) -> bool {
-        let (block, stride) = self.z_block_built;
+        let (block, stride) = match self.z_block_built {
+            (_, 0) => self.z_block_sampled().unwrap_or_default(),
+            built => built,
+        };
         stride > 0 && block >= stride
+    }
+
+    /// What the largest partition comes to in the block form, by a sample of
+    /// it, and in the stride form: each with what stands beside it, as
+    /// `z_block_built` sums them. A store whose builds all took the stride
+    /// form has no block file to say, and one reading of the room short of
+    /// it by a burst's pieces then turned every output of a merge to the
+    /// larger form.
+    #[cold]
+    #[inline(never)]
+    fn z_block_sampled(&self) -> Option<(u64, u64)> {
+        let _op = self.op();
+        let parts = self.segs().iter().filter(|s| s.level > 0);
+        let s = parts.max_by_key(|s| s.blob.keys())?;
+        let (id, end) = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name))?;
+        let shape = zfile::FillShape {
+            coding: self.opts.z_coding(),
+            raw_tails: self.opts.zpages_raw_tails,
+            parse: true,
+            parse_chains: ZPARSE_CHAINS,
+            own_decode: true,
+            ..Default::default()
+        };
+        let sample = zfile::sample(s.blob.for_zfile(), id, end, 0, shape).ok()?;
+        if sample.declined.is_some() {
+            return None;
+        }
+        let block = sample.w_z.saturating_add(s.ord.file_bytes());
+        Some((block, self.z_stride_bytes(s)))
     }
 
     /// What a build on this thread asks of the stride form now: what the
@@ -4392,8 +4465,8 @@ impl Maint {
     /// of the one before, whose outputs' files are attached a tick later,
     /// and read as they stood the form's ranges ended with the first merge
     /// of a chain. Nothing is asked where there is no range, or where the
-    /// forms as they stand with the pieces beside them are past the budget
-    /// -- the outputs are then built in the block form, which is the way
+    /// forms as they stand with the pieces beside them do not fit the budget
+    /// (`zselect::stride_fits`) -- the outputs are then built in the block form, which is the way
     /// out of the stride form that costs no build of its own. Elsewhere
     /// what a build on this thread asks (`z_stride_ask_now`), of every
     /// output.
@@ -4446,7 +4519,7 @@ impl Maint {
         if spans.is_empty() {
             return (zfile::StrideAsk::No, None);
         }
-        if budget.is_some_and(|b| held > b) {
+        if budget.is_some_and(|b| !zselect::stride_fits(b, held, 0, self.z_stride_price())) {
             // Every output of this plan is built in the block form, so
             // none of them is taken for the stride form at the next.
             zfile::ZEvents::add(&self.shared.z.stride_no_room, 1);
@@ -4481,7 +4554,8 @@ impl Maint {
         } else {
             self.z_past_budget || self.z_land_due
         };
-        if !due {
+        // An output's form file is written beside the merge's next output.
+        if !due || self.outputs_room() < 2 {
             return None;
         }
         let past = installed || self.z_land_past;
@@ -4645,6 +4719,44 @@ impl Maint {
         self.zbuild.as_ref().is_some_and(|b| b.dormant) || self.zahead.is_some()
     }
 
+    /// Whether a form file may be built beside the merges' outputs and the
+    /// builds in flight (`outputs_room`). Where it may not it is left, and
+    /// asked for again at the turn a merge's end or a build's brings: the
+    /// builds give way to the merges, no merge to a build, and nothing
+    /// waits.
+    pub(super) fn z_build_room(&self) -> bool {
+        let writing = self.z_writing();
+        writing == 0 || writing < self.outputs_room()
+    }
+
+    /// The files the merges and the form files' builds have in the writing,
+    /// one of each at a time.
+    fn z_writing(&self) -> usize {
+        let building = |b: &Option<ZBuild>| {
+            let b = b.as_ref();
+            usize::from(b.is_some_and(|b| matches!(b.job, ZJob::Build(_))))
+        };
+        self.compacting.len()
+            + building(&self.zbuild)
+            + building(&self.zahead)
+            + self.shared.z_finish_live.load(AtomicOrdering::Acquire)
+    }
+
+    /// A merge has begun: the builds in flight that take what is written at
+    /// once past `outputs_room` are stopped, the one ahead first, and asked
+    /// for again as one that found no room is (`z_build_room`). A build that
+    /// began in the gap before a merge had its file beside the merge's
+    /// output to the end of both.
+    pub(super) fn z_give_way(&self) {
+        let mut over = self.z_writing().saturating_sub(self.outputs_room());
+        for b in [&self.zahead, &self.zbuild].into_iter().flatten() {
+            if over > 0 && matches!(b.job, ZJob::Build(_)) {
+                b.cancel.store(true, AtomicOrdering::Release);
+                over -= 1;
+            }
+        }
+    }
+
     /// One build ahead started where one is due and the builder is free.
     pub(super) fn z_prebuild_step(&mut self) {
         if self.opts.zpages_land_pct == 0 {
@@ -4670,6 +4782,7 @@ impl Maint {
             && !self.z_loading
             && self.zahead.is_none()
             && self.zbuild.as_ref().is_some_and(|b| b.dormant)
+            && self.z_build_room()
         {
             let next = {
                 let _op = self.op();
@@ -4787,7 +4900,7 @@ impl Maint {
         if self.z_land_past && !self.z_crossed {
             self.z_crossed = true;
             self.z_cross();
-            self.z_ask_pending = true;
+            self.z_ask_pending = Some(AskedInto::ColdRoom);
         }
     }
 
@@ -5491,13 +5604,7 @@ impl Maint {
             if let (Some(want), Some(&built)) = (want, self.z_ahead_coding.get(&name)) {
                 // A build ahead cancelled or failed left no file to give.
                 if built != want && Db::z_on_disk(&self.dir, &seg.name) {
-                    let n = shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
-                    let dead = self.dir.join(zfile::zpg_dead_name(n));
-                    if vault::rename(self.dir.join(&name), &dead).is_ok() {
-                        self.spares.push(dead);
-                    } else {
-                        let _ = vault::remove_file(self.dir.join(&name));
-                    }
+                    self.spares.extend(z_dead_rename(&shared, &self.dir, seg));
                     zfile::ZEvents::add(&ev.ahead_recoded, 1);
                 }
                 self.z_ahead_coding.remove(&name);
@@ -5536,6 +5643,13 @@ impl Maint {
             self.z_warm(seg, id, end);
             return;
         }
+        // Left where the memory has no room for its file (`z_build_room`): a
+        // first build once a file on disk has been asked for, below, and
+        // the others before anything of the partition's is touched.
+        let room = self.z_build_room();
+        if !room && kind != ZKind::Build {
+            return;
+        }
         let retry_ms = self.opts.zpages_retry_ms();
         match kind {
             ZKind::Rebuild => {
@@ -5560,6 +5674,9 @@ impl Maint {
         // one being replaced.
         let convert = kind == ZKind::Convert;
         if !convert && self.z_attach_on_disk(&seg, id, end, dormant, refused) {
+            return;
+        }
+        if !room {
             return;
         }
         // Read again, since the attach just asked may be the one that
@@ -5879,6 +5996,9 @@ impl Maint {
         // its plan (`z_coded_record`), before the body was known: a stride
         // file is on no record (`z_coded_entry`).
         if let Ok(zfile::Outcome::Built(b)) = &outcome {
+            if !convert {
+                self.z_report.spent += std::time::Duration::from_micros(b.wall_us);
+            }
             if b.coding != zfile::FileCoding::Stride && !convert {
                 let seg = live.as_ref().unwrap_or(&seg);
                 let (block, stride) = self.z_block_built;
@@ -6091,6 +6211,7 @@ impl Maint {
             }
             Ok(zfile::Outcome::Cancelled) => {
                 zfile::ZEvents::add(&ev.build_cancelled, 1);
+                self.z_report.spent += started.elapsed();
                 // By the merge that took its partition (`z_cancel_inputs`),
                 // and not by a decision that wants no build: a build
                 // wasted, as one that ended past the landing is. One ahead

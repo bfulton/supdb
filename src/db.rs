@@ -589,11 +589,23 @@ mod shared_table;
 mod put_index;
 
 #[cfg(test)]
+#[path = "db/tests/count_kept.rs"]
+mod count_kept;
+
+#[cfg(test)]
+#[path = "db/tests/newest.rs"]
+mod newest;
+
+#[cfg(test)]
 #[path = "db/tests/dirty.rs"]
 mod dirty;
 #[cfg(test)]
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;
+
+#[cfg(test)]
+#[path = "db/tests/stream_blocks.rs"]
+mod stream_blocks;
 
 /// Why a handle's unpin cannot be trusted to see a retire list
 /// (`Readers::unpin`), on the processors: a leave's unpin (a release) and

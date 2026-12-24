@@ -489,6 +489,7 @@ impl Maint {
             taken,
             ended,
         });
+        self.z_give_way();
         self.publish_in_merge();
         Ok(())
     }
@@ -787,6 +788,8 @@ impl Maint {
     /// still in flight hold none of its inputs, so the set it publishes
     /// keeps theirs live for their own landings.
     pub(super) fn join_merge(&mut self, i: usize) -> Result<()> {
+        #[cfg(test)]
+        self.shared.joins_begun.fetch_add(1, AtomicOrdering::AcqRel);
         let Merging {
             inputs,
             handle,

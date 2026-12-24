@@ -902,7 +902,7 @@ pub(super) enum ZKind {
 /// a reader pinned before the take may be walking it, and the sweep frees
 /// it past every such pin -- and its file renamed to a dead name: the path
 /// of the dead name, for the caller to unlink where nobody waits, or
-/// `None` where there was nothing to retire or the rename failed.
+/// `None` where there was nothing to retire or nothing is left to unlink.
 pub(super) fn z_retire_cell(shared: &Shared, dir: &Path, seg: &Seg) -> Option<PathBuf> {
     if !z_take_cell(shared, seg, false) {
         return None;
@@ -976,15 +976,14 @@ pub(super) fn heads_retire(shared: &Shared, seg: &Seg) -> bool {
     true
 }
 
-/// `seg`'s form file on disk renamed to a dead name for the idle sweep to
-/// unlink: the dead name's path, or `None` where the rename failed.
+/// `seg`'s form file on disk taken out of service: renamed to a dead name
+/// for the idle sweep to unlink, the dead name's path, or removed here, with
+/// `None`, where it cannot wait under another name (`vault::put_aside`).
 pub(super) fn z_dead_rename(shared: &Shared, dir: &Path, seg: &Seg) -> Option<PathBuf> {
     let (id, end) = (Db::name_id(&seg.name)?, Db::name_end_seq(&seg.name)?);
     let n = shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
     let dead = dir.join(zfile::zpg_dead_name(n));
-    vault::rename(dir.join(zfile::zpg_name(id, end)), &dead)
-        .ok()
-        .map(|_| dead)
+    vault::put_aside(dir.join(zfile::zpg_name(id, end)), &dead).then_some(dead)
 }
 
 /// A segment's raw form behind one door. `Seg::blob` was the `Blob` itself

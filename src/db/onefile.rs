@@ -3311,7 +3311,8 @@ mod tests {
         drop(one);
         assert!(!One::open(&d).unwrap().alone(), "given up by the child");
         drop(parents);
-        assert!(One::open(&d).unwrap().alone());
+        // A child another test forks holds a copy of it too, until its end.
+        crate::bytes::wait_for("the parent's lock to go", || One::open(&d).unwrap().alone());
         // Found alone or not, a table is found by the open after it, and by
         // the one after that.
         let first = One::open(&d).unwrap();

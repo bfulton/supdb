@@ -171,10 +171,10 @@ pub const ZVERSION: u32 = 2;
 pub const ZTRAILER: usize = ZPAGE;
 /// The trailer flag that says a filter is stored in the resident part.
 pub const ZT_FILTER: u32 = 1;
-/// How many attempts to compress a group `fill_group` may make to find one
+/// How many attempts to compress a group `fill_page` may make to find one
 /// that fits a page, and then to grow it.
 pub const ZFILL_TURNS: u32 = 12;
-/// How many times `fill_group` grows a group that fit with room to spare,
+/// How many times `fill_page` grows a group that fit with room to spare,
 /// by default: the knob that trades compress calls a page for fill.
 pub const ZGROW_ROUNDS: u32 = 1;
 
@@ -1912,8 +1912,8 @@ pub fn check_coded_group(
 
 /// The key of a coded record, `head_i[4..]`, compared with `key` without
 /// assembling it: the part the shared prefix holds, then the suffix's. The
-/// prefix is within the first head: the caller has checked it, as
-/// `check_coded_group` has for every record of a verified group.
+/// prefix is within the first head: every caller checks it at the read, since
+/// the page's first check does not hold for bytes that changed after it.
 pub fn cmp_coded_key(head0: &[u8], r: &CodedRec<'_>, key: &[u8]) -> Ordering {
     let a = &head0[r.plen.min(4)..r.plen];
     let b = &r.suffix[4usize.saturating_sub(r.plen)..];
@@ -1940,6 +1940,11 @@ pub fn record_group_seek(payload: &[u8], count: usize, key: &[u8]) -> Result<Gro
             payload[2 * index],
             payload[2 * index + 1],
         ]));
+        // Held by the page's first check, which bytes that changed since are
+        // not: the compare slices the first head by it.
+        if r.plen > head0.len() {
+            return Err(REC_CUT);
+        }
         match cmp_coded_key(head0, &r, key) {
             Ordering::Less => {}
             Ordering::Equal => {
@@ -1965,7 +1970,7 @@ pub fn record_group_seek(payload: &[u8], count: usize, key: &[u8]) -> Result<Gro
     })
 }
 
-/// Where `fill_group` reads record images from: the records of one
+/// Where `fill_page` reads record images from: the records of one
 /// partition, in rank order.
 pub trait Images {
     /// How many records there are.
@@ -4664,11 +4669,13 @@ pub enum KeyShapeNo {
 }
 
 /// The keys of a stride form: a prefix `P` the run shares and a field of
-/// `D` bytes holding a number, zero-padded decimal or big-endian, so that
-/// every key is `L = P + D` bytes and rank `r`'s key is the rendering of
-/// `base + r`. Both kinds render at a fixed width, so rendering is strictly
-/// increasing under the byte order the engine's keys sort by (`key_cmp`),
-/// and a key's rank, a seek's answer and a scan's next key are arithmetic.
+/// `D` bytes holding a number in one of four kinds ([`KeyKind`]): decimal
+/// digits, hex digits in lowercase or in uppercase, all three padded with
+/// zeros, or big-endian bytes. Every key is `L = P + D` bytes, and in a form
+/// whose keys are a whole run rank `r`'s key is the rendering of `base + r`.
+/// Each kind renders at a fixed width, so rendering is strictly increasing
+/// under the byte order the engine's keys sort by (`key_cmp`), and a key's
+/// rank, a seek's answer and a scan's next key are arithmetic.
 ///
 /// Its fields are private and its constructors check them, so a codec in
 /// hand renders every number from `base` to [`KeyCodec::top`]: a codec

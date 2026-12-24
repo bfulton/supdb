@@ -999,7 +999,11 @@ impl Pager {
     /// The store's reader table, once the store has one.
     #[cfg(feature = "cipher")]
     pub(crate) fn set_grace(&self, g: Option<Arc<dyn Grace>>) {
-        *self.grace.write().unwrap_or_else(|e| e.into_inner()) = g;
+        let mut grace = self.grace.write().unwrap_or_else(|e| e.into_inner());
+        let was = std::mem::replace(&mut *grace, g);
+        drop(grace);
+        // Past the lock: the store may end here (`leave`).
+        drop(was);
     }
 
     #[cfg(feature = "cipher")]
@@ -1135,12 +1139,12 @@ impl Pager {
     /// The store closed, or a caller's handle dropped: where it is the last
     /// to read through the cache, the evictor is stopped and joined. A
     /// handle that outlives its store reads within the budget as it did.
-    /// A handle calls it with its share of the store still held, so that the
-    /// evictor, which takes one for a moment (`PagerGrace`), is not the last
-    /// to let go of it. The store's own call comes after its share has gone
-    /// (`vault::Held`), and the evictor may be the last then: it lets go
-    /// before it is joined here. In a child the process forked there is no
-    /// evictor to stop, and its locks are as the fork found them.
+    /// The share of the store the evictor was given (`PagerGrace`) goes
+    /// after it is joined: where the store's own has gone before
+    /// (`vault::Held`), the store ends here, on the caller's thread. In a
+    /// child the process forked there is no evictor to stop, and the
+    /// store's locks are as the fork found them: the share stays where it
+    /// is, and the store with it, until the child ends.
     pub(crate) fn leave(&self) {
         if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
             if self.pid != std::process::id() {

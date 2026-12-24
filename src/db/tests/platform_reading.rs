@@ -110,6 +110,38 @@ fn the_others_step_goes_with_the_memory_they_give_back() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What a block cache is granted is left out of the room as it is granted, and
+/// is no growth of the others beside: neither when it is promised nor as the
+/// cache takes it. What they grow by beyond it is.
+#[test]
+fn a_caches_grant_is_no_step_of_the_others() {
+    const MB: u64 = 1 << 20;
+    let at = AtomicOrdering::Relaxed;
+    let inject = std::sync::Arc::new(ZInject::new());
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        ..Options::default()
+    };
+    let own = std::sync::Arc::new(StoreBytes::default());
+    let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
+    let read = |others: u64, unfilled: u64| {
+        inject.set_room(1000 * MB, others * MB, 0);
+        own.handles_unfilled.store((unfilled * MB) as usize, at);
+        let top = opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Unread(&own));
+        let room = pool.2.as_ref().unwrap();
+        let (held, step) = (room.held.load(at), room.step.load(at));
+        assert_eq!(held, (others + unfilled) * MB);
+        let back = if step == 0 { held.min(125 * MB) } else { step };
+        assert_eq!(top as u64, (1000 * MB - held - back) / 3);
+        step / MB
+    };
+    assert_eq!(read(20, 0), 0);
+    assert_eq!(read(20, 78), 0, "promised");
+    assert_eq!(read(60, 38), 0, "half of it taken");
+    assert_eq!(read(98, 0), 0, "and the rest");
+    assert_eq!(read(103, 50), 5, "five more, beside another grant");
+}
+
 /// What a store holds goes back, and not its bounds alone, when a neighbour
 /// takes the memory it was sized by: the pools' blocks at the look that reads
 /// it, the tables' at the landings that let them go, and the block cache's at
@@ -246,7 +278,7 @@ fn every_owner_is_out_of_the_memory_stated() {
         unsafe { src.free(block, bytes) };
     }
     let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
-    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 0, 128, 0]);
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 0, 128, 0, 0]);
     assert_eq!(budget(&own).budget, LEAVES - (255 << 20));
     // The blocks no form has, until their pages go back.
     let block = || FormBuf::<u8>::with_capacity(256 << 10, own.form_pool());
@@ -480,10 +512,29 @@ fn a_cache_with_nothing_to_be_granted_asks_for_nothing() {
 /// it had been allowed, where it waited for every one of them to be merged.
 #[test]
 fn a_cache_that_takes_a_stated_room_leaves_the_pieces_their_allowance() {
+    pieces_stand_beside_no_top("piece-share", true);
+}
+
+/// Nor of a limit read from the platform, whose room others may take whole:
+/// the pieces have the least a table is sealed at.
+#[test]
+fn a_neighbour_that_takes_a_limits_room_leaves_the_pieces_a_tables_least() {
+    pieces_stand_beside_no_top("piece-least", false);
+}
+
+/// The writer's seals beside a merge held at its landing, with the tables'
+/// top at nothing: by the handles' cache in a memory `stated`, by others'
+/// bytes under a limit read.
+fn pieces_stand_beside_no_top(name: &str, stated: bool) {
     const MEMORY: u64 = 64 << 20;
-    let dir = fresh("piece-share");
+    let dir = fresh(name);
+    let inject = std::sync::Arc::new(ZInject::new());
+    if !stated {
+        inject.set_room(MEMORY, 0, 0);
+    }
     let opts = Options {
-        memory_budget: Some(MEMORY),
+        memory_budget: stated.then_some(MEMORY),
+        zpages_inject: (!stated).then(|| inject.clone()),
         seal_bytes: 1 << 20,
         seal_max_pct: 0,
         ..Options::default()
@@ -504,7 +555,14 @@ fn a_cache_that_takes_a_stated_room_leaves_the_pieces_their_allowance() {
     db.settle().unwrap();
     db.hold_merge_landing(true);
     let at = AtomicOrdering::Relaxed;
-    sh.own().handles.fetch_add(MEMORY as usize, at);
+    if stated {
+        sh.own().handles.fetch_add(MEMORY as usize, at);
+    } else {
+        inject.set_room(MEMORY, MEMORY, 0);
+    }
+    // Nothing reads with the store at rest, and the tables are out of reach
+    // of the top it has: the next freeze is to.
+    room.reach.store(0, at);
     let landed = sh.seal_counts.publishes.load(at);
     let (done, over) = std::sync::mpsc::channel();
     let go = sh.clone();
@@ -524,9 +582,15 @@ fn a_cache_that_takes_a_stated_room_leaves_the_pieces_their_allowance() {
     assert!(in_flight, "the premise: a merge in flight");
     assert!(sh.seal_counts.publishes.load(at) > landed);
     assert_eq!(room.top.load(at), 0, "the premise: no room for a table");
-    let pieces = MEMORY / 8 / room.piece_bytes;
-    assert_eq!(room.piece_allow.load(at) as u64, pieces);
-    sh.own().handles.fetch_sub(MEMORY as usize, at);
+    let part = if stated {
+        MEMORY / 8
+    } else {
+        SEAL_CAP_FLOOR as u64
+    };
+    assert_eq!(room.piece_allow.load(at) as u64, part / room.piece_bytes);
+    if stated {
+        sh.own().handles.fetch_sub(MEMORY as usize, at);
+    }
     db.settle().unwrap();
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -801,7 +865,7 @@ fn a_table_a_pin_holds_and_a_grant_not_taken_are_out_of_the_tables_room() {
     let of = &db.shared.retired_forms.bytes;
     assert!(std::sync::Arc::ptr_eq(of, &db.shared.own().forms_kept));
     let (_, all) = named(&db);
-    let unfilled = &db.shared.own().unfilled;
+    let unfilled = &db.shared.own().handles_unfilled;
     unfilled.fetch_add(90 << 20, AtomicOrdering::Relaxed);
     let less = all - named(&db).1;
     unfilled.fetch_sub(90 << 20, AtomicOrdering::Relaxed);

@@ -314,7 +314,7 @@ pub struct Options {
     /// for the file pages. A handle opened once the sixteenth is taken
     /// keeps no group, and decodes one at each read.
     ///
-    /// Four things may pass it. The block a memtable takes as it comes to its
+    /// Five things may pass it. The block a memtable takes as it comes to its
     /// part, four megabytes at most, and what the commit it is in writes
     /// after. What no owner counts, which a twentieth is
     /// left for: the segments' own structures, the kernel's part, and what
@@ -329,7 +329,10 @@ pub struct Options {
     /// each that lands for as long as a sync of its segments, a pass of the
     /// upkeep thread or a read holds it; an eighth for
     /// the writer's block cache and one for the handles' together, and
-    /// under a cipher an eighth for the plaintext. And under a cipher the
+    /// under a cipher an eighth for the plaintext. The block forms that only
+    /// a snapshot's state still has, once the writer has replaced them: for
+    /// each state a held snapshot keeps, as much as the writer's block cache
+    /// held. And under a cipher the
     /// plaintext, which gives way to the others at its cache's next look, a
     /// fraction of a second behind them.
     pub memory_budget: Option<u64>,
@@ -2660,7 +2663,7 @@ pub struct Options {
     /// held, tens of milliseconds for an arena of tens of thousands of
     /// small free chunks, and a thread that allocates or frees in it
     /// waits meanwhile -- the thread that freed the forms among them.
-    /// Zero is never. There is no trim where the allocator is not
+    /// Zero is never: the thread then only frees what replaced states leave. There is no trim where the allocator is not
     /// glibc's, or is older than 2.33, which has no `mallinfo2` to count
     /// the free bytes by; the engine does not link against it, so such a
     /// build still links.
@@ -2684,7 +2687,8 @@ pub struct Options {
     /// once a second and publishes what it finds; inline, it never looks
     /// and the forms are not fitted. A store that fits is never short, so
     /// in core the option changes nothing; the trim thread starts at the
-    /// look that first finds the store short, or where forms are given up.
+    /// look that first finds the store short, where forms are given up, or
+    /// where a replaced state leaves more than its sweep frees itself.
     /// Under 1.25 GiB at ten
     /// million keys it read E 1.11x and 1.31x in two sittings, the
     /// point-read mixes 0.78-1.11x, unresolved, and the lag sweep's
@@ -3136,7 +3140,8 @@ pub struct Options {
     /// (`zselect::stride_fits`): the partitions' values alone, which is the
     /// stride form's size, with the level-0 pieces' payload beside them,
     /// within the platform's budget, the limit less the process's memory
-    /// and the margin (`zfile::read_budget`; a test's injected one). Where
+    /// and the margin (`zfile::read_budget`; a test's injected one), or is
+    /// past it by no more than the block form's decodes are worth. Where
     /// it does not, the partition is built in the block form as a plan that
     /// asks nothing builds it, counted (`ZCounts::stride_no_room`) and with
     /// no reason kept on the segment, since none was found. With no budget
@@ -3607,9 +3612,10 @@ impl Options {
     /// and none of the three, with the next seal's ahead of it. The tables
     /// replaced that a pin still holds, which are the tables' bytes too and
     /// none of the three (`Standing`). What the block caches were granted
-    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's place where it is the
-    /// larger, the step: the most the others and the kernel have grown
-    /// between two readings of this store (`Room`); under a memory stated,
+    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's
+    /// place where it is the larger, the step: the most the others and the
+    /// kernel have grown between two readings of this store, by more
+    /// than those grants (`Room::stepped`); under a memory stated,
     /// whose owners are counted and not read, the reserve alone.
     #[cold]
     #[inline(never)]
@@ -3683,13 +3689,13 @@ impl Options {
         };
         // What the block caches were granted and have not taken is in no
         // reading, and theirs to take unasked.
-        let unfilled = pool.3.unfilled.load(AtomicOrdering::Relaxed) as u64;
+        let unfilled = pool.3.unfilled() as u64;
         let others = anon.saturating_sub(tables).saturating_add(unfilled);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they
         // have between two so far, or the merge's cuts where a store with
         // no such history yet would hold more.
-        let step = kept.stepped(held, landings);
+        let step = kept.stepped(held, unfilled, landings);
         // No step measured yet: the others are supposed able to grow by
         // what they hold, an eighth of the limit at most, so a store whose
         // tables are a small part of its room asks nothing until they are
@@ -3711,7 +3717,8 @@ impl Options {
         let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
         let part = self.memory_budget.map_or(0, zselect::stated_least);
-        kept.pieces(pieces, held, top, part);
+        let each = self.inject().map_or(0, |i| i.room_piece());
+        kept.pieces(pieces, held, top, part, each);
         top
     }
 

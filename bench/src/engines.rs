@@ -2637,7 +2637,7 @@ impl Supdb {
         )
     }
 
-    /// DIAGNOSTIC: `supdb` with no trim thread (`Options::forms_trim_bytes`
+    /// DIAGNOSTIC: `supdb` with no trim (`Options::forms_trim_bytes`
     /// zero), so the forms the block cache sheds stay with the allocator and
     /// the builds after them fault no fresh page -- the bound on what the
     /// churn's faults cost, not a shape to ship, since what the allocator
@@ -6762,6 +6762,11 @@ impl Engine for Supdb {
             // (`Options::scan_cache_auto`).
             ("cache_bindings", st.reader.cache_bindings as f64),
             ("cache_growths", st.reader.cache_growths as f64),
+            ("cache_cuts", st.reader.cache_cuts as f64),
+            (
+                "cache_cuts_returned",
+                st.reader.cache_cuts_returned as f64,
+            ),
             ("cache_copies_grants", st.reader.cache_copies_grants as f64),
             (
                 "cache_copies_revokes",

@@ -61,6 +61,9 @@ the open, and refuses a newer one by its version.
   once, to the file it stays in, where its value is at most
   `Options::inline_bytes` and the store is in the clear.
 - An `open` of a large store checks its segments on several cores.
+- A store under a cipher writes only as many merge outputs and form files at
+  once as an eighth of its memory limit holds, and at least one. A form file's
+  build gives way to a merge.
 - A `Db` lends its `Reader` to read through and not to change: it no longer
   implements `DerefMut`.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
@@ -88,6 +91,10 @@ the open, and refuses a newer one by its version.
   `settle` and `close`, and its drop writes nothing.
 - `Db::checkpoint` to a place another checkpoint is being made at answers
   `ErrorKind::Locked`.
+- `count` of a key with many values not yet sealed no longer walks them: its time
+  does not follow their number.
+- `put_if` and `delete_if` read the key's newest value alone, so a condition on a
+  key with many values costs what one on a key with few does.
 - `count_fixed` and `scan_counts_fixed` answer only a count the key's records
   state.
 - `read_all`, `count`, `count_hashed`, `intersect_fixed`, `scan_counts`,
@@ -134,6 +141,8 @@ the open, and refuses a newer one by its version.
   absent.
 - Threads that read a store under a cipher past its cache's bound read what its
   files hold. A read could answer that a good file was damaged, or zeroes.
+- The writer's block cache makes room for the forms readers still hold and the
+  ones being built, and no longer empties itself during a long pass.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
@@ -166,6 +175,9 @@ the open, and refuses a newer one by its version.
 - With `ReadAdvice::Prefetch`, a scan asks for the values it walks and not for
   as many keys of every segment.
 - A scan no longer fails for a damaged block elsewhere in the partition.
+- A read through a compact form's page that changed on the device after the page
+  was checked is answered from the segment. It could answer an error each time, or
+  panic, over a segment that still held the value.
 
 ## 0.1.0 (2026-12-03)
 

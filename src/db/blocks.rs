@@ -171,11 +171,35 @@ pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LIVE` held, for a test of a child forked while another thread had it.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn hold_live() -> impl Sized {
-    live()
+/// `LIVE` and `REFUSED` held across a `fork` (`db::forked`), so that a child
+/// gives its copies of the mapped blocks back as its parent would: whichever
+/// thread had a list lets it go first. Nothing else is taken or waited for
+/// under either, nor one under the other but here, so they are taken last.
+pub(crate) struct Live {
+    _lists: [std::sync::MutexGuard<'static, Vec<(usize, usize)>>; 2],
 }
+
+pub(crate) fn hold_live() -> Live {
+    #[cfg(test)]
+    if !lists_are_free() {
+        LIVE_WAITED.fetch_add(1, Ordering::SeqCst);
+    }
+    Live {
+        _lists: [refused_ones(), live()],
+    }
+}
+
+/// Whether no thread holds either of `Live`'s lists.
+#[cfg(test)]
+pub(crate) fn lists_are_free() -> bool {
+    let held = |l: &Mutex<_>| matches!(l.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    !held(&LIVE) && !held(&REFUSED)
+}
+
+/// The times `hold_live` found a list held: a test's thread that holds them
+/// as another forks knows by it that the fork has come to the lists.
+#[cfg(test)]
+pub(crate) static LIVE_WAITED: AtomicUsize = AtomicUsize::new(0);
 
 /// The stores' block pools, for the census to ask which blocks they hold
 /// idle (`by_length`), each joined where it is made (`BlockPool::joined`).
@@ -483,11 +507,11 @@ fn out_of_memory() -> std::io::Error {
 /// the TLB on every CPU the process runs on, an IPI beside a thread on
 /// another core. `MADV_POPULATE_WRITE` does it in one call where the
 /// kernel has it, and a store of a zero on each page does it where not;
-/// the bytes stay zero either way.
+/// zeroed bytes stay zero either way.
 ///
 /// # Safety
-/// `[p, p + len)` is a writable mapping of zeroed bytes nobody else reads
-/// or writes yet.
+/// `[p, p + len)` is a writable mapping nobody else reads or writes yet,
+/// and none of its bytes is one anybody wrote and still wants.
 pub(crate) unsafe fn populate_write(p: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     {
@@ -499,7 +523,7 @@ pub(crate) unsafe fn populate_write(p: *mut u8, len: usize) {
     }
     let mut off = 0;
     while off < len {
-        // SAFETY: inside the caller's range, a zero over a zero.
+        // SAFETY: inside the caller's range, over a byte nobody wants.
         unsafe { std::ptr::write_volatile(p.add(off), 0) };
         off += 4096;
     }
@@ -549,7 +573,7 @@ static REFUSED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Whether `REFUSED` holds none, so that no other block asks for its lock.
 static REFUSED_NONE: AtomicBool = AtomicBool::new(true);
 
-fn refused_ones() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+pub(crate) fn refused_ones() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     REFUSED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -2149,6 +2173,12 @@ impl Slab {
                 }),
             }),
         })
+    }
+
+    /// The block's bytes, for a test.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn held(&self) -> usize {
+        self.inner.bytes
     }
 
     /// A cell: one handed back before, else the next never handed out,

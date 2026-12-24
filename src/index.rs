@@ -90,6 +90,30 @@ impl Ext {
         self.block == Ext::INLINE
     }
 
+    /// The run of this one's newest value alone, where this one says it
+    /// lies: `None` for a run of no value. `Err` names the damage.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn newest(&self) -> Result<Option<Ext>, &'static str> {
+        let n = self.records();
+        if n < 2 {
+            return Ok((n == 1).then_some(*self));
+        }
+        let at = if self.is_fixed() {
+            let w = self.fixed_width();
+            self.len - w.ok_or("fixed run's length is not a multiple of its count")? as u32
+        } else {
+            self.last
+        };
+        let len = self.len.checked_sub(at).filter(|&len| len > 0);
+        Ok(Some(Ext {
+            off: self.off.checked_add(at).ok_or("extent overflows")?,
+            len: len.ok_or("a run's newest value lies past its end")?,
+            last: 0,
+            count: self.count & (Ext::TOMBSTONE | Ext::FIXED) | 1,
+            ..*self
+        }))
+    }
+
     /// Records in the run, without the flag.
     #[inline]
     pub fn records(&self) -> u32 {
@@ -217,6 +241,8 @@ pub fn get_uvarint(buf: &[u8], pos: &mut usize) -> u64 {
 /// [bytes]` repeated. The one decoder every reader shares, so the two
 /// encodings cannot drift apart between them. `Err` names the damage.
 pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, &'static str> {
+    #[cfg(test)]
+    tests::VALUES.with(|n| n.set(n.get() + u64::from(e.records())));
     if e.is_fixed() {
         let Some(w) = e.fixed_width() else {
             return Err("fixed run's length is not a multiple of its count");
@@ -269,7 +295,12 @@ pub fn encode_run(values: &[u8], lens: &[u32], out: &mut Vec<u8>) -> (u32, u32) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    thread_local! {
+        /// The values of the runs decoded, this thread's (`each_value`).
+        pub(crate) static VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
     use super::Ext;
 
     fn fixed(len: u32, records: u32) -> Ext {

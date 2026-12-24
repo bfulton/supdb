@@ -11907,8 +11907,8 @@ fn the_seal_grows_with_the_store() {
 /// segment work finds the store short while its partitions' raw bytes
 /// exceed the budget the memory available leaves, here the one a test
 /// sets through the seam, and not short once the budget holds them, and
-/// the trim thread starts at the first look that finds it short and not
-/// before; without the option it never looks and no thread starts.
+/// the trim thread starts at the first look that finds it short, a store
+/// this small giving its sweeps nothing to start it for; without the option it never looks and no thread starts.
 #[test]
 fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
     let wait = |db: &Db, want: bool, what: &str| {
@@ -11934,7 +11934,9 @@ fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
         };
         let mut db = Db::create(&d, opts).unwrap();
         let val = vec![7u8; 200];
-        for k in 0..5_000u32 {
+        // Less than a megabyte, which the thread is started to free the
+        // replaced files of.
+        for k in 0..2_500u32 {
             db.append(format!("key-{k:06}").as_bytes(), &val);
         }
         db.commit().unwrap();
@@ -22980,6 +22982,7 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
             );
         }
         let waits = census(db, "room_piece_waits_n");
+        let by_bytes = db.seal_waits().frozen_byte_waits;
         // The plan let go once the writer is parked for it: the pieces
         // stand past the allowance before the load, and nothing lands
         // until then, so its first park is the pieces'.
@@ -23003,6 +23006,11 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
         assert!(
             census(db, "room_piece_waits_n") > waits,
             "{what}: the wait was the pieces'"
+        );
+        assert_eq!(
+            db.seal_waits().frozen_byte_waits,
+            by_bytes,
+            "{what}: and none for the frozen tables' bytes, of which there are none"
         );
     };
 
@@ -27085,7 +27093,8 @@ fn a_bursts_batches_are_filed_in_their_commits() {
 /// followed by a scan is on record, each such commit returns with the
 /// thread caught up, so the scan after it meets nothing to file, and a
 /// small batch is paced as a large one is. Every key reads as written
-/// after each scan.
+/// after each scan. The store's own wait ends after a while where the thread
+/// gets no core; the test's does not (`Db::pace_waits_on`).
 #[test]
 fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
     let run = |name: &str, batch: u32| -> (u32, u32) {
@@ -27101,6 +27110,7 @@ fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
             },
         )
         .unwrap();
+        db.pace_waits_on();
         assert!(matches!(db.options().sync, supdb::SyncPolicy::Always));
         let keys = 10_000u32;
         let key = |k: u32| format!("key-{k:06}").into_bytes();
@@ -27170,7 +27180,9 @@ fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
 /// for nothing. In core is every gate but the compact form's: the burst
 /// holds at the census's gate as at the raw form's, and at the compact
 /// form's holds for nothing. The gate
-/// is set by hand, the controller off so that nothing moves it.
+/// is set by hand, the controller off so that nothing moves it. The store's
+/// own wait ends after a while where the thread gets no core; the test's does
+/// not (`Db::pace_waits_on`).
 #[test]
 fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
     // Batches of a thousand over twenty thousand keys, paced within a
@@ -27189,6 +27201,7 @@ fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
             },
         )
         .unwrap();
+        db.pace_waits_on();
         assert!(
             matches!(db.options().sync, supdb::SyncPolicy::Always),
             "the commits sync: {:?}",

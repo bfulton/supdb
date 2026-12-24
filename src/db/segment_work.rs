@@ -1271,6 +1271,15 @@ pub(super) struct FailedMerge {
 pub(super) const MERGE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const MERGE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(64);
 
+/// The room the store's ask for form files was held to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AskedInto {
+    /// The budget (`Maint::z_rewarm_look`).
+    Budget,
+    /// The budget and its margin (`Maint::z_cross`).
+    ColdRoom,
+}
+
 pub(super) struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
@@ -1683,8 +1692,9 @@ pub(super) struct Maint {
     pub(super) z_retired: bool,
     /// The store has asked the kernel for form files since a settle last
     /// waited for them: the next settle's to wait out, and no work that
-    /// keeps the thread awake (`Maint::idle_now`).
-    pub(super) z_ask_pending: bool,
+    /// keeps the thread awake (`Maint::idle_now`). With it the widest room
+    /// an ask of them was made into.
+    pub(super) z_ask_pending: Option<AskedInto>,
     /// The block builds collected: their form files' and ordered indexes'
     /// bytes, and what their partitions would take in the stride form. What
     /// `Maint::z_block_no_smaller` reads.

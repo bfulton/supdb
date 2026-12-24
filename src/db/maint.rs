@@ -732,7 +732,8 @@ impl Maint {
     /// partitions to weigh; and the idle plan's look for a scan
     /// (`Options::merge_plan_idle`), where the store holds what a plan
     /// would merge -- pieces, or a partition due by itself
-    /// (`Reader::bare_due`). A scan asks nothing of the segment work: a
+    /// (`Reader::bare_due`); and the retiring of the form files kept since
+    /// the form was left (`ZSelect::retires_at`). A scan asks nothing of the segment work: a
     /// question at a scan's count was two to four instructions a scan by
     /// `cost`, and a store that holds nothing a plan merges has nothing
     /// for a scan to start. And the look at what is resident, until one has
@@ -760,7 +761,8 @@ impl Maint {
             })
             .flatten();
         let trim = self.trim_clock.then_some(SHORT_LOOK_PERIOD);
-        [plan, short, trim].into_iter().flatten().min()
+        let retire = (self.zsel.retires_at()).map(|at| at.saturating_sub(self.z_now()));
+        [plan, short, trim, retire].into_iter().flatten().min()
     }
 
     /// `poll_floor` for the second form's settle, which waits for the
@@ -1371,7 +1373,7 @@ impl Maint {
             z_land_reason: std::cell::Cell::new(u8::MAX),
             z_crossed: false,
             z_retired: false,
-            z_ask_pending: false,
+            z_ask_pending: None,
             z_block_built: (0, 0),
             z_land_due: false,
             z_land_names: None,
@@ -2625,7 +2627,6 @@ impl Maint {
             let mut next = State {
                 layout,
                 forms: Reader::forms_for(&segs),
-                forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
                 forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -2997,17 +2998,47 @@ impl Maint {
     /// `Options::merge_parallel`, or `merge_parallel_quiet` where it is
     /// more, the writer's last commit saw no read since the one before, no
     /// read having come since (`Shared::write_quiet`), and the compact form
-    /// is installed.
+    /// is installed; and no more than the memory has room to hold the
+    /// outputs of, where those are memory files (`outputs_room`).
     pub(super) fn merges_room(&self) -> usize {
         let base = self.opts.merge_parallel().max(1);
-        if self.opts.merge_parallel_quiet > base
+        let most = if self.opts.merge_parallel_quiet > base
             && self.shared.write_quiet.load(AtomicOrdering::Acquire)
             && self.shared.zgate.is_z()
         {
             self.opts.merge_parallel_quiet
         } else {
             base
+        };
+        if self.compacting.is_empty() {
+            return most;
         }
+        most.min(self.outputs_room())
+    }
+
+    /// The most files the merges and the form files' builds may write at
+    /// once (`zselect::outputs_most`), but for a build a merge's start has
+    /// told to stop (`z_give_way`), until it looks: under a cipher each is memory the
+    /// kernel cannot take back until it is durable. A store in the clear
+    /// has no such bound, nor one whose memory has none.
+    #[inline]
+    pub(super) fn outputs_room(&self) -> usize {
+        if self.shared.mem_files().is_none() {
+            return usize::MAX;
+        }
+        self.outputs_room_read()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn outputs_room_read(&self) -> usize {
+        if let Some(n) = self.opts.inject().and_then(|i| i.outputs_room()) {
+            return n;
+        }
+        let part = self.opts.partition_limit() as u64;
+        self.shared
+            .budget(&self.opts)
+            .map_or(usize::MAX, |b| zselect::outputs_most(b.limit, part))
     }
 
     /// A mark of the plan's trace, on the clock its lines print.
