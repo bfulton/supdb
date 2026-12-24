@@ -7345,11 +7345,12 @@ impl MemTable {
         let end = REC_HDR + klen + 2 * CHUNK_HDR + LEAN_AHEAD;
         let mut off = 64 - (p as usize & 63);
         while off < end {
-            // SAFETY: a hint, which faults on no address.
+            // SAFETY: a hint, which faults on no address. The line may lie past
+            // the block's end, where `add` may not step.
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 std::arch::x86_64::_mm_prefetch(
-                    p.add(off) as *const i8,
+                    p.wrapping_add(off) as *const i8,
                     std::arch::x86_64::_MM_HINT_T0,
                 );
             }
