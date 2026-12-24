@@ -140,17 +140,31 @@ fn root() -> PathBuf {
     std::env::temp_dir().join(format!("supdb-next-guided-{}", std::process::id()))
 }
 
+/// The stores the inputs edit, one a shape. Two builds of one differ, in
+/// whether its last run had closed and in the names and bytes a cipher
+/// draws, and an input is of the store it was found over: under
+/// `GUIDED_STORES` they are kept in the directory it names, and taken from
+/// there where they stand.
 fn pristine() -> &'static Vec<Files> {
     static P: OnceLock<Vec<Files>> = OnceLock::new();
     P.get_or_init(|| {
+        let kept = std::env::var_os("GUIDED_STORES").map(PathBuf::from);
         (0..SHAPES)
             .map(|s| {
+                let mut f = Vec::new();
+                let kept = kept.as_ref().map(|k| k.join(format!("p{s}")));
+                if let Some(k) = kept.as_ref().filter(|k| k.exists()) {
+                    walk(k, k, &mut f);
+                    return f;
+                }
                 let d = root().join(format!("p{s}"));
                 let _ = std::fs::remove_dir_all(&d);
                 std::fs::create_dir_all(d.parent().unwrap()).unwrap();
                 build(&d, s);
-                let mut f = Vec::new();
                 walk(&d, &d, &mut f);
+                if let Some(k) = &kept {
+                    lay(k, &f);
+                }
                 if std::env::var_os("LIST").is_some() {
                     for (n, b) in &f {
                         eprintln!("shape {s}: {} {}", n.display(), b.len());
