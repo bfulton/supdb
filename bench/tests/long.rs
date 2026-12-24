@@ -190,6 +190,11 @@ fn a_killed_run_says_what_it_had_finished() {
     let dir = Dir::new("killed");
     let out = dir.0.join("runs");
     let base = ["--secs", "1", "--runs", "1", "--out", out.to_str().unwrap()];
+    // Under a limit too, where this host has cgroup v1's memory controller
+    // to make one with (`tests/bound_isolation.rs`).
+    let of = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let v1 = |l: &str| (l.split(':').nth(1)).is_some_and(|c| c.split(',').any(|c| c == "memory"));
+    let limited = of.lines().any(v1);
     let more = |w| {
         let size = if w == "moves" { "60000" } else { "20000" };
         ["--arms", "supdb", "--workloads", w, "--size", size]
@@ -209,6 +214,19 @@ fn a_killed_run_says_what_it_had_finished() {
         assert_eq!(r.line.ops.len(), seconds, "{w} {past}");
         assert_eq!(r.killed_after.is_some(), begun, "{w} {past}");
         assert!(err.contains("killed under its limit"), "{err}");
+    }
+    if limited {
+        let limit = [&more("updates-uniform")[..], &["--bound", "268435456"]].concat();
+        let args = [&base[..], &limit].concat();
+        let (code, stdout, err) = killed(&args, &dir.0, "supdb:pass:1");
+        assert_eq!(code, Some(137), "{err}");
+        let r = &row_at(&stdout).1.runs[0];
+        let (own, cache) = r.killed_holding.expect("what its group held");
+        assert!(own > 0 && own + cache <= 256 << 20, "{own} {cache}");
+        assert!(err.contains(" MiB of its own and "), "{err}");
+        // Each phase began, and the line ended, with its memory read.
+        assert!(r.line.memory_start.is_some_and(|m| m.charge > 0));
+        assert!(r.line.memory.is_some_and(|m| m.charge > 0));
     }
     // Another run's kill is not this one's.
     let args = [&base[..], &more("updates-uniform")[..]].concat();

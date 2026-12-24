@@ -1026,9 +1026,19 @@ mod tests {
         let mut late = moves_of("supdb-nozpages", 1, &[500, 40], 1.0);
         late.line.secs = 2.25;
         late.line.phases[1].at = 1.25;
+        // Every kind of switch is in the count of them.
+        for (kind, _) in &MARKS[3..] {
+            late.line.marks.insert(kind.to_string(), vec![0, 1]);
+        }
         let mut row = row_of(vec![moves_of("supdb", 1, &[1_000, 40], 1.0), late]);
         row.secs = 1.0;
         let said = tables(&row);
+        let of = |l: &&str| l.starts_with("| moves |") && l.contains("| supdb-nozpages |");
+        let switched = said
+            .lines()
+            .find(of)
+            .map(|l| l.split('|').rev().nth(3).unwrap().trim());
+        assert_eq!(switched, Some("3"), "{said}");
         assert!(said.contains("| supdb | 1 | 1k | 40 | 0.0 | - |"), "{said}");
         assert!(
             said.contains("| supdb-nozpages | 1 | 400 | 40 | 0.2 | 1.58x |"),

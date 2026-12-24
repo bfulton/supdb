@@ -739,7 +739,13 @@ fn pairing(passes: &str, kill: &str, tmp: &Path) -> Output {
         "--reps",
         "2",
     ]);
-    c.args(["--fresh-process", "--passes", passes]);
+    c.args([
+        "--fresh-process",
+        "--pairs",
+        "reads_per_s",
+        "--passes",
+        passes,
+    ]);
     c.env("TMPDIR", tmp).env("SUPDB_BENCH_KILL_AFTER", kill);
     c.output().unwrap()
 }
@@ -766,6 +772,12 @@ fn a_pairing_loses_a_killed_reps_pair_and_goes_on() {
     assert!(
         stdout.contains("read reads_per_s_1t"),
         "the table is the pairs that ran: {stdout}"
+    );
+    // The pair printed is named by its rep, the second of the two.
+    let pairs: Vec<&str> = stdout.lines().filter(|l| l.starts_with("  rep ")).collect();
+    assert!(
+        !pairs.is_empty() && pairs.iter().all(|l| l.starts_with("  rep   2 ")),
+        "{stdout}"
     );
     let _ = std::fs::remove_dir_all(&base);
 }
