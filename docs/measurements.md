@@ -1084,8 +1084,9 @@ both; under 1 GiB nothing moves.
 Under the held log a burst's batches are lent to the upkeep thread and
 never filed by a commit or waited for (`Options::held_bursts_lend`); the
 first scan after waits out and settles what was not filed. A buffered
-commit with reads around files a burst's batch itself
-(`Options::upkeep_inline_bursts`).
+commit with reads around lends a burst's batch and waits for the thread
+where the batch is within its share of the store ("A buffered burst paced in
+core", below), and files a larger one itself (`Options::upkeep_inline_bursts`).
 
 At three hundred thousand keys, medians of four, the lent arm's burst
 takes 100 ms with the writer's CPU at 96 and the scan pass after it 84 ms,

@@ -1676,6 +1676,17 @@ pub struct Options {
     /// Zero files every one, the shape before: `supdb-ingestnopacebursts`.
     #[doc(hidden)]
     pub upkeep_pace_bursts_bp: usize,
+
+    /// A burst beside point reads and no scan stops being filed into the
+    /// forms once it has gone on for longer than such a stretch does
+    /// (`PointRuns`), and so does every commit after it until the next scan:
+    /// the forms are a scan's, and kept current through point reads they
+    /// cost every commit and serve nobody. That scan pays for what was left,
+    /// and the commits after it file again. Off, a burst is filed until the
+    /// writes since the last scan pass two stores' worth (`reads_around`):
+    /// `supdb-nostanddown`, `supdb-ingestnostanddown`.
+    #[doc(hidden)]
+    pub bursts_stand_down: bool,
     /// The head asks that are for a store out of core -- the
     /// settle's ahead of its resolves (`OrdIndex::willneed_heads`) and the
     /// bounds' ahead of their walk (`ask_bounds_heads`) -- made where the
@@ -4331,6 +4342,7 @@ impl Default for Options {
             held_bursts_lend: true,
             upkeep_pace_syncs_bp: 25,
             upkeep_pace_bursts_bp: 200,
+            bursts_stand_down: true,
             out_of_core_installed: false,
             scan_timers: false,
             snapshot_carry: false,

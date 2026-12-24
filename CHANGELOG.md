@@ -33,6 +33,13 @@ the open, and refuses a newer one by its version.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in.
 - An `open` checks a store's segments on every core.
+- A burst of commits that sync nothing, on a store being scanned, files its
+  writes into the scans' copies beside the writer, where a batch is within two
+  in a hundred of the store's keys. The burst is faster, and the first scan
+  after it waits for what is not filed yet.
+- A burst with point reads beside it and no scan stops filing its writes into
+  the scans' copies after a few commits. The writes are faster, and the next
+  scan waits for what was left.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
 

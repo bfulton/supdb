@@ -15252,6 +15252,241 @@ fn a_buffered_bursts_batches_are_paced_within_a_share_and_filed_over_it() {
     run("paced-burst-default-over", bp, 0, 401, false);
 }
 
+/// A burst beside point reads and no scan is filed for four commits and then
+/// left for the next scan (`Options::bursts_stand_down`), whichever handle
+/// reads the points and whether or not the commits sync: those commits hold
+/// for the upkeep thread no more, and a commit too small to be a burst's
+/// does not take the filing up. A scan does, and the burst after it stands
+/// down only past twice the commits that scan ended. A burst with no point
+/// read beside it never stands down, nor does any with the option off. Every
+/// key reads as written throughout, through the writer and through a handle.
+#[test]
+fn a_burst_beside_point_reads_stands_down_until_a_scan() {
+    let run = |name: &str, sync: supdb::SyncPolicy, on: bool, by_handle: bool| {
+        let d = scratch(name);
+        let mut db = Db::create(
+            &d,
+            Options {
+                sync,
+                upkeep: supdb::Upkeep::Background(1),
+                bursts_stand_down: on,
+                partition_bytes: Some(256 << 10),
+                seal_max_pct: 0,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let keys = 20_000u32;
+        let key = |k: u32| format!("key-{k:06}").into_bytes();
+        let mut want: HashMap<u32, String> = HashMap::new();
+        for k in 0..keys {
+            db.append(&key(k), b"0");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert!(db.levels().0 > 0, "partitions for the forms to hang on");
+        let live = db.reader().unwrap();
+        let check = |r: &Reader, want: &HashMap<u32, String>, when: &str| {
+            let mut seen = 0u32;
+            r.scan(
+                &key(0),
+                keys as usize,
+                kv(&mut |k, v| {
+                    let kn: u32 = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
+                    let expect = want.get(&kn).map_or("0", |s| s.as_str());
+                    let got = std::str::from_utf8(v).unwrap();
+                    assert_eq!(got, expect, "{name}: key {kn} {when}");
+                    seen += 1;
+                }),
+            )
+            .unwrap();
+            assert_eq!(seen, keys, "{name}: every key {when}");
+        };
+        check(&db, &want, "before the burst");
+        db.settle().unwrap();
+        let mut n = 0u32;
+        // A commit of `batch` writes with a point read before it where
+        // `point`; whether it held for the thread, and whether the filing
+        // stands down after it.
+        let mut commit = |db: &mut Db, want: &mut HashMap<u32, String>, batch: u32, point: bool| {
+            if point {
+                let k = n * 7919 % keys;
+                let expect = want.get(&k).map_or("0", |s| s.as_str()).to_string();
+                let r: &Reader = if by_handle { &live } else { db };
+                let mut got = Vec::new();
+                r.read_all(&key(k), vf(&mut |v| got.push(v.to_vec())))
+                    .unwrap();
+                assert_eq!(got, [expect.as_bytes()], "{name}: key {k}");
+            }
+            let holds = db.upkeep_counts()[4];
+            for _ in 0..batch {
+                let k = n * 61 % keys;
+                db.put(&key(k), format!("w{n}").as_bytes());
+                want.insert(k, format!("w{n}"));
+                n += 1;
+            }
+            db.commit().unwrap();
+            (db.upkeep_counts()[4] - holds, db.upkeep_stood_down())
+        };
+        // Two hundredths of the keys, the most a buffered commit lends.
+        let burst = keys / 50;
+        for i in 0..10 {
+            let got = commit(&mut db, &mut want, burst, false);
+            assert_eq!(got, (1, false), "{name}: commit {i} with no point read");
+        }
+        for i in 1..=8u32 {
+            let down = on && i > 4;
+            let got = commit(&mut db, &mut want, burst, true);
+            assert_eq!(got, (u64::from(!down), down), "{name}: commit {i}");
+        }
+        // Eight commits beside point reads, and a scan through the writer.
+        check(&db, &want, "after the first stretch");
+        check(&live, &want, "after the first stretch, through a handle");
+        for i in 1..=18u32 {
+            let down = on && i > 16;
+            let got = commit(&mut db, &mut want, burst, true);
+            assert_eq!(got.1, down, "{name}: commit {i} after a scan");
+        }
+        // A scan through a handle, counted by the writer's next commit.
+        check(&live, &want, "after the second stretch, through a handle");
+        let got = commit(&mut db, &mut want, burst, true);
+        assert!(!got.1, "{name}: the commit after a handle's scan");
+        // Down again past twice eighteen, and still so after a small batch.
+        for _ in 0..40 {
+            commit(&mut db, &mut want, 256, true);
+        }
+        assert_eq!(db.upkeep_stood_down(), on, "{name}: the third stretch");
+        let got = commit(&mut db, &mut want, 255, true);
+        assert_eq!(got.1, on, "{name}: a batch too small to be a burst's");
+        check(&db, &want, "at the end");
+        check(&live, &want, "at the end, through a handle");
+        drop(live);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    };
+    for (policy, sync) in [
+        ("sync", supdb::SyncPolicy::Always),
+        ("buffered", supdb::SyncPolicy::EveryN(u32::MAX)),
+    ] {
+        for (reads, by_handle) in [("writer", false), ("handle", true)] {
+            run(&format!("stand-{policy}-{reads}"), sync, true, by_handle);
+        }
+        run(&format!("stand-{policy}-off"), sync, false, false);
+    }
+}
+
+/// Bursts large enough to stand down (`Options::bursts_stand_down`), with
+/// point reads, scans, deletes and small commits between them at random,
+/// over tables small enough that seals and merges land in the middle of a
+/// stretch left unfiled: every read is as a map that took the same writes
+/// has it, through the writer and through a handle, and after a reopen.
+#[test]
+fn bursts_that_stand_down_read_as_written_across_seals() {
+    let policies = [
+        supdb::SyncPolicy::EveryN(u32::MAX),
+        supdb::SyncPolicy::Always,
+        supdb::SyncPolicy::Explicit,
+    ];
+    let mut stood = 0u32;
+    for seed in 1..=12u64 {
+        let d = scratch(&format!("stand-random-{seed}"));
+        let opts = Options {
+            sync: policies[seed as usize % policies.len()],
+            upkeep: supdb::Upkeep::Background(1),
+            seal_bytes: 48 << 10,
+            partition_bytes: Some(64 << 10),
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let keys = 6_000u64;
+        let key = |k: u64| format!("k{k:07}").into_bytes();
+        let mut want: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for k in (0..keys).step_by(2) {
+            db.put(&key(k), b"loaded");
+            want.insert(key(k), b"loaded".to_vec());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let live = db.reader().unwrap();
+        let scan =
+            |r: &Reader, want: &BTreeMap<Vec<u8>, Vec<u8>>, from: u64, n: usize, at: &str| {
+                let mut got = Vec::new();
+                r.scan(
+                    &key(from),
+                    n,
+                    kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+                )
+                .unwrap();
+                let expect: Vec<_> = want
+                    .range(key(from)..)
+                    .take(n)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                assert!(got == expect, "seed {seed}: a scan of {n} from {from} {at}");
+            };
+        scan(&db, &want, 0, usize::MAX >> 1, "after the load");
+        for step in 0..60u64 {
+            // A stretch: bursts beside point reads, then what ends it.
+            for _ in 0..rnd(12) {
+                let batch = if rnd(8) == 0 { 40 } else { 256 + rnd(500) };
+                for _ in 0..batch {
+                    let k = key(rnd(keys));
+                    if rnd(10) == 0 {
+                        db.delete(&k);
+                        want.remove(&k);
+                    } else {
+                        let v = format!("s{step}-{}", rnd(1 << 20)).into_bytes();
+                        db.put(&k, &v);
+                        want.insert(k, v);
+                    }
+                }
+                db.commit().unwrap();
+                stood += u32::from(db.upkeep_stood_down());
+                for r in [&live, &db as &Reader] {
+                    let k = key(rnd(keys));
+                    let mut got = Vec::new();
+                    r.read_all(&k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+                    let expect: Vec<_> = want.get(&k).cloned().into_iter().collect();
+                    assert_eq!(got, expect, "seed {seed}: step {step}");
+                }
+            }
+            match rnd(4) {
+                0 => scan(
+                    &live,
+                    &want,
+                    rnd(keys),
+                    1 + rnd(300) as usize,
+                    "by a handle",
+                ),
+                1 => scan(
+                    &db,
+                    &want,
+                    rnd(keys),
+                    1 + rnd(300) as usize,
+                    "by the writer",
+                ),
+                2 => scan(&db, &want, 0, usize::MAX >> 1, "of every key"),
+                _ => {}
+            }
+        }
+        scan(&live, &want, 0, usize::MAX >> 1, "by a handle at the end");
+        drop(live);
+        db.close().unwrap();
+        let db = Db::open(&d, opts).unwrap();
+        scan(&db, &want, 0, usize::MAX >> 1, "after a reopen");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(stood > 200, "only {stood} commits stood down");
+}
+
 /// The commit that syncs is paced by its own share and not by the buffered
 /// burst's: with the syncs' pace off it lends its batch and holds for
 /// nothing, whatever the other option says.

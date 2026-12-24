@@ -695,7 +695,7 @@ impl Db {
                 .scans_far_at
                 .store(life, AtomicOrdering::Release);
         }
-        let near = scans && !self.shared.outran();
+        let near = scans && !self.shared.scans_far();
         self.seal_since_scan += table.committed_at().0 as u64;
         self.shared
             .reads_near

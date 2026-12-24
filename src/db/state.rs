@@ -1287,6 +1287,10 @@ pub(super) struct Shared {
     /// writes have outrun the upkeep since the last scan, and the store
     /// is far from reads whatever the count of writes says.
     pub(super) outran_at: AtomicU64,
+    /// The store's scans when a burst beside point reads last stood the
+    /// filing down (`Db::stand_down`), `u64::MAX` where none has: while the
+    /// count is still that, the writes are left for the next scan to file.
+    pub(super) stood_at: AtomicU64,
     /// The times the upkeep thread gave its forms up, on an ask and on
     /// what its own pin held.
     pub(super) abandons: AtomicU64,
@@ -2232,6 +2236,20 @@ impl Shared {
     pub(super) fn outran(&self) -> bool {
         let at = self.outran_at.load(AtomicOrdering::Acquire);
         at != u64::MAX && at == self.scans_all()
+    }
+
+    /// Whether a burst beside point reads has stood the filing down and no
+    /// scan has come since (`Options::bursts_stand_down`).
+    pub(super) fn stood_down(&self) -> bool {
+        let at = self.stood_at.load(AtomicOrdering::Acquire);
+        at != u64::MAX && at == self.scans_all()
+    }
+
+    /// Whether the store is far from a scan whatever the count of writes
+    /// since the last says (`reads_around`): the writes outran the upkeep,
+    /// or a burst stood it down.
+    pub(super) fn scans_far(&self) -> bool {
+        self.outran() || self.stood_down()
     }
 
     /// `path` noted retired, before it is unlinked or renamed: a durable

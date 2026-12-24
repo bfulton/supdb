@@ -307,6 +307,77 @@ impl PaceRuns {
     }
 }
 
+/// The commits a burst files beside point reads before it stands down.
+pub(super) const POINT_RUN_MIN: u32 = 4;
+
+/// A burst's commits that a point read came before and no scan did, for
+/// where the burst stands its filing down (`Options::bursts_stand_down`):
+/// those since the last scan, and those of the last stretch a scan ended.
+#[derive(Default)]
+pub(super) struct PointRuns {
+    pub(super) scans: u64,
+    pub(super) points: u64,
+    pub(super) run: u32,
+    pub(super) ended: u32,
+}
+
+impl PointRuns {
+    /// A burst's commit, with the store's scans and its point reads so far,
+    /// and whether the burst stands down at it: past `POINT_RUN_MIN` commits
+    /// and past twice the last stretch that a scan ended, so that a store
+    /// scanned every so many commits is filed for its scans from the second
+    /// on.
+    pub(super) fn note(&mut self, scans: u64, points: u64) -> bool {
+        if scans != self.scans {
+            self.scans = scans;
+            if self.run > 0 {
+                self.ended = self.run;
+            }
+            self.run = 0;
+        }
+        if points != self.points {
+            self.points = points;
+            self.run = self.run.saturating_add(1);
+        }
+        self.run > POINT_RUN_MIN.max(self.ended.saturating_mul(2))
+    }
+}
+
+#[cfg(test)]
+mod point_runs_tests {
+    use super::{PointRuns, POINT_RUN_MIN};
+
+    /// A burst beside point reads stands down after `POINT_RUN_MIN` commits;
+    /// one with none never does; a scan takes it up again, and the stretch it
+    /// ended is doubled before the next may stand down.
+    #[test]
+    fn a_burst_stands_down_past_twice_the_last_stretch_a_scan_ended() {
+        let mut runs = PointRuns::default();
+        for _ in 0..100 {
+            assert!(!runs.note(7, 0), "no point read has come");
+        }
+        let mut points = 0;
+        let mut until = |runs: &mut PointRuns, scans| {
+            (1u32..1_000)
+                .find(|_| {
+                    points += 1;
+                    runs.note(scans, points)
+                })
+                .unwrap()
+        };
+        assert_eq!(until(&mut runs, 7), POINT_RUN_MIN + 1);
+        assert!(runs.note(7, 5), "down until a scan, points or none");
+        // The scan ended a stretch of five, so the next is ten long and one.
+        assert_eq!(until(&mut runs, 8), 11);
+        assert_eq!(until(&mut runs, 9), 23);
+        // A scan at every commit keeps the stretch at one.
+        for scans in 10..100 {
+            assert!(!runs.note(scans, 1_000 + scans));
+        }
+        assert_eq!(runs.ended, 1);
+    }
+}
+
 #[cfg(test)]
 mod merge_join_tests {
     use super::{merge_keys, merge_ranks, MergeRest, NoRest, Result};
@@ -1477,8 +1548,11 @@ impl Db {
         } else {
             self.upkeep_since_scan += batch as u64;
         }
+        if self.opts.bursts_stand_down && batch >= UPKEEP_WAKE_WRITES {
+            self.stand_down();
+        }
         let reads_around =
-            reads_around(life, self.upkeep_since_scan, keys) && !self.shared.outran();
+            reads_around(life, self.upkeep_since_scan, keys) && !self.shared.scans_far();
         if batch > 0 {
             self.pace_runs.note(scanned, reads_around);
         }
@@ -1663,6 +1737,20 @@ impl Db {
                 share.max(batch as u64)
             };
             self.upkeep_hand = Hand::Pace(within);
+        }
+    }
+
+    /// A burst's commit noted against the reads since the one before
+    /// (`Options::bursts_stand_down`), and the store told where the filing
+    /// stands down at it: for this commit and every one after it, a small
+    /// one too, until the next scan (`Shared::scans_far`).
+    #[inline(never)]
+    pub(super) fn stand_down(&mut self) {
+        let scans = self.shared.scans_all();
+        let points =
+            self.shared.mode_points.load(AtomicOrdering::Relaxed) + self.r.mode_note.points.get();
+        if self.point_runs.note(scans, points) && !self.shared.stood_down() {
+            self.shared.stood_at.store(scans, AtomicOrdering::Release);
         }
     }
 
@@ -2385,6 +2473,14 @@ impl Db {
     #[doc(hidden)]
     pub fn upkeep_outran(&self) -> bool {
         self.shared.outran()
+    }
+
+    /// Whether a burst beside point reads has stood its filing down and no
+    /// scan has come since: for a test.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn upkeep_stood_down(&self) -> bool {
+        self.shared.stood_down()
     }
 
     /// Whether the upkeep thread is asked to give its forms up and has not

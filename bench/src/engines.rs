@@ -1056,6 +1056,10 @@ pub struct Supdb {
     /// `supdb-ingestnopacebursts`, `supdb-ingestpacebursts100` and
     /// `supdb-ingestpacebursts300`.
     pacebursts: Option<usize>,
+    /// A burst beside point reads goes on being filed, the shape before
+    /// `Options::bursts_stand_down`. `supdb-nostanddown` and
+    /// `supdb-ingestnostanddown`.
+    nostanddown: bool,
     /// The mechanisms for a store out of core read it so where the compact
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
@@ -1651,6 +1655,10 @@ struct Policy {
     /// `supdb-ingestnopacebursts`, `supdb-ingestpacebursts100` and
     /// `supdb-ingestpacebursts300`.
     pacebursts: Option<usize>,
+    /// A burst beside point reads goes on being filed, the shape before
+    /// `Options::bursts_stand_down`. `supdb-nostanddown` and
+    /// `supdb-ingestnostanddown`.
+    nostanddown: bool,
     /// The mechanisms for a store out of core read it so where the compact
     /// form is installed alone (`Options::out_of_core_installed`).
     /// `supdb-oocz`.
@@ -1983,6 +1991,7 @@ impl Default for Policy {
             nopacesyncs: false,
             pacesyncs5: false,
             pacebursts: None,
+            nostanddown: false,
             oocz: false,
             walprefill: false,
             noalert: false,
@@ -3913,6 +3922,21 @@ impl Supdb {
         )
     }
 
+    /// `supdb`, or `supdb-ingest` where not `durable`, that goes on filing
+    /// a burst beside point reads for the scans
+    /// (`Options::bursts_stand_down` off).
+    fn create_nostanddown(path: &Path, durable: bool) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                partition: durable,
+                durable,
+                nostanddown: true,
+                ..Policy::default()
+            },
+        )
+    }
+
     /// `supdb-ingest` whose burst batches are paced within `bp` basis points
     /// of the store's keys (`Options::upkeep_pace_bursts_bp`): at zero every
     /// one is filed by its commit.
@@ -4543,6 +4567,7 @@ impl Supdb {
             nopacesyncs,
             pacesyncs5,
             pacebursts,
+            nostanddown,
             oocz,
             walprefill,
             noalert,
@@ -4759,6 +4784,7 @@ impl Supdb {
             },
             upkeep_pace_bursts_bp: pacebursts
                 .unwrap_or(supdb::Options::default().upkeep_pace_bursts_bp),
+            bursts_stand_down: !nostanddown,
             out_of_core_installed: oocz,
             wal_ahead_bytes: if walprefill { 0 } else { 1 << 20 },
             upkeep_alert: !noalert,
@@ -5074,6 +5100,7 @@ impl Supdb {
             nopacesyncs,
             pacesyncs5,
             pacebursts,
+            nostanddown,
             oocz,
             walprefill,
             noalert,
@@ -6416,6 +6443,11 @@ impl Engine for Supdb {
             Some(100) => return "supdb-ingestpacebursts100",
             Some(300) => return "supdb-ingestpacebursts300",
             Some(bp) => unreachable!("no arm paces its bursts at {bp}"),
+        }
+        match (self.nostanddown, self.durable) {
+            (false, _) => {}
+            (true, true) => return "supdb-nostanddown",
+            (true, false) => return "supdb-ingestnostanddown",
         }
         if self.walprefill {
             return "supdb-walprefill";
@@ -9773,6 +9805,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-formsoffbuilt"
         | "supdb-formson"
         | "supdb-nopacesyncs"
+        | "supdb-nostanddown"
         | "supdb-pacesyncs5"
         | "supdb-oocz"
         | "supdb-walprefill"
@@ -9868,6 +9901,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingestnopacebursts"
         | "supdb-ingestpacebursts100"
         | "supdb-ingestpacebursts300"
+        | "supdb-ingestnostanddown"
         | "supdb-ingesthold"
         | "lmdb-nosync"
         | "lmdb3-nosync"
@@ -11022,6 +11056,8 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-formsoffbuilt" => supdb_arm(Supdb::create_formsoffbuilt, dir)?,
         "supdb-formson" => supdb_arm(Supdb::create_formson, dir)?,
         "supdb-nopacesyncs" => supdb_arm(Supdb::create_nopacesyncs, dir)?,
+        "supdb-nostanddown" => supdb_arm(|p| Supdb::create_nostanddown(p, true), dir)?,
+        "supdb-ingestnostanddown" => supdb_arm(|p| Supdb::create_nostanddown(p, false), dir)?,
         "supdb-pacesyncs5" => supdb_arm(Supdb::create_pacesyncs5, dir)?,
         "supdb-oocz" => supdb_arm(Supdb::create_oocz, dir)?,
         "supdb-walprefill" => supdb_arm(Supdb::create_walprefill, dir)?,
@@ -14081,6 +14117,24 @@ mod tests {
                         arm
                     );
                     assert_eq!(guarantee(arm), guarantee(sib.name()), "{arm}");
+                }
+                // A burst beside point reads filed to its end, on the
+                // default and on the buffered store.
+                for (durable, s, arm) in [
+                    (true, &base, "supdb-nostanddown"),
+                    (false, &sib, "supdb-ingestnostanddown"),
+                ] {
+                    let z = Supdb::create_nostanddown(&dir(arm), durable).unwrap();
+                    assert_eq!(z.name(), arm);
+                    assert_eq!(z.features(), s.features(), "{arm}");
+                    let o = z.db.as_ref().unwrap().options();
+                    let so = s.db.as_ref().unwrap().options();
+                    assert!(!o.bursts_stand_down && so.bursts_stand_down, "{arm}");
+                    assert_eq!(
+                        open(arm, &dir(&format!("{arm}-open")), 1).unwrap().name(),
+                        arm
+                    );
+                    assert_eq!(guarantee(arm), guarantee(s.name()), "{arm}");
                 }
                 for (z, s, arm) in [
                     (

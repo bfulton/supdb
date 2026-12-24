@@ -30,6 +30,7 @@ Db::zpages_settle_with	internal	called across the crate's modules and by the tes
 Options::adaptive_shape	arm	supdb-ingestshape, supdb-shapeidle
 Options::asym_pins	arm	supdb-asympin, supdb-heldshared, supdb-heldsharedbig
 Options::bounds_by_heads	arm	supdb-boundsbyrecord, supdb-boundsold
+Options::bursts_stand_down	arm	supdb-ingestnostanddown, supdb-nostanddown
 Options::commit_forms_build	arm	supdb-settle
 Options::copy_packed	arm	supdb-copythree, supdb-ingestcopythree
 Options::copy_prefetch_span	arm	supdb-copyspan, supdb-ingestcopyspan

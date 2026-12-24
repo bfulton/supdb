@@ -1303,6 +1303,9 @@ pub struct Db {
     pub(super) upkeep_since_scan: u64,
     /// The runs of commits between scans.
     pub(super) pace_runs: PaceRuns,
+    /// The burst's commits beside point reads since the last scan
+    /// (`Options::bursts_stand_down`).
+    pub(super) point_runs: PointRuns,
     /// The pre-writes the log's closed files made and the writer's time on
     /// them (`Wal::ahead_writes`), for `Db::wal_ahead_counts`.
     pub(super) wal_ahead_done: (u64, u64),

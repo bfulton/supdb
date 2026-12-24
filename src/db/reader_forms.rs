@@ -2421,10 +2421,11 @@ impl Reader {
         // without them: left to the upkeep's hold, the lag sweep's last
         // burst at ten thousand keys had its forms built on the thread,
         // and the scans after it ran at 0.74x.
-        // Outrun since the last scan, the upkeep gave its forms up: far,
-        // whatever the count of writes.
+        // Outrun since the last scan, the upkeep gave its forms up, or a
+        // burst beside point reads stood it down: far, whatever the count
+        // of writes.
         let far = !reads_around(life, writes - self.fs().writes_at_scan.get(), keys)
-            || self.shared.outran();
+            || self.shared.scans_far();
         // Far from any scan nothing is filed unless the hand-over forces
         // it: what a commit files here is dropped at the next landing
         // before anything reads it, and the one-shot reasons below keep

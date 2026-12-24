@@ -196,8 +196,9 @@ and scans nothing, and the scan pass straight after a burst is the one that
 pays for the block forms the burst did not file ([Acceptable
 losses](DESIGN.md#acceptable-losses)). That pass has no cell in `faster` to
 stand beside, and reads against the arm's own rows. `supdb-heldfiles` files
-a burst's batches in their commits, as the engine does under every other
-policy; `supdb-heldnfnocache`, with no block cache, files nothing at all.
+a burst's batches in their commits, as a buffered commit does where its batch
+is over its share of the store (`Options::upkeep_pace_bursts_bp`);
+`supdb-heldnfnocache`, with no block cache, files nothing at all.
 
 The two differ on the ordered scan and the reopen, which `faster` has not
 got and has no setting for. The check that holds a guarantee's arms to one
