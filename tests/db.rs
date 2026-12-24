@@ -8082,6 +8082,12 @@ fn a_store_checked_at_first_read_refuses_the_read_that_meets_damage() {
     refused("a count", db.count(b"key-00010"));
     let scanned = db.scan(b"key-00000", 10, |_, _| {});
     assert!(scanned.is_err(), "a scan after the damage is refused");
+    refused(
+        "a cursor's first page",
+        db.cursor(b"key-00000", 10)
+            .next_value()
+            .map(|v| u64::from(v.is_some())),
+    );
     drop(db);
     let after = common::store_names(&d);
     assert!(
@@ -8851,6 +8857,50 @@ fn lone_piece_store(name: &str, damage: bool) -> (std::path::PathBuf, Options) {
         change_shown_key(&d, "01501");
     }
     (d, o)
+}
+
+/// A cursor hands over no value of a page a damaged piece was met in: the
+/// newer of two pieces holds the damage, and the walk that passes over it
+/// comes to the older one's values of the same keys, which are not the
+/// store's.
+#[test]
+fn a_cursor_hands_over_no_page_read_past_damage() {
+    let d = scratch("cursor-past-damage");
+    let o = lone_piece_options();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for newer in [false, true] {
+        for k in 0..3000u32 {
+            let value = match newer {
+                true => format!("value-{k:05}"),
+                false => format!("older-{k:05}"),
+            };
+            db.put(format!("key-{k:05}").as_bytes(), value.as_bytes());
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(db.levels(), (0, 2), "premise: two pieces and no partition");
+    drop(db);
+    // By its value, which the newer piece alone holds.
+    change_shown_key(&d, "01501");
+    let db = Db::open(
+        &d,
+        Options {
+            publish_in_background: false,
+            ..o
+        },
+    )
+    .expect("the open reads no damaged piece");
+    let mut c = db.cursor(b"key-01501", 1);
+    let e = match c.next_value() {
+        Err(e) => e,
+        Ok(v) => panic!("a page read past the damage was handed over: {v:?}"),
+    };
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    drop(c);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Checked as it is read, an open reads each segment's last key, for the

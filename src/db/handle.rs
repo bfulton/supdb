@@ -2008,6 +2008,14 @@ impl Cursor<'_> {
                 return self.end(Err(e));
             }
         };
+        // A page read past damage holds values that are not the store's, and
+        // one read after damage was met answers it as every read does.
+        if paged || r.attn.get() & ATTN_LAZY != 0 {
+            if let Err(e) = r.page_stands() {
+                self.bufs.items.clear();
+                return self.end(Err(e));
+            }
+        }
         self.walked = self.walked.saturating_add(n);
         // The keys copied: all the walk's, or those before the one that
         // found the page full.

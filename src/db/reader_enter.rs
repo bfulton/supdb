@@ -335,6 +335,13 @@ impl Reader {
             self.zcensus_walked(r.as_ref().map_or(0, Answer::keys));
             self.leave_slow();
         }
+        self.stands(r)
+    }
+
+    /// `r`, or the failure of the store's that no answer stands beside: a
+    /// piece of its key sections', or a file's under its cache.
+    #[inline(always)]
+    pub(super) fn stands<T>(&self, r: Result<T>) -> Result<T> {
         // A handle of a store whose open left pieces of its key sections to
         // its reads: the answer is the damage where a piece of this store's
         // failed, and the bit goes once none is left (`lazy_end`).

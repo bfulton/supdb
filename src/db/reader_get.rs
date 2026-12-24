@@ -2026,6 +2026,15 @@ impl Reader {
         r
     }
 
+    /// Whether the page a cursor has just read is one to hand over: as a
+    /// read's end asks (`stands`), since a cursor hands its pages over
+    /// before its read ends.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn page_stands(&self) -> Result<()> {
+        self.stands(Ok(()))
+    }
+
     /// `read_all` for a store under a cipher, from the census's test at the
     /// read's start on: the start's slow half, the read, and the end's slow
     /// half with the answer in hand, which replaces it with the failure a

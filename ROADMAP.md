@@ -17,14 +17,6 @@ such citation to its commit.
 
 ### Correctness and durability
 
-- [ ] **A partition's form history is lost when its segment returns to the
-  plain mapping.** Under `KeyCheck::AtFirstRead`, once every piece is
-  verified `Maint::key_check_return` publishes a new segment and attaches its
-  form file again: the file's attach and any damage met in it are counted
-  twice, and the partition's rebuild count and its decline start over, so
-  the cap of `ZREBUILDS` rebuilds is not held across the return. Done when
-  that state is carried or the return waits for it, and the form tests of
-  `tests/zpages.rs` pass with the check at first read as the default.
 - [ ] **A store's thread that gives up its count before the store.** The
   finish build's thread (`ZFinish::build`) makes its count (`Life`), the one
   a crash and a drop wait for, as a local of its closure and holds the

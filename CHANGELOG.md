@@ -73,6 +73,10 @@ the open, and refuses a newer one by its version.
   filesystem without hard links a range is merged where it would have been
   promoted.
 - A block that cannot be read fails the scan that reads it, and no commit.
+- A cursor answers a store's damage at the page that met it, where it handed
+  the page over.
+- An open refuses a store where a segment's last key does not read, under every
+  `KeyCheck`; the option says so.
 - An open whose logs hold more than one memtable addresses replays them into
   several, where it was refused.
 - A store past about 11 GiB of data with large values seals more often: the

@@ -8791,8 +8791,19 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
             bad.push(format!("{scope} is on READS_THROUGH and not in src/db.rs"));
         }
     }
-    if !has("Reader::end_slow", ".check()") {
-        bad.push("Reader::end_slow does not ask the cache's check".to_string());
+    // The read's end and the page a cursor hands over before it ask the
+    // same (`Reader::stands`).
+    for (asks, of) in [
+        ("Reader::end_slow", ".stands("),
+        ("Reader::page_stands", ".stands("),
+        ("Cursor::fill", ".page_stands("),
+    ] {
+        if !has(asks, of) {
+            bad.push(format!("{asks} does not go to Reader::stands"));
+        }
+    }
+    if !has("Reader::stands", ".check()") {
+        bad.push("Reader::stands does not ask the cache's check".to_string());
     }
     // `Entered::finish` and the cursor's `Entered::finish_apart` share
     // the end's look (`Entered::look`), which goes to it.
@@ -8855,7 +8866,17 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         (
             "            Some(p) => p.check().and(r),\n            None => r,\n        }\n    }\n\n    /// The slow half of the outermost operation's end",
             "            Some(_) => r,\n            None => r,\n        }\n    }\n\n    /// The slow half of the outermost operation's end",
-            "Reader::end_slow does not ask the cache's check",
+            "Reader::stands does not ask the cache's check",
+        ),
+        (
+            "        self.stands(r)\n",
+            "        r\n",
+            "Reader::end_slow does not go to Reader::stands",
+        ),
+        (
+            "            if let Err(e) = r.page_stands() {\n",
+            "            if let Err(e) = Ok(()) {\n",
+            "Cursor::fill does not go to Reader::stands",
         ),
         (
             "                    return self.read_all_paged(key, f);\n",
