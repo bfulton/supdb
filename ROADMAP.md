@@ -1418,6 +1418,11 @@ such citation to its commit.
 
 ### Performance past memory
 
+- [ ] **The free lists count against a stated memory.** Beside handles that
+  scan, a store of a stated memory holds up to its half again and more in the
+  allocator's free lists between two trims: 250 MiB resident for 128 stated,
+  78 of it tables and 57 other bytes in use. Done when the free lists are
+  drawn from the stated memory or stay under a tenth of it.
 - [ ] **A sample's costs follow the values.** The compact form's costs are of
   the last sample, and a store is sampled again only when it suspects: values
   that turn cheaper to decode keep the dearer line until then.
