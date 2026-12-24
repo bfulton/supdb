@@ -7063,24 +7063,39 @@ fn blocks_below(waits: u64) -> u64 {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_run_gives_up_no_block_behind_a_refused_writeback() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
     for (nth, code) in [(1, libc::EIO), (3, libc::ENOSPC)] {
         let d = scratch(&format!("run-back-{nth}"));
         let s = cutfs::watch(&[&d]);
         let (opts, mut db) = long_runs(&d);
-        let waits = AtomicU64::new(0);
+        let waits: Arc<AtomicU64> = Arc::default();
+        let made = waits.clone();
         s.fault(Box::new(move |w, p| {
             (w == "sync_file_range"
                 && named(p, "direct-")
-                && waits.fetch_add(1, Ordering::SeqCst) + 1 == nth)
+                && made.fetch_add(1, Ordering::SeqCst) + 1 == nth)
                 .then_some(code)
         }));
         let mut n = 0;
         let mut told = None;
         common::wait_for("a commit answering the refused writeback", || {
             told = long_commit(&mut db, &mut n, 1000).err();
+            // No further ahead of the helper than the wait it has due: past
+            // `sync_ahead` it syncs in a wait's place, and gives up every
+            // block that covers. It starts at the second block
+            // (`AlignedWriter::landed`).
+            let due = db.run_written_and_held().map_or(0, |(w, _)| w / RUN_BLOCK);
+            let due = if due < 2 { 0 } else { due.min(nth) };
+            common::wait_for("the helper's wait", || waits.load(Ordering::SeqCst) >= due);
             told.is_some()
         });
+        assert!(
+            db.run_device_synced().is_none_or(|(b, _)| b == 0),
+            "{nth}: premise: the waits alone gave blocks up"
+        );
         assert_eq!(s.faults(), 1, "{nth}: premise: the device refused once");
         let e = told.unwrap();
         assert_eq!(e.raw_os_error(), Some(code), "{nth}: {e}");
