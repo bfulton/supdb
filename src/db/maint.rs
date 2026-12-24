@@ -794,8 +794,9 @@ impl Maint {
         };
         let names = front.readable.placed().cloned().unwrap_or_default();
         let facts = front.readable.facts.get().cloned().unwrap_or_default();
+        let synced = front.readable.synced();
         let t = std::time::Instant::now();
-        let segs = self.open_placed(&names, &facts)?;
+        let segs = self.open_placed(&names, &facts, synced)?;
         if let Some(s) = self.sealing.front_mut() {
             s.opened = Some(segs);
         }
@@ -807,12 +808,19 @@ impl Maint {
     }
 
     /// A seal's segments opened, and the directory synced for their names:
-    /// `open_front`'s work.
+    /// `open_front`'s work. `synced` where the segments' syncs have all
+    /// returned, so that their ordered indexes have their names.
     fn open_placed(
         &mut self,
         names: &[String],
         facts: &[Option<(BlockedBloom, Tombs)>],
+        synced: bool,
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
+        let open = if synced {
+            Seg::open_landed
+        } else {
+            Seg::open_landing
+        };
         let mut segs = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             // Opened as a segment this process has just written: the key
@@ -821,7 +829,7 @@ impl Maint {
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            segs.push(std::sync::Arc::new(Seg::open_landing(
+            segs.push(std::sync::Arc::new(open(
                 &self.dir,
                 name,
                 self.advice_random(),
@@ -1721,7 +1729,7 @@ impl Maint {
                 Some(segs) => Ok(segs),
                 None => {
                     let facts = readable.facts.get().cloned().unwrap_or_default();
-                    self.open_placed(&names, &facts)
+                    self.open_placed(&names, &facts, true)
                 }
             };
             if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, &table)) {
