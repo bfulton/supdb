@@ -287,8 +287,8 @@ fn a_move_inside_a_snapshots_scan_holds_what_it_moves_to() {
 /// whose cursors mark their handle's depth (`RESTED`).
 #[test]
 fn a_standing_cursors_pin_ends_until_the_last_cursor_goes() {
-    for (name, encryption) in each_encryption() {
-        a_cursors_end(name, inline_under(encryption));
+    for (name, opts) in each_store() {
+        a_cursors_end(name, opts);
     }
 }
 
@@ -341,8 +341,8 @@ fn a_cursors_end(name: &str, opts: Options) {
 /// state it moves to is loaded, until the cursor's end.
 #[test]
 fn a_cursor_beside_a_snapshot_a_read_or_a_move_leaves_the_ends_they_have() {
-    for (name, encryption) in each_encryption() {
-        a_cursor_beside(name, inline_under(encryption));
+    for (name, opts) in each_store() {
+        a_cursor_beside(name, opts);
     }
 }
 
@@ -679,22 +679,20 @@ fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
     }
 }
 
-/// The two ways a store keeps its files, by name: in the clear, and under a
-/// cipher where the build has one.
-fn each_encryption() -> Vec<(&'static str, Encryption)> {
+/// `inline` for a store in the clear and, where the build has the cipher,
+/// for one whose files are sealed, each by name.
+fn each_store() -> Vec<(&'static str, Options)> {
     vec![
-        ("clear", Encryption::None),
+        ("clear", inline()),
         #[cfg(all(target_os = "linux", feature = "cipher"))]
-        ("cipher", Encryption::Cipher(vault::tests::cipher(7))),
+        (
+            "sealed",
+            Options {
+                encryption: Encryption::Cipher(vault::tests::cipher(7)),
+                ..inline()
+            },
+        ),
     ]
-}
-
-/// `inline` under `encryption`.
-fn inline_under(encryption: Encryption) -> Options {
-    Options {
-        encryption,
-        ..inline()
-    }
 }
 
 fn inline() -> Options {
@@ -1389,11 +1387,11 @@ fn a_returned_segment_is_stamped() {
 /// come to no more after many rounds than after a few, under a cipher as in
 /// the clear.
 #[test]
-fn what_is_replaced_beside_a_standing_cursor_goes_under_either_encryption() {
-    for (name, encryption) in each_encryption() {
+fn what_is_replaced_beside_a_standing_cursor_goes_whatever_its_files_are() {
+    for (name, opts) in each_store() {
         let opts = Options {
             partition_bytes: Some(128 << 10),
-            ..inline_under(encryption)
+            ..opts
         };
         let (dir, mut db) = fixture(&format!("cursor-keeps-{name}"), opts);
         fill(&mut db, 1);
@@ -2298,8 +2296,8 @@ fn merges_and_fills_beside_a_standing_cursor_keep_a_share_of_the_forms() {
 /// nothing published since, does not, nor does the engine's own.
 #[test]
 fn a_caller_stands_with_no_end_alone() {
-    for (name, encryption) in each_encryption() {
-        a_caller_stands(name, inline_under(encryption));
+    for (name, opts) in each_store() {
+        a_caller_stands(name, opts);
     }
 }
 
