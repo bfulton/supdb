@@ -2031,15 +2031,15 @@ impl Db {
         // the file the segment work makes for it is not one of them.
         let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut noteless: Vec<PathBuf> = Vec::new();
-        // The log's bytes this open walks, the runs' files and the WAL's
-        // valid frames (`Stats::open_replayed_log_bytes`).
-        let mut replay_log_bytes = 0u64;
+        // The log's bytes this open walks (`Stats::open_replayed_log_bytes`):
+        // the WAL's valid frames, and each run's to its last good marker,
+        // behind which a finish the crash cut short may have written.
+        let mut replay_log_bytes: u64 = run_walks.values().map(|run| run.end).sum();
         for (id, tmp, len, note) in run_files {
             if len == 0 {
                 empty_tmps.push((id, tmp));
                 continue;
             }
-            replay_log_bytes += len;
             let named = run_named(id);
             // A run whose note does not read is placed by the piece name its
             // close linked to it where one stands and its walk, held to its
