@@ -3867,13 +3867,14 @@ impl Maint {
         }
     }
 
-    /// What a fault costs, seconds: a test's, the census's, or the prior.
+    /// What a fault costs, seconds: a test's, the census's with the fault's
+    /// own CPU, or the prior.
     fn z_fault_price(&self) -> f64 {
         let set = self.opts.inject().and_then(|i| i.fault_cost());
         set.map(|c| c.as_secs_f64())
             .or_else(|| {
                 let ns = self.shared.z.census_costs[0].load(AtomicOrdering::Relaxed);
-                (ns > 0).then_some(ns as f64 * 1e-9)
+                (ns > 0).then_some(ns as f64 * 1e-9 + zselect::FAULT_CPU)
             })
             .unwrap_or(zselect::PRIOR_T_F)
     }

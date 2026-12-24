@@ -23241,14 +23241,17 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
 /// would build in the block form, every one. With
 /// the budget under what the forms and the pieces hold as the merge begins,
 /// every output is built in the block form and the refusal counted: the way
-/// out of the stride form that costs no build of its own.
+/// out of the stride form that costs no build of its own. Where the faults of
+/// what is past it cost less than the decodes, the forms are kept.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_merges_outputs_keep_the_form_of_the_partition_they_rewrite() {
-    for room in [true, false] {
-        let what = &format!("the form kept across a merge, room {room}");
+    // The last: past the budget as the second is, by less than the block
+    // form's decodes are worth.
+    for (room, worth) in [(true, false), (false, false), (false, true)] {
+        let what = &format!("the form kept across a merge, room {room}, worth {worth}");
         let (dir, mut db, mut model, inject, raw) = land_store_loaded(
-            &format!("auto-convert-finish-{room}"),
+            &format!("auto-convert-finish-{room}-{worth}"),
             50,
             |o| {
                 o.zpages_stride = ZStride::Chosen;
@@ -23320,6 +23323,9 @@ fn a_merges_outputs_keep_the_form_of_the_partition_they_rewrite() {
         if !room {
             inject.set_budget(before.file_bytes);
         }
+        if worth {
+            inject.set_decode_cost(FAULT_1MS);
+        }
         // Every key put again, a value of the same width, and merged; and
         // again, with no tick of the controller between the two, so that
         // the second round's merges are planned over the first round's
@@ -23360,7 +23366,7 @@ fn a_merges_outputs_keep_the_form_of_the_partition_they_rewrite() {
         );
         let c = db.zpage_counts();
         let heat = db.zpage_heat();
-        if room {
+        if room || worth {
             assert!(
                 c.stride_files >= 1 && c.stride_files < c.partitions,
                 "{what}: outputs in both forms: {c:?}"

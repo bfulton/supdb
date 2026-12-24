@@ -725,7 +725,18 @@ fn the_stride_forms_room_is_weighed_at_the_stores_own_prices() {
     m.shared.z.census_costs[0].store(200_000, AtomicOrdering::Relaxed);
     let own = m.z_stride_price();
     assert_eq!(own.t_decode, 3e-6);
-    assert!((own.t_fault - 200e-6).abs() < 1e-12, "{own:?}");
+    assert!((own.t_fault - 219e-6).abs() < 1e-12, "{own:?}");
+
+    // A wait shorter than a decode is no fault cheaper than one: a store of
+    // ten times its room does not fit.
+    m.shared.z.census_costs[0].store(2_000, AtomicOrdering::Relaxed);
+    let own = m.z_stride_price();
+    let wait = zselect::FormCosts {
+        t_fault: 2e-6,
+        ..own
+    };
+    assert!(zselect::stride_fits(100, 1000, 0, wait), "the premise");
+    assert!(!zselect::stride_fits(100, 1000, 0, own), "{own:?}");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

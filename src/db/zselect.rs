@@ -348,6 +348,10 @@ pub const PAGE: u64 = 4096;
 /// rung imply of each arm, `(1 / rate - t_hit) / faults`
 /// (`docs/measurements.md`, "The controller"), taken between the two.
 pub const PRIOR_T_F: f64 = 41.5e-6;
+/// A major fault's own CPU, seconds, which the census leaves out of what it
+/// measures of one, the wait: what a random read of a mapped file takes on
+/// the thread's clock a fault, 4 KiB at a time with nothing cached.
+pub const FAULT_CPU: f64 = 19e-6;
 /// The cost of a point read that hits, seconds: the arm's read of a store its
 /// cache holds whole, from the in-core rung.
 pub const PRIOR_T_HIT: f64 = 0.73e-6;
