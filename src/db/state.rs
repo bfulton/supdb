@@ -2769,7 +2769,8 @@ impl<T> RetireList<T> {
     }
 
     /// Whether the pin the last sweep kept everything by stands still, with
-    /// no end: nothing in the list is to be freed (`kept_by`). A sweep a
+    /// no end: nothing in the list is to be freed (`kept_by`), and what it
+    /// weighs is said as a sweep that read it would. A sweep a
     /// test is to hold with the list taken takes it.
     fn all_held(&self, pins: &impl PinTable) -> bool {
         #[cfg(feature = "testing")]
@@ -2779,12 +2780,24 @@ impl<T> RetireList<T> {
             return false;
         }
         let by = self.kept_by.load(AtomicOrdering::Relaxed);
-        by != usize::MAX
+        let stands = by != usize::MAX
             && pins.stands(
                 by,
                 self.kept_past.load(AtomicOrdering::Relaxed),
                 REACHED_OPEN,
-            )
+            );
+        // What it keeps is held by others than the operation in progress but
+        // for what that one retired (`RetireList::held`).
+        let weighed = self.bytes.load(AtomicOrdering::Relaxed);
+        if stands && weighed > 0 {
+            let others = match self.begun(pins) {
+                u64::MAX => weighed,
+                _ => self.before.load(AtomicOrdering::Relaxed),
+            };
+            self.held
+                .store(others.min(weighed), AtomicOrdering::Relaxed);
+        }
+        stands
     }
 
     /// `sweep`, and whether an item `holds` may be left: one this sweep
@@ -2820,27 +2833,11 @@ impl<T> RetireList<T> {
         if self.len.load(AtomicOrdering::Relaxed) == 0 {
             return false;
         }
-        // The epoch the operation that retired last is pinned at while it
-        // goes on: what is tagged past it, it retired.
-        let weighed = self.bytes.load(AtomicOrdering::Relaxed);
-        let begun = if weighed > 0 {
-            self.begun(pins)
-        } else {
-            u64::MAX
-        };
         // Said before the list is taken, and so after the unpin this sweep
         // follows (`asks`).
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         if !asked && self.all_held(pins) {
             pins.answered();
-            if weighed > 0 {
-                let before = match begun {
-                    u64::MAX => weighed,
-                    _ => self.before.load(AtomicOrdering::Relaxed),
-                };
-                self.held
-                    .store(before.min(weighed), AtomicOrdering::Relaxed);
-            }
             return false;
         }
         loop {
@@ -2874,6 +2871,14 @@ impl<T> RetireList<T> {
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
             let (mut freed, mut bytes, mut held) = (0, 0, false);
+            // The epoch the operation that retired last is pinned at while it
+            // goes on: what is tagged past it, it retired.
+            let weighed = self.bytes.load(AtomicOrdering::Relaxed);
+            let begun = if weighed > 0 {
+                self.begun(pins)
+            } else {
+                u64::MAX
+            };
             let mut others = 0;
             // Of what is kept, the lowest tag, and the pin of the lowest
             // epoch that has no end, with the pin asked of last.
