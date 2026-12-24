@@ -236,7 +236,9 @@ RocksDB's own load shuffled 1.17x and 1.10x and scan 1.35x and 1.23x, and
 run mix E at 0.78x and 0.98x, one repetition a sitting
 (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-smallbuffers 10000000
 --bound 1342177280 --ops-div 10 --passes load,read,scan,mixes,beside --reps
-1`, at `90c9c0a5c`). So the durable one is in the bounded roster too.
+1`, at `90c9c0a5c`, where neither side [kept a retired
+log](EVIDENCE.md#recycled-logs-under-a-memory-limit)). So the durable one is
+in the bounded roster too.
 
 **The blocks under a bound.** No one size serves RocksDB's point reads and
 its scans there. Uncompressed, at ten million keys under 1 GiB, blocks of 4
@@ -600,7 +602,8 @@ reads points at 0.67x and 0.81x, scans at 0.81x and 0.74x and runs mix C at
 order at 0.95x and 1.16x and shuffled at 1.01x and 0.97x
 (`bench/scripts/pair.sh rocksdb-tuned-lz4 rocksdb-tuned-lz4-memtable
 10000000 --bound 1073741824 --reps 2 --ops-div 10 --passes
-load,read,scan,mixes-scrambled,recover`, at `fea643e4c`).
+load,read,scan,mixes-scrambled,recover`, at `fea643e4c`, where neither side
+[kept a retired log](EVIDENCE.md#recycled-logs-under-a-memory-limit)).
 
 **What is not waited for.** A load's cell ends where the engine's `sync`
 returns, and what the engine still runs there is recorded, for every engine
