@@ -2019,15 +2019,19 @@ pub(super) struct MemEntry {
     pub(super) hash: u32,
     pub(super) key_off: u32,
     pub(super) klen: u16,
-    /// Whether a tombstone sits in the chain: the one writer's hashed
-    /// table keeps it (`MemTable::count_kept`), a shared table does not.
-    pub(super) tomb: std::sync::atomic::AtomicBool,
     /// Offset+1 of this key's newest chunk in `vals`, stored after the
     /// chunk's bytes; 0 = no chunk, which of the published entries only a
     /// key a dropped batch brought has (`MemTable::unlink_staged`).
     pub(super) head: AtomicU64,
-    pub(super) count: AtomicU32,
+    /// The chain's live values, and in `TOMB_BELOW` whether a tombstone
+    /// sits in it: the one writer's hashed table keeps the mark
+    /// (`MemTable::count_kept`), a shared table does not. One word, so that
+    /// the mark costs a write no store of its own.
+    pub(super) kept: AtomicU32,
 }
+
+/// The mark in `MemEntry::kept` of a chain a tombstone sits in.
+pub(super) const TOMB_BELOW: u32 = 1 << 31;
 
 impl MemEntry {
     /// The chain's newest chunk, `NO_CHUNK` for none.
@@ -2049,7 +2053,8 @@ pub(super) struct Entry<'a> {
     pub(super) head: u64,
     pub(super) key_off: u32,
     pub(super) klen: u16,
-    pub(super) count: u32,
+    /// `MemEntry::kept`, read by `Entry::values`.
+    pub(super) kept: u32,
     pub(super) _table: std::marker::PhantomData<&'a MemTable>,
 }
 
@@ -2094,13 +2099,18 @@ impl<'a> Entry<'a> {
             head: e.chain_head(),
             key_off: e.key_off,
             klen: e.klen,
-            count: e.count.load(AtomicOrdering::Relaxed),
+            kept: e.kept.load(AtomicOrdering::Relaxed),
             _table: std::marker::PhantomData,
         }
     }
 
     pub(super) fn key_len(&self) -> u32 {
         u32::from(self.klen)
+    }
+
+    /// The live values of the chain, as the entry counts them.
+    pub(super) fn values(&self) -> u32 {
+        self.kept & !TOMB_BELOW
     }
 }
 
@@ -5378,7 +5388,7 @@ impl MemTable {
             },
             key_off: (r + REC_HDR) as u32,
             klen,
-            count: self.rec_word32(r + REC_COUNT).load(AtomicOrdering::Relaxed),
+            kept: self.rec_word32(r + REC_COUNT).load(AtomicOrdering::Relaxed),
             _table: std::marker::PhantomData,
         }
     }
@@ -5674,7 +5684,7 @@ impl MemTable {
             head: REF_STREAM | ref_pack((rec + tail_at) as u64, vlen),
             key_off: (rec + flatindex::RECORD_KEY_AT) as u32,
             klen,
-            count: 1,
+            kept: 1,
             _table: std::marker::PhantomData,
         }
     }
@@ -5978,24 +5988,19 @@ impl MemTable {
             e.head.store(off + 1, AtomicOrdering::Release);
             #[cfg(test)]
             super::dirty::look(super::dirty::At::HeadStored);
-            // After the head and before the log, each with a release
-            // (`count_kept`).
+            // After the head and before the log, with a release
+            // (`count_kept`). One value more leaves the mark as it stands.
             match value {
                 Some(_) => {
-                    e.count.store(
-                        e.count.load(AtomicOrdering::Relaxed) + 1,
+                    e.kept.store(
+                        e.kept.load(AtomicOrdering::Relaxed) + 1,
                         AtomicOrdering::Release,
                     );
-                    #[cfg(test)]
-                    super::dirty::look(super::dirty::At::Counted);
                 }
-                None => {
-                    e.count.store(0, AtomicOrdering::Release);
-                    #[cfg(test)]
-                    super::dirty::look(super::dirty::At::Counted);
-                    e.tomb.store(true, AtomicOrdering::Release);
-                }
+                None => e.kept.store(TOMB_BELOW, AtomicOrdering::Release),
             }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::Counted);
             self.log_write(w, id, false);
             return;
         }
@@ -6138,10 +6143,7 @@ impl MemTable {
                 e.head.store(off + 1, AtomicOrdering::Release);
                 #[cfg(test)]
                 super::dirty::look(super::dirty::At::HeadStored);
-                e.count.store(1, AtomicOrdering::Release);
-                #[cfg(test)]
-                super::dirty::look(super::dirty::At::Counted);
-                e.tomb.store(true, AtomicOrdering::Release);
+                e.kept.store(TOMB_BELOW | 1, AtomicOrdering::Release);
                 self.log_write(w, id, false);
                 return false;
             }
@@ -6355,20 +6357,23 @@ impl MemTable {
                 above = at;
                 at = self.chunk_prev(at);
             }
-            let count = if ended {
+            let kept = if ended {
                 // The batch ended the key's values, so the entry's count is
                 // of the batch's alone.
-                let (mut n, mut c) = (0, at);
+                let (mut n, mut c) = (0u32, at);
                 while c != NO_CHUNK && !self.is_tomb(c) {
                     n += 1;
                     c = self.chunk_prev(c);
                 }
-                e.tomb.store(c != NO_CHUNK, AtomicOrdering::Release);
-                n
+                if c == NO_CHUNK {
+                    n
+                } else {
+                    TOMB_BELOW | n
+                }
             } else {
-                e.count.load(AtomicOrdering::Relaxed) - values
+                e.kept.load(AtomicOrdering::Relaxed) - values
             };
-            e.count.store(count, AtomicOrdering::Release);
+            e.kept.store(kept, AtomicOrdering::Release);
             e.head.store(at.wrapping_add(1), AtomicOrdering::Release);
             #[cfg(test)]
             super::dirty::look(super::dirty::At::HeadBack);
@@ -6508,7 +6513,7 @@ impl MemTable {
             !self.stream && !self.slim_entries,
             "a hashed table's entry; an ordered table's is append_ordered's"
         );
-        let (off, count, key_off) = match value {
+        let (off, kept, key_off) = match value {
             Some(v) => (
                 self.push_chunk(w.by_ref(), NO_CHUNK, v),
                 1,
@@ -6516,7 +6521,7 @@ impl MemTable {
             ),
             None => (
                 self.push_tomb(w.by_ref(), NO_CHUNK),
-                0,
+                TOMB_BELOW,
                 self.copy_key(w.by_ref(), key),
             ),
         };
@@ -6530,9 +6535,8 @@ impl MemTable {
                 hash: (hash >> 32) as u32,
                 key_off,
                 klen: key.len() as u16,
-                tomb: std::sync::atomic::AtomicBool::new(value.is_none()),
                 head: AtomicU64::new(off + 1),
-                count: AtomicU32::new(count),
+                kept: AtomicU32::new(kept),
             },
         )
     }
@@ -6608,9 +6612,8 @@ impl MemTable {
                         hash: (self.hash(key) >> 32) as u32,
                         key_off,
                         klen: key.len() as u16,
-                        tomb: std::sync::atomic::AtomicBool::new(false),
                         head: AtomicU64::new(off + 1),
-                        count: AtomicU32::new(1),
+                        kept: AtomicU32::new(1),
                     },
                 );
                 self.slim.push(w.by_ref(), SLIM_FAT | fat as u64)
@@ -6664,9 +6667,8 @@ impl MemTable {
                 hash: (hash >> 32) as u32,
                 key_off,
                 klen: key.len() as u16,
-                tomb: std::sync::atomic::AtomicBool::new(true),
                 head: AtomicU64::new(off + 1),
-                count: AtomicU32::new(1),
+                kept: AtomicU32::new(TOMB_BELOW | 1),
             },
         )
     }
@@ -7320,7 +7322,7 @@ impl MemTable {
     /// source, is dead. Chunks at or past `wm` are skipped: a reader's
     /// watermark, or `SEE_ALL`.
     pub(super) fn live_chain(&self, e: Entry<'_>, wm: u64) -> (Vec<usize>, bool) {
-        let mut offs = Vec::with_capacity(e.count as usize);
+        let mut offs = Vec::with_capacity(e.values() as usize);
         let tomb = self.live_offs_into(e, &mut offs, wm);
         (offs, tomb)
     }
@@ -7371,7 +7373,7 @@ impl MemTable {
         e: Entry<'_>,
         wm: u64,
     ) -> (u64, bool) {
-        if e.count > COUNT_WALKED {
+        if e.values() > COUNT_WALKED {
             if let Some(kept) = self.count_kept(hash, key, wm) {
                 return kept;
             }
@@ -7386,16 +7388,15 @@ impl MemTable {
     /// past the last commit's watermark, another thread writes the key, or
     /// the table is not the one writer's hashed one.
     ///
-    /// The head, the count and the tombstone's mark are three words, and a
-    /// handle reads them beside the writer. A head below a commit's
-    /// watermark was logged, with its count and its mark, before the
-    /// watermark was published, so what is read is of that head or of a
-    /// later write. A dirty handle's `wm` says less: it may end at a write
-    /// still being made (`written_at`), whose count and mark are not stored
-    /// yet, so a staged head is walked. A later write's is seen by
-    /// its head, which was stored before them -- or, where a rollback has
-    /// put the old head back since, by the log, which had the write before
-    /// the rollback began.
+    /// The head and the count with its tombstone's mark are two words, and
+    /// a handle reads them beside the writer. A head below a commit's
+    /// watermark was logged, its count stored, before the watermark was
+    /// published, so the count read is of that head or of a later write. A
+    /// dirty handle's `wm` says less: it may end at a write still being
+    /// made (`written_at`), whose count is not stored yet, so a staged head
+    /// is walked. A later write's count is seen by its head, which was
+    /// stored before it -- or, where a rollback has put the old head back
+    /// since, by the log, which had the write before the rollback began.
     #[cold]
     #[inline(never)]
     pub(super) fn count_kept(&self, hash: u64, key: &[u8], wm: u64) -> Option<(u64, bool)> {
@@ -7413,11 +7414,11 @@ impl MemTable {
         }
         #[cfg(test)]
         super::dirty::look(super::dirty::At::CountHead);
-        let count = e.count.load(AtomicOrdering::Acquire);
-        let tomb = e.tomb.load(AtomicOrdering::Acquire);
+        let kept = e.kept.load(AtomicOrdering::Acquire);
         #[cfg(test)]
         super::dirty::look(super::dirty::At::CountRead);
-        (e.chain_head() == head && self.log_len() == log).then_some((u64::from(count), tomb))
+        (e.chain_head() == head && self.log_len() == log)
+            .then_some((u64::from(kept & !TOMB_BELOW), kept & TOMB_BELOW != 0))
     }
 
     /// The chunk of a put's one value: `e`'s chain under `wm` where it is
@@ -8112,7 +8113,7 @@ impl MemTable {
         KeyCells {
             lock: &st.vers[id & (SHARED_STRIPES - 1)],
             head: &f.head,
-            count: &f.count,
+            count: &f.kept,
         }
     }
 
@@ -8791,7 +8792,7 @@ impl MemTable {
             std::ptr::addr_of_mut!((*p).hash).write((hash >> 32) as u32);
             std::ptr::addr_of_mut!((*p).key_off).write(key_off);
             std::ptr::addr_of_mut!((*p).klen).write(key.len() as u16);
-            (*p).count.store(
+            (*p).kept.store(
                 u32::from(!matches!(w, SharedWrite::Delete)),
                 AtomicOrdering::Relaxed,
             );

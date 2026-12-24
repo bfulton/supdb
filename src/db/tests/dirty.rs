@@ -27,8 +27,8 @@ pub(super) enum At {
     /// The writer with a write at its key's head, the entry's count and mark
     /// still those of the write before it (`MemTable::write`, `put_with`).
     HeadStored,
-    /// The writer with the write's count stored too, and neither the mark of
-    /// its tombstone nor its log entry.
+    /// The writer with the write's count stored too, and not its log entry
+    /// (`MemTable::write`).
     Counted,
     /// The writer with a commit's batch lent to the upkeep and not yet
     /// synced (`Db::commit`).

@@ -2553,6 +2553,10 @@ impl Reader {
     /// the live table, with the slot its partition's read takes asked for
     /// ahead where `pre` says (`read_below`). The read a put that answers
     /// what it replaced is made over (`rmw_spread`).
+    ///
+    /// Out of line: inlined there, it puts the read's frame in
+    /// `Reader::rmw`, whose overwrite in place takes no read.
+    #[inline(never)]
     pub(super) fn read_values(
         &self,
         st: &State,

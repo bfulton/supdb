@@ -2297,32 +2297,28 @@ impl Reader {
         }
         let fr_ix = 1 + l0.len();
         let mem_ix = fr_ix + st.frozen.len();
+        // The live table first and once: a tombstone there ends the key.
+        let (mut n, mut ended) = (0, false);
+        if !mem_empty {
+            if let Some(l) = mem
+                .get_with(hash, key, self.len_bound.get())
+                .map(|e| mem.look(e))
+            {
+                (n, ended) = match &l.copy {
+                    Some(c) => (c.0.len() as u64, c.1),
+                    None => mem.chain_counted(hash, key, l.e, self.wm()),
+                };
+            }
+        }
         // The newest-first pass tombstones require, and what it found of
         // each source it probed.
-        let mem_counted = || {
-            let l = mem
-                .get_with(hash, key, self.len_bound.get())
-                .map(|e| mem.look(e))?;
-            Some(match &l.copy {
-                Some(c) => (c.0.len() as u64, c.1),
-                None => mem.chain_counted(hash, key, l.e, self.wm()),
-            })
-        };
-        // The live table's, once.
-        let mut counted = None;
-        let (start, probed) = if tombs {
-            if !mem_empty {
-                counted = Some(mem_counted());
-            }
-            if matches!(counted, Some(Some((_, true)))) {
-                (mem_ix, Probed::default())
-            } else {
-                self.tomb_below::<true>(st, l0, key, kw, &words, Probed::default())
-            }
+        let (start, probed) = if ended {
+            (mem_ix, Probed::default())
+        } else if tombs {
+            self.tomb_below::<true>(st, l0, key, kw, &words, Probed::default())
         } else {
             (0, Probed::default())
         };
-        let mut n = 0u64;
         if start == 0 {
             if let Some(seg) = part {
                 // As the read's dispatch: the gate asked here, so that the
@@ -2363,18 +2359,7 @@ impl Reader {
                 _ => fr.get_with(Reader::frozen_hash(fr, key, kw), key, MemTable::ALL),
             };
             if let Some(e) = got {
-                n += u64::from(e.count);
-            }
-        }
-        if mem_ix >= start && !mem_empty {
-            if let Some((live, tomb)) = counted.unwrap_or_else(mem_counted) {
-                // A tombstone ends the key here: also one a handle's write
-                // of the key laid in a shared table after the read asked
-                // whether the store had any.
-                if tomb {
-                    n = 0;
-                }
-                n += live;
+                n += u64::from(e.values());
             }
         }
         Ok(n)
