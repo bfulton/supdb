@@ -11348,19 +11348,100 @@ fn an_open_frees_what_no_slot_names_before_it_needs_room() {
                 std::fs::remove_file(d.join(n)).unwrap();
             }
         }
+        // An ordered index and a form file of no segment take room as well.
+        let left = [
+            left,
+            d.join("ord-00009999-0000000000000001.oidx"),
+            d.join("zpg-dead-00000001.zpg"),
+        ];
+        for p in &left[1..] {
+            std::fs::write(p, [7; 4096]).unwrap();
+        }
         let s = cutfs::watch(&[&d]);
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (seen, orphan) = (asked.clone(), left.clone());
+        let (seen, orphans) = (asked.clone(), left.clone());
         s.fault(Box::new(move |w: &str, p: &Path| {
             let hit = w.contains("write") && named(p, of);
             seen.fetch_add(u32::from(hit), std::sync::atomic::Ordering::SeqCst);
-            (hit && orphan.exists()).then_some(libc::ENOSPC)
+            (hit && orphans.iter().any(|p| p.exists())).then_some(libc::ENOSPC)
         }));
         let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: {e}"));
         let writes = asked.load(std::sync::atomic::Ordering::SeqCst);
         assert!(writes > 0, "{tag}: premise: the open writes one");
-        assert!(!left.exists(), "{tag}");
+        assert!(left.iter().all(|p| !p.exists()), "{tag}");
         for i in 0..440 {
+            assert_eq!(read_vec(&db, &key(i)), [[7; 100]], "{tag}: {i}");
+        }
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Where the system refuses hard links a run's segment is a copy of its file,
+/// and a kill between the slot that names the copy and the file's removal
+/// leaves both. An open that finds the copy's keys damaged is refused with
+/// the run's file, the one whole copy, as it was, whether the keys are
+/// checked at the open or at their first read; the copy taken from it again,
+/// every key reads.
+#[test]
+fn an_open_refused_for_a_runs_damaged_copy_leaves_the_runs_file() {
+    use supdb::KeyCheck::{AtFirstRead, AtOpen};
+    for key_check in [AtOpen, AtFirstRead] {
+        let tag = format!("{key_check:?}");
+        let d = scratch("run-copy-damaged");
+        let opts = Options {
+            sync: SyncPolicy::Always,
+            direct_ingest: true,
+            direct_puts: true,
+            compact: false,
+            key_check,
+            seal_bytes: 4 << 20,
+            ..common::files(base())
+        };
+        let s = cutfs::watch(&[&d]);
+        s.fault(Box::new(|w, _| (w == "link").then_some(libc::EPERM)));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let key = |i: usize| format!("k{i:06}").into_bytes();
+        for i in 0..200 {
+            db.put(&key(i), &[7; 100]);
+            if i % 20 == 19 {
+                db.commit().unwrap();
+            }
+        }
+        let run = names(&d)
+            .into_iter()
+            .find(|n| n.starts_with("direct-") && std::fs::metadata(d.join(n)).unwrap().len() > 0)
+            .expect("premise: a run");
+        let kept = d.with_extension("kept");
+        // The file under a second name, so the bytes its close writes too.
+        std::fs::hard_link(d.join(&run), &kept).unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.crash();
+        assert!(!d.join(&run).exists(), "{tag}: premise: retired");
+        std::fs::copy(&kept, d.join(&run)).unwrap();
+        std::fs::remove_file(&kept).unwrap();
+        let segs: Vec<String> = names(&d)
+            .into_iter()
+            .filter(|n| n.ends_with(".sup"))
+            .collect();
+        assert_eq!(segs.len(), 1, "{tag}: premise: {segs:?}");
+        let copy = d.join(&segs[0]);
+        let whole = std::fs::read(&copy).unwrap();
+        let mut bad = whole.clone();
+        let at = whole.windows(7).rposition(|w| w == key(57)).unwrap();
+        bad[at + 6] ^= 1;
+        std::fs::write(&copy, &bad).unwrap();
+        let before = std::fs::read(d.join(&run)).unwrap();
+        let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+        assert!(e.to_string().contains("segment"), "{tag}: {e}");
+        let after = std::fs::read(d.join(&run));
+        assert!(after.is_ok_and(|b| b == before), "{tag}: the run's file");
+        std::fs::write(&copy, &whole).unwrap();
+        let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert!(!d.join(&run).exists(), "{tag}: the premise: it goes");
+        for i in 0..200 {
             assert_eq!(read_vec(&db, &key(i)), [[7; 100]], "{tag}: {i}");
         }
         drop(db);

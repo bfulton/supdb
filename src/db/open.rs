@@ -1852,9 +1852,53 @@ impl Db {
         // And before a run is taken into a piece below, so that an open
         // refused for a segment the slot names leaves the run as it found it.
         // What is verified here is not verified again where it is opened.
+        //
+        // A run whose records a segment holds is removed below, and where the
+        // system refuses hard links that segment is a copy of it: it counts
+        // among what goes. One the open takes does not: its file stays until
+        // its piece is durable, so under `KeyCheck::AtFirstRead` the key
+        // sections are left to their first read, and a refusal that an
+        // ordered index's making comes to stands behind the run's taking.
+        let mut run_files = Vec::new();
+        for name in &listed {
+            let Some(id) = Db::run_id(name) else {
+                continue;
+            };
+            let tmp: PathBuf = dir.join(name);
+            let len = vault::len(&tmp)?;
+            let note = match len {
+                0 => None,
+                _ => Db::run_placed(&tmp, &listed, &live, id, run_walks.get(&id))?,
+            };
+            run_files.push((id, tmp, len, note));
+        }
+        run_files.sort_unstable();
+        let run_named = |id: u64| live.iter().any(|n| Db::name_id(n) == Some(id));
+        let run_held = run_files.iter().any(|&(id, _, len, note)| {
+            let held =
+                |(s, _): (u64, bool)| s < sealed || ranges.iter().any(|&(a, b, _)| a <= s && s < b);
+            len > 0 && (run_named(id) || note.is_some_and(held))
+        });
+        // An ordered index or a form file whose segment the slot does not
+        // name goes here too: an index outlives its segment by a crash window
+        // at either end, written before a seal's rename, and still there
+        // after a merge unlinks its inputs. A promotion renames a segment but
+        // keeps the id and end-sequence its index is named by, so the live
+        // set still claims it. A form file a live segment claims stays under
+        // any option, since a store that ran without them may run with them
+        // again and finds the file whole; every other is a merge's input
+        // whose unlink a crash came before, a build that never finished, or a
+        // file left by a store that was `Always` and is not. Nothing else
+        // removes them.
+        let live_ord: std::collections::HashSet<String> =
+            live.iter().filter_map(|n| Db::ord_name_for(n)).collect();
+        let stray: Vec<String> = vault::names(dir)?
+            .into_iter()
+            .filter(|n| matches!(name_kind(n), Some((Named::Index, _))) && !live_ord.contains(n))
+            .collect();
         let mut checked: Vec<String> = Vec::new();
-        let removes = sweeps || !unnamed.is_empty();
-        if removes || listed.iter().any(|n| Db::run_id(n).is_some()) {
+        let removes = sweeps || run_held || !unnamed.is_empty();
+        if removes || !run_files.is_empty() {
             for name in &live {
                 if Seg::check(dir, name, &opts, removes)? {
                     checked.push(name.clone());
@@ -1871,6 +1915,14 @@ impl Db {
                 h.vault().sweep()?;
             }
         }
+        for name in stray {
+            let _ = vault::remove_file(dir.join(name));
+        }
+        let zev = zfile::ZEvents::default();
+        zfile::ZEvents::add(
+            &zev.swept,
+            Db::z_sweep(dir, live.iter().map(String::as_str))?,
+        );
         // The runs of ordered ingest a crash left under their temp names.
         // A run's records up to its last commit marker are the batches
         // that were acknowledged, rewritten as a piece over the last range
@@ -1897,7 +1949,6 @@ impl Db {
         // The page headers held to where the history ends before anything
         // below takes a run into a piece, writes the range it holds or
         // removes a file: a refusal leaves the directory as found.
-        let mut direct_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut covs: Vec<(u64, u64)> = Vec::new();
         // Each run this open takes, by its start and its first key
         // (`Db::fill_runs`), for the replay's drop of deletes from before
@@ -1906,9 +1957,7 @@ impl Db {
         let mut stale_deletes = 0u64;
         for name in &listed {
             let name = name.clone();
-            if let Some(id) = Db::run_id(&name) {
-                direct_tmps.push((id, dir.join(&name)));
-            } else if Db::cov_range(&name).is_some_and(|(_, b)| b <= sealed) {
+            if Db::cov_range(&name).is_some_and(|(_, b)| b <= sealed) {
                 let _ = vault::remove_file(dir.join(&name));
             }
         }
@@ -1920,7 +1969,6 @@ impl Db {
             }
             covs.push((a, b));
         }
-        direct_tmps.sort_unstable();
         let mut runs: std::collections::BTreeMap<u64, (u64, PathBuf, bool)> =
             std::collections::BTreeMap::new();
         // The pieces this open makes of the runs it takes, each with what
@@ -1944,14 +1992,13 @@ impl Db {
         // The log's bytes this open walks, the runs' files and the WAL's
         // valid frames (`Stats::open_replayed_log_bytes`).
         let mut replay_log_bytes = 0u64;
-        for (id, tmp) in direct_tmps {
-            let tmp_len = vault::len(&tmp);
-            if tmp_len.as_ref().is_ok_and(|n| *n == 0) {
+        for (id, tmp, len, note) in run_files {
+            if len == 0 {
                 empty_tmps.push((id, tmp));
                 continue;
             }
-            replay_log_bytes += tmp_len.unwrap_or(0);
-            let named = live.iter().any(|n| Db::name_id(n) == Some(id));
+            replay_log_bytes += len;
+            let named = run_named(id);
             // A run whose note does not read is placed by the piece name its
             // close linked to it where one stands and its walk, held to its
             // markers' CRCs, read its section whole -- never a seeded run's,
@@ -1960,7 +2007,6 @@ impl Db {
             // (`run_refusals`): it stands past where the history ends, and
             // goes with the runs that stand past it, once every run is
             // asked.
-            let note = Db::run_placed(&tmp, &listed, &live, id, run_walks.get(&id))?;
             if note.is_none() && !named {
                 noteless.push(tmp);
                 continue;
@@ -2453,34 +2499,9 @@ impl Db {
         if !wal_later.is_empty() {
             vault::sync_dir(dir)?;
         }
-        // The same for ordered indexes, which outlive their segment by a
-        // crash window at either end: written before a seal's rename, and
-        // still there after a merge unlinks its inputs. A promotion renames
-        // a segment but keeps the id and end-sequence its index is named by,
-        // so the live set below still claims it.
         // Spares a publish under the shape before the slots left for an
         // idle sweep that never ran.
         sweep_manifest_spares(dir)?;
-        let live_ord: std::collections::HashSet<String> =
-            live.iter().filter_map(|n| Db::ord_name_for(n)).collect();
-        for name in vault::names(dir)? {
-            if matches!(name_kind(&name), Some((Named::Index, _))) && !live_ord.contains(&name) {
-                let _ = vault::remove_file(dir.join(name));
-            }
-        }
-        // And the same for form files, under either option: one a live segment
-        // claims stays, since a store that ran without the option may run
-        // with it again and finds the file whole, and every other is a
-        // merge's input whose unlink a crash came before, a build that
-        // never finished, or a file left by a store that was `Always` and
-        // is not. Nothing else removes them: a stale temp name is truncated
-        // by the next build of the same name and never looked at again, and
-        // a form file no segment names is not attached.
-        let zev = zfile::ZEvents::default();
-        zfile::ZEvents::add(
-            &zev.swept,
-            Db::z_sweep(dir, live.iter().map(String::as_str))?,
-        );
         // Where the store starts. `Random` starts advised and never moves;
         let starts_random = opts.read_advice.starts_random();
         // Where a failure of a piece a read meets is kept for the store
