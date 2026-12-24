@@ -144,10 +144,11 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
         mapped_before,
         "every mapping a job made went with the job"
     );
-    // The same life in a room the tables are in reach of from their first
-    // blocks: the piece's two are mappings, and go with the job.
+    // The same life in a room the tables come into reach of: the piece's
+    // two are mappings, and go with the job. Of a limit whose tenth is held
+    // back, a top of sixteen megabytes, and in reach from four.
     let mb = |x: u64| x << 20;
-    let (_, near, read_near, kept_near) = life("mapped-near", Some((mb(120), mb(30), mb(6))));
+    let (_, near, read_near, kept_near) = life("mapped-near", Some((mb(120), mb(54), mb(6))));
     // The run of ordered ingest is no table's blocks, so its piece is
     // written out of reach and its buffers kept; the first job that starts
     // in reach gives them back to the kernel, and nothing is kept after.
