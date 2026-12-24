@@ -386,6 +386,8 @@ pub(super) struct FormPool {
     forks: u64,
     /// The bytes given back over the pool's life.
     given: AtomicU64,
+    /// The bytes of the buffers that are mappings of their own (`map`).
+    long: AtomicUsize,
     heap: Heap,
 }
 
@@ -404,6 +406,7 @@ impl FormPool {
             page: blocks::page_size(),
             forks: forked::forks_now(),
             given: AtomicU64::new(0),
+            long: AtomicUsize::new(0),
             heap: Heap(AtomicUsize::new(0)),
         })
     }
@@ -507,6 +510,35 @@ impl FormPool {
             p.write_bytes(0xDD, SIZES[c])
         };
         self.classes[c].put(p.as_ptr() as usize);
+    }
+
+    /// A mapping of its own for a buffer longer than a block, or none where
+    /// the kernel gives none. It is no block of the pool's, but the list it
+    /// stands in while it is out is under a lock as they are, so a child
+    /// forked since takes and gives none.
+    fn map(&self, bytes: usize) -> Option<NonNull<u8>> {
+        if self.left_to_parent() {
+            return None;
+        }
+        let p = NonNull::new(blocks::alloc(bytes, false, true).ok()?);
+        self.long.fetch_add(bytes, AtomicOrdering::Relaxed);
+        p
+    }
+
+    /// A mapping of `map`'s back from its buffer.
+    fn unmap(&self, p: NonNull<u8>, bytes: usize) {
+        if self.left_to_parent() {
+            return;
+        }
+        // SAFETY: mapped by `map` with this length, and its buffer has done
+        // with it.
+        unsafe { blocks::free(p.as_ptr(), bytes, true) };
+        self.long.fetch_sub(bytes, AtomicOrdering::Relaxed);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn long_bytes(&self) -> usize {
+        self.long.load(AtomicOrdering::Relaxed)
     }
 
     /// The idle blocks' pages given back, those nobody has asked for since
@@ -707,10 +739,10 @@ impl<T: Copy> FormBuf<T> {
                 let pool = to.pool.as_ref().expect("a class is a pool's");
                 pool.take(c).map(|p| (p, SIZES[c]))
             }
-            Whose::Map => blocks::alloc(want, false, true)
-                .ok()
-                .and_then(NonNull::new)
-                .map(|p| (p, want)),
+            Whose::Map => {
+                let pool = to.pool.as_ref().expect("a mapping is a pool's");
+                pool.map(want).map(|p| (p, want))
+            }
         };
         let (p, bytes) = got.unwrap_or_else(|| {
             // No part or block here is of its length, or the kernel gave none: the
@@ -828,8 +860,7 @@ impl<T: Copy> Drop for FormBuf<T> {
         match (Self::whose(&self.pool, bytes), &self.pool) {
             (Whose::Part(k), Some(pool)) => pool.put_part(k, p),
             (Whose::Pool(c), Some(pool)) => pool.put(c, p),
-            // SAFETY: mapped by `regrow` with this length.
-            (Whose::Map, _) => unsafe { blocks::free(p.as_ptr(), bytes, true) },
+            (Whose::Map, Some(pool)) => pool.unmap(p, bytes),
             (_, pool) => {
                 // SAFETY: the allocator's, by `regrow` with this layout.
                 unsafe { std::alloc::dealloc(p.as_ptr(), Self::layout(bytes)) };
@@ -1111,8 +1142,13 @@ mod tests {
                 all.swap_remove(at);
             }
             assert!(slabs().all(|n| n == 0) && p.slack_bytes() == 0);
+            // The blocks' own class alone was cut from: each block a slab was
+            // of is idle again, and the next round maps no more for as many.
+            assert!(p.idle_bytes() >= stand, "the slabs, blocks again");
             most = most.max(stand);
-            assert!(p.idle_bytes() <= 2 * most, "the slabs, blocks again");
+            assert!(p.idle_bytes() <= 2 * most, "{} idle", p.idle_bytes());
+            let mapped = p.bytes().mapped;
+            assert!(mapped <= 2 * most, "{mapped} bytes mapped for {most}");
         }
         assert_eq!(p.heap_bytes(), 0);
     }
@@ -1129,6 +1165,7 @@ mod tests {
         let mut b = FormBuf::<u8>::with_capacity(SIZES[3], &pool);
         assert!(b.pool.is_none(), "the allocator's");
         assert!(FormBuf::<u8>::with_capacity(PARTS[0], &pool).pool.is_none());
+        assert!(FormBuf::<u8>::with_capacity(1 << 20, &pool).pool.is_none());
         b.extend_from_slice(&[7; 1 << 20]);
         assert!(b.iter().all(|&x| x == 7));
         assert_eq!((p.look(), p.release()), (0, 0));

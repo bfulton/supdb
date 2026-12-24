@@ -120,6 +120,50 @@ fn a_forked_child_frees_nothing_its_parent_had_replaced() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same of forms longer than the pool's longest block, each buffer a
+/// mapping of its own: those a scan of the writer's left with it, and those
+/// a handle's did, dropped in the child with either.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_child_leaves_the_long_forms_mappings_to_its_parent() {
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        seal_bytes: 64 << 20,
+        scan_cache_bytes: 64 << 20,
+        zpages: super::ZPages::Off,
+        upkeep: super::Upkeep::Inline,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    let write = |db: &mut super::Db, step: usize| {
+        for i in (0..512u32).step_by(step) {
+            db.put(format!("k{i:06}").as_bytes(), &[step as u8; 8 << 10]);
+        }
+        db.commit().unwrap();
+    };
+    write(&mut db, 1);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    write(&mut db, 2);
+    for _ in 0..3 {
+        h.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+        db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+    }
+    let own = db.shared.own();
+    let long = own.formed().expect("forms were built").long_bytes();
+    assert!(long > 0, "premise: forms mapped by themselves");
+    forked_beside_held_locks(&db, drop);
+    forked_beside_held_locks(&(&db, &h), |(_, h)| {
+        // SAFETY: the child's copy, which ends with it.
+        drop(unsafe { std::ptr::read(h) });
+    });
+    drop(h);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `child` run on a copy of `of` in a forked child, every lock the store's
 /// memory goes back through, and its trim thread's, held by another thread of
 /// this process at the fork.
