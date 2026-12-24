@@ -168,6 +168,62 @@ fn the_loop_keeps_its_clock_while_a_block_lies_idle() {
     }
 }
 
+/// Whether this is the process that test `name` has to itself, as a test of
+/// what the process holds needs; in any other this binary is run again for
+/// that test alone.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(supdb_emulated)))]
+fn alone(name: &str) -> bool {
+    const ALONE: &str = "SUPDB_TEST_FORM_BLOCKS_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("db::form_blocks::{name}"),
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{name} in a process of its own: {text}"
+    );
+    false
+}
+
+/// What the pool gave back is no memory about to be taken, which the room of
+/// a cipher's cache is read less (`zfile::unreclaimable_slack`), and a
+/// buffer mapped by itself and not written is.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(supdb_emulated)))]
+#[test]
+fn what_the_pool_gave_back_is_no_memory_about_to_come() {
+    if !alone("what_the_pool_gave_back_is_no_memory_about_to_come") {
+        return;
+    }
+    const MB: usize = 1 << 20;
+    let pool = Some(FormPool::new());
+    let before = blocks::coming_bytes();
+    let held: Vec<_> = (0..256)
+        .map(|_| {
+            let mut b = FormBuf::<u8>::with_capacity(256 << 10, &pool);
+            b.extend_from_slice(&[1; 256 << 10]);
+            b
+        })
+        .collect();
+    drop(held);
+    let p = pool.as_deref().unwrap();
+    assert_eq!(p.release(), 64 * MB, "premise: given back");
+    assert!(p.bytes().mapped >= 64 * MB, "premise: mapped still");
+    assert!(blocks::coming_bytes() < before + MB, "about to come");
+    let own = FormBuf::<u8>::with_capacity(8 * MB, &pool);
+    assert!(blocks::coming_bytes() >= before + 7 * MB);
+    drop(own);
+}
+
 /// The readings of the process that a trim and the segment work take leave out
 /// the pages of the forms' blocks, whose growth is no taking back of what a
 /// trim gave. What is resident is the process's, so the test runs in one of
@@ -175,20 +231,8 @@ fn the_loop_keeps_its_clock_while_a_block_lies_idle() {
 #[cfg(all(target_os = "linux", target_env = "gnu", not(supdb_emulated)))]
 #[test]
 fn a_trims_readings_leave_the_forms_blocks_out() {
-    const ALONE: &str = "SUPDB_TEST_FORM_BLOCKS_ALONE";
     const MB: usize = 1 << 20;
-    if std::env::var_os(ALONE).is_none() {
-        let name = "db::form_blocks::a_trims_readings_leave_the_forms_blocks_out";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--test-threads=1", "--nocapture"])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && text.contains("1 passed"),
-            "in a process of its own: {text}"
-        );
+    if !alone("a_trims_readings_leave_the_forms_blocks_out") {
         return;
     }
     let (db, d) = fixture("form-blocks-read", Upkeep::Inline, 0);

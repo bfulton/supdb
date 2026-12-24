@@ -11,7 +11,7 @@
 //! at a time, with no lock held.
 //!
 //! A block is of one of `SIZES`, cut from mappings of `CHUNK` bytes
-//! (`blocks::alloc`) that stand until the pool drops, which every buffer
+//! (`blocks::alloc_lent`) that stand until the pool drops, which every buffer
 //! out of it holds off. A class has the blocks nobody has in two stacks:
 //! `warm`, whose pages are resident, the last given back taken first, and
 //! `cold`, whose pages the kernel has. What lay at the bottom of `warm`
@@ -474,7 +474,7 @@ impl FormPool {
     #[cold]
     #[inline(never)]
     fn cut(&self, c: usize) -> Option<usize> {
-        let at = blocks::alloc(CHUNK, false, true).ok()? as usize;
+        let at = blocks::alloc_lent(CHUNK).ok()? as usize;
         self.chunks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -633,7 +633,7 @@ impl Drop for FormPool {
         for at in chunks.drain(..) {
             // SAFETY: mapped by `cut` with this length; a buffer out of it
             // would hold the pool.
-            unsafe { blocks::free(at as *mut u8, CHUNK, true) };
+            unsafe { blocks::free_lent(at as *mut u8, CHUNK) };
         }
     }
 }

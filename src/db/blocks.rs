@@ -260,6 +260,53 @@ pub(crate) fn mapped_resident_bytes() -> usize {
         .sum()
 }
 
+/// The mappings the forms' pools cut their blocks from (`alloc_lent`), by
+/// address: a pool holds one until it goes, and the pages of what nobody
+/// has of it are the kernel's meanwhile.
+static LENT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn lent() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    LENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A mapping of `len` bytes for a forms' pool, freed by `free_lent`.
+pub(crate) fn alloc_lent(len: usize) -> std::io::Result<*mut u8> {
+    debug_assert!(maps(len, true), "a pool's mapping");
+    let p = alloc(len, false, true)?;
+    lent().push(p as usize);
+    Ok(p)
+}
+
+/// A mapping of `alloc_lent`'s given back.
+///
+/// # Safety
+/// As `free`.
+pub(crate) unsafe fn free_lent(p: *mut u8, len: usize) {
+    {
+        let mut lent = lent();
+        if let Some(i) = lent.iter().position(|&a| a == p as usize) {
+            lent.swap_remove(i);
+        }
+    }
+    // SAFETY: the caller's.
+    unsafe { free(p, len, true) };
+}
+
+/// The bytes the process is about to take: those of the mapped blocks whose
+/// pages the kernel has not given yet. The forms' pools' mappings are left
+/// out: a pool's block has no pages where nobody has asked for it, and is
+/// written as it is taken.
+#[cfg(any(feature = "cipher", test))]
+pub(crate) fn coming_bytes() -> usize {
+    let lent: std::collections::BTreeSet<usize> = lent().iter().copied().collect();
+    let blocks: Vec<(usize, usize)> = live().clone();
+    blocks
+        .iter()
+        .filter(|b| !lent.contains(&b.0))
+        .map(|&(p, len)| len.saturating_sub(block_resident(p, len)))
+        .sum()
+}
+
 /// Where the kernel cannot be asked, every mapped byte is taken as
 /// resident, which is the count before this one.
 #[cfg(not(target_os = "linux"))]
