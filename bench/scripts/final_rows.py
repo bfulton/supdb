@@ -748,7 +748,7 @@ def self_test():
     cell = {"arm": "supdb-v0", "size": 1, "workload": "read", "quantity": "ops_1t", "samples": [1.0] * 3}
     v0 = lambda *ms: short_of({"asked": {"reps": 3}, "measurements": ms}, ["supdb-v0"], [1, 2], ["load"], None)
     assert v0() == [] and v0(cell, {**cell, "size": 2}) == []
-    for w in NO_PASS:
+    for w in ("snapshot-hold", "bound-start"):
         assert v0({**cell, "workload": w, "samples": [1.0]}) == [], w
     assert v0(cell) == ["it has 0 of 3 reps of read of supdb-v0 at 2"]
     assert v0(cell, {**cell, "size": 2, "samples": [1.0]}) == ["it has 1 of 3 reps of read of supdb-v0 at 2"]
