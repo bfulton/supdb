@@ -1268,7 +1268,12 @@ fn marker_excl_now(dir: &Path) -> Result<Option<OsFile>> {
 /// The marker `bytes` written whole and durable: under a temporary name,
 /// synced, renamed into place, and the directory synced. By a creation,
 /// in a directory that holds no store yet, or under `marker_excl`.
+///
+/// The directory is opened before the rename: a rewrap runs beside the open
+/// store, whose own syncs of the directory may be told of the write that lost
+/// the new name, and an open made after that is told of nothing.
 fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
+    let d = OsFile::open(dir)?;
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
         let mut f = create_plain(&tmp)?;
@@ -1276,7 +1281,8 @@ fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
         f.sync_all().map_err(|e| wanted(e, SYNCS))?;
     }
     std::fs::rename(&tmp, dir.join(MARKER))?;
-    let d = OsFile::open(dir)?;
+    #[cfg(test)]
+    tests::marker_named(dir);
     d.sync_all().map_err(|e| wanted(e, DIR_SYNCS))
 }
 
@@ -8436,6 +8442,38 @@ pub(crate) mod tests {
         crate::bytes::wait_for("the other's at its own", || persist_gate_reached(other));
         drop(second);
         through.join().unwrap();
+    }
+
+    /// Directories to move aside, each once, as soon as a marker has its
+    /// name in them (`write_marker`): from, and to.
+    static MARKER_MOVES: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+    pub(super) fn marker_named(dir: &Path) {
+        let mut m = MARKER_MOVES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = m.iter().position(|(from, _)| from == dir) {
+            let (from, to) = m.swap_remove(i);
+            std::fs::rename(from, to).unwrap();
+        }
+    }
+
+    /// The sync of a marker's name goes through an open of the directory
+    /// made before the name was: with the directory moved aside between the
+    /// two, an open made after the rename finds none.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_markers_name_is_synced_through_an_open_from_before_it() {
+        let real = dir("marker-open");
+        drop(Vault::create(&real, &cipher(1)).unwrap());
+        let aside = real.with_extension("aside");
+        MARKER_MOVES
+            .lock()
+            .unwrap()
+            .push((real.clone(), aside.clone()));
+        rewrap(&real, &cipher(1), &cipher(2)).unwrap();
+        assert!(!real.exists(), "the directory was not moved");
+        std::fs::rename(&aside, &real).unwrap();
+        assert_eq!(key_id(&real).unwrap(), Some(2));
+        let _ = std::fs::remove_dir_all(&real);
     }
 
     /// Unlinks to fail: of the files in a directory whose names hold a
