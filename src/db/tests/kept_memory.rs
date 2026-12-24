@@ -12,6 +12,7 @@ fn scratch(name: &str) -> PathBuf {
 /// `opts` with a clock that stands, for a test that sets the gate by hand:
 /// past the controller's first step (`first_step`) no other comes, which
 /// would set the gate again.
+#[cfg(target_os = "linux")]
 pub(super) fn clock_stands(opts: Options) -> Options {
     let inject = std::sync::Arc::new(zfile::ZInject::new());
     inject.advance(std::time::Duration::from_secs(1));
@@ -23,6 +24,7 @@ pub(super) fn clock_stands(opts: Options) -> Options {
 
 /// Wait out the first step of a store made under `clock_stands`, and what
 /// it handed out.
+#[cfg(target_os = "linux")]
 pub(super) fn first_step(db: &mut Db) {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while db.shared.z.sel_steps.load(AtomicOrdering::Acquire) == 0 {
@@ -522,7 +524,9 @@ fn a_spare_is_cut_past_twice_the_seals_size_and_not_before() {
 /// A handle's end asks of its kept list alone only while there is nothing
 /// else to look at: an operation a census window counts ends its count
 /// though the list stands, and the reads after it are back to the one
-/// compare.
+/// compare. Linux alone: elsewhere no controller runs, and no census
+/// (`z_auto_inert`).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_kept_list_keeps_no_end_from_the_census() {
     let dir = scratch("kept-census");
@@ -564,6 +568,7 @@ fn a_kept_list_is_no_look_at_a_start() {
 /// Reads by a handle of the settled `db` that keeps a list, one of them
 /// counted by the census: what each end leaves the next to compare with,
 /// which is no state where `looks` says that every end has more to look at.
+#[cfg(target_os = "linux")]
 pub(super) fn ends_beside_a_list(db: &mut Db, sealed: &[u8], looks: bool) {
     first_step(db);
     let steps = db.shared.z.sel_steps.load(AtomicOrdering::Acquire);

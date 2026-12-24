@@ -143,3 +143,26 @@ fn a_form_file_a_snapshot_holds_is_swept_once_the_snapshot_goes() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A sweep beside another has a part of the list, and its lowest tag is not the
+/// list's: it says none, so that no operation's end takes a pin above the
+/// other's item for one that holds the whole list (`RetireList::kept`).
+#[test]
+fn a_sweep_beside_another_says_no_lowest_tag() {
+    let list = RetireList::<u64>::new();
+    let kept = || list.kept.load(AtomicOrdering::SeqCst);
+    list.push(9, 0);
+    let mut said = Vec::new();
+    list.sweep(|_| {
+        said.push(kept());
+        if said.len() == 1 {
+            // Another thread's push and sweep, with this one's part in hand.
+            list.push(5, 0);
+            list.sweep(|_| 0);
+            assert_eq!(kept(), 5, "premise: the other sweep kept its item");
+        }
+        0
+    });
+    assert_eq!(said, [0, 0], "a part's lowest tag said for the list's");
+    assert_eq!(kept(), 5, "alone again, the whole list's");
+}

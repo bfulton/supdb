@@ -828,11 +828,11 @@ such citation to its commit.
   declared.
 - [ ] **What a guard does not cover.** A failed directory barrier on the
   writer's path is made good by guards (`vault::guard`) and the writes go
-  on, or the store leaves `dir-lost` for the next open to guard and sync.
-  The segment work's own directory fsyncs, a seal's landing and the rename
-  shape's publish, stop the seal queue where they fail and leave `dir-lost`:
-  every write stays durable, the store takes none until it is reopened, and
-  that open makes the names anew. Done when those names are guarded, a cipher's
+  on, or the store leaves `dir-lost` for the next open, which makes the names
+  anew. The segment work's own directory fsyncs, a seal's landing and the
+  rename shape's publish, stop the seal queue where they fail and leave
+  `dir-lost` as well: every write stays durable, and the store takes none
+  until it is reopened. Done when those names are guarded, a cipher's
   envelopes and a promotion's renames included, and the store goes on
   writing, with a test at each crash window the guard adds.
 - [ ] **A one-file build's reads bounded to its own extent.** In the one
@@ -1503,6 +1503,16 @@ such citation to its commit.
   sampler samples for a purchase no read is near. Done when the burst takes
   the faults of its fast reps in every rep, with the pass after it no
   slower.
+- [ ] **A cache's fill where the kernel has no page to give.** A fill of the
+  cipher's cache writes into a page of a memory file the kernel has yet to
+  give, so where it has none to give (strict overcommit) the process gets a
+  SIGBUS and not an error. Asking first with `MADV_POPULATE_WRITE` answers an
+  error, at a price a fill that is not measured in the suite. Done when the
+  read answers an error there, and a miss's price is read with the ask in.
+- [ ] **An ordered index in memory counted against the budget.** An open
+  with no room to write an index keeps it in memory, about 8 bytes a key, for
+  as long as the segment lives, and no line of the store's memory counts it.
+  Done when the budget and the census have it by owner.
 - [ ] **A budget read where the load ends.** The selector's buy reads the
   budget with the process at its smallest. Done when it counts what the
   engine's structures are set to hold, as the stride choices do.

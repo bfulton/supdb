@@ -242,7 +242,7 @@ pub trait Bytes {
     /// that a drop of the file's page cache after it can take them: a cache
     /// drop skips a page a mapping holds. The bytes do not change; a later
     /// touch faults the page back from the cache or the file. A no-op where
-    /// there is no mapping.
+    /// there is no mapping, or no file behind it.
     fn advise_dontneed(&self) {}
 
     /// Fetch `len` bytes at `off` in the background, now.
@@ -309,7 +309,8 @@ pub trait Bytes {
     /// streams its inputs once and never again, and the pages it has read
     /// would otherwise stand in the cache as the newest, pushing out what
     /// the readers beside it are using. The bytes do not change; a later
-    /// touch faults the page back. A no-op where there is no mapping.
+    /// touch faults the page back. A no-op where there is no mapping, or no
+    /// file behind it.
     fn advise_dontneed_range(&self, _off: u64, _len: usize) {}
 
     /// The whole pages inside `len` bytes at `off` mapped into this
@@ -504,6 +505,10 @@ pub struct MmapBytes {
     /// Whether it lends by the piece is `Bytes::piecewise`, another
     /// question.
     authenticated: bool,
+    /// Whether the mapping is memory with no file behind it
+    /// (`from_memory`): what an advice to drop its pages would leave of it
+    /// is zeroes.
+    fileless: bool,
 }
 
 // Two kinds and no third: `MmapBytes::map` answers `None` for every kind
@@ -831,6 +836,16 @@ impl MmapBytes {
             own: Own::Map(map),
             _hold: None,
             authenticated: false,
+            fileless: false,
+        }
+    }
+
+    /// Memory no file is behind, read as a mapped file is, and never told
+    /// to drop its pages: they are the only copy there is.
+    pub(crate) fn from_memory(map: memmap2::Mmap) -> MmapBytes {
+        MmapBytes {
+            fileless: true,
+            ..MmapBytes::from_map(map)
         }
     }
 
@@ -844,6 +859,7 @@ impl MmapBytes {
             own: Own::Map(map),
             _hold: Some(Box::new(held)),
             authenticated: false,
+            fileless: false,
         }
     }
 
@@ -902,6 +918,7 @@ impl MmapBytes {
             own: Own::Paged(pager),
             _hold: None,
             authenticated: true,
+            fileless: false,
         }
     }
 
@@ -1213,6 +1230,9 @@ impl Bytes for MmapBytes {
             p.forget(off, len);
             return;
         }
+        if self.fileless {
+            return;
+        }
         let Ok(off) = usize::try_from(off) else {
             return;
         };
@@ -1222,8 +1242,9 @@ impl Bytes for MmapBytes {
         if at.is_empty() {
             return;
         }
-        // SAFETY: whole pages inside this read-only shared mapping, and the
-        // advice drops the page-table entries for them and nothing else.
+        // SAFETY: whole pages inside this read-only shared mapping of a
+        // file, and the advice drops the page-table entries for them and
+        // nothing else.
         unsafe {
             libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
         }
@@ -1306,6 +1327,9 @@ impl Bytes for MmapBytes {
         Some(pages.iter().filter(|&&p| p).count() as f64 / pages.len() as f64)
     }
     fn advise_dontneed(&self) {
+        if self.fileless {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if self.lend > 0 {
             let base = self.ptr as usize;
@@ -1317,7 +1341,7 @@ impl Bytes for MmapBytes {
             // mapping reads the same bytes after it as before. From the
             // start of the page the bytes begin in, which the mapping holds
             // (`pages_inside`). A paged mapping lends nothing here and is
-            // not advised.
+            // not advised, and neither is memory with no file.
             unsafe {
                 libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_DONTNEED);
             }

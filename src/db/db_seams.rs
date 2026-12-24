@@ -3200,6 +3200,14 @@ impl Db {
     pub(super) fn z_sweep<'a>(dir: &Path, live: impl Iterator<Item = &'a str>) -> Result<u64> {
         let claimed: std::collections::HashSet<String> =
             live.filter_map(zfile::zpg_name_for).collect();
+        Db::z_sweep_but(dir, &claimed)
+    }
+
+    /// `z_sweep` of every form file but the `claimed` names.
+    pub(super) fn z_sweep_but(
+        dir: &Path,
+        claimed: &std::collections::HashSet<String>,
+    ) -> Result<u64> {
         let mut removed = 0;
         for name in vault::names(dir)? {
             if matches!(name_kind(&name), Some((Named::Form, _)))

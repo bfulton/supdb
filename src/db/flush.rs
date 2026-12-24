@@ -2392,7 +2392,9 @@ impl Db {
                 .collect()
         };
         drop(ctx);
-        let Some(bounds) = bounds else {
+        // Given up in the walk of the bounds, there is nothing to carry.
+        let given_up = self.abandon_forms();
+        let Some(bounds) = bounds.filter(|_| !given_up) else {
             *self.fs().scan_keys.borrow_mut() = None;
             self.fs().snap_added.borrow_mut().clear();
             self.fs().snap_stale.borrow_mut().clear();

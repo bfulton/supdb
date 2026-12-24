@@ -741,6 +741,9 @@ fn a_store_opened_beside_a_shared_lock_lets_no_second_open_in_once_it_is_gone() 
             )
         };
         batch(&mut db, by == "run");
+        // Given up by an unlock: a child another test forks has a copy of
+        // the descriptor, and a close here would leave the lock held.
+        program.unlock().unwrap();
         drop(program);
         let before = closed(&db);
         match by {

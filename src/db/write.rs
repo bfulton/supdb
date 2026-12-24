@@ -1088,8 +1088,9 @@ impl Db {
     /// The run `id` an open recovered, made a piece where it lies and
     /// named live: over the last range, the whole range before the first
     /// partitioning, at the sequence the manifest covers, which it goes on
-    /// covering. The run's own file is finished as a clean close would
-    /// have finished it (`SegmentWriter::resume_run`), synced, and linked
+    /// covering. The run's own file, or a copy of it where the file has a name
+    /// this store did not give it (`vault::unshared`), is finished as a clean
+    /// close would have finished it (`SegmentWriter::resume_run`), synced, and linked
     /// under the piece's name, and the piece is named in a manifest of
     /// its own before this returns. The temp name is the caller's to
     /// remove, once the run's range is noted: until then an open that

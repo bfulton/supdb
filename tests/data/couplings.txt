@@ -605,9 +605,9 @@ src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	8	stay
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	vault::tests	test	1	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
 src/db.rs	Reader::enter_writer	cipher	test	1	stays	the start of an operation of the writer's counts for a test how many of them are nested
 src/db.rs	a_read_that_outlives_the_cursor_it_began_beside_settles_the_handles_move	cipher	test	1	stays	cipher_looks: the same calls are read in the clear and under a cipher
-src/db.rs	store_of_keys_sealed_at	cipher	test	2	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
-src/db.rs	store_of_keys_sealed_at	crypt	test	2	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
-src/db.rs	store_of_keys_sealed_at	vault::tests	test	1	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
+src/db.rs	store_of_keys_with	cipher	test	2	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
+src/db.rs	store_of_keys_with	crypt	test	2	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
+src/db.rs	store_of_keys_with	vault::tests	test	1	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_index_composed_again_leaves_the_view_over_the_first_reading_the_first	file name prefix/suffix	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	an_index_composed_again_leaves_the_view_over_the_first_reading_the_first	seg/ord/form ident	test	1	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
@@ -648,13 +648,16 @@ src/db.rs	<item:unlinks>	vault::tests	test	1	stays	the same
 src/db/vault.rs	a_removal_that_cannot_unlink_an_envelope_keeps_the_name	file name prefix/suffix	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm
 src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	cipher	test	2	stays	cipher_looks: a commit beside a cache full at its floor, held to the bytes its thread put there
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	cipher	test	7	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
+src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	cipher	test	2	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
 src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	crypt	test	2	stays	cipher_looks: a commit beside a cache full at its floor, held to the bytes its thread put there
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	crypt	test	2	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
+src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	crypt	test	2	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
 src/db.rs	Db::land_seal	pager	code	1	stays	a commit that waits for a landing asks the cache of a store under a cipher to put the merges it waits for ahead of the readers (pager::Pager::hurry)
 src/db.rs	Reader::writer_rest	pager	code	1	stays	the writer's own rest beside a crowded cache: given up at the cache's floor or past its share (WriterRests), and counted there
 src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	pager	test	9	stays	cipher_looks: a commit beside a cache full at its floor, held to the bytes its thread put there
 src/db.rs	a_commit_waiting_for_room_puts_the_merges_ahead	pager	test	5	stays	cipher_looks: a commit held at a landing, and which of the cache's lines the merges wait at meanwhile
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	pager	test	3	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
+src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	pager	test	1	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
 src/db.rs	Db::settle	unlent/unlend	code	1	stays	the settle's wait for the builds it is owed holds nothing of the cache they rest at
 src/db.rs	Maint::join_z_finishes	unlent/unlend	code	1	stays	the wait for the form files' finishes holds nothing of the cache they rest at
 src/db.rs	Reader::writer_rest	vault/pager method	code	1	stays	the writer's own rest beside a crowded cache: given up at the cache's floor or past its share (WriterRests), and counted there
@@ -662,5 +665,6 @@ src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	vault/pager meth
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	vault/pager method	test	1	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
 src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	vault::tests	test	1	stays	cipher_looks: a commit beside a cache full at its floor, held to the bytes its thread put there
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	vault::tests	test	1	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
+src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	vault::tests	test	1	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
 src/db.rs	SegmentWriter::recover_direct	vault::open_given	code	1	stays	a file of the caller's is opened by the name the caller gives it, however long
 src/db.rs	Maint::checkpoint_into	vault::rename_dir	code	2	stays	a checkpoint's directory takes the name the caller gives it, however long

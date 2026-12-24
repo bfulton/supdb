@@ -1985,7 +1985,8 @@ pub(super) struct RetireList<T> {
     /// and take weakened fail it (`scripts/loom.sh`'s red input
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
-    /// The lowest tag the last sweep kept, zero before any: what an
+    /// The lowest tag the last sweep kept, zero before any and where another
+    /// sweep was counted beside it: what an
     /// operation's end asks before it sweeps (`Readers::blocks`). No part of
     /// the protocol, and so none of the model's atomics: on its word a sweep
     /// is left out, and nothing is freed.
@@ -2194,7 +2195,12 @@ impl<T> RetireList<T> {
             if first.is_null() {
                 return;
             }
-            self.kept.store(kept, AtomicOrdering::Relaxed);
+            // The lowest tag of what this sweep took, which is the list's
+            // only where no other sweep has a part of it: else none is said,
+            // and the next operation's end sweeps.
+            let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
+            self.kept
+                .store(if alone { kept } else { 0 }, AtomicOrdering::Relaxed);
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
             // in these hands, or came after the put back and has it now:

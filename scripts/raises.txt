@@ -561,7 +561,6 @@ tests/data/sleeps.txt	tests/cipher.rs a_copy_beside_a_store_that_goes_on_is_of_o
 tests/data/couplings.txt	src/db.rs vault::Place test	6	7	cipher_holes: a slot's place in a log file that is gone, a later one beside it (a_places_file_gone_beside_a_later_one_is_refused_by_name)
 tests/data/couplings.txt	src/db.rs vault::TAG_LEN test	16	17	cipher_holes: a slot's place in a log file that is gone, a later one beside it (a_places_file_gone_beside_a_later_one_is_refused_by_name)
 tests/data/couplings.txt	src/db.rs cipher code	30	32	the row of merge_read_ahead_cipher among the bounds of the numbers (src/db/bounds.rs): its name and its field
-tests/data/cost-entries.txt	Reader::writer_turns	0	1	a counter of the times a segment's writer went from holding its blocks to holding its records or back, read by the fuzz, which holds its ranges to it, at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs vault::create_rw_new code	0	1	the file of a caller's held blocks, made only where none stands under its name (HeldBlocks::file_made)
 tests/data/door.txt	cfgout src/lib.rs <file>	0	2	the compile errors of a big-endian target and of one not of 64 bits, which the door's own target builds neither of
 tests/data/couplings.txt	src/bytes.rs vault::unmapped code	0	1	the refusal of a mapping is worded where every refusal is (vault::wanted), in the arm of the mapping's own error alone, which only the call that makes it can tell from the open's before it: worded by the caller, a file that may not be opened was told as a mapping refused
@@ -601,3 +600,7 @@ tests/data/couplings.txt	src/db.rs vault::open_given code	0	1	a file of the call
 tests/data/couplings.txt	src/db.rs vault::rename_dir code	0	2	a checkpoint's directory takes the name the caller gives it, however long, in place of two calls of vault::rename
 tests/data/door.txt	thread src/db/loom_models.rs *	0	7	the models of the upkeep's lend park and wake threads of loom's, by which a wake that is missed is found; in the loom build alone
 tests/data/unreached.txt	src/db.rs impl Maint::fn land_front_whole	0	2	the body of Maint::land_front under a name of its own, whose two lines no test reaches were counted under that one
+tests/data/couplings.txt	src/db.rs cipher test	97	99	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
+tests/data/couplings.txt	src/db.rs crypt test	50	52	the same test, which gives its store a cipher
+tests/data/couplings.txt	src/db.rs pager test	69	70	the same test, which presses the cache to its floor
+tests/data/couplings.txt	src/db.rs vault::tests test	35	36	the same test, which takes the stand-in cipher

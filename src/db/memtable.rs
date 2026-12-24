@@ -4169,8 +4169,15 @@ impl Readers {
     /// every operation's end while anything waits, and a sweep walks the list
     /// twice to say no: under a snapshot held across four hundred landings a
     /// put was a hundred times itself. Whoever publishes sweeps for itself
-    /// (`retire_in`), and so does a snapshot's release, so what is left out
-    /// here is only what would have found nothing.
+    /// (`retire_in`), and so does a snapshot's release.
+    ///
+    /// A sweep left out is not counted (`RetireList::asks`), and the pin is
+    /// read with no order: a pin that leaves as this is asked may be read as
+    /// standing here while its own sweep reads the asker's pin, and two sweeps
+    /// that overlap may leave `kept` above an item one of them put back. What
+    /// could have gone then waits for the next operation's end past the pin,
+    /// the next publish or the segment work's quiet sweep, whichever is first.
+    /// Nothing is freed early by it.
     #[inline]
     pub(super) fn blocks<T>(&self, list: &RetireList<T>) -> bool {
         let at = self.block_slot.load(AtomicOrdering::Relaxed);

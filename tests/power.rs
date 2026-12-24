@@ -1377,14 +1377,14 @@ fn every_step_under_always_reopens_to_what_returned() {
     // An ordered index has its name once it is synced, and the name waits
     // for the directory's next sync: reopens whose open rebuilt one, from a
     // cut dropped and from one torn by sector, are among those that
-    // answered right.
+    // answered right. In a store of one file an index has no name of its own.
     let now = ORD_REBUILT.with(|c| c.get());
     assert!(
         now[0] > at[0] && now[1] > at[1],
         "premise: an index rebuilt after a dropped cut and after a torn one: {at:?} to {now:?}"
     );
     assert!(
-        ORD_WHOLE.with(|c| c.get()) > 0,
+        common::one_file_switch() || ORD_WHOLE.with(|c| c.get()) > 0,
         "premise: an index under its name after a cut"
     );
 }
@@ -1451,9 +1451,10 @@ fn every_step_in_one_file_under_a_cipher_reopens_to_what_returned() {
 /// The forms the matrices run in, each with a control of its own: under a
 /// cipher too, where the library has one.
 fn forms() -> Vec<(&'static str, Options)> {
-    [("files", base()), ("one", one(base()))]
+    let files = || common::files(base());
+    [("files", files()), ("one", one(base()))]
         .into_iter()
-        .chain(ciphered([("cipher", base()), ("one-cipher", one(base()))]))
+        .chain(ciphered([("cipher", files()), ("one-cipher", one(base()))]))
         .collect()
 }
 
@@ -4582,9 +4583,10 @@ fn a_held_slot_that_reads_otherwise_once_copied_is_refused() {
 /// the envelope copied is of the file that was.
 #[test]
 fn a_held_segment_that_reads_otherwise_once_copied_is_refused() {
-    let forms = [("files", base())]
+    let files = || common::files(base());
+    let forms = [("files", files())]
         .into_iter()
-        .chain(ciphered([("cipher", base())]));
+        .chain(ciphered([("cipher", files())]));
     for (form, o) in forms {
         let o = Options {
             manifest_pending: true,
@@ -4632,6 +4634,70 @@ fn a_held_segment_that_reads_otherwise_once_copied_is_refused() {
         assert!(e.to_string().contains("read otherwise"), "{form}: {e}");
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A run whose file has a name the store did not give it is copied before an
+/// open finishes it. A copy that fails is not left behind; and a loss of the
+/// run's own pages told to another party before the copy stands is the open's
+/// to answer, which has a description from before it: the copy's sync says
+/// nothing of the file it was read from.
+#[test]
+fn a_run_copied_by_an_open_leaves_no_part_and_answers_a_loss_of_its_file() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    use std::sync::Arc;
+    for case in ["whole", "copy", "loss"] {
+        let root = scratch(&format!("run-copied-{case}"));
+        let (d, theirs) = (root.join("store"), root.join("theirs"));
+        std::fs::create_dir_all(&d).unwrap();
+        let opts = common::files(Options {
+            direct_puts: true,
+            ..every(u32::MAX)
+        });
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..17 {
+            db.put(format!("k{i:03}").as_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.crash();
+        let run = names(&d)
+            .into_iter()
+            .find(|n| n.starts_with("direct-") && std::fs::metadata(d.join(n)).unwrap().len() > 0)
+            .expect("premise: a run");
+        let run = d.join(run);
+        std::fs::hard_link(&run, &theirs).unwrap();
+        let mine = Arc::new(AtomicBool::new(false));
+        let party = mine.clone();
+        s.fault(Box::new(move |w: &str, p: &Path| {
+            let copy = case == "copy" && w.contains("sync") && named(p, "seal-");
+            let lost = party.load(SeqCst) && named(p, "direct-");
+            (copy || lost).then_some(libc::EIO)
+        }));
+        let told = Arc::new(AtomicU32::new(0));
+        let (heard, of) = (told.clone(), run.clone());
+        s.before_sync(Arc::new(move |_: &str, p: &Path| {
+            if case == "loss" && named(p, "seal-") && !mine.swap(true, SeqCst) {
+                let r = std::fs::File::open(&of).unwrap().sync_all();
+                heard.fetch_add(u32::from(r.is_err()), SeqCst);
+                mine.store(false, SeqCst);
+            }
+        }));
+        let opened = Db::open(&d, opts);
+        let copied = s.trail().iter().any(|t| t.contains("seal-"));
+        assert!(copied, "{case}: premise: a copy is made");
+        assert_eq!(told.load(SeqCst) > 0, case == "loss", "premise: told");
+        match opened {
+            Ok(db) => {
+                assert_eq!(case, "whole", "opened");
+                assert_eq!(read_vec(&db, b"k016"), [b"v".to_vec()]);
+            }
+            Err(e) => assert_ne!(case, "whole", "{e}"),
+        }
+        let left = names(&d).iter().any(|n| n.starts_with("seal-"));
+        assert!(!left, "{case}: {:?}", names(&d));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -8779,6 +8845,105 @@ fn an_open_after_the_segment_works_failed_directory_sync_makes_the_names_anew() 
     }
 }
 
+/// Holds a scan from every key of the first `commits` commits (`write`), and
+/// from right behind each, to what those hold.
+fn scans_from_every_key(db: &Db, commits: usize, what: &str) {
+    let want: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> = written(0..commits)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (key(i), v))
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+    assert!(want.len() > 30, "{what}: premise: {} keys", want.len());
+    for k in want.keys() {
+        for from in [k.clone(), [k.as_slice(), b"\0"].concat()] {
+            let mut got: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> =
+                std::collections::BTreeMap::new();
+            db.scan(
+                &from,
+                usize::MAX,
+                common::kv(&mut |k: &[u8], v: &[u8]| {
+                    got.entry(k.to_vec()).or_default().push(v.to_vec())
+                }),
+            )
+            .unwrap();
+            let want: std::collections::BTreeMap<_, _> = want
+                .range(from.clone()..)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert!(
+                got == want,
+                "{what}: a scan from {:?} answers {} keys of {}",
+                String::from_utf8_lossy(&from),
+                got.len(),
+                want.len()
+            );
+        }
+    }
+}
+
+/// An ordered index held in memory, its open having had no room to write it,
+/// keeps its bytes where the store drops its raw form's pages behind the
+/// compact one: scans of the raw form after the drop answer every key.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ordered_index_in_memory_outlives_the_drop_of_the_raw_pages() {
+    let name = "ord-memory-drop";
+    let opts = Options {
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        zpages_drop_raw: true,
+        ..no_runs(common::files(base()))
+    };
+    let d = scratch(name);
+    let mut db = Db::create(
+        &d,
+        Options {
+            zpages: supdb::ZPages::Off,
+            ..opts.clone()
+        },
+    )
+    .unwrap();
+    for c in 0..12 {
+        write(&mut db, c);
+        db.commit().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.close().unwrap();
+    let ords: Vec<String> = names(&d)
+        .into_iter()
+        .filter(|n| n.starts_with("ord-"))
+        .collect();
+    assert!(!ords.is_empty(), "premise: {:?}", names(&d));
+    for n in &ords {
+        std::fs::remove_file(d.join(n)).unwrap();
+    }
+    let s = cutfs::watch(&[&d]);
+    s.fault(Box::new(|w, p| {
+        (w.contains("write") && named(p, "ord-")).then_some(libc::ENOSPC)
+    }));
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    assert_eq!(db.ord_rebuilt(), ords.len() as u64);
+    assert!(
+        !names(&d).iter().any(|n| n.starts_with("ord-")),
+        "premise: none has a file: {:?}",
+        names(&d)
+    );
+    s.fault(Box::new(|_, _| None));
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert!(
+        c.raw_dropped >= ords.len() as u64,
+        "premise: each partition's raw pages dropped: {c:?}"
+    );
+    db.zgate_set(0);
+    scans_from_every_key(&db, 12, name);
+    gone(db, &opts);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// An ordered index an open composes again and has no room to write refuses no
 /// store: the open reads over the index in memory, leaves nothing of the file,
 /// and the next one, with room, writes it. With the segments' keys checked at
@@ -8831,6 +8996,7 @@ fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
             Vec::<String>::new(),
             "{name}: nothing is left of it"
         );
+        scans_from_every_key(&db, 12, name);
         gone(db, &opts);
         holds_a_prefix(&d, &opts, 12, 12).unwrap_or_else(|e| panic!("{name}: {e}"));
         s.fault(Box::new(|_, _| None));
@@ -8839,6 +9005,123 @@ fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// An open the log refuses removes no ordered index, no form file of no
+/// segment and no temp name first: with one such file beside a log damaged
+/// below a commit a later page says was durable, the directory stands as it
+/// was.
+#[test]
+fn an_open_the_log_refuses_leaves_the_files_of_no_segment() {
+    let opts = no_runs(common::files(base()));
+    for stray in [
+        "ord-00009999-0000000000000001.oidx",
+        "zpg-dead-00000001.zpg",
+        "compact-00009999.tmp",
+    ] {
+        let d = scratch("stray-refused");
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 4 << 20,
+                ..opts.clone()
+            },
+        )
+        .unwrap();
+        for c in 0..200 {
+            write(&mut db, c);
+            db.commit().unwrap();
+        }
+        db.crash();
+        let log = d.join("wal-00000000");
+        let mut b = std::fs::read(&log).unwrap();
+        assert!(b.len() > 3 * 4096, "{stray}: premise: {} bytes", b.len());
+        b[4096 + 1024..4096 + 1536].fill(0);
+        std::fs::write(&log, &b).unwrap();
+        std::fs::write(d.join(stray), [7; 4096]).unwrap();
+        let before = listing(&d);
+        let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+        assert!(
+            e.to_string().contains("nothing was removed"),
+            "{stray}: {e}"
+        );
+        assert!(
+            listing(&d) == before,
+            "{stray}: the refused open changed the directory: {:?}",
+            names(&d)
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// An index bound to one piece and made of another's keys, facts and all, is
+/// not read where there is no room to write the piece's own: the open reads
+/// over one in memory, counted rebuilt, and the next open, with room, writes
+/// it.
+#[test]
+fn another_pieces_index_is_not_read_where_there_is_no_room_for_the_pieces_own() {
+    const BOUND: usize = 56;
+    let opts = Options {
+        compact: false,
+        key_check: supdb::KeyCheck::AtFirstRead,
+        ..common::files(common::options())
+    };
+    let d = std::fs::canonicalize(scratch("ord-misbound-no-room")).unwrap();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for batch in ["a", "b"] {
+        for k in 0u32..1_000 {
+            db.append(format!("key-{batch}-{k:05}").as_bytes(), b"v");
+        }
+        db.delete(format!("gone-{batch}").as_bytes());
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    db.close().unwrap();
+    let ords = common::ord_names(&d);
+    assert_eq!(ords.len(), 2, "two indexes: {ords:?}");
+    let written: Vec<Vec<u8>> = ords
+        .iter()
+        .map(|n| std::fs::read(d.join(n)).unwrap())
+        .collect();
+    let mut forged = written[1].clone();
+    forged[BOUND..BOUND + 8].copy_from_slice(&written[0][BOUND..BOUND + 8]);
+    let body = forged.len() - 4;
+    let crc = common::crc32c_from(0, &forged[..body]);
+    forged[body..].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(d.join(&ords[0]), &forged).unwrap();
+    let scans = |db: &Db| {
+        for batch in ["a", "b"] {
+            for k in (0u32..1_000).step_by(37) {
+                let from = format!("key-{batch}-{k:05}");
+                let mut got = Vec::new();
+                db.scan(
+                    from.as_bytes(),
+                    1,
+                    common::kv(&mut |k: &[u8], _: &[u8]| got.push(k.to_vec())),
+                )
+                .unwrap();
+                assert_eq!(got, [from.clone().into_bytes()], "a scan from {from}");
+            }
+        }
+    };
+    let s = cutfs::watch(&[&d]);
+    s.fault(Box::new(|w, p| {
+        (w.contains("write") && named(p, "ord-")).then_some(libc::ENOSPC)
+    }));
+    let db = Db::open(&d, opts.clone()).unwrap();
+    assert!(s.faults() > 0, "premise: no room for one");
+    assert_eq!(db.level0_facts_walked(), (1, 2), "premise: one misbound");
+    assert_eq!(std::fs::read(d.join(&ords[0])).unwrap(), forged);
+    assert_eq!(db.ord_rebuilt(), 1);
+    scans(&db);
+    drop(db);
+    s.fault(Box::new(|_, _| None));
+    let db = Db::open(&d, opts).unwrap();
+    scans(&db);
+    drop(db);
+    assert_eq!(std::fs::read(d.join(&ords[0])).unwrap(), written[0]);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A sync of the directory that fails behind a cipher's marker written over
@@ -11621,8 +11904,8 @@ fn pages_before_a_refused_sync_of_a_log_begun_behind_a_run_are_asked_back() {
 /// anything, a run's finish and an ordered index made again among it.
 #[test]
 fn an_open_frees_what_no_slot_names_before_it_needs_room() {
-    for run in [false, true] {
-        let tag = format!("run {run}");
+    for (run, lost) in [(false, false), (true, false), (false, true)] {
+        let tag = format!("run {run}, dir-lost {lost}");
         let d = scratch("no-room");
         let opts = Options {
             sync: SyncPolicy::Always,
@@ -11694,6 +11977,17 @@ fn an_open_frees_what_no_slot_names_before_it_needs_room() {
         for p in &left[1..] {
             std::fs::write(p, [7; 4096]).unwrap();
         }
+        // With the mark of a failed directory sync, the slots are copied
+        // ahead of the rest: what makes room for those is the temp name.
+        let (of, left) = match lost {
+            false => (of, left),
+            true => {
+                std::fs::write(d.join("dir-lost"), []).unwrap();
+                let temp = d.join("compact-00009999.tmp");
+                std::fs::write(&temp, [7; 4096]).unwrap();
+                ("seal-held.tmp", [temp.clone(), temp.clone(), temp])
+            }
+        };
         let s = cutfs::watch(&[&d]);
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (seen, orphans) = (asked.clone(), left.clone());
