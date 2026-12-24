@@ -505,12 +505,13 @@ The threads of a store:
   the writer: one atomic word says who holds it, and the writer takes no
   lock that thread holds. Its forms go to handles that scan, given up
   until one where writer and point reads have waited for them longer,
-  less what scans used, than a rebuild takes, for an eighth of the time or
-  on faults alone;
+  less what scans used, than a rebuild takes, an eighth of the time or on
+  faults alone;
 - the **manifest thread**, which syncs the slots;
-- a segment writer's **helper**, which syncs a file as it is written;
+- a segment writer's **helper**, which syncs its file and maps a run's
+  next blocks;
 - **form builders**, and threads that warm a form file into the page cache,
-  sample partitions, and free replaced states and trim;
+  sample partitions, free replaced states and trim;
 - under a cipher, the cache's evictor.
 
 ## Crashes
@@ -566,7 +567,8 @@ as an acceptable loss.
 
 Segments are read through mappings, so their bytes are the kernel's page
 cache, shared between processes and taken back under pressure. The process
-itself holds the unsealed tables, the block cache, the pieces' filters, the
+itself holds the unsealed tables, two pools of freed blocks, at most 64 MiB
+each, the block cache, the pieces' filters, the
 parts of the form files kept resident, a scan's sorted view of the unsealed
 keys, and what seals and merges have in flight. The tables are bounded by
 the seal threshold and the seals in flight. Frozen tables
@@ -596,16 +598,16 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
   a page the device returns wrong later, with no error, is not caught.
   An I/O error under a mapped read, or a file cut short by another process,
   arrives as `SIGBUS` and ends the process. The store installs no signal
-  handler, which would be the host program's to do;
+  handler, the host program's choice;
   [the Rust guide](rust.md#a-stores-files) states the contract, and
   `ROADMAP.md` holds the open work.
 - **Performance out of core.** The kernel evicts pages on few threads, and
   unmapping a page interrupts the other cores to clear their TLBs. The store
-  pays both when it is larger than memory. It lowers the rate: the compact
+  pays both when larger than memory, and lowers the rate: the compact
   form shrinks the pages in use, a raw file's pages are dropped in one call
   once a form serves (`Options::zpages_drop_raw`), and large blocks are
-  pooled instead of unmapped (`src/db/blocks.rs`). The suite does not
-  measure this cost on machines of many cores.
+  pooled, not unmapped (`src/db/blocks.rs`). The suite does not
+  measure this cost on many cores.
 
 What the mapping buys is a hit with no lookup in a buffer pool, no pin on a
 buffer and no copy, and an index that is read without being loaded. A store

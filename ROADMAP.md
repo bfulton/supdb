@@ -116,9 +116,9 @@ such citation to its commit.
   used, and serves no other scheme) with known answers an adapter can be run
   against, and a store holds the cipher
   it is given to the first of those where it takes it.
-- [ ] **An export and an import in a standard format.** A store under a
-  cipher keeps no reader of an earlier layout (`docs/rust.md`), so the way
-  across a release that moves the layout is the caller's own scan and load.
+- [ ] **An export and an import in a standard format.** What a store holds
+  leaves it by the caller's own scan and enters another by the caller's own
+  load: for another program, or for a release that no longer reads the layout.
   Wanted: one call that writes every key with its values, in key order, as
   JSON Lines, a key a line, streamed; and one that loads such a file into
   an empty store. By default the export finds the likely type of each
@@ -1712,15 +1712,9 @@ such citation to its commit.
   says which thread it still leaves out and why.
 - [ ] **What a publish ships.** `publish = false` stands until the owner
   says otherwise. A publish with no `include` ships the suite, the documents
-  and the web reader with the crate; `crate-type` names `cdylib`, so every
-  dependent links a native library it does not use; and `cargo audit` has
-  not been run. Done before a publish: an `include` of the sources, the
-  examples, the manifest, the license and the README; the wasm build in a
-  crate of its own, or the `cdylib` said; `cargo audit` in a workflow.
-- [ ] **An S3 key outside the plain characters.** The browser's S3 reader
-  signs the path encoded and fetches it raw (`web/s3.mjs`), so a key with
-  `?`, `#` or `%` does not reach its object. Done when the path fetched is
-  the path signed, encoded as S3 encodes it, held by a test with such keys.
+  and the web reader with the crate, and `cargo audit` has not been run. Done
+  before a publish: an `include` of the sources, the examples, the manifest,
+  the license and the README; `cargo audit` in a workflow.
 - [ ] **A library's manners in a host process.** The upkeep thread wakes
   every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
   host's heap from a thread of its own (`malloc_trim`); a segment is read
@@ -1956,32 +1950,6 @@ such citation to its commit.
   bisect by hunk of the branch's diff against 283d193e, hand-built since
   its halves do not compile apart, names the hunk, before the final count
   against main is read.
-- [ ] **A library function's count that moves with its placement.** Under
-  `read_z`'s toggle `__memcmp_avx2_movbe` takes its longer path when either
-  pointer's page offset, OR-ed with the other's, passes `0xfe0`, so the
-  process's environment moves its count. At `51cbf0b17` the probe binary
-  `sh scripts/cost.sh 80ca119 read_z` builds, run by hand under the
-  script's toggle, read 7,307,907 with four environment variables and
-  8,195,270 with a fifth of 2,088 bytes, 564,117 calls in each from the
-  same callers. That is +4.44 an op against the 2.0 an op and 5% that
-  `scripts/cost-diff.py` allows a library function (`LIB_SLACK`, `LIB_REL`).
-  One whole `cost` of `51cbf0b17` against `80ca119` read red by this line
-  alone; `read_z` of the same pair counted on another machine read
-  green. The same source reads both shapes on either side: `read_z`'s
-  toggle total, base to head, was 827,738,115 to 827,154,922 for
-  0218c18f against its merge-base with main, 4e65e9f7 (`sh scripts/check.sh
-  cost`); 827,151,407 to 827,154,439 for 0218c18f against 20e03ad1
-  (`COST_BASE=20e03ad1 sh scripts/check.sh cost`); 827,152,337 to
-  827,770,085, red by this line at +3.011 an op, for 8e864f77 against
-  c7c85406, whose library sources are 0218c18f's and 20e03ad1's
-  (`COST_BASE=c7c85406 sh scripts/check.sh cost`); and for that pair
-  again 827,722,109 to 827,102,413 and 827,722,109 to 827,722,124 (`sh
-  scripts/cost.sh c7c85406 read_z`, twice). Done when placement cannot move a
-  library function's verdict under a toggle, either because it is read
-  from its calls and the lengths it is handed or because the script counts
-  both sides at a placement it fixes. The guard is a red input: one binary
-  counted against itself under two environments reads green, and a compare
-  the engine really added reads red.
 - [ ] **What no second reader has read.** The last repair of several units
   of the encryption work was read only by whoever launched it: the wall, the
   door, the count, the lists' check, the count against the other line, the
@@ -2001,16 +1969,11 @@ such citation to its commit.
   were shorter than its plain ones. Done when each is, with a known-red run
   for each, a form file among the files changed, and the long ranges run
   under AddressSanitizer.
-- [ ] **Miri in a gate.** Miri found the memtable's index freed under a live
-  borrow, fixed since, and runs in no gate. Every `flatindex` test and
-  `blob::tests::a_segment_reads_wherever_its_bytes_lie` read ok under it, one
-  process a test with `-Zmiri-disable-isolation`, four of them over smaller
-  cases under `cfg(miri)`. The tests of `db::zlz4`, `reserve`, `db::radix`,
-  `db::lockfree`, `db::put_index` and `crypt` that ran out of their ten
-  minutes were not run again, and two tests of the put index have no verdict
-  (`release/findings/unsafe/miri.sh` and `release/findings/unsafe.md` at
-  `07dec03b`). Done when a group of `scripts/check.sh` outside the default set
-  runs the lib's tests under Miri and is green.
+- [ ] **The rest of the unsafe code under Miri.** The `miri` group runs the key
+  index, the block decoder and a segment's reads. Not run under it: `reserve`,
+  `crypt`, `ordindex`, `block`, and in the store the radix index, the memtable
+  without locks and the index of puts. Done when the group runs the tests of
+  each that map no file.
 - [ ] **Formal checks beyond the loom models.** The loom group models the
   pin and epoch rule for freeing a replaced state, the writer and the
   segment work publishing one `State` by compare-and-swap, the retire

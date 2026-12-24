@@ -25,6 +25,14 @@
 use std::path::PathBuf;
 use supdb::{Db, Options, Upkeep, ZPages};
 
+/// The probe's own heap, in glibc's place.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "probe_heap/mod.rs"]
+mod heap;
+/// Blocks of every power of two: `land_many` keeps too many for a page each.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HEAP_LEAST: usize = 1;
+
 fn key(i: u64) -> [u8; 16] {
     let mut k = [0u8; 16];
     supdb_bench::workload::db_key_into(i, &mut k);
@@ -46,6 +54,30 @@ fn opts(pieces: usize, partition: usize) -> Options {
     }
 }
 
+/// Waits until this thread is the process's only one, allocating nothing, and
+/// looks seldom, since the looks are counted. A seal's thread frees blocks this
+/// one allocated, which are back in this one's heap once it has exited: a
+/// landing begun before then met one heap or another, and the allocator's
+/// counts with it, and took the landing's two steps apart or together.
+#[inline(never)]
+fn alone() {
+    for _ in 0..3_000 {
+        // SAFETY: a zeroed `stat` is a value of it, and the path is a C string.
+        let links = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::stat(c"/proc/self/task".as_ptr(), &mut st), 0);
+            st.st_nlink
+        };
+        // The directory's own two links, and one a thread.
+        if links <= 3 {
+            return;
+        }
+        // SAFETY: no memory of ours.
+        unsafe { libc::usleep(20_000) };
+    }
+    panic!("a thread of the store's did not exit within a minute");
+}
+
 /// `rounds` rounds of rewrites, seals and scans over `db`: what the
 /// toggle collects. The keys rewritten, the operations.
 #[inline(never)]
@@ -64,6 +96,7 @@ fn rounds(db: &mut Db, order: &[u64], per: usize, val: &[u8]) -> u64 {
         // the scan: inline, a landing falls at whichever of the writer's
         // operations finds the seal's thread done, and the scan reads
         // what has landed.
+        alone();
         db.settle().expect("the round settles");
         seen += db
             .scan(&key(chunk[0]), 100, |_, v| {
@@ -103,6 +136,8 @@ fn idle_said() {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    heap::placed(16);
     let args: Vec<String> = std::env::args().collect();
     let keys: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(50_000);
     let rounds_n: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(8);

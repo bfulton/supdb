@@ -57,6 +57,11 @@ the open, and refuses a newer one by its version.
   64 MiB, and `SyncPolicy::EveryN(0)`, which it read as `EveryN(1)`.
 - `Db::create` and `Db::open` remove nothing they did not make: a directory
   that is not a store is refused and left as found.
+- A symbolic link, a pipe or a device under the name of a store's file is
+  refused, as `ErrorKind::Damaged`. 0.1.0 followed a link.
+- An open after the process that wrote the store was killed first has the device
+  take what that process left of its log, and reads it back from there. It takes
+  longer by that.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in, where its value is at most
   `Options::inline_bytes` and the store is in the clear.
@@ -136,6 +141,30 @@ the open, and refuses a newer one by its version.
 
 ### Fixed
 
+- A scan through a reader handle beside a writer sees every committed key and its
+  newest values. Under the default options it could leave keys out, or hand over
+  the values they replaced, with no error; point reads were right.
+- A store opened by a relative path stays in its directory when the process changes
+  its own. Its later files, and commits answered `Ok`, went into whatever the same
+  path meant there.
+- A scan over neighbouring keys whose values pass 4 GiB hands over each key's own. It
+  could lose some, hand over another key's, or panic.
+- A `sync` under `SyncPolicy::EveryN` or `Explicit` answers a failure that only the
+  store's own thread was told of. It could answer `Ok` over commits of an ordered
+  load that the device had lost.
+- Commits of an ordered load that no sync has covered are read from memory. Under
+  `EveryN` and `Explicit`, one the device had refused could read as zeroes.
+- A `flush` that fails leaves `SyncPolicy::EveryN(n)`'s count of unsynced commits as
+  it stood. It began the count anew, so a power cut could take nearly twice `n`.
+- A committed empty value may stand anywhere in the live table. At the end of one of
+  its 4 MiB blocks, a read, a scan and the seal panicked.
+- A store whose log file a power cut left short of its first page's header takes
+  commits again. The first commit after the open panicked.
+- An open after a power cut that lost only commits no sync had covered is not
+  refused where a crash came as the store took an old log file into use again.
+- Deleted keys stay deleted, and replaced values replaced, where the note an open
+  leaves of an ordered load's place is damaged or cut short. They could come back
+  after a second crash. Such an open is now refused, or finds the place another way.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.
@@ -154,7 +183,9 @@ the open, and refuses a newer one by its version.
   partitions could fail with too many open files.
 - An open after a failed sync reads what the device holds, and not what the page
   cache kept of it.
-- A creation makes its directory's own name durable in the parent.
+- A creation makes its directory's own name durable in the parent, and the first
+  commit after a checkpoint is opened makes its log file's name durable. A power
+  cut could take that commit, synced and answered `Ok`.
 - A store whose log file was gone, or had one bit flipped in a commit that later
   ones followed, opened without those commits and with no error. The open now
   refuses a store with no log file, and damage to a commit that a later write
@@ -162,6 +193,8 @@ the open, and refuses a newer one by its version.
 - A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
   far as it had come. Where the writer leaves an ordered load meanwhile, it may
   miss some of the batch.
+- Browser: `ensure` calls that overlap keep what each asked for. A read of a range
+  just ensured could throw `SupdbCacheMiss`.
 - Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer

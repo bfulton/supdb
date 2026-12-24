@@ -2694,17 +2694,9 @@ impl Db {
         )
     }
 
-    /// What the log holds in the process and what its holding has come to
-    /// (`SyncPolicy::Explicit`): the bytes of committed batches held now,
-    /// the bytes dropped unwritten behind a manifest on the device, the
-    /// bytes written out by a spill, and the spills. Zeros under a policy
-    /// that writes every commit. The held bytes are as the last commit,
-    /// sync or rotation left them: a landing since has dropped nothing
-    /// until the writer next looks.
-    /// The store's pool of blocks its tables gave back:
-    /// the bytes it holds, and the blocks
-    /// its tables took from it and gave to it over its life. Zeros where
-    /// it keeps none.
+    /// The store's pool of blocks its tables gave back or its runs' helpers
+    /// made: the bytes it holds, and the blocks its tables took from it and
+    /// gave back to it over its life. Zeros where it keeps none.
     pub fn block_pool_counts(&self) -> (usize, usize, usize) {
         self.shared
             .block_pool
@@ -2739,6 +2731,13 @@ impl Db {
         self.shared.block_pool.as_ref().is_some_and(|p| p.is_on())
     }
 
+    /// What the log holds in the process and what its holding has come to
+    /// (`SyncPolicy::Explicit`): the bytes of committed batches held now,
+    /// the bytes dropped unwritten behind a manifest on the device, the
+    /// bytes written out by a spill, and the spills. Zeros under a policy
+    /// that writes every commit. The held bytes are as the last commit,
+    /// sync or rotation left them: a landing since has dropped nothing
+    /// until the writer next looks.
     pub fn wal_held(&self) -> WalHeld {
         WalHeld {
             held: (self.wal.batch_at - self.wal.held_from) as u64,
@@ -2887,12 +2886,20 @@ impl Db {
             // Its thread gave up its own (`Maint::run`) and has ended; the
             // jobs it never took, a closed run's writer among them, go
             // with the channel's last sender: dropped, they write nothing.
+            // And its handle, as the upkeep's below: a thread that has ended
+            // keeps its stack until somebody lets go of the handle, and a
+            // test that crashes thousands of stores runs its process out of
+            // mappings.
             // SAFETY: as above.
-            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+            MaintHome::Away(a) => unsafe {
+                drop(std::ptr::read(&a.tx));
+                drop(std::ptr::read(&a.handle));
+            },
         }
         // SAFETY: `me` is never dropped, and nothing of the store runs:
         // each field is read here once and closed once.
         unsafe {
+            drop(std::ptr::read(&me.upkeeper));
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
             drop(std::ptr::read(&me.loose_wal_files));
