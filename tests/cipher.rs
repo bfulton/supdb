@@ -5010,8 +5010,7 @@ fn form_file_damage(name: &str, stride: bool) {
     // The form files with where their bytes lie, read while the store is
     // open: a file each in a store of files, a range of the data file in
     // a store kept in one.
-    let (want, forms) = {
-        let mut db = Db::create(&dir, opts()).unwrap();
+    let built = |db: &mut Db| {
         if stride {
             // Numbered keys once each, in order, a value of one width:
             // every partition a run the stride form holds.
@@ -5041,6 +5040,10 @@ fn form_file_damage(name: &str, stride: bool) {
             stride,
             "premise: the body under test is the one built: {z:?}"
         );
+    };
+    let (want, forms) = {
+        let mut db = Db::create(&dir, opts()).unwrap();
+        built(&mut db);
         (digest_of(&db), places(&dir, |n| n.ends_with(".z")))
     };
     let pristine = snapshot(&dir);
@@ -5086,17 +5089,30 @@ fn form_file_damage(name: &str, stride: bool) {
         out_of_service > 0,
         "no flip took a form file out of service: whole {whole}"
     );
-    // The same in service: the file attached whole, then changed in place
-    // under a cache too small to keep its plaintext, so a chunk given back
-    // is decrypted again from the changed envelope and fails there. The
-    // read that meets it takes the file out of service (`ZFile::page_bytes`)
-    // and answers through the raw form.
     restore(&dir, &pristine);
     let small = || Options {
         encryption: Encryption::Cipher(cipher(16).cache_bytes(16 << 10)),
         ..opts()
     };
-    let db = Db::open(&dir, small()).unwrap();
+    form_damaged_in_service(&Db::open(&dir, small()).unwrap(), &dir, stride, want);
+    restore(&dir, &pristine);
+    assert_eq!(digest_of(&Db::open(&dir, opts()).unwrap()), want);
+    // And in the life that built it, where the cache's view of the file is
+    // the one its build read it back through, under the build's own name.
+    let dir = common::scratch_name(&format!("{name}-built"));
+    let mut db = Db::create(&dir, small()).unwrap();
+    built(&mut db);
+    form_damaged_in_service(&db, &dir, stride, want);
+}
+
+/// The form files of the open store `db` at `dir`, whose digest is `want`,
+/// changed in place while it reads them.
+fn form_damaged_in_service(db: &Db, dir: &Path, stride: bool, want: u64) {
+    // The file attached whole, then changed in place under a cache too
+    // small to keep its plaintext, so a chunk given back is decrypted again
+    // from the changed envelope and fails there. The read that meets it
+    // takes the file out of service (`ZFile::page_bytes`) and answers
+    // through the raw form.
     let keys: Vec<u32> = (0..700).collect();
     for &i in &keys {
         let mut got = Vec::new();
@@ -5110,10 +5126,10 @@ fn form_file_damage(name: &str, stride: bool) {
     );
     // Every form file changed, a byte a chunk: which of them the store
     // serves is the controller's, and a file it does not is read by nobody.
-    for (_, file, base, len) in &forms {
+    for (_, file, base, len) in &places(dir, |n| n.ends_with(".z")) {
         use std::os::unix::fs::FileExt;
         let (base, len) = (*base as usize, *len as usize);
-        let mut bad = bytes_of(file)[base..base + len].to_vec();
+        let mut bad = std::fs::read(dir.join(file)).unwrap()[base..base + len].to_vec();
         for at in (4096..bad.len()).step_by(4096) {
             bad[at] ^= 1;
         }
@@ -5148,7 +5164,7 @@ fn form_file_damage(name: &str, stride: bool) {
         },
     );
     assert_eq!(
-        read_digest(&db).unwrap(),
+        read_digest(db).unwrap(),
         want,
         "read as itself through the damage"
     );
@@ -5157,9 +5173,6 @@ fn form_file_damage(name: &str, stride: bool) {
         "a chunk that failed in service took its form file out: {:?}",
         db.zpage_counts()
     );
-    drop(db);
-    restore(&dir, &pristine);
-    assert_eq!(digest_of(&Db::open(&dir, opts()).unwrap()), want);
 }
 
 /// The caller's key rotated under a store with data in it

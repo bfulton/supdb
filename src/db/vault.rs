@@ -3259,6 +3259,7 @@ impl Vault {
             .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
         Ok(self
             .env_back(disk, (self.data)(key.bytes())?)?
+            .remade(disk.kind == Kind::Form)
             .named(disk.name()))
     }
 

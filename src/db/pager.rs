@@ -1777,6 +1777,15 @@ pub(crate) struct Back {
     /// What the envelope is called in a failure's message, where the
     /// store named it (`named`).
     named: Option<String>,
+    /// The envelope of a file the store can make again, a form file
+    /// (`remade`): a chunk of it that fails its tag is that file's failure
+    /// and not the store's, the read answered as a range the file cannot
+    /// lend, and the form's reader takes the file out of service and reads
+    /// the partition raw (`ZFile::page_bytes`). Every other file's failure
+    /// poisons the store. Said by whoever opens the envelope, from its kind:
+    /// the view over it is made where the file is first read, which is
+    /// under whatever name its writer gave it.
+    remade: bool,
     _room: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -1844,6 +1853,7 @@ impl Back {
             path: path.to_path_buf(),
             at,
             named: None,
+            remade: false,
             _room: room,
         })
         .and_then(|b| {
@@ -1869,6 +1879,13 @@ impl Back {
     #[cfg(feature = "cipher")]
     pub(crate) fn named(mut self, name: String) -> Back {
         self.named = Some(name);
+        self
+    }
+
+    /// Whether the store can make the file again (`Back::remade`).
+    #[cfg(feature = "cipher")]
+    pub(crate) fn remade(mut self, yes: bool) -> Back {
+        self.remade = yes;
         self
     }
 
@@ -1941,13 +1958,6 @@ pub(crate) struct Paged {
     around: Flag,
     /// What the file is called, for an error.
     label: String,
-    /// A file the store can make again, a form file (`zpg-<..>.zpg`, kept as
-    /// `x-<token>.z`, by either name): a chunk
-    /// of it that fails its tag is that file's failure and not the store's,
-    /// the read answered as a range the file cannot lend, and the form's
-    /// reader takes the file out of service and reads the partition raw
-    /// (`ZFile::page_bytes`). Every other file's failure poisons the store.
-    regenerable: bool,
     /// Chunks present, for the drop's count; kept by the fills and the
     /// frees.
     present: AtomicUsize,
@@ -2129,7 +2139,6 @@ impl Paged {
             back: OnceLock::new(),
             around: Flag(AtomicBool::new(false)),
             label: label.to_string(),
-            regenerable: label.ends_with(".zpg") || label.ends_with(".z"),
             present: AtomicUsize::new(if first == EMPTY { 0 } else { chunks }),
             given: AtomicU64::new(0),
             #[cfg(test)]
@@ -2470,7 +2479,7 @@ impl Paged {
                         }
                         Err(e) => {
                             drop(claim);
-                            if !self.regenerable {
+                            if !self.back.get().is_some_and(|b| b.remade) {
                                 self.pager.poison(&e.to_string());
                             }
                             return false;
