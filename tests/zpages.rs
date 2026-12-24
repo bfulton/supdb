@@ -5189,6 +5189,90 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
     }
 }
 
+/// A look that finds the cache's room too little for a fill, by a count of
+/// the pages it holds, is the last for ten steps, but where the room alone
+/// has since become enough: a merge's end gives its inputs' pages up over
+/// several steps, and a look in the middle of them put the fill off past
+/// the reads it was for. Room that is still too little begins nothing.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_fill_begins_at_the_step_that_finds_the_room_grown() {
+    let (dir, mut db, _, inject) = auto_store_loaded(
+        "fill-grown",
+        1 << 30,
+        0.0,
+        FAULT_1MS,
+        |o| {
+            o.partition_bytes = Some(8 << 20);
+            o.one_file = false;
+            o.merge_plan_idle = false;
+        },
+        |_| {},
+        // Values that do not compress: half the files are past the least
+        // room a fill is begun for.
+        |db| {
+            let mut rng = Rng(0x6209);
+            for i in 0..48_000 {
+                let v: Vec<u8> = (0..128).flat_map(|_| rng.next().to_le_bytes()).collect();
+                db.append(&spaced_key(i), &v);
+                if i % 1_000 == 999 {
+                    db.commit().unwrap();
+                }
+            }
+            db.flush().unwrap();
+            Model::new()
+        },
+    );
+    db.settle().unwrap();
+    let files: Vec<PathBuf> = common::store_paths(&dir)
+        .into_iter()
+        .filter(|p| p.to_string_lossy().ends_with(".sup"))
+        .collect();
+    let bytes: u64 = files.iter().map(common::store_len).sum();
+    let mib = |n: u64| n << 20;
+    assert!(
+        bytes > mib(44) && bytes < mib(64),
+        "premise: {bytes} bytes of files"
+    );
+    for p in &files {
+        common::written_back(p);
+        unmap_pages(p);
+        evict(p);
+    }
+    assert!(cached_of(&files) < 256, "premise: out of the cache");
+    assert!(db.count(&spaced_key(9)).unwrap() > 0);
+    let looked = |steps: u32, slack: u64| {
+        inject.set_slack(slack);
+        for _ in 0..steps {
+            inject.add_faults_between(1);
+            wait_steps(&db, 1);
+        }
+        let c = db.zpage_counts();
+        (c.fills, c.fill_looks)
+    };
+    // The limit is read with the model, once a second.
+    inject.set_slack(0);
+    wait_secs(&db, 2, 1);
+    // Room past the least, and with what is held under half the files.
+    let (fills, looks) = looked(1, mib(17));
+    assert_eq!(fills, 0, "too little");
+    assert!(looks > 0, "premise: a look");
+    // Room a little larger, and pages that came in since: enough by a count
+    // of them, which is not taken again before the ten steps are over.
+    let mut left = mib(12);
+    for p in &files {
+        let mut part = std::io::Read::take(std::fs::File::open(p).unwrap(), left);
+        left -= std::io::copy(&mut part, &mut std::io::sink()).unwrap();
+    }
+    let held = cached_of(&files) as u64 * 4096;
+    assert!(held >= mib(12) && held < mib(24), "premise: {held} bytes");
+    assert_eq!(looked(4, mib(18)).0, 0, "no count before its time");
+    // Room enough whatever is held.
+    assert_eq!(looked(1, 1 << 30).0, 1, "the room grown");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// While the writer commits with no read between, the segments are left the
 /// kernel's advice, a bounded count of them a step of the controller, and
 /// once a read has come they are put back at the same rate: a store of many

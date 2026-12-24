@@ -6670,8 +6670,10 @@ pub(super) struct ZEvents {
     /// trims gave back.
     pub rewarm_trims: AtomicU64,
     pub rewarm_trim_bytes: AtomicU64,
-    /// The looks at the page cache's unused room that read it, the fills
-    /// begun, and those ended for want of room (`Maint::fill_look`).
+    /// The looks at the page cache's unused room, the fills begun, and
+    /// those ended for want of room (`Maint::fill_look`). No look is one
+    /// that read the room and went no further, the count of the files'
+    /// pages put off.
     pub fill_looks: AtomicU64,
     pub fills: AtomicU64,
     pub fill_ends: AtomicU64,

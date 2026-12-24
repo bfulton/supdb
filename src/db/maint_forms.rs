@@ -39,8 +39,8 @@ impl AskRoom {
     }
 }
 
-/// The steps a fill's look is put off by, a second of the controller's
-/// (`Maint::fill_look`).
+/// The steps the count of the files' pages is put off by after one that
+/// began no fill, a second of the controller's (`Maint::fill_look`).
 const FILL_WAIT: u32 = 10;
 
 /// The segments a step of the controller gives an advice for a stretch of
@@ -458,12 +458,13 @@ impl Maint {
     #[cold]
     #[inline(never)]
     fn fill_look_due(&mut self) {
-        // Looks put off, after one that counted the files' pages and found
-        // nothing to begin.
-        if self.fill_wait > 0 {
-            self.fill_wait -= 1;
-            return;
-        }
+        // The count of the files' pages put off, after a look that counted
+        // them and found nothing to begin: until the steps are over, or the
+        // room alone has become enough beside what was held then. A merge
+        // gives its inputs' pages up over several steps after its end, and
+        // a look may fall in the middle of them.
+        let waits = self.fill_wait > 0;
+        self.fill_wait -= u32::from(waits);
         let inject = self.opts.inject().filter(|i| i.budget().is_some()).cloned();
         let faults = match &inject {
             Some(i) => i.faults(),
@@ -490,7 +491,9 @@ impl Maint {
             }
         };
         let Some(room) = room else { return };
-        zfile::ZEvents::add(&self.shared.z.fill_looks, 1);
+        if !waits {
+            zfile::ZEvents::add(&self.shared.z.fill_looks, 1);
+        }
         let _op = self.op();
         if filling {
             if zselect::fill_ends(room) {
@@ -514,13 +517,19 @@ impl Maint {
         // where the cache holding all it could would not be enough, and
         // over a sample of bounded length (`zselect::fill_ranges`): the
         // kernel's count is a walk of the pages it is asked for.
-        if zselect::fill_may_begin(total, most, room) {
+        if zselect::fill_may_begin(total, most, room)
+            && (!waits || zselect::fill_begins(total, self.fill_refused, room))
+        {
+            if waits {
+                zfile::ZEvents::add(&self.shared.z.fill_looks, 1);
+            }
             let held = self.fill_held(total, raw_gate);
             if zselect::fill_begins(total, held, room) {
                 self.advise_fill(true);
                 zfile::ZEvents::add(&self.shared.z.fills, 1);
             } else {
                 self.fill_wait = FILL_WAIT;
+                self.fill_refused = held;
             }
         }
     }
