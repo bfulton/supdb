@@ -498,6 +498,14 @@ pub struct PagerCounts {
     /// with the cache over its budget or whose pages the kernel kept.
     pub passes: u64,
     pub stalls: u64,
+    /// Units whose pages the kernel would not take back when asked to
+    /// (`madvise` with `MADV_REMOVE`), each time it was asked: they stay
+    /// present and held, and the evictor asks again. The open refuses a
+    /// store whose kernel takes none back, so this is one that stopped
+    /// since; while it grows with the cache past its budget, what is read
+    /// is right and the reads wait, twenty milliseconds at a time
+    /// (`breaths`).
+    pub kept: u64,
     /// What the evictor's passes waited for the readers before them, in
     /// microseconds: all of it, and the longest one wait. A read holds
     /// what it was lent until it ends or rests, so a long wait is one
@@ -1192,6 +1200,7 @@ impl Pager {
             waits: r(&c.waits),
             passes: r(&c.passes),
             stalls: r(&c.stalls),
+            kept: r(&c.kept),
             waited_us: r(&c.waited_us),
             longest_wait_us: r(&c.longest_wait_us),
             breaths: r(&c.breaths),
@@ -2556,7 +2565,9 @@ impl Paged {
     /// since it was marked. The bytes given back: none too where the kernel
     /// keeps the pages, whose chunks then stay as the mark left them,
     /// present and counted, for a read or a later pass. A refusal is of the
-    /// whole unit, which lies in one mapping: nothing of it went.
+    /// whole unit, which lies in one mapping: nothing of it went. One a drop
+    /// asked for is asked for again, at the evictor's next look, and a read
+    /// before then keeps it as it would have.
     #[cfg(feature = "cipher")]
     fn free(&self, u: usize) -> u64 {
         if self.unit[u]
@@ -2589,6 +2600,11 @@ impl Paged {
             if went.is_err() {
                 Counts::bump(&self.pager.counts.kept);
                 self.unit[u].store(LIVE, Ordering::SeqCst);
+                if self.dropping[u].load(Ordering::Relaxed)
+                    && !self.drop_asked[u].swap(true, Ordering::AcqRel)
+                {
+                    self.pager.dropped.fetch_add(1, Ordering::AcqRel);
+                }
                 return 0;
             }
             if guard_on() {
@@ -4833,6 +4849,7 @@ mod tests {
             assert!(!has_flag(p.base, "lo"), "locked by the cache");
             let c = pager.counts();
             assert_eq!((c.evicted_units, c.stalls), (0, 1), "{c:?}");
+            assert_eq!(c.kept, 2, "each unit counted: {c:?}");
             whole();
             assert_eq!(pager.counts().fills, c.fills, "nothing decrypted again");
             // Where the kernel takes them: marked unread, then given back.
@@ -4842,6 +4859,46 @@ mod tests {
             assert_eq!(resident(&p), 0);
             whole();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A drop the kernel refuses is asked again at the evictor's next look,
+    /// with the cache inside its budget and nobody dropping again, until the
+    /// pages go; a unit read meanwhile stays, as after any drop.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_drop_the_kernel_refuses_is_asked_again() {
+        let dir = scratch("dropkept");
+        let unit = unit_chunks() * CHUNK;
+        let bytes = plain(2 * unit, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        {
+            let _h = pager.hold();
+            assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+        }
+        p.forget(0, bytes.len());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                KEPT.set(Some(libc::EOPNOTSUPP));
+                for n in 1..=2 {
+                    assert!(!pager.pass(), "the evictor waits before it asks again");
+                    assert_eq!(pager.counts().kept, 2 * n, "both units asked for");
+                }
+            });
+        });
+        assert_eq!(pager.held(), bytes.len() as u64, "the premise");
+        {
+            let _h = pager.hold();
+            assert!(read(&p, unit as u64, 10).is_some());
+        }
+        assert!(pager.pass());
+        let c = pager.counts();
+        assert_eq!((c.evicted_units, c.dropped_units), (1, 1), "{c:?}");
+        assert_eq!(pager.held(), unit as u64, "the unit read stays");
+        assert!(!pager.pass(), "and nothing is asked for any more");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
