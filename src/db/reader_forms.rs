@@ -27,6 +27,30 @@ thread_local! {
     pub(super) static DIRTY_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// A test's: the blocks this thread has made tables for.
     pub(super) static BLOCKS_TABLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The next install of a part of the builder ahead's that fails here, at
+    /// making the partition's table or at its bounds, as a read of the
+    /// segment that failed would.
+    pub(super) static INSTALL_FAILS: std::cell::Cell<Option<InstallStep>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The steps of an install that read the partition's segment
+/// (`Reader::table_ahead`).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum InstallStep {
+    Table,
+    Bounds,
+}
+
+/// A test's failure of `step`, if the next is to fail (`INSTALL_FAILS`).
+#[cfg(test)]
+fn install_fails_at(step: InstallStep) -> Result<()> {
+    if INSTALL_FAILS.get() != Some(step) {
+        return Ok(());
+    }
+    INSTALL_FAILS.set(None);
+    Err(std::io::Error::other("a test's install"))
 }
 
 /// Where a table stood or stands, `at`, by what names it, `of`, in whose
@@ -1109,13 +1133,16 @@ impl Reader {
         self.fs().keep_frozen(Vec::new());
     }
 
-    pub(super) fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
+    /// What the builder ahead has posted, put into the tables, with the keys
+    /// written since spliced in. A part that cannot be put there is counted
+    /// (`form_not_made`) and its blocks are left to the walks.
+    pub(super) fn install_ahead(&self, unsealed: &Snapshot) {
         let mut ahead = self.fs().ahead.borrow_mut();
         let Some(a) = ahead.as_mut() else {
-            return Ok(());
+            return;
         };
         if a.done.get() || !a.posted.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            return Ok(());
+            return;
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
@@ -1151,15 +1178,16 @@ impl Reader {
             let seg = &self.segs()[pi];
             let tables = self.fs().tables.borrow();
             let mut held = tables[pi].borrow_mut();
-            if held.is_none() {
-                *held = Some(self.make_table(seg, l0, unsealed)?);
-                self.fs().cache_used.set(true);
-            }
-            let table = held.as_mut().expect("just made");
-            if table.snap_gen != self.fs().snap_gen.get() {
-                table.resnap(seg, unsealed, self.fs().snap_gen.get());
-            }
-            table.snap_at(self, seg, unsealed)?;
+            let table = match self.table_ahead(&mut held, seg, l0, unsealed) {
+                Ok(t) => t,
+                // The part goes and the install goes on: whoever installs
+                // answers for what it reads, and what else the builder made
+                // is told of once.
+                Err(e) => {
+                    self.form_not_made(&e);
+                    continue;
+                }
+            };
             for AheadForm {
                 block: b,
                 bytes,
@@ -1242,7 +1270,31 @@ impl Reader {
                 join_builder(h);
             }
         }
-        Ok(())
+    }
+
+    /// The table the builder's forms of `seg` go into, made where there is
+    /// none, with its bounds over `unsealed`.
+    fn table_ahead<'t>(
+        &self,
+        held: &'t mut Option<BlockTable>,
+        seg: &Seg,
+        l0: &[std::sync::Arc<Seg>],
+        unsealed: &Snapshot,
+    ) -> Result<&'t mut BlockTable> {
+        if held.is_none() {
+            #[cfg(test)]
+            install_fails_at(InstallStep::Table)?;
+            *held = Some(self.make_table(seg, l0, unsealed)?);
+            self.fs().cache_used.set(true);
+        }
+        let table = held.as_mut().expect("just made");
+        if table.snap_gen != self.fs().snap_gen.get() {
+            table.resnap(seg, unsealed, self.fs().snap_gen.get());
+        }
+        #[cfg(test)]
+        install_fails_at(InstallStep::Bounds)?;
+        table.snap_at(self, seg, unsealed)?;
+        Ok(table)
     }
 
     /// An empty canonical forms table over `segs`: a slot per
@@ -3242,7 +3294,7 @@ impl Reader {
                 return Err(self.snapshot_refused());
             };
             let unsealed: &Snapshot = unsealed;
-            self.install_ahead(unsealed)?;
+            self.install_ahead(unsealed);
             // The first batch after a scan filed in the commit leaves the
             // blocks it filed into with no form to the first walk that
             // meets them, which builds a block over its filed keys as it
