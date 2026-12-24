@@ -746,9 +746,12 @@ impl Db {
         // One directory barrier per seal, off the per-commit path, and a
         // failed one kept for every commit after to answer, as a size
         // rotation's is (`rotate_wal`); the seal itself goes on, since it
-        // needs nothing of the new file.
+        // needs nothing of the new file. A table an open's replay filled
+        // before its last (`seal_replayed`) ends below where the log does,
+        // and the file closed here would hold what the tables after it do:
+        // it rotates none.
         #[cfg(feature = "testing")]
-        if self.opts.seal_rotates_wal() {
+        if self.opts.seal_rotates_wal() && end_seq == self.wal.seq {
             if let Err(e) = self.rotate_wal() {
                 self.pending_err.get_or_insert(e);
             }
