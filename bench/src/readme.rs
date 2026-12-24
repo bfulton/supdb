@@ -1244,6 +1244,12 @@ fn factors(rows: &[Row]) -> Result<String, String> {
              ([how much](bench/EVIDENCE.md#rocksdbs-settings-paired)).",
         );
     }
+    if rows.iter().any(new_logs_under_a_limit) {
+        s.push_str(
+            " Under a limit it loads faster than here as the suite now opens it \
+             ([how much](bench/EVIDENCE.md#recycled-logs-under-a-memory-limit)).",
+        );
+    }
     Ok(s)
 }
 
@@ -2708,6 +2714,22 @@ fn flushes_in_memory(r: &Row) -> bool {
         && r.measurements.iter().any(|m| m.arm == stands)
 }
 
+/// Whether a row under a limit is of a RocksDB that keeps no retired log to
+/// write over: one that stands for it, of either compression, was opened
+/// without, or the row does not say how it was.
+fn new_logs_under_a_limit(r: &Row) -> bool {
+    let keeps = |arm: &str| {
+        let mut of = r.opened.iter().filter(|(a, _)| a == arm);
+        of.any(|(_, how)| how.split("; ").any(|s| s == "recycle_log_file_num=1"))
+    };
+    r.machine.mem_limit_bytes.is_some()
+        && (r
+            .measurements
+            .iter()
+            .filter(|m| m.guarantee == Guarantee::Durable))
+        .any(|m| engine_in(r, &m.arm) == Some("RocksDB") && !keeps(&m.arm))
+}
+
 /// The comparators the suite runs and none of the rows holds, which a reader
 /// would otherwise take to be counted; none where there are none. The tuned
 /// RocksDB is one of them where the rows' was opened as another is, with
@@ -2793,6 +2815,14 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
             "RocksDB in the rows in memory here writes its memory tables to files at the end of a \
              load. One that keeps them, as nothing asks it to flush, loads and reads small stores faster, \
              and is what the suite now counts there ([each](EVIDENCE.md#rocksdbs-settings-paired))."
+                .into(),
+        );
+    }
+    if rows.iter().any(new_logs_under_a_limit) {
+        said.push(
+            "RocksDB in the rows under a memory limit here writes each log to a new file. Over a \
+             retired one, which the suite now has it keep there too, it loads faster, most in \
+             order ([how much](EVIDENCE.md#recycled-logs-under-a-memory-limit))."
                 .into(),
         );
     }
@@ -5790,6 +5820,36 @@ mod tests {
         new.utc = HELD_BYTES_FROM.into();
         assert_eq!(by_what_it_allocated(std::slice::from_ref(&new)), 0);
         assert_eq!(allocated(&[new]), "");
+    }
+
+    /// A row under a limit says so of a RocksDB that stands and was opened
+    /// with no retired log to write over, or does not say; one in memory, one
+    /// that kept one, and an arm that prices a setting do not.
+    #[test]
+    fn rocksdbs_new_logs_under_a_limit_are_told() {
+        let of = |limit, opened: &[(&str, &str)]| {
+            let all = [
+                "rocksdb-tuned",
+                "rocksdb-tuned-lz4",
+                "rocksdb-tuned-smallbuffers",
+            ];
+            let mut r = row(&all.map(|a| (a, Durable, "load", "ops_per_s", 10_000, 1.0)));
+            r.machine.mem_limit_bytes = limit;
+            let own = |(a, how): &(&str, &str)| (a.to_string(), how.to_string());
+            r.opened = opened.iter().map(own).collect();
+            new_logs_under_a_limit(&r)
+        };
+        let limit = Some(1 << 30);
+        let one = "a=2; recycle_log_file_num=1; b=3";
+        let (tuned, lz4) = ("rocksdb-tuned", "rocksdb-tuned-lz4");
+        assert!(of(limit, &[]));
+        assert!(!of(None, &[]));
+        assert!(!of(limit, &[(tuned, one), (lz4, one)]));
+        assert!(of(limit, &[(tuned, one)]));
+        assert!(of(
+            limit,
+            &[(tuned, one), (lz4, "a=2; recycle_log_file_num=16")]
+        ));
     }
 
     /// A row from before every store was read through says so of FASTER's

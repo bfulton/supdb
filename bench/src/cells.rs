@@ -484,8 +484,8 @@ pub fn percent(n: usize, of: usize) -> usize {
 /// where a commit is synced and where it is not, each with the arm of the same
 /// settings run beside it, which is in no count. In memory the arm that keeps
 /// its memtable after a load stands, and under a limit, and in a row of a
-/// build without that arm (`Row::rocksdb_keeps`), the one that flushes it.
-/// The one place that says it.
+/// build without that arm (`Row::rocksdb_keeps`), the other, which flushes it
+/// in the builds since `7e479bd4b`. The one place that says it.
 pub fn rocksdb_in(row: &Row) -> [(&'static str, &'static str); 2] {
     let of = [
         ("rocksdb-tuned-memtable", "rocksdb-tuned"),

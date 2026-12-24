@@ -113,7 +113,7 @@ FASTER, which syncs no commit, is not drawn. Supdb's rate over the competitor's,
 | Updates beside a reader | 41x (35 to 48) | 2.1x (2.0 to 2.2) | 2.2x (2.1 to 2.2) | 0.62x (0.57 to 0.67) |
 | Open after a crash | not run | not run | not run | not run |
 
-Each is the geometric mean over sizes, limits and threads, with the range after it, an open's rate being one over its time. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. In memory RocksDB's loads end with a flush the suite no longer asks it for, and it loads and reads small stores faster without ([how much](bench/EVIDENCE.md#rocksdbs-settings-paired)).
+Each is the geometric mean over sizes, limits and threads, with the range after it, an open's rate being one over its time. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. In memory RocksDB's loads end with a flush the suite no longer asks it for, and it loads and reads small stores faster without ([how much](bench/EVIDENCE.md#rocksdbs-settings-paired)). Under a limit it loads faster than here as the suite now opens it ([how much](bench/EVIDENCE.md#recycled-logs-under-a-memory-limit)).
 
 <!-- /printed -->
 
