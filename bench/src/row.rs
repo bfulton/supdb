@@ -30,7 +30,7 @@ pub enum Guarantee {
 }
 
 /// The machine, as read. Nothing here is classified.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineInfo {
     pub arch: String,
     pub cpu_model: String,
@@ -288,6 +288,17 @@ pub struct Resumption {
     /// the row is no row of the series.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passes_kept: bool,
+    /// The machine as this sitting read it: the row's own is the last's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineInfo>,
+}
+
+/// The ladder and the reps a run was asked for (`run::Plan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    pub bottom: u64,
+    pub top: u64,
+    pub reps: usize,
 }
 
 /// The directory under the runs directory a row with a kill goes to,
@@ -373,6 +384,10 @@ pub struct Row {
     /// the file for the rows before it and for a row with no such arm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened: Vec<(String, String)>,
+    /// What the run was asked for: absent from the file for the rows before
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
     /// What a commit holds, by workload (`Commits`): absent from the file
     /// where it is what every row before the field was run with.
     #[serde(default, skip_serializing_if = "Commits::is_default")]
@@ -477,6 +492,25 @@ impl Row {
             }
         }
         Ok(row)
+    }
+
+    /// Where the row falls short of what its run was asked for, a line a rung:
+    /// a rung nothing was measured at, or fewer reps than asked.
+    pub fn falls_short(&self) -> Vec<String> {
+        let Some(asked) = self.asked else {
+            return Vec::new();
+        };
+        let reps = |size: u64| {
+            let at = self.measurements.iter().filter(|m| m.size == Some(size));
+            let of_arms = at.filter(|m| m.arm != crate::run::FLOOR_ARM);
+            of_arms.map(|m| m.samples.len()).max().unwrap_or(0)
+        };
+        crate::ladder_from(asked.bottom, asked.top)
+            .into_iter()
+            .map(|size| (size, reps(size)))
+            .filter(|(_, got)| *got < asked.reps)
+            .map(|(size, got)| format!("{size} keys: {got} of the {} reps asked for", asked.reps))
+            .collect()
     }
 
     /// Which rows are comparable. Derived here, at read time, from the
@@ -625,9 +659,8 @@ mod tests {
         assert_eq!(slug("Apple M2"), "apple-m2");
     }
 
-    #[test]
-    fn a_row_round_trips() {
-        let row = Row {
+    fn bare() -> Row {
+        Row {
             utc: "20260906T000000Z".into(),
             sha: "0123456789abcdef".into(),
             rustc: "rustc 1.90".into(),
@@ -669,6 +702,7 @@ mod tests {
             build: "rustflags: -Ctarget-cpu=x86-64-v3".into(),
             left_out: Vec::new(),
             opened: Vec::new(),
+            asked: None,
             commits: Default::default(),
             fresh_process: None,
             measurements: vec![Measurement {
@@ -680,7 +714,12 @@ mod tests {
                 unit: "reads/s".into(),
                 samples: vec![1.0, 2.0, 3.0],
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn a_row_round_trips() {
+        let row = bare();
         let dir = std::env::temp_dir().join(format!("supdb-bench-row-{}", std::process::id()));
         let path = row.write(&dir).unwrap();
         assert!(path.ends_with("quick/20260906T000000Z-0123456.json"));
@@ -1009,6 +1048,41 @@ mod tests {
             seen,
             snapshot.len(),
             "a snapshotted row is missing from runs/"
+        );
+    }
+
+    /// A row says where it holds less than its run was asked for: a rung with
+    /// nothing, one of floors alone, and one short of its reps.
+    #[test]
+    fn a_row_short_of_what_was_asked_says_where() {
+        let mut row = bare();
+        assert_eq!(row.falls_short(), Vec::<String>::new(), "asked nothing");
+        row.asked = Some(Asked {
+            bottom: 30_000,
+            top: 300_000,
+            reps: 2,
+        });
+        let of = |arm: &str, size, n| Measurement {
+            workload: "read".into(),
+            arm: arm.into(),
+            guarantee: Guarantee::Durable,
+            size: Some(size),
+            quantity: "reads_per_s".into(),
+            unit: "ops/s".into(),
+            samples: vec![1.0; n],
+        };
+        row.measurements = vec![
+            of("supdb", 10_000, 1),
+            of("supdb", 30_000, 2),
+            of("supdb", 100_000, 1),
+            of("floor", 300_000, 2),
+        ];
+        let want = ["100000 keys: 1 of the 2", "300000 keys: 0 of the 2"];
+        let got = row.falls_short();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got.iter().zip(want).all(|(g, w)| g.starts_with(w)),
+            "{got:?}"
         );
     }
 }

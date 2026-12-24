@@ -365,7 +365,7 @@ fn remove_tree(group: &Path) -> io::Result<()> {
 
 /// Whether there is a process `pid`: any answer but that there is none, one
 /// that it is another user's included.
-fn alive(pid: NonZeroU32) -> bool {
+pub(crate) fn alive(pid: NonZeroU32) -> bool {
     let Ok(pid) = i32::try_from(pid.get()) else {
         return false;
     };

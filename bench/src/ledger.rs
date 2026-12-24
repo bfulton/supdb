@@ -98,6 +98,20 @@ pub fn refusal(
             "the ledger's class is {was} and this machine's is {now}; a row is one class"
         ));
     }
+    // One class holds hosts of several devices, and a rate waits for one.
+    for (what, was, now) in [
+        ("device", &head.machine.device, &machine.device),
+        ("filesystem", &head.machine.filesystem, &machine.filesystem),
+    ] {
+        // A ledger from before the field says none.
+        if was.is_some() && was != now {
+            let of = |x: &Option<String>| x.clone().unwrap_or_else(|| "none that is read".into());
+            let (was, now) = (of(was), of(now));
+            return Some(format!(
+                "the ledger's stores were on {what} {was} and these are on {now}; a row is one {what}"
+            ));
+        }
+    }
     None
 }
 
@@ -536,6 +550,20 @@ mod tests {
         let mut cpus = machine();
         cpus.cpus = 8;
         assert!(refusal(&h, "abc1234def", "rustc 1.0", "rustflags: a", &cpus).is_some());
+        // Another device or filesystem of the same class; a ledger that names
+        // none is held to none.
+        let held =
+            |h: &Head, m: &MachineInfo| refusal(h, "abc1234def", "rustc 1.0", "rustflags: a", m);
+        let mut on = machine();
+        (on.device, on.filesystem) = (Some("sda".into()), Some("ext4 rw".into()));
+        assert_eq!(held(&h, &on), None);
+        let mut h = head();
+        h.machine = on.clone();
+        assert_eq!(held(&h, &on), None);
+        on.device = Some("nvme0n1".into());
+        assert!(held(&h, &on).unwrap().contains("on device sda"));
+        (on.device, on.filesystem) = (Some("sda".into()), None);
+        assert!(held(&h, &on).unwrap().contains("on filesystem ext4 rw"));
     }
 
     /// A rep is whole by its own file and by nothing else, a cut rep names
@@ -744,6 +772,7 @@ mod tests {
             size: 3_000_000,
             rep: 2,
             passes_kept: true,
+            machine: None,
         });
         l.write_head(&h).unwrap();
         let (_, back) = Ledger::open(l.dir()).unwrap();

@@ -171,3 +171,47 @@ fn a_stopped_build_of_a_release_puts_the_lock_file_back() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// A pairing by hand is of the tree's own binary, or of one the caller names,
+/// and its head file has the binary's stamp first.
+#[test]
+fn a_pairing_by_hand_is_of_the_trees_binary_or_a_named_one() {
+    let dir = scratch("byhand");
+    let head = Command::new("git").args(["rev-parse", "HEAD"]).output();
+    let head = said(&head.unwrap()).1.trim().to_string();
+    let run = |sha: &str, named: bool| {
+        let at = dir.join("target/release/bench");
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        stub(
+            &at,
+            &format!(
+                "case $1 in stamp) echo '{sha} rustc; flags';; *) echo '1 quantities: x';; esac"
+            ),
+        );
+        let mut c = Command::new("sh");
+        c.arg(script("pair.sh")).args(["a", "b", "1"]);
+        c.env("OUT", dir.join("out"));
+        c.env("CARGO_TARGET_DIR", dir.join("target"));
+        c.env_remove("BIN");
+        if named {
+            c.env("BIN", &at);
+        }
+        let out = said(&c.output().unwrap());
+        let _ = std::fs::remove_file(&at);
+        out
+    };
+    let first = || {
+        let text = std::fs::read_to_string(dir.join("out/a-vs-b-1-head.txt")).unwrap();
+        text.lines().next().unwrap().to_string()
+    };
+    let (code, _, err) = run("0000000", false);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("is of 0000000"), "{err}");
+    assert!(!dir.join("out").exists());
+    for (sha, named) in [(head.as_str(), false), ("0000000", true)] {
+        let (code, _, err) = run(sha, named);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(first(), format!("{sha} rustc; flags"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

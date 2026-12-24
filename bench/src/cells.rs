@@ -1071,6 +1071,7 @@ mod tests {
             build: String::new(),
             left_out: Vec::new(),
             opened: Vec::new(),
+            asked: None,
             commits: Default::default(),
             fresh_process: None,
             measurements: measurements

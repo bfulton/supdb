@@ -1314,6 +1314,7 @@ mod tests {
             build: String::new(),
             left_out: Vec::new(),
             opened: Vec::new(),
+            asked: None,
             commits: Default::default(),
             fresh_process: None,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
@@ -1564,6 +1565,7 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![
@@ -1671,6 +1673,7 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],

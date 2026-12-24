@@ -858,3 +858,44 @@ fn a_refused_cold_cell_is_replayed_into_the_row_a_resume_writes() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A run in one process that is taken up past its warmup makes a round first
+/// that nothing records, since the process it goes on in is a new one.
+#[test]
+fn a_run_taken_up_in_one_process_warms_it_first() {
+    let _alone = alone();
+    let base = scratch("warm");
+    let (out, tmp) = (base.join("out"), base.join("tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let begin = |stop: &str| {
+        bench()
+            .args("run --scale quick --top 10000 --reps 2 --arms supdb --one-process".split(' '))
+            .args(["--passes", "load,read", "--out"])
+            .arg(&out)
+            .env("TMPDIR", &tmp)
+            .env("SUPDB_BENCH_STOP_AFTER", stop)
+            .output()
+            .unwrap()
+    };
+    let said = "a round unrecorded before rep 2 (warmup)";
+    let cut = begin("10000-1");
+    assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
+    assert!(!text(&cut).1.contains("a round unrecorded"));
+    let taken = resume(&ledger_in(&out.join("passes")), &tmp, &[]);
+    let (_, err) = text(&taken);
+    assert!(taken.status.success() && err.contains(said), "{err}");
+    let row = row_in(&out.join("passes/quick"));
+    let read = ("read", "supdb", "reads_per_s_1t");
+    let read = (read.0.to_string(), read.1.to_string(), read.2.to_string());
+    assert_eq!(counts(&row)[&read], 2, "the round is in no cell");
+    assert_eq!(row["asked"]["reps"], 2);
+    assert_eq!(row["resumptions"][0]["machine"], row["machine"]);
+    // One cut in its warmup takes it again and needs no other.
+    let cut = begin("10000-0-supdb");
+    assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
+    let taken = resume(&ledger_in(&out.join("passes")), &tmp, &[]);
+    let (_, err) = text(&taken);
+    assert!(taken.status.success(), "{err}");
+    assert!(!err.contains("a round unrecorded"), "{err}");
+    let _ = std::fs::remove_dir_all(&base);
+}
