@@ -1401,7 +1401,8 @@ fn a_flushed_stores_partitions_are_held_to_its_live_bytes() {
             Options {
                 seal_bytes: 64 << 10,
                 partition_bytes: Some(64 << 10),
-                ..common::options()
+                // Partitions are measured by their files (`partition_files`).
+                ..common::files(common::options())
             },
         )
         .unwrap();

@@ -1383,8 +1383,9 @@ fn every_step_under_always_reopens_to_what_returned() {
         now[0] > at[0] && now[1] > at[1],
         "premise: an index rebuilt after a dropped cut and after a torn one: {at:?} to {now:?}"
     );
+    // Looked at in the directory, so of a store of files alone.
     assert!(
-        ORD_WHOLE.with(|c| c.get()) > 0,
+        common::one_file_switch() || ORD_WHOLE.with(|c| c.get()) > 0,
         "premise: an index under its name after a cut"
     );
 }
@@ -1451,9 +1452,10 @@ fn every_step_in_one_file_under_a_cipher_reopens_to_what_returned() {
 /// The forms the matrices run in, each with a control of its own: under a
 /// cipher too, where the library has one.
 fn forms() -> Vec<(&'static str, Options)> {
-    [("files", base()), ("one", one(base()))]
+    let files = || common::files(base());
+    [("files", files()), ("one", one(base()))]
         .into_iter()
-        .chain(ciphered([("cipher", base()), ("one-cipher", one(base()))]))
+        .chain(ciphered([("cipher", files()), ("one-cipher", one(base()))]))
         .collect()
 }
 
