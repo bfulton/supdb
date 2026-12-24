@@ -158,9 +158,9 @@ Two byte quantities are read when the guarantee is met.
   is charged for them. Where the store has no such device the quantity is
   omitted, never taken from another counter: the process's own
   `write_bytes` counts pages dirtied, which is not what the device wrote.
-- **Bytes on disk per byte stored** is a state: every file under the store's
-  directory, in allocated blocks. RocksDB's includes what it allocated ahead
-  ([`ARMS.md`](ARMS.md)).
+- **Bytes on disk per byte stored** is a state: every file under the
+  store's directory, each at the lesser of its blocks and its length (*The
+  bytes on disk*, under *Memory*).
 
 The row splits the device's bytes in two: what the process handed the kernel
 (`handed_bytes_per_byte`) and the rest, the filesystem's journal and metadata
@@ -318,9 +318,10 @@ blocks the filesystem gave it and its length (`engines::held_bytes`), so
 that neither what an engine allocates ahead of its writes nor a map it has
 not filled counts, for any engine: it is what a file holds once the store is
 closed. Bytes an engine has written ahead, as zeros, count. RocksDB's figure
-leaves out its retired logs. A row banked by a build that counted the blocks
-alone has in RocksDB's figure what RocksDB allocated ahead, and is no series
-with a later one in this quantity.
+leaves out its retired logs, and of one it is writing over what stands past
+its last record. A row banked by a build that counted the blocks alone has
+in RocksDB's figure what RocksDB allocated ahead, and is no series with a
+later one in this quantity.
 
 In memory the group's limit is the machine's memory. The run makes it for its
 memory passes and removes it at its end. A run has no cell of the page cache
@@ -691,13 +692,15 @@ records the flags, and a build the file did not reach refuses to run.
 hand (`comparators.yml`), where a change moves a comparator's version, its
 options or its build flags: db_bench, whose keys are the index in binary, built
 from the source the suite links and run with the options the tuned arm's own
-code prints (`bench db-bench-flags`) and told to flush after its load as the
-arm's `sync` does, and a C program against the same LMDB, over the quick ladder.
-The suite's cell must be at least 0.7 times the tool's on the load, the point
-reads and the scans at every rung, or the job fails. The two are run once, one
-after the other, so a quantity is believed under the margin where it is under in
-run after run. The check does not pass reliably yet, and FASTER has none
-([ROADMAP.md](../ROADMAP.md#evidence)).
+code prints (`bench db-bench-flags`) and told to flush after its load as
+`rocksdb-tuned`'s `sync` does, and a C program against the same LMDB, over the
+quick ladder. The suite's cell must be at least 0.7 times the tool's on the
+load, the point reads and the scans at every rung, or the job fails. The two are
+run once, one after the other, so a quantity is believed under the margin where
+it is under in run after run. The arm held is the one that flushes, so that both
+are read from their files; the one that keeps its memtable is opened with the
+same options and differs in its `sync`. The check does not pass reliably yet,
+and FASTER has none ([ROADMAP.md](../ROADMAP.md#evidence)).
 
 **All arms run together, a rep at a time,** so a machine that drifts
 drifts across all of them: five or seven reps in one process in memory, and
