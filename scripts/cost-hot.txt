@@ -813,6 +813,10 @@ scan_at_probe::scans
 +land_many: supdb::db::Readers::walk_pins_at 1.67
 +load_durable: supdb::db::RetireList::sweep_taking 0.0115
 +load_buffered: supdb::db::RetireList::sweep_taking 0.0835
+# A seal under a stated memory asks, before it freezes, whether the memory holds
+# the next table beside one that landed and is not yet freed.
++land: supdb::db::Db::landed_let_go 0.0075
++land_many: supdb::db::Db::landed_let_go 0.015
 # The split of a file's name is called where it was inlined into the reading of
 # a field, read in `land`, whose calls and source are as they were; over many
 # partitions it was not read apart.
