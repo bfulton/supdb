@@ -8,8 +8,15 @@ use std::time::{Duration, Instant};
 use supdb_bench::engines::{self, Batch};
 use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Rng};
 
+/// A counter by its name: zero of an engine that counts nothing, and a panic
+/// for a name not among an engine's counters, which a count renamed would
+/// otherwise read as none.
 fn get(c: &[(&'static str, f64)], n: &str) -> f64 {
-    c.iter().find(|(m, _)| *m == n).map_or(0.0, |x| x.1)
+    match c.iter().find(|(m, _)| *m == n) {
+        Some((_, v)) => *v,
+        None if !c.iter().any(|(m, _)| *m == "segments") => 0.0,
+        None => panic!("read_only: the engine has no counter named {n}"),
+    }
 }
 
 fn shape(c: &[(&'static str, f64)]) -> String {
@@ -39,7 +46,7 @@ fn form(c: &[(&'static str, f64)]) -> String {
     format!(
         "parts {:.0} files {:.0} stride_files {:.0} reads {:.0} stride_reads {:.0} checks {:.0} cursor {:.0} raw {:.0} builds {:.0} stride_builds {:.0} declined [{}]",
         get(c, "zpage_partitions_at_end"),
-        get(c, "zpage_form files_at_end"),
+        get(c, "zpage_form_files_at_end"),
         get(c, "zpage_stride_files_at_end"),
         get(c, "zpage_reads"),
         get(c, "zpage_stride_reads"),

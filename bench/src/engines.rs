@@ -876,11 +876,11 @@ pub struct Supdb {
     /// comparators in this suite once moved +20% to +43% between
     /// consecutive runs.
     advice: Option<supdb::ReadAdvice>,
-    /// The block cache's budget in bytes, 0 for the engine's default of no
-    /// bound. The default arm matches LMDB, whose cache is the page cache
-    /// with no bound but the machine's; `supdb-cache256` bounds
-    /// it at 256 MB, what a deployment with other uses for its memory would
-    /// give it, and `rocksdb-tuned-cache256` is RocksDB on the same.
+    /// The block cache's budget in bytes, 0 for the engine's own, which it
+    /// takes from the memory the process may use (`ARMS.md`, *Supdb's
+    /// durable arms*). `supdb-cache256` holds it at 256 MB, what a
+    /// deployment with other uses for its memory would give it, and
+    /// `rocksdb-tuned-cache256` is RocksDB on the same.
     budget: usize,
     /// Whether a commit reaches the device before it returns: the axis the
     /// arm's guarantee row is about, set here rather than inherited. Every
@@ -2321,6 +2321,8 @@ impl Supdb {
         )
     }
 
+    /// `supdb-ingestcipher` with ordered ingest off (`Policy::cipher_log`):
+    /// what the runs of an ordered load are priced against under a cipher.
     pub fn create_ingest_cipherlog(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -2369,6 +2371,8 @@ impl Supdb {
         )
     }
 
+    /// `supdb-ingestcipher` with the compact form's controller off
+    /// (`Policy::cipher_auto`): a store left in the raw form.
     pub fn create_ingest_ciphernoauto(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -7864,6 +7868,13 @@ enum Moved {
     /// A hash index in each data block beside its binary search ("Data
     /// Block Hash Index").
     DataHash,
+    /// What RocksDB's `OptimizeForPointLookup` sets that the tuned arm has
+    /// not: that hash index, and a Bloom filter over the memtable's whole
+    /// keys in a fiftieth of its buffer.
+    PointLookup,
+    /// Table files read through a mapping, as supdb and LMDB read theirs,
+    /// and not into the block cache (`allow_mmap_reads`).
+    MmapReads,
     /// Every log a new file, as RocksDB ships it, whose syncs then each
     /// move the file's size with the blocks.
     NoRecycleLog,
@@ -7892,7 +7903,7 @@ enum Tuned {
 /// The arms that price one setting of the tuned RocksDB: the arm, the one
 /// it differs from, and the setting it moves. The rosters hold
 /// `-smallbuffers` everywhere and `rocksdb-tuned-lz4-block4k` under a bound.
-const ROCKS_PRICED: [(&str, Tuned, Moved); 22] = [
+const ROCKS_PRICED: [(&str, Tuned, Moved); 26] = [
     (
         "rocksdb-tuned-smallbuffers",
         Tuned::Durable,
@@ -7942,6 +7953,22 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 22] = [
         "rocksdb-tuned-nosync-datahash",
         Tuned::Buffered,
         Moved::DataHash,
+    ),
+    (
+        "rocksdb-tuned-pointlookup",
+        Tuned::Durable,
+        Moved::PointLookup,
+    ),
+    (
+        "rocksdb-tuned-nosync-pointlookup",
+        Tuned::Buffered,
+        Moved::PointLookup,
+    ),
+    ("rocksdb-tuned-mmapreads", Tuned::Durable, Moved::MmapReads),
+    (
+        "rocksdb-tuned-nosync-mmapreads",
+        Tuned::Buffered,
+        Moved::MmapReads,
     ),
     ("rocksdb-tuned-nopin", Tuned::Durable, Moved::NoPin),
     ("rocksdb-tuned-nosync-nopin", Tuned::Buffered, Moved::NoPin),
@@ -7993,6 +8020,9 @@ struct RocksSettings {
     block: Option<usize>,
     bytes_per_sync: Option<u64>,
     data_hash: bool,
+    /// The share of a write buffer its filter over whole keys takes.
+    memtable_bloom: Option<f64>,
+    mmap_reads: bool,
     pin_l0: bool,
     recycle: Option<usize>,
 }
@@ -8034,7 +8064,9 @@ fn rocks_settings(s: &Sizing, sync: bool, moved: Option<Moved>) -> Res<RocksSett
         // `options.bytes_per_sync = 1048576;`.
         block: (!is(Moved::Block4k)).then_some(16 << 10),
         bytes_per_sync: (!is(Moved::NoBytesPerSync)).then_some(1 << 20),
-        data_hash: is(Moved::DataHash),
+        data_hash: is(Moved::DataHash) || is(Moved::PointLookup),
+        memtable_bloom: is(Moved::PointLookup).then_some(0.02),
+        mmap_reads: is(Moved::MmapReads),
         pin_l0: !is(Moved::NoPin),
         // Not on the page: RocksDB's own `options.h` has it "more efficient
         // because the blocks are already allocated and fdatasync does not
@@ -8114,14 +8146,26 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
     if set.data_hash {
         flags.push("--use_data_block_hash_index=1".to_string());
     }
+    if set.mmap_reads {
+        flags.push("--mmap_read=true".to_string());
+    }
+    if let Some(share) = set.memtable_bloom {
+        flags.push(format!("--memtable_bloom_size_ratio={share}"));
+        flags.push("--memtable_whole_key_filtering=true".to_string());
+    }
     Ok(flags.join(" "))
 }
 
 /// The options the store db_bench opens under `db_bench_flags` may differ
 /// from the arm's in: the log files kept to be written over, for which it
-/// has no flag, and with and without which the suite's ordered load, a
-/// thousand records a sync as its own is, reads level; the name it gives the
-/// same filter; and what no read, load or scan of its reaches.
+/// has no flag and which its store does without; the name it gives the same
+/// filter; and what no read, load or scan of its reaches. Without the log
+/// file kept, the suite's ordered load, a thousand records a sync as its own
+/// is, runs at 0.98x twice, 0.93x and 0.82x, 1.02x and 0.98x, and 0.97x and
+/// 0.98x at ten, thirty, a hundred and three hundred thousand keys, slower in
+/// six rounds of six in one sitting of the first and in five in one of the
+/// second (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-norecyclelog SIZE
+/// --passes load --reps 6`, at `d3bb704e7`).
 #[cfg(feature = "rocksdb")]
 const DB_BENCH_ALONE: [&str; 5] = [
     "recycle_log_file_num",
@@ -8391,6 +8435,11 @@ impl Rocks {
                 bbo.set_data_block_index_type(rocksdb::DataBlockIndexType::BinaryAndHash);
             }
             o.set_block_based_table_factory(&bbo);
+            o.set_allow_mmap_reads(set.mmap_reads);
+            if let Some(share) = set.memtable_bloom {
+                o.set_memtable_prefix_bloom_ratio(share);
+                o.set_memtable_whole_key_filtering(true);
+            }
             o.set_max_background_jobs(set.jobs);
             if let Some((bytes, n)) = set.buffers {
                 o.set_write_buffer_size(bytes as usize);
@@ -13020,6 +13069,7 @@ mod tests {
     /// the base's four of 128 MiB, fewer as the buffer rises and four at
     /// its cap; under a bound, the buffers together a third of it; and the
     /// block cache a third of the bound, or of the machine's memory.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn rocksdb_is_sized_from_the_store_and_the_bound() {
         let batch = 116_000;
@@ -13098,6 +13148,7 @@ mod tests {
     /// it stands: a supdb store whose merge is held at its start reads one
     /// merge in flight, and none once it is let go and settled; a
     /// RocksDB store reads its running work and pending bytes by name.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn the_background_a_load_leaves_is_read_as_it_stands() {
         let root =
@@ -13300,6 +13351,7 @@ mod tests {
     /// thousand keys and given sixty thousand, fills its 64 KiB buffers
     /// faster than it flushes them and stalls its writer: the time it held
     /// writes back reads more than none, and so does a condition's count.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn a_rocksdb_store_that_stalls_says_so_and_why() {
         let root = std::env::temp_dir().join(format!("supdb-bench-stalls-{}", std::process::id()));
@@ -13331,6 +13383,7 @@ mod tests {
     }
 
     /// RocksDB's stall counts by condition, read from its own line.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn rocksdbs_stall_counts_are_read_by_condition() {
         let line =
@@ -13355,6 +13408,7 @@ mod tests {
 
     /// The DB stats' stall line, as RocksDB prints it, read to the
     /// microsecond it carries, and anything else refused.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn rocksdbs_stall_line_is_read_to_its_millisecond() {
         let at = |l: &str| {
@@ -13386,6 +13440,7 @@ mod tests {
     /// returns: its memtables flushed, as the engine's default sync seals
     /// its live table, and nothing its writes queued, flush or compaction,
     /// pending or running. Every key reads back through its tables.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn the_tuned_rocksdb_store_is_its_tables_before_its_reads() {
         let root = std::env::temp_dir().join(format!("supdb-bench-levels-{}", std::process::id()));
@@ -13816,6 +13871,7 @@ mod tests {
     /// The compressing RocksDB is the tuned durable arm with LZ4 over its
     /// SSTs and nothing else: named for it, durable, in the bounded roster,
     /// and its features the tuned arm's.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn the_compressing_rocksdb_is_the_tuned_arm_with_lz4() {
         assert_eq!(guarantee("rocksdb-tuned-lz4"), Some(Guarantee::Durable));
@@ -13886,6 +13942,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(feature = "rocksdb")]
     fn rocks_options(dir: &Path) -> std::collections::BTreeMap<String, String> {
         super::rocks_options(dir).unwrap()
     }
@@ -13894,6 +13951,7 @@ mod tests {
     /// are none of theirs: of eight logs filled and flushed in turn,
     /// two files stand, the live one and one kept, and the kept one is no byte
     /// of the store's. The logs of what is not flushed are its bytes.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn a_log_kept_to_be_written_over_is_no_byte_of_rocksdbs_store() {
         use std::os::unix::fs::MetadataExt;
@@ -13960,6 +14018,7 @@ mod tests {
     /// and its memtable as it stood: level 0 filled past its trigger with
     /// the compaction held to 2 MB a second is what it waits for. The
     /// `sync` that waits for none leaves it.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn a_rocksdb_store_settles_by_waiting_out_its_compactions() {
         let root = std::env::temp_dir().join(format!("supdb-bench-settle-{}", std::process::id()));
@@ -14051,6 +14110,7 @@ mod tests {
     /// tuned store, or one that prices a setting, differs from a store at
     /// RocksDB's defaults is a flag of the same value, and every flag is an
     /// option of the store's. Read from the options files RocksDB writes.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn db_bench_is_handed_the_options_the_arm_opens_with() {
         let root = std::env::temp_dir().join(format!("supdb-bench-flags-{}", std::process::id()));
@@ -14110,6 +14170,13 @@ mod tests {
                 assert_eq!(flags.remove("bloom_bits"), Some("10"));
                 let hash = flags.remove("use_data_block_hash_index").is_some();
                 assert_eq!(set["data_block_index_type"].contains("AndHash"), hash);
+                // db_bench's name for it leaves out the prefix.
+                let bloom = "memtable_prefix_bloom_size_ratio";
+                let told = flags.remove("memtable_bloom_size_ratio").unwrap_or("0");
+                let share = |v: &str| v.parse::<f64>().unwrap();
+                assert_eq!(share(&set[bloom]), share(told), "{arm}");
+                let mapped = flags.remove("mmap_read").unwrap_or("false");
+                assert_eq!(set["allow_mmap_reads"], mapped, "{arm}");
                 for (name, v) in &flags {
                     let v = match *v {
                         "1" if set[*name] == "true" => "true",
@@ -14125,6 +14192,8 @@ mod tests {
                     "data_block_index_type",
                     "arena_block_size",
                     "recycle_log_file_num",
+                    "allow_mmap_reads",
+                    bloom,
                 ];
                 for (name, v) in &set {
                     if plain.get(name) != Some(v) && !said.contains(&&name[..]) {
@@ -14166,6 +14235,7 @@ mod tests {
     /// An arm that prices a setting of the tuned RocksDB opens it with that
     /// setting moved, to the value written here, and no other: every line
     /// RocksDB writes of the two stores' options is compared.
+    #[cfg(feature = "rocksdb")]
     #[test]
     fn a_priced_rocksdb_arm_moves_the_one_setting_it_names() {
         let root = std::env::temp_dir().join(format!("supdb-bench-priced-{}", std::process::id()));
@@ -14204,6 +14274,15 @@ mod tests {
                 Moved::DataHash,
                 &[("data_block_index_type", "kDataBlockBinaryAndHash")],
             ),
+            (
+                Moved::PointLookup,
+                &[
+                    ("data_block_index_type", "kDataBlockBinaryAndHash"),
+                    ("memtable_prefix_bloom_size_ratio", "0.020000"),
+                    ("memtable_whole_key_filtering", "true"),
+                ],
+            ),
+            (Moved::MmapReads, &[("allow_mmap_reads", "true")]),
             (Moved::NoRecycleLog, &[("recycle_log_file_num", "0")]),
             (Moved::RecycleOne, &[("recycle_log_file_num", "1")]),
             (Moved::RecycleFour, &[("recycle_log_file_num", "4")]),
@@ -14276,7 +14355,7 @@ mod tests {
     /// roster ran before was RocksDB as it ships beside a tuned durable
     /// one: a difference that was not the one the group is for, and the
     /// roster holds the tuned one now.
-    #[cfg(feature = "lmdb")]
+    #[cfg(all(feature = "lmdb", feature = "rocksdb"))]
     #[test]
     fn the_buffered_comparators_differ_from_the_durable_ones_in_the_sync() {
         assert_eq!(guarantee("rocksdb-tuned-nosync"), Some(Guarantee::Buffered));

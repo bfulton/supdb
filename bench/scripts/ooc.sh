@@ -101,7 +101,8 @@ shift
 # tree is not the series'. A roster of two hours was built so and found
 # out when its row was read. Refused here before anything is measured;
 # OOC_DIRTY=1 runs one anyway, for a look that will not be banked.
-stamp=$("$bin" stamp 2>/dev/null | cut -d' ' -f1)
+# The stamp is the first word of the first line; the next says the LMDB linked.
+stamp=$("$bin" stamp 2>/dev/null | sed -n '1s/ .*//p')
 case "$stamp" in
   '')
     echo "ooc.sh: $bin does not say its stamp (bench stamp); rebuild it" >&2

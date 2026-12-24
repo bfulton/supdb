@@ -33,6 +33,8 @@ grep -Eq "define MDB_VERSION_MAJOR[[:space:]]+$major\$" "$c/lmdb.h" ||
 # The lock file is the committed one again after: the patch is of this build.
 cp Cargo.lock "$out/Cargo.lock"
 trap 'cp "$out/Cargo.lock" Cargo.lock' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cargo build --release --bin bench --target-dir "$out" \
   --config "patch.crates-io.lmdb-master-sys.path=\"$bench/$crate\""
 "$out/release/bench" stamp | grep -Fx "LMDB $1"

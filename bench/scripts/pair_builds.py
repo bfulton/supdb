@@ -8,7 +8,9 @@ one process cannot hold both (two versions of LMDB define the same symbols):
 in one round and B in the next, `ROUNDS` of them in the environment (six
 where unset), the options after SIZE its own (`--passes`, `--arms`). Each
 quantity of each arm is printed as B's median over A's and the rounds of
-each side, a rate's above one and a cost's below one being B the better.
+each side, a rate's above one and a cost's below one being B the better; the
+two medians where A's is zero. One not in every round of both is named with
+the rounds that have it, and a pairing with none that is exits 1.
 Every SUPDB_ variable and glibc's tunables are unset, as `pair.sh` has them.
 Exits with the first run that fails.
 """
@@ -53,14 +55,23 @@ def main():
         for which in (a, b) if r % 2 == 0 else (b, a):
             got[which].append(row(which, size, options, env))
         print(f"pair_builds: round {r + 1} of {rounds}", file=sys.stderr)
-    for key in sorted(set.intersection(*(set(x) for x in got[a] + got[b]))):
+    paired = 0
+    for key in sorted(set().union(*got[a], *got[b])):
+        name = f"{' '.join(key):60}"
+        in_a, in_b = (sum(key in x for x in got[side]) for side in (a, b))
+        if in_a + in_b < 2 * rounds:
+            print(f"{name} not paired: in {in_a} of {rounds} rounds of A and {in_b} of B")
+            continue
+        paired += 1
         xs, ys = [x[key] for x in got[a]], [y[key] for y in got[b]]
         base = statistics.median(xs)
-        if base == 0:
-            continue
         above = sum(y > x for x, y in zip(xs, ys))
         each = " ".join(f"{y / x:.3f}" if x else "-" for x, y in zip(xs, ys))
-        print(f"{' '.join(key):60} {statistics.median(ys) / base:.3f}  {above} of {rounds}  {each}")
+        median = statistics.median(ys)
+        by = f"{median / base:.3f}" if base else f"{base:g} in A, {median:g} in B"
+        print(f"{name} {by}  {above} of {rounds}  {each}")
+    if not paired:
+        sys.exit("pair_builds: no quantity is in every round of both builds")
 
 
 if __name__ == "__main__":
