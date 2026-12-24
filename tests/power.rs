@@ -2961,17 +2961,13 @@ fn an_open_that_refuses_zeroes_no_room_of_the_data_file() {
 #[test]
 fn a_refused_sync_at_rest_is_kept_and_costs_a_one_file_store_no_commit_at_a_cut() {
     let key = |i: usize| format!("k{i:06}").into_bytes();
-    // The raw pages kept behind the forms: a build that drops them syncs
-    // the data file itself and leaves the look nothing.
+    // What rides to the look's sync is the ordered index of a run of
+    // ordered ingest, whose segment is a file of the directory's own: its
+    // sync covers nothing of the data file. A form file is synced by its
+    // build.
     let opts = Options {
         one_file: true,
         sync: SyncPolicy::Always,
-        seal_bytes: 32 << 10,
-        partition_bytes: Some(32 << 10),
-        l0_trigger: 2,
-        zpages: supdb::ZPages::Always,
-        zpages_min_bytes: 0,
-        zpages_drop_raw: false,
         publish_in_background: true,
         ..common::options()
     };
@@ -2984,14 +2980,11 @@ fn a_refused_sync_at_rest_is_kept_and_costs_a_one_file_store_no_commit_at_a_cut(
         let look = std::thread::current().name() == Some("supdb-maint");
         (look && w == "fdatasync" && named(p, "store.one")).then_some(libc::EIO)
     }));
-    for j in 0..2000 {
-        db.put(&key(j * 7919 % 2000), &[1; 20]);
+    for i in 0..2000 {
+        db.append(&key(i), &[1; 20]);
     }
     db.commit().unwrap();
-    // The refusal may be told by any of these, or by none.
-    let _ = db.flush();
-    let _ = db.settle();
-    let _ = db.zpages_settle();
+    db.seal().unwrap();
     wait_for_with(
         || s.faults() > 0,
         || format!("a look's sync refused: {:?}", db.idle_counts()),
@@ -3033,7 +3026,7 @@ fn a_refused_sync_at_rest_is_kept_and_costs_a_one_file_store_no_commit_at_a_cut(
     drop(s);
     let mut db = Db::open(&d, opts).unwrap();
     right(&db, "opened");
-    db.zpages_settle().unwrap();
+    db.settle().unwrap();
     right(&db, "opened and settled");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
