@@ -138,6 +138,10 @@ def foreign_file(f):
     return f.startswith(("./", "/usr/", "???"))
 
 
+# The heap the landing probes bring in glibc's place (bench/examples/land_probe.rs).
+PROBE_HEAP = "land_probe::heap::"
+
+
 def workspace_file(f):
     """A file of the workspace: callgrind prints the engine's, the suite's
     and the probe's sources by a path relative to the crate."""
@@ -387,7 +391,7 @@ def main(argv):
     for d, f in moved[:25]:
         print(f"  {d / ops:+9.3f} an op {d:+12,}  {b.get(f, 0):>14,} -> {h.get(f, 0):>14,}  {f}")
     listed = {f for f in fns if any(matches(hf, f) for hf in hotfns)}
-    lib = {f for f in fns if all(foreign_file(x) for x in files[f])}
+    lib = {f for f in fns if f.startswith(PROBE_HEAP) or all(foreign_file(x) for x in files[f])}
     if mode == "toggle":
         exact = fns - lib
     else:
