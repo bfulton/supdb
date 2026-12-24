@@ -491,8 +491,8 @@ pub(super) struct Room {
     pub(super) fell: std::sync::atomic::AtomicBool,
     /// The level-0 pieces that may stand unmerged before the writer waits
     /// on the merges (`Db::pieces_over`): one table's share of the room,
-    /// the top last read at `vault::PIECE_STANDING_BYTES` a piece, `usize::MAX`
-    /// with no top.
+    /// the top last read or `SEAL_CAP_FLOOR` where that is more, at
+    /// `vault::piece_standing_bytes` a piece; `usize::MAX` with no top.
     pub(super) piece_allow: AtomicUsize,
     /// The readings with the fewest pieces standing and the most, each
     /// with what the others and the kernel held at it: the store's own
@@ -616,9 +616,15 @@ impl Room {
     /// writer waits sooner. Of a stated memory, whose owners are counted
     /// without the pieces, `part` is theirs whatever is left the tables:
     /// a cache that filled took the allowance with the tops, and a commit
-    /// waited for every piece standing to be merged beside its scans.
-    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize, part: u64) {
-        let allow = (top as u64).max(part) / self.piece_bytes.max(1);
+    /// waited for every piece standing to be merged beside its scans. And
+    /// never less than the least a table is sealed at (`SEAL_CAP_FLOOR`),
+    /// which the store takes whatever the top: a reading that left no top
+    /// had the writer wait on the merges for a few dozen pieces, whose
+    /// bytes are less than a merge itself takes. `each`: what a piece costs
+    /// where a test's seam says so, at least the store's own figure.
+    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize, part: u64, each: u64) {
+        let share = (top as u64).max(part).max(SEAL_CAP_FLOOR as u64);
+        let allow = share / self.piece_bytes.max(each).max(1);
         let allow = usize::try_from(allow).unwrap_or(usize::MAX);
         self.piece_allow.store(allow, AtomicOrdering::Relaxed);
         if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {

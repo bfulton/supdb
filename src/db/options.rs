@@ -3701,7 +3701,8 @@ impl Options {
         let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
         let part = self.memory_budget.map_or(0, zselect::stated_least);
-        kept.pieces(pieces, held, top, part);
+        let each = self.inject().map_or(0, |i| i.room_piece());
+        kept.pieces(pieces, held, top, part, each);
         top
     }
 

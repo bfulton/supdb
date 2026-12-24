@@ -462,10 +462,29 @@ fn a_cache_with_nothing_to_be_granted_asks_for_nothing() {
 /// it had been allowed, where it waited for every one of them to be merged.
 #[test]
 fn a_cache_that_takes_a_stated_room_leaves_the_pieces_their_allowance() {
+    pieces_stand_beside_no_top("piece-share", true);
+}
+
+/// Nor of a limit read from the platform, whose room others may take whole:
+/// the pieces have the least a table is sealed at.
+#[test]
+fn a_neighbour_that_takes_a_limits_room_leaves_the_pieces_a_tables_least() {
+    pieces_stand_beside_no_top("piece-least", false);
+}
+
+/// The writer's seals beside a merge held at its landing, with the tables'
+/// top at nothing: by the handles' cache in a memory `stated`, by others'
+/// bytes under a limit read.
+fn pieces_stand_beside_no_top(name: &str, stated: bool) {
     const MEMORY: u64 = 64 << 20;
-    let dir = fresh("piece-share");
+    let dir = fresh(name);
+    let inject = std::sync::Arc::new(ZInject::new());
+    if !stated {
+        inject.set_room(MEMORY, 0, 0);
+    }
     let opts = Options {
-        memory_budget: Some(MEMORY),
+        memory_budget: stated.then_some(MEMORY),
+        zpages_inject: (!stated).then(|| inject.clone()),
         seal_bytes: 1 << 20,
         seal_max_pct: 0,
         ..Options::default()
@@ -486,7 +505,11 @@ fn a_cache_that_takes_a_stated_room_leaves_the_pieces_their_allowance() {
     db.settle().unwrap();
     db.hold_merge_landing(true);
     let at = AtomicOrdering::Relaxed;
-    sh.own().handles.fetch_add(MEMORY as usize, at);
+    if stated {
+        sh.own().handles.fetch_add(MEMORY as usize, at);
+    } else {
+        inject.set_room(MEMORY, MEMORY, 0);
+    }
     let landed = sh.seal_counts.publishes.load(at);
     let (done, over) = std::sync::mpsc::channel();
     let go = sh.clone();
@@ -506,9 +529,15 @@ fn a_cache_that_takes_a_stated_room_leaves_the_pieces_their_allowance() {
     assert!(in_flight, "the premise: a merge in flight");
     assert!(sh.seal_counts.publishes.load(at) > landed);
     assert_eq!(room.top.load(at), 0, "the premise: no room for a table");
-    let pieces = MEMORY / 8 / room.piece_bytes;
-    assert_eq!(room.piece_allow.load(at) as u64, pieces);
-    sh.own().handles.fetch_sub(MEMORY as usize, at);
+    let part = if stated {
+        MEMORY / 8
+    } else {
+        SEAL_CAP_FLOOR as u64
+    };
+    assert_eq!(room.piece_allow.load(at) as u64, part / room.piece_bytes);
+    if stated {
+        sh.own().handles.fetch_sub(MEMORY as usize, at);
+    }
     db.settle().unwrap();
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
