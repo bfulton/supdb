@@ -487,6 +487,10 @@ mod seg_missing;
 mod walk_count;
 
 #[cfg(test)]
+#[path = "db/tests/scan_asks.rs"]
+mod scan_asks;
+
+#[cfg(test)]
 #[path = "db/tests/landing_facts.rs"]
 mod landing_facts;
 

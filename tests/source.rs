@@ -3644,7 +3644,7 @@ fn a_new_allow_of_the_door_fails_in_each_spelling() {
 #[test]
 fn an_allow_moved_or_taken_away_fails_until_the_list_follows() {
     let listed = door_listed(&root());
-    // `thread_major_faults`'s allow moved onto `drop_written`.
+    // `thread_reads`'s allow moved onto `drop_written`.
     let src = edited("src/db/zfile.rs", |t| {
         let t = t.replacen(
             "fn drop_written(",
@@ -3652,20 +3652,15 @@ fn an_allow_moved_or_taken_away_fails_until_the_list_follows() {
             1,
         );
         let at = t
-            .find("\npub(super) fn thread_major_faults(")
-            .expect("thread_major_faults");
-        let allow = t[..at]
-            .rfind("#[allow(")
-            .expect("thread_major_faults's allow");
+            .find("\npub(super) fn thread_reads(")
+            .expect("thread_reads");
+        let allow = t[..at].rfind("#[allow(").expect("thread_reads's allow");
         let end = allow + t[allow..].find('\n').unwrap() + 1;
         format!("{}{}", &t[..allow], &t[end..])
     });
     let e = door_check(&src, &listed).expect_err("a move");
     assert!(e.contains("drop_written: 1 > 0"), "{e}");
-    assert!(
-        e.contains("thread_major_faults: 0 < 1 listed: lower"),
-        "{e}"
-    );
+    assert!(e.contains("thread_reads: 0 < 1 listed: lower"), "{e}");
 }
 
 #[test]
@@ -4934,6 +4929,7 @@ fn the_cost_job_names_its_probes_as_the_test_reads_them() {
         "scan",
         "scan_long",
         "scan_z",
+        "scan_zc",
         "scan_s",
         "scan_long_s",
         "seal",

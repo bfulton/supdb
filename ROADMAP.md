@@ -1539,28 +1539,27 @@ such citation to its commit.
   read a store under the census with them. Done when its out-of-core
   cells are read with the readings against the engine before them, in
   both orders.
-- [ ] **A long window's scans and the ask ahead.** A handle's walks ask
-  by the scans its last window counted (`ZSCAN_AHEAD_PER`): of a long
-  window, those among its first sixty-four operations and one in sixteen
-  of the scans after them, so a window with a few scans among many reads
-  decides by one or two of them, or stamps none and says nothing. Done
-  when the ask is decided over enough stamped scans to tell a fault in
-  twenty from none, held by a test, or the windows inside a server are
-  shown to be under the length the stride skips from.
 - [ ] **An operation that reads more than once under the census.** A
   conditional write that reads again after another writer's write came
   between (`Reader::rmw_spread`), and an operation of the writer's with
   more than one read, start a stamp at each read and end one. Done when
   each is one operation of the census's, held by a test.
-- [ ] **The scans' ask ahead where the ask takes the faults away.** A
-  handle's walks ask while the scans of its last window faulted one in
-  twenty, and a page asked for is no fault of the walk that reaches it:
-  where asking takes the scans under the line, the handle asks in every
-  other window
-  (`a_scans_ask_fed_back_holds_at_the_line_and_alternates_under_it`) and
-  half its walks fault as before. Done when a store whose walks fault only
-  past their first page is measured both ways, and the ask is held there
-  by a count it does not move, or the alternation is priced and kept.
+- [ ] **A range's asks.** `Reader::scan_range`, `scan_prefix` and a cursor
+  read a page of keys at a time (`RANGE_PAGE`), and a scan under a cipher
+  `SCAN_REST` of them, each page a scan with asks of its own, so a long
+  range waits at the first pages of each. Done when the scan after
+  another's end goes on with what that one asked for, or a range past
+  memory is read as fast as a scan of as many keys.
+- [ ] **The raw form's asks.** A scan the raw form serves asks for its
+  span only where the first page of it is out of memory
+  (`Blob::willneed_at`), and its seek has just read that page: over keys a
+  segment's index holds by their first bytes alone it asks for nothing.
+  Done when such a scan past memory asks before its seek, as one through
+  the form does, or the skip looks past the first page.
+- [ ] **Values out of line under a scan.** A value over
+  `Options::inline_bytes` lies in the raw file whatever form serves its
+  record, and a scan reads it with a fault of its own. Done when a scan
+  past memory asks for its values' blocks as it asks for its pages.
 - [ ] **A cursor under the census.** A cursor's operation runs from its
   making to its end: its stamps hold what the caller did between its
   steps, a read made while it stands is part of it

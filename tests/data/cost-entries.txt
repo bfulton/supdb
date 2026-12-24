@@ -38,7 +38,7 @@ Reader::zpage_heat	-	a test seam or a counter: reads or sets the store's bookkee
 Reader::zpage_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::ord_point_reads	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::read_all	read,read_z,read_s,work
-Reader::scan	scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s,work,land
+Reader::scan	scan,scan_long,scan_z,scan_long_z,scan_zc,scan_long_zc,scan_s,scan_long_s,work,land
 Reader::scan_page	-	a scan by the page: `scan` beneath it, which the scan probes count, and a copy of the last key a page hands over; no probe walks by the page
 Reader::scan_range	-	a scan with an end: `scan`'s walk beneath it, a page at a time, which the scan probes count, and a compare and a copy a key; no probe walks by a range
 Reader::scan_prefix	-	the same walk under a prefix

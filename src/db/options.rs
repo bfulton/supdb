@@ -731,20 +731,19 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_scan_cursor: bool,
-    /// A scan of a covered partition that wants more keys than
-    /// its first page holds asks the kernel for the pages it will cross
-    /// after it, at once (`MADV_WILLNEED`, `zfile::ZPREFETCH_PAGES` of them
-    /// at most, the keys still wanted over the mean a page), so that out
-    /// of core the walk finds them coming in instead of faulting on each;
-    /// in core the advice is a syscall for pages that are there. Off, a
-    /// handle asks by its own census, as the design gates it: while the
-    /// last window it closed with scans in it counted a fault in twenty
-    /// scans or more (`ZSCAN_AHEAD_PER`), and not otherwise. On, every
-    /// such walk asks, the arm `supdb-nocachezpagesprefetch`'s shape. Both
-    /// counted `prefetches`. Off. A form file that is read by asking for each
-    /// page, a store's under a cipher, asks whatever this says: its pages
-    /// are bytes of an envelope mapped for reads far apart, so nothing
-    /// reads ahead of its walk but the ask (`zfile::ZFile::attach`).
+    /// Every scan of a covered partition asks the kernel for the pages it
+    /// will read before its seek touches the first of them, and for more as
+    /// its walk comes near the end of what it asked for (`MADV_WILLNEED`,
+    /// `zfile::ZFile::ask_first`, `ask_next`), so that out of core it finds
+    /// them coming in instead of faulting on each; in core the advice is a
+    /// syscall for pages that are there. Off, a handle's scans ask where a
+    /// look at the page cache has lately found two of a scan's pages or more
+    /// out of it, and not otherwise (`zfile::ZFile::ask_pays`). On is the
+    /// arm `supdb-nocachezpagesprefetch`'s shape. Both counted `prefetches`.
+    /// Off. A form file that is read by asking for each page, a store's
+    /// under a cipher, asks whatever this says: its pages are bytes of an
+    /// envelope mapped for reads far apart, so nothing reads ahead of its
+    /// walk but the ask (`zfile::ZFile::attach`).
     #[doc(hidden)]
     pub zpages_scan_prefetch: bool,
     /// Whether the writer's own reads are counted by the controller's

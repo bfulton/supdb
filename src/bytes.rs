@@ -931,7 +931,17 @@ impl MmapBytes {
         }
         let start = off / page * page;
         let span = end - start;
-        let mut vec = vec![0u8; span.div_ceil(page)];
+        // A scan's look at the pages it is about to ask for is of this many
+        // at most, and allocates nothing.
+        let (mut few, mut many) = ([0u8; 128], Vec::new());
+        let pages = span.div_ceil(page);
+        let vec = match few.get_mut(..pages) {
+            Some(few) => few,
+            None => {
+                many.resize(pages, 0u8);
+                &mut many[..]
+            }
+        };
         // SAFETY: the range lies inside this mapping, which lives for the
         // call, and `vec` has a byte for every page of it.
         let rc = unsafe {
@@ -941,6 +951,8 @@ impl MmapBytes {
                 vec.as_mut_ptr().cast(),
             )
         };
+        #[cfg(test)]
+        let rc = if tests::REFUSE_LOOKS.get() { -1 } else { rc };
         if rc != 0 {
             return None;
         }
@@ -948,12 +960,20 @@ impl MmapBytes {
     }
 }
 
-/// The system's page size.
+/// The system's page size, asked of it once.
 #[cfg(not(target_family = "wasm"))]
 pub fn os_page_size() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static SIZE: AtomicUsize = AtomicUsize::new(0);
+    let known = SIZE.load(Relaxed);
+    if known != 0 {
+        return known;
+    }
     // SAFETY: a query with no side effect.
     let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(n).unwrap_or(4096).max(1)
+    let n = usize::try_from(n).unwrap_or(4096).max(1);
+    SIZE.store(n, Relaxed);
+    n
 }
 
 /// Whether this process's page tables map each page from the one holding
@@ -1276,8 +1296,15 @@ pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    std::thread_local! {
+        /// A unit test's: this thread's looks at what is resident refused, as
+        /// a kernel may refuse them (`MmapBytes::mapped_resident`).
+        pub(crate) static REFUSE_LOOKS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
 
     /// Every page a byte of the range lies in counts, from the first one's
     /// start, and nothing past the mapping does: a file of three pages and a

@@ -135,8 +135,9 @@ pub struct ZCounts {
     pub walk_parts: u64,
     pub walk_part_bytes: u64,
     pub walk_part_of: u64,
-    /// Walks that asked for the pages after their first at once
-    /// (`Options::zpages_scan_prefetch`).
+    /// The asks scans and builds made of the kernel for the pages they
+    /// were to read: a scan's first before its seek, and one more each time
+    /// its walk came near the end of what it had asked for.
     pub prefetches: u64,
     /// The block path's cursor walks: the page views they built (a cursor
     /// holds one across a page's groups) and the groups whose lines they
@@ -348,7 +349,9 @@ pub struct ZCounts {
     /// both classes that counted for one (`census_mixed`: none of the
     /// other's operations was stamped) and the ones dropped
     /// as moved, and by class the
-    /// operations of the windows that counted and their major faults:
+    /// operations of the windows that counted and their faults, a major
+    /// one or an ask that had a page read (`prefetches`), whichever an
+    /// operation had more of:
     /// the stamped operations' own, scaled to the class's operations
     /// where the draws skipped some; then the costs the
     /// tick last measured, nanoseconds (0: none): a fault, a point read

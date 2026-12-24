@@ -873,7 +873,7 @@ src/db/zfile.rs	fn budget_from	1	untested
 src/db/zfile.rs	fn reads_device	1	untested
 src/db/zfile.rs	fn stride_record	1	untested
 src/db/zfile.rs	fn take_one	1	untested
-src/db/zfile.rs	fn thread_major_faults	1	untested
+src/db/zfile.rs	fn thread_reads	1	untested
 src/db/zfile.rs	fn write_stride	1	untested
 src/db/zfile.rs	impl Images for PieceImages<'_>::fn image	1	untested
 src/db/zfile.rs	impl Memo::fn key_put	1	untested

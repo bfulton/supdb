@@ -1972,6 +1972,11 @@ impl<'a> PartReader<'a> {
             return None;
         };
         self.close();
+        // A build has no scan's asks before it: its own, for the records of
+        // the block it is about to read (`Reader::ask_seek` is a scan's).
+        if self.left == usize::MAX && z.ask_run(&self.rd.zmemo, rank, want) {
+            self.rd.zbump(|s| &s.zprefetches);
+        }
         // Placed for the run the caller is about to walk: the group the
         // rank falls in is decoded only as far as the run reads where that
         // is short of it (`ZCursor::at_wanting`).
@@ -2172,6 +2177,14 @@ impl PWalk<'_> {
         match self {
             PWalk::Raw { key, .. } => *key,
             PWalk::Z(c) => c.key(),
+        }
+    }
+
+    /// The rank of the position.
+    pub(super) fn rank(&self) -> usize {
+        match self {
+            PWalk::Raw { rank, .. } => *rank,
+            PWalk::Z(c) => c.rank(),
         }
     }
 

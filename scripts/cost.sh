@@ -137,7 +137,7 @@ if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
 fi
-PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
+PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_zc scan_long_zc scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
 WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
@@ -152,6 +152,10 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     scan_long) echo "1000|$SCAN|lag0_probe|supdb 100000 1 2000" ;;
     scan_z) echo "1000|$SCAN|lag0_probe|supdb-nocachezpages 100000 1" ;;
     scan_long_z) echo "1000|$SCAN|lag0_probe|supdb-nocachezpages 100000 1 2000" ;;
+    # The compact form's scans under the block cache, the engine's own
+    # shape once a store is past memory.
+    scan_zc) echo "1000|$SCAN|lag0_probe|supdb-cache64tofitzpages 100000 1" ;;
+    scan_long_zc) echo "1000|$SCAN|lag0_probe|supdb-cache64tofitzpages 100000 1 2000" ;;
     scan_s) echo "1000|$SCAN|lag0_probe|supdb-nocachezstride 100000 1" ;;
     scan_long_s) echo "1000|$SCAN|lag0_probe|supdb-nocachezstride 100000 1 2000" ;;
     load_durable) echo "100000||load_only|supdb 100000 1" ;;
@@ -249,7 +253,7 @@ fi
 # probe that counts through them runs.
 SUITE=""
 for p in $PROBES; do
-    case $p in read | read_z | read_s | scan | scan_long | scan_z | scan_long_z | scan_s | scan_long_s | commit_durable | commit_buffered) SUITE=1 ;; esac
+    case $p in read | read_z | read_s | scan | scan_long | scan_z | scan_long_z | scan_zc | scan_long_zc | scan_s | scan_long_s | commit_durable | commit_buffered) SUITE=1 ;; esac
 done
 if [ -n "$SUITE" ] && ! python3 - "$SRC/bench/src/engines.rs" "$HEAD_TREE/bench/src/engines.rs" <<'PY'
 import sys

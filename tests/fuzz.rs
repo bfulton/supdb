@@ -490,6 +490,11 @@ struct Cfg {
     /// `ZFUZZ_OPTVARY`: a flush that does not partition leaves a merge in
     /// flight to land and owes it what it would schedule (`drains_owed`).
     flush_partitions: bool,
+    /// Every scan through the form asks for its pages
+    /// (`Options::zpages_scan_prefetch`), in a quarter of the seeds under
+    /// `ZFUZZ_OPTVARY`; otherwise a handle asks by what it finds out of
+    /// memory, which in a store of this size is nothing.
+    scan_asks: bool,
     /// A merge's cut ahead of a key short of the key section's limit
     /// (`Db::set_merge_cut_bytes`): in half the seeds under
     /// `ZFUZZ_OPTVARY`, at a few hundred bytes to tens of kibibytes, the
@@ -916,6 +921,7 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         settle_quiet: vary && settle_quiet,
         // A generator of its own, as `stride`'s, so that no draw moves.
         flush_partitions: !(vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0003).chance(25)),
+        scan_asks: vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0004).chance(25),
         merge_cut: (vary && cut_low).then(|| [300, 2 << 10, 16 << 10, 40 << 10][cut_pick]),
         stride,
     }
@@ -933,6 +939,7 @@ fn opts(c: &Cfg) -> Options {
         compact: c.compact,
         promote: c.promote,
         partition_on_flush: c.flush_partitions,
+        zpages_scan_prefetch: c.scan_asks,
         zpages_raw_tails: c.raw_tails,
         zpages_point_part: c.point_part,
         zpages_point_keys: c.point_keys,

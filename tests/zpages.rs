@@ -4458,10 +4458,13 @@ fn a_rewarm_held_at_a_crash_ends_and_says_so() {
 }
 
 /// The prefetch arm (`Options::zpages_scan_prefetch`): the scans agree
-/// with the model as without it, every walk that wants more than its
-/// first page asks once, and a walk of one key asks for nothing.
+/// with the model as without it. One that wants more than the page it starts
+/// on asks for its pages before it reads one, once a partition, and once more
+/// where its first key proves to lie so deep in the page that it ends on one
+/// further on; one of a key asks for nothing. Without the arm a store in
+/// memory asks for nothing.
 #[test]
-fn the_prefetch_arm_scans_the_same_and_asks_once_a_walk() {
+fn the_prefetch_arm_scans_the_same_and_asks_before_it_reads() {
     let dir = scratch("prefetch");
     let mut db = Db::create(
         &dir,
@@ -4474,39 +4477,266 @@ fn the_prefetch_arm_scans_the_same_and_asks_once_a_walk() {
     let model = ordered_load(&mut db, 4000, 0x9FE7);
     db.zpages_settle().unwrap();
     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
-    let before = db.zpage_counts();
-    let mut long = 0u64;
+    let begun = db.zpage_counts();
+    let (mut long, mut asked) = (0u64, 0u64);
     for (i, start) in keys.iter().step_by(97).enumerate() {
         let limit = [1usize, 3, 57, 300][i % 4];
-        long += u64::from(limit >= 57);
+        let before = db.zpage_counts();
         same_window(
             &scanned(&db, start, limit),
             &window(&model, start, limit),
             &format!("from {:?} for {limit}", String::from_utf8_lossy(start)),
         );
+        let after = db.zpage_counts();
+        let asks = after.prefetches - before.prefetches;
+        let walks = after.scans - before.scans;
+        let most = if limit == 1 { 0 } else { 2 * walks };
+        assert!(
+            asks <= most,
+            "{asks} asks of {walks} walks for {limit} from {start:?}"
+        );
+        long += u64::from(limit >= 57);
+        asked += u64::from(limit >= 57 && asks > 0);
     }
     let after = db.zpage_counts();
-    let walks = after.scans - before.scans;
-    // A walk that wants more keys than its first page holds asks once: the
-    // long scans do, but for one that starts in a partition's last page
-    // and asks from the next partition's walk instead; a scan of one or
-    // three keys seldom passes its page.
-    assert!(long >= 10 && walks > long, "{after:?}");
+    // All but one that ends a partition's last page and the next one's first.
     assert!(
-        after.prefetches >= long - 3 && after.prefetches <= walks,
-        "a prefetch a walk that wants more than a page ({long} long scans): {after:?}"
+        long >= 10 && asked + 3 >= long,
+        "{asked} of {long} long scans asked: {after:?}"
     );
     assert_eq!(
         (after.raw_scans, after.fallbacks),
-        (before.raw_scans, 0),
+        (begun.raw_scans, 0),
         "{after:?}"
     );
     db.close().unwrap();
     let off = Db::open(&dir, forced(|o| o.partition_bytes = Some(160 << 10))).unwrap();
     assert_eq!(off.zpage_counts().prefetches, 0);
+    // Its pages in memory, by a scan of them all.
+    off.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    let read = off.zpage_counts().prefetches;
     off.scan(b"", 500, kv(&mut |_, _| {})).unwrap();
-    assert_eq!(off.zpage_counts().prefetches, 0, "off: no walk asks");
+    assert_eq!(off.zpage_counts().prefetches, read, "off, and in memory");
     drop(off);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A scan of `limit` keys from `start` through `r` as the model has it,
+/// compared as it is handed over: for scans too long to hold twice over.
+/// `inside` is called at each entry with its place in the scan.
+fn scans_as(
+    r: &Reader,
+    model: &Model,
+    (start, limit): (&[u8], usize),
+    what: &str,
+    mut inside: impl FnMut(usize, &[u8]),
+) {
+    let mut want = model
+        .range(start.to_vec()..)
+        .filter(|(_, vs)| !vs.is_empty())
+        .take(limit)
+        .flat_map(|(k, vs)| vs.iter().map(move |v| (k, v)));
+    let keys = model
+        .range(start.to_vec()..)
+        .filter(|(_, vs)| !vs.is_empty())
+        .take(limit)
+        .count();
+    let mut at = 0;
+    let n = r
+        .scan(
+            start,
+            limit,
+            kv(&mut |k, v| {
+                let w = want.next();
+                assert!(
+                    w.is_some_and(|(wk, wv)| wk == k && wv == v),
+                    "{what}: entry {at} is {:?} ({} bytes), wanted {:?}",
+                    String::from_utf8_lossy(k),
+                    v.len(),
+                    w.map(|(wk, _)| String::from_utf8_lossy(wk))
+                );
+                inside(at, k);
+                at += 1;
+            }),
+        )
+        .unwrap();
+    assert_eq!((n, want.next()), (keys, None), "{what}: after {at} entries");
+}
+
+/// Scans long enough to ask for more as they go agree with the model on every
+/// path a scan takes through the compact form: with the block cache and
+/// without it, over the block form and the stride form, over partitions with
+/// nothing laid over them, with unsealed keys in the live table and a frozen
+/// one -- updates, inserts between records, deletes, a run of records updated
+/// side by side -- and beside a level-0 piece; by the writer's handle and a
+/// reader's; and with another scan by the same handle inside one, which asks
+/// for its own. A whole scan asks once in the `ZASK_PAGES` pages it reads, or
+/// thereabouts, and no path leaves its asks out.
+#[test]
+fn long_scans_that_ask_as_they_go_agree_with_the_model_on_every_path() {
+    for (cache, stride) in [(true, false), (false, false), (true, true), (false, true)] {
+        let name = format!("ask-paths-{cache}-{stride}");
+        let dir = scratch(&name);
+        let mut db = Db::create(
+            &dir,
+            forced(|o| {
+                o.partition_bytes = Some(2 << 20);
+                o.scan_block_cache = cache;
+                o.zpages_scan_prefetch = true;
+                if stride {
+                    o.zpages_stride = supdb::ZStride::Forced;
+                }
+            }),
+        )
+        .unwrap();
+        let mut model = if stride {
+            numbered_load(&mut db, 40_000, 100, 0xA5C)
+        } else {
+            ordered_load(&mut db, 40_000, 0xA5C)
+        };
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(c.form_files, c.partitions, "{name}: {c:?}");
+        let pages = c.pages;
+        assert!(pages > 256 && c.partitions <= 4, "{name}: {c:?}");
+        let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+        let n = keys.len();
+        let reader = db.reader().unwrap();
+        let mut rng = Rng(0xA5C1);
+        let pass = |db: &Db, model: &Model, what: &str| {
+            for (r, who) in [(db as &Reader, "the writer's"), (&reader, "a reader's")] {
+                for start in [0, 1, 57, 3_001, n / 2 + 13, n - 4_000, n - 30] {
+                    for limit in [90, 3_500, 7_400, 11_100, usize::MAX] {
+                        let from = if start == 0 { &b""[..] } else { &keys[start] };
+                        let what = format!("{name}, {what}, {who}: {limit} from {start}");
+                        scans_as(r, model, (from, limit), &what, |_, _| {});
+                    }
+                }
+                let before = db.zpage_counts().prefetches;
+                scans_as(r, model, (b"", usize::MAX), what, |_, _| {});
+                let asks = db.zpage_counts().prefetches - before;
+                let most = pages.div_ceil(128) + 2 * c.partitions;
+                assert!(
+                    asks * 128 >= pages && asks <= most,
+                    "{name}, {what}, {who}: {asks} asks for {pages} pages"
+                );
+                // A scan inside a scan, by the same handle, where the outer
+                // one stands between two of its asks.
+                let what = format!("{name}, {what}, {who}: a scan around others");
+                scans_as(r, model, (&keys[5], 9_000), &what, |at, _| {
+                    if at % 2_999 == 7 {
+                        let from = &keys[(at * 7) % n];
+                        scans_as(r, model, (from, 4_000), "inside", |_, _| {});
+                    }
+                });
+            }
+        };
+        pass(&db, &model, "clean");
+        let mut mutate = |db: &mut Db, model: &mut Model, count: usize| {
+            for _ in 0..count {
+                let k = keys[rng.below(n)].clone();
+                let v = suite_value(&mut rng);
+                match rng.below(7) {
+                    0 => {
+                        db.delete(&k);
+                        model.insert(k, Vec::new());
+                    }
+                    1 => {
+                        let new = [k.as_slice(), b"+"].concat();
+                        db.append(&new, &v);
+                        model.entry(new).or_default().push(v);
+                    }
+                    2 => {
+                        db.append(&k, &v);
+                        model.entry(k).or_default().push(v);
+                    }
+                    _ => {
+                        db.put(&k, &v);
+                        model.insert(k, vec![v]);
+                    }
+                }
+            }
+            // Side by side, across blocks: held as copies.
+            for k in &keys[7_000..7_200] {
+                let v = suite_value(&mut rng);
+                db.put(k, &v);
+                model.insert(k.clone(), vec![v]);
+            }
+            db.commit().unwrap();
+        };
+        db.hold_seal_landing(true);
+        mutate(&mut db, &mut model, 700);
+        db.seal().unwrap();
+        mutate(&mut db, &mut model, 300);
+        assert_eq!(db.frozen_tables(), 1, "{name}: the seal is held");
+        pass(&db, &model, "unsealed keys over it");
+        db.hold_seal_landing(false);
+        db.seal().unwrap();
+        db.zpages_settle().unwrap();
+        mutate(&mut db, &mut model, 100);
+        pass(&db, &model, "after the seals landed");
+        let c = db.zpage_counts();
+        assert_eq!(c.fallbacks + c.rejected_damage, 0, "{name}: {c:?}");
+        drop(reader);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A store's scans ask for their pages while a look finds them out of memory,
+/// by the engine's own measure and no option's, and stop once they are in it:
+/// on the writer's handle and on a reader's alike, in a store whose compact
+/// form is forced, which keeps no census. Not under qemu-user
+/// (`supdb_emulated`), which passes no advice to the kernel.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_stores_scans_ask_while_their_pages_are_out_of_memory_and_stop_once_they_are_in() {
+    let dir = scratch("ask-cold");
+    let mut db = Db::create(&dir, forced(|o| o.partition_bytes = Some(8 << 20))).unwrap();
+    let model = ordered_load(&mut db, 20_000, 0xC01D);
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert!(!db.options().zpages_scan_prefetch && c.form_files == c.partitions);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let reader = db.reader().unwrap();
+    let cold = || {
+        for f in form_files(&dir) {
+            unmap_pages(&f);
+            evict(&f);
+        }
+        let (size, left) = resident_under(&dir, "zpg-");
+        assert!(left * 10 < size, "evicted: {left} of {size} left");
+    };
+    // The keys a handle's scans go between two looks: `ZASK_LOOK` pages'
+    // worth, and one scan past them.
+    let look = 256 * (keys.len() as u64 / c.pages) as usize;
+    for (r, who) in [(&db as &Reader, "the writer's"), (&reader, "a reader's")] {
+        // How many of `scans` scans of 500 keys asked.
+        let asked = |scans: usize| -> usize {
+            (0..scans)
+                .filter(|i| {
+                    let before = db.zpage_counts().prefetches;
+                    let from = &keys[(i * 1_237) % (keys.len() - 500)];
+                    r.scan(from, 500, kv(&mut |_, _| {})).unwrap();
+                    db.zpage_counts().prefetches > before
+                })
+                .count()
+        };
+        let turn = look / 500 + 1;
+        cold();
+        // The first look is a handle's first scan's.
+        assert_eq!(asked(1), 1, "{who}: out of memory, from its first scan");
+        r.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        // In memory, and paid for up to the sixty-fourth look.
+        assert!(asked(40 * turn) > 30 * turn, "{who}: paid for");
+        asked(30 * turn);
+        assert_eq!(asked(3 * turn), 0, "{who}: in memory");
+        // Gone again, and found so within a look's worth of keys.
+        cold();
+        assert!(asked(2 * turn) > 0, "{who}: out of memory again");
+    }
+    drop(reader);
+    db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -13838,195 +14068,57 @@ fn a_window_is_stamped_whole_under_a_thousand_and_twenty_four_operations() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A scan through the compact form asks for the pages it will cross
-/// after its first while its handle's scans fault, and not while they do
-/// not (the design's 3.5): the scans of the handle's last window that
-/// counted any took a fault in twenty or more (`ZSCAN_AHEAD_PER`), by the
-/// faults the census gave the scans and not the reads beside them, and a
-/// window with no scan in it leaves the word where it stood. In core,
-/// where the advice is a call into the kernel for pages that are there, a
-/// handle's scans fault nothing and its walks ask nothing; out of core
-/// the walk finds its pages coming in instead of faulting on each.
+/// The census counts an ask that had pages read as a fault of its
+/// operation's, however many it had read: the scan waits for them once,
+/// together, and the pages come in without a fault the kernel counts, so
+/// that by its faults a scan that asked for all it read had found it in
+/// memory, and the form was measured as fitting where it did not. An ask
+/// that had nothing read is none, and an operation's own faults count where
+/// they are more than its asks.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_scan_asks_ahead_while_its_handles_scans_fault_one_in_twenty() {
+fn the_census_counts_an_ask_that_had_pages_read_as_one_fault() {
     let (dir, db, _model, inject, r, keys, _) =
-        compact_store_with("scan-ahead-census", 1 << 20, |_| {});
+        compact_store_with("census-asks", 1 << 20, |o| o.zpages_scan_prefetch = true);
     // Windows of five hundred and twelve from here on, which the ticks
     // close: under the length the stride skips from, so every operation
-    // is stamped and the scans' faults are counted to the fault.
-    inject
-        .window_ops
-        .store(512, std::sync::atomic::Ordering::Release);
-    // The window in progress closed, and one opened by the closing read.
-    // The fixture's first window, opened under the census's gate and
-    // closed under the form's, is the one window counted as moved.
-    close_window(&db, &r, &keys[0]);
-    let moved = db.zpage_counts().census_moved;
-    // A window of `reads` reads with a fault each, then `scans` short
-    // scans with `faults` faults among them, which the first takes,
-    // beside the read that opened it, closed through the ticks.
-    let window = |reads: usize, scans: usize, faults: u64| {
-        for i in 0..reads {
-            inject.add_faults(1);
-            r.count(&keys[(i * 7) % keys.len()]).unwrap();
-        }
-        assert!(scans > 0 || faults == 0, "faults with no scan to take them");
-        inject.add_faults(faults);
-        for i in 0..scans {
-            r.scan(&keys[(i * 13) % keys.len()], 2, kv(&mut |_, _| {}))
-                .unwrap();
-        }
-        close_window(&db, &r, &keys[0]);
-    };
-    // Whether a long walk asks, in a window of its own, which its close
-    // leaves saying no: one scan, and no fault.
-    let asks = || -> bool {
-        let before = db.zpage_counts().prefetches;
-        r.scan(b"", 500, kv(&mut |_, _| {})).unwrap();
-        let asked = db.zpage_counts().prefetches - before;
-        close_window(&db, &r, &keys[0]);
-        asked > 0
-    };
-    assert!(!asks(), "no scan has faulted: {:?}", db.zpage_counts());
-    // One fault in twenty scans asks, and one in twenty-one does not.
-    for (scans, faults, want) in [
-        (20, 1, true),
-        (21, 1, false),
-        (40, 2, true),
-        (41, 2, false),
-        (5, 5, true),
-        (30, 0, false),
-    ] {
-        window(0, scans, faults);
-        assert_eq!(
-            asks(),
-            want,
-            "{faults} faults in {scans} scans: {:?}",
-            db.zpage_counts()
-        );
-    }
-    // The reads' faults are the reads': ten reads with a fault each beside
-    // twenty scans with none ask nothing, and with one of the scans' own
-    // they ask.
-    window(10, 20, 0);
-    assert!(!asks(), "the reads' faults: {:?}", db.zpage_counts());
-    window(10, 20, 1);
-    assert!(asks(), "the scans' own fault: {:?}", db.zpage_counts());
-    // A window with no scan says nothing of them: after scans that
-    // faulted, reads that fault leave the walks asking, and after scans
-    // that did not, they leave them not.
-    window(0, 20, 1);
-    window(10, 0, 0);
-    assert!(asks(), "the word stands: {:?}", db.zpage_counts());
-    window(10, 0, 0);
-    assert!(!asks(), "and stands off: {:?}", db.zpage_counts());
-    // In a long window the scans say as the window counts them: those
-    // among its first sixty-four operations for themselves, and the ones
-    // after them by their stamps, one in sixteen, scaled to their count.
-    // A read and sixty-three scans that fault nothing, then eight hundred
-    // scans with a fault at every other: some fifty of the eight hundred
-    // are stamped, with some twenty-five faults, which scaled are four
-    // hundred, and the walks ask; the stamps' faults unscaled are under
-    // one in twenty of the scans, and the first sixty-four's are none.
-    // The window before the long one closed, the long one opened; then
-    // the long one closed and a short one opened.
-    let long = |n: u64| {
-        inject
-            .window_ops
-            .store(n, std::sync::atomic::Ordering::Release)
-    };
-    let scans = |n: usize, faulting: fn(usize) -> bool| {
-        for i in 0..n {
-            if faulting(i) {
-                inject.add_faults(1);
-            }
-            r.scan(&keys[(i * 13) % keys.len()], 2, kv(&mut |_, _| {}))
-                .unwrap();
-        }
-    };
-    long(8192);
-    close_window(&db, &r, &keys[0]);
-    scans(63, |_| false);
-    scans(800, |i| i % 2 == 0);
-    long(512);
-    close_window(&db, &r, &keys[0]);
-    assert!(asks(), "the stamped scans' own: {:?}", db.zpage_counts());
-    // And the other way: the walks asking, then a read and sixty-three
-    // scans with a fault each and three thousand with none, which are
-    // sixty-three faults in three thousand and sixty-three scans and ask
-    // nothing; the first sixty-four's alone are a fault a scan, and every
-    // stamp's faults over the stamps are one in four.
-    window(0, 20, 1);
-    long(8192);
-    close_window(&db, &r, &keys[0]);
-    scans(63, |_| true);
-    scans(3000, |_| false);
-    long(512);
-    close_window(&db, &r, &keys[0]);
-    assert!(
-        !asks(),
-        "sixty-three faults in three thousand scans: {:?}",
-        db.zpage_counts()
-    );
-    let c = db.zpage_counts();
-    assert_eq!((c.gate, c.census_moved), (2, moved), "{c:?}");
-    drop(r);
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The ask moves the count it is decided by: a page asked for is no fault
-/// of the walk that reaches it. Fed back -- forty walks a window that
-/// fault one in two where they did not ask and at a residue where they
-/// did -- a residue at the line keeps the handle asking window after
-/// window, and one under it has the handle ask in every other window,
-/// each window without the ask the look that finds the faults again.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_scans_ask_fed_back_holds_at_the_line_and_alternates_under_it() {
-    let (dir, db, _model, inject, r, keys, _) =
-        compact_store_with("scan-ahead-fed-back", 1 << 20, |_| {});
-    // Every operation stamped, as in the test above.
+    // is stamped.
     inject
         .window_ops
         .store(512, std::sync::atomic::Ordering::Release);
     close_window(&db, &r, &keys[0]);
     let moved = db.zpage_counts().census_moved;
-    // A window of forty long walks, with `residue` faults among them where
-    // they asked and twenty where they did not: whether they asked. The
-    // first walk says which, and the second takes the faults.
-    let window = |residue: u64| -> bool {
-        let before = db.zpage_counts().prefetches;
+    // Windows of forty scans that each ask, with the pages their asks had
+    // read and the faults they took: the asks made, and the faults counted.
+    let window = |pages: u64, faults: u64| -> (u64, u64) {
+        let b = db.zpage_counts();
         for i in 0..40 {
-            if i == 1 {
-                let asked = db.zpage_counts().prefetches - before;
-                inject.add_faults(if asked > 0 { residue } else { 20 });
-            }
+            inject.add_asked(pages);
+            inject.add_faults(faults);
             r.scan(&keys[(i * 13) % keys.len()], 500, kv(&mut |_, _| {}))
                 .unwrap();
         }
-        let asked = db.zpage_counts().prefetches - before;
-        assert!(
-            asked == 0 || asked == 40,
-            "a window's walks ask all or none: {asked}"
-        );
+        let asks = db.zpage_counts().prefetches - b.prefetches;
         close_window(&db, &r, &keys[0]);
-        asked > 0
+        let c = db.zpage_counts();
+        assert_eq!(c.census_scans - b.census_scans, 40, "{c:?}");
+        (asks, c.census_scan_faults - b.census_scan_faults)
     };
-    // Two faults in forty walks is the line: the first window, which did
-    // not ask, turns the ask on, and it stays.
-    let held: Vec<bool> = (0..5).map(|_| window(2)).collect();
-    assert_eq!(held, [false, true, true, true, true], "at the line");
-    // One in forty is under it: the window that asked turns the ask off,
-    // and the next, which faults as before, turns it on.
-    let turned: Vec<bool> = (0..6).map(|_| window(1)).collect();
-    assert_eq!(
-        turned,
-        [true, false, true, false, true, false],
-        "under the line"
-    );
+    let (asks, counted) = window(100, 0);
+    assert!(asks >= 40 && counted == asks, "{counted} of {asks} asks");
+    assert_eq!(window(1, 0).1, 40, "one page is one wait");
+    assert_eq!(window(0, 0), (asks, 0), "asks that had nothing read");
+    assert_eq!(window(100, 9), (asks, 360), "more faults than asks");
+    // A read by key asks for nothing, and pages the thread had read for
+    // something else are no fault of it.
+    let b = db.zpage_counts();
+    for i in 0..40 {
+        inject.add_asked(3);
+        r.count(&keys[(i * 13) % keys.len()]).unwrap();
+    }
+    close_window(&db, &r, &keys[0]);
     let c = db.zpage_counts();
+    assert_eq!(c.census_read_faults - b.census_read_faults, 0, "{c:?}");
     assert_eq!((c.gate, c.census_moved), (2, moved), "{c:?}");
     drop(r);
     db.close().unwrap();

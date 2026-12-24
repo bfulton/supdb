@@ -2592,8 +2592,8 @@ pub fn run(
                             .map(|b| format!("{:.2} GB", b as f64 / 1e9))
                             .unwrap_or_else(|| "-".into());
                         // A bounded pass's self-check per phase: the operating
-                        // threads' device bytes cover their major faults, which
-                        // cover the group's refaults, or the counts are odd and
+                        // threads' device bytes cover their major faults, and the
+                        // process's the group's refaults, or the counts are odd and
                         // the line says so before anyone reads the cells.
                         let counts = one.counts_verdicts();
                         log(&format!(
@@ -3425,10 +3425,11 @@ struct PhaseCounts {
     /// The device's read ticks over its read I/Os across the phase,
     /// device-wide; none where the device's stat file is unreadable.
     read_us_per_io: Option<f64>,
-    /// `read_bytes / 4096 >= majfaults >= refaults`: every major fault
-    /// read at least a page from the device, and a refault is a major
-    /// fault of a page the group had and lost. A phase that fails it has
-    /// a count that is not what its name says, and the pass line says so.
+    /// The threads' device bytes hold a page a major fault of theirs, and the
+    /// process's a page a refault, which is a page the group had, lost and
+    /// read again: by a fault, or by an ask for it ahead of one, which
+    /// brings in many pages for one fault or for none. A phase that fails it
+    /// has a count that is not what its name says, and the pass line says so.
     plausible: bool,
     /// The three raw counts the check was made on -- the operating
     /// threads' device bytes, their major faults and the group's refaults
@@ -3659,7 +3660,7 @@ impl<'a> Counting<'a> {
                 bg_read_bytes_per_op: per(process.saturating_sub(own_read)),
                 refaults_per_op: per(refaults),
                 read_us_per_io,
-                plausible: own_read / 4096 >= own_majflt && own_majflt >= refaults,
+                plausible: own_read / 4096 >= own_majflt && process / 4096 >= refaults,
                 own_read,
                 own_majflt,
                 refaults,

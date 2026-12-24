@@ -3319,8 +3319,8 @@ pub(super) struct Slot {
     pub(super) zwparts: AtomicU64,
     pub(super) zwpartbytes: AtomicU64,
     pub(super) zwpartof: AtomicU64,
-    /// Walks that asked for the pages after their first
-    /// (`Options::zpages_scan_prefetch`).
+    /// The asks scans and builds made for the pages they were to read
+    /// (`zfile::ZFile::ask_next`).
     pub(super) zprefetches: AtomicU64,
     /// The cursor walks' page views built and groups asked for ahead.
     pub(super) zviews: AtomicU64,

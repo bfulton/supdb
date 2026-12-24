@@ -1244,7 +1244,6 @@ impl Reader {
         self.zbump_by(|s| &s.zscangroups, r.decoded);
         self.zbump_by(|s| &s.zinplace, r.inplace);
         self.zbump_by(|s| &s.znopagescans, r.nopage);
-        self.zbump_by(|s| &s.zprefetches, r.prefetches);
         self.zbump_by(|s| &s.zaheads, r.aheads);
         match r.end {
             zfile::ScanEnd::Served => {
@@ -1406,12 +1405,44 @@ impl Reader {
         seg.z.get().filter(|z| !z.damaged())
     }
 
+    /// A scan's first ask of a partition its form file serves, made before
+    /// its seek touches a page of it: the pages of the `want` keys from
+    /// `key` on, asked for together (`zfile::ZFile::ask_first`). What the
+    /// scan holds of it through the partition, for the asks after it
+    /// (`ask_on`): nothing where its handle's asks are off, which is all a
+    /// scan over pages in memory pays.
+    #[inline(always)]
+    pub(super) fn ask_seek(&self, seg: &Seg, key: &[u8], want: usize) -> zfile::ZAsk {
+        match self.zc(seg) {
+            Some(z) if self.zmemo.scan_asks(want) => {
+                let (ask, asked) = z.ask_first(&self.zmemo, key, want);
+                self.zbump_by(|s| &s.zprefetches, u64::from(!asked.is_empty()));
+                ask
+            }
+            _ => zfile::ZAsk::NONE,
+        }
+    }
+
+    /// A scan's next ask of a partition, once its walk has come to the rank
+    /// the last one said (`zfile::ZAsk::at`): it stands at `rank` and wants
+    /// `want` keys more.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn ask_on(&self, seg: &Seg, ask: &mut zfile::ZAsk, rank: usize, want: usize) {
+        match self.zc(seg) {
+            Some(z) => {
+                let asked = z.ask_next(&self.zmemo, ask, rank, want);
+                self.zbump_by(|s| &s.zprefetches, u64::from(!asked.is_empty()));
+            }
+            // Out of service since: the raw form's pages from here on.
+            None => *ask = zfile::ZAsk::NONE,
+        }
+    }
+
     /// `Blob::scan_at` for the block cache: the `n` records from `rank`
     /// handed to `f`, through the form file where `zc` says so
     /// (`part_scan_z`, each run between two cuts a walk of its own and
-    /// counted as one) and through the door otherwise. A run that stops
-    /// short of `n` is the raw form's own damage, named as the raw walk
-    /// names it, so a caller asks for what the partition has.
+    /// counted as one) and through the door otherwise.
     pub(super) fn cache_scan<F: FnMut(&[u8], &[u8])>(
         &self,
         seg: &Seg,
@@ -1419,18 +1450,24 @@ impl Reader {
         n: usize,
         f: &mut F,
     ) -> Result<usize> {
-        let got = if self.zc(seg).is_some() {
-            self.part_scan_z(seg, rank, n, f)?
+        if self.zc(seg).is_some() {
+            whole_run(self.part_scan_z(seg, rank, n, f)?, n)
         } else {
-            seg.hot_scan(n);
-            self.raw_scan(seg, rank, n, f)?
-        };
-        if got < n {
-            return Err(err(
-                "segment scan: a partition's walk stopped short of its key count",
-            ));
+            self.raw_run(seg, rank, n, f)
         }
-        Ok(got)
+    }
+
+    /// `cache_scan` of a partition the raw form serves.
+    #[inline]
+    pub(super) fn raw_run<F: FnMut(&[u8], &[u8])>(
+        &self,
+        seg: &Seg,
+        rank: usize,
+        n: usize,
+        f: &mut F,
+    ) -> Result<usize> {
+        seg.hot_scan(n);
+        whole_run(self.raw_scan(seg, rank, n, f)?, n)
     }
 
     /// A walk of `n` of the partition's raw records from `rank`, with its
@@ -1563,9 +1600,6 @@ impl Reader {
     /// `scan` probe).
     #[inline(never)]
     pub(super) fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, bool) {
-        if self.zc(seg).is_some() {
-            return self.cache_seek_exact(seg, cursor, 0);
-        }
         let keys = seg.blob.keys();
         let (rank, exact) = seg.ord.seek_exact_hint(
             cursor,
@@ -1578,6 +1612,48 @@ impl Reader {
         );
         let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(cursor));
         (rank, same)
+    }
+
+    /// `scan_seek` through the form file (`cache_seek_exact`), for a scan
+    /// that wants `want` keys: between the ask for the pages it will read
+    /// (`ask_seek`) and the one for what the key's place in its page left
+    /// out of that, and what the scan holds of the two from there on.
+    #[inline(never)]
+    pub(super) fn scan_seek_z(
+        &self,
+        seg: &Seg,
+        cursor: &[u8],
+        want: usize,
+    ) -> (usize, bool, zfile::ZAsk) {
+        let mut ask = self.ask_seek(seg, cursor, want);
+        let (rank, same) = self.cache_seek_exact(seg, cursor, 0);
+        if rank >= ask.at {
+            self.ask_on(seg, &mut ask, rank, want);
+        }
+        (rank, same, ask)
+    }
+
+    /// The `n` records from `rank` handed to `f` through the form file, a
+    /// scan's one walk of a partition with nothing laid over it: cut where
+    /// it comes to the scan's next ask (`ask_on`), at a page's first rank,
+    /// so that no group is opened twice for it.
+    #[inline(never)]
+    pub(super) fn scan_run_z<F: FnMut(&[u8], &[u8])>(
+        &self,
+        seg: &Seg,
+        ask: &mut zfile::ZAsk,
+        rank: usize,
+        n: usize,
+        f: &mut F,
+    ) -> Result<usize> {
+        let (mut at, end) = (rank, rank + n);
+        while at < end {
+            if at >= ask.at {
+                self.ask_on(seg, ask, at, end - at);
+            }
+            at += self.cache_scan(seg, at, end.min(ask.at) - at, f)?;
+        }
+        Ok(n)
     }
 
     /// The block whose key range holds `key`, and the key's cut as the
@@ -1827,7 +1903,6 @@ impl Reader {
                 self.zbump_by(|s| &s.zscangroups, c.decoded);
                 self.zbump_by(|s| &s.zinplace, c.inplace);
                 self.zbump_by(|s| &s.znopagescans, c.nopage);
-                self.zbump_by(|s| &s.zprefetches, c.prefetches);
                 self.zbump_by(|s| &s.zviews, c.views);
                 self.zbump_by(|s| &s.zaheads, c.aheads);
                 self.zbump_by(|s| &s.zsteps, c.steps);
@@ -3768,4 +3843,17 @@ impl Reader {
         self.publish_snapshot(&kept);
         true
     }
+}
+
+/// `got` of the `n` records a walk of a partition was asked for, all of
+/// them: one that stops short is the raw form's own damage, named as the raw
+/// walk names it, so a caller asks for what the partition has.
+#[inline(always)]
+fn whole_run(got: usize, n: usize) -> Result<usize> {
+    if got < n {
+        return Err(err(
+            "segment scan: a partition's walk stopped short of its key count",
+        ));
+    }
+    Ok(got)
 }

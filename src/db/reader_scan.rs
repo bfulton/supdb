@@ -214,6 +214,9 @@ impl Reader {
         // an allocation of its own, so reading one is a cold line of its
         // own on a scan that streams past the cache.
         let bookkeep = self.cache_binds();
+        // One short of no limit, which is how a partition's reader has it that
+        // there is no scan behind it (`PartReader::left`).
+        let limit = limit.min(usize::MAX - 1);
         let mut seen = 0usize;
         let mut cursor: &[u8] = from;
         // The partitions tile the key space in order, so the first that
@@ -236,7 +239,12 @@ impl Reader {
             // the seek answers rank zero, the table's one block is
             // walked as the overlay alone.
             let keys = seg.blob.keys();
-            let (rank, same) = self.scan_seek(seg, cursor);
+            let (rank, same, mut ask) = if shared.on {
+                self.scan_seek_z(seg, cursor, limit - seen)
+            } else {
+                let (rank, same) = self.scan_seek(seg, cursor);
+                (rank, same, zfile::ZAsk::NONE)
+            };
             let owner = if same { rank } else { rank.saturating_sub(1) };
             let nblocks = seg.blocks();
             let tables = self.fs().tables.borrow();
@@ -270,8 +278,11 @@ impl Reader {
                             self.zbump(|s| &s.zwillneedasks);
                         }
                     }
-                    shared.wants(limit - seen);
-                    seen += self.cache_scan(seg, rank, want, &mut *f)?;
+                    seen += if shared.on {
+                        self.scan_run_z(seg, &mut ask, rank, want, &mut *f)?
+                    } else {
+                        self.raw_run(seg, rank, want, &mut *f)?
+                    };
                 }
                 match &seg.hi {
                     Some(h) => {
@@ -288,9 +299,15 @@ impl Reader {
             // same span from the same rank, issued twice.
             let mut fetched = false;
             let mut takes = 0u64;
+            // The first block past where the scan next asks for pages.
+            let mut upto = ask.at.div_ceil(CACHE_BLOCK);
             while seen < limit && b < nblocks {
                 let lo = b * CACHE_BLOCK;
                 let hi = ((b + 1) * CACHE_BLOCK).min(keys);
+                if b >= upto {
+                    self.ask_on(seg, &mut ask, lo, limit - seen);
+                    upto = ask.at.div_ceil(CACHE_BLOCK);
+                }
                 let mut own = (!self.opts.zpages_scan_cursor()).then(|| PartReader::new(self, seg));
                 let pr: &mut PartReader<'_> = match own.as_mut() {
                     Some(p) => p,
@@ -529,7 +546,7 @@ impl Reader {
                         // paid the form file's dispatch per block. A walk
                         // without the snapshot cannot build, and stops as
                         // before.
-                        while b + 1 < nblocks && run_hi - start < limit - seen {
+                        while b + 1 < nblocks.min(upto) && run_hi - start < limit - seen {
                             let next = b + 1;
                             if table.slots[next].is_none()
                                 && !(canonical && complete)
@@ -1649,10 +1666,12 @@ impl Reader {
             // group across the unsealed keys it meets
             // (`zfile::ZCursor::walk_until`).
             if self.z_on() && seg.z.get().is_some() {
+                let ask = self.ask_seek(seg, cursor, limit - seen);
                 if let PWalk::Z(c) = self.pwalk_seek(seg, cursor) {
                     seen = self.scan_partition_cursor(
                         seg,
                         c,
+                        ask,
                         limit,
                         seen,
                         &mut mc,
@@ -1768,6 +1787,7 @@ impl Reader {
         &self,
         seg: &Seg,
         mut c: zfile::ZCursor<'_>,
+        mut ask: zfile::ZAsk,
         limit: usize,
         mut seen: usize,
         mc: &mut SnapCursor,
@@ -1777,11 +1797,19 @@ impl Reader {
         f: &mut F,
     ) -> Result<usize> {
         while seen < limit {
+            if c.rank() >= ask.at {
+                self.ask_on(seg, &mut ask, c.rank(), limit - seen);
+            }
             let next = unsealed.peek(*mc);
-            let (n, at) = c.walk_until(next.map(|(uk, _)| uk), limit - seen, f)?;
+            // To the scan's limit, or to where it asks for more pages.
+            let run = (limit - seen).min(ask.at - c.rank());
+            let (n, at) = c.walk_until(next.map(|(uk, _)| uk), run, f)?;
             seen += n;
             if seen >= limit {
                 break;
+            }
+            if n == run {
+                continue;
             }
             // The walk stands at the unsealed key's place, or at the end of
             // this partition's keys: the same rule as the walk by rank for
@@ -1976,9 +2004,14 @@ impl Reader {
         // use until that turn's end.
         let mut pi = self.first_reaching(np, from);
         let mut pw: Option<PWalk> = None;
+        let mut ask = zfile::ZAsk::NONE;
         while pi < np {
             let s = &parts[pi];
+            ask = self.ask_seek(s, s.cursor_from(from), limit);
             let w = self.pwalk_seek(s, s.cursor_from(from));
+            if w.rank() >= ask.at {
+                self.ask_on(s, &mut ask, w.rank(), limit);
+            }
             let has = w.key().is_some();
             pw = Some(w);
             if has || routed {
@@ -1996,11 +2029,15 @@ impl Reader {
             if padv {
                 padv = false;
                 if let Some(w) = pw.as_mut() {
+                    if w.rank() + 1 >= ask.at {
+                        self.ask_on(&parts[pi], &mut ask, w.rank() + 1, limit - seen);
+                    }
                     w.advance();
                 }
                 while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
                     pi += 1;
                     self.pwalk_close(pw.take());
+                    ask = self.ask_seek(&parts[pi], &parts[pi].lo, limit - seen);
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                 }
             }
@@ -2011,6 +2048,7 @@ impl Reader {
                 {
                     pi += 1;
                     self.pwalk_close(pw.take());
+                    ask = self.ask_seek(&parts[pi], &parts[pi].lo, limit - seen);
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                     l0 = seek_l0(pi, parts[pi].lo.as_slice());
                 }

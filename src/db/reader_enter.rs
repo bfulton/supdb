@@ -543,7 +543,7 @@ impl Reader {
             true
         };
         if w.counting {
-            w.f0 = self.zcensus_faults().unwrap_or(u64::MAX);
+            w.r0 = self.zcensus_reads();
             (w.c0, w.t0) = zstamp();
         }
         // A test's faults for this operation fall inside it: past the
@@ -595,8 +595,8 @@ impl Reader {
 
     /// The census's hook at an operation's end: the operation's wall goes
     /// onto the window's busy wall, its thread's CPU onto the window's
-    /// CPU and its thread's major faults onto the window's faults, its
-    /// class's, by what the start read (`zstamp`, `zcensus_faults`). Called
+    /// CPU and its waits on the device onto the window's faults, its
+    /// class's, by what the start read (`zstamp`, `zcensus_reads`). Called
     /// behind the flag
     /// and the stamp word, which the begin hook sets for the operations
     /// the stride stamps and for no other.
@@ -605,7 +605,7 @@ impl Reader {
         let mut w = self.zwin.get();
         debug_assert!(w.counting);
         let (c1, t1) = zstamp();
-        let f1 = self.zcensus_faults();
+        let r1 = self.zcensus_reads();
         let cpu = match self.opts.inject().and_then(|i| i.op_cpu()) {
             Some(d) => d.as_nanos().min(u64::MAX as u128) as u64,
             None => c1.saturating_sub(w.c0),
@@ -619,13 +619,13 @@ impl Reader {
         let (h, c) = (usize::from(w.tail), usize::from(w.scan));
         w.busy[h] = w.busy[h].saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
         w.opcpu[h][c] = w.opcpu[h][c].saturating_add(cpu);
-        // The operation's faults: its thread's at its end less its
+        // The operation's faults: by its thread's reads at its end and its
         // thread's at its start, one thread's, since an operation holds
         // the handle from the one to the other. Unread at either end, the
         // window has a stamped operation whose faults nobody knows.
-        match f1 {
-            Some(f1) if w.f0 != u64::MAX => {
-                w.opflt[h][c] = w.opflt[h][c].saturating_add(f1.saturating_sub(w.f0));
+        match (w.r0, r1) {
+            (Some(r0), Some(r1)) => {
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(r1.waits(r0));
             }
             _ => w.lost = true,
         }
@@ -643,15 +643,19 @@ impl Reader {
             .or(self.pin_slot.filter(|_| self.attn.get() & ATTN_CENSUS != 0))
     }
 
-    /// The thread's major faults, from the seam where a test injects them
-    /// and from the platform otherwise; `None` where the one asked has
-    /// none, and a window with a stamped operation unread is dropped as
-    /// moved.
-    pub(super) fn zcensus_faults(&self) -> Option<u64> {
-        match self.opts.inject() {
-            Some(i) => i.faults(),
-            None => zfile::thread_major_faults(),
-        }
+    /// What the thread has had the device read, from the seam where a test
+    /// injects it and from the platform otherwise, with the asks the
+    /// handle's scans have made; `None` where the one asked has none, and a
+    /// window with a stamped operation unread is dropped as moved.
+    pub(super) fn zcensus_reads(&self) -> Option<zfile::ThreadReads> {
+        let read = match self.opts.inject() {
+            Some(i) => i.thread_reads(),
+            None => zfile::thread_reads(),
+        };
+        read.map(|r| zfile::ThreadReads {
+            asks: self.own().zprefetches.load(AtomicOrdering::Relaxed),
+            ..r
+        })
     }
 
     /// Opens a window at this operation.
@@ -768,14 +772,6 @@ impl Reader {
         let (rops, rflt) = by_class(0);
         let (sops, sflt) = by_class(1);
         let partial = (w.reads > 0 && rops == 0) || (w.scans > 0 && sops == 0);
-        // The handle's scans ask ahead from here on where this window's
-        // scans, as it counted them, took a fault in `ZSCAN_AHEAD_PER` or
-        // more, and ask nothing where they took fewer; a window that
-        // counted no scan says nothing of them, and the word stands.
-        if sops > 0 {
-            self.zmemo
-                .set_ahead(sflt.saturating_mul(ZSCAN_AHEAD_PER) >= sops);
-        }
         // The stamped operations' sums over the window: the head's, and
         // the tail's scaled to its operations where the draws skipped
         // some. Their wall, their CPU and their faults alike, which are

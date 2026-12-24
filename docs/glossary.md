@@ -323,8 +323,13 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   from what the store measures of itself. Its phases are fits, suspect,
   building, compact and trial (`ZSelect`, `zselect::Phase`,
   `ZPages::Auto`).
-- **census.** The controller's count of operations and major faults, taken
-  by the handles (`zselect::Input`).
+- **census.** The controller's count of operations and of their waits on
+  the device, major faults or asks, taken by the handles
+  (`zselect::Input`).
+- **ask, look.** The advice (`MADV_WILLNEED`) by which a scan has the pages
+  it will read brought in together before it reads the first
+  (`zfile::ZAsk`), and the `mincore` by which its handle finds whether they
+  are in memory already (`ZFile::ask_pays`).
 - **trial.** The controller serving the raw form again, form files still
   attached, to see whether it now fits (`Phase::Trial`).
 - **dwell.** The least time between two switches of the gate

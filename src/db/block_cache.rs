@@ -781,7 +781,7 @@ pub(super) fn prefetch_block(
 ) {
     // The partition's records are asked for only where the walk will read
     // them raw: under the form file the walk's pages are the form's, which
-    // asks for them itself (`ZFile::ask_ahead`), and the directory read the
+    // the scan asks for (`Reader::ask_seek`), and the directory read the
     // span needs is a touch of the raw index.
     let ranks = || {
         let Some(blob) = blob else { return };

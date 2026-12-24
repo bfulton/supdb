@@ -386,19 +386,20 @@ pub(super) struct ZWindow {
     /// The wall at the open, and the stamped operations' sums, the
     /// head's first and the tail's second (`head`): their busy wall, ns,
     /// and, by class within each, a read's first and a scan's second,
-    /// their thread's CPU, ns, and their thread's major faults.
+    /// their thread's CPU, ns, and their faults: how often they waited on
+    /// the device (`zfile::ThreadReads::waits`).
     pub(super) opened: std::time::Instant,
     pub(super) busy: [u64; 2],
     pub(super) opcpu: [[u64; 2]; 2],
     pub(super) opflt: [[u64; 2]; 2],
     /// The operation in progress began at, by the wall, by its thread's
-    /// CPU clock and by its thread's major faults (`u64::MAX`: unread),
+    /// CPU clock and by what its thread had read by then (`None`: unread),
     /// and whether it is one the window counted: the
     /// writer's operations end in the same hook as its reads, and a put's
     /// or a commit's wall is no read's.
     pub(super) t0: std::time::Instant,
     pub(super) c0: u64,
-    pub(super) f0: u64,
+    pub(super) r0: Option<zfile::ThreadReads>,
     pub(super) counting: bool,
     /// The window's head and its tail. The head is the operations
     /// stamped every one, their wall, their CPU and their faults read at
@@ -430,7 +431,7 @@ pub(super) const ZWINDOW_TICKS: u64 = 3;
 /// (`zdrawn`); every operation of a shorter window is stamped, and the
 /// first `ZBUSY_HEAD` of a longer one. A stamp is four calls into the
 /// kernel, two of the thread's CPU clock and two of its faults (`zstamp`,
-/// `Reader::zcensus_faults`): 191-200 ns a read of the clock and
+/// `Reader::zcensus_reads`): 191-200 ns a read of the clock and
 /// 160-165 ns a read of the faults where MySup was measured, 0.72 µs a
 /// stamp by their sum, which is under three quarters of a millisecond of
 /// the hundred a window of 1023 lasts, and for a longer one 46 µs for its
@@ -447,18 +448,6 @@ pub(super) const ZBUSY_SAMPLED_FROM: u32 = 1024;
 /// are summed apart, the tail scaled by its own stamps, so the head's
 /// operations stand for themselves and no more (`zdrawn`).
 pub(super) const ZBUSY_HEAD: u32 = zselect::MIN_EVIDENCE_OPS as u32;
-/// A handle's scans ask for the pages they will cross after their first
-/// (`zfile::ZMemo::asks_ahead`) where the scans of its last window that
-/// counted any took one fault in this many or more: the design's 3.5,
-/// 0.05 a scan. Out of core a walk through the compact form faults on
-/// each page it crosses in turn; asked for at once, the pages after the
-/// first come in while the walk decodes the first. MySup's ranges of a
-/// hundred rows under a gibibyte faulted 4.47 times a scan, and 0.75
-/// with every walk asking (its `bench/runs/m2-first`). In core the scans
-/// fault nothing and ask nothing, where the advice would be a call into
-/// the kernel a scan for pages that are there.
-pub(super) const ZSCAN_AHEAD_PER: u64 = 20;
-
 /// Whether an operation of a long window's tail is stamped: one chance in
 /// `stride`, drawn for each operation by itself. Counted off one in
 /// sixteen, a handle
@@ -490,7 +479,7 @@ pub(super) fn zdrawn(draw: &mut u32, stride: u32) -> bool {
 /// either way round. The cost of a read carries the one call, a read
 /// through either form alike. The operation's faults are read outside
 /// both spans, before this at its start and after it at its end
-/// (`Reader::zcensus_faults`), so the two calls that read them are in
+/// (`Reader::zcensus_reads`), so the two calls that read them are in
 /// neither.
 #[inline]
 pub(super) fn zstamp() -> (u64, std::time::Instant) {
@@ -518,7 +507,7 @@ impl ZWindow {
             opflt: [[0; 2]; 2],
             t0: now,
             c0: 0,
-            f0: 0,
+            r0: None,
             counting: false,
             head: 0,
             hops: [0; 2],

@@ -2918,7 +2918,8 @@ fn a_store_whose_cache_follows_its_room_holds_what_the_room_allows() {
 /// for reads far apart, read from the device by itself where its chunk is
 /// decrypted, so a walk that asked for nothing waited once a page. In
 /// either body; a walk of a few keys, inside its page, asks for nothing;
-/// and the same store in the clear leaves its walks to the option.
+/// and so does every walk of the same store in the clear, whose pages are
+/// found in memory.
 #[test]
 fn a_walk_through_a_form_file_under_a_cipher_asks_for_the_pages_it_will_cross() {
     for (stride, name) in [(true, "walkasks-stride"), (false, "walkasks-block")] {
@@ -2986,7 +2987,7 @@ fn a_walk_through_a_form_file_under_a_cipher_asks_for_the_pages_it_will_cross() 
             if clear {
                 assert_eq!(
                     long.prefetches, 0,
-                    "{name}: a mapped file's walk is the option's: {long:?}"
+                    "{name}: a mapped file in memory: {long:?}"
                 );
             } else {
                 assert!(
