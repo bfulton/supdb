@@ -989,7 +989,7 @@ impl Pager {
     }
 
     /// A test's: the cache full at its floor from here on.
-    #[cfg(all(test, feature = "cipher"))]
+    #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
     pub(crate) fn press(&self) {
         self.floored.store(true, Ordering::Relaxed);
         self.set_budget(0);
