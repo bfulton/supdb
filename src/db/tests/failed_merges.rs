@@ -688,15 +688,19 @@ fn a_form_that_cannot_be_made_dense_leaves_no_block_called_clean() {
     // Past four keys, and a key in a block with no form, for which the
     // fill walks the tables and meets the other.
     put(&mut db, &[0, lo + 3, lo + 4, lo + 5, lo + 6]);
-    let _op = db.op();
-    crate::bytes::wait_for("the forms at the last commit", || {
-        db.state().forms_at.load(AtomicOrdering::Acquire) == db.mem().committed_log()
-    });
-    drop(_op);
+    // The whole pass waited for, and not the forms' position: a pass lent
+    // to publishes that ahead of its fill, and what the fill says of the
+    // table after it (`Reader::fill_forms`).
+    db.hold_for_upkeep();
     assert!(unmade(&db) > 0, "premise: a dense form over the damage");
     // The claim itself: the block carries a mark that has a reader build
     // its own (`publish_marker`), so no scan here tells it from a true one.
     let _op = db.op();
+    assert_eq!(
+        db.state().forms_at.load(AtomicOrdering::Acquire),
+        db.mem().committed_log(),
+        "premise: the forms at the last commit"
+    );
     assert!(
         !db.state().forms_complete.load(AtomicOrdering::Acquire),
         "the forms are called whole over a block that has none"
