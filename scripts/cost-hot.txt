@@ -354,6 +354,16 @@ scan_at_probe::scans
 # compiler leaves out of line of it.
 +land: supdb::db::Maint::merge_opts 0.0016
 +land: alloc::boxed::box_new_uninit 0.001
+# The same over thousands of partitions: a landing asks each whether it is
+# small enough to join, so that a store flushed in small batches keeps few; a
+# plan adds up the deletes over each range, so that a queue's are merged by
+# them; a segment holds the count of its records with no value, which that sum
+# is of, where it held whether there is one; and a join's start and landing.
++land_many: supdb::db::Maint::join_ranges 1.98
++land_many: supdb::db::Reader::merge_due_in 1.59
++land_many: supdb::db::Seg::open_full 0.146
++land_many: supdb::db::Maint::join_merge 0.0368
++land_many: supdb::db::Maint::merge_opts 0.0032
 # Once a segment: the path beside which a writer of its caller's puts the
 # blocks it holds past a bound, made and dropped, and once a piece, whether the
 # writer spreads its syncs, in either layout.
