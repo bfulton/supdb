@@ -2426,28 +2426,7 @@ impl Maint {
     pub(super) fn drain(&mut self) -> Result<()> {
         self.retry_failing();
         if !(self.opts.compact() && self.opts.partition_on_flush) {
-            // A flush that does not partition promises its seal's landing,
-            // which the ask joined before this, and leaves the merges to
-            // the background: one in flight is not the flush's to wait
-            // for. Joined here, the closing sync of a shuffled load waited
-            // out a merge of the whole store begun at the load's last
-            // trigger, 1.1 to 1.4 s at three million keys, in about half
-            // the loads. What the drain would schedule is owed to that
-            // merge's landing instead (`flush_owed`).
-            self.join_finished()?;
-            // One that failed is scheduled again below, at once.
-            self.end_the_wait();
-            if !self.compacting.is_empty() {
-                // What is owed is what `flush_schedule` decides at the
-                // landing, nothing where the flush schedules nothing.
-                self.flush_owed = true;
-                SealCounts::add(&self.shared.seal_counts.drains_owed, 1);
-                // Inline, the commit that finds the merge finished lands
-                // it (`Db::flush_merge_finished`).
-                self.flush_merge = true;
-                return Ok(());
-            }
-            return self.flush_schedule();
+            return self.and_join(Maint::drain_to_background);
         }
         self.join_compact()?;
         // One nobody asked for failed in silence there (`join_merge`): its
@@ -2478,6 +2457,32 @@ impl Maint {
         }
     }
 
+    /// `drain` where the flush does not partition.
+    fn drain_to_background(&mut self) -> Result<()> {
+        // A flush that does not partition promises its seal's landing,
+        // which the ask joined before this, and leaves the merges to
+        // the background: one in flight is not the flush's to wait
+        // for. Joined here, the closing sync of a shuffled load waited
+        // out a merge of the whole store begun at the load's last
+        // trigger, 1.1 to 1.4 s at three million keys, in about half
+        // the loads. What the drain would schedule is owed to that
+        // merge's landing instead (`flush_owed`).
+        self.join_finished()?;
+        // One that failed is scheduled again below, at once.
+        self.end_the_wait();
+        if !self.compacting.is_empty() {
+            // What is owed is what `flush_schedule` decides at the
+            // landing, nothing where the flush schedules nothing.
+            self.flush_owed = true;
+            SealCounts::add(&self.shared.seal_counts.drains_owed, 1);
+            // Inline, the commit that finds the merge finished lands
+            // it (`Db::flush_merge_finished`).
+            self.flush_merge = true;
+            return Ok(());
+        }
+        self.flush_schedule()
+    }
+
     /// The merges in flight joined, those that failed and may be made yet
     /// made again (`settle_failed`), and then every range due by its deletes
     /// merged (`dead_due`): a settle that joined alone ended the chain the
@@ -2487,17 +2492,22 @@ impl Maint {
     /// as it was. `Options::merge_chains` off leaves what it left.
     pub(super) fn settle_merges(&mut self) -> Result<()> {
         self.join_compact()?;
+        let waits = self.joins_waiting();
         if !self.failing.is_empty() && self.opts.compact() {
             self.settle_failed()?;
         }
-        if !(self.opts.compact() && self.opts.merge_chains()) {
-            return Ok(());
+        let chains = self.opts.compact() && self.opts.merge_chains();
+        let dead = chains && self.range_behind(usize::MAX);
+        if dead {
+            self.settle_dead()?;
         }
-        if self.range_behind(usize::MAX) {
-            return self.settle_dead();
+        self.joins_wait_on(waits);
+        match (chains, dead) {
+            (false, _) => Ok(()),
+            (_, true) => self.join_emptied(),
+            // What the merge landed here emptied, as the merges a settle makes.
+            (_, false) => self.fold_emptied(),
         }
-        // What the merge landed here emptied, as the merges a settle makes.
-        self.fold_emptied()
     }
 
     /// Every merge and promotion that failed for what may pass, made again
@@ -2588,7 +2598,13 @@ impl Maint {
                 }));
             }
         }
-        // What the deletes emptied, as a landing joins it.
+        Ok(())
+    }
+
+    /// What the merges of `settle_dead` emptied, joined as a landing joins it.
+    #[cold]
+    #[inline(never)]
+    fn join_emptied(&mut self) -> Result<()> {
         let mut parts = usize::MAX;
         while self.join_ranges(false)? {
             self.join_compact()?;
@@ -3391,14 +3407,20 @@ impl Maint {
     }
 
     /// `plan_merges` outside a landing. A plan lands the merges it finds
-    /// ended (`plan_once`), and then looks for what may be joined as their
-    /// landing would have (`collect`): in a store at rest none follows.
+    /// ended (`plan_once`), and in a store at rest no landing follows.
     fn plan_and_join(&mut self, trigger: usize) -> Result<()> {
+        self.and_join(|m| m.plan_merges(trigger))
+    }
+
+    /// `work`, which may land merges outside `collect`, and then the look for
+    /// what may be joined that their landing there would have made.
+    pub(super) fn and_join(&mut self, work: impl FnOnce(&mut Maint) -> Result<()>) -> Result<()> {
         let landed = |m: &Maint| m.shared.seal_counts.merges.load(AtomicOrdering::Relaxed);
         let before = landed(self);
-        self.plan_merges(trigger)?;
-        if landed(self) != before {
-            self.join_ranges(false)?;
+        work(self)?;
+        if landed(self) != before && self.join_ranges(false)? {
+            // Inline, the next commit lands a join begun here.
+            self.flush_merge = !self.compacting.is_empty();
         }
         Ok(())
     }
