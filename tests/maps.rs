@@ -475,6 +475,56 @@ fn a_refused_shared_write(tag: &str, site: BlockSite) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A block refused to a shared live table is answered by the commit of the
+/// batch that met it, or by its rollback, and by no batch after it: the next
+/// write goes into a table of its own, with the memory there. In a store whose
+/// table is shared for its writer alone, and in one a handle writes.
+#[test]
+fn a_refusal_a_commit_answered_refuses_no_batch_after_it() {
+    for (tag, handle) in [("own", false), ("handle", true)] {
+        for rolled in [false, true] {
+            let what = format!("{tag}, rolled back {rolled}");
+            let d = common::scratch(&format!("shared-answered-{tag}-{rolled}"));
+            let mut db = Db::create(&d, shared_opts()).unwrap();
+            let h = handle.then(|| db.writer().unwrap());
+            if let Some(h) = &h {
+                assert!(h.put(b"first", b"one").unwrap(), "{what}");
+            }
+            db.flush().unwrap();
+            db.refuse_blocks(BlockSite::Huge, 0, 1);
+            db.put(b"refused", b"v");
+            assert_eq!(db.blocks_refused(), 1, "{what}, premise: refused");
+            // One more of the same batch, which goes with it.
+            db.put(b"beside", b"v");
+            if rolled {
+                db.rollback().unwrap();
+            } else {
+                let e = db.commit().expect_err("the refusal is the answer");
+                assert_eq!(e.kind(), supdb::ErrorKind::Io, "{what}: {e}");
+            }
+            for i in 0..20 {
+                db.put(format!("after{i:02}").as_bytes(), b"v");
+                db.commit()
+                    .unwrap_or_else(|e| panic!("{what}, batch {i} after: {e}"));
+            }
+            let got = all(&db);
+            assert_eq!(got.len(), 20 + usize::from(handle), "{what}: {got:?}");
+            assert!(!got.contains_key(b"refused".as_slice()), "{what}");
+            // A second refusal is a batch's own to answer.
+            db.flush().unwrap();
+            db.refuse_blocks(BlockSite::Huge, 0, 1);
+            db.put(b"again", b"v");
+            assert_eq!(db.blocks_refused(), 2, "{what}, premise: refused again");
+            db.commit().expect_err("the second refusal is answered too");
+            db.put(b"last", b"v");
+            db.commit().unwrap_or_else(|e| panic!("{what}: {e}"));
+            drop(h);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// The shared table's value arena block, mapped on huge pages.
 #[test]
 fn a_refused_huge_block_refuses_a_handles_write() {

@@ -207,8 +207,9 @@ module's own):
   mark past it, is refused
   (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
   `a_changed_byte_is_refused_or_is_where_the_log_ends`). The slot says the
-  place in the log where what it covers ends, and an `open` reads nothing
-  before it: a byte changed there changes no answer
+  place in the log where what it covers ends, and an `open` reads no record
+  before it, only page headers: a byte changed in a record there changes no
+  answer
   (`a_sealed_log_with_a_covered_record_changed_opens_whole`);
 - a byte changed in a log file's header: the `open` is refused, the
   directory as found; a header the store wrote for another file, which a

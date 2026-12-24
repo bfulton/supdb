@@ -117,8 +117,8 @@ the open, and refuses a newer one by its version.
   one crate fewer.
 - An open makes the commits it replays durable before it returns, under every
   sync policy. An open after a killed buffered store takes longer by that write.
-- The first open of a store 0.1.0 wrote makes each segment's ordered index again:
-  it walks every key and needs room on the disk for the new files.
+- The first open of a store 0.1.0 wrote makes every ordered index again, about 8
+  bytes a key, and goes on without one where the disk has no room.
 - A store in the clear holds a `flock` on its directory beside its `LOCK`. While
   another program holds an exclusive one there, as `flock DIR program` does, the
   store does not open; beside a shared one it does.
