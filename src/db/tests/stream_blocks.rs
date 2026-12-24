@@ -70,7 +70,7 @@ fn a_streams_blocks_past_its_first_are_mapped_on_huge_pages() {
         let huge = blocks::vm_flags(p).split_whitespace().any(|f| f == "hg");
         assert_eq!(huge, thp && i > 0, "block {i}");
         assert!(
-            i == 0 || p as usize % blocks::HUGE == 0,
+            i == 0 || (p as usize).is_multiple_of(blocks::HUGE),
             "block {i} at {p:?}"
         );
     }
