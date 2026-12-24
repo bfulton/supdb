@@ -1187,7 +1187,7 @@ impl Db {
     /// whole is fsynced, and the directory, before the open writes the slot naming it durable.
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
-    /// before the open removes anything.
+    /// before a segment is removed.
     ///
     /// Options are refused as `Db::create` refuses them, before the
     /// directory is read.
@@ -1725,12 +1725,10 @@ impl Db {
         // merge a crash or a failure left go first, ahead of the copies below,
         // which take room a full disk has only in these: each is renamed into
         // place when its file is whole, so one that stands under its temp name
-        // is nobody's.
-        for name in &listed {
-            if matches!(name_kind(name), Some((Named::Temp, _))) {
-                let _ = vault::remove_file(dir.join(name));
-            }
-        }
+        // is nobody's. An envelope's temp name, which no listing of a store
+        // under a cipher has, goes with them.
+        let temp = |n: &&String| matches!(name_kind(n), Some((Named::Temp, _)));
+        vault::remove_temps(dir, listed.iter().filter(temp))?;
         // The last life kept a directory failure it could not guard, or a sync
         // of the directory failed that no guard answers
         // (`vault::DIR_LOST_MARK`): the names, seen here in the kernel's

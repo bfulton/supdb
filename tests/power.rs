@@ -11773,6 +11773,51 @@ fn an_open_frees_what_no_slot_names_before_it_needs_room() {
     }
 }
 
+/// Under a cipher too, a disk whose room is in an envelope's temp name a
+/// crash left has it freed before the open copies the slots that `dir-lost`
+/// asks for.
+#[test]
+#[cfg(feature = "cipher")]
+fn an_open_under_a_cipher_frees_an_envelopes_temp_name_before_it_needs_room() {
+    let d = scratch("no-room-cipher");
+    let opts = cipher(common::files(base()));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.put(b"sealed", b"1");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    // The slot that names the segment written.
+    db.settle().unwrap();
+    db.put(b"logged", b"2");
+    db.commit().unwrap();
+    db.crash();
+    let temp = d.join(format!("x-{}.tmp", "ab".repeat(16)));
+    std::fs::write(&temp, [7; 4096]).unwrap();
+    std::fs::write(d.join("dir-lost"), []).unwrap();
+    let envelope = |n: &String| n.starts_with("x-") && !n.ends_with(".tmp");
+    let had: Vec<String> = names(&d).into_iter().filter(envelope).collect();
+    assert!(!had.is_empty(), "premise: an envelope");
+    let s = cutfs::watch(&[&d]);
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (seen, left) = (asked.clone(), temp.clone());
+    s.fault(Box::new(move |w: &str, p: &Path| {
+        let hit = w.contains("write") && named(p, "x-held.tmp");
+        seen.fetch_add(u32::from(hit), std::sync::atomic::Ordering::SeqCst);
+        (hit && left.exists()).then_some(libc::ENOSPC)
+    }));
+    let db = Db::open(&d, opts).unwrap();
+    let writes = asked.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(writes > 0, "premise: the open copies the slots");
+    assert!(!temp.exists());
+    let now = names(&d);
+    assert!(had.iter().all(|n| now.contains(n)), "{had:?} of {now:?}");
+    assert_eq!(db.cipher_counts().unwrap().swept, 1, "the temp name");
+    assert_eq!(read_vec(&db, b"sealed"), [b"1".to_vec()]);
+    assert_eq!(read_vec(&db, b"logged"), [b"2".to_vec()]);
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Where the system refuses hard links a run's segment is a copy of its file,
 /// and a kill between the slot that names the copy and the file's removal
 /// leaves both. An open that finds the copy's keys damaged is refused with
