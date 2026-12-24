@@ -1200,10 +1200,11 @@ impl<'s> BuildCtx<'s> {
             .map(|((j, at), ranks)| {
                 let p = &src.l0[*j];
                 let (r0, r1) = (at[b] as usize, at[b + 1] as usize);
-                let r = p
-                    .ord
-                    .seek(p.cursor_from(cursor), |i| p.raw().key_at(i))
-                    .clamp(r0, r1);
+                // In the block's own run, by the records it is made of alone:
+                // one the search stops at that does not read is the first the
+                // merge below reads, and its damage.
+                let (r, _) =
+                    (p.ord).seek_in_exact(r0, r1, p.cursor_from(cursor), |i| p.raw().key_at(i));
                 let end = r1.min(r.saturating_add(limit));
                 Self::cut_last(
                     &mut frontier,

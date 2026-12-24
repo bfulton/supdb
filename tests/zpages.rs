@@ -27359,3 +27359,52 @@ fn a_scan_that_starts_past_a_lost_record_begins_at_its_key() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The window of a block with many keys of a level-0 piece over it begins at
+/// the scan's start though a record of the piece far below the block does not
+/// read: no key below the start is handed over, whether the piece's are values
+/// or deletes, and the scan ends. One of the block's own that does not read is
+/// the damage.
+#[test]
+fn a_window_of_a_piece_begins_at_its_scan_past_a_lost_record() {
+    let key = |i: usize| format!("a/{i:012}").into_bytes();
+    let tail = b"b".to_vec();
+    for deletes in [false, true] {
+        let mut keys: Vec<Vec<u8>> = (0..4000).map(|i| key(i * 10)).collect();
+        keys.push(tail.clone());
+        let (dir, mut db) = cached_store("lost-window", &keys, ZPages::Off, false);
+        let mut held: Vec<Vec<u8>> = (0..40_000).filter(|i| i % 10 != 0).map(key).collect();
+        held.push(tail.clone());
+        for k in &held {
+            if deletes && *k != tail {
+                db.delete(k);
+            } else {
+                db.append(k, b"piece");
+            }
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (1, 1), "premise");
+        let r: &Reader = &db;
+        assert!(scan_or_damage(r, &keys[0], 1).is_some(), "premise");
+        // The number 20001, which the search of the whole piece asks first.
+        let piece = segment_with(&dir, false, &key(20_001));
+        lose_record(&piece, &held, 18_000);
+        let want: Vec<Vec<u8>> = (30_005..)
+            .filter(|i| !deletes || i % 10 == 0)
+            .take(10)
+            .map(key)
+            .collect();
+        let got = scan_or_damage(r, &key(30_005), 10).expect("no lost record in its way");
+        let got: Vec<Vec<u8>> = got.into_iter().map(|(k, _)| k).collect();
+        assert!(got == want, "deletes {deletes}: from {:?}", got.first());
+        assert!(db.wide_walks() > 0, "premise: a wide block was walked");
+        // A key of the window's own block.
+        let at = held.partition_point(|k| *k < key(30_007));
+        lose_record(&piece, &held, at);
+        assert!(scan_or_damage(r, &key(30_005), 10).is_none());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
