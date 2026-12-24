@@ -6694,6 +6694,7 @@ pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
     named(create_at(path), "making", path)
 }
 
+#[inline(always)]
 fn create_at(path: &Path) -> Result<File> {
     door("creates a file");
     let f = match behind(path) {
@@ -6735,6 +6736,7 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
     named(create_rw_at(path), "making", path)
 }
 
+#[inline(always)]
 fn create_rw_at(path: &Path) -> Result<File> {
     door("creates a file");
     let plain = |p: &Path| {
@@ -6766,6 +6768,7 @@ pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
     named(open_at(path), "opening", path)
 }
 
+#[inline(always)]
 fn open_at(path: &Path) -> Result<File> {
     door("opens a file");
     let f = match behind(path) {
@@ -6790,6 +6793,7 @@ pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
     named(open_write_at(path), "opening", path)
 }
 
+#[inline(always)]
 fn open_write_at(path: &Path) -> Result<File> {
     door("opens a file");
     let plain = |p: &Path| store_open(OpenOptions::new().write(true), p);
@@ -6815,6 +6819,7 @@ pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
     named(open_rw_at(path), "opening", path)
 }
 
+#[inline(always)]
 fn open_rw_at(path: &Path) -> Result<File> {
     door("opens a file");
     let plain = |p: &Path| store_open(OpenOptions::new().read(true).write(true), p);
@@ -6842,6 +6847,7 @@ pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
     named(open_append_at(path), "opening", path)
 }
 
+#[inline(always)]
 fn open_append_at(path: &Path) -> Result<File> {
     door("opens a file");
     let plain = |p: &Path| {
@@ -6896,6 +6902,7 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
     named(open_slot_at(path), "opening", path)
 }
 
+#[inline(always)]
 fn open_slot_at(path: &Path) -> Result<File> {
     door("opens a file");
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
@@ -7122,6 +7129,7 @@ pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
     named(copy_synced_at(from, to), "making a copy at", to)
 }
 
+#[inline(always)]
 fn copy_synced_at(from: &Path, to: &Path) -> Result<u64> {
     door("copies a file");
     match (behind(from), behind(to)) {
@@ -7302,6 +7310,7 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()>
     named(rename_at(from, to), "renaming a file to", to)
 }
 
+#[inline(always)]
 fn rename_at(from: &Path, to: &Path) -> Result<()> {
     door("renames a file");
     if GUARDED.load(Ordering::Relaxed) != 0 {
@@ -7362,6 +7371,7 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
     named(open_mapped_at(path), "opening", path)
 }
 
+#[inline(always)]
 fn open_mapped_at(path: &Path) -> Result<(File, Mapped)> {
     door("maps a file");
     match behind(path) {
@@ -7509,6 +7519,7 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     named(remove_file_at(path), "removing", path)
 }
 
+#[inline(always)]
 fn remove_file_at(path: &Path) -> Result<()> {
     door("removes a file");
     if GUARDED.load(Ordering::Relaxed) != 0 {
@@ -7665,6 +7676,7 @@ pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     named(len_at(path), "reading the length of", path)
 }
 
+#[inline(always)]
 fn len_at(path: &Path) -> Result<u64> {
     match behind(path) {
         Behind::Fitted(p) => len(p),
@@ -7698,6 +7710,7 @@ pub(crate) fn names(dir: impl AsRef<Path>) -> Result<Vec<String>> {
     named(names_in(dir), "listing", dir)
 }
 
+#[inline(always)]
 fn names_in(dir: &Path) -> Result<Vec<String>> {
     match under(dir) {
         Some(v) => v.names(),
@@ -8081,7 +8094,9 @@ pub(crate) fn unmarked(e: Error) -> Error {
 /// `r`, whose error, where the system answered it, says what was being done
 /// and to which file (`said`): what every call of the door on a file by its
 /// path returns through, so that no caller of it answers "No space left on
-/// device" alone.
+/// device" alone. Each call's body (`open_at` and its like) is compiled into
+/// the one function that calls it, so a call of the door is one function
+/// still.
 #[inline(always)]
 fn named<T>(r: Result<T>, doing: &'static str, path: &Path) -> Result<T> {
     match r {
@@ -8534,6 +8549,7 @@ pub(crate) fn map_clear(path: impl AsRef<Path>) -> Result<MmapBytes> {
     named(map_clear_at(path), "mapping", path)
 }
 
+#[inline(always)]
 fn map_clear_at(path: &Path) -> Result<MmapBytes> {
     door("maps a file");
     match behind(path) {
@@ -8560,6 +8576,7 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     named(map_at(path), "mapping", path)
 }
 
+#[inline(always)]
 fn map_at(path: &Path) -> Result<MmapBytes> {
     door("maps a file");
     match behind(path) {
