@@ -31392,17 +31392,21 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
         let blob = supdb::Blob::open(supdb::VecBytes(b.clone())).unwrap();
         let key_off = blob.index_offset() as usize;
         let hdr = supdb::flatindex::Header::parse(&b[key_off..]).unwrap();
-        let tag = ((blob.key_hash().unwrap().hash(key).bits() >> 56) | 1) << 56;
         assert_eq!(blob.count(key).unwrap(), 1, "premise: the piece holds it");
-        for s in b[key_off + hdr.hash_off..][..hdr.hash_cap * 8]
-            .as_chunks_mut::<8>()
-            .0
-        {
-            let was = u64::from_le_bytes(*s);
-            if was != 0 && was >> 56 == tag >> 56 {
-                *s = (tag | 0xffff_fff0).to_le_bytes();
+        // The slot of the key's own record alone: the seed is drawn, and
+        // another key's tag may be the same.
+        let recs = key_off + hdr.recs_off;
+        let slots = key_off + hdr.hash_off;
+        let mut damaged = 0;
+        for at in (slots..slots + hdr.hash_cap * 8).step_by(8) {
+            let was = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+            let (tag, rec) = (was >> 56 << 56, was as u32 as usize);
+            if was != 0 && b[recs + rec + 4..].starts_with(key) {
+                b[at..at + 8].copy_from_slice(&(tag | 0xffff_fff0).to_le_bytes());
+                damaged += 1;
             }
         }
+        assert_eq!(damaged, 1, "premise: the key's slot damaged");
         std::fs::write(&path, &b).unwrap();
         let db = Db::open(&d, opts).unwrap();
         assert_eq!(db.levels().1, 1, "premise: the piece stands");
