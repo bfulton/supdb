@@ -1951,6 +1951,9 @@ pub(super) const ARENA_SHIFT: u32 = 22;
 /// megabytes whatever the run grows to. The arena addresses `ARENA_BLOCKS`
 /// of them, four gigabytes of one run.
 pub(super) const STREAM_SHIFT: u32 = 20;
+/// What of a fresh block of a record stream is given its pages in one call
+/// (`ByteArena::pages_to`).
+pub(super) const STREAM_STEP: usize = 64 << 10;
 /// A streamed table reading its keys in place marks an entry whose key is a copy in `keys` after all -- one that
 /// straddles two of the stream's blocks, or sits past two gigabytes of the
 /// run -- by this bit in its key offset, which no stream offset below it
@@ -2030,6 +2033,12 @@ pub(super) struct ArenaTail {
     pub(super) next_block: usize,
     /// The tail's block: its logical start.
     pub(super) block_start: usize,
+    /// `reserve_contig` alone: where the pages of the tail's block end that
+    /// need no making, its end for a block used before.
+    pub(super) ready: usize,
+    /// `reserve_contig` alone: the blocks mapped fresh that the tail has not
+    /// entered yet.
+    pub(super) fresh: Vec<usize>,
     /// Blocks below this were offered to `recycle_below` already.
     pub(super) recycled: usize,
     /// Blocks taken out of the arena under an epoch, their memory handed
@@ -2411,25 +2420,10 @@ impl ByteArena {
         n: usize,
     ) -> std::io::Result<usize> {
         let off = t.at;
-        let room = t.block_end - t.at;
-        if n <= room && t.block_end > 0 {
+        if t.at + n <= t.ready && t.ready > 0 {
             t.at += n;
         } else {
-            self.contig_blocks(t, n - room)?;
-            let mut left = n - room;
-            loop {
-                let b = t.next_block;
-                self.block_at(&mut t.free, b)
-                    .expect("made by contig_blocks above");
-                t.block_start = b << self.shift;
-                t.block_end = t.block_start + self.block_len();
-                t.next_block = b + 1;
-                if left <= self.block_len() {
-                    t.at = t.block_start + left;
-                    break;
-                }
-                left -= self.block_len();
-            }
+            self.contig_past(t, n)?;
         }
         // One writer, so a load and a store: the locked add was twenty
         // cycles a reservation, three or four a put.
@@ -2438,6 +2432,71 @@ impl ByteArena {
             AtomicOrdering::Relaxed,
         );
         Ok(off)
+    }
+
+    /// Writer: the tail moved over `n` bytes that end past `ready`, through
+    /// the blocks they run into, each given its pages as far as the tail goes
+    /// in it (`pages_to`).
+    #[cold]
+    #[inline(never)]
+    fn contig_past(&self, t: &mut ArenaTail, n: usize) -> std::io::Result<()> {
+        let room = t.block_end - t.at;
+        if n <= room && t.block_end > 0 {
+            t.at += n;
+            self.pages_to(t);
+            return Ok(());
+        }
+        let mut left = n - room;
+        self.contig_blocks(t, left)?;
+        if t.block_end > 0 {
+            t.at = t.block_end;
+            self.pages_to(t);
+        }
+        loop {
+            let b = t.next_block;
+            t.block_start = b << self.shift;
+            t.block_end = t.block_start + self.block_len();
+            t.next_block = b + 1;
+            t.ready = match t.fresh.iter().position(|&f| f == b) {
+                Some(i) => {
+                    t.fresh.swap_remove(i);
+                    t.block_start
+                }
+                None => t.block_end,
+            };
+            t.at = t.block_start + left.min(self.block_len());
+            self.pages_to(t);
+            if left <= self.block_len() {
+                return Ok(());
+            }
+            left -= self.block_len();
+        }
+    }
+
+    /// Writer: a fresh block's pages made as far as the tail has come, a
+    /// `STREAM_STEP` in one call where each was a fault of its own at its
+    /// first byte. A run keeps its blocks until the device has their bytes
+    /// (`recycle_below`), so a load writes most of its records to fresh ones.
+    fn pages_to(&self, t: &mut ArenaTail) {
+        if t.at <= t.ready {
+            return;
+        }
+        let step = Self::step(t);
+        if self.src.mapped && self.block_len() >= blocks::MAP_FROM && !step.is_empty() {
+            let p = self.blocks[t.block_start >> self.shift].load(AtomicOrdering::Relaxed);
+            // SAFETY: inside the tail's block, and past every range reserved
+            // in it before this one (`step`), so nobody's bytes yet.
+            unsafe { blocks::populate_write(p.add(step.start - t.block_start), step.len()) };
+        }
+        t.ready = step.end;
+    }
+
+    /// The pages `pages_to` makes for a tail past `ready`: from there to the
+    /// end of the step the tail is in, less the arena's first step, since a
+    /// run of a few records touches a page or two.
+    pub(super) fn step(t: &ArenaTail) -> std::ops::Range<usize> {
+        let end = t.at.next_multiple_of(STREAM_STEP).min(t.block_end);
+        t.ready.max(STREAM_STEP.min(end))..end
     }
 
     /// Writer: the blocks past the tail's that `left` bytes run into made,
@@ -2451,7 +2510,7 @@ impl ByteArena {
             if b >= self.top {
                 return Err(past_a_table());
             }
-            self.block_at(&mut t.free, b)?;
+            self.block_at(t, b)?;
             if left <= self.block_len() {
                 return Ok(());
             }
@@ -2463,7 +2522,7 @@ impl ByteArena {
     /// Writer: block `b`, a plain `self.block_len()` one: the one there if a
     /// rewind left it, else allocated and published. A block the kernel or
     /// the allocator will not give is the error.
-    pub(super) fn block_at(&self, free: &mut Vec<*mut u8>, b: usize) -> std::io::Result<*mut u8> {
+    pub(super) fn block_at(&self, t: &mut ArenaTail, b: usize) -> std::io::Result<*mut u8> {
         let p = self.blocks[b].load(AtomicOrdering::Acquire);
         if !p.is_null() {
             debug_assert_eq!(
@@ -2476,10 +2535,14 @@ impl ByteArena {
         // A block given back by `recycle_below` first: its pages were
         // touched already, and a fresh page costs this host up to tens of
         // microseconds at its first touch.
-        let p = match free.pop() {
+        let p = match t.free.pop() {
             Some(p) => p,
             // Freed by `Drop`.
-            None => self.src.alloc(self.block_len(), false)?,
+            None => {
+                let p = self.src.alloc(self.block_len(), false)?;
+                t.fresh.push(b);
+                p
+            }
         };
         self.caps[b].store(self.block_len(), AtomicOrdering::Release);
         self.blocks[b].store(p, AtomicOrdering::Release);
@@ -2546,6 +2609,8 @@ impl ByteArena {
             t.block_start = b << self.shift;
             t.block_end = t.block_start + self.block_len();
             t.next_block = b + 1;
+            // The tail has been through it.
+            t.ready = t.block_end;
         }
         t.at = to;
     }
