@@ -1,6 +1,7 @@
 //! The forms a reader keeps beside the records -- the overlay's snapshot and
 //! the block cache -- built, brought up to date and given up.
 
+use super::reader_get::blocks_past_lost;
 use super::*;
 
 /// The partition of `parts` table `t`, which stood at place `p`, is over:
@@ -454,6 +455,7 @@ impl Reader {
                 // itself after its successors. Each filed key is resolved
                 // again against the partition as it stands; its block is
                 // the same, since the boundaries are.
+                t.unplaced.clear();
                 if keep_snap {
                     let filed: Vec<u32> = t
                         .added
@@ -463,6 +465,9 @@ impl Reader {
                     for slot in filed {
                         let key = st.mem.key_of(st.mem.entry(slot as usize));
                         let (b, cut) = self.cache_owner_of(seg, key, 0);
+                        if cut == LAZY_CUT {
+                            t.unplaced.extend(blocks_past_lost(seg, key));
+                        }
                         if let Some(list) = t.added.get_mut(b) {
                             list.push((slot, cut));
                         }
@@ -494,6 +499,7 @@ impl Reader {
                     list.clear();
                 }
                 t.filed = 0;
+                t.unplaced.clear();
             }
         }
         // A partition this handle carries no table to holds no form of
@@ -1169,6 +1175,9 @@ impl Reader {
             {
                 let b = b as usize;
                 if b >= table.slots.len() || BuildCtx::overlay_count(table, b) > WIDE {
+                    continue;
+                }
+                if table.lost_over(b).is_some() {
                     continue;
                 }
                 // A form the writer holds stands.
@@ -4997,6 +5006,9 @@ impl Reader {
                         }
                         None => self.cache_owner_of(seg, key, floor),
                     };
+                    if cut == LAZY_CUT {
+                        self.unplaced(at, seg, key);
+                    }
                     floor = (cut >> 1) as usize;
                     (b, cut)
                 }
@@ -6154,12 +6166,16 @@ impl Reader {
         };
         let (pieces, piece_ranks) = ctx.table_bounds(seg, l0, met)?;
         let mut added: Vec<Vec<(u32, u32)>> = (0..nblocks).map(|_| Vec::new()).collect();
+        let mut unplaced: Vec<(u32, u32)> = Vec::new();
         for &slot in self.fs().snap_added.borrow().iter() {
             let key = self.mem().key_of(self.mem().entry(slot as usize));
             if seg.below_lo(key) || seg.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
                 continue;
             }
             let (b, cut) = self.cache_owner_of(seg, key, 0);
+            if cut == LAZY_CUT {
+                unplaced.extend(blocks_past_lost(seg, key));
+            }
             added[b].push((slot, cut));
         }
         let filed = added.iter().map(Vec::len).sum();
@@ -6187,6 +6203,7 @@ impl Reader {
             dirty: vec![false; nblocks],
             marked: vec![false; nblocks],
             unbuildable: Vec::new(),
+            unplaced,
             layout: self.layout_of_seg(seg),
             blob: seg.blob.id(),
             keyseq: seg.keyseq,

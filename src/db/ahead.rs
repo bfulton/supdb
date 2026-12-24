@@ -480,6 +480,7 @@ impl Reader {
                 dirty: vec![false; nblocks],
                 marked: vec![false; nblocks],
                 unbuildable: Vec::new(),
+                unplaced: Vec::new(),
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,

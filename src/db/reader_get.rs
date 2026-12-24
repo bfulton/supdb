@@ -1,6 +1,7 @@
 //! Point reads, and the calls a scan starts by.
 
 use super::*;
+use crate::ordindex::Stands;
 
 impl Reader {
     /// The memtable bytes at which the next commit seals: the larger of
@@ -1742,6 +1743,32 @@ impl Reader {
             .deltas_recut
             .fetch_add(sb.ents.len() as u64, AtomicOrdering::Relaxed);
         true
+    }
+
+    /// Every block `key` may stand in let go from the table of partition `at`,
+    /// for a write no record that reads places: no form of them stands for the
+    /// write, and none is made while the table does (`BlockTable::unplaced`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unplaced(&self, at: usize, seg: &Seg, key: &[u8]) {
+        let tables = self.fs().tables.borrow();
+        let mut held = tables[at].borrow_mut();
+        let Some(table) = held.as_mut() else {
+            return;
+        };
+        for (b, lost) in blocks_past_lost(seg, key) {
+            if table.lost_over(b as usize).is_none() {
+                table.unplaced.push((b, lost));
+            }
+            let b = b as usize;
+            // An empty slot of complete tables says a clean block, to the
+            // writer and to who reads its forms.
+            if self.unlist(at, b, table) == 0 && self.opts.commit_forms() && self.slot.is_none() {
+                table.marked[b] = true;
+                self.publish_marker(at, b);
+            }
+        }
+        self.fs().tables_complete.set(false);
     }
 
     pub(super) fn cache_owner_of(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, u32) {
@@ -4435,25 +4462,36 @@ fn owner_at(seg: &Seg, key: &[u8], rank: usize, same: Option<bool>) -> (usize, u
     (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
 }
 
-/// `owner_at` for a key whose seek stopped at a record that does not read,
-/// by the records about it that do: they place every key but one that falls
-/// where the lost record is. That one is filed in the lost record's block
-/// with its cut unresolved, which no form is patched by (`Reader::patch_block`)
-/// and a build of the block answers as damage.
+/// Where `key` stands among `seg`'s records, for a seek that stopped at one
+/// that does not read.
+#[cold]
+#[inline(never)]
+pub(super) fn place_past_lost(seg: &Seg, key: &[u8]) -> Stands {
+    (seg.ord).place_past_lost(key, |r| seg.raw().key_at(r))
+}
+
+/// `owner_at` for a key whose seek stopped at a record that does not read. One
+/// that no record which reads places is given the first lost record's block and
+/// an unresolved cut: whoever files it lets go of every block it may stand in
+/// (`Reader::unplaced`).
 #[cold]
 #[inline(never)]
 fn owner_past_lost(seg: &Seg, key: &[u8]) -> (usize, u32) {
-    let keys = seg.blob.keys();
-    let (mut a, mut b) = (0, keys);
-    while a < b {
-        let m = a + (b - a) / 2;
-        match (m..b).find_map(|r| seg.raw().key_at(r).map(|k| (r, k))) {
-            Some((r, k)) if k < key => a = r + 1,
-            _ => b = m,
-        }
+    match place_past_lost(seg, key) {
+        Stands::At(rank, same) => owner_at(seg, key, rank, Some(same)),
+        Stands::Among(lost) => (lost.start / CACHE_BLOCK, LAZY_CUT),
     }
-    match same_at(seg, key, a, None) {
-        None => (a / CACHE_BLOCK, LAZY_CUT),
-        same => owner_at(seg, key, a, same),
-    }
+}
+
+/// The blocks `key` may stand in where no record that reads places it, each
+/// with the first record it may be: a block holds its records and the keys
+/// past its last one, so that the record before the lost ones counts.
+#[cold]
+#[inline(never)]
+pub(super) fn blocks_past_lost(seg: &Seg, key: &[u8]) -> Vec<(u32, u32)> {
+    let Stands::Among(lost) = place_past_lost(seg, key) else {
+        return Vec::new();
+    };
+    let blocks = lost.start.saturating_sub(1) / CACHE_BLOCK..=(lost.end - 1) / CACHE_BLOCK;
+    blocks.map(|b| (b as u32, lost.start as u32)).collect()
 }

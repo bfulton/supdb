@@ -26576,34 +26576,30 @@ fn a_key_beside_a_record_no_page_holds_is_absent_by_the_fence() {
 
 /// The record of `keys[lost]` in the segment `seg` made one that does not
 /// read, by its word of the directory, which names a place past the records.
-/// The directory is found by the places of three records, one behind another;
-/// `keys` are the segment's, or as many as go round `lost`.
+/// `keys` are the segment's.
 fn lose_record(seg: &Path, keys: &[Vec<u8>], lost: usize) {
+    lose_records(seg, keys, lost..lost + 1);
+}
+
+/// `lose_record` of a run of records.
+fn lose_records(seg: &Path, keys: &[Vec<u8>], lost: std::ops::Range<usize>) {
     use std::os::unix::fs::FileExt;
     let bytes = std::fs::read(seg).unwrap();
-    let place = |r: usize| {
-        let at = bytes.windows(keys[r].len()).position(|w| w == keys[r]);
-        at.expect("premise: the segment holds the key") as u32
-    };
-    let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-    let mid = lost.max(1);
-    let (a, b, c) = (place(mid - 1), place(mid), place(mid + 1));
-    let slots: Vec<usize> = (4..bytes.len() - 8)
-        .step_by(4)
-        .filter(|&i| {
-            word(i).wrapping_sub(word(i - 4)) == b - a && word(i + 4).wrapping_sub(word(i)) == c - b
-        })
-        .collect();
-    // Records of one length lie alike wherever they stand; the first of them
-    // is the one named lowest.
-    assert!(slots.len() == 1 || lost == 0, "premise: one directory");
-    let slot = slots.into_iter().min_by_key(|&i| word(i)).unwrap();
+    let word = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()) as usize;
+    // The key section, and its directory and records (`docs/layout.md`).
+    let section = word(24);
+    let (dir, recs) = (section + word(section + 80), section + word(section + 88));
     let f = std::fs::OpenOptions::new().write(true).open(seg).unwrap();
-    f.write_all_at(
-        &0xffff_fff0u32.to_le_bytes(),
-        (slot - 4 * (mid - lost)) as u64,
-    )
-    .unwrap();
+    for r in lost {
+        let slot = dir + 4 * r;
+        let at = u32::from_le_bytes(bytes[slot..slot + 4].try_into().unwrap()) as usize;
+        assert!(
+            bytes[recs + at + 4..].starts_with(&keys[r]),
+            "premise: the record is the key's"
+        );
+        f.write_all_at(&0xffff_fff0u32.to_le_bytes(), slot as u64)
+            .unwrap();
+    }
 }
 
 /// The one segment of `dir`, a partition or a piece, whose bytes hold `key`.
@@ -27212,4 +27208,95 @@ fn a_key_filed_past_a_lost_record_stands_in_its_own_block() {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A write of a key that falls beside records that do not read is in every
+/// scan that hands the key over, or the scan is the damage: with the lost
+/// record the first of its block, so that the key's own block ends before it,
+/// and with a run of them that crosses blocks; where the heads tell the key
+/// from the lost ones and where they do not; over the key's value in a form,
+/// and over its value in a level-0 piece.
+#[test]
+fn a_write_beside_a_lost_record_is_in_the_block_that_holds_its_key() {
+    // The first record of block 31, of sixty-four a block.
+    const FIRST: usize = 31 * 64;
+    let mut answered = 0;
+    for head in ["key", "a/"] {
+        let mut keys = keys_round(head, 4000, 10);
+        if head == "a/" {
+            keys.push(b"b".to_vec());
+        }
+        for (lost, sealed, forms) in [1, 128].into_iter().flat_map(|n| {
+            [(false, false), (false, true), (true, false), (true, true)]
+                .map(|(s, f)| (FIRST..FIRST + n, s, f))
+        }) {
+            // Before the first lost record, a lost record itself where there
+            // is more than one, and past them.
+            let before = [keys[FIRST - 1].as_slice(), b"a"].concat();
+            let past = [keys[lost.end].as_slice(), b"a"].concat();
+            for new in [before, keys[lost.end - 1].clone(), past] {
+                let what = format!(
+                    "{head} {lost:?} sealed {sealed} forms {forms} {}",
+                    String::from_utf8_lossy(&new)
+                );
+                let (dir, mut db) = cached_store("lost-beside", &keys, ZPages::Off, forms);
+                let mut held: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+                    keys.iter().map(|k| (k.clone(), b"old".to_vec())).collect();
+                db.put(&new, b"one");
+                held.insert(new.clone(), b"one".to_vec());
+                db.commit().unwrap();
+                if sealed {
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                    assert_eq!(db.levels(), (1, 1), "premise");
+                }
+                let r = db.reader().unwrap();
+                let at = held.range(..new.clone()).count();
+                let list: Vec<Vec<u8>> = held.keys().cloned().collect();
+                let from: Vec<&Vec<u8>> = [at - 130, at - 2, at - 1, at, at + 1, at + 40]
+                    .map(|i| &list[i])
+                    .into();
+                for f in &from {
+                    assert_eq!(scan_or_damage(&r, f, 200).unwrap().len(), 200, "premise");
+                }
+                let par = segment_with(&dir, true, &keys[FIRST]);
+                lose_records(&par, &keys, lost.clone());
+                db.put(&new, b"two");
+                held.insert(new.clone(), b"two".to_vec());
+                db.commit().unwrap();
+                for turn in 0..3 {
+                    for (f, most) in from.iter().flat_map(|f| [(f, 1), (f, 3), (f, 5), (f, 200)]) {
+                        let Some(got) = scan_or_damage(&r, f, most) else {
+                            continue;
+                        };
+                        answered += 1;
+                        let want: Pairs = held
+                            .range((*f).clone()..)
+                            .take(most)
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        assert!(
+                            got == want,
+                            "{what}, turn {turn}, {most} from {}: {:?}",
+                            String::from_utf8_lossy(f),
+                            got.iter()
+                                .take(5)
+                                .map(|(k, v)| (
+                                    String::from_utf8_lossy(k),
+                                    String::from_utf8_lossy(v)
+                                ))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    if turn == 1 {
+                        db.commit().unwrap();
+                    }
+                }
+                drop(r);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    assert!(answered > 100, "premise: {answered} scans answered");
 }

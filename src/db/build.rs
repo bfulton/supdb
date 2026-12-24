@@ -1498,6 +1498,9 @@ impl<'s> BuildCtx<'s> {
         b: usize,
         unsealed: &Snapshot,
     ) -> Result<Cached> {
+        if let Some(lost) = table.lost_over(b) {
+            lost_at(src.seg, lost)?;
+        }
         // Through the cursor a caller lends, else through one of this
         // build's own. The scan's walk lends none, though it holds one
         // across the partition (`Options::zpages_scan_cursor`): a build
