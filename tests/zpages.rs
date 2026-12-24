@@ -9096,6 +9096,66 @@ fn a_store_at_rest_sleeps_with_its_files_past_the_fill_share() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store that crossed, asked the kernel for its form files and is back
+/// where it fits sleeps at rest with nobody having settled it: the ask is
+/// what the next settle waits out, and no work of the thread's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_back_from_a_crossing_sleeps_with_no_settle() {
+    let d = scratch("rest-crossed");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    // Under it, and past the share the builds at landing begin at.
+    inject.set_budget(10 << 20);
+    inject.set_refault_rate(0.0);
+    inject.set_fault_cost(std::time::Duration::from_nanos(1));
+    let mut db = Db::create(
+        &d,
+        Options {
+            zpages: ZPages::Auto,
+            zpages_min_bytes: 0,
+            zpages_land_pct: 50,
+            partition_bytes: Some(1 << 20),
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    for i in 0..60_000u32 {
+        db.put(&i.to_be_bytes(), &[7u8; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let h = db.reader().unwrap();
+    // Each read a wake.
+    let read = || assert_eq!(h.count(&7u32.to_be_bytes()).unwrap(), 1);
+    common::wait_for("a form file built ahead", || {
+        read();
+        db.zpage_counts().prebuilt > 0
+    });
+    inject.set_budget(1 << 20);
+    common::wait_for("the crossing", || {
+        read();
+        db.zpage_counts().ahead_swapped > 0
+    });
+    inject.set_budget(1 << 50);
+    common::wait_for("back in FITS", || {
+        read();
+        db.zpage_counts().phase == 0
+    });
+    assert_eq!(db.zpage_counts().ask_joins, 0, "premise: no settle");
+    let was = h.idle_counts().clock_sleeps;
+    common::wait_for("asleep at rest", || h.idle_counts().clock_sleeps > was);
+    db.settle().unwrap();
+    assert_eq!(
+        db.zpage_counts().ask_joins,
+        1,
+        "premise: an ask was pending"
+    );
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `blocked_store` under a budget of the caller's choosing, bytes.
 #[cfg(target_os = "linux")]
 fn blocked_store_at(
