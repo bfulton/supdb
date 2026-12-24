@@ -737,7 +737,7 @@ impl Reader {
         if !h.is_finished() {
             self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
         }
-        h.join().err()
+        self.builder_joined(h).err()
     }
 
     /// PROTOTYPE: the builder waited for, its forms kept for the next
@@ -746,21 +746,33 @@ impl Reader {
     pub(super) fn join_ahead(&self) {
         if let Some(a) = self.fs().ahead.borrow_mut().as_mut() {
             if let Some(h) = a.handle.take() {
-                join_builder(h);
+                self.join_builder(h);
             }
         }
     }
-}
 
-/// The builder ahead's thread joined, and a panic of its raised on the
-/// thread that joins it, as the upkeep thread's is (`Lend::take_back`):
-/// joined and dropped, a builder that panicked -- a debug assertion in the
-/// checked profile, an overflow -- left a test green beside it with no
-/// forms installed. Not while that thread is already unwinding, where a
-/// second panic aborts.
-pub(super) fn join_builder(h: std::thread::JoinHandle<()>) {
-    if let Err(p) = thread_joined("joins a builder", h) {
-        raise_builders(p);
+    /// The builder ahead's thread joined, and a panic of its raised on the
+    /// thread that joins it, as the upkeep thread's is (`Lend::take_back`):
+    /// joined and dropped, a builder that panicked -- a debug assertion in the
+    /// checked profile, an overflow -- left a test green beside it with no
+    /// forms installed. Not while that thread is already unwinding, where a
+    /// second panic aborts.
+    pub(super) fn join_builder(&self, h: std::thread::JoinHandle<()>) {
+        if let Err(p) = self.builder_joined(h) {
+            raise_builders(p);
+        }
+    }
+
+    /// The builder's thread waited for, holding nothing of the store's files
+    /// (`unlent`), which it may be resting for: a join is made with nothing
+    /// borrowed, by the upkeep thread's pass, the writer's operation or a
+    /// handle's outermost read (`bounds_rest`). Inside a read's callback what
+    /// that read is lent is held, and the builder's rest is a breath's.
+    fn builder_joined(&self, h: std::thread::JoinHandle<()>) -> std::thread::Result<()> {
+        if self.understudy || self.depth_plain() >= WRITER_OP || self.outermost() {
+            return self.unlent(|| thread_joined("joins a builder", h));
+        }
+        h.join()
     }
 }
 

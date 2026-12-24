@@ -5080,7 +5080,7 @@ impl Maint {
             ZJob::Warm(h) => {
                 // A warm that could not open its file -- retired meanwhile
                 // -- warmed nothing, and is nobody's failure.
-                if let Ok(Ok(w)) = h.join() {
+                if let Ok(Ok(w)) = self.r.unlent(|| thread_joined("joins a warm", h)) {
                     ev.warmed(&w);
                 }
                 zfile::ZEvents::add(&ev.warm_collected, 1);

@@ -9853,8 +9853,26 @@ fn form_files_an_earlier_open_left_under_a_cipher_are_dormant_and_then_attached(
 #[cfg(target_os = "linux")]
 #[test]
 fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
+    held_and_balanced("auto-held", |_| ());
+}
+
+/// The same under a cipher: each warm is joined holding nothing of the cache,
+/// which a checked build asks.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_warm_is_joined_holding_nothing_of_the_cache() {
+    held_and_balanced("auto-held-sealed", |o| {
+        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+            common::Gcm::new(&[0x5e; 32]),
+            common::Gcm::new,
+        ));
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn held_and_balanced(name: &str, set: fn(&mut Options)) {
     let (dir, db, model, inject) = auto_store_with(
-        "auto-held",
+        name,
         1 << 20,
         1_000_000.0,
         FAULT_1MS,
@@ -9864,6 +9882,7 @@ fn a_lifted_hold_holds_nothing_and_the_builders_jobs_balance_at_rest() {
             o.zpages_land_pct = 50;
             o.zpages_cover_resident = false;
             o.zpages_suspect_at_crossing = false;
+            set(o);
         },
         |db| db.hold_zpage_build(true),
     );

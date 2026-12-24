@@ -50,6 +50,8 @@ impl Db {
                     wal.ahead_run = self.wal.ahead_run;
                 }
                 None if self.opts.wal_ahead_bytes == 0 => {
+                    // Zeroes written and synced, inside a commit's operation.
+                    let _io = self.r.unlend();
                     wal.prefill(self.opts.seal_bytes as u64)?;
                     if let Some(t) = &mut self.wal_trace {
                         t.push((vault::real(&path), vault::len(&path).ok()));

@@ -1045,7 +1045,7 @@ impl Reader {
             drop(since);
             a.done.set(true);
             if let Some(h) = a.handle.take() {
-                join_builder(h);
+                self.join_builder(h);
             }
         }
         Ok(())

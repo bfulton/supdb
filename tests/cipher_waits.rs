@@ -123,6 +123,17 @@ fn every_wait_of_a_store_under_a_cipher_holds_nothing_of_its_cache() {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    // A log laid out in zeroes whole at each rotation, with no spare to take.
+    let dir = common::scratch_name("waits-prefill");
+    let laid = Options {
+        wal_ahead_bytes: 0,
+        recycle_wal: false,
+        ..opts(true, false)
+    };
+    let mut db = Db::create(&dir, laid).unwrap();
+    load(&mut db, 0, 10_000);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
     let asked = Db::waits_asked();
     for what in [
         "frees a file",
