@@ -7056,6 +7056,74 @@ fn a_page_that_changes_after_its_check_costs_a_read_its_form_and_no_error() {
     assert!(tried > 0, "no record's header lies in a page as it is");
 }
 
+/// As above, and the changed byte is the header's that says the run holds
+/// values of one width: a part of the value is handed over for a value before
+/// the run is refused. The segment never held it, so the read is refused, once;
+/// the reads after are the segment's, a block built from them among them.
+#[test]
+fn a_page_that_changes_to_false_values_costs_a_read_and_no_wrong_one() {
+    use std::os::unix::fs::FileExt;
+    let dir = scratch("changed-false");
+    let o = || {
+        forced_files(|o| {
+            o.zpages_stride = ZStride::Off;
+            o.zpages_eager = false;
+        })
+    };
+    let mut db = Db::create(&dir, o()).unwrap();
+    let model = ordered_load(&mut db, 3000, 0xC4AA);
+    db.zpages_settle().unwrap();
+    db.close().unwrap();
+    let file = form_files(&dir).remove(0);
+    let good = std::fs::read(&file).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    // The value read as lengths and values: one lies in it, a later does not.
+    let refused_late = |v: &[u8]| {
+        let (mut at, mut n) = (0, 0);
+        while at < v.len() && v[at] < 0x80 && at + 1 + usize::from(v[at]) <= v.len() {
+            at += 1 + usize::from(v[at]);
+            n += 1;
+        }
+        n > 0 && at < v.len() && v[at] < 0x80
+    };
+    let mut tried = 0;
+    for (k, v) in model.iter().filter(|(_, v)| refused_late(&v[0])) {
+        let want = [&[100, 0, 1, 0x40], &v[0][..]].concat();
+        let Some(at) = good.windows(want.len()).position(|w| w == want) else {
+            continue;
+        };
+        tried += 1;
+        if tried > 4 {
+            break;
+        }
+        for scan in [false, true] {
+            let db = Db::open(&dir, o()).unwrap();
+            check(&db, &model, std::slice::from_ref(k), "as built");
+            f.write_at(&[0], at as u64 + 3).unwrap();
+            let r = db.reader().unwrap();
+            let scanned = || {
+                let mut got = Vec::new();
+                r.scan(k, 1, kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))))
+                    .map(|_| got)
+            };
+            let read = match scan {
+                false => r.read_all(k, vf(&mut |_| ())).map(|_| ()),
+                true => scanned().map(|_| ()),
+            };
+            assert_eq!(read.unwrap_err().kind(), supdb::ErrorKind::Damaged);
+            assert_eq!(db.zpage_counts().damaged, 1);
+            for _ in 0..4 {
+                assert_eq!(scanned().unwrap(), [(k.clone(), v[0].clone())]);
+                assert_eq!(&read_vec(&r, k), v);
+            }
+            drop(r);
+            drop(db);
+            f.write_at(&[0x40], at as u64 + 3).unwrap();
+        }
+    }
+    assert!(tried > 0, "no record's header lies in a page as it is");
+}
+
 /// A page that fails its first decode takes the form file out of service, and
 /// the next settle retires it, renames the file to a dead name, and builds
 /// the partition's form file again; the reads after are served from the new
