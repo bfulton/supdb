@@ -3076,29 +3076,29 @@ impl Memo {
         let Ok(off) = u16::try_from(off) else {
             return;
         };
-        if self.keys.is_empty() && !self.makes_keys() {
-            return;
-        }
         let (i, tag) = Memo::key_slot(h);
-        self.keys[i] = KeyAt {
+        let at = KeyAt {
             zfile,
             page,
             off,
             index,
             tag,
         };
+        match self.keys.get_mut(i) {
+            Some(k) => *k = at,
+            None => self.first_key(i, at),
+        }
     }
 
     /// The key table made at the first key, where the memo's memory has room
-    /// for one.
+    /// for one, with `at` in its slot `i`.
     #[cold]
     #[inline(never)]
-    fn makes_keys(&mut self) -> bool {
-        if self.no_keys || !self.within() {
-            return false;
+    fn first_key(&mut self, i: usize, at: KeyAt) {
+        if !self.no_keys && self.within() {
+            self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
+            self.keys[i] = at;
         }
-        self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
-        true
     }
 
     /// A page touched, for the footprint; nothing while it is not kept.
