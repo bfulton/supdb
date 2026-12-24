@@ -291,7 +291,11 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
     for (name, again) in [("look-settle", false), ("look-flush", true)] {
         let d = scratch(name);
         let s = cutfs::watch(&[&d]);
-        let opts = common::files(Options::default());
+        // Room for what the held landing keeps, whatever the machine has free.
+        let opts = Options {
+            memory_budget: Some(common::ROOM),
+            ..common::files(Options::default())
+        };
         let mut db = Db::create(&d, opts).unwrap();
         for n in 0..KEYS {
             db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));

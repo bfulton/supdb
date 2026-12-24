@@ -255,6 +255,8 @@ fn forced(extra: impl FnOnce(&mut Options)) -> Options {
         zpages_min_bytes: 0,
         scan_block_cache: false,
         one_file: common::one_file_switch(),
+        // Room for the forms, whatever the machine has free.
+        memory_budget: Some(common::ROOM),
         ..Options::default()
     });
     extra(&mut o);
@@ -9591,6 +9593,7 @@ fn a_form_build_under_a_cipher_says_what_its_file_is_to_hold() {
                 Options {
                     encryption: cipher(),
                     partition_bytes: Some(400 << 10),
+                    memory_budget: Some(common::ROOM),
                     ..Options::default()
                 },
             )
@@ -17658,6 +17661,8 @@ fn stride_oracle(name: &str, cache: bool, cipher: Option<u64>) {
         seal_bytes: 8 << 10,
         partition_bytes: Some(4 << 10),
         l0_trigger: 2,
+        // Room for the forms, whatever the machine has free.
+        memory_budget: Some(common::ROOM),
         ..Options::default()
     };
     let (dz, dr) = (
@@ -23479,6 +23484,8 @@ fn a_big_endian_keyed_partition_is_a_stride_file_and_agrees_with_the_raw_form_ev
             scan_block_cache: cache,
             partition_bytes: Some(160 << 10),
             inline_bytes: 1 << 16,
+            // Room for the forms, whatever the machine has free.
+            memory_budget: Some(common::ROOM),
             ..Options::default()
         };
         let mut z = Db::create(&dz, opts(true)).unwrap();
