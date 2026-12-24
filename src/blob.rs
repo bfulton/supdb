@@ -2973,7 +2973,7 @@ impl<B: Bytes> Blob<B> {
         let out = (|| -> Result<R> {
             let raw = match self.src.slice_at(block_at(&loc, c0), c1 - c0) {
                 Some(raw) => raw,
-                None => self.fetch(e.block, loc, c0..c1, &mut fetched)?,
+                None => self.fetch(&e, loc, c0..c1, &mut fetched)?,
             };
             if loc.is_plain() {
                 if a < c0 || b > c0 + raw.len() {
@@ -3061,11 +3061,12 @@ impl<B: Bytes> Blob<B> {
     #[inline(never)]
     fn fetch<'b>(
         &self,
-        id: u32,
+        e: &Ext,
         loc: BlockLoc,
         span: std::ops::Range<usize>,
         lent: &'b mut Option<Fetched>,
     ) -> Result<&'b [u8]> {
+        let id = e.block;
         let (at, n) = (block_at(&loc, span.start), span.len());
         let held = lent.insert(SCRATCH.with(|s| {
             s.trim(|id| id == self.id.0);
@@ -3082,6 +3083,12 @@ impl<B: Bytes> Blob<B> {
         // Nothing is said of the buffer while a read that can fail fills it.
         held.of = None;
         crate::bytes::copy_out(&self.src, at, n, &mut held.buf)?;
+        // A run of no bytes of a plain block hands out none and asks nothing
+        // of the block's sums (`verify`), whichever the source: what was read
+        // for it is nobody's.
+        if e.len == 0 && loc.is_plain() {
+            return Ok(&held.buf);
+        }
         if !loc.chunked {
             self.verify::<true>(id, loc, &held.buf, span.start, span.start, span.end)?;
         }

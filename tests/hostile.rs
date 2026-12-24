@@ -634,6 +634,63 @@ fn two_blocks_of_the_same_bytes_are_refused_and_the_others_read() {
     }
 }
 
+/// A key of no values placed in a plain block reads as none though the
+/// block is damaged, by a source that lends and by one that copies alike, and
+/// the copy the second read for it serves no other key of the block.
+#[test]
+fn a_run_of_no_bytes_asks_nothing_of_a_damaged_block() {
+    let m: Model = [
+        (b"a".to_vec(), vec![vec![1u8; 600]]),
+        (b"b".to_vec(), Vec::new()),
+        (b"c".to_vec(), vec![vec![3u8; 600]]),
+    ]
+    .into();
+    let mut b = written("hostile-no-bytes", &m, 0, |_| ());
+    let at = u64::from_le_bytes(b[block_row(&b, 0)..][..8].try_into().unwrap()) as usize;
+    assert_eq!(b[at + 700], 3, "premise: a plain block");
+    b[at + 700] ^= 1;
+    fn hold<B: Bytes>(what: &str, blob: &Blob<B>) {
+        let (_, e, _) = blob.exts_at_full(1).unwrap();
+        assert!(!e[0].is_inline() && e[0].len == 0, "premise: {what}");
+        for _ in 0..2 {
+            assert_eq!(blob.read_all(b"b", vf(&mut |_| ())).unwrap(), 0, "{what}");
+            for k in [b"a", b"c"] {
+                let r = blob.read_all(k, vf(&mut |_| ()));
+                assert!(r.is_err(), "{what}: {k:?}");
+            }
+        }
+    }
+    hold("lent", &Blob::open(SliceBytes(&b)).unwrap());
+    hold("copied", &Blob::open(Copying(b.clone())).unwrap());
+
+    /// A source whose bytes turn out damaged at a later read.
+    struct Turns(Vec<u8>, usize, std::sync::atomic::AtomicBool);
+    impl Bytes for Turns {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+            SliceBytes(&self.0).read_at(off, dst)?;
+            let at = (self.1 as u64).checked_sub(off).map(|at| at as usize);
+            if self.2.load(Ordering::Relaxed) && at.is_some_and(|at| at < dst.len()) {
+                dst[at.unwrap()] ^= 1;
+            }
+            Ok(())
+        }
+    }
+    let mut m = m;
+    m.insert(b"d".to_vec(), vec![vec![4u8; 100_000]]);
+    let b = written("hostile-turns", &m, 0, |_| ());
+    let at = u64::from_le_bytes(b[block_row(&b, 0)..][..8].try_into().unwrap()) as usize;
+    let blob = Blob::open(Turns(b, at + 700, Default::default())).unwrap();
+    assert!(blob.blocks() > 1, "premise: `d` in a block of its own");
+    let read = |k: &[u8]| blob.read_all(k, vf(&mut |_| ()));
+    assert_eq!((read(b"c").unwrap(), read(b"d").unwrap()), (1, 1));
+    blob.source().2.store(true, Ordering::Relaxed);
+    assert_eq!(read(b"b").unwrap(), 0);
+    assert!(read(b"c").is_err(), "served from what was read for `b`");
+}
+
 /// A block of one LZ4 stream longer than a chunk, which no writer makes, is
 /// refused by every read of it: a stream is decoded whole for each key that
 /// names a part of it, so a long one of many keys was decoded for all of
