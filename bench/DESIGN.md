@@ -906,6 +906,10 @@ part in twenty more of work can read as twice the time. What the thread waits
 for the device or for another thread is in the time. A pass of two hundred
 milliseconds or more has the turns of both in it and is timed by the wall.
 
+A rate found slower is printed run by run, with the processor it was read on,
+and `pair.yml` makes named tests again on machines of their own: what is one
+processor's reads so there, and what is the engine's reads so on each.
+
 - **A test** is an arm, a pass and a size, run alone, so that one that failed
   can be run first. A run is one rep of it, without the machine's floors.
 - **One suite** is over both engines: the head's, or the base's where the

@@ -564,15 +564,25 @@ def perf(a, sample=run, pause=time.sleep):
     def allowed(test, q):
         return sum(d.log for d in meant(a.declared, test, q))
 
-    def runs_of(test):
-        # Against a base slower by what the change declares.
+    def runs_of(test, ran):
+        # Against a base slower by what the change declares. `ran` is given
+        # each rate's runs in their order.
         def pairs(i):
             at = time.time()
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
             lengths.ran(test, time.time() - at)
+            for q, xs in got.items():
+                ran.setdefault(q, []).append(statistics.fmean(xs))
             return {q: [x - allowed(test, q) for x in xs] for q, xs in got.items()}
 
         return pairs
+
+    def by_run(ran, slow):
+        # A mean does not say whether every run lost a little or some lost
+        # much, nor whether a side lost where it went first (`run`), and a
+        # hosted machine keeps no more than its log.
+        for q in slow:
+            print(f"{'':11} {q} by run: {' '.join(map(percent, ran[q]))}", flush=True)
 
     # What each declared loss came to: its rates' own, as measured.
     came = {d: [] for d in a.declared}
@@ -589,14 +599,15 @@ def perf(a, sample=run, pause=time.sleep):
     def sit_again():
         since, test, slow = owed.pop(0)
         pause(max(0, since + a.gap - time.time()))
-        at = time.time()
-        held = again(runs_of(test), slow)
+        at, ran = time.time(), {}
+        held = again(runs_of(test, ran), slow)
         slower.extend((test, q, v) for q, v in held.items())
         if not held:
             once.append((test, slow))
         cells = ", ".join(f"{q} {shown(test, q, m)} over {n} runs" for q, (m, n) in held.items())
         word = "SLOWER" if held else "not again"
         print(f"{word:11} {test}  second sitting, {time.time() - at:.0f} s: {cells or 'level'}", flush=True)
+        by_run(ran, slow)
 
     for n, test in enumerate(tests):
         # A test is passed over for one that may fit, and never for none.
@@ -608,12 +619,12 @@ def perf(a, sample=run, pause=time.sleep):
         if not lengths.fits(test) and others():
             passed.append(test)
             continue
-        at = time.time()
+        at, ran = time.time(), {}
         # The first is carried to its end, a verdict or its last run: whether a
         # run measured anything is then not the machine's speed to say.
         ends = over if n else lambda: False
         hopeless = lambda made: bool(n) and not over() and not lengths.fits(test, made) and others()
-        said, stopped = settle(runs_of(test), ends, a.judge_cpu, hopeless)
+        said, stopped = settle(runs_of(test, ran), ends, a.judge_cpu, hopeless)
         if stopped is None:
             passed.append(test)
             continue
@@ -637,6 +648,7 @@ def perf(a, sample=run, pause=time.sleep):
                 came[d].append(m + allowed(test, q))
         runs = max(v[2] for v in said.values())
         print(f"{word:11} {test}  {runs} runs, {time.time() - at:.0f} s: {cells}", flush=True)
+        by_run(ran, [q for q, _ in slow])
     # Past the clock only while no test has failed: the verdict is in then.
     while owed and not (slower and over()):
         sit_again()
@@ -889,6 +901,9 @@ def self_test():
         assert code == 2 and "scan is no ARM:PASS:SIZE" in said and "Traceback" not in said, said
         code, said = go(a, slow, "supdb:scan:10000", "supdb:lag:10000")
         assert code == 1 and "SLOWER supdb:lag:10000 scan entries_per_s -10.0%" in said, said
+        # Every run of it is said, in both of its sittings.
+        lines = re.findall(r"^ +scan entries_per_s by run:((?: -10\.0%)+)$", said, re.M)
+        assert [len(line.split()) for line in lines] == [18, 12, 18, 12], said
         # The same rate on more CPU is slower, and on less is not.
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)
         code, said = go(lean, busy, "supdb:scan:10000", cpu=True)

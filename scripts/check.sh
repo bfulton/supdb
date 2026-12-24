@@ -200,7 +200,10 @@
 #            arms a tenth slower (feature `liar`) fails, and the head
 #            against itself passes. What it pairs is PAIR_AB (`bench ab`'s
 #            options: arms, passes, --bound), PAIR_SIZES and PAIR_SETS
-#            (variables given to both builds). Not in the default set: it is
+#            (variables given to both builds). PAIR_DUETS names tests of
+#            `perf` to make in its place, each as its run there makes it
+#            and by itself: whether a loss one machine read is there on
+#            another. Not in the default set: it is
 #            a timing run and needs the machine to itself, and the series'
 #            own gate (`bench gate`) catches drift
 #   fscrypt  a store under a key, on a filesystem that can encrypt: the
@@ -883,14 +886,18 @@ for g in $groups; do
       ;;
     pair)
       say "pair"
-      # The red input first, as the cost group's: a gate that has not
-      # failed a tenth made by hand has earned no verdict on the head.
-      # Worse (1) and did-not-run (2) are told apart here too.
-      sh bench/scripts/pair-gate.sh --red || exit $?
       base=$(SUPDB_BASE="${PAIR_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
       echo "pair: the base is $base"
-      # Worse (1) and did-not-run (2) are told apart.
-      sh bench/scripts/pair-gate.sh "$base" || exit $?
+      # Worse (1) and did-not-run (2) are told apart by each of the three.
+      if [ -n "${PAIR_DUETS:-}" ]; then
+        # shellcheck disable=SC2086
+        PERF_BASE=$base sh bench/scripts/duet.sh all $PAIR_DUETS || exit $?
+      else
+        # The red input first, as the cost group's: a gate that has not
+        # failed a tenth made by hand has earned no verdict on the head.
+        sh bench/scripts/pair-gate.sh --red || exit $?
+        sh bench/scripts/pair-gate.sh "$base" || exit $?
+      fi
       ;;
     lists)
       say "lists"
