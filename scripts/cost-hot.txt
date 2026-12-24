@@ -901,3 +901,16 @@ scan_at_probe::scans
 +land_many: supdb::ordindex::OrdIndex::advise_random 0.0915
 +land_many: supdb::ordindex::OrdIndex::over 0.274
 +land_many: unlink_chunk.isra.0 7.37
+# A page of a compact form that changed after its check costs a read its form
+# file, and no panic and no error where the segment is whole: a coded record's
+# prefix is held to the group's first head in the search of a group, a group's
+# place to the walk's where a cursor opens it, once a group, and a refused run
+# is asked of the segment, which its arm in the walk's loop stands for.
++read_z: supdb::db::Reader::part_read_z 2.25
++scan_z: supdb::db::zfile::ZCursor::next_group 38
++scan_z: supdb::db::zfile::ZCursor::walk_impl 16.4
++scan_z: supdb::db::zfile::ZCursor::load_in 9.04
++scan_long_z: supdb::db::zfile::ZCursor::next_group 756
++scan_long_z: supdb::db::zfile::ZCursor::walk_impl 290
++scan_long_z: supdb::db::zfile::ZCursor::load_in 180
++scan_long_z,scan_z: supdb::db::Reader::pwalk_seek 3.01
