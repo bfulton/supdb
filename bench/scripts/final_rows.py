@@ -159,7 +159,7 @@ def command(row, arms, bench, out, ledger):
     return run + row.options(arms) + ["--out", out]
 
 
-def refusals(model, asked, stamp, head, dirty, pinned, busy):
+def refusals(model, asked, stamp, head, dirty, pinned, busy, says):
     """Why a row is not started here; empty where it may be."""
     no = []
     if model != asked:
@@ -170,6 +170,8 @@ def refusals(model, asked, stamp, head, dirty, pinned, busy):
         no.append(f"the binary is of {stamp.split(' ')[0]}, and the tree of {head}")
     if f" rustc {pinned} " not in stamp:
         no.append(f"the binary was not built by the pinned rustc {pinned}: {stamp[:80]}")
+    if not says:
+        no.append("the tree's rows do not say that their build has the RocksDB that keeps its memtable")
     if busy:
         no.append("the machine is not idle: " + "; ".join(busy))
     return no
@@ -217,6 +219,24 @@ def wrong(row, arms, rungs, found):
         no.append("its guarantee is not what the name says: " + ", ".join(odd))
     if (found["machine"].get("mem_limit_bytes") or None) != row.limit:
         no.append(f"its memory limit is {found['machine'].get('mem_limit_bytes')}")
+    # Without it a row in memory is counted against the RocksDB that flushes.
+    if not found.get("rocksdb_keeps"):
+        no.append("it does not say that its build has the RocksDB that keeps its memtable")
+    asked = (found.get("asked") or {}).get("reps")
+    if not asked:
+        no.append("it does not say how many reps were asked for")
+    else:
+        # The most samples of any cell of the arm there: some take a rep in
+        # fewer. An arm killed there is the gate's to fail.
+        reps = {}
+        for m in ms:
+            if m.get("size") and m["arm"] != "floor":
+                at = m["arm"], m["size"]
+                reps[at] = max(reps.get(at, 0), len(m["samples"]))
+        dead = {(k["arm"], k["size"]) for k in found.get("killed", []) if not k.get("retaken")}
+        less = [f"{n} of {a} at {z}" for (a, z), n in reps.items() if n < asked and (a, z) not in dead]
+        if less:
+            no.append(f"of {asked} reps it has " + ", ".join(less))
     if found.get("pass_limit_secs") != row.pass_limit():
         no.append(f"its pass limit is {found.get('pass_limit_secs')}")
     return no
@@ -391,6 +411,7 @@ def take(name, cpu):
         out_of(["git", "status", "--porcelain", "--untracked-files=no"]),
         pinned,
         busy(),
+        "rocksdb_keeps:" in open(f"{HERE}/src/run.rs").read(),
     )
     if no:
         print(f"{name}: refused: " + "\n  ".join(no))
@@ -476,13 +497,14 @@ def stand_in(a):
         with open(f"{at}/head.json") as f:
             asked = json.load(f)
         guarantee = lambda x: "durable" if x in ("supdb", "lmdb", "supdb-v0") else "buffered"
-        ms = [{"arm": x, "guarantee": guarantee(x), "size": z, "workload": w}
+        ms = [{"arm": x, "guarantee": guarantee(x), "size": z, "workload": w, "samples": [1.0]}
               for x in asked["arms"] for z in asked["sizes"] for w in asked["workloads"]]
         shutil.rmtree(at)
         to = os.path.join(os.path.dirname(os.path.dirname(at)), asked["scale"])
         os.makedirs(to)
         with open(f"{to}/r.json", "w") as f:
             json.dump({"machine": {"cpu_model": "A", "mem_limit_bytes": asked["bound"]},
+                       "rocksdb_keeps": True, "asked": {"reps": 1},
                        "pass_limit_secs": asked["limit"], "measurements": ms, **asked["shape"]}, f)
     else:
         bound = get("--bound")
@@ -527,6 +549,7 @@ def self_test_whole(name):
             "rust-toolchain.toml": 'channel = "1.2.3"',
             "bin/git": '[ "$1" = status ] || echo abc1',
             "bin/cargo": "",
+            "bench/src/run.rs": "rocksdb_keeps: true",
             "built/release/bench": f'exec {me} "$@"',
         }.items():
             os.makedirs(os.path.dirname(f"{t}/{path}"), exist_ok=True)
@@ -594,16 +617,16 @@ def self_test():
     assert c[:4] == ["bench", "run", "--scale", "full"] and c[c.index("--arms") + 1] == ",".join(d), c
     assert command(all_["limit-1gib-3m"], [], "bench", "out", "at") == ["sh", "scripts/ooc.sh", "1073741824", "--resume", "at"]
     # Each thing a row is refused for, alone.
-    ok = dict(model="A", asked="A", stamp="abc1 rustc 1.2.3 (x); f", head="abc1", dirty="", pinned="1.2.3", busy=[])
+    ok = dict(model="A", asked="A", stamp="abc1 rustc 1.2.3 (x); f", head="abc1", dirty="", pinned="1.2.3", busy=[], says=True)
     assert refusals(**ok) == []
     for k, v in [("model", "B"), ("stamp", "abd1 rustc 1.2.3 (x)"), ("stamp", "abc1-dirty rustc 1.2.3 (x)"),
-                 ("stamp", "abc1 rustc 1.2.4 (x)"), ("dirty", " M a"), ("busy", ["cc"])]:
+                 ("stamp", "abc1 rustc 1.2.4 (x)"), ("dirty", " M a"), ("busy", ["cc"]), ("says", False)]:
         assert len(refusals(**{**ok, k: v})) == 1, (k, v)
     # A finished row is held to what was asked of it.
     def made(**kw):
-        m = lambda arm, g, size: {"arm": arm, "guarantee": g, "size": size, "workload": "load"}
+        m = lambda arm, g, size: {"arm": arm, "guarantee": g, "size": size, "workload": "load", "samples": [1.0] * 3}
         ms = [m("supdb", "durable", 30000000), m("lmdb", "durable", 30000000), {"arm": "floor", "guarantee": "memory", "workload": "floor"}]
-        r = {"machine": {"mem_limit_bytes": GIB}, "measurements": ms}
+        r = {"machine": {"mem_limit_bytes": GIB}, "measurements": ms, "rocksdb_keeps": True, "asked": {"reps": 3}}
         if "guarantee" in kw:
             ms[1]["guarantee"] = kw["guarantee"]
         if "size" in kw:
@@ -622,6 +645,18 @@ def self_test():
                {"value_size": 1024}, {"workload": "heldout"}):
         assert len(wrong(r, ["supdb"], of, made(**kw))) == 1, kw
     assert len(wrong(r, ["supdb"], of, {**made(), "pass_limit_secs": 5.0})) == 1
+    for no in ("rocksdb_keeps", "asked"):
+        assert len(wrong(r, ["supdb"], of, {**made(), no: None})) == 1, no
+    # Every arm has every rep in some cell, or was killed there.
+    short = made()
+    short["measurements"][1]["samples"] = [1.0] * 2
+    assert wrong(r, ["supdb"], of, short) == ["of 3 reps it has 2 of lmdb at 30000000"]
+    kill = {"arm": "lmdb", "size": 30000000}
+    assert wrong(r, ["supdb"], of, {**short, "killed": [kill]}) == []
+    assert len(wrong(r, ["supdb"], of, {**short, "killed": [{**kill, "retaken": True}]})) == 1
+    for n in (3, 1):
+        short["measurements"].append({**short["measurements"][1], "samples": [1.0] * n})
+    assert wrong(r, ["supdb"], of, short) == []
     # Each arm at each rung, and what a row's name says of its shape.
     assert len(wrong(r, ["supdb"], [10, *of], made())) == 2
     for extra, kw in ((["--keys", "ids"], {"keys": "Ids"}), (["--release"], {"workload": "heldout"}),

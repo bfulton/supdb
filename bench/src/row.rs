@@ -9,6 +9,7 @@
 use crate::workload::KeyShape;
 use crate::Scale;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -505,21 +506,43 @@ impl Row {
     }
 
     /// Where the row falls short of what its run was asked for, a line a rung:
-    /// a rung nothing was measured at, or fewer reps than asked.
+    /// a rung nothing was measured at, or the arms with fewer reps there than
+    /// asked, of those the row holds at any. An arm killed at a rung is not
+    /// asked for its reps there: the kill says it.
     pub fn falls_short(&self) -> Vec<String> {
         let Some(asked) = self.asked else {
             return Vec::new();
         };
-        let reps = |size: u64| {
-            let at = self.measurements.iter().filter(|m| m.size == Some(size));
-            let of_arms = at.filter(|m| m.arm != crate::run::FLOOR_ARM);
-            of_arms.map(|m| m.samples.len()).max().unwrap_or(0)
+        let of_arms = || {
+            let ran = self.measurements.iter();
+            ran.filter(|m| m.arm != crate::run::FLOOR_ARM)
+        };
+        let arms: BTreeSet<&str> = of_arms().map(|m| m.arm.as_str()).collect();
+        let reps = |arm: &str, size: u64| {
+            let at = of_arms().filter(|m| m.arm == arm && m.size == Some(size));
+            at.map(|m| m.samples.len()).max().unwrap_or(0)
+        };
+        let short = |size: u64| -> Option<String> {
+            let of = |n: usize| format!("{size} keys: {n} of the {} reps asked for", asked.reps);
+            let got = arms.iter().map(|a| (*a, reps(a, size)));
+            let got: Vec<(&str, usize)> = got.collect();
+            if got.iter().all(|(_, n)| *n == 0) {
+                return Some(of(0));
+            }
+            let killed = |arm: &str| {
+                let mut kills = self.killed.iter();
+                kills.any(|k| k.arm == arm && k.size == size && !k.retaken)
+            };
+            let less: Vec<String> = got
+                .iter()
+                .filter(|(a, n)| *n < asked.reps && !killed(a))
+                .map(|(a, n)| format!("{} of {a}", of(*n)))
+                .collect();
+            (!less.is_empty()).then(|| less.join(", "))
         };
         crate::ladder_from(asked.bottom, asked.top)
             .into_iter()
-            .map(|size| (size, reps(size)))
-            .filter(|(_, got)| *got < asked.reps)
-            .map(|(size, got)| format!("{size} keys: {got} of the {} reps asked for", asked.reps))
+            .filter_map(short)
             .collect()
     }
 
@@ -1088,12 +1111,38 @@ mod tests {
             of("supdb", 100_000, 1),
             of("floor", 300_000, 2),
         ];
-        let want = ["100000 keys: 1 of the 2", "300000 keys: 0 of the 2"];
-        let got = row.falls_short();
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert!(
-            got.iter().zip(want).all(|(g, w)| g.starts_with(w)),
-            "{got:?}"
-        );
+        let short = [
+            "100000 keys: 1 of the 2 reps asked for of supdb",
+            "300000 keys: 0 of the 2 reps asked for",
+        ];
+        assert_eq!(row.falls_short(), short);
+        // Another arm with every rep does not say it for one with fewer, nor
+        // for one with none there, and a kill says it instead.
+        for size in [30_000, 100_000, 300_000] {
+            row.measurements.push(of("lmdb", size, 2));
+        }
+        // An arm's cell of fewer samples is no rep it did not run.
+        row.measurements.push(of("lmdb", 30_000, 1));
+        let short = [
+            "100000 keys: 1 of the 2 reps asked for of supdb",
+            "300000 keys: 0 of the 2 reps asked for of supdb",
+        ];
+        assert_eq!(row.falls_short(), short);
+        row.killed.push(Kill {
+            arm: "supdb".into(),
+            size: 300_000,
+            rep: 1,
+            after_phase: None,
+            rss_bytes: None,
+            cache_bytes: None,
+            shared_bytes: None,
+            utc: "u".into(),
+            retaken: false,
+            memory: false,
+        });
+        assert_eq!(row.falls_short(), short[..1]);
+        // One in a rep taken again is no reason the arm has fewer.
+        row.killed[0].retaken = true;
+        assert_eq!(row.falls_short(), short);
     }
 }
