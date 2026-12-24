@@ -892,14 +892,6 @@ such citation to its commit.
 
 ### Correctness and durability
 
-- [ ] **A run's batch that cannot be taken back, kept in its own words.** A
-  commit on an open run whose write the device or the writer refuses takes
-  its batch back out of the run (`Db::unwrite_run_batch`); where that fails
-  the commit's error is kept under the log's words, "the log may not hold
-  what the store acknowledged after a device error" (`KEPT_LOG`, through
-  `Db::keep_lost`), whatever the commit's error was and though no sync of a
-  log failed. Done when it is kept in words that say a write could not be
-  put back, as `docs/rust.md` names the case, and a test reads them.
 - [ ] **A refused creation's put back cut short.** `put_back` removes the
   names a creation made one at a time, then gives the lock back, then looks
   whether the directory is empty and removes it. A death or a failed remove
@@ -934,11 +926,16 @@ such citation to its commit.
 - [ ] **What a guard does not cover.** A failed directory barrier on the
   writer's path is made good by guards (`vault::guard`) and the writes go
   on, or the store leaves `dir-lost` for the next open to guard and sync.
-  The segment work's own directory fsyncs, a seal's landing and the rename
-  shape's publish, stop the seal queue where they fail instead: every write
-  stays durable and the store takes none until it is reopened. Done when
-  those are guarded and the store goes on writing, with a test at each crash
-  window the guard adds.
+  The segment work's own directory fsyncs, a seal's and a promotion's, stop
+  the seal queue where they fail: nothing of the seal is published or named
+  by a manifest, every write stays in the log, and the store takes none
+  until it is reopened. Done when those names are guarded, a cipher's
+  envelopes and a promotion's renames included, and the store goes on
+  writing, with a test at each crash window the guard adds.
+- [ ] **A pending segment's name after a failed directory sync.** The open
+  after a store left `dir-lost` makes the names of its logs and runs anew and
+  not those of the segments a slot names pending (`Options::manifest_pending`,
+  off). Done when that loop makes them too, or the option is gone.
 - [ ] **A one-file build's reads bounded to its own extent.** In the one
   data file a build's reads through a mapping are read around and ahead by
   the kernel past its own file into the next, so a second build ahead reads
