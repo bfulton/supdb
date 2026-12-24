@@ -1141,5 +1141,8 @@ mod tests {
             memory: false,
         });
         assert_eq!(row.falls_short(), short[..1]);
+        // One in a rep taken again is no reason the arm has fewer.
+        row.killed[0].retaken = true;
+        assert_eq!(row.falls_short(), short);
     }
 }

@@ -654,7 +654,8 @@ def self_test():
     kill = {"arm": "lmdb", "size": 30000000}
     assert wrong(r, ["supdb"], of, {**short, "killed": [kill]}) == []
     assert len(wrong(r, ["supdb"], of, {**short, "killed": [{**kill, "retaken": True}]})) == 1
-    short["measurements"].append({**short["measurements"][1], "samples": [1.0] * 3})
+    for n in (3, 1):
+        short["measurements"].append({**short["measurements"][1], "samples": [1.0] * n})
     assert wrong(r, ["supdb"], of, short) == []
     # Each arm at each rung, and what a row's name says of its shape.
     assert len(wrong(r, ["supdb"], [10, *of], made())) == 2
