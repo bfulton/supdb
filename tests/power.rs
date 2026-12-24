@@ -2475,6 +2475,73 @@ fn the_pages_a_failed_sync_lost_read_as_the_device_holds_them_once_given_back() 
     }
 }
 
+/// The layer's own litmus: a page a failed sync lost is dirty again once a
+/// call writes it or cuts the file within it, though it then holds the bytes
+/// that were lost, and the next sync covers it.
+#[test]
+fn a_lost_page_brought_back_to_the_bytes_lost_is_covered_by_the_next_sync() {
+    use std::os::fd::AsRawFd;
+    // A header, and zeroes the cut takes off, so that no call here leaves
+    // the page's bytes other than they were.
+    let head = [[7u8; 24].as_slice(), &[0; 8]].concat();
+    let calls = [
+        "none",
+        "write",
+        "writev",
+        "pwrite",
+        "pwritev",
+        "copy_file_range",
+        "ftruncate",
+    ];
+    for call in calls {
+        let d = scratch(&format!("lost-again-{call}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = cutfs::watch(&[&d]);
+        let p = d.join("file");
+        std::fs::write(&p, &head).unwrap();
+        sync_dir(&d);
+        let from = d.join("from");
+        std::fs::write(&from, &head).unwrap();
+        let from = std::fs::File::open(&from).unwrap();
+        // Its offset at the header's start, for the calls that have none.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        let mut armed = true;
+        s.fault(Box::new(move |w: &str, _: &Path| {
+            (w == "fdatasync" && std::mem::take(&mut armed)).then_some(libc::EIO)
+        }));
+        f.sync_data().expect_err("the device's error");
+        let (fd, at, n) = (f.as_raw_fd(), head.as_ptr().cast(), head.len());
+        let iov = libc::iovec {
+            iov_base: head.as_ptr().cast_mut().cast(),
+            iov_len: n,
+        };
+        // SAFETY: calls on an open file with the bytes of `head`, which
+        // outlives them.
+        let done = unsafe {
+            match call {
+                "none" => 0,
+                "write" => libc::write(fd, at, n),
+                "writev" => libc::writev(fd, &iov, 1),
+                "pwrite" => libc::pwrite64(fd, at, n, 0),
+                "pwritev" => libc::pwritev(fd, &iov, 1, 0),
+                "copy_file_range" => {
+                    let (a, b) = (std::ptr::null_mut(), std::ptr::null_mut());
+                    libc::copy_file_range(from.as_raw_fd(), a, fd, b, n, 0)
+                }
+                _ => libc::ftruncate64(fd, 24) as isize + n as isize,
+            }
+        };
+        assert_eq!(done, if call == "none" { 0 } else { n as isize }, "{call}");
+        f.sync_data().expect("the error was told once");
+        s.cut_now();
+        s.restore(Mode::Drop);
+        let read = std::fs::read(&p).unwrap();
+        assert_eq!(read.starts_with(&head[..24]), call != "none", "{call}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// An ask for a range gives back the lost pages of that range and touches no
 /// other: what another thread wrote beside it meanwhile stands.
 #[test]
