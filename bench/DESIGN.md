@@ -248,6 +248,11 @@ of the last-level cache, and its bursts a burst where every other arm's follow
 scans. The step brings every arm to the state the arm with no scans already
 begins in, and [`EVIDENCE.md`](EVIDENCE.md) has what it moves.
 
+`scan-mixed` has two shapes on `supdb-nocache` at the small rungs: a rep whose
+segments the first family left merged into the partitions reads several times
+one with a sealed segment still beside them, and which of the two a rep meets
+is where the last merge fell ([the count](EVIDENCE.md#the-two-shapes-of-scan-mixed)).
+
 A row from before the families had these names calls them `ycsb-A..F` and
 `ycsbs-A..F`, and is read under these (`Row::read`): the cells are the same.
 
@@ -932,7 +937,7 @@ machine:
   virtualised, filesystem, device, read_ahead_kb, rotational, write_cache,
   mem_limit_bytes
 keys, value_size, compress, commits, fresh_process, opened
-asked, pass_limit_secs, cut, left_out, resumptions
+asked, min_pass_secs, pass_limit_secs, cut, left_out, resumptions
 killed, memory_killed, cold_refused
 measurements[]:
   workload, arm, guarantee, size, quantity, unit, samples[]
@@ -1152,9 +1157,12 @@ of theirs. One better than all of them is flagged: it is a win or a broken
 measurement, and a person should know which. It sees large drift and not a
 tenth ([what it can see](EVIDENCE.md#what-the-series-gate-can-see)).
 
-A cell with fewer than ten rows of its class behind it has no band. A row none
-of whose engine cells has a band is *not judged*, and `bench gate` exits 3, as
-it does where a control withheld an engine cell's verdict. A row with a pass
+A row is history to another only where the passes of both were held to the
+same [minimum](#the-minimum-pass), or of neither to one: a longer pass writes more, and
+every pass after it on that store reads what it wrote. A cell with fewer than
+ten such rows of its class behind it has no band. A row none
+of whose engine cells has a band is *not judged*, and `bench gate` says how many
+more it wants and exits 3, as it does where a control withheld an engine cell's verdict. A row with a pass
 killed under its bound fails whatever its cells read, but for a kill in the
 `memory` pass, which is named and fails nothing. So does a row that holds fewer
 sizes than its run was asked for, or an arm of it with fewer reps at a size,

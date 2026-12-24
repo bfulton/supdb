@@ -19,7 +19,8 @@
 //! either a win or a broken measurement, and a person should know which.
 //! Fewer than `MIN_HISTORY` prior rows, a full window: no band, the row is
 //! not judged, and the gate's last line says so (`Report::not_judged`),
-//! which is not a pass.
+//! which is not a pass. A row whose passes were held to another minimum
+//! length than its own, or to none, is none of its history (`minimum`).
 //!
 //! One thing stands between that rule and a verdict: the machine. A row
 //! is compared to rows of its class, and the class is the CPU model, the
@@ -352,6 +353,9 @@ pub struct Report {
     pub scale: &'static str,
     /// Prior rows found for this class and scale, after the window.
     pub prior_rows: usize,
+    /// The rows of the class and scale that are no history of this one, their
+    /// passes held to another minimum than its own (`history`).
+    pub other_minimum: usize,
     pub findings: Vec<Finding>,
     /// The row's kills, a retaken rep's among them: any one fails it.
     pub killed: Vec<Kill>,
@@ -484,6 +488,19 @@ impl Report {
         })
     }
 
+    /// How many more rows the engine's cells want before any is judged: a
+    /// window less the rows behind the one that has the most. A row that
+    /// holds no engine cell wants a whole one.
+    pub fn wants(&self) -> usize {
+        let of = |f: &Finding| match f.verdict {
+            Verdict::InsufficientHistory(n) if !is_floor(&f.workload) && !is_comparator(&f.arm) => {
+                Some(n)
+            }
+            _ => None,
+        };
+        WINDOW - self.findings.iter().filter_map(of).max().unwrap_or(0)
+    }
+
     /// `bench gate`'s answer for the row: 4 where it is no whole measurement
     /// (`partial`), 1 where it failed otherwise (worse, killed, limited), 3 where the engine was not judged or a control
     /// withheld an engine cell's verdict, which is no pass, and 0 where
@@ -523,6 +540,13 @@ impl Report {
             self.prior_rows,
             if self.prior_rows == 1 { "" } else { "s" },
         ));
+        if self.other_minimum > 0 {
+            out.push_str(&format!(
+                "left out: {} row{} of this class, by the minimum length of a pass: no history of this row's\n",
+                self.other_minimum,
+                if self.other_minimum == 1 { "" } else { "s" },
+            ));
+        }
         let floors: Vec<&Finding> = self
             .findings
             .iter()
@@ -651,9 +675,12 @@ impl Report {
             // No cell had a window: the row was held to nothing, and the
             // line a person reads last says that and not "ok".
             out.push_str(&format!(
-                "not judged: {} prior row{} of this class, the window is {WINDOW} ({total} quantities, no engine cell held to a band)\n",
+                "not judged: {} prior row{} of this class, the window is {WINDOW} ({total} quantities, no engine cell held to a band): \
+                 no verdict on {} for want of {} more\n",
                 self.prior_rows,
                 if self.prior_rows == 1 { "" } else { "s" },
+                self.class,
+                self.wants(),
             ));
         } else if insufficient > 0 {
             out.push_str(&format!(
@@ -913,10 +940,38 @@ fn unheld(row: &Row, arm: &str, size: Option<u64>, quantity: &str) -> bool {
             || page_cache(quantity) && !any(&|m| page_cache(&m.quantity)))
 }
 
+/// The rows a row is judged against: those of its class (`of_class`) whose
+/// passes were held to the minimum its own were.
+pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
+    Ok(by_minimum(row, runs)?.0)
+}
+
+/// The rows of a row's class, its history first and then those of the other
+/// minimum.
+fn by_minimum(row: &Row, runs: &Path) -> io::Result<(Vec<Row>, Vec<Row>)> {
+    let of = minimum(row);
+    let all = of_class(row, runs)?;
+    Ok(all.into_iter().partition(|r| minimum(r) == of))
+}
+
+/// The minimum length the first rows held to one had, in seconds: they record
+/// their passes' seconds and not the minimum.
+const FIRST_MINIMUM: f64 = 0.1;
+
+/// The least a row's passes lasted, in seconds, or none for a row from before
+/// there was a minimum, which records no pass's seconds. A pass past its count
+/// writes more, which every pass after it on that store meets, so rows of two
+/// minimums read different stores at a small rung.
+pub fn minimum(row: &Row) -> Option<f64> {
+    let secs = |m: &crate::row::Measurement| crate::run::is_secs(&m.quantity);
+    let first = || row.measurements.iter().any(secs).then_some(FIRST_MINIMUM);
+    row.min_pass_secs.or_else(first)
+}
+
 /// Every row under `runs/<scale>/` in the same class as `row`, except `row`
 /// itself, newest last. A missing directory is zero rows, not an error: the
 /// first run on a machine has no history and should say so.
-pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
+fn of_class(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
     let dir = runs.join(row.scale.as_str());
     let mut rows = Vec::new();
     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -1025,6 +1080,7 @@ fn alone(row: &Row) -> Report {
         class: row.class(),
         scale: row.scale.as_str(),
         prior_rows: 0,
+        other_minimum: 0,
         findings: Vec::new(),
         killed: row.killed.clone(),
         memory_killed: row.memory_killed.clone(),
@@ -1062,7 +1118,7 @@ fn of_arm_at(arm: &str, size: Option<u64>) -> String {
 }
 
 pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
-    let all = history(row, runs)?;
+    let (all, other) = by_minimum(row, runs)?;
     // The rows behind each arm at each rung so far, newest first.
     let mut behind: HashMap<(String, Option<u64>), usize> = HashMap::new();
 
@@ -1234,6 +1290,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
 
     Ok(Report {
         prior_rows: all.len().min(WINDOW),
+        other_minimum: other.len(),
         findings,
         gone: gone(
             row,
@@ -1399,6 +1456,7 @@ mod tests {
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
+            min_pass_secs: None,
             resumptions: vec![],
             keys: Default::default(),
             value_size: crate::run::VALUE_SIZE,
@@ -1771,6 +1829,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -1880,6 +1939,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -2538,7 +2598,8 @@ mod tests {
         let text = rep.render();
         assert!(
             text.ends_with(
-                "not judged: 2 prior rows of this class, the window is 10 (2 quantities, no engine cell held to a band)\n"
+                &format!("not judged: 2 prior rows of this class, the window is 10 (2 quantities, no engine cell held to a band): \
+                 no verdict on {} for want of 8 more\n", new.class())
             ),
             "{text}"
         );
@@ -2805,6 +2866,105 @@ mod tests {
         // stand under the directory, ten of each.
         assert_eq!(history(&numbered, &dir).unwrap().len(), WINDOW);
         assert_eq!(history(&first, &dir).unwrap().len(), WINDOW);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A row is judged by the rows of its own minimum alone: ten of another
+    /// are no window, however bad the row, and the gate says so, how many it
+    /// wants, and neither passes nor fails it. A row that records seconds and
+    /// no minimum had the first one, and one that records neither had none.
+    #[test]
+    fn a_row_of_another_minimum_is_not_history() {
+        let held = |mut r: Row, said: Option<f64>| {
+            let mut m = r.measurements[0].clone();
+            (m.quantity, m.unit) = ("secs".into(), "s".into());
+            m.samples = vec![crate::run::MIN_PASS_SECS; 5];
+            r.measurements.push(m);
+            r.min_pass_secs = said;
+            r
+        };
+        // By what the row says, or by what it is read as.
+        const LONGER: Option<f64> = Some(0.2);
+        let of = |r: Row, min: Option<f64>| match min {
+            None => r,
+            Some(m) if m == FIRST_MINIMUM => held(r, None),
+            _ => held(r, min),
+        };
+        let bad = row("20260201T000000Z", 4, [10.0; 5], [50.0; 5]);
+        assert_eq!(minimum(&held(bad.clone(), Some(0.0))), Some(0.0));
+        let now = Some(crate::run::MIN_PASS_SECS);
+        assert_eq!(minimum(&held(bad.clone(), now)), now);
+        assert_eq!(now, Some(FIRST_MINIMUM));
+        let first = Some(FIRST_MINIMUM);
+        for (own, other) in [
+            (first, None),
+            (None, first),
+            (first, LONGER),
+            (LONGER, first),
+        ] {
+            let new = of(bad.clone(), own);
+            assert_eq!(minimum(&new), own);
+            let (dir, rows) = fixture(0);
+            assert!(rows.is_empty());
+            let write = |min: Option<f64>, n: usize, month: u32| {
+                for i in 0..n {
+                    let utc = format!("2026{month:02}10T{i:02}0000Z");
+                    let good = row(&utc, 4, [100.0, 101.0, 99.0, 100.5, 100.0], [5.0; 5]);
+                    of(good, min).write(&dir).unwrap();
+                }
+            };
+            write(other, WINDOW, 1);
+            let judge = || {
+                [gate(&new, &dir), gate_cut(&new, &dir, None)]
+                    .map(|r| r.unwrap())
+                    .map(|r| (r.exit_code(), r.prior_rows, r.other_minimum, r.render()))
+            };
+            for (code, prior, other, text) in judge() {
+                assert_eq!((code, prior, other), (3, 0, WINDOW), "{text}");
+                assert!(text.contains("left out: 10 rows of this class"), "{text}");
+                assert!(
+                    text.contains("no verdict on x86_64/")
+                        && text.ends_with("for want of 10 more\n"),
+                    "{text}"
+                );
+                assert!(!text.contains("ok:"), "{text}");
+            }
+            // One short of a window of its own, and then a window.
+            write(own, WINDOW - 1, 2);
+            for (code, prior, _, text) in judge() {
+                assert_eq!((code, prior), (3, WINDOW - 1), "{text}");
+                assert!(text.ends_with("for want of 1 more\n"), "{text}");
+            }
+            of(row("20260301T000000Z", 4, [100.0; 5], [5.0; 5]), own)
+                .write(&dir)
+                .unwrap();
+            for (code, prior, other, text) in judge() {
+                assert_eq!((code, prior, other), (1, WINDOW, WINDOW), "{text}");
+                assert!(!text.contains("not judged"), "{text}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// What a row wants before it is judged is counted from the engine's cell
+    /// with the most rows behind it: no floor's, no comparator's and none with
+    /// fewer.
+    #[test]
+    fn what_a_row_wants_is_of_the_engines_nearest_cell() {
+        let (dir, _) = fixture(4);
+        let mut r = gate(&row("20260201T000000Z", 4, [10.0; 5], [50.0; 5]), &dir).unwrap();
+        assert_eq!(r.wants(), WINDOW - 4);
+        r.findings[1].verdict = Verdict::InsufficientHistory(6);
+        assert_eq!(r.wants(), WINDOW - 6);
+        for (workload, arm) in [("read", "lmdb"), ("page-floor", "floor")] {
+            let mut f = r.findings[0].clone();
+            (f.workload, f.arm) = (workload.into(), arm.into());
+            f.verdict = Verdict::InsufficientHistory(9);
+            r.findings.push(f);
+        }
+        assert_eq!(r.wants(), WINDOW - 6);
+        r.findings.clear();
+        assert_eq!(r.wants(), WINDOW);
         let _ = std::fs::remove_dir_all(dir);
     }
 

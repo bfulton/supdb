@@ -157,7 +157,8 @@ gate   compares each cell of ROW to the last ten rows of its class and scale und
        stands for it (`cells::rocksdb_in`), or less than its run was asked
        for; else 1 if any quantity is worse than every one of the ten, or if the row carries a
        pass killed under its bound or mixes that ran under a limit; 3, not judged, where no
-       engine cell had ten prior rows of its class or a control withheld an engine cell's
+       engine cell had ten prior rows of its class and its minimum length of a pass, which its
+       last line names with how many more it wants, or a control withheld an engine cell's
        verdict, which is no pass; 2 where the row could not be read
        --cut   the row is some of a run's sizes or arms by plan: the cells of an arm at a size
                it holds nothing of are not missed
@@ -597,6 +598,7 @@ fn cmd_machine() -> i32 {
         cold_refused: vec![],
         cut: vec![],
         pass_limit_secs: None,
+        min_pass_secs: None,
         resumptions: vec![],
         keys: Default::default(),
         value_size: run::VALUE_SIZE,

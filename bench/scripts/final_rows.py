@@ -20,6 +20,10 @@ changes, a compiler that is not `rust-toolchain.toml`'s and a machine busy
 with something else. A disk too small for a rung ends the run, whose log says
 what it needs.
 
+A row is the figures of the engine at its commit. Whether that engine got
+slower is `perf`'s to say (`scripts/check.sh perf`), which `main.yml` runs at
+the same commit against the last one the main tier passed at.
+
 The `long-` rows are sittings of `bench long`, a workload each. A run its
 limit killed is a line of one, and no gate reads them.
 
@@ -44,6 +48,10 @@ import time
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 GIB = 1 << 30
 RUNS, RED, REFUSED = 75, 1, 2
+# The rows of a class behind a cell before it is judged (`gate::WINDOW`).
+WINDOW = 10
+# The least a pass lasts, in seconds (`run::MIN_PASS_SECS`).
+MINIMUM = 0.1
 
 
 class Row:
@@ -308,11 +316,59 @@ def wrong(row, arms, rungs, passes, found):
     return no
 
 
+# How the gate's lines begin that say why a row's cells have no verdict.
+NO_VERDICT = "not judged: ", "left out: ", "no verdict: "
+
+
+def told(said):
+    """The gate's last three lines, and those before them that say why a row's
+    cells have no verdict."""
+    lines = said.strip().splitlines()
+    last = max(len(lines) - 3, 0)
+    return [l for i, l in enumerate(lines) if i >= last or l.startswith(NO_VERDICT)]
+
+
+def of_its_class(row, runs):
+    """The most rows of the series that could judge a row on one machine: of
+    its scale, limit and keys, on one model of processor, and with their
+    passes held to the plan's minimum, which a row says, or records seconds
+    where it is from before rows said it (`gate::minimum`). The
+    gate's class is narrower, so this many or fewer."""
+    count = {}
+    of = os.path.join(runs, row.scale)
+    for f in os.listdir(of) if os.path.isdir(of) else ():
+        if not f.endswith(".json"):
+            continue
+        with open(os.path.join(of, f)) as at:
+            r = json.load(at)
+        keys = "Ids" if row.asked("--keys") == "ids" else "Numbered"
+        secs = any(re.match(r"secs(_|$)", m["quantity"]) for m in r["measurements"])
+        minimum = r.get("min_pass_secs", MINIMUM if secs else None)
+        of_row = r["machine"].get("mem_limit_bytes") or None, r.get("keys") or "Numbered", minimum
+        if of_row == (row.limit, keys, MINIMUM):
+            on = r["machine"].get("cpu_model"), r["machine"].get("cpus")
+            count[on] = count.get(on, 0) + 1
+    return max(count.values(), default=0)
+
+
+def judged_by(row, runs):
+    """What a finished row is judged by, and what of it by nobody."""
+    if isinstance(row, Long):
+        return "this script holds it to its runs, arms and limit; nobody judges its rates"
+    whole = "this script and `bench gate` hold it to be whole; "
+    if row.first:
+        return whole + "nobody judges its cells, since it is no row of the series"
+    n = of_its_class(row, runs)
+    if n < WINDOW:
+        return whole + f"nobody judges its cells: they want {WINDOW} rows of one class, and {n} at most stand"
+    return whole + f"`bench gate` judges its cells where {WINDOW} rows of its machine's class stand"
+
+
 def verdict(gate):
     """What `bench gate`'s exit says: whether the row stands, and in words."""
     return {
         0: (True, "bench gate passed it"),
-        3: (True, "bench gate gave no verdict, for the reason above"),
+        3: (True, "it is whole, and bench gate gave its cells no verdict, for the reason above"),
         4: (False, "bench gate says it is no whole measurement"),
         1: (False, "bench gate is red"),
     }.get(gate, (False, f"bench gate could not read it (exit {gate})"))
@@ -428,7 +484,7 @@ def finish(name, row, arms, rungs, passes, bench, dir_, code):
     os.makedirs(os.path.dirname(to), exist_ok=True)
     shutil.copyfile(path, to)
     if said:
-        print("\n".join(said.strip().splitlines()[-3:]))
+        print("\n".join(told(said)))
     print(f"{name}: stands: {words}\nrow: bench/runs/{under}\ncommit it and name it in your report")
     others = [n for n in together(name) if n != name]
     if others:
@@ -778,6 +834,37 @@ def self_test():
         x = Row(*of[0], *of[0], GIB, extra=extra)
         assert wrong(x, ["lmdb"], *of, made(**kw)) == [], kw
         assert len(wrong(x, ["lmdb"], *of, made())) == 1, kw
+    why = ["left out: 10 rows", "not judged: 0", "no verdict: 1"]
+    assert told("\n".join(["gate: x", *why, "host: y", "a", "b", "c"])) == why + ["a", "b", "c"]
+    assert told("a\n") == ["a"]
+    # A row is judged by nobody until ten of its scale, limit and keys, each
+    # held to the minimum, stand on one machine.
+    with tempfile.TemporaryDirectory() as t:
+        n = 0
+        def bank(times, scale="quick", held="secs", cpu="A", limit=None, keys=None, says=None):
+            nonlocal n
+            os.makedirs(os.path.join(t, scale), exist_ok=True)
+            for _ in range(times):
+                n += 1
+                with open(os.path.join(t, scale, f"{n}.json"), "w") as f:
+                    json.dump({"machine": {"cpu_model": cpu, "cpus": 4, "mem_limit_bytes": limit},
+                               **({} if says is None else {"min_pass_secs": says}), "keys": keys, "measurements": [{"quantity": held}]}, f)
+        w = all_["held-out"]
+        nobody = lambda r: "nobody judges its cells" in judged_by(r, t)
+        assert nobody(w) and of_its_class(w, t) == 0
+        for other in ({"held": "ops"}, {"scale": "full"}, {"limit": GIB}, {"keys": "Ids"}, {"says": 0.2}, {"says": 0.0}):
+            bank(WINDOW, **other)
+            assert of_its_class(w, t) == 0, other
+        assert of_its_class(all_["memory-to-1m"], t) == WINDOW and not nobody(all_["memory-to-1m"])
+        bank(WINDOW - 1)
+        bank(WINDOW - 1, cpu="B")
+        assert of_its_class(w, t) == WINDOW - 1 and nobody(w)
+        bank(1, held="secs_3t", says=MINIMUM)
+        assert of_its_class(w, t) == WINDOW and not nobody(w) and nobody(all_["first-version"])
+    with open(os.path.join(HERE, "src", "gate.rs")) as f:
+        assert f"pub const WINDOW: usize = {WINDOW};" in f.read()
+    with open(os.path.join(HERE, "src", "run.rs")) as f:
+        assert f"pub const MIN_PASS_SECS: f64 = {MINIMUM};" in f.read()
     assert [verdict(c)[0] for c in (0, 3, 1, 4, 2, 137)] == [True, True] + [False] * 4
     # A run's exit is written once it ended, and not where a signal cut it.
     with tempfile.TemporaryDirectory() as t:
@@ -822,6 +909,10 @@ def main(a):
         for n, r in rows().items():
             print(f"{n:<26} {' '.join(command(r, [], 'bench', 'OUT', None))}"
                   + ("" if r.arms == "all" else f" ({r.arms} arms)"))
+        print("\nWhat judges each once it is taken:")
+        for n, r in rows().items():
+            print(f"  {n:<26} {judged_by(r, os.path.join(HERE, 'runs'))}")
+        print("Whether the engine got slower is `perf`'s to say, in main.yml at the commit the rows are of.")
         sets = {tuple(together(n)) for n in rows()}
         print("\nOn one model of processor, each line:")
         for of in sorted(s for s in sets if len(s) > 1):
