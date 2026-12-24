@@ -1676,13 +1676,16 @@ impl Pager {
             .fetch_max(waited, Ordering::Relaxed);
         for (f, u) in marked {
             let freed = f.free(*u);
+            // This pass's word, whether or not the unit went: one a reader
+            // took back is the budget's where a later pass takes it.
+            let dropped = f.dropping[*u].swap(false, Ordering::Relaxed);
             if freed > 0 {
                 self.freed_era.fetch_max(era, Ordering::Relaxed);
                 Counts::bump(&self.counts.evicted_units);
                 self.counts
                     .evicted_bytes
                     .fetch_add(freed, Ordering::Relaxed);
-                if f.dropping[*u].swap(false, Ordering::Relaxed) {
+                if dropped {
                     Counts::bump(&self.counts.dropped_units);
                     self.counts
                         .dropped_bytes
@@ -1922,7 +1925,7 @@ pub(crate) struct Paged {
     /// The units a drop of the file's pages has asked the evictor to give
     /// back (`Paged::forget`, `Pager::mark_dropped`).
     drop_asked: Box<[AtomicBool]>,
-    /// The units marked for a drop and not yet given back, for the count
+    /// The units the pass under way marked for a drop, for the count
     /// of what drops gave back (`PagerCounts::dropped_units`).
     dropping: Box<[AtomicBool]>,
     back: OnceLock<Back>,
@@ -5220,6 +5223,35 @@ mod tests {
         assert_eq!(pager.dropped.load(Ordering::SeqCst), 0, "nothing asked");
         pager.pass();
         assert_eq!(pager.held(), len as u64, "nothing given back");
+    }
+
+    /// A unit a drop asked for and a reader took back is given back later
+    /// for the budget, and counted so: the drop gave nothing back.
+    #[test]
+    fn a_unit_taken_back_from_a_drop_is_the_budgets_when_it_goes() {
+        let dir = scratch("dropthenbudget");
+        let bytes = plain(unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        let h = pager.hold();
+        assert!(p.ensure(0, bytes.len()));
+        p.forget(0, bytes.len());
+        let (marked, _) = pager.mark_dropped();
+        assert_eq!(marked.len(), 1, "the drop's unit marked");
+        assert!(p.ensure(0, bytes.len()), "and taken back");
+        drop(h);
+        pager.give(&marked);
+        assert_eq!(pager.counts().evicted_units, 0, "the premise");
+        pager.set_budget(0);
+        while pager.held() > 0 {
+            assert!(pager.pass());
+        }
+        let c = pager.counts();
+        assert_eq!((c.evicted_units, c.dropped_units), (1, 0), "{c:?}");
+        assert_eq!((c.dropped_bytes, p.given_bytes()), (0, bytes.len() as u64));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A paged mapping and a mapped file over the same plaintext say alike
