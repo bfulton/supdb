@@ -1734,6 +1734,7 @@ impl Db {
                         self.r.form_not_made(&e);
                     }
                 }
+                self.r.abandon_forms();
                 false
             }
             // A burst's batch lent: the thread brought within a share of

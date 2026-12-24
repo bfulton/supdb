@@ -4530,6 +4530,48 @@ fn a_stated_memory_budget_sizes_the_plaintext_cache() {
     }
 }
 
+/// A settle that waits for the form files a merge's finish builds holds
+/// nothing of the files' plaintext meanwhile: the cache gives back what the
+/// builds have read, and they do not stop for it at every rest.
+#[test]
+fn a_settle_leaves_the_cache_to_the_builds_it_waits_for() {
+    let _quiet = one_at_a_time();
+    let dir = common::scratch_name("settle-builds");
+    let o = Options {
+        memory_budget: Some(16 << 20),
+        encryption: Encryption::Cipher(cipher(56)),
+        ..base()
+    };
+    let mut db = Db::create(&dir, o).unwrap();
+    let mut x = 0x0B17u64;
+    let mut value = [0u8; 100];
+    const KEYS: u64 = 250_000;
+    for i in 0..KEYS {
+        for b in value.chunks_mut(4) {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            b.copy_from_slice(&((x >> 32) as u32).to_le_bytes());
+        }
+        let k = i * 2_654_435_761 % KEYS;
+        db.put(format!("key-{k:012}").as_bytes(), &value);
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    let was = db.zpage_counts().finish_starts;
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (z, c) = (db.zpage_counts(), db.cipher_counts().unwrap().cache);
+    assert!(z.finish_starts > was, "a build for the settle to wait for");
+    assert!(
+        c.evicted_bytes > 4 * c.budget && c.fills > 0,
+        "a cache that has to give back: {c:?}"
+    );
+    // A build rests at every page: some two thousand of them waited here.
+    assert!(c.breaths < 200, "stopped for the cache: {c:?}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store whose cipher names no size for its cache follows its room as
 /// the room moves under it: it holds what the room allows, gives back with
 /// nobody reading when the room falls and reads right through what is
@@ -5557,20 +5599,22 @@ fn a_rewrap_writes_over_the_marker_it_read_and_no_other() {
 /// (`StoreCipher::merges_beside_cache`, `pager::Stream`) decrypts them into a
 /// buffer of its own and fills nothing of them into the cache, where the
 /// same merge through the cache fills every chunk of them; and the store
-/// reads as itself after either. The settle that folds the fifth round's
+/// reads as itself after either. Nor does one of a store whose cache has the
+/// least its room leaves it, which nothing tells to: a stated memory of the
+/// floor's own size. The settle that folds the fifth round's
 /// piece is the merge; what else it reads (the seal's landing, the
 /// indexes) is the same in both.
 #[test]
 fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
     let _quiet = one_at_a_time();
-    let build = |name: &str, stream: bool| -> (u64, u64) {
+    let build = |name: &str, stream: bool, floored: bool| -> (u64, u64) {
         let d = common::scratch_name(name);
+        let c = cipher(12).merges_beside_cache(stream);
         let mut db = Db::create(
             &d,
             Options {
-                encryption: Encryption::Cipher(
-                    cipher(12).cache_bytes(1 << 20).merges_beside_cache(stream),
-                ),
+                encryption: Encryption::Cipher(if floored { c } else { c.cache_bytes(1 << 20) }),
+                memory_budget: floored.then_some(16 << 20),
                 seal_bytes: 4 << 20,
                 partition_bytes: None,
                 l0_trigger: 1,
@@ -5621,11 +5665,13 @@ fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
         let _ = std::fs::remove_dir_all(&d);
         (after.fills - before.fills, after.streamed - before.streamed)
     };
-    let (fills_on, streamed_on) = build("mergestream-on", true);
-    let (fills_off, streamed_off) = build("mergestream-off", false);
+    let (fills_on, streamed_on) = build("mergestream-on", true, false);
+    let (fills_off, streamed_off) = build("mergestream-off", false, false);
+    let (_, streamed_floored) = build("mergestream-floor", false, true);
     eprintln!("on: fills {fills_on} streamed {streamed_on}; off: fills {fills_off} streamed {streamed_off}");
     assert_eq!(streamed_off, 0, "nothing streamed with the option off");
     assert!(streamed_on > 0, "nothing streamed with the option on");
+    assert!(streamed_floored > 0, "nothing streamed at the floor");
     assert!(
         fills_on < fills_off,
         "the merge beside the cache filled {fills_on} chunks, through it {fills_off}"
