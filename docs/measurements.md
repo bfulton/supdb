@@ -645,10 +645,11 @@ converts a partition once the saving would repay it
   --ops-div 10 --reps 4`, at `9e47454`.
 - Neither load is told apart from the block form's there: the ordered 0.97x
   [0.93, 1.01] and the shuffled 0.97x [0.94, 1.00], at 95% over the pairs, each
-  behind in 12 of 16 pairs. The ordered load leaves 1.12-1.13x the bytes on disk
-  and takes 0.64x the processor time an operation. `pair.sh supdb supdb-zloadend
-  10000000 --bound 1342177280 --passes load --ops-div 10 --reps 8 --pairs load`,
-  two sittings with the arms swapped in the second, at `cf6f8ed23`.
+  behind in 12 of 16 pairs. The ordered load leaves 1.12-1.13x the bytes on
+  disk, the difference all form files, and takes 0.64x the processor time an
+  operation. `pair.sh supdb supdb-zloadend 10000000 --bound 1342177280 --passes
+  load --ops-div 10 --reps 8 --pairs load`, two sittings with the arms swapped
+  in the second, at `cf6f8ed23`.
 - At three million keys under 1.25 GiB, where every form fits, it reads point
   reads 1.2-1.85x of the raw form, C 1.9-2.2x and D 1.5-1.7x, and A and E
   0.7-0.8x. `pair.sh A B SIZE --bound BYTES --passes $ROW --reps 1 --ops-div 10`,

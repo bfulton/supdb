@@ -923,15 +923,27 @@ fn a_run_taken_up_in_one_process_warms_it_first() {
     let kernel = h["machine"]["kernel"].clone();
     h["machine"]["kernel"] = "an earlier one".into();
     std::fs::write(&head, serde_json::to_string_pretty(&h).unwrap()).unwrap();
-    let taken = resume(&ledger, &tmp, &[]);
+    // A second one, cut too, leaves the head the first one's.
+    let cut = bench()
+        .args(["run", "--resume"])
+        .arg(&ledger)
+        .args(["--reps", "3"])
+        .env("TMPDIR", &tmp)
+        .env("SUPDB_BENCH_STOP_AFTER", "10000-2")
+        .output()
+        .unwrap();
+    let (_, err) = text(&cut);
+    assert_eq!(cut.status.code(), Some(1), "{err}");
+    assert_eq!(rounds(&err), ["10000 before 2"], "{err}");
+    let taken = resume(&ledger, &tmp, &["--reps", "3"]);
     let (_, err) = text(&taken);
     assert!(taken.status.success(), "{err}");
-    assert_eq!(rounds(&err), ["10000 before 2"], "{err}");
+    assert_eq!(rounds(&err), ["10000 before 3"], "{err}");
     let row = row_in(&out.join("passes/quick"));
     let read = ("read", "supdb", "reads_per_s_1t");
     let read = (read.0.to_string(), read.1.to_string(), read.2.to_string());
-    assert_eq!(counts(&row)[&read], 2, "the round is in no cell");
-    assert_eq!(row["asked"]["reps"], 2);
+    assert_eq!(counts(&row)[&read], 3, "the round is in no cell");
+    assert_eq!(row["asked"]["reps"], 3);
     assert_eq!(row["machine"]["kernel"], "an earlier one");
     assert_eq!(row["resumptions"][0]["machine"]["kernel"], kernel);
     // One cut in its warmup takes it again and needs no other.
@@ -942,7 +954,7 @@ fn a_run_taken_up_in_one_process_warms_it_first() {
     assert!(taken.status.success(), "{err}");
     assert!(!err.contains("a round unrecorded"), "{err}");
     // Raised in its reps, every rung is taken up past its warmup, and each
-    // has its round; a cut in the resume leaves the head as it was.
+    // has its round.
     let cut = bench()
         .args("run --scale quick --top 30000 --reps 1 --arms supdb --one-process".split(' '))
         .args(["--passes", "load", "--out"])

@@ -970,6 +970,7 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
     if let Some(arm) = arms.iter().find(|n| engines::guarantee(n).is_none()) {
         return Err(format!("no arm named {arm}"));
     }
+    known(a, "long")?;
     let secs = match a.get("--secs") {
         Some(s) => s.parse().map_err(|_| format!("--secs {s}: a number"))?,
         None if moving => moves::SECS,
@@ -978,7 +979,6 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
     if !(1.0..=86_400.0).contains(&secs) {
         return Err(format!("--secs {secs}: from a second to a day"));
     }
-    known(a, "long")?;
     let bound = limit.map(enter_bound).transpose()?;
     let mut machine = env::capture();
     machine.mem_limit_bytes = bound.as_ref().map(Bound::limit);

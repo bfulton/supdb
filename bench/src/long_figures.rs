@@ -1048,8 +1048,8 @@ mod tests {
         late.line.secs = 2.25;
         late.line.phases[1].at = 1.25;
         // Every kind of switch is in the count of them.
-        for (kind, _) in &MARKS[3..] {
-            late.line.marks.insert(kind.to_string(), vec![0, 1]);
+        for ((kind, _), n) in MARKS[3..].iter().zip([1, 5, 2]) {
+            late.line.marks.insert(kind.to_string(), vec![0, n]);
         }
         let mut row = row_of(vec![moves_of("supdb", 1, &[1_000, 40], 1.0), late]);
         row.secs = 1.0;
@@ -1078,7 +1078,7 @@ mod tests {
             .lines()
             .find(of)
             .map(|l| l.split('|').rev().skip(3).take(2).map(str::trim).collect());
-        assert_eq!(switched, Some(vec!["1", "2"]), "{said}");
+        assert_eq!(switched, Some(vec!["5", "3"]), "{said}");
         assert!(said.contains("| supdb | 1 | 1k | 40 | 0.0 | - |"), "{said}");
         assert!(
             said.contains("| supdb-nozpages | 1 | 400 | 40 | 0.2 | 1.58x |"),
