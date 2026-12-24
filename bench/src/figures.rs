@@ -1893,6 +1893,7 @@ fn message(
             let what = match (what, point) {
                 ("cache", "mix") => "page cache of its files at its most across",
                 ("cache", _) => "page cache of its files after",
+                ("shmem", _) => "bytes of memory files after",
                 _ => "anonymous bytes at their peak across",
             };
             let phase = match point {

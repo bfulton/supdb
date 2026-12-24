@@ -146,7 +146,12 @@ pub fn parse_unified_mount(text: &str) -> Option<PathBuf> {
 /// look each up in the kernel's documentation under that name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoundStat {
+    /// The page cache of files, without `shmem`, which the kernel's own
+    /// count of it holds too.
     pub cache: u64,
+    /// The memory files and other shared memory, which the kernel cannot
+    /// take back without a swap.
+    pub shmem: u64,
     pub rss: u64,
     pub mapped_file: u64,
     pub dirty: u64,
@@ -166,58 +171,54 @@ pub struct BoundStat {
 /// v1's `memory.stat` text into the fields above. The file carries each
 /// key twice, plain and as `total_`; the plain one is this group's own,
 /// which is what the run is.
-pub fn parse_stat(text: &str) -> BoundStat {
-    let mut s = BoundStat::default();
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(k), Some(v)) = (it.next(), it.next()) else {
-            continue;
-        };
-        let v: u64 = v.parse().unwrap_or(0);
-        match k {
-            "cache" => s.cache = v,
-            "rss" => s.rss = v,
-            "mapped_file" => s.mapped_file = v,
-            "dirty" => s.dirty = v,
-            "writeback" => s.writeback = v,
-            "pgfault" => s.pgfault = v,
-            "pgmajfault" => s.pgmajfault = v,
-            "workingset_refault_file" => s.workingset_refault_file = v,
-            "inactive_file" => s.inactive_file = v,
-            "active_file" => s.active_file = v,
-            _ => {}
-        }
-    }
-    s
+pub fn parse_stat(text: &str) -> io::Result<BoundStat> {
+    let mapped = ["mapped_file", "dirty", "writeback"];
+    stat_of(text, "cache", "rss", mapped)
 }
 
 /// v2's `memory.stat` text into the same fields, under the names v1 gave
 /// them: `anon` is `rss`, `file` is `cache`, and `file_mapped`,
 /// `file_dirty` and `file_writeback` are the three without the prefix;
 /// the faults, the refaults and the two file lists share their names.
-pub fn parse_stat_v2(text: &str) -> BoundStat {
-    let mut s = BoundStat::default();
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(k), Some(v)) = (it.next(), it.next()) else {
-            continue;
-        };
-        let v: u64 = v.parse().unwrap_or(0);
-        match k {
-            "file" => s.cache = v,
-            "anon" => s.rss = v,
-            "file_mapped" => s.mapped_file = v,
-            "file_dirty" => s.dirty = v,
-            "file_writeback" => s.writeback = v,
-            "pgfault" => s.pgfault = v,
-            "pgmajfault" => s.pgmajfault = v,
-            "workingset_refault_file" => s.workingset_refault_file = v,
-            "inactive_file" => s.inactive_file = v,
-            "active_file" => s.active_file = v,
-            _ => {}
-        }
-    }
-    s
+pub fn parse_stat_v2(text: &str) -> io::Result<BoundStat> {
+    let mapped = ["file_mapped", "file_dirty", "file_writeback"];
+    stat_of(text, "file", "anon", mapped)
+}
+
+/// The fields from a `memory.stat` that calls the page cache `cache`, the
+/// anonymous bytes `anon` and the parts of the cache `parts`. A key that is
+/// missing or is no number is an error where a row is made of it, and never
+/// the zero that would read as a store that never left the cache.
+fn stat_of(text: &str, cache: &str, anon: &str, parts: [&str; 3]) -> io::Result<BoundStat> {
+    let value = |key: &str| -> io::Result<u64> {
+        let mut keys = text.lines().filter_map(|l| l.split_once(' '));
+        let v = keys.find(|(k, _)| *k == key).map(|(_, v)| v.trim());
+        v.and_then(|v| v.parse().ok())
+            .ok_or_else(|| io::Error::other(format!("memory.stat has no number for {key}")))
+    };
+    let shmem = value("shmem").unwrap_or(0);
+    let or_none = |key: &str| value(key).unwrap_or(0);
+    Ok(BoundStat {
+        cache: value(cache)?.saturating_sub(shmem),
+        shmem,
+        rss: value(anon)?,
+        mapped_file: or_none(parts[0]),
+        dirty: or_none(parts[1]),
+        writeback: or_none(parts[2]),
+        pgfault: or_none("pgfault"),
+        pgmajfault: value("pgmajfault")?,
+        workingset_refault_file: value("workingset_refault_file")?,
+        inactive_file: or_none("inactive_file"),
+        active_file: or_none("active_file"),
+        max_usage_in_bytes: 0,
+        failcnt: 0,
+    })
+}
+
+/// The `oom_kill` line of v2's `memory.events` or v1's `memory.oom_control`.
+pub fn parse_oom_kill(text: &str) -> Option<u64> {
+    let of = |l: &str| l.strip_prefix("oom_kill ")?.trim().parse().ok();
+    text.lines().find_map(of)
 }
 
 /// v2's `memory.events` text: the `max` line, the times the group's
@@ -805,15 +806,25 @@ impl Bound {
     /// suite reads around a phase is.
     pub fn stat(&self) -> io::Result<BoundStat> {
         if self.v2 {
-            let mut s = parse_stat_v2(&read_from(&self.group.join("memory.stat"))?);
+            let mut s = parse_stat_v2(&read_from(&self.group.join("memory.stat"))?)?;
             s.max_usage_in_bytes = read_u64(&self.group.join("memory.peak"))?;
             s.failcnt = parse_events_max(&read_from(&self.group.join("memory.events"))?);
             return Ok(s);
         }
-        let mut s = parse_stat(&read_from(&self.group.join("memory.stat"))?);
+        let mut s = parse_stat(&read_from(&self.group.join("memory.stat"))?)?;
         s.max_usage_in_bytes = read_u64(&self.group.join("memory.max_usage_in_bytes"))?;
         s.failcnt = read_u64(&self.group.join("memory.failcnt"))?;
         Ok(s)
+    }
+
+    /// The processes the kernel killed in the group for its limit, or none
+    /// where the kernel keeps no such count.
+    pub fn limit_kills(&self) -> Option<u64> {
+        let file = match self.v2 {
+            true => "memory.events",
+            false => "memory.oom_control",
+        };
+        parse_oom_kill(&std::fs::read_to_string(self.group.join(file)).ok()?)
     }
 
     /// Whether this process made the group, as against a bound a pass's
@@ -949,7 +960,7 @@ impl Drop for PassGroup {
     }
 }
 
-fn page_size() -> u64 {
+pub fn page_size() -> u64 {
     // SAFETY: a plain query of the system's page size.
     let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     u64::try_from(p).unwrap_or(4096).max(1)
@@ -1033,13 +1044,35 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
         assert_eq!(parse_mount(""), None);
     }
 
+    /// The page cache is without the memory files the kernel counts in it, and
+    /// a text that lacks a key a row is made of is refused by the key.
+    #[test]
+    fn a_stat_without_a_key_is_refused_and_memory_files_are_no_page_cache() {
+        let v1 = "cache 9000\nshmem 5000\nrss 1\npgmajfault 2\nworkingset_refault_file 3\n";
+        let v2 = v1.replace("cache", "file").replace("rss", "anon");
+        for (text, parse) in [
+            (v1, parse_stat as fn(&str) -> io::Result<BoundStat>),
+            (&v2, parse_stat_v2),
+        ] {
+            let s = parse(text).unwrap();
+            assert_eq!((s.cache, s.shmem, s.rss), (4000, 5000, 1));
+            for line in text.lines().filter(|l| !l.starts_with("shmem")) {
+                let key = line.split_once(' ').unwrap().0;
+                let without = text.replace(&format!("{line}\n"), "");
+                let why = parse(&without).unwrap_err().to_string();
+                assert!(why.ends_with(&format!("no number for {key}")), "{why}");
+            }
+        }
+    }
+
     #[test]
     fn stat_takes_the_groups_own_keys_and_not_the_totals() {
         let s = parse_stat(
             "cache 4096\nrss 8192\nmapped_file 1\ndirty 2\nwriteback 3\npgfault 40\n\
              pgmajfault 5\nworkingset_refault_file 7\ninactive_file 9\nactive_file 11\n\
              total_cache 999999\ntotal_pgmajfault 999\n",
-        );
+        )
+        .unwrap();
         assert_eq!(s.cache, 4096);
         assert_eq!(s.rss, 8192);
         assert_eq!(s.pgmajfault, 5);
@@ -1055,7 +1088,8 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
             "anon 8192\nfile 4096\nkernel 77\nfile_mapped 1\nfile_dirty 2\nfile_writeback 3\n\
              pgfault 40\npgmajfault 5\nworkingset_refault_anon 6\nworkingset_refault_file 7\n\
              inactive_file 9\nactive_file 11\n",
-        );
+        )
+        .unwrap();
         assert_eq!(s.rss, 8192);
         assert_eq!(s.cache, 4096);
         assert_eq!(s.mapped_file, 1);

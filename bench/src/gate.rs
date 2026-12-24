@@ -260,10 +260,12 @@ const PAGE_CACHE: &str = "cache_bytes_";
 /// Whether a quantity is a point's of what an engine holds in memory
 /// (`memory::Memory::quantities`).
 pub fn is_memory(quantity: &str) -> bool {
-    ["anon_peak_bytes_", PAGE_CACHE].iter().any(|p| {
-        let point = quantity.strip_prefix(p);
-        point.is_some_and(|p| crate::memory::POINTS.contains(&p))
-    })
+    ["anon_peak_bytes_", PAGE_CACHE, "shmem_bytes_"]
+        .iter()
+        .any(|p| {
+            let point = quantity.strip_prefix(p);
+            point.is_some_and(|p| crate::memory::POINTS.contains(&p))
+        })
 }
 
 /// The disk-byte quantities, shown in the row and the report and judged by

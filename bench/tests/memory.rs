@@ -54,9 +54,8 @@ fn run_group(pid: u32) -> Option<PathBuf> {
     Some(own.join(format!("supdb-bench-{pid}")))
 }
 
-/// A sample a rep of every quantity, for every arm, with the most held
-/// across the mix no less than the store's cache alone would be, and the
-/// absent reads on one thread and on each of the plan's.
+/// A sample a rep of every quantity, for every arm, and the absent reads on
+/// one thread and on each of the plan's.
 #[test]
 fn a_row_says_what_an_arm_holds_and_reads_what_is_not_there() {
     let d = dir("row");

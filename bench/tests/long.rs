@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use supdb_bench::long::{self, LongRow};
-use supdb_bench::moves;
+use supdb_bench::{moves, run};
 
 struct Dir(PathBuf);
 
@@ -25,10 +25,17 @@ impl Drop for Dir {
 }
 
 fn bench(args: &[&str], dir: &Path) -> (Option<i32>, String, String) {
+    killed(args, dir, "")
+}
+
+/// `bench`, whose run is killed where `at` says (`run::KILL_AFTER`), as its
+/// limit would.
+fn killed(args: &[&str], dir: &Path, at: &str) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_bench"))
         .arg("long")
         .args(args)
         .env("TMPDIR", dir)
+        .envs((!at.is_empty()).then_some((run::KILL_AFTER, at)))
         .output()
         .unwrap();
     let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -69,8 +76,8 @@ fn every_workload_is_a_line_by_the_second() {
         }
         assert_eq!(l.marks.is_empty(), r.arm == "lmdb", "{of}");
         assert!(r.end.bytes_on_disk > 20_000 * 50, "{of}");
-        // The mixes insert what the suite's count inserts and no more, so
-        // the store does not follow the rate.
+        // The mixes insert what the suite's count inserts and no more
+        // (`run::tests::past_its_count_a_mix_inserts_no_new_key`).
         assert!(r.end.bytes_on_disk < 20_000 * 116 * 40, "{of}");
     }
     let at = path.to_str().unwrap();
@@ -93,7 +100,12 @@ fn every_workload_is_a_line_by_the_second() {
         &dir.0,
     );
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(table.matches("| updates-uniform | supdb |").count(), 2);
+    assert_eq!(
+        table
+            .matches("| updates-uniform | a crash of the machine | supdb |")
+            .count(),
+        2
+    );
     for w in &long::WORKLOADS[..4] {
         let svg = std::fs::read_to_string(figures.join(format!("long-{w}.svg"))).unwrap();
         assert!(svg.contains("LMDB") && svg.ends_with("</svg>\n"), "{w}");
@@ -140,14 +152,17 @@ fn an_arm_that_cannot_run_is_in_the_row_with_why() {
 }
 
 /// A sitting an arm fails in has said where its row is, and the row holds the
-/// runs before it. The arm is one the default build refuses at its open.
+/// runs before it: here a held layout no partition takes, after the default.
+/// An arm this build cannot open is refused before the first run.
 #[test]
 fn a_sitting_that_fails_leaves_the_runs_it_made() {
     let dir = Dir::new("fails");
     let out = dir.0.join("runs");
     let args = [
         "--size",
-        "20000",
+        "60000",
+        "--value-size",
+        "1024",
         "--secs",
         "1",
         "--runs",
@@ -155,15 +170,50 @@ fn a_sitting_that_fails_leaves_the_runs_it_made() {
         "--out",
         out.to_str().unwrap(),
         "--workloads",
-        "updates-uniform",
+        "moves",
+        "--no-limit",
         "--arms",
-        "supdb,supdb-cipher",
     ];
-    let (code, stdout, err) = bench(&args, &dir.0);
-    assert_eq!(code, Some(2), "{err}");
-    let (_, row) = row_at(&stdout);
-    let arms: Vec<&str> = row.runs.iter().map(|r| r.arm.as_str()).collect();
-    assert_eq!(arms, ["supdb"], "{err}");
+    for (of, made) in [("supdb,supdb-zstrideforced", 1), ("supdb,supdb-cipher", 0)] {
+        let (code, stdout, err) = bench(&[&args[..], &[of]].concat(), &dir.0);
+        assert_eq!(code, Some(2), "{err}");
+        let (_, row) = row_at(&stdout);
+        let arms: Vec<&str> = row.runs.iter().map(|r| r.arm.as_str()).collect();
+        assert_eq!(arms, vec!["supdb"; made], "{err}");
+    }
+}
+
+/// A run that is killed is in the row with what it had finished, and one
+/// killed as its engine settles keeps the line of its pass.
+#[test]
+fn a_killed_run_says_what_it_had_finished() {
+    let dir = Dir::new("killed");
+    let out = dir.0.join("runs");
+    let base = ["--secs", "1", "--runs", "1", "--out", out.to_str().unwrap()];
+    let more = |w| {
+        let size = if w == "moves" { "60000" } else { "20000" };
+        ["--arms", "supdb", "--workloads", w, "--size", size]
+    };
+    for (w, past, seconds, begun) in [
+        ("updates-uniform", "load", 0, false),
+        ("updates-uniform", "read-through", 0, false),
+        ("updates-uniform", "pass", 1, true),
+        ("moves", "grow", 0, true),
+    ] {
+        let args = [&base[..], &more(w)[..], &["--no-limit"]].concat();
+        let (code, stdout, err) = killed(&args, &dir.0, &format!("supdb:{past}:1"));
+        assert_eq!(code, Some(137), "{w} {past}: {err}");
+        let (_, row) = row_at(&stdout);
+        let r = &row.runs[0];
+        assert!(r.killed && r.killed_past.as_deref() == Some(past), "{err}");
+        assert_eq!(r.line.ops.len(), seconds, "{w} {past}");
+        assert_eq!(r.killed_after.is_some(), begun, "{w} {past}");
+        assert!(err.contains("killed under its limit"), "{err}");
+    }
+    // Another run's kill is not this one's.
+    let args = [&base[..], &more("updates-uniform")[..]].concat();
+    let (code, _, err) = killed(&args, &dir.0, "supdb:load:2");
+    assert_eq!(code, Some(0), "{err}");
 }
 
 /// A number that is none is refused, and never the default in its place. No

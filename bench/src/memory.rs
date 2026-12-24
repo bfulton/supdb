@@ -11,6 +11,9 @@
 //! store's files, which the kernel takes back when it needs to. An engine
 //! that maps its files is answered for by the second where one that reads
 //! them into a cache of its own is by the first, so neither is read alone.
+//! The memory files an arm under a cipher keeps its plain text in are a third,
+//! where it has some: the kernel counts them with the page cache and cannot
+//! take them back.
 //!
 //! In memory the group has the machine's memory for its limit, which
 //! bounds nothing. A run on a host that lets it make no group has no cell of
@@ -46,6 +49,10 @@ pub struct Held {
     /// The operations of the phase the point ends: none is no phase.
     pub ops: u64,
     pub cache: Option<u64>,
+    /// The memory files charged to the group as the phase ended
+    /// (`BoundStat::shmem`): a store's plain text under a cipher.
+    #[serde(default)]
+    pub shmem: Option<u64>,
 }
 
 impl Memory {
@@ -58,6 +65,10 @@ impl Memory {
             }
             if let Some(c) = h.cache {
                 out.push((format!("cache_bytes_{}", h.point), c as f64));
+            }
+            // An arm with none has no cell of it.
+            if let Some(b) = h.shmem.filter(|b| *b > 0) {
+                out.push((format!("shmem_bytes_{}", h.point), b as f64));
             }
         }
         out
@@ -219,7 +230,7 @@ fn pass(spec: &Spec) -> Result<Memory, String> {
     let seam = std::env::var(run::KILL_AFTER).ok();
     let trace = run::PhaseTrace::new(&spec.dir, &spec.arm, spec.rep, seam.as_deref());
     std::thread::scope(|s| {
-        let watcher = s.spawn(|| {
+        s.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 watch.look();
                 std::thread::sleep(Duration::from_millis(5));
@@ -227,11 +238,13 @@ fn pass(spec: &Spec) -> Result<Memory, String> {
         });
         let ran = phases(spec, &mut |point, ops| {
             let now = watch.cache_now();
+            let shmem = watch.group.and_then(|g| g.stat().ok()).map(|s| s.shmem);
             let (anon_peak, cache_peak) = watch.take();
             let held = Held {
                 point: point.into(),
                 anon_peak,
                 ops,
+                shmem,
                 // A read phase's cache is what it ends with; the mix writes,
                 // and its files come and go.
                 cache: if point == "mix" { cache_peak } else { now },
@@ -243,7 +256,6 @@ fn pass(spec: &Spec) -> Result<Memory, String> {
             );
         });
         done.store(true, Ordering::Relaxed);
-        watcher.thread().unpark();
         ran
     })?;
     let got = out.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -352,6 +364,7 @@ mod tests {
             anon_peak: (anon_peak > 0).then_some(anon_peak),
             ops,
             cache: (point == "load").then_some(7),
+            shmem: (point == "mix").then_some(anon_peak / 3),
         }
     }
 
@@ -362,6 +375,7 @@ mod tests {
             ("anon_peak_bytes_load", 5.0),
             ("cache_bytes_load", 7.0),
             ("anon_peak_bytes_mix", 9.0),
+            ("shmem_bytes_mix", 3.0),
         ];
         assert_eq!(m.quantities(), want.map(|(q, x)| (q.to_string(), x)));
         // Where the platform says nothing of it there is no cell, never none held.

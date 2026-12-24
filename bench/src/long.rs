@@ -1,7 +1,7 @@
 //! The long passes (`bench long`): a workload of the suite run for minutes
 //! where a row's cells last a tenth of a second, and read by the second
 //! (`line`). They are for what a cell cannot show: the seconds an engine
-//! stalls in, the merges it owes when the clock stops, and the layout
+//! stalls in, the merges it owes when the clock stops, and the controller's
 //! switches of `supdb`, which come a minute apart at the least.
 //!
 //! The four workloads are the suite's own loops, keys and draws:
@@ -29,7 +29,7 @@ use crate::engines::{self, Batch, Engine};
 use crate::env::{self, DeviceWrites};
 use crate::line::{Line, Timed};
 use crate::row::{Guarantee, MachineInfo};
-use crate::run::{self, Plan};
+use crate::run::{self, PhaseTrace, Plan};
 use crate::workload::{KeyDist, KeyGen, KeyMap, KeyShape, Payload};
 use crate::{cut, moves, ycsb, Scale};
 use serde::{Deserialize, Serialize};
@@ -134,7 +134,8 @@ pub struct LongRun {
     /// Which run of the arm and the workload this is, from one.
     pub run: u32,
     pub utc: String,
-    /// The run was killed by its limit, and holds no line.
+    /// The run was killed by its limit. It holds no line, but for one killed
+    /// as its engine settled, whose line is whole and held to nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub killed: bool,
     /// The seconds the killed run's pass had gone on, by the clock of the
@@ -142,6 +143,15 @@ pub struct LongRun {
     /// its load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub killed_after: Option<f64>,
+    /// What the killed run last finished: `LOADED`, `READ_THROUGH`, a phase of
+    /// `moves`, or `PASSED`, whose line it then left behind it. None in its
+    /// load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed_past: Option<String>,
+    /// What the killed run's group held as it last finished something, or as
+    /// it died: the process's own bytes and the page cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed_holding: Option<(u64, u64)>,
     pub line: Line,
     /// The times the store was read through before the pass, outside the
     /// clock (`run::rewarm`): one before a mix, as the suite's are.
@@ -227,6 +237,27 @@ pub fn cannot(arm: &str, workload: &str, row: &LongRow, limit: Option<u64>) -> O
     engines::not_built(arm).map(String::from)
 }
 
+/// Why `arm` is not run though it could be: its commits survive what FASTER's
+/// do and FASTER, which it is asked for beside, runs no such pass, so its rate
+/// would stand by those of arms that promise more.
+fn alone(
+    arm: &str,
+    arms: &[String],
+    workload: &str,
+    row: &LongRow,
+    limit: Option<u64>,
+) -> Option<String> {
+    let of_faster = |a: &str| a.starts_with("faster");
+    if of_faster(arm) || engines::guarantee(arm) != Some(Guarantee::Memory) {
+        return None;
+    }
+    let mut beside = arms.iter().filter(|a| of_faster(a)).peekable();
+    beside.peek()?;
+    beside
+        .all(|f| cannot(f, workload, row, limit).is_some())
+        .then(|| "a commit of its survives what FASTER's does, and FASTER does not run here".into())
+}
+
 /// Runs `arms` over `workloads` until `row` has `runs` of each, each a
 /// process of its own, adding each to `row` and writing it at `path` as it
 /// ends, so a sitting that was cut is taken up by the next. The arms take
@@ -246,6 +277,7 @@ pub fn sitting(
     plan.value_size = row.value_size;
     plan.compress = row.compress;
     let made = (|| {
+        engines::check_matched(arms, &root)?;
         row.idle_bytes.extend(idle_bytes(&root, IDLE_SECS)?);
         let mut n = 0;
         for turn in 0..runs {
@@ -260,7 +292,8 @@ pub fn sitting(
                         continue;
                     }
                     let limit = bound.map(Bound::limit);
-                    if let Some(why) = cannot(arm, workload, row, limit) {
+                    let why = cannot(arm, workload, row, limit);
+                    if let Some(why) = why.or_else(|| alone(arm, arms, workload, row, limit)) {
                         let out = (arm.clone(), workload.clone(), why);
                         if !row.left_out.contains(&out) {
                             eprintln!("bench long: {arm} runs no {workload}: {}", out.2);
@@ -350,10 +383,24 @@ fn said(r: &LongRun) -> String {
 
 /// How a killed run ended, in words.
 pub fn death(r: &LongRun) -> String {
-    match r.killed_after {
-        Some(s) => format!("killed under its limit after {s:.0} s"),
-        None => "killed under its limit in its load".into(),
-    }
+    let held = r.killed_holding.map_or(String::new(), |(own, cache)| {
+        let mb = |b: u64| b >> 20;
+        format!(
+            ", holding {} MiB of its own and {} of page cache",
+            mb(own),
+            mb(cache)
+        )
+    });
+    let when = match (r.killed_past.as_deref(), r.killed_after) {
+        (Some(PASSED), _) => "as its engine settled, its pass done".into(),
+        (Some(LOADED), None) => "after its load".into(),
+        (Some(what), Some(s)) if ![LOADED, READ_THROUGH].contains(&what) => {
+            format!("{s:.0} s in, past {what}")
+        }
+        (_, Some(s)) => format!("after {s:.0} s"),
+        (_, None) => "in its load".into(),
+    };
+    format!("killed under its limit {when}{held}")
 }
 
 /// A line's own summary, derived whenever it is read and never kept.
@@ -400,6 +447,19 @@ impl Whole {
     }
 }
 
+/// What a run's process has finished, as it leaves word of it
+/// (`run::PhaseTrace`), beside the phases of `moves` by their names.
+const LOADED: &str = "load";
+const READ_THROUGH: &str = "read-through";
+const PASSED: &str = "pass";
+
+/// Whether a run that died of SIGKILL died of its limit: the kernel counted a
+/// kill in its group, or keeps no such count. One it did not count is some
+/// other's kill, and no result of the engine's.
+fn of_its_limit(counted: Option<u64>) -> bool {
+    counted != Some(0)
+}
+
 fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, String> {
     let group = match bound {
         Some(b) => Some(b.pass(n).map_err(|e| format!("the run's group: {e}"))?),
@@ -423,9 +483,20 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
     let began = std::fs::metadata(began(&spec.dir)).and_then(|m| m.modified());
     let killed_after = (began.ok()).and_then(|t| Some(t.elapsed().ok()?.as_secs_f64()));
     let _ = std::fs::remove_dir_all(&spec.dir);
+    let mark = PhaseTrace::take(&spec.dir);
     if !status.success() {
         use std::os::unix::process::ExitStatusExt as _;
-        if status.signal() == Some(9) && bound.is_some() {
+        // The seam's kill stands for the limit's, with a limit or none.
+        let seam = std::env::var_os(run::KILL_AFTER).is_some();
+        let counted = group.as_ref().and_then(|g| g.bound().limit_kills());
+        let limit = bound.is_some() && of_its_limit(counted);
+        if status.signal() == Some(9) && (limit || seam) {
+            let held = group.as_ref().and_then(|g| g.stat().ok());
+            let held = held.map(|s| (s.rss, s.cache));
+            let marked = mark.as_ref().and_then(|m| m.rss_bytes.zip(m.cache_bytes));
+            // The line, where the pass had ended.
+            let line = std::fs::read_to_string(&spec.out).ok();
+            let line = line.and_then(|t| serde_json::from_str::<LongRun>(&t).ok());
             return Ok(LongRun {
                 arm: spec.arm,
                 workload: spec.workload,
@@ -433,8 +504,10 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
                 utc: crate::row::utc_now(),
                 killed: true,
                 killed_after,
-                rewarms: 0,
-                line: Line::default(),
+                killed_past: mark.map(|m| m.phase),
+                killed_holding: marked.or(held),
+                rewarms: line.as_ref().map_or(0, |r| r.rewarms),
+                line: line.map(|r| r.line).unwrap_or_default(),
                 end: End::default(),
             });
         }
@@ -456,8 +529,12 @@ fn began(store: &Path) -> PathBuf {
 pub fn child(file: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let spec: Spec = serde_json::from_str(&text).map_err(|e| format!("the run's spec: {e}"))?;
-    let one = one(&spec)?;
-    let text = serde_json::to_vec(&one).map_err(|e| format!("the run's result: {e}"))?;
+    leave(&one(&spec)?, &spec)
+}
+
+/// The run as it stands, for the process that started this one.
+fn leave(r: &LongRun, spec: &Spec) -> Result<(), String> {
+    let text = serde_json::to_vec(r).map_err(|e| format!("the run's result: {e}"))?;
     std::fs::write(&spec.out, text).map_err(|e| format!("{}: {e}", spec.out.display()))
 }
 
@@ -483,10 +560,16 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         utc: crate::row::utc_now(),
         killed: false,
         killed_after: None,
+        killed_past: None,
+        killed_holding: None,
         rewarms: 0,
         line: Line::default(),
         end: End::default(),
     };
+    let seam = std::env::var(run::KILL_AFTER).ok();
+    let trace = || PhaseTrace::new(&spec.dir, arm, spec.run as usize, seam.as_deref());
+    let group = spec.plan.bound.as_ref();
+    let past = |what: &str| trace().mark(what.into(), group);
     let device = DeviceWrites::of(&spec.dir);
     let written = || device.as_ref().and_then(DeviceWrites::written_bytes);
     let begins = || std::fs::write(began(&spec.dir), "").map_err(|e| format!("its mark: {e}"));
@@ -494,10 +577,12 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
     let made = if spec.workload == YCSB_A {
         let mix = &ycsb::STORES[0][0];
         ycsb::Store::load(e, arm, size, spec.plan.batch, &payload)?;
+        past(LOADED);
         env::sync_filesystem(&spec.dir)?;
         done.end.device_start = written();
         begins()?;
-        let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, spec.secs, spec.every);
+        let timed = Timed::begin(e, &spec.dir, DISK_FLOOR, spec.secs, spec.every);
+        let mut timed = timed.watching(group, trace());
         let mut s = ycsb::Store::over(&mut timed, arm, size, &payload);
         let ran = s.run(mix, 0, spec.secs, spec.secs)?;
         done.line = lasted(timed, ran.secs, spec.secs);
@@ -505,10 +590,13 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
     } else {
         if spec.workload == moves::MOVES {
             moves::load(e, arm, size, &spec.plan, &payload)?;
+            past(LOADED);
         } else {
             load(e, size, &spec.plan, &payload)?;
             run::zpages_refusal(arm, size, run::ZStage::Loaded, e.zpages_state())?;
+            past(LOADED);
             done.rewarms = run::rewarm(e, arm, size, &km, &spec.plan)?;
+            past(READ_THROUGH);
         }
         env::sync_filesystem(&spec.dir)?;
         done.end.device_start = written();
@@ -517,7 +605,8 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
             _ => spec.secs,
         };
         begins()?;
-        let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, whole, spec.every);
+        let timed = Timed::begin(e, &spec.dir, DISK_FLOOR, whole, spec.every);
+        let mut timed = timed.watching(group, trace());
         if spec.workload == moves::MOVES {
             let made = moves::run(&mut timed, size, &km, spec.secs, &payload)?;
             done.line = timed.finish();
@@ -528,6 +617,8 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
             made
         }
     };
+    leave(&done, spec)?;
+    past(PASSED);
     in_service(e)?;
     end(e, &spec.dir, &written, &mut done.end)?;
     did_its_work(&done, made, spec)?;
@@ -729,7 +820,12 @@ fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
         ));
     }
     let asked = if moving {
-        moves::did(l, spec.size, spec.secs).and_then(|()| moves::served(l, &r.arm))
+        moves::did(l, spec.size, spec.secs)
+            .and_then(|()| moves::served(l, &r.arm))
+            .and_then(|()| match spec.plan.bound {
+                Some(_) => moves::in_state(l, spec.size, spec.plan.value_size as u64 + 16),
+                None => Ok(()),
+            })
     } else {
         asked_for(l, &r.workload)
     };
@@ -798,6 +894,8 @@ pub(crate) mod tests {
             utc: "20261223T000000Z".into(),
             killed: false,
             killed_after: None,
+            killed_past: None,
+            killed_holding: None,
             line: Line {
                 ops: ops.to_vec(),
                 slowest_us: vec![1.0; ops.len()],
@@ -853,6 +951,41 @@ pub(crate) mod tests {
             idle_bytes: Vec::new(),
             left_out: Vec::new(),
         }
+    }
+
+    /// An arm of FASTER's promise is run beside FASTER or not at all, unless it
+    /// is asked for without it.
+    #[test]
+    fn an_arm_of_fasters_promise_is_not_left_alone() {
+        let row = row_of(Vec::new());
+        let arms = |of: &[&str]| of.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let why = |arm, of: &[&str], w| alone(arm, &arms(of), w, &row, None);
+        let both = ["supdb", "supdb-heldpart", "faster"];
+        assert!(why("supdb-heldpart", &both, MIX_E).is_some());
+        assert_eq!(why("supdb", &both, MIX_E), None);
+        assert_eq!(why("supdb-heldpart", &both[..2], MIX_E), None);
+        #[cfg(faster)]
+        assert_eq!(why("supdb-heldpart", &both, MIX_A), None);
+    }
+
+    /// A kill is said by what the run had finished, and one the kernel did not
+    /// make for the limit is none of the limit's.
+    #[test]
+    fn a_kill_is_said_by_what_was_done() {
+        let of = |past: Option<&str>, after| {
+            let mut r = run_of("supdb", MIX_A, 1, &[]);
+            (r.killed, r.killed_after) = (true, after);
+            r.killed_past = past.map(String::from);
+            death(&r)
+        };
+        let said = |what: &str| format!("killed under its limit {what}");
+        assert_eq!(of(None, None), said("in its load"));
+        assert_eq!(of(Some(LOADED), None), said("after its load"));
+        assert_eq!(of(Some(READ_THROUGH), Some(3.2)), said("after 3 s"));
+        assert_eq!(of(Some("grow"), Some(9.0)), said("9 s in, past grow"));
+        let settling = said("as its engine settled, its pass done");
+        assert_eq!(of(Some(PASSED), Some(9.0)), settling);
+        assert!(of_its_limit(Some(1)) && of_its_limit(None) && !of_its_limit(Some(0)));
     }
 
     fn spec_of(r: &LongRun, secs: f64) -> Spec {

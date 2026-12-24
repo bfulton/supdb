@@ -132,8 +132,9 @@ A load's clock stops where the arm's guarantee is met, at the engine's
 `sync`. That `sync` is where each engine waits for the work its writes
 queued: supdb seals its live table and joins the merges its seals handed on,
 RocksDB flushes and waits out the compactions its flushes queued, LMDB has
-none and FASTER takes a checkpoint. What an engine still runs then is
-recorded in the row's audit and not waited for, for every engine alike
+none and FASTER takes a checkpoint. `supdb` partitions what it sealed before it
+answers; the arms that leave that to the background (`supdb-ingest`,
+`supdb-heldnoframes`) stop with a merge running, which the row's audit records
 (`Engine::background`).
 
 Supdb's loads give their keys to `append`, in either order. LMDB's ordered
@@ -301,7 +302,11 @@ Where a row the README names has the pass, `bench readme` prints a table that
 gives each engine the two of one arm in one row, the pair with the greatest
 sum, at the largest store in memory and under each limit.
 Both are recorded beside the bytes on disk, and neither is a cell or judged by
-the gate.
+the gate. The memory files an arm under a cipher keeps its plain text in are
+charged to the group as shared memory, which the kernel cannot take back: they
+are in neither, and are `shmem_bytes_*` where an arm has some. The kernel's own
+memory, page tables among it, is in none of the three, though a limit counts
+it.
 
 In memory the group's limit is the machine's memory. The run makes it for its
 memory passes and removes it at its end. A run has no cell of the page cache
@@ -416,8 +421,9 @@ and a load, and an engine may write less than every record's frame.
 A fresh page's price moves within a row, with what was freed before and how
 long ago, so `page-floor` is taken after every rep of every rung and its pages
 are held to the row's end. For the same reason the runner touches and frees
-512 bytes a key, between 16 and 512 MB, before every store opens: each load
-then meets a pool larger than its footprint, whichever arm ran before it.
+512 bytes a key, between 16 and 512 MB, before every store opens: each load of
+the quick ladder then meets a pool larger than its footprint, whichever arm ran
+before it; a larger load, or one under a bound, does not.
 
 ### Under a bound
 
@@ -469,16 +475,17 @@ spends more of its run on updates of those few keys than a slow one, which may
 not come to them. The second a run's inserts ended in is in the row
 (`Line::inserts_ended`) and the table, and is a mark in the figure.
 
-A second is its operations, its slowest call, and the p99 of its reads and of
-its commits. A call that spans seconds is counted in the second it ended in,
-so a stall is seconds with nothing in them. A second is of the run's own
+A second is its operations, its slowest timed call, and the p99 of its reads
+and of its commits. A call that spans seconds is counted in the second it ended
+in, so a stall is seconds with nothing in them; a read that is not timed is
+counted in the second it begins in. A second is of the run's own
 clock, from its first operation, and the last part of one is dropped. Every
 commit is timed and one read in sixteen (`line::READS`), alike for every arm,
 so the slowest read of a second is the slowest of those. The clock's price is
 why: beside one read timed in 1,024, every read timed added 85 to 260 ns to
 Supdb's point reads of a store in memory, 13 to 78 in a hundred, and at most
 115 ns to LMDB's; one in sixteen was inside the spread of three runs for both
-(`bench long --workloads moves --arms supdb,lmdb --size 1000000 --secs 2
+(three times each, `bench long --workloads moves --arms supdb,lmdb --size 1000000 --secs 2
 --runs 1 --every N` at `088aedda`, N of 1, 16 and 1,024). A run is said
 by its mean rate, its median second and its worst, the share of its seconds
 under half the mean, the longest run of them with nothing done, and the
@@ -516,7 +523,10 @@ The device's bytes are the whole device's. A sitting counts them over ten idle
 seconds before its first run, and the row holds the count (`idle_bytes`).
 
 A run its limit killed is a result: the row has the seconds it had run, by the
-clock of the process that started it, and the figure says so.
+clock of the process that started it, what it had last finished (its load, the
+read through its store, a phase of `moves`, or the pass itself, whose line the
+row then keeps) and what its group held, and the figure says so. A kill the
+kernel did not count against the group's limit fails the sitting.
 
 A sitting stops anywhere and is taken up by `--row ROW`, which runs what the
 row lacks of `--runs`. A workload is taken whole on one machine, and the
@@ -530,12 +540,13 @@ Beside each second are the engine's own counts, as marks:
 
 | mark | supdb | RocksDB |
 |---|---|---|
-| flush | seals joined (`Db::seal_waits`) | the `Comp(cnt)` of level 0 in `cfstats` |
-| merge | merges joined (`Db::seal_waits`) | the `Comp(cnt)` of the levels below |
+| flush | seals joined (`Db::seal_waits`) | the `Comp(cnt)` of the high priority in `cfstats`, which the flushes alone run at |
+| merge | merges joined (`Db::seal_waits`) | the `Comp(cnt)` of all jobs less those |
 | stall | the writer's waits on a seal, those the frozen tables' bytes make among them, and its commits' holds for the upkeep thread (`Db::upkeep_counts`) | the stall micros of `dbstats` |
-| layout switch | the controller's installs and exits (`Db::zpage_counts`) | none |
+| layout switch | the controller's switches: its installs of a second form and its exits to the raw one; and, apart, the partitions converted between the compact and the stride form (`Db::zpage_counts`) | none |
 
-LMDB and FASTER start no work in the background, so they have no mark. The
+LMDB starts no work in the background. FASTER writes its log's pages by
+asynchronous requests and gives no count of them. So neither has a mark. The
 writer's waits to take its upkeep back from the thread are in no mark: the
 engine counts a commit's with a scan's.
 
@@ -550,7 +561,11 @@ overflow pages and its smallest log take more than the limit. An arm
 that cannot run a workload is named in the row and has an empty panel in the
 figure, each with why. That is FASTER's alone: where a workload scans, where
 the values are not of a hundred bytes, where the limit has no room for it, and
-where the build is without it (`long::cannot`).
+where the build is without it (`long::cannot`). Supdb's arm of the same promise
+is then left out too, since its rate would stand by those of arms that promise
+more. The figure's panels and the table's lines stand by what a commit
+survives, each group named, and a sitting's arms are matched within their group
+as a row's are (`engines::check_matched`).
 
 `moves` prices the choice of layout, and is run under a limit: in memory the
 default serves the raw form and has nothing to choose, so `bench long` takes a
@@ -561,11 +576,18 @@ first store is a twelfth of the keys, whose records are a third of the limited
 sitting's limit: a layout that keeps a second form beside the raw one takes
 about twice its records on the disk, and the process has the rest. A run whose
 first store is larger on the disk than its limit is refused, whatever the
-layout (`moves::load`). It runs under the default and under each layout held
-from the start ([`ARMS.md`](ARMS.md)). A held layout's sum is the time it would
-need for the operations the default made in each phase, over the time the
-default took: under one it was the better choice in advance, and over one the
-worse. The default is ahead in a run where every held layout's sum is over one
+layout (`moves::load`). Under a limit the group's charge, the room above it, its
+refaults, its major faults and the bytes the process read are taken as each
+phase begins and ends, and a run is refused whose `small-reads` read more than
+twice its store's records back, or whose `reads` read nothing back
+(`moves::in_state`). The first limited run began on a fifth of the keys, and
+the default read 3.5 times slower than the stride form in both small phases;
+the first store is smaller since, so that every layout fits. It runs under the default and under each layout held
+from the start ([`ARMS.md`](ARMS.md)). A held layout's figure is the geometric mean
+over the phases of its time for the default's operations over the default's
+own: under one it was the better choice in advance, and over one the worse, and
+a layout twice as fast in one phase and half as fast in another is level. The
+default is ahead in a run where every held layout's figure is over one
 or its run was killed, and the figure counts such runs, of those every held
 layout has a run beside. A phase begins where the arm has finished its writes,
 inside a second as a rule, so its rate is of its own operations over its own
@@ -614,9 +636,10 @@ none: every arm that can leave them off at a read does.
 for the sync and what a sync decides. LMDB runs as it opens, writing through
 its map where commits are not synced, and loads in order with `MDB_APPEND`.
 RocksDB runs at its defaults except where its own tuning guide, or a pairing
-in the suite's shape, says it does better. Where one setting serves its
-loads and another its reads, as its write buffers' size does, an arm beside
-it in the row runs the other. FASTER runs at its own benchmark's index and a
+in the suite's shape, says it does better. For its write buffers, whose size
+serves its loads or its reads, an arm beside it in the row runs the other. The
+pin of level 0, from its guide, costs it scans and loads at a million keys
+([`EVIDENCE.md`](EVIDENCE.md)). FASTER runs at its own benchmark's index and a
 log of four times the records, more than its benchmark's 2.9, and under a
 bound its index, its overflow and its log divide it, with an arm beside it
 that gives a third of the log's memory to its read cache. Every engine is asked

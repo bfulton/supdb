@@ -27,9 +27,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[path = "dense.rs"]
-mod dense;
-
 /// The encrypted comparators, a build of their own (feature `enc`).
 #[cfg(feature = "enc")]
 #[path = "enc.rs"]
@@ -7425,7 +7422,8 @@ impl Engine for Supdb {
             ("flushes", w.joins),
             ("merges", w.merges),
             ("stall_us", w.join_wait_ns / 1000 + db.upkeep_counts()[5]),
-            ("to_compact", z.sel_installs),
+            ("to_second_form", z.sel_installs),
+            ("converted", z.stride_converts + z.stride_converts_back),
             ("to_raw", z.sel_exit_e1 + z.sel_exit_e2 + z.sel_exit_e3),
             ("form_reads", z.reads),
             ("formless_reads", z.rawserves + z.fallbacks),
@@ -8971,9 +8969,11 @@ impl Engine for Rocks {
             .ok()
             .flatten()
             .unwrap_or_default();
-        // Level 0's jobs are the flushes, and every other job a compaction.
+        // A flush runs at the high priority, which has a thread of its own,
+        // and no compaction does. Level 0's row counts the compactions
+        // within level 0 beside them.
         let all = rocks_comp_count(&text).unwrap_or(0);
-        let flushes = rocks_comp_count_of(&text, "L0").unwrap_or(0);
+        let flushes = rocks_comp_count_of(&text, "High").unwrap_or(0);
         vec![
             ("flushes", flushes),
             ("merges", all.saturating_sub(flushes)),
@@ -9063,8 +9063,8 @@ fn rocks_comp_count(text: &str) -> Option<u64> {
     rocks_comp_count_of(text, "Sum")
 }
 
-/// The same field of the first row named `of`: `L0`, whose jobs are the
-/// flushes and the compactions within level 0, or `Sum`.
+/// The same field of the first row named `of`: `High`, the priority the
+/// flushes run at, in the table by priority after the levels', or `Sum`.
 #[cfg(feature = "rocksdb")]
 fn rocks_comp_count_of(text: &str, of: &str) -> Option<u64> {
     let row = text
@@ -10791,7 +10791,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "lmdb-nordahead"
         | "lmdb3"
         | "lmdb3-enc"
-        | "dense"
         | "rocksdb-tuned-lz4"
         | "rocksdb-plain"
         | "lmdb-writemap"
@@ -12034,7 +12033,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "lmdb-nordahead" => Box::new(Lmdb::create_nordahead(dir, map_gb)?),
         #[cfg(feature = "lmdb")]
         "lmdb-writemap" => Box::new(Lmdb::create_writemap(dir, map_gb)?),
-        "dense" => Box::new(dense::Dense::open(dir)?),
         #[cfg(feature = "lmdb")]
         "lmdb-nosync" => Box::new(Lmdb::create_nosync(dir, map_gb)?),
         #[cfg(feature = "lmdb")]

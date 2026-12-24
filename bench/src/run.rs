@@ -4229,13 +4229,20 @@ fn counts_since(begun: OwnCounts) -> OwnCounts {
 /// `/proc/thread-self/io`; `None` where the file or the field is
 /// missing, never a zero that reads as a count.
 fn thread_read_bytes() -> Option<u64> {
-    std::fs::read_to_string("/proc/thread-self/io")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("read_bytes:"))
-                .and_then(|v| v.trim().parse().ok())
-        })
+    read_bytes_of("/proc/thread-self/io")
+}
+
+/// The same of every thread of the process, from `/proc/self/io`.
+pub(crate) fn process_read_bytes() -> Option<u64> {
+    read_bytes_of("/proc/self/io")
+}
+
+fn read_bytes_of(file: &str) -> Option<u64> {
+    std::fs::read_to_string(file).ok().and_then(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("read_bytes:"))
+            .and_then(|v| v.trim().parse().ok())
+    })
 }
 
 /// This thread's major page faults so far: the tenth field after the

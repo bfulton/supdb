@@ -234,6 +234,32 @@ pub(crate) fn did(l: &Line, size: u64, secs: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses a pass under a limit whose phases were not in the state they are
+/// named for, by its group's own counts: `small-reads` is of a store in
+/// memory, so it reads back no more than twice the store's records, which no
+/// layout's files are over and a store past its memory passes many times;
+/// and `reads` is of one past its limit, so it reads some of it back.
+pub(crate) fn in_state(l: &Line, size: u64, record: u64) -> Result<(), String> {
+    let back = l
+        .refaulted_bytes()
+        .ok_or("its group's memory was not read at each phase")?;
+    for ((name, _), back) in PHASES.iter().zip(back) {
+        let records = small(size) * record;
+        if *name == PHASES[0].0 && back > 2 * records {
+            return Err(format!(
+                "{name} read {back} bytes back into a memory the first store, {records} bytes of \
+                 records, was to fit in"
+            ));
+        }
+        if *name == "reads" && back == 0 {
+            return Err(format!(
+                "{name} read nothing back, so its store is not past the limit"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What a layout held from the start answers from.
 #[derive(Clone, Copy, PartialEq)]
 enum Layout {
@@ -311,11 +337,13 @@ pub fn late(r: &LongRun, secs: f64) -> f64 {
     r.line.secs - secs * r.line.phases.len() as f64
 }
 
-/// How a held layout stands to the default over the whole workload: the time
-/// it takes to do in each phase what the default did there, over the
-/// default's own time. Above one the default ends ahead of it, below one
-/// behind. A phase counts by its length and not by its operations, of which
-/// the phases in memory make a hundred times as many. The phases that write
+/// How a held layout stands to the default over the whole workload: the
+/// geometric mean over the phases of the time it takes to do what the default
+/// did there, over the default's own time, so that a layout twice as fast in
+/// one phase and half as fast in another is level, whichever of the two is
+/// the base. Above one the default ends ahead of it, below one behind. A
+/// phase counts once and not by its operations, of which the phases in
+/// memory make a hundred times as many. The phases that write
 /// are of the same writes in every arm, and are counted by their reads and
 /// writes together. A run of each arm is paired with the default's of the
 /// same number.
@@ -330,10 +358,10 @@ pub fn against_default(row: &LongRow) -> BTreeMap<(String, u32), f64> {
         if b.len() != h.len() || b.is_empty() {
             continue;
         }
-        let times = b.iter().zip(&h).map(|(b, h)| b.1 / h.1);
+        let logs = b.iter().zip(&h).map(|(b, h)| (b.1 / h.1).ln());
         out.insert(
             (held.arm.clone(), held.run),
-            times.sum::<f64>() / b.len() as f64,
+            (logs.sum::<f64>() / b.len() as f64).exp(),
         );
     }
     out
@@ -424,7 +452,7 @@ pub fn standing(row: &LongRow) -> Option<Standing> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::line::{Asked, Phase};
+    use crate::line::{Asked, Phase, Taken};
     use crate::long::tests::{phased, row_of, run_of};
 
     fn moving(arm: &str, run: u32, ops: &[u64], at: &[f64]) -> LongRun {
@@ -450,8 +478,9 @@ pub(crate) mod tests {
     }
 
     /// A layout twice as fast in one phase and half as fast in the other
-    /// takes a quarter longer over the two, however many operations each
-    /// phase makes; and a run is held to the default's run of its number.
+    /// is level with the default over the two, as its mirror is, however many
+    /// operations each phase makes; and a run is held to the default's run
+    /// of its number.
     #[test]
     fn a_layout_is_read_by_the_time_the_defaults_work_takes_it() {
         let two = [0.0, 1.0];
@@ -464,10 +493,10 @@ pub(crate) mod tests {
         ]);
         let got = against_default(&row);
         assert_eq!(got.len(), 3, "the second run has no default beside it");
-        assert_eq!(got[&("supdb-nozpages".to_string(), 1)], 1.25);
-        assert_eq!(got[&("supdb-zpages".to_string(), 1)], 1.25);
+        let of = |arm: &str| (got[&(arm.to_string(), 1)] * 1e9).round() / 1e9;
+        assert_eq!((of("supdb-nozpages"), of("supdb-zpages")), (1.0, 1.0));
         // Four times as fast in one phase and level in the other.
-        assert_eq!(got[&("supdb-zstrideforced".to_string(), 1)], 0.625);
+        assert_eq!(of("supdb-zstrideforced"), 0.5);
     }
 
     fn dead(arm: &str, run: u32) -> LongRun {
@@ -503,7 +532,15 @@ pub(crate) mod tests {
         };
         let of_row = |row: &LongRow| {
             let s = standing(row).unwrap();
-            ((s.whole, s.killed, s.ahead), s.best)
+            // To nine places: the mean is by logarithms.
+            let to = |x: f64| (x * 1e9).round() / 1e9;
+            let best = s.best.map(|b| Best {
+                median: to(b.median),
+                least: to(b.least),
+                most: to(b.most),
+                ..b
+            });
+            ((s.whole, s.killed, s.ahead), best)
         };
         let zpages = || best("supdb-zpages", 0.5, 0.5, 4.5, 0);
         assert_eq!(of_row(&row), ((3, 0, 1), zpages()));
@@ -556,6 +593,7 @@ pub(crate) mod tests {
                 at: 2.0 * i as f64,
                 before: l.asked,
                 ahead: matches!(does, Does::Grows | Does::Shrinks).then_some(990),
+                memory: None,
                 counts: counts.clone(),
             });
             let a = &mut l.asked;
@@ -576,6 +614,32 @@ pub(crate) mod tests {
         l.ops = vec![1; 14];
         l.secs = 14.0;
         l
+    }
+
+    /// A limited pass is of a first store in memory and a grown one past it.
+    #[test]
+    fn a_limited_pass_out_of_its_state_is_refused() {
+        let page = crate::bound::page_size();
+        let of = |back: [u64; 7]| {
+            let mut l = good(|_| [0; 5]);
+            let mut held = Taken::default();
+            for (p, back) in l.phases.iter_mut().zip(back) {
+                p.memory = Some(held);
+                held.refaults += back;
+            }
+            l.memory = Some(held);
+            in_state(&l, 1_200, 116)
+        };
+        // A hundred keys of 116 bytes: three pages of records, six at most.
+        assert!(3 * page >= 100 * 116);
+        let most = 2 * 100 * 116 / page;
+        assert_eq!(of([most, 0, 9, 9, 9, 0, 0]), Ok(()));
+        let why = of([most + 1, 0, 9, 9, 9, 0, 0]).unwrap_err();
+        assert!(why.starts_with("small-reads read "), "{why}");
+        let why = of([0, 9, 0, 9, 9, 0, 0]).unwrap_err();
+        assert!(why.starts_with("reads read nothing back"), "{why}");
+        let why = in_state(&good(|_| [0; 5]), 1_200, 116).unwrap_err();
+        assert!(why.contains("was not read"), "{why}");
     }
 
     /// A held layout answers more of each phase that reads than any other
