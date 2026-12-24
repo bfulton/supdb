@@ -350,6 +350,7 @@ scan_at_probe::scans
 # flushed in small batches keeps few, and its plan's for pieces whose deletes
 # make their range due.
 +land: supdb::db::Maint::join_ranges 0.0119
++land: supdb::db::Reader::merge_due_in 0.00186
 # A merge's start, two in the run: its options and its three boxes, which the
 # compiler leaves out of line of it.
 +land: supdb::db::Maint::merge_opts 0.0016
@@ -357,8 +358,9 @@ scan_at_probe::scans
 # The same over thousands of partitions: a landing asks each whether it is
 # small enough to join, so that a store flushed in small batches keeps few; a
 # plan adds up the deletes over each range, so that a queue's are merged by
-# them; a segment holds the count of its records with no value, which that sum
-# is of, where it held whether there is one; and a join's start and landing.
+# them; an open of a segment its writer gave the facts of, 1,821 in the run,
+# stores the count of its records with no value and asks whether there is one,
+# an instruction each; and a join's start and landing.
 +land_many: supdb::db::Maint::join_ranges 1.98
 +land_many: supdb::db::Reader::merge_due_in 1.59
 +land_many: supdb::db::Seg::open_full 0.146
@@ -368,7 +370,8 @@ scan_at_probe::scans
 # blocks it holds past a bound, made and dropped, and once a piece, whether the
 # writer spreads its syncs, in either layout.
 +seal: supdb::db::SegmentWriter::create 0.0013
-+seal: core::ptr::drop_glue (over the engine) 0.0013
++seal: core::ptr::drop_glue (over the engine) 0.00285
++seal: supdb::db::AlignedWriter::hashed_so_far 0.003
 +commit_durable,commit_buffered: supdb::db::PieceWriter::create 0.0011
 +commit_durable,commit_buffered: supdb::db::AlignedWriter::stream_flush 0.0012
 # A key's values asked against an extent's count ahead of its bytes, so that a

@@ -85,23 +85,23 @@ fn join_sizes<'a, R: Ranged>(
     file: impl Fn(&R) -> Option<u64>,
 ) -> Vec<Option<u64>> {
     let under = |bytes: u64| bytes == 0 || bytes < small;
-    let mut may: Vec<Option<u64>> = parts
+    let mut may: Vec<bool> = parts
         .iter()
         .enumerate()
-        .map(|(i, p)| held(i, p).filter(|&b| under(b)))
+        .map(|(i, p)| held(i, p).is_some_and(under))
         .collect();
-    if !may.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
+    if !may.windows(2).any(|w| w[0] && w[1]) {
         return Vec::new();
     }
     for (lo, hi) in pieces {
-        may[fences_met(parts, lo, hi)].fill(None);
+        may[fences_met(parts, lo, hi)].fill(false);
     }
     let size = |(i, p): (usize, &R)| {
-        let near = |j: usize| may.get(j).is_some_and(|m| m.is_some());
-        if !(near(i + 1) || (i > 0 && near(i - 1))) {
+        let near = |j: usize| may.get(j) == Some(&true);
+        if !(may[i] && (near(i + 1) || (i > 0 && near(i - 1)))) {
             return None;
         }
-        match may[i]? {
+        match held(i, p)? {
             0 => Some(0),
             _ => file(p).map(|b| b.max(1)).filter(|&b| b < small),
         }
