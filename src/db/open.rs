@@ -512,7 +512,7 @@ impl Db {
                 own.keeps(0, opts.block_pool(sized)),
                 Some(own.tables.clone()),
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
-                own,
+                own.clone(),
             );
             let mean_key_bytes = 0;
             let store_bytes = 0;
@@ -546,7 +546,7 @@ impl Db {
                     let mem = opts.live_table(
                         &block_pool,
                         opts.seal_bytes,
-                        &[],
+                        Standing::segs(&[]),
                         &AtomicU64::new(0),
                         platform,
                     )?;
@@ -587,8 +587,7 @@ impl Db {
                     0
                 }),
                 near: Default::default(),
-                retired_forms: RetireList::of_forms(),
-                forms_over: AtomicUsize::new(0),
+                retired_forms: RetireList::of_forms(own.forms_kept.clone()),
                 retired_snaps: RetireList::new(),
                 snap_builds: AtomicU64::new(0),
                 snap_stood: AtomicU64::new(0),
@@ -2045,7 +2044,7 @@ impl Db {
             own.keeps(0, opts.block_pool(sized)),
             Some(own.tables.clone()),
             opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
-            own,
+            own.clone(),
         );
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
@@ -2060,7 +2059,7 @@ impl Db {
                 false,
                 &block_pool,
                 opts.seal_bytes,
-                &[],
+                Standing::segs(&[]),
                 &AtomicU64::new(0),
                 platform,
             )?;
@@ -2361,7 +2360,7 @@ impl Db {
             opts.live_table(
                 &block_pool,
                 opts.seal_bytes,
-                &[],
+                Standing::segs(&[]),
                 &AtomicU64::new(0),
                 platform,
             )?
@@ -2769,8 +2768,7 @@ impl Db {
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
             advice: std::sync::atomic::AtomicU8::new(if starts_random { ADVICE_FAR } else { 0 }),
             near: Default::default(),
-            retired_forms: RetireList::of_forms(),
-            forms_over: AtomicUsize::new(0),
+            retired_forms: RetireList::of_forms(own.forms_kept.clone()),
             retired_snaps: RetireList::new(),
             snap_builds: AtomicU64::new(0),
             snap_stood: AtomicU64::new(0),

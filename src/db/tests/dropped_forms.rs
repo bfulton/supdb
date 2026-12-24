@@ -138,13 +138,19 @@ fn a_drop_puts_back_the_ask_it_stood_over() {
     db.flush().unwrap();
     db.settle().unwrap();
     db.scan(&key(0), 10, |_, _| ()).unwrap();
-    // Held between passes, the upkeep out: nothing answers the ask.
-    db.shared.upkeep_hold_at.store(1, AtomicOrdering::Release);
+    // Held inside its pass until the writer asks for the upkeep: the ask is
+    // made past the pass's own looks, and the drop's is the one it finds.
+    // Held before its pass, a thread that had the upkeep out gave it back
+    // to no one.
+    db.hold_upkeep_unwanted(true);
     for k in 0..1000 {
         db.put(&key(k), b"written");
     }
     db.commit().unwrap();
     assert!(!db.fs_home(), "premise: the upkeep is lent");
+    crate::bytes::wait_for("the pass held", || {
+        db.shared.upkeep_holding.load(AtomicOrdering::Acquire)
+    });
     let op = db.op();
     let scans = db.shared.scans_all();
     db.shared.abandon_at.store(scans, AtomicOrdering::Release);

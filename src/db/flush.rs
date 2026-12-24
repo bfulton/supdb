@@ -455,7 +455,7 @@ impl Db {
             shared,
             &self.shared.table_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
-            &self.state().segs,
+            self.shared.standing(self.state()),
             &self.shared.seal_counts.publishes,
             Platform::Unread(&self.shared.table_pool.3),
         )?;
@@ -688,7 +688,12 @@ impl Db {
         let n = table.len();
         let bytes = Snapshot::copy_bytes(table, n)? + n * std::mem::size_of::<SnapKey>();
         let charge = CopyCharge::new(&table.charge, room, bytes);
-        room_reread(&self.opts, &self.shared, self.mem(), &self.state().segs);
+        room_reread(
+            &self.opts,
+            &self.shared,
+            self.mem(),
+            self.shared.standing(self.state()),
+        );
         Some(charge)
     }
 

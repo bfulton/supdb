@@ -149,6 +149,14 @@ pub(super) struct StoreBytes {
     /// not filled, together (`Reader::grant_to`): memory no reading of the
     /// process sees and that a cache takes without asking.
     pub(super) unfilled: OwnLine,
+    /// The bytes of the canonical forms the writer replaced that wait for a
+    /// pin (`Shared::retired_forms`).
+    pub(super) forms_kept: std::sync::Arc<AtomicUsize>,
+    /// The bytes of the published forms the writer's table has replaced
+    /// with copies of its own and no publish has retired yet: what a pass
+    /// has made beside what stands, counted with the retired ones against
+    /// the bound on both (`Reader::held_forms_past`).
+    pub(super) forms_over: AtomicUsize,
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -252,8 +260,11 @@ impl StoreBytes {
         AtomicUsize::new(auto)
     }
 
-    /// What each owner holds, bytes.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 8] {
+    /// What each owner holds, bytes. A form published to the handles that
+    /// one of them took is in the forms' count and its cache's both, and of
+    /// a memory stated a file its writer announced and reads back is in the
+    /// plaintext and in what was announced: counted twice, to the safe side.
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 9] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -268,6 +279,10 @@ impl StoreBytes {
             ("tables' pool", kept(0)),
             ("pieces' pool", kept(1)),
             ("handles' memos", self.memos.load(AtomicOrdering::Relaxed)),
+            (
+                "forms pins keep",
+                ld(&self.forms_kept) + ld(&self.forms_over),
+            ),
         ]
     }
 
@@ -729,6 +744,35 @@ impl Room {
     }
 }
 
+/// What a state names of the store, for a reading of the tables' room
+/// (`Options::room_top`): the segments a merge would walk, and of the
+/// tables, what those it names hold and of that their seals' copies. The
+/// store's other tables were replaced and stand for the pins that hold
+/// them. None of the tables where no caller's pin stands, or no state yet,
+/// as at an open.
+#[derive(Clone, Copy)]
+pub(super) struct Standing<'a> {
+    pub(super) segs: &'a [std::sync::Arc<Seg>],
+    pub(super) tables: Option<(usize, usize)>,
+}
+
+impl<'a> Standing<'a> {
+    /// The segments of a store with no state yet.
+    pub(super) fn segs(segs: &'a [std::sync::Arc<Seg>]) -> Standing<'a> {
+        Standing { segs, tables: None }
+    }
+
+    /// What the replaced tables hold of the `tables` bytes the store counts
+    /// in all, their copies with them, and which of the `copies` standing
+    /// are of the tables named.
+    pub(super) fn replaced(&self, tables: usize, copies: usize) -> (usize, usize) {
+        match self.tables {
+            Some((named, own)) => (tables.saturating_sub(named), copies.min(own)),
+            None => (0, copies),
+        }
+    }
+}
+
 /// The seal's copy of a frozen table (`Snapshot::from_frozen`), charged to
 /// the table's `Charge` and to the store's count of copies standing from
 /// the writer's hand-off of the seal until the copy is freed with the
@@ -745,7 +789,7 @@ impl CopyCharge {
         room: &std::sync::Arc<Room>,
         bytes: usize,
     ) -> CopyCharge {
-        table.add(bytes);
+        table.add_copy(bytes);
         let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
         room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
         let n = room.copies_n.fetch_add(1, AtomicOrdering::Relaxed) + 1;
@@ -761,7 +805,7 @@ impl CopyCharge {
 
 impl Drop for CopyCharge {
     fn drop(&mut self) {
-        self.table.sub(self.bytes);
+        self.table.sub_copy(self.bytes);
         self.room
             .copies
             .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
@@ -791,18 +835,18 @@ pub(super) fn room_reread(
     opts: &Options,
     shared: &std::sync::Arc<Shared>,
     live: &MemTable,
-    segs: &[std::sync::Arc<Seg>],
+    standing: Standing<'_>,
 ) {
     let Some(room) = shared.table_pool.2.as_ref() else {
         return;
     };
-    let reserve = merge_reserve(segs, opts.partition_limit(), opts.merges_most());
+    let reserve = merge_reserve(standing.segs, opts.partition_limit(), opts.merges_most());
     room.ordered(&mut || {
         let top = opts.room_top(
             &shared.table_pool,
             reserve,
             shared.seal_counts.publishes.load(AtomicOrdering::Relaxed),
-            pieces_standing(segs),
+            standing,
             // A freeze's or a landing's reading is its own, taken now.
             Platform::Unread(&shared.table_pool.3),
         );
@@ -834,11 +878,17 @@ pub(super) fn room_regrant(
     opts: &Options,
     shared: &Shared,
     live: &MemTable,
-    segs: &[std::sync::Arc<Seg>],
+    standing: Standing<'_>,
 ) {
     let landings = &shared.seal_counts.publishes;
     let platform = Platform::Unread(&shared.table_pool.3);
-    opts.room_for(&shared.table_pool, &live.charge, segs, landings, platform);
+    opts.room_for(
+        &shared.table_pool,
+        &live.charge,
+        standing,
+        landings,
+        platform,
+    );
 }
 
 /// How a table's blocks are made, mapped from the kernel and unmapped at
@@ -4577,6 +4627,15 @@ impl Readers {
             !matches!(s.epoch.load(AtomicOrdering::Relaxed), 0 | u64::MAX)
                 && s.upto.load(AtomicOrdering::Relaxed) == u64::MAX
         })
+    }
+
+    /// Whether a caller's handle holds a state, inside an operation, with a
+    /// cursor at rest or as a snapshot: what is replaced may wait for it.
+    #[cold]
+    pub(super) fn a_caller_holds(&self) -> bool {
+        let callers = self.slots.iter().skip(ENGINE_SLOTS);
+        let pins = |s: &Slot| s.epoch.load(AtomicOrdering::Relaxed);
+        callers.map(pins).any(|p| !matches!(p, 0 | u64::MAX))
     }
 
     /// The epoch a state about to be loaded is to be pinned at

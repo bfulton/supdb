@@ -727,13 +727,16 @@ impl Pager {
         let _ = self.coming.set(coming);
     }
 
-    /// What the store's files hold of the memory now, bytes: the cache,
-    /// what the files its writers have in hand are to hold, and the part
+    /// What the store's files hold of the memory now, bytes: the cache's
+    /// pages that can be given back, which a file has none of until it has
+    /// its envelope (`unbacked`); what the files its writers have in hand
+    /// are to hold, and the part
     /// of that still to come.
     #[cfg(feature = "cipher")]
     pub(crate) fn mem_files(&self) -> [u64; 3] {
         let (announced, coming) = self.coming.get().map_or((0, 0), |c| c.sums());
-        [self.held(), announced, coming]
+        let held = self.held().saturating_sub(self.unbacked());
+        [held, announced, coming]
     }
 
     /// A cache that may hold `limit` bytes of plaintext, with its evictor
@@ -5748,6 +5751,7 @@ mod tests {
         let p = Paged::adopt(&pager, &mem, bytes.len() as u64, "unbacked").unwrap();
         drop(mem);
         assert_eq!(pager.held(), 12 * unit);
+        assert_eq!(pager.mem_files(), [0; 3], "none of it a read's to take");
         pager.release_looks();
         // Four units past the room, none of it the cache's to give back.
         crate::bytes::wait_for("the overshoot kept back", || pager.budget() == 4 * unit);
@@ -5772,6 +5776,8 @@ mod tests {
         });
         crate::bytes::wait_for("the budget at its room", || pager.budget() == 8 * unit);
         assert_eq!(pager.counts().spared, 0);
+        assert!(pager.held() > 0);
+        assert_eq!(pager.mem_files(), [pager.held(), 0, 0]);
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);

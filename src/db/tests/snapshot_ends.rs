@@ -1835,7 +1835,7 @@ fn a_form_the_writer_lets_go_of_is_retired_once() {
         let bytes = db.fbytes(t.slots[2].as_ref().unwrap());
         db.convert_settled(0, 2, t);
         assert!(matches!(t.slots[2].as_deref(), Some(Cached::Block(_))));
-        assert_eq!(sh.forms_over.load(AtomicOrdering::Relaxed), bytes);
+        assert_eq!(sh.own().forms_over.load(AtomicOrdering::Relaxed), bytes);
         // One the state publishes no more, held by a reader's walk.
         let walked = t.slots[3].clone().unwrap();
         db.publish_marker(0, 3);
@@ -1844,7 +1844,7 @@ fn a_form_the_writer_lets_go_of_is_retired_once() {
         assert_eq!(kept(), before + db.fbytes(&walked), "unlisted");
     }
     db.drop_blocks();
-    assert_eq!(sh.forms_over.load(AtomicOrdering::Relaxed), 0);
+    assert_eq!(sh.own().forms_over.load(AtomicOrdering::Relaxed), 0);
     drop((one, two, _op, r));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
