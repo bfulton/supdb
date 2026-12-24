@@ -555,6 +555,8 @@ fn a_pending_slot_keeps_the_logs_an_open_found() {
         direct_ingest: false,
         manifest_pending: true,
         seal_bytes: 1 << 20,
+        // Room for the tables held frozen, whatever the machine has free.
+        memory_budget: Some(1 << 30),
         ..Options::default()
     };
     let wals = || {
