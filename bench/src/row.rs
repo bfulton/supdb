@@ -298,11 +298,14 @@ pub struct Resumption {
     pub machine: Option<MachineInfo>,
 }
 
+/// The workloads no arm is held to the reps of: a rep may leave a snapshot's
+/// hold out (`Row::left_out`), and a run's own record is of no pass.
+const NO_PASS: [&str; 2] = [crate::run::SNAPSHOT_HOLD, crate::run::AUDIT_WORKLOAD];
+
 /// Whether an arm runs a workload that another arm of its row holds. FASTER and
 /// RocksDB's PlainTable scan nothing; FASTER opens nothing after a crash and
 /// takes one shape of value; the threaded mixes are of the two arms of one
-/// guarantee; a snapshot's hold may be left out of a rep, and a run's own
-/// record is of no pass. What the first version's arms run is what they hold.
+/// guarantee. What the first version's arms run is what they hold.
 fn can_run(arm: &str, workload: &str) -> bool {
     let faster = arm.starts_with("faster");
     let scans = matches!(
@@ -310,10 +313,8 @@ fn can_run(arm: &str, workload: &str) -> bool {
         "scan" | "scan on threads" | "scan-mixed" | "mix100-E" | "mix100s-E" | "ycsb1-E"
     );
     let no_faster = ["recover", "multi", "heldout"];
-    let of_none = [crate::run::SNAPSHOT_HOLD, crate::run::AUDIT_WORKLOAD];
     !(arm.starts_with("supdb-v0")
         || workload.starts_with("threads-")
-        || of_none.contains(&workload)
         || (scans && (faster || arm == "rocksdb-plain"))
         || (faster && no_faster.iter().any(|w| workload.starts_with(w))))
 }
@@ -530,7 +531,8 @@ impl Row {
     /// asked, of those the row holds at any, and the workloads an arm has fewer
     /// of, by the most samples of any cell, since some take a rep in fewer. A
     /// workload is an arm's where it holds it at any rung, or where another arm
-    /// holds it at this one and it can run it (`can_run`). An arm killed at a
+    /// holds it at this one and it can run it (`can_run`); a snapshot's hold,
+    /// which a rep may leave out with a word, is none's. An arm killed at a
     /// rung is not asked for its reps there: the kill says it, as the row says
     /// a memory pass killed and a cold read refused.
     pub fn falls_short(&self) -> Vec<String> {
@@ -570,6 +572,7 @@ impl Row {
                 let held = |w: &str| reps.get(&(*arm, w.to_string(), size)).copied().unwrap_or(0);
                 let its: BTreeSet<&str> = reps
                     .keys()
+                    .filter(|(_, w, _)| !NO_PASS.contains(&w.as_str()))
                     .filter(|(a, w, z)| a == arm || (*z == size && can_run(arm, w)))
                     .map(|(_, w, _)| w.as_str())
                     .collect();
@@ -1204,6 +1207,20 @@ mod tests {
         for w in ["threads-A", "snapshot-hold", "bound-start"] {
             assert_eq!(lack(w, "ops"), Vec::<String>::new(), "{w}");
         }
+        // An arm's own of these may be short, and another arm's workload is
+        // asked for at the rungs that arm holds it at.
+        for w in ["snapshot-hold", "bound-start"] {
+            let own = short(&[("lmdb", w, "ops", 10_000, 1)]);
+            assert_eq!(own, Vec::<String>::new(), "{w}");
+        }
+        let one = short(&[("supdb-v0", "read-absent", "ops", 10_000, 2)]);
+        assert!(
+            one[0].starts_with("10000 keys: 0 of the 2 reps asked for of read-absent of faster,")
+        );
+        assert_eq!(
+            one[1..],
+            ["30000 keys: 0 of the 2 reps asked for of read-absent of supdb-v0"]
+        );
     }
 
     /// A memory pass killed and a cold read refused are said by the row, of
