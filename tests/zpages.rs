@@ -27422,3 +27422,86 @@ fn a_window_of_a_piece_begins_at_its_scan_past_a_lost_record() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A form the builder ahead makes takes the keys written meanwhile that fall
+/// in its block, and no other's where the first record of the block or of the
+/// next does not read: a scan across them is the store's or the damage.
+#[test]
+fn a_form_built_ahead_beside_a_lost_record_takes_no_other_blocks_keys() {
+    // The first record of block 31, of sixty-four a block: the upper bound of
+    // the block before it, and the lower of its own.
+    const EDGE: usize = 31 * 64;
+    for (lost, forms, new_at) in [false, true].into_iter().flat_map(|l| {
+        [(false, 2563), (true, 2563), (false, 43), (true, 43)].map(|(f, n)| (l, f, n))
+    }) {
+        let what = format!("lost {lost} forms {forms} new from {new_at}");
+        let keys = keys_round("key", 4000, 10);
+        let dir = scratch("lost-ahead");
+        let opts = forced_files(|o| {
+            o.zpages = ZPages::Off;
+            o.scan_block_cache = true;
+            o.scan_cache_ahead = true;
+            o.scan_cache_ahead_min_blocks = 0;
+            o.ahead_in_core_scans_div = 0;
+            o.commit_forms = forms;
+            o.l0_trigger = 64;
+            o.merge_plan_idle = false;
+        });
+        let mut db = Db::create(&dir, opts).unwrap();
+        for k in &keys {
+            db.put(k, b"old");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let mut held: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            keys.iter().map(|k| (k.clone(), b"old".to_vec())).collect();
+        // One key over every block, for a form of each to be built.
+        for k in keys.iter().skip(5).step_by(20) {
+            db.put(k, b"over");
+            held.insert(k.clone(), b"over".to_vec());
+        }
+        db.commit().unwrap();
+        if lost {
+            lose_record(&segment_with(&dir, true, &keys[EDGE]), &keys, EDGE);
+        }
+        let before = db.forms_events();
+        db.hold_ahead(true);
+        let nudge = |db: &Db| db.scan(&keys[0], 1, kv(&mut |_, _| ())).unwrap();
+        nudge(&db);
+        assert_eq!(db.forms_events()[2], before[2] + 1, "premise: a builder");
+        for i in 0..30 {
+            let new = [keys[new_at + 40 * i].as_slice(), b"x"].concat();
+            db.put(&new, b"new");
+            held.insert(new, b"new".to_vec());
+        }
+        db.commit().unwrap();
+        assert_eq!(db.forms_events()[4], before[4], "premise: none installed");
+        db.hold_ahead(false);
+        common::wait_for("the forms built ahead installed", || {
+            nudge(&db);
+            db.forms_events()[4] > before[4] + 40
+        });
+        db.commit().unwrap();
+        let handle = db.reader().unwrap();
+        for (who, r) in [("writer", &*db), ("handle", &handle)] {
+            for (from, most) in [(5, 5), (5, 6), (5, 9), (1, 20), (60, 80), (5, 60)] {
+                let start = &keys[EDGE - from];
+                let want: Pairs = held
+                    .range(start.clone()..)
+                    .take(most)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let got = scan_or_damage(r, start, most);
+                assert!(lost || got.is_some(), "{what}, {who}: damage of none");
+                assert!(
+                    got.is_none_or(|g| g == want),
+                    "{what}, {who}: {most} from {from} before the edge"
+                );
+            }
+        }
+        drop(handle);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -369,9 +369,8 @@ pub(super) struct AheadForm {
     pub(super) bytes: usize,
     pub(super) form: Cached,
     /// The keys that bound the block (`Reader::block_bounds`), read by
-    /// the builder under and none
-    /// otherwise, for the install to read itself.
-    pub(super) bounds: Option<BlockBounds>,
+    /// the builder.
+    pub(super) bounds: BlockBounds,
 }
 
 /// A block's range for a splice: its first record's key, or the
@@ -544,10 +543,18 @@ impl Reader {
                     self.shared.forms_events[8].fetch_add(1, AtomicOrdering::Relaxed);
                     continue;
                 }
+                // Without both its bounds the install cannot tell the block's
+                // keys from another's: a scan builds it and meets the damage.
+                let bounds = match self.block_bounds(seg, b) {
+                    Ok(bounds) => bounds,
+                    Err(e) => {
+                        self.form_not_made(&e);
+                        continue;
+                    }
+                };
                 self.shared.forms_events[9].fetch_add(1, AtomicOrdering::Relaxed);
                 let bytes = self.fbytes(&form);
                 sent += bytes;
-                let bounds = Some(self.block_bounds(seg, b));
                 forms.push(AheadForm {
                     block: b as u32,
                     bytes,

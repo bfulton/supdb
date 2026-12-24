@@ -1498,6 +1498,16 @@ impl BlockTable {
         !self.unbuildable.is_empty() && self.unbuildable.contains(&(b as u32))
     }
 
+    /// The keys filed since a snapshot that a newer one holds let go, and what
+    /// was kept about them.
+    pub(super) fn unfile(&mut self) {
+        for list in &mut self.added {
+            list.clear();
+        }
+        self.filed = 0;
+        self.unplaced.clear();
+    }
+
     /// The lost record that keeps block `b` from being built, where a key filed
     /// may stand in the block and none says so (`unplaced`).
     #[inline]
