@@ -9,7 +9,7 @@
 use crate::workload::KeyShape;
 use crate::Scale;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -298,6 +298,26 @@ pub struct Resumption {
     pub machine: Option<MachineInfo>,
 }
 
+/// Whether an arm runs a workload that another arm of its row holds. FASTER and
+/// RocksDB's PlainTable scan nothing; FASTER opens nothing after a crash and
+/// takes one shape of value; the threaded mixes are of the two arms of one
+/// guarantee; a snapshot's hold may be left out of a rep, and a run's own
+/// record is of no pass. What the first version's arms run is what they hold.
+fn can_run(arm: &str, workload: &str) -> bool {
+    let faster = arm.starts_with("faster");
+    let scans = matches!(
+        workload,
+        "scan" | "scan on threads" | "scan-mixed" | "mix100-E" | "mix100s-E" | "ycsb1-E"
+    );
+    let no_faster = ["recover", "multi", "heldout"];
+    let of_none = [crate::run::SNAPSHOT_HOLD, crate::run::AUDIT_WORKLOAD];
+    !(arm.starts_with("supdb-v0")
+        || workload.starts_with("threads-")
+        || of_none.contains(&workload)
+        || (scans && (faster || arm == "rocksdb-plain"))
+        || (faster && no_faster.iter().any(|w| workload.starts_with(w))))
+}
+
 /// The ladder and the reps a run was asked for (`run::Plan`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Asked {
@@ -506,39 +526,73 @@ impl Row {
     }
 
     /// Where the row falls short of what its run was asked for, a line a rung:
-    /// a rung nothing was measured at, or the arms with fewer reps there than
-    /// asked, of those the row holds at any. An arm killed at a rung is not
-    /// asked for its reps there: the kill says it.
+    /// a rung nothing was measured at, the arms with fewer reps there than
+    /// asked, of those the row holds at any, and the workloads an arm has fewer
+    /// of, by the most samples of any cell, since some take a rep in fewer. A
+    /// workload is an arm's where it holds it at any rung, or where another arm
+    /// holds it at this one and it can run it (`can_run`). An arm killed at a
+    /// rung is not asked for its reps there: the kill says it, as the row says
+    /// a memory pass killed and a cold read refused.
     pub fn falls_short(&self) -> Vec<String> {
         let Some(asked) = self.asked else {
             return Vec::new();
         };
-        let of_arms = || {
-            let ran = self.measurements.iter();
-            ran.filter(|m| m.arm != crate::run::FLOOR_ARM)
-        };
-        let arms: BTreeSet<&str> = of_arms().map(|m| m.arm.as_str()).collect();
-        let reps = |arm: &str, size: u64| {
-            let at = of_arms().filter(|m| m.arm == arm && m.size == Some(size));
-            at.map(|m| m.samples.len()).max().unwrap_or(0)
-        };
-        let short = |size: u64| -> Option<String> {
-            let of = |n: usize| format!("{size} keys: {n} of the {} reps asked for", asked.reps);
-            let got = arms.iter().map(|a| (*a, reps(a, size)));
-            let got: Vec<(&str, usize)> = got.collect();
-            if got.iter().all(|(_, n)| *n == 0) {
-                return Some(of(0));
+        // A pass on several threads writes under the name of the one of one.
+        let name = |m: &Measurement| {
+            let threads = m.quantity.rsplit_once('_');
+            let threads = threads.and_then(|(_, t)| t.strip_suffix('t')?.parse::<usize>().ok());
+            match m.workload.as_str() {
+                w @ ("read" | "scan") if threads.is_some_and(|n| n > 1) => {
+                    format!("{w} on threads")
+                }
+                w => w.to_string(),
             }
-            let killed = |arm: &str| {
-                let mut kills = self.killed.iter();
-                kills.any(|k| k.arm == arm && k.size == size && !k.retaken)
-            };
-            let less: Vec<String> = got
-                .iter()
-                .filter(|(a, n)| *n < asked.reps && !killed(a))
-                .map(|(a, n)| format!("{} of {a}", of(*n)))
-                .collect();
-            (!less.is_empty()).then(|| less.join(", "))
+        };
+        let mut reps: BTreeMap<(&str, String, u64), usize> = BTreeMap::new();
+        for m in &self.measurements {
+            if let (true, Some(z)) = (m.arm != crate::run::FLOOR_ARM, m.size) {
+                let n = reps.entry((&m.arm, name(m), z)).or_default();
+                *n = m.samples.len().max(*n);
+            }
+        }
+        let arms: BTreeSet<&str> = reps.keys().map(|(a, _, _)| *a).collect();
+        let short = |size: u64| -> Option<String> {
+            let of = |n: usize| format!("{n} of the {} reps asked for", asked.reps);
+            if !reps.iter().any(|((_, _, z), n)| *z == size && *n > 0) {
+                return Some(format!("{size} keys: {}", of(0)));
+            }
+            let at = |k: &Kill, arm: &str| k.arm == arm && k.size == size;
+            let mut less = Vec::new();
+            for arm in &arms {
+                if self.killed.iter().any(|k| at(k, arm) && !k.retaken) {
+                    continue;
+                }
+                let held = |w: &str| reps.get(&(*arm, w.to_string(), size)).copied().unwrap_or(0);
+                let its: BTreeSet<&str> = reps
+                    .keys()
+                    .filter(|(a, w, z)| a == arm || (*z == size && can_run(arm, w)))
+                    .map(|(_, w, _)| w.as_str())
+                    .collect();
+                let most = its.iter().map(|w| held(w)).max().unwrap_or(0);
+                if most < asked.reps {
+                    less.push(format!("{} of {arm}", of(most)));
+                    continue;
+                }
+                for w in its {
+                    let said = match w {
+                        "memory" => self.memory_killed.iter().any(|k| at(k, arm)),
+                        "read-cold" => {
+                            let mut no = self.cold_refused.iter();
+                            no.any(|c| c.arm == *arm && c.size == size)
+                        }
+                        _ => false,
+                    };
+                    if held(w) < asked.reps && !said {
+                        less.push(format!("{} of {w} of {arm}", of(held(w))));
+                    }
+                }
+            }
+            (!less.is_empty()).then(|| format!("{size} keys: {}", less.join(", ")))
         };
         crate::ladder_from(asked.bottom, asked.top)
             .into_iter()
@@ -1083,6 +1137,150 @@ mod tests {
             snapshot.len(),
             "a snapshotted row is missing from runs/"
         );
+    }
+
+    /// A workload short of its reps, or that an arm lacks and another beside it
+    /// holds, is said of the arm, but one it cannot run or the row says why.
+    #[test]
+    fn a_workload_an_arm_is_short_of_is_said() {
+        let of = |arm: &str, workload: &str, quantity: &str, size, n| Measurement {
+            workload: workload.into(),
+            arm: arm.into(),
+            guarantee: Guarantee::Durable,
+            size: Some(size),
+            quantity: quantity.into(),
+            unit: "ops/s".into(),
+            samples: vec![1.0; n],
+        };
+        let mut row = bare();
+        row.asked = Some(Asked {
+            bottom: 10_000,
+            top: 30_000,
+            reps: 2,
+        });
+        // Every arm loads at both, and holds the rest as `more` says.
+        let mut short = |more: &[(&str, &str, &str, u64, usize)]| {
+            row.measurements.clear();
+            for arm in ["faster", "lmdb", "rocksdb-plain", "supdb", "supdb-v0"] {
+                let loads = [10_000, 30_000].map(|z| of(arm, "load", "ops_per_s", z, 2));
+                row.measurements.extend(loads);
+            }
+            let more = more.iter().map(|(a, w, q, z, n)| of(a, w, q, *z, *n));
+            row.measurements.extend(more);
+            row.falls_short()
+        };
+        assert_eq!(short(&[]), Vec::<String>::new());
+        // Of its own, one rep of two, and none at another rung.
+        let said = short(&[("supdb-v0", "read", "ops_1t", 10_000, 1)]);
+        assert!(said[0].ends_with("1 of the 2 reps asked for of read of supdb-v0"));
+        assert!(said[1].ends_with("0 of the 2 reps asked for of read of supdb-v0"));
+        // Another arm's, by every arm that can run it, and a pass on threads
+        // is told from the one on one.
+        let mut lack = |w, q| -> Vec<String> {
+            let said = short(&[10_000, 30_000].map(|z| ("supdb", w, q, z, 2)));
+            let first = said
+                .first()
+                .map_or("", |s| s.strip_prefix("10000 keys: ").unwrap());
+            let each = first.split(", ").filter(|s| !s.is_empty());
+            each.map(|s| s.replace("0 of the 2 reps asked for of ", ""))
+                .collect()
+        };
+        let of_arms = |w: &str, arms: &[&str]| -> Vec<String> {
+            arms.iter().map(|a| format!("{w} of {a}")).collect()
+        };
+        let three = ["faster", "lmdb", "rocksdb-plain"];
+        assert_eq!(lack("read", "ops_1t"), of_arms("read", &three));
+        assert_eq!(lack("read", "ops_16t"), of_arms("read on threads", &three));
+        assert_eq!(
+            lack("scan", "ops_2t"),
+            of_arms("scan on threads", &["lmdb"])
+        );
+        for w in ["scan", "scan-mixed", "mix100-E", "mix100s-E", "ycsb1-E"] {
+            assert_eq!(lack(w, "ops"), of_arms(w, &["lmdb"]));
+        }
+        for w in ["recover-shuffled", "multi", "heldout-append"] {
+            assert_eq!(lack(w, "ops"), of_arms(w, &["lmdb", "rocksdb-plain"]));
+        }
+        for w in ["threads-A", "snapshot-hold", "bound-start"] {
+            assert_eq!(lack(w, "ops"), Vec::<String>::new(), "{w}");
+        }
+    }
+
+    /// A memory pass killed and a cold read refused are said by the row, of
+    /// that arm at that size alone.
+    #[test]
+    fn a_workload_the_row_says_why_it_lacks_is_not_short() {
+        let mut row = bare();
+        row.measurements.clear();
+        row.asked = Some(Asked {
+            bottom: 10_000,
+            top: 10_000,
+            reps: 1,
+        });
+        for (arm, workload) in [
+            ("lmdb", "load"),
+            ("supdb", "load"),
+            ("supdb", "memory"),
+            ("supdb", "read-cold"),
+        ] {
+            row.measurements.push(Measurement {
+                workload: workload.into(),
+                arm: arm.into(),
+                guarantee: Guarantee::Durable,
+                size: Some(10_000),
+                quantity: "ops".into(),
+                unit: "ops".into(),
+                samples: vec![1.0],
+            });
+        }
+        let of = |workloads: &[&str]| -> Vec<String> {
+            let each = |w: &&str| format!("0 of the 1 reps asked for of {w} of lmdb");
+            let each: Vec<String> = workloads.iter().map(each).collect();
+            vec![format!("10000 keys: {}", each.join(", "))]
+        };
+        assert_eq!(row.falls_short(), of(&["memory", "read-cold"]));
+        for (arm, size) in [("supdb", 10_000), ("lmdb", 30_000), ("lmdb", 10_000)] {
+            row.memory_killed = vec![Kill {
+                arm: arm.into(),
+                size,
+                rep: 1,
+                after_phase: None,
+                rss_bytes: None,
+                cache_bytes: None,
+                shared_bytes: None,
+                utc: String::new(),
+                retaken: false,
+                memory: true,
+            }];
+            row.cold_refused = Vec::new();
+            let its = (arm, size) == ("lmdb", 10_000);
+            let left: &[&str] = if its {
+                &["read-cold"]
+            } else {
+                &["memory", "read-cold"]
+            };
+            assert_eq!(row.falls_short(), of(left), "{arm} {size}");
+            row.memory_killed.clear();
+            row.cold_refused = vec![ColdRefused {
+                arm: arm.into(),
+                size,
+                rep: 1,
+                rounds: 1,
+                first_slower: 0,
+                first_cold_ns: 0.0,
+                first_unchurned_ns: 0.0,
+                slower: 0,
+                cold_ns: 0.0,
+                unchurned_ns: 0.0,
+                words: String::new(),
+            }];
+            let left: &[&str] = if its {
+                &["memory"]
+            } else {
+                &["memory", "read-cold"]
+            };
+            assert_eq!(row.falls_short(), of(left), "{arm} {size}");
+        }
     }
 
     /// A row says where it holds less than its run was asked for: a rung with
