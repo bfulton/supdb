@@ -2462,10 +2462,14 @@ impl Maint {
         if !self.failing.is_empty() && self.opts.compact() {
             self.settle_failed()?;
         }
-        if !(self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX)) {
+        if !(self.opts.compact() && self.opts.merge_chains()) {
             return Ok(());
         }
-        self.settle_dead()
+        if self.range_behind(usize::MAX) {
+            return self.settle_dead();
+        }
+        // What the merge landed here emptied, as the merges a settle makes.
+        self.fold_emptied()
     }
 
     /// Every merge and promotion that failed for what may pass, made again

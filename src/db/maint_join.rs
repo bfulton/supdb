@@ -221,11 +221,7 @@ impl Maint {
     /// stands. And it leaves fewer partitions than it took
     /// (`start_compact`), so the joins that landings start end.
     pub(super) fn join_ranges(&mut self, last: bool) -> Result<bool> {
-        if !(self.opts.join_partitions() && self.opts.compact() && self.opts.promote())
-            || !self.compacting.is_empty()
-            || !self.sealing.is_empty()
-            || self.seal_between_phases()
-        {
+        if !self.joins_now() {
             return Ok(false);
         }
         // Empty ones that no link can fold are merged below, as the small
@@ -270,6 +266,26 @@ impl Maint {
             self.merge_unstarted = None;
         }
         Ok(folded || !self.compacting.is_empty())
+    }
+
+    /// Whether a join may begin: no seal or merge is in flight.
+    fn joins_now(&self) -> bool {
+        self.opts.join_partitions()
+            && self.opts.compact()
+            && self.opts.promote()
+            && self.compacting.is_empty()
+            && self.sealing.is_empty()
+            && !self.seal_between_phases()
+    }
+
+    /// The ranges that hold no key given to neighbours where a settle landed
+    /// the last merge that was due, and no small partition joined, which is
+    /// a landing's to ask for.
+    pub(super) fn fold_emptied(&mut self) -> Result<()> {
+        if self.joins_now() {
+            self.fold_ranges(false)?;
+        }
+        Ok(())
     }
 
     /// Whether the partition at `i` may be given another range, or merged
