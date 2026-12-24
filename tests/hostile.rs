@@ -451,6 +451,50 @@ fn a_block_of_one_stream_longer_than_a_chunk_is_refused() {
     assert_eq!(taken(&b, b"k07"), []);
 }
 
+/// A run's values are as many as its extent says: a prefixed run of two said
+/// to hold one, three or none is refused by its read in the compact record
+/// and in the full one, and a run of bytes that says none is no record.
+#[test]
+fn a_run_of_other_values_than_its_count_is_refused() {
+    let m: Model = [(b"k".to_vec(), vec![b"one".to_vec(), b"three".to_vec()])].into();
+    for compact in [true, false] {
+        let good = {
+            let dir = common::scratch("hostile-count");
+            let path = dir.join("segment.supdb");
+            let opts = SegmentOptions {
+                compact_records: compact,
+                ..SegmentOptions::default()
+            };
+            let mut w = SegmentWriter::create(&path, &opts).unwrap();
+            w.set_inline_max(64);
+            w.begin(b"k").unwrap();
+            m[&b"k"[..]].iter().for_each(|v| w.value(v));
+            w.end().unwrap();
+            w.finish(1).unwrap();
+            let b = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            b
+        };
+        let (_, e_at) = record_at(&good, 0);
+        let at = e_at + if compact { 2 } else { 16 };
+        assert_eq!(good[at..at + 2], [2, 0], "premise: the count's place");
+        assert_eq!(taken(&good, b"k").len(), 16);
+        for n in [0u8, 1, 3, 4] {
+            let mut b = good.clone();
+            b[at] = n;
+            forge_row(&mut b);
+            assert_eq!(taken(&b, b"k"), [], "{n} of 2, compact: {compact}");
+            if n == 0 {
+                let blob = Blob::open(SliceBytes(&b)).unwrap();
+                assert!(blob.count(b"k").is_err(), "compact: {compact}");
+                let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
+                let walk = sparse.dictionary_walk(b"", None, |_: &[u8], _: &_, _: &[u8]| true);
+                assert!(walk.is_err(), "compact: {compact}");
+            }
+        }
+    }
+}
+
 /// The key section's row computed again over the section as it stands.
 fn forge_row(b: &mut [u8]) {
     let (ko, co) = key_section(b);

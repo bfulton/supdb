@@ -646,7 +646,7 @@ If bit 15 of `n` is set and `n` is not exactly `0x8000`, the record is malformed
 | E + 4 | `L` | bytes | The run (section 6.7) |
 | E + 4 + `L` | | zero | Pad to a multiple of 4 |
 
-The record's length is `align4(4 + klen) + 4 + align4(L)`. Bit 14 maps to the extent's FIXED flag and bit 15 to TOMBSTONE. A count greater than `max(L, 1)` is malformed. A delete with no values is `L` = 0 and `c` = `0x8000`.
+The record's length is `align4(4 + klen) + 4 + align4(L)`. Bit 14 maps to the extent's FIXED flag and bit 15 to TOMBSTONE. A count greater than `max(L, 1)`, or 0 beside a run that is not empty, is malformed. A delete with no values is `L` = 0 and `c` = `0x8000`.
 
 Examples:
 

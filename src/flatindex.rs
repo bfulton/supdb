@@ -965,6 +965,9 @@ fn full_exts(n: usize, rest: &[u8]) -> Option<(&[Ext], usize)> {
     let (mut tail_len, mut inline) = (0usize, 0usize);
     let mut blocks = RunsApart::default();
     for e in exts {
+        if e.len > 0 && e.records() == 0 {
+            return None;
+        }
         if e.is_inline() {
             tail_len = tail_len.max((e.off as usize).checked_add(e.len as usize)?);
             inline = inline.checked_add(e.len as usize)?;
@@ -1744,7 +1747,13 @@ fn compact_ext(h: [u8; 4], run: &[u8]) -> Option<Ext> {
     let c = u16::from_le_bytes([h[2], h[3]]);
     let records = (c & !(C_FIXED | C_TOMB)) as u32;
     let fixed = c & C_FIXED != 0;
-    if run.len() != len || records as usize > len.max(1) {
+    if run.len() != len {
+        return None;
+    }
+    // A value of a run takes a byte or more, and a run of bytes holds a
+    // value: in one compare. A run of none is a count of nothing, or of the
+    // one empty value of a fixed run.
+    if records.wrapping_sub(1) as usize >= len && (len != 0 || records > 1) {
         return None;
     }
     let last = if records <= 1 {
