@@ -807,6 +807,65 @@ fn a_part_of_the_builder_aheads_that_cannot_be_installed_strands_no_other() {
     }
 }
 
+/// The key the block after a form's begins at does not read: the builder
+/// ahead, which cannot tell where the block ends, makes no form of it, and a
+/// write since in the block after is spliced into none. A scan over the edge
+/// answers the damage and never that write in the place of the keys before
+/// it.
+#[test]
+fn a_block_whose_end_does_not_read_is_no_form_of_the_builder_aheads() {
+    use std::os::unix::fs::FileExt;
+    for (over, damaged) in [(1, false), (1, true), (40, false), (40, true)] {
+        let d = scratch("edge");
+        let mut model = Model::new();
+        let (mut db, lo) = blocks_of_a_partition(&d, &mut model, true);
+        for k in lo..lo + over {
+            db.put(&key(k), b"later");
+            model.insert(key(k), vec![b"later".to_vec()]);
+        }
+        db.commit().unwrap();
+        let edge = lo + CACHE_BLOCK as u32;
+        if damaged {
+            let path = d.join(&live(&db)[0]);
+            let (bytes, k) = (std::fs::read(&path).unwrap(), key(edge));
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            // The length of the key, three bytes before it.
+            for at in (0..bytes.len() - k.len()).filter(|&at| bytes[at..].starts_with(&k)) {
+                f.write_all_at(&[0xff], at as u64 - 3).unwrap();
+            }
+        }
+        {
+            let _op = db.op();
+            let seg = &db.segs()[0];
+            assert!(
+                edge as usize + 5 < seg.blob.keys(),
+                "premise: one partition"
+            );
+            assert_eq!(seg.raw().key_at(edge as usize).is_none(), damaged);
+            db.start_ahead();
+            db.join_ahead();
+        }
+        db.put(&key(edge + 5), b"since");
+        model.insert(key(edge + 5), vec![b"since".to_vec()]);
+        db.commit().unwrap();
+        let h = db.reader().unwrap();
+        for (r, what) in [(&*db, "the writer"), (&h, "a handle")] {
+            let what = format!("{what}, {over} written, damaged {damaged}");
+            let mut got = Vec::new();
+            let answered = r.scan(&key(edge - 4), 8, |k, _| got.push(k.to_vec()));
+            let n = if damaged { 4 } else { 8 };
+            let want: Vec<_> = (edge - 4..).take(n).map(key).collect();
+            assert_eq!(answered.is_err(), damaged, "{what}: {answered:?}");
+            assert!(got == want, "{what}: {got:?}");
+        }
+        let made = db.shared.forms_events[3].load(AtomicOrdering::Relaxed);
+        assert_eq!(made, u64::from(!damaged), "installed");
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Two pieces over one partition, their merge held before its landing,
 /// and an output taken from its name: what the landing opens is not
 /// there.

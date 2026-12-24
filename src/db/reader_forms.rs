@@ -1217,7 +1217,7 @@ impl Reader {
                 block: b,
                 bytes,
                 form,
-                bounds,
+                bounds: (lo, hi),
             } in built.forms
             {
                 let b = b as usize;
@@ -1257,7 +1257,6 @@ impl Reader {
                 if past_all {
                     continue;
                 }
-                let (lo, hi) = bounds.unwrap_or_else(|| self.block_bounds(seg, b));
                 let (lo, hi) = (lo.as_deref(), hi.as_deref());
                 if since.meets(lo, hi) {
                     for i in since.range(lo, hi) {
