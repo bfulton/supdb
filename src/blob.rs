@@ -511,7 +511,8 @@ pub fn open_probe() -> u64 {
 /// back, and `open` then runs synchronously with no read it can miss. The
 /// plan is the superblock probe itself plus the key index and block table
 /// sections -- the two sections `open` copies out once and keeps, which is
-/// what makes every later `lookup` a pure plan over resident bytes.
+/// what makes every later `lookup` a pure plan over resident bytes -- and
+/// what a head reserve copies of the first, which the open compares.
 ///
 /// Refuses everything `open` would refuse about the superblock -- no valid
 /// checkpoint, a truncated object, compressed sections. The first word of its
@@ -527,6 +528,13 @@ pub fn open_ranges(head: &[u8], object_len: u64) -> crate::Result<Vec<(u64, u64)
     // The redo-log probe: four bytes `open` reads to prove the log empty.
     if let Some(r) = log_probe_range(&sb) {
         v.push(r);
+    }
+    // The copies a head reserve holds, which the open holds to the section.
+    if let Some(x) = decode_super_ext(head, sb.generation) {
+        for (at, n, _) in x.copies() {
+            in_object(&[(at, n)], object_len)?;
+            v.push((at, n));
+        }
     }
     merge_ranges(&mut v);
     Ok(v)

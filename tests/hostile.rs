@@ -1929,6 +1929,17 @@ fn a_head_reserves_copy_that_is_not_the_sections_is_refused() {
     }
     w.finish(1).unwrap();
     let good = std::fs::read(&path).unwrap();
+    dump_model(1_001, &m);
+    dump("pristine: a head reserve's copies", 1_001, &good, false);
+    // One said to end past the object is damage to the open and to its plan.
+    let mut past = good.clone();
+    forge_ext_word(&mut past, 12, good.len() as u64 - 8);
+    let plan = supdb::blob::open_ranges(&past[..4096], past.len() as u64);
+    let open = Blob::open(SliceBytes(&past)).map(|_| Vec::new());
+    for (what, got) in [("plan", plan), ("open", open)] {
+        let e = got.expect_err(what);
+        assert_eq!(e.kind(), ErrorKind::Damaged, "{what}: {e}");
+    }
     for (reader, v, _) in every_reader(&good, &m) {
         assert_eq!(v, Verdict::Answered, "{reader}");
     }

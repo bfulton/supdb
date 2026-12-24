@@ -38,13 +38,23 @@ function model(shape) {
   return models.get(shape);
 }
 
+// A cache of the bytes the module's plans named: a read of any other is the
+// plan's defect, whatever the case.
 function memCache(bytes) {
+  const has = new Uint8Array(bytes.length);
   return {
     length: bytes.length,
-    async ensure() {},
+    async ensure(ranges) {
+      for (const [off, len] of ranges) has.fill(1, off, Math.min(off + len, bytes.length));
+    },
     readInto(off, dst) {
       if (off < 0 || off + dst.length > bytes.length) {
         throw new Error(`read ${off}+${dst.length} past ${bytes.length}`);
+      }
+      const hole = has.subarray(off, off + dst.length).indexOf(0);
+      if (hole >= 0) {
+        fails.push(`UNPLANNED byte ${off + hole} of ${bytes.length}`);
+        throw new Error(`byte ${off + hole} is in no plan`);
       }
       dst.set(bytes.subarray(off, off + dst.length));
     },
