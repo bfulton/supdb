@@ -841,10 +841,7 @@ fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String
                 && !holds(w, a, *z, q)
                 && !renamed(w, q).is_some_and(|(w, q)| holds(&w, a, *z, &q))
         })
-        .map(|((w, a, z, q), _)| {
-            let at = z.map_or("no rung".to_string(), |s| s.to_string());
-            format!("{w} {q} of {a} at {at}")
-        })
+        .map(|((w, a, z, q), _)| format!("{w} {q}{}", of_arm_at(a, *z)))
         .collect();
     out.sort();
     out
@@ -949,6 +946,29 @@ const SERIES_OF: &str = " opened with ";
 /// The arm of a series (`SeriesArms::name`).
 fn arm_of(series: &str) -> &str {
     series.split(SERIES_OF).next().unwrap_or(series)
+}
+
+/// `gate`, of a row that is a part of a run by plan (`scripts/final_rows.py`,
+/// which holds it to the arms and the sizes asked of it): a cell of an arm at
+/// a rung the row holds nothing of is no cell gone. One gone from an arm and a
+/// rung the row ran is, as in any row.
+pub fn gate_cut(row: &Row, runs: &Path) -> io::Result<Report> {
+    let mut report = gate(row, runs)?;
+    let ran: std::collections::HashSet<String> = row
+        .measurements
+        .iter()
+        .filter(|m| !m.samples.is_empty())
+        .map(|m| of_arm_at(&m.arm, m.size))
+        .collect();
+    let ran = |cell: &str| ran.iter().any(|r| cell.ends_with(r));
+    report.gone.retain(|cell| ran(cell));
+    Ok(report)
+}
+
+/// An arm at a rung, as a cell gone ends (`gone`).
+fn of_arm_at(arm: &str, size: Option<u64>) -> String {
+    let at = size.map_or("no rung".to_string(), |s| s.to_string());
+    format!(" of {arm} at {at}")
 }
 
 pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
@@ -1318,6 +1338,22 @@ mod tests {
             "{}",
             r.render()
         );
+        // A row cut by plan is held to the arms and the rungs it ran, and to
+        // every cell of those.
+        let missing = |row: &Row| gate_cut(row, &dir).unwrap().gone;
+        assert_eq!(missing(&new), ["read p99_us of supdb at 10000"]);
+        let mut cut = new.clone();
+        for m in &mut cut.measurements {
+            m.size = m.size.map(|_| 30_000);
+        }
+        assert_eq!(gate(&cut, &dir).unwrap().gone.len(), 2);
+        assert_eq!(missing(&cut), Vec::<String>::new());
+        for m in &mut cut.measurements {
+            m.size = m.size.map(|_| 10_000);
+            m.arm = "supdb-nocache".into();
+        }
+        assert_eq!(gate(&cut, &dir).unwrap().gone.len(), 2);
+        assert_eq!(missing(&cut), Vec::<String>::new());
         // A cell with no sample in it is not there either.
         new.measurements[0].samples.clear();
         let held = |w: &str, a: &str, q: &str, n: usize| {
