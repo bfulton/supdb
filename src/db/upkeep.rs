@@ -973,14 +973,16 @@ impl Lend {
     ///
     /// The wait is for that thread alone, and has no end of its own, since
     /// what is waited for is in the thread's hands and half changed: nothing
-    /// the writer could go on with. It ends because the pass asks at its steps
-    /// whether the writer wants the upkeep (`Reader::upkeep_wanted`), waits
-    /// for what the writer holds nowhere but at a crowded cache of plaintext,
-    /// for a breath (`Pager::breathe`), and puts the upkeep back where it
-    /// unwinds too.
-    /// A step is `UPKEEP_YIELD_WRITES` writes settled, and as long as those
-    /// take: longer where they read a segment from the device, or where the
-    /// machine has no core for the thread.
+    /// the writer could go on with. It is as long as what is left of the
+    /// pass's settle, every write the pass was lent, since a settle asks
+    /// nobody whether the writer wants the upkeep; the fill after it does,
+    /// at each block (`Reader::fill_wanted`), and leaves the rest. A caller
+    /// that drops the forms has the settle stopped too, at its next block
+    /// (`Reader::bring_fs_home_to_drop`). `Options::upkeep_yields`, off, has
+    /// a settle ask every `UPKEEP_YIELD_WRITES` writes. The pass waits for
+    /// what the writer holds nowhere but at a crowded cache of plaintext, for
+    /// a breath (`Pager::breathe`), and puts the upkeep back where it unwinds
+    /// too.
     pub(super) fn take_back(&self) -> (FormsState, Option<ThreadPanic>) {
         self.takes.fetch_add(1, AtomicOrdering::Relaxed);
         let mut waited: Option<std::time::Instant> = None;
