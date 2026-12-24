@@ -458,9 +458,9 @@ scan_at_probe::scans
 # compiler leaves out of line of it.
 +land: supdb::db::Maint::merge_opts 0.0016
 +land: alloc::boxed::box_new_uninit 0.001
-# A settle's look for ranges its merges emptied.
-+land: supdb::db::Maint::answer 0.00082
-+land_many: supdb::db::Maint::answer 0.0038
+# A settle's look for ranges its merges emptied, and for joins that failed.
++land: supdb::db::Maint::answer 0.00308
++land_many: supdb::db::Maint::answer 0.0089
 # The same over thousands of partitions: a plan adds up the deletes over each
 # range, so that a queue's are merged by them.
 +land_many: supdb::db::Reader::merge_due_in 1.59
