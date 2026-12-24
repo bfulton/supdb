@@ -2277,6 +2277,12 @@ impl Db {
         }
         if let Some(room) = &shared.table_pool.2 {
             room.reach.store(0, AtomicOrdering::Relaxed);
+            // More given back than the others took at once: their step is
+            // of memory they no longer hold, and is read afresh.
+            let was = shared.mem_limit.load(AtomicOrdering::Relaxed);
+            if limit.saturating_sub(was) > room.step.load(AtomicOrdering::Relaxed) {
+                room.step.store(0, AtomicOrdering::Relaxed);
+            }
         }
         shared.mem_limit.store(limit, AtomicOrdering::Relaxed);
     }

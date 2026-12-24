@@ -70,6 +70,28 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The step the room holds back for what the others may take by the next
+/// reading goes with memory that comes back by more than it: a neighbour that
+/// took much at once and gave it back would hold every top after down for its
+/// one jump. Less, or a fall, leaves it.
+#[test]
+fn the_others_step_goes_with_the_memory_they_give_back() {
+    const MB: u64 = 1 << 20;
+    let d = fresh("step-back");
+    let opts = Options::default();
+    let db = Db::create(&d, opts.clone()).unwrap();
+    let step = &db.shared.table_pool.2.as_ref().unwrap().step;
+    Db::limit_moved(&opts, &db.shared, 1000 * MB);
+    step.store(200 * MB, AtomicOrdering::Relaxed);
+    for (limit, holds) in [(700, 200), (900, 200), (1101, 0)] {
+        Db::limit_moved(&opts, &db.shared, limit * MB);
+        let now = step.load(AtomicOrdering::Relaxed);
+        assert_eq!(now, holds * MB, "a limit of {limit} MiB");
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What a store holds goes back, and not its bounds alone, when a neighbour
 /// takes the memory it was sized by: the pools' blocks at the look that reads
 /// it, the tables' at the landings that let them go, and the block cache's at
