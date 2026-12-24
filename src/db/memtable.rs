@@ -454,9 +454,8 @@ impl Platform<'_> {
 ///
 /// What no reading sees is what the other owners take after it: the jobs'
 /// arrays a merge maps, the allocator's arenas, the kernel's charge. So
-/// the store keeps the most they have grown between two of its readings
-/// lately (`STEP_LANDINGS`), the step, and a reading leaves that much out
-/// of the room, or the
+/// the store keeps the most they have grown between two of its readings,
+/// the step, and a reading leaves that much out of the room, or the
 /// reserve where that is more; and the reach is the top less the step's
 /// third, the others' share of three tables' room. At thirty million keys
 /// under 332 MiB the step read 36 MB by the shuffled load's end and 59 to
@@ -481,15 +480,11 @@ pub(super) struct Room {
     pub(super) copy_most: AtomicUsize,
     /// The readings made; what the other owners and the kernel held at
     /// the last, and of it what the block caches were promised and had not
-    /// taken; and the step, the most that grew from one reading to the next
-    /// lately: over the stretch of landings under way, which began at
-    /// `turned`, and the one before it.
+    /// taken; and the step, the most that grew from one reading to the next.
     pub(super) reads: AtomicU64,
     pub(super) held: AtomicU64,
     pub(super) promised: AtomicU64,
     pub(super) step: AtomicU64,
-    pub(super) steps: [AtomicU64; 2],
-    pub(super) turned: AtomicU64,
     /// The store's landings at the last reading (`Room::stepped`).
     pub(super) landings: AtomicU64,
     /// A reading found the top lower than the one before it, and no trim
@@ -564,8 +559,6 @@ impl Default for Room {
             held: AtomicU64::new(0),
             promised: AtomicU64::new(0),
             step: AtomicU64::new(0),
-            steps: [AtomicU64::new(0), AtomicU64::new(0)],
-            turned: AtomicU64::new(0),
             landings: AtomicU64::new(0),
             fell: std::sync::atomic::AtomicBool::new(false),
             piece_allow: AtomicUsize::new(usize::MAX),
@@ -593,19 +586,11 @@ impl Default for Room {
     }
 }
 
-/// The landings a growth of the others stays in the room's step for, at the
-/// least, and twice them at the most (`Room::stepped`): several rounds of the
-/// merges, whose arrays are what grows and comes again. Kept for the store's
-/// life, one growth of its load held every later table's top down, and with
-/// it the pieces that may stand.
-pub(super) const STEP_LANDINGS: u64 = 32;
-
 impl Room {
     /// A reading's `held`, what the other owners and the kernel hold,
     /// taken into the step: the most it has grown since the reading
     /// before, over every pair of readings with at most one landing
-    /// between them, of this stretch of `STEP_LANDINGS` landings and the
-    /// one before it. What of the growth is `promised`, memory a block
+    /// between them. What of the growth is `promised`, memory a block
     /// cache was granted since and has not taken, is no growth: it is in
     /// `held` ahead of its taking, and left out of the room by that.
     /// `landings`: the store's landings so far. Readings in
@@ -614,29 +599,14 @@ impl Room {
     /// stretch is no measure of what grows between two readings.
     pub(super) fn stepped(&self, held: u64, promised: u64, landings: u64) -> u64 {
         let at = AtomicOrdering::Relaxed;
-        let [now, before] = &self.steps;
-        let into = landings.saturating_sub(self.turned.load(at));
-        if into >= STEP_LANDINGS {
-            let last = now.swap(0, at);
-            before.store(if into < 2 * STEP_LANDINGS { last } else { 0 }, at);
-            self.turned.store(landings, at);
-        }
         let was_at = self.landings.swap(landings, at);
         let was = self.held.swap(held, at);
         let promised = promised.saturating_sub(self.promised.swap(promised, at));
         if self.reads.fetch_add(1, at) > 0 && landings <= was_at + 1 {
-            now.fetch_max(held.saturating_sub(was).saturating_sub(promised), at);
+            let grew = held.saturating_sub(was).saturating_sub(promised);
+            self.step.fetch_max(grew, at);
         }
-        let step = now.load(at).max(before.load(at));
-        self.step.store(step, at);
-        step
-    }
-
-    /// The step forgotten, to be read afresh.
-    pub(super) fn forget_step(&self) {
-        for n in [&self.step, &self.steps[0], &self.steps[1]] {
-            n.store(0, AtomicOrdering::Relaxed);
-        }
+        self.step.load(at)
     }
 
     /// A reading's pieces: the allowance its top gives them, the two

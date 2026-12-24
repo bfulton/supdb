@@ -3599,7 +3599,7 @@ impl Options {
     /// none of the three (`Standing`). What the block caches were granted
     /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's
     /// place where it is the larger, the step: the most the others and the
-    /// kernel have grown between two readings of this store lately, by more
+    /// kernel have grown between two readings of this store, by more
     /// than those grants (`Room::stepped`); under a memory stated,
     /// whose owners are counted and not read, the reserve alone.
     #[cold]
@@ -3678,10 +3678,10 @@ impl Options {
         let others = anon.saturating_sub(tables).saturating_add(unfilled);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they
-        // have between two lately, or the merge's cuts where a store with
-        // no such history would hold more.
+        // have between two so far, or the merge's cuts where a store with
+        // no such history yet would hold more.
         let step = kept.stepped(held, unfilled, landings);
-        // No step measured, or none lately: the others are supposed able to grow by
+        // No step measured yet: the others are supposed able to grow by
         // what they hold, an eighth of the limit at most, so a store whose
         // tables are a small part of its room asks nothing until they are
         // not, and one opened beside a large neighbour has a room.

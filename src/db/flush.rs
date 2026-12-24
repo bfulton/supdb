@@ -2414,7 +2414,7 @@ impl Db {
             // of memory they no longer hold, and is read afresh.
             let was = shared.mem_limit.load(AtomicOrdering::Relaxed);
             if limit.saturating_sub(was) > room.step.load(AtomicOrdering::Relaxed) {
-                room.forget_step();
+                room.step.store(0, AtomicOrdering::Relaxed);
             }
         }
         shared.mem_limit.store(limit, AtomicOrdering::Relaxed);
