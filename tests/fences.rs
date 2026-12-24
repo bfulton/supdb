@@ -227,6 +227,8 @@ fn a_promotion_never_closes_a_partition_at_its_own_lower_fence() {
             scan_block_cache: false,
             l0_trigger: 2,
             promote: true,
+            // The emptied partition kept, which a join gives to a neighbour.
+            join_partitions: false,
             ..common::options()
         },
     )
@@ -903,42 +905,9 @@ fn seg_bytes(db: &Db) -> u64 {
 #[test]
 fn a_range_of_deleted_keys_is_merged_without_a_flush() {
     let d = scratch("dead-ranges");
-    let mut db = Db::create(
-        &d,
-        Options {
-            seal_bytes: 1 << 20,
-            partition_bytes: Some(1 << 20),
-            l0_trigger: 4,
-            // A range a merge, so that the landings have to go on.
-            merge_bytes_cap: 1,
-            merge_parallel: 1,
-            merge_parallel_quiet: 0,
-            ..common::options()
-        },
-    )
-    .unwrap();
-    const N: u32 = 20_000;
+    let (mut db, _, full, n) = store_of_ranges(&d);
     let key = |i: u32| format!("key-{i:06}").into_bytes();
-    let mut x = 1u64;
-    let mut value = [0u8; 400];
-    for i in 0..N {
-        for b in value.as_chunks_mut::<8>().0 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = x.to_le_bytes();
-        }
-        db.append(&key(i), &value);
-        if i % 1000 == 999 {
-            db.commit().unwrap();
-        }
-    }
-    db.flush().unwrap();
-    db.settle().unwrap();
-    assert_eq!(db.levels().1, 0, "no piece to begin with");
     let parts = db.partition_ranges();
-    assert!(parts.len() >= 5, "partitions: {}", parts.len());
-    let full = seg_bytes(&db);
     let merges0 = db.seal_waits().merges;
     let seal = |db: &mut Db| {
         db.commit().unwrap();
@@ -948,7 +917,7 @@ fn a_range_of_deleted_keys_is_merged_without_a_flush() {
     };
     // The control: one delete a range.
     for p in &parts {
-        let k = (0..N).map(key).find(|k| *k >= p.lo).expect("a key");
+        let k = (0..n).map(key).find(|k| *k >= p.lo).expect("a key");
         db.delete(&k);
     }
     seal(&mut db);
@@ -958,7 +927,7 @@ fn a_range_of_deleted_keys_is_merged_without_a_flush() {
     assert_eq!(db.levels().1, parts.len(), "its pieces stand");
     assert!(seg_bytes(&db) * 10 > full * 9);
     // Nine tenths of the store, in one batch.
-    for i in 0..N / 10 * 9 {
+    for i in 0..n / 10 * 9 {
         db.delete(&key(i));
     }
     seal(&mut db);
@@ -971,10 +940,250 @@ fn a_range_of_deleted_keys_is_merged_without_a_flush() {
             )
         },
     );
-    let mut n = 0;
-    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
-    let lone = parts.iter().filter(|p| p.lo >= key(N / 10 * 9)).count() as u32;
-    assert_eq!(n, N / 10 - lone);
+    let mut left = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| left += 1)).unwrap();
+    let lone = parts.iter().filter(|p| p.lo >= key(n / 10 * 9)).count() as u32;
+    assert_eq!(left, n / 10 - lone);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The store of `a_range_of_deleted_keys_is_merged_without_a_flush`, each
+/// range a merge of its own, before a key of it is deleted: its options, its
+/// partitions' bytes and its count of keys.
+fn store_of_ranges(d: &std::path::Path) -> (Db, Options, u64, u32) {
+    const N: u32 = 20_000;
+    let o = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(1 << 20),
+        l0_trigger: 4,
+        merge_bytes_cap: 1,
+        merge_parallel: 1,
+        merge_parallel_quiet: 0,
+        ..common::options()
+    };
+    let mut db = Db::create(d, o.clone()).unwrap();
+    let mut x = 1u64;
+    let mut value = [0u8; 400];
+    for i in 0..N {
+        for b in value.as_chunks_mut::<8>().0 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x.to_le_bytes();
+        }
+        db.append(format!("key-{i:06}").as_bytes(), &value);
+        if i % 1000 == 999 {
+            db.commit().unwrap();
+        }
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels().1, 0, "no piece to begin with");
+    assert!(db.partition_ranges().len() >= 5);
+    let full = seg_bytes(&db);
+    (db, o, full, N)
+}
+
+/// The store's keys below `to` deleted in one batch and sealed.
+fn delete_below(db: &mut Db, to: u32) {
+    for i in 0..to {
+        db.delete(format!("key-{i:06}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+}
+
+/// A settle merges every range due by its deletes, and not the one in
+/// flight alone: the chain of the landings (`collect`) ended with it, and a
+/// store that stood still after it kept the dead values of every other range.
+#[test]
+fn a_settle_leaves_no_range_due_by_its_deletes() {
+    let d = scratch("dead-settled");
+    let (mut db, _, full, n) = store_of_ranges(&d);
+    let merges = db.seal_waits().merges;
+    db.hold_merge_start(true);
+    delete_below(&mut db, n / 10 * 9);
+    wait_for("a merge held at its start", || {
+        db.stats().merges_in_flight == 1
+    });
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    let (parts, pieces) = db.levels();
+    assert!(
+        pieces <= 1 && seg_bytes(&db) * 4 < full,
+        "{pieces} pieces over {parts} partitions, {} bytes of {full}, nine tenths deleted",
+        seg_bytes(&db)
+    );
+    // The ranges it emptied are one, beside the last two.
+    assert!(parts <= 3, "{:?}", db.partition_ranges());
+    // Nothing more to do: a second settle merges nothing.
+    let after = db.seal_waits().merges;
+    assert!(after >= merges + 4, "a merge a range: {}", after - merges);
+    db.settle().unwrap();
+    assert_eq!(db.seal_waits().merges, after);
+    let mut left = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| left += 1)).unwrap();
+    assert_eq!(left, n / 10);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Without the chain (`Options::merge_chains`) a settle joins what runs and
+/// merges nothing more.
+#[test]
+fn a_settle_without_the_chain_merges_nothing_more() {
+    let d = scratch("dead-unchained");
+    let (db, o, _, n) = store_of_ranges(&d);
+    db.close().unwrap();
+    let o = Options {
+        merge_chains: false,
+        merge_plan_idle: false,
+        ..o
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    db.hold_merge_start(true);
+    delete_below(&mut db, n / 10 * 9);
+    wait_for("a merge held at its start", || {
+        db.stats().merges_in_flight == 1
+    });
+    // Its plan takes every range due, so these are due after it: held at
+    // its start it has taken the pieces it takes.
+    for i in 0..n / 10 * 9 {
+        db.put(format!("key-{i:06}").as_bytes(), b"v");
+        db.delete(format!("key-{i:06}").as_bytes());
+    }
+    db.commit().unwrap();
+    let plans = db.seal_waits().plans;
+    db.seal().unwrap();
+    wait_past("the seal's plan", plans, || db.seal_waits().plans);
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    assert!(db.levels().1 >= 4, "{:?}", db.levels());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `n` keys of four hundred bytes that do not compress, `seals` times over,
+/// each a piece over every key.
+fn whole_pieces(db: &mut Db, n: u32, seals: u32) {
+    let mut x = 1u64;
+    let mut value = [0u8; 400];
+    for _ in 0..seals {
+        for i in 0..n {
+            for b in value.as_chunks_mut::<8>().0 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x.to_le_bytes();
+            }
+            db.put(format!("key-{i:06}").as_bytes(), &value);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+}
+
+/// A settle merges deletes that were sealed at fences the live ranges do not
+/// have: over a store with no partition, whose first partitioning landed
+/// behind them or never came.
+#[test]
+fn a_settle_merges_deletes_sealed_at_no_live_range() {
+    const N: u32 = 4_000;
+    for seals in [4, 1] {
+        let d = scratch(&format!("dead-wide-{seals}"));
+        let o = Options {
+            seal_bytes: 64 << 20,
+            partition_bytes: Some(1 << 20),
+            l0_trigger: 4,
+            partition_on_flush: false,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        db.hold_merge_landing(true);
+        whole_pieces(&mut db, N, seals);
+        let begun = usize::from(seals == 4);
+        wait_for_with(
+            || db.stats().merges_in_flight == begun && db.levels().1 == seals as usize,
+            || format!("{:?}, {:?}", db.stats().merges_in_flight, db.levels()),
+        );
+        let full = u64::from(N) * 400;
+        delete_below(&mut db, N);
+        wait_for_with(
+            || db.levels().1 == seals as usize + 1,
+            || format!("{:?}", db.levels()),
+        );
+        assert_eq!(db.levels().0, 0, "premise: no partition yet");
+        db.hold_merge_landing(false);
+        db.settle().unwrap();
+        assert_eq!(db.levels().1, 0, "{seals} seals: a piece left due");
+        let left = seg_bytes(&db);
+        assert!(left * 4 < full, "{seals} seals: {left} bytes of {full}");
+        assert_eq!(db.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store whose lives are shorter than a second begins no merge of the
+/// ranges it was opened with: the drop would throw it away, and the next
+/// life would make it again.
+#[test]
+fn a_store_opened_for_a_moment_begins_no_merge() {
+    let d = scratch("dead-moment");
+    let (db, o, _, n) = store_of_ranges(&d);
+    db.close().unwrap();
+    let none = Options {
+        compact: false,
+        ..o.clone()
+    };
+    let mut db = Db::open(&d, none).unwrap();
+    delete_below(&mut db, n / 10 * 9);
+    db.settle().unwrap();
+    let pieces = db.levels();
+    drop(db);
+    let began = std::time::Instant::now();
+    let mut short = 0;
+    while short < 5 {
+        assert!(began.elapsed().as_secs() < 60, "premise: a short life");
+        let life = std::time::Instant::now();
+        let db = Db::open(&d, o.clone()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (levels, begun) = (db.levels(), db.stats().merges_in_flight);
+        if life.elapsed().as_millis() < 1_000 {
+            assert_eq!((levels, begun), (pieces, 0), "life {short}");
+            short += 1;
+        }
+        drop(db);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store opened with ranges due by their deletes merges them with nobody
+/// reading or writing.
+#[test]
+fn a_store_opened_with_ranges_due_by_their_deletes_merges_them() {
+    let d = scratch("dead-opened");
+    let (db, o, full, n) = store_of_ranges(&d);
+    db.close().unwrap();
+    let none = Options {
+        compact: false,
+        ..o.clone()
+    };
+    let mut db = Db::open(&d, none).unwrap();
+    delete_below(&mut db, n / 10 * 9);
+    db.settle().unwrap();
+    assert!(db.levels().1 >= 4, "pieces to open with: {:?}", db.levels());
+    assert!(seg_bytes(&db) * 10 > full * 9, "nothing merged them");
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    wait_for_with(
+        || seg_bytes(&db) * 4 < full,
+        || format!("{} bytes of {full}, {:?}", seg_bytes(&db), db.levels()),
+    );
+    let mut left = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| left += 1)).unwrap();
+    assert_eq!(left, n / 10);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1118,14 +1327,221 @@ fn an_ordered_load_of_whole_tables_is_joined_by_no_merge() {
         db.flush().unwrap();
     }
     assert_eq!((db.seal_waits().merges, db.levels()), (0, (16, 0)));
+    assert_eq!(db.ranges_given(), 0);
     hold_to(&db, &keys);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store of files' partitions' files' bytes, in key order.
+fn partition_files(d: &std::path::Path) -> Vec<u64> {
+    let mut of: Vec<(String, u64)> = std::fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().into_string().unwrap();
+            let fence = n.strip_prefix("par-")?.strip_suffix(".sup")?;
+            let lo = fence.split('-').nth(2)?.to_string();
+            Some((lo, e.metadata().unwrap().len()))
+        })
+        .collect();
+    of.sort();
+    of.into_iter().map(|f| f.1).collect()
+}
+
+/// The partitions of the flushed store at `d` held to its live bytes, where
+/// `small` is the file under which neighbours are joined
+/// (`Maint::join_ranges`): none empty but the only one, and at most sixteen
+/// small ones between two that are not.
+fn hold_partitions(what: &str, db: &Db, d: &std::path::Path, small: u64) {
+    let parts = db.partition_ranges();
+    let bytes = partition_files(d);
+    assert_eq!(bytes.len(), parts.len(), "{what}: a file each");
+    let empty = parts.iter().filter(|p| p.keys == 0).count();
+    assert!(
+        empty == 0 || parts.len() == 1,
+        "{what}: {empty} of {} partitions hold no key",
+        parts.len()
+    );
+    let run = bytes
+        .split(|b| *b >= small)
+        .map(<[u64]>::len)
+        .max()
+        .unwrap_or(0);
+    assert!(run <= 16, "{what}: {run} small of {bytes:?}");
+}
+
+/// Whatever pattern the deletes take, a flushed store's partitions are held
+/// to its live bytes: a window over ascending keys, with every key behind
+/// it deleted, all but one in a thousand and all but one in six; every
+/// other stretch of the keys; and nine keys in ten drawn at random.
+#[test]
+fn a_flushed_stores_partitions_are_held_to_its_live_bytes() {
+    const SHARE: u64 = (64 << 10) / 8;
+    let key = |i: u32| format!("{i:016}").into_bytes();
+    let value = [b'v'; 100];
+    let mut held = 0;
+    for (what, turns, step, gone) in [
+        (
+            "a window",
+            12u32,
+            1500u32,
+            (|_, _| true) as fn(u32, u32) -> bool,
+        ),
+        ("a window, one in a thousand left", 12, 1500, |i, _| {
+            i % 1000 != 0
+        }),
+        ("a window, one in six left", 12, 1500, |i, _| i % 6 != 0),
+        ("every other stretch", 1, 18_000, |i, _| (i / 1500) % 2 == 1),
+        ("nine in ten", 1, 18_000, |_, r| r % 10 != 0),
+    ] {
+        let d = scratch("held-to-live");
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(64 << 10),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let live = 4500;
+        let mut keys = std::collections::BTreeSet::new();
+        let mut draw = 7u32;
+        let mut most = 0;
+        for i in 0..live.max(step) {
+            db.append(&key(i), &value);
+            keys.insert(i);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        for t in 0..turns {
+            for i in t * step..(t + 1) * step {
+                if turns > 1 {
+                    db.append(&key(live + i), &value);
+                    keys.insert(live + i);
+                }
+                draw = draw.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if gone(i, draw >> 16) {
+                    db.delete(&key(i));
+                    keys.remove(&i);
+                }
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            hold_partitions(what, &db, &d, SHARE);
+            most = most.max(db.partition_ranges().len());
+        }
+        held += most;
+        let keys: Vec<Vec<u8>> = keys.into_iter().map(key).collect();
+        hold_to(&db, &keys);
+        drop(db);
+        let db = Db::open(&d, common::options()).unwrap();
+        hold_to(&db, &keys);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(held > 20, "premise: the stores held partitions: {held}");
+}
+
+/// What stands over the partitions as an empty one's range is given away
+/// reads what it read: a snapshot of before the deletes, a cursor in the
+/// middle of the range, a handle, and a checkpoint made after it, opened
+/// by itself; and a key written into the range is read from it.
+#[test]
+fn a_range_given_to_a_neighbour_moves_nothing_a_reader_holds() {
+    for middle in [true, false] {
+        let d = scratch("fold-readers");
+        let copy = d.with_extension("copy");
+        let _ = std::fs::remove_dir_all(&copy);
+        let opts = || Options {
+            seal_bytes: 32 << 10,
+            partition_bytes: Some(32 << 10),
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts()).unwrap();
+        let keys: Vec<Vec<u8>> = (0..6000u32)
+            .map(|k| format!("key-{k:05}").into_bytes())
+            .collect();
+        for k in &keys {
+            db.append(k, b"0");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let fences = partition_fences(&d);
+        let n = fences.len();
+        assert!(n >= 6, "premise: {n} partitions");
+        // Two ranges in the middle, which go up, or the last two, which
+        // have none above and go down.
+        let (a, b) = if middle { (2, 4) } else { (n - 2, n) };
+        let lo = fences[a].0.clone();
+        let hi = fences.get(b).map(|f| f.0.clone());
+        let gone = |k: &Vec<u8>| *k >= lo && hi.as_ref().is_none_or(|h| k < h);
+        let r = db.reader().unwrap();
+        let before = db.reader().unwrap();
+        before.snapshot();
+        let mut from = lo.clone();
+        from.extend(b"!");
+        let walks = db.reader().unwrap();
+        let mut cursor = walks.cursor(&from, usize::MAX);
+        let first = cursor.next_value().unwrap().map(|(k, _)| k.to_vec());
+        assert_eq!(first.as_ref(), keys.iter().find(|k| **k >= from), "premise");
+        for k in keys.iter().filter(|k| gone(k)) {
+            db.delete(k);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let now = partition_fences(&d);
+        assert_eq!(now.len(), n - 2, "middle {middle}: {now:?}");
+        let wide = if middle {
+            (fences[2].0.clone(), fences[4].1.clone())
+        } else {
+            (fences[n - 3].0.clone(), None)
+        };
+        assert!(now.contains(&wide), "middle {middle}: {now:?}");
+        let mut seen = Vec::new();
+        before
+            .scan(b"", usize::MAX, kv(&mut |k, _| seen.push(k.to_vec())))
+            .unwrap();
+        assert!(seen == keys, "the snapshot: {} keys", seen.len());
+        let mut rest = 1;
+        while cursor.next_value().unwrap().is_some() {
+            rest += 1;
+        }
+        let over = keys.iter().filter(|k| **k >= from).count();
+        assert_eq!(rest, over, "the cursor");
+        drop(cursor);
+        drop(walks);
+        drop(before);
+        let left: Vec<Vec<u8>> = keys.iter().filter(|k| !gone(k)).cloned().collect();
+        hold_to(&db, &left);
+        let mut seen = Vec::new();
+        r.scan(b"", usize::MAX, kv(&mut |k, _| seen.push(k.to_vec())))
+            .unwrap();
+        assert!(seen == left, "the handle: {} keys", seen.len());
+        db.checkpoint(&copy).unwrap();
+        db.append(&from, b"0");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let mut with = left.clone();
+        with.push(from);
+        with.sort();
+        hold_to(&db, &with);
+        drop(r);
+        drop(db);
+        for (at, want) in [(&copy, &left), (&d, &with)] {
+            let db = Db::open(at, opts()).unwrap();
+            hold_to(&db, want);
+            drop(db);
+            let _ = std::fs::remove_dir_all(at);
+        }
+    }
+}
+
 /// Empty partitions are made one only where no piece lies over them, which
 /// a fence taken away would leave aligned to none: with a piece over the
-/// middle of five, the two on either side of it are joined and it is not.
+/// middle of five, the two below it are joined, the two above it go to the
+/// partition above them, and it stays.
 #[test]
 fn an_empty_partition_under_a_piece_is_not_joined() {
     let d = scratch("join-under-piece");
@@ -1165,8 +1581,9 @@ fn an_empty_partition_under_a_piece_is_not_joined() {
     db.seal().unwrap();
     wait_past("the seal's plan", plans, || db.seal_waits().plans);
     let now = partition_fences(&d);
-    assert_eq!(now.len(), fences.len() - 2);
+    assert_eq!(now.len(), fences.len() - 3);
     assert_eq!(now[1], fences[2], "the range under the piece");
+    assert_eq!(now[2], (fences[3].0.clone(), fences[5].1.clone()));
     assert_eq!(pieces_of(&d, &now, 1), 1, "the piece is aligned");
     let mut keys: Vec<_> = keys.into_iter().filter(|k| k >= end).collect();
     keys.push(k);
@@ -3348,13 +3765,11 @@ fn a_piece_below_its_fence_reads_and_merges(name: &str, emptied: usize, opts: fn
     // Checked as they are read, the segments are read once each has been
     // returned to the plain mapping, opened again by its name.
     if (s.opts)().key_check == supdb::KeyCheck::AtFirstRead {
+        // By the count too, which is added to after the state without checks
+        // is published: at none, the open left no check to the reads.
         common::wait_for("every segment returned to the plain mapping", || {
-            db.segments_checked_as_read() == 0
+            db.segments_checked_as_read() == 0 && db.key_check_counts()[0] > 0
         });
-        assert!(
-            db.key_check_counts()[0] > 0,
-            "premise: the open left the segments' checks to their reads"
-        );
     }
     hold_below("opened", &db, &s);
     assert!(
@@ -3791,6 +4206,48 @@ fn a_join_is_of_what_one_key_section_holds() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Where a test cuts a merge's outputs lower than the key section's limit
+/// (`Db::set_merge_cut_bytes`), partitions are joined as far as one such
+/// output holds, and none where it holds no two of them.
+#[test]
+fn a_join_is_of_what_an_output_a_test_cuts_holds() {
+    for (cut, least, most) in [(2 << 10, 40, 41), (40 << 10, 4, 20)] {
+        let d = scratch("join-cut");
+        let mut opts = Options {
+            partition_bytes: Some(4 << 20),
+            join_partitions: false,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for r in 0..40u32 {
+            for i in 0..20 {
+                db.append(format!("key-{r:06}-{i:02}").as_bytes(), &[b'v'; 200]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (40, 0), "premise");
+        drop(db);
+        opts.join_partitions = true;
+        let mut db = Db::open(&d, opts).unwrap();
+        db.set_merge_cut_bytes(Some(cut));
+        db.append(b"key-999999", b"");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (parts, l0) = db.levels();
+        assert!(
+            (least..=most).contains(&parts) && l0 == 0,
+            "{cut}: {parts}, {l0}"
+        );
+        let mut n = 0;
+        db.scan(b"", 1 << 20, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, 801);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Small flushes of short keys with no value, whose files are many times
 /// their keys, are joined up to what one output holds, whether as they come
 /// or all together in a store that did not join them.
@@ -3828,42 +4285,95 @@ fn small_flushes_of_short_keys_are_joined_as_far_as_their_files_say() {
     }
 }
 
+/// More than sixteen small partitions are joined though no stretch of them
+/// holds four times its largest, once, and in a store of short keys with
+/// empty values too, whose files are many times their keys: what the joins
+/// leave is joined by nothing more.
+#[test]
+fn a_long_run_of_small_partitions_is_joined_once() {
+    let d = scratch("join-long");
+    let opts = |join| Options {
+        partition_bytes: Some(1 << 20),
+        join_partitions: join,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts(false)).unwrap();
+    let mut n = 0u32;
+    // The keys of each: a stretch before a larger one adds up to less than
+    // it does.
+    let side = [100, 500, 100, 1500, 100, 500, 100];
+    let of: Vec<u32> = [&side[..], &[3000], &side, &side[..2]].concat();
+    for &keys in &of {
+        for _ in 0..keys {
+            db.append(&n.to_be_bytes(), b"");
+            n += 1;
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    assert_eq!(db.levels(), (17, 0), "premise");
+    drop(db);
+    let sizes = partition_files(&d);
+    for i in 0..sizes.len() {
+        for j in i + 1..sizes.len() {
+            let w = &sizes[i..=j];
+            assert!(
+                w.iter().sum::<u64>() < 4 * w.iter().max().unwrap(),
+                "premise: {w:?} of {sizes:?}"
+            );
+        }
+    }
+    let mut db = Db::open(&d, opts(true)).unwrap();
+    db.flush().unwrap();
+    let left = db.levels().0;
+    assert!(left <= 2, "{left} partitions of {sizes:?}");
+    let merges = db.seal_waits().merges;
+    assert!((1..=2).contains(&merges), "{merges} merges");
+    for _ in 0..10 {
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(db.seal_waits().merges, merges, "joined again");
+    assert_eq!(
+        db.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap(),
+        n as usize
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// An ascending load over a small store is promoted alone, whichever way
 /// its tables reach their files: the seals of a young store are of a tenth
 /// of it, and no join takes what they land beside, nor the last partition,
-/// whose lower fence the pieces of the load are cut at.
+/// whose lower fence the pieces of the load are cut at. How many partitions
+/// it leaves is the landings' timing (`Reader::seal_threshold`) and is not
+/// held.
 #[test]
 fn an_ordered_load_over_a_small_store_is_joined_by_no_merge() {
     for direct in [true, false] {
-        let mut wrote = Vec::new();
-        for join in [false, true] {
-            let d = scratch(&format!("join-young-{direct}-{join}"));
-            let opts = Options {
-                direct_ingest: direct,
-                join_partitions: join,
-                memory_budget: Some(4 << 30),
-                ..Options::default()
-            };
-            let mut db = Db::create(&d, opts).unwrap();
-            for i in 0..2_000_000u32 {
-                db.append(format!("key-{i:012}").as_bytes(), &[b'v'; 100]);
-                if i % 1_000 == 999 {
-                    db.commit().unwrap();
-                }
-                if i == 39_999 {
-                    db.flush().unwrap();
-                }
+        let d = scratch(&format!("join-young-{direct}"));
+        let opts = Options {
+            direct_ingest: direct,
+            memory_budget: Some(4 << 30),
+            ..Options::default()
+        };
+        assert!(opts.join_partitions, "premise: the store joins");
+        let mut db = Db::create(&d, opts).unwrap();
+        for i in 0..2_000_000u32 {
+            db.append(format!("key-{i:012}").as_bytes(), &[b'v'; 100]);
+            if i % 1_000 == 999 {
+                db.commit().unwrap();
             }
-            db.flush().unwrap();
-            db.settle().unwrap();
-            wrote.push((db.seal_waits().merges, db.levels()));
-            drop(db);
-            let _ = std::fs::remove_dir_all(&d);
+            if i == 39_999 {
+                db.flush().unwrap();
+            }
         }
-        assert_eq!(wrote[0].0, 0, "premise, direct {direct}: {wrote:?}");
-        // Not the partitions, a count of the seals: how many there are
-        // follows when each landed.
-        let (merges, (_, pieces)) = wrote[1];
-        assert_eq!((merges, pieces), (0, 0), "direct {direct}: {wrote:?}");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (parts, pieces) = db.levels();
+        assert!(parts > 10, "premise, direct {direct}: {parts} partitions");
+        assert_eq!((db.seal_waits().merges, pieces), (0, 0), "direct {direct}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

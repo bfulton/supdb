@@ -175,13 +175,10 @@ fn the_first_wide_pieces_ranges_are_due_and_every_ones_to_a_drain() {
     // A store whose partitions are the finer ones: a piece over several has
     // the landings plan, however few there are, and no piece does not.
     fine.with_maint(|m| {
-        assert!(
-            !m.range_behind(usize::MAX),
-            "premise: every piece is cut at them"
-        );
+        assert!(!m.odd_behind(), "premise: every piece is cut at them");
         let stood = m.segs().to_vec();
         m.publish_segs(parts.iter().chain(&pieces[..1]).cloned().collect());
-        let behind = m.range_behind(usize::MAX);
+        let behind = m.odd_behind();
         m.publish_segs(stood);
         assert!(behind, "a piece cut at other fences");
         Ok(())

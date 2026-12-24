@@ -12,12 +12,12 @@ fn a_segment_not_in_the_directory_is_damage_with_the_missing_file_under_it() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let name = "seg-00000000-0000000000000001.sup";
-    let e = Seg::open_full(&dir, name, false, false, true, true, None)
+    let e = Seg::open_full(&dir, name, false, false, true, KeyRow::Verify, None)
         .err()
         .expect("no file to map");
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
     assert_eq!(crate::Error::from(e).kind(), crate::ErrorKind::Damaged);
-    let e = Seg::open_full(&dir, name, false, false, true, true, None)
+    let e = Seg::open_full(&dir, name, false, false, true, KeyRow::Verify, None)
         .err()
         .expect("no file to map");
     let words = e.to_string();

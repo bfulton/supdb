@@ -232,11 +232,12 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **landing.** Installing the output of a seal or a merge in the state. A
   seal lands twice: *readable*, when its segments are published, and
   *durable*, when their syncs have returned and a manifest names them. Seals
-  land in the order they were handed (`Maint::land_front_readable`,
+  land in the order they were handed (`Maint::step_front`,
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of
   segments: landings, merges, promotions, manifests (`Maint`).
-- **settle.** (1) Wait for the seals and merges in flight (`Db::settle`).
+- **settle.** (1) Wait for the seals and merges in flight, and merge what
+  was put off and what is due by its deletes (`Db::settle`).
   (2) File recent writes into the block cache (`Reader::settle_pending`,
   `tests/settle.rs`).
 - **retire.** Take out of use what something newer has replaced
@@ -252,8 +253,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   run's name fails, the name is given a second entry, the *guard*
   `<name>.guard`, and the directory is synced again; an open gives a guarded
   file its name back. Where that fails too the failure is kept, and the
-  empty file `dir-lost` tells the next open (`Db::guard_names`,
-  `DIR_LOST_MARK`).
+  empty file `dir-lost` tells the next open, which makes the names anew
+  (`Db::guard_names`, `vault::DIR_LOST_MARK`). Any other failed sync of the
+  directory leaves `dir-lost` at once (`vault::sync_dir`).
 
 ## The manifest and the open
 

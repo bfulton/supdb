@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use supdb::bytes::{Bytes, MmapBytes, SliceBytes};
 use supdb::flatindex;
-use supdb::{Blob, SegmentOptions, SegmentWriter, SparseBlob};
+use supdb::{Blob, ErrorKind, SegmentOptions, SegmentWriter, SparseBlob};
 
 mod common;
 use common::{kv, vf};
@@ -488,6 +488,437 @@ fn forge_ext_word(b: &mut [u8], i: usize, v: u64) {
     b[at + n - 8..at + n].copy_from_slice(&h.to_le_bytes());
 }
 
+/// A redo log's place and a block table's length that a forger wrote under
+/// checksums that hold: one past the object is refused as damage by every
+/// open and every plan of one, before a byte of either is asked for.
+#[test]
+fn a_forged_log_or_table_past_the_object_is_refused_by_plan_and_open() {
+    let (good, _) = shapes().remove(1);
+    let kinds = |b: &[u8]| {
+        let (head, n) = (&b[..4096], b.len() as u64);
+        [
+            Blob::open(SliceBytes(b)).err().map(|e| e.kind()),
+            supdb::blob::open_ranges(head, n).err().map(|e| e.kind()),
+            SparseBlob::open(SliceBytes(b)).err().map(|e| e.kind()),
+            supdb::blob::open_sparse_ranges_opts(head, n, false)
+                .err()
+                .map(|e| e.kind()),
+        ]
+    };
+    let n = good.len() as u64;
+    let damaged = Some(ErrorKind::Damaged);
+    for (off, kind) in [
+        (n - 3, damaged),
+        (n, damaged),
+        ((1 << 32) + 8, damaged),
+        (u64::MAX - 1, damaged),
+        (n - 4, None),
+    ] {
+        let mut b = good.clone();
+        b[n as usize - 4..].fill(0);
+        for slot in [0usize, 512] {
+            b[slot + 104..slot + 112].copy_from_slice(&off.to_le_bytes());
+            b[slot + 112..slot + 120].copy_from_slice(&4u64.to_le_bytes());
+        }
+        forge_super(&mut b);
+        // The object's last word may be a sum the open checks; the plan reads
+        // none.
+        match kind {
+            Some(_) => assert_eq!(kinds(&b), [kind; 4], "a log at {off}"),
+            None => assert_eq!(kinds(&b)[1], None, "a log in the last word"),
+        }
+    }
+
+    // The extension names the table where the superblock does, as if that
+    // were the copy a head reserve holds.
+    let slot = if good[24..32] == [0u8; 8] { 512 } else { 0 };
+    let word = |i: usize| {
+        let at = slot + i * 8;
+        u64::from_le_bytes(good[at..at + 8].try_into().unwrap())
+    };
+    let (off, len) = (word(6), word(7));
+    let mut good = good.clone();
+    forge_ext_word(&mut good, 10, off);
+    forge_ext_word(&mut good, 11, len);
+    assert_eq!(kinds(&good), [None; 4], "the premise, a table by the copy");
+    for (i, v) in [
+        (11, len + (1 << 32)),
+        (11, u64::MAX),
+        (10, off + (1 << 32)),
+        (10, n - len + 1),
+    ] {
+        let mut b = good.clone();
+        forge_ext_word(&mut b, i, v);
+        assert_eq!(kinds(&b)[2..], [damaged; 2], "word {i} as {v}");
+    }
+}
+
+/// Block `i`'s row, its offset in the file (`docs/layout.md`, 6.12).
+fn block_row(b: &[u8], i: usize) -> usize {
+    u64::from_le_bytes(b[48..56].try_into().unwrap()) as usize + 16 + i * 32
+}
+
+fn blocks_of(b: &[u8]) -> usize {
+    let at = block_row(b, 0) - 8;
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize
+}
+
+/// Block `i` said to lie at `off`, its checksums those of the bytes there.
+fn forge_block_at(b: &mut [u8], i: usize, off: usize) {
+    let (at, n) = (block_row(b, i), blocks_of(b));
+    let stored = u32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
+    b[at..at + 8].copy_from_slice(&(off as u64).to_le_bytes());
+    let crc = |b: &[u8]| common::crc32c_from(0, b).to_le_bytes();
+    let sum = crc(&b[off..off + stored]);
+    b[at + 20..at + 24].copy_from_slice(&sum);
+    let row = block_row(b, 0) + n * 32 + i * 64;
+    if b[at + 24] & 4 != 0 {
+        for (j, from) in (0..stored).step_by(4096).enumerate() {
+            let sum = crc(&b[off + from..off + stored.min(from + 4096)]);
+            b[row + j * 4..row + j * 4 + 4].copy_from_slice(&sum);
+        }
+    } else if b[at + 24] & 8 != 0 {
+        let sum = crc(&b[at..at + 32]);
+        b[row..row + 4].copy_from_slice(&sum);
+    }
+}
+
+/// A block and the key section that take the same bytes, each under checksums
+/// that hold, are two readings of one file: refused, by the open that
+/// verifies or by the plan. A row damaged to the same place, whose checksums
+/// do not hold there, costs its own block and not the file. The four orders a
+/// writer leaves open: the section alone, blocks behind it, ahead of it, and
+/// on both sides.
+#[test]
+fn a_block_over_the_key_section_is_refused_and_every_order_of_them_opens() {
+    let dir = common::scratch("hostile-orders");
+    let mut all = shapes();
+    let common_shapes = all.len();
+    // The section alone, and one whose blocks outgrew its records before its
+    // records outgrew them.
+    for long in [0usize, 100] {
+        let path = dir.join(format!("segment-{long}.supdb"));
+        let opts = SegmentOptions {
+            block_size: 512,
+            ..SegmentOptions::default()
+        };
+        let mut w = SegmentWriter::create(&path, &opts).unwrap();
+        w.set_inline_max(64);
+        w.hold_the_smaller();
+        let mut m = Model::new();
+        for i in 0..200 + 100 * long {
+            let k = format!("key-{i:06}").into_bytes();
+            let v = vec![b'v'; if i % 10_000 < long { 3000 } else { 60 }];
+            w.begin(&k).unwrap();
+            w.value(&v);
+            w.end().unwrap();
+            m.insert(k, vec![v]);
+        }
+        w.finish(1).unwrap();
+        all.push((std::fs::read(&path).unwrap(), m));
+    }
+    let mut orders = std::collections::BTreeSet::new();
+    for (i, (good, m)) in all.iter().enumerate() {
+        // The browser reader's cases of these two name their models.
+        if i >= common_shapes {
+            dump_model(i, m);
+        }
+        let (ko, _) = key_section(good);
+        let len = u64::from_le_bytes(good[32..40].try_into().unwrap()) as usize;
+        let n = blocks_of(good);
+        let place = |b: usize| {
+            let at = block_row(good, b);
+            u64::from_le_bytes(good[at..at + 8].try_into().unwrap()) as usize
+        };
+        orders.insert(((0..n).any(|b| place(b) < ko), (0..n).any(|b| place(b) > ko)));
+        for (reader, v, _) in every_reader(good, m) {
+            assert_eq!(v, Verdict::Answered, "shape {i}: {reader}");
+        }
+        for b in [0, n / 2, n.saturating_sub(1)]
+            .into_iter()
+            .take(3 * n.min(1))
+        {
+            let stored = {
+                let at = block_row(good, b);
+                u32::from_le_bytes(good[at + 8..at + 12].try_into().unwrap()) as usize
+            };
+            // Inside the section, and over its first byte and its last.
+            for off in [
+                ko + 256,
+                ko - stored.min(ko) + 1,
+                ko + len - stored.min(len),
+            ] {
+                // Not where it takes the table too, which holds the
+                // checksums of what it takes.
+                let table = block_row(good, 0) - 16;
+                if off + stored > good.len() || off < table + 16 + n * 96 && off + stored > table {
+                    continue;
+                }
+                let mut forged = good.clone();
+                forge_block_at(&mut forged, b, off);
+                hold(
+                    &format!("overlap shape{i} block {b} at {off}"),
+                    i,
+                    &forged,
+                    m,
+                    true,
+                );
+            }
+            if i == 4 {
+                // With no checksum to ask, the row is all there is.
+                continue;
+            }
+            let mut damaged = good.clone();
+            let at = block_row(good, b);
+            damaged[at..at + 8].copy_from_slice(&(ko as u64 + 256).to_le_bytes());
+            let whole = Blob::open(SliceBytes(&damaged)).expect("one block's damage");
+            assert!(SparseBlob::open(SliceBytes(&damaged)).is_ok());
+            let refused = m.keys().filter(|k| whole.ranges_for(k).is_err()).count();
+            assert!(
+                (1..m.len()).contains(&refused),
+                "shape {i} block {b}: {refused} plans refused"
+            );
+            hold(&format!("moved shape{i} block {b}"), i, &damaged, m, false);
+        }
+        // The section said to run on over the blocks behind it.
+        if i != 4 && (0..n).any(|b| place(b) >= ko + len) {
+            let mut forged = good.clone();
+            let first = (0..n).map(place).filter(|&p| p >= ko + len).min().unwrap();
+            for word in [4, 5] {
+                set_super(&mut forged, word, (first + 1 - ko) as u64);
+            }
+            forge_super(&mut forged);
+            for (reader, v, _) in every_reader(&forged, m) {
+                assert_eq!(v, Verdict::Refused, "shape {i}, a longer section: {reader}");
+            }
+        }
+    }
+    assert_eq!(orders.len(), 4, "the premise, every order: {orders:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A superblock extension whose copy of the key section's header is another
+/// one, under a checksum that holds: a reader that opens by the copy answered
+/// an empty dictionary, or a part of one, where the reader that opens by the
+/// section handed out every key. Every reader refuses it: the whole one at
+/// its open, however it checks the keys, and the sparse one by its own walk of
+/// the dictionary.
+#[test]
+fn an_extension_that_is_no_copy_of_the_header_is_refused() {
+    for (i, (good, m)) in shapes().iter().enumerate() {
+        let word =
+            |b: &[u8], w: usize| u64::from_le_bytes(b[1024 + w * 8..][..8].try_into().unwrap());
+        let nkeys = word(good, 20 + 7);
+        assert_eq!(nkeys as usize, m.len(), "the premise, the copy's key count");
+        for n in [0, 1, nkeys - 1] {
+            for places_too in [false, true] {
+                let mut b = good.clone();
+                forge_ext_header(&mut b, |h| h[56..64].copy_from_slice(&n.to_le_bytes()));
+                if places_too {
+                    forge_ext_word(&mut b, 5, n * 4);
+                }
+                hold_refused(&b, m, &format!("shape {i}: {n} keys, {places_too}"));
+            }
+        }
+        for w in 2..10 {
+            let mut b = good.clone();
+            let v = word(&b, w);
+            forge_ext_word(&mut b, w, v + 8);
+            hold_refused(&b, m, &format!("shape {i}: word {w}"));
+        }
+    }
+}
+
+/// The copies a head reserve holds of the fence, the row and the directory,
+/// each a byte off and under a checksum made again: a reader over the file
+/// answers by the section and one by its ranges by the copies, so an open that
+/// has both refuses the file.
+#[test]
+fn a_head_reserves_copy_that_is_not_the_sections_is_refused() {
+    let path = common::scratch("hostile-reserve").join("segment.supdb");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    w.set_head_reserve(64 << 10);
+    let mut m = Model::new();
+    for i in 0..400 {
+        let k = format!("key-{i:04}").into_bytes();
+        w.begin(&k).unwrap();
+        w.value(b"value");
+        w.end().unwrap();
+        m.insert(k, vec![b"value".to_vec()]);
+    }
+    w.finish(1).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    for (reader, v, _) in every_reader(&good, &m) {
+        assert_eq!(v, Verdict::Answered, "{reader}");
+    }
+    let word =
+        |w: usize| u64::from_le_bytes(good[1024 + w * 8..][..8].try_into().unwrap()) as usize;
+    // Each copy's place, its length and the word of its checksum: the row's
+    // is its own.
+    for (name, at, len, sum) in [
+        ("fence", word(12), word(13), Some(14)),
+        ("row", word(15), word(9), None),
+        ("directory", word(16), word(5), Some(17)),
+    ] {
+        assert!(at >= 4096 && len > 0, "the premise, a copy of the {name}");
+        for i in [0, len - 1] {
+            let mut b = good.clone();
+            b[at + i] ^= 1;
+            if let Some(w) = sum {
+                let crc = common::crc32c_from(0, &b[at..at + len]);
+                forge_ext_word(&mut b, w, crc.into());
+            }
+            let e = Blob::open(SliceBytes(&b)).err().expect(name);
+            assert_eq!(e.kind(), ErrorKind::Damaged, "{name}: {e}");
+            assert!(e.to_string().contains("copies"), "{name}: {e}");
+        }
+    }
+}
+
+/// Every reader refuses `b` at its open or errs over its whole dictionary, and
+/// the opens of every kind of a whole reader refuse it.
+fn hold_refused(b: &[u8], m: &Model, what: &str) {
+    for (reader, v, _) in every_reader(b, m) {
+        if reader.starts_with("Blob") {
+            assert_eq!(v, Verdict::Refused, "{what}: {reader}");
+        }
+    }
+    let path = common::scratch_name("hostile-lazy");
+    std::fs::write(&path, b).unwrap();
+    let src = unsafe { MmapBytes::open(&path) }.unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lazy = Blob::open_checked_as_read(src, supdb::BlobOptions::default());
+    assert!(lazy.is_err(), "{what}: checked as it is read");
+    for resident_directory in [false, true] {
+        let o = supdb::BlobOptions {
+            resident_directory,
+            ..Default::default()
+        };
+        if let Ok(s) = SparseBlob::open_with(SliceBytes(b), o) {
+            let r = s.dictionary_counts(b"", None, |_, _| true);
+            assert_eq!(r.unwrap_err().kind(), ErrorKind::Damaged, "{what}");
+        }
+    }
+}
+
+/// A slot that holds under supdb's magic of another version is a file of
+/// another release, said as one: it is not damaged. Under its old checksum
+/// it is damage, and so is a magic that is not supdb's.
+#[test]
+fn a_segment_of_another_version_is_unsupported_and_not_damaged() {
+    let (good, _) = shapes().remove(1);
+    let kinds = |b: &[u8]| {
+        let head = &b[..4096];
+        [
+            Blob::open(SliceBytes(b)).err().map(|e| e.kind()),
+            SparseBlob::open(SliceBytes(b)).err().map(|e| e.kind()),
+            supdb::blob::open_sparse_ranges_opts(head, b.len() as u64, false)
+                .err()
+                .map(|e| e.kind()),
+        ]
+    };
+    for (magic, forged, kind) in [
+        (0x5355_5044_4200_0009u64, true, ErrorKind::Unsupported),
+        (0x5355_5044_4200_0006, true, ErrorKind::Unsupported),
+        (0x5355_5044_4200_0009, false, ErrorKind::Damaged),
+        (0x5355_5044_4300_0009, true, ErrorKind::Damaged),
+    ] {
+        let mut b = good.clone();
+        for slot in [0usize, 512] {
+            b[slot + 128..slot + 136].copy_from_slice(&magic.to_le_bytes());
+        }
+        if forged {
+            forge_super(&mut b);
+        }
+        assert_eq!(kinds(&b), [Some(kind); 3], "{magic:x}, forged {forged}");
+    }
+    // The second slot alone.
+    let mut b = good.clone();
+    b.copy_within(0..512, 512);
+    b[..512].fill(0);
+    b[512 + 128..512 + 136].copy_from_slice(&0x5355_5044_4200_0009u64.to_le_bytes());
+    let h = fnv(&b[512..512 + 136]);
+    b[512 + 136..512 + 144].copy_from_slice(&h.to_le_bytes());
+    assert_eq!(kinds(&b), [Some(ErrorKind::Unsupported); 3]);
+}
+
+/// A fence key made a lesser rank's, under checksums that hold: a range
+/// whose window that moves past its first keys is refused by the reader that
+/// goes by the window, and every other range answers what the whole reader
+/// does.
+#[test]
+fn a_range_short_of_a_key_by_a_forged_fence_is_refused() {
+    let dir = common::scratch("hostile-fence");
+    let path = dir.join("segment.supdb");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    let key = |i: usize| format!("key-{i:04}").into_bytes();
+    for i in 0..120 {
+        w.begin(&key(i)).unwrap();
+        w.value(b"v");
+        w.end().unwrap();
+    }
+    w.finish(1).unwrap();
+    let b = std::fs::read(&path).unwrap();
+    let (ko, _) = key_section(&b);
+    let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+    let (offs, n, stride) = (word(&b, ko + 120), word(&b, ko + 128), word(&b, ko + 136));
+    assert_eq!((n, stride), (8, 16), "the premise, a key in sixteen");
+    let third = u32::from_le_bytes(b[ko + offs + 12..ko + offs + 16].try_into().unwrap()) as usize;
+    let at = ko + offs + 4 * (n + 1) + third;
+    assert_eq!(
+        b[at..at + 8],
+        key(48),
+        "the premise, the fence's fourth key"
+    );
+    let sound = b;
+    // Named below its rank's key, 48, the fence moves a window past the
+    // first keys of a range; named above it, short of the last.
+    for (named, refusals) in [(33, 45), (63, 30)] {
+        let mut b = sound.clone();
+        b[at..at + 8].copy_from_slice(&key(named));
+        forge_row(&mut b);
+        let whole = Blob::open(SliceBytes(&b)).unwrap();
+        let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
+        let mut refused = 0;
+        for lo in 0..120 {
+            for hi in [Some(lo + 1), Some(lo + 20), None] {
+                let hi = hi.filter(|&h| h < 120);
+                let mut want = Vec::new();
+                whole
+                    .scan_counts(&key(lo), usize::MAX, |k, n| {
+                        if hi.is_some_and(|h| k >= &key(h)[..]) {
+                            return false;
+                        }
+                        want.push((k.to_vec(), n));
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(want.len(), hi.unwrap_or(120) - lo, "the whole reader");
+                let mut got = Vec::new();
+                let end = hi.map(key);
+                match sparse.dictionary_counts(&key(lo), end.as_deref(), |k, n| {
+                    got.push((k.to_vec(), n));
+                    true
+                }) {
+                    Ok(_) => assert_eq!(got, want, "{lo}..{hi:?}"),
+                    Err(e) => {
+                        assert_eq!(e.kind(), ErrorKind::Damaged, "{e}");
+                        assert!(got.is_empty(), "{lo}..{hi:?} refused past a key");
+                        assert!(
+                            (named + 1..=48).contains(&lo)
+                                || hi.is_some_and(|h| (49..=named).contains(&h)),
+                            "{lo}..{hi:?} refused"
+                        );
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(refused, refusals, "fence at {named}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The sparse open's two plans over `b`, as a host that fetches by range
 /// asks for them: each refuses or names ranges inside the object.
 fn plans_hold(name: &str, b: &[u8]) {
@@ -563,6 +994,48 @@ fn an_offset_at_the_top_of_the_range_panics_no_sparse_open() {
                 plans_hold(&name, &b);
                 hold(&name, i, &b, m, false);
             }
+        }
+    }
+}
+
+/// A key section whose header lays its hash, its directory or its records over
+/// one another, or says of the records that they have room past the section,
+/// under checksums that hold: every reader refuses it at its open.
+#[test]
+fn regions_over_each_other_are_refused_by_every_reader() {
+    for (i, (good, m)) in shapes().iter().enumerate() {
+        let ko = key_section(good).0;
+        let word =
+            |w: usize| u64::from_le_bytes(good[ko + w * 8..][..8].try_into().unwrap()) as usize;
+        // Words 8, 9: the hash's slots and place. 10: the directory's place.
+        // 11, 13: the records' place and room.
+        let (hash, dir, recs) = (word(9), word(10), word(11));
+        let len = u64::from_le_bytes(good[32..40].try_into().unwrap()) as usize;
+        let sets = [
+            ("the hash over the directory", 9, dir),
+            ("the directory over the hash", 10, hash),
+            ("the directory over the records", 10, recs),
+            ("the hash over the records", 9, recs),
+            ("room past the section", 13, len - recs + 1),
+            ("room into the rest", 13, hash.max(dir).max(recs) + 4 - recs),
+        ];
+        for (what, w, v) in sets {
+            // With the records behind both, the rest is the row alone.
+            if what == "room into the rest" && hash.max(dir) < recs {
+                continue;
+            }
+            let mut b = good.clone();
+            let v = (v as u64).to_le_bytes();
+            b[ko + w * 8..ko + w * 8 + 8].copy_from_slice(&v);
+            forge_row(&mut b);
+            forge_ext_header(&mut b, |h| h[w * 8..w * 8 + 8].copy_from_slice(&v));
+            // The extension's own words of the two places.
+            for (x, of) in [(4, 10), (6, 9)] {
+                if of == w {
+                    forge_ext_word(&mut b, x, u64::from_le_bytes(v));
+                }
+            }
+            hold(&format!("{what} shape{i}"), i, &b, m, true);
         }
     }
 }
@@ -1079,4 +1552,229 @@ fn a_run_past_an_extent_is_cut_into_several_and_read_as_one_key() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The fields of `file` that section 10 of docs/layout.md says no reader
+/// reads, as it names them.
+fn ignored(file: &str) -> Vec<String> {
+    let doc = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/layout.md");
+    let doc = std::fs::read_to_string(doc).unwrap();
+    let rows: Vec<String> = doc[doc.find("## 10. Spare fields").unwrap()..]
+        .lines()
+        .take_while(|l| !l.starts_with("## 11"))
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split('|').map(str::trim).collect();
+            (c.len() == 6 && c[1] == file && c[4].starts_with("ignored")).then(|| c[2].to_string())
+        })
+        .collect();
+    assert!(!rows.is_empty(), "the premise, section 10's rows of {file}");
+    rows
+}
+
+/// The bytes of a segment that section 10 says a reader ignores as `field`.
+fn field_bytes(b: &[u8], field: &str) -> Vec<usize> {
+    let word = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+    let half = |at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap()) as usize;
+    let four = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let slots = |f: &[usize]| -> Vec<usize> {
+        let at = |s: usize| {
+            f.iter()
+                .flat_map(move |f| (0..8).map(move |i| s + f * 8 + i))
+        };
+        [0, 512].into_iter().flat_map(at).collect()
+    };
+    let ext = |w: usize, from: usize| 1024 + w * 8 + from..1024 + w * 8 + 8;
+    let (ko, co) = key_section(b);
+    let (bo, blocks) = (word(6 * 8), word(word(6 * 8) + 8));
+    let entry = |i: usize| bo + 16 + 32 * i;
+    let row = |i: usize| bo + 16 + 32 * blocks + 64 * i;
+    let entries = |of: std::ops::Range<usize>| -> Vec<usize> {
+        let at = |i: usize| of.clone().map(move |x| entry(i) + x);
+        (0..blocks).flat_map(at).collect()
+    };
+    let hdr = flatindex::Header::parse(&b[ko..]).unwrap();
+    let recs: Vec<usize> = (0..hdr.nkeys)
+        .map(|r| ko + hdr.recs_off + four(ko + hdr.dir_off + 4 * r))
+        .collect();
+    // What of `from..to` no span covers.
+    let gaps = |from: usize, to: usize, mut spans: Vec<(usize, usize)>| -> Vec<usize> {
+        spans.sort_unstable();
+        spans.push((to, to));
+        let (mut at, mut out) = (from, Vec::new());
+        for (a, z) in spans {
+            out.extend(at..a.max(at));
+            at = at.max(z);
+        }
+        out
+    };
+    let blob_end = || {
+        let last = ko + hdr.fence_offs_off + 4 * hdr.fence_n;
+        hdr.fence_offs_off + 4 * (hdr.fence_n + 1) + four(last)
+    };
+    match field {
+        "Superblock field 1 `history_from`" => slots(&[1]),
+        "Superblock fields 10, 11" => slots(&[10, 11]),
+        "Superblock field 15 `index_gen`" => slots(&[15]),
+        "Page bytes 144..512, 656..1024, 1384..2048, 2080..2560, 2584..3072, 3104..4096" => {
+            let of = field.trim_start_matches("Page bytes ").split(", ");
+            of.flat_map(|r| {
+                let (a, z) = r.split_once("..").unwrap();
+                a.parse().unwrap()..z.parse().unwrap()
+            })
+            .collect()
+        }
+        "Extension words 14, 17, high 32 bits" => ext(14, 4).chain(ext(17, 4)).collect(),
+        "Extension word 19" => ext(19, 0).collect(),
+        "Note at 3072 when the note at 2048 is a merge note" => (3072..3104).collect(),
+        "Merge note bytes 24..32" => (2072..2080).collect(),
+        "Header `prev_*` (16..56)" => (ko + 16..ko + 56).collect(),
+        "Header `bump` (112)" => (ko + 112..ko + 120).collect(),
+        "Key pad, tail pad, run pad in records" => {
+            let mut out = Vec::new();
+            for &r in &recs {
+                let (klen, n) = (half(r), half(r + 2));
+                let e = r + (4 + klen).next_multiple_of(4);
+                out.extend(r + 4 + klen..e);
+                let (tail, len) = if n == 0x8000 {
+                    (e + 4, half(e))
+                } else {
+                    let exts = (0..n).map(|i| e + 20 * i);
+                    let inline = exts.filter(|&x| four(x) == u32::MAX as usize);
+                    let len = inline.map(|x| four(x + 4) + four(x + 8)).max();
+                    (e + 20 * n, len.unwrap_or(0))
+                };
+                out.extend(tail + len..tail + len.next_multiple_of(4));
+            }
+            out
+        }
+        "Gaps between key-section regions" => {
+            let spans = vec![
+                (0, 192),
+                (hdr.recs_off, hdr.recs_off + hdr.recs_len),
+                (hdr.fence_offs_off, blob_end()),
+                (hdr.dir_off, hdr.dir_off + 4 * hdr.nkeys),
+                (hdr.hash_off, hdr.hash_off + 8 * hdr.hash_cap),
+            ];
+            gaps(0, co, spans).into_iter().map(|x| ko + x).collect()
+        }
+        "Fence pad up to the next region" => {
+            let end = [hdr.dir_off, hdr.hash_off, hdr.recs_off, co]
+                .into_iter()
+                .filter(|&x| x >= blob_end())
+                .min();
+            (ko + blob_end()..ko + end.unwrap()).collect()
+        }
+        "Zero pads between two blocks, before the key section and before the block table" => {
+            let mut spans: Vec<(usize, usize)> = (0..blocks)
+                .map(|i| (word(entry(i)), word(entry(i)) + four(entry(i) + 8)))
+                .collect();
+            spans.push((ko, ko + word(4 * 8)));
+            spans.push((bo, row(blocks)));
+            gaps(4096, b.len(), spans)
+        }
+        "Block entry `cap`" => entries(16..20),
+        "Block entry pad (25..32)" => entries(25..32),
+        "Block entry flags bit 0" | "Block entry flags bits 4-7" => entries(24..25),
+        "Block entry `crc` of a chunked block" => (0..blocks)
+            .filter(|&i| b[entry(i) + 24] & 2 != 0)
+            .flat_map(|i| entry(i) + 20..entry(i) + 24)
+            .collect(),
+        f if f.starts_with("Chunk row words past the block's chunks") => (0..blocks)
+            .flat_map(|i| {
+                let used = match b[entry(i) + 24] & 12 {
+                    4 => four(entry(i) + 8).div_ceil(4096),
+                    8 => 1,
+                    _ => 0,
+                };
+                row(i) + 4 * used..row(i) + 64
+            })
+            .collect(),
+        f => panic!("section 10 has a row no test sets: {f}"),
+    }
+}
+
+/// Every byte of a segment that section 10 of docs/layout.md calls ignored,
+/// set to what no writer writes there under checksums made again: every
+/// reader answers as it did.
+#[test]
+fn a_segments_ignored_fields_are_read_by_nobody() {
+    let mut shapes = shapes();
+    // One with a reserve's copies, which words 14 and 17 are of, and one of
+    // compressed blocks long enough to be chunked.
+    let path = common::scratch("hostile-spare").join("segment.supdb");
+    for reserve in [true, false] {
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_head_reserve(if reserve { 64 << 10 } else { 0 });
+        w.set_compress(!reserve);
+        let mut m = Model::new();
+        for i in 0..400 {
+            let k = format!("key-{i:04}").into_bytes();
+            let v = b"value".repeat(if reserve { 1 } else { 60 });
+            w.begin(&k).unwrap();
+            w.value(&v);
+            w.end().unwrap();
+            m.insert(k, vec![v]);
+        }
+        w.finish(1).unwrap();
+        shapes.push((std::fs::read(&path).unwrap(), m));
+        std::fs::remove_file(&path).unwrap();
+    }
+    let mut set = BTreeMap::new();
+    for field in ignored("segment") {
+        let bits = match field.as_str() {
+            "Block entry flags bit 0" => 1,
+            "Block entry flags bits 4-7" => 0xf0,
+            _ => 0xa5,
+        };
+        for (i, (good, m)) in shapes.iter().enumerate() {
+            // The bytes past a reserve's copies are the copies'.
+            if i == 7 && field.starts_with("Zero pads") {
+                continue;
+            }
+            let mut b = good.clone();
+            let at = field_bytes(good, &field);
+            *set.entry(field.clone()).or_insert(0) += at.len();
+            for x in at {
+                b[x] ^= bits;
+            }
+            // The checksums that cover it: an entry's, the row, the
+            // extension's copy of the header and the superblocks'.
+            let bo = u64::from_le_bytes(b[48..56].try_into().unwrap()) as usize;
+            let blocks = u64::from_le_bytes(b[bo + 8..bo + 16].try_into().unwrap()) as usize;
+            for e in 0..blocks {
+                let at = bo + 16 + 32 * e;
+                let row = bo + 16 + 32 * blocks + 64 * e;
+                if b[at + 24] & 8 != 0 {
+                    let sum = common::crc32c_from(0, &b[at..at + 32]);
+                    b[row..row + 4].copy_from_slice(&sum.to_le_bytes());
+                }
+            }
+            forge_row(&mut b);
+            let word = |b: &[u8], w: usize| {
+                u64::from_le_bytes(b[1024 + w * 8..][..8].try_into().unwrap()) as usize
+            };
+            // A reserve's copies of the fence, under a sum in word 14, and of
+            // the row.
+            for (copy, from, len) in [(12, 2, 13), (15, 8, 9)] {
+                let (to, from, len) = (word(&b, copy), word(&b, from), word(&b, len));
+                if to != 0 {
+                    b.copy_within(from..from + len, to);
+                }
+                if to != 0 && copy == 12 {
+                    let sum = common::crc32c_from(0, &b[to..to + len]);
+                    b[1024 + 14 * 8..1024 + 14 * 8 + 4].copy_from_slice(&sum.to_le_bytes());
+                }
+            }
+            let (ko, _) = key_section(&b);
+            let hdr = b[ko..ko + flatindex::HEADER_BYTES].to_vec();
+            forge_ext_header(&mut b, |h| h.copy_from_slice(&hdr));
+            forge_super(&mut b);
+            for (reader, v, _) in every_reader(&b, m) {
+                assert_eq!(v, Verdict::Answered, "{field}, shape {i}: {reader}");
+            }
+        }
+    }
+    for (field, n) in set {
+        assert!(n > 0, "no shape has {field}");
+    }
 }

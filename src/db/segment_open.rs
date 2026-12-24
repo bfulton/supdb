@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// What is said of a segment whose keys are not of the range its name gives.
+pub(super) const OUT_OF_RANGE: &str =
+    "it holds keys outside the range its name gives, as another segment's file does";
+
 /// The keys of a segment on their way into an ordered index, counted
 /// against the bytes its records hold (`Seg::keys_within`).
 pub(super) struct KeysWithin {
@@ -29,6 +33,14 @@ impl KeysWithin {
 }
 
 impl Seg {
+    /// What `old`, the same file's reader before this one, learned of its
+    /// records as it was opened or published, carried over: the file may
+    /// have been damaged since, and this open read it unverified.
+    pub(super) fn learned_from(&mut self, old: &Seg) {
+        self.bare = old.bare;
+        self.last.clone_from(&old.last);
+    }
+
     /// What this segment's values alone come to where its keys are of its
     /// first key's width: its payload, keys and values, less a key of that
     /// width for each of its keys. The stride form's size for a partition
@@ -100,9 +112,8 @@ impl Seg {
     /// cache once its form file serves it (`Options::zpages_drop_raw`): the
     /// store's mappings of them unmapped, then the files' clean pages
     /// dropped. Neither changes a byte, and a later read of the raw form
-    /// reads them back from the file. A dirty page -- the ordered index is
-    /// written unsynced -- is written back by the drop and goes at a later
-    /// reclaim.
+    /// reads them back from the file, which both files' syncs have made the
+    /// device's.
     pub(super) fn drop_raw_pages(&self, dir: &Path, ev: &zfile::ZEvents) {
         self.blob.advise_dontneed();
         self.ord.advise_dontneed();
@@ -117,9 +128,8 @@ impl Seg {
     }
 
     /// The ordered index's drop made again (`Options::zpages_drop_again`),
-    /// for the pages that were dirty at the first: the index is written
-    /// unsynced, the first advice starts a dirty page's writeback and
-    /// leaves the page, and nothing takes it after that but a reclaim.
+    /// for the pages the first advice left, which nothing takes after that
+    /// but a reclaim.
     /// The file's advice alone: the mapping's pages went at the first, and
     /// no read of a partition its form file serves has mapped one since.
     /// Answers the index's bytes the page cache held before the advice and
@@ -296,10 +306,8 @@ impl Seg {
     /// `verify` is the store's own checksum option; a file written without
     /// block checksums says so and is read unverified whatever it says
     /// (`Blob::block_checksums`).
-    /// `verify` reads the block checksums as blocks are read and
-    /// `verify_index` the key index's checksum row here, once: off only
-    /// where the same file's open has just read it, or this process has
-    /// just written it (`open_landed`).
+    /// `verify` reads the block checksums as blocks are read, and `row`
+    /// says whether the key index's checksum row is read here, once.
     pub(super) fn open(
         dir: &Path,
         name: &str,
@@ -320,7 +328,11 @@ impl Seg {
                     random,
                     advise_ord,
                     verify,
-                    k == KeyCheck::AtOpen,
+                    if k == KeyCheck::AtOpen {
+                        KeyRow::Verify
+                    } else {
+                        KeyRow::Known
+                    },
                     None,
                 )?;
                 if k == KeyCheck::Never {
@@ -374,7 +386,29 @@ impl Seg {
         verify: bool,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
-        Seg::open_full(dir, name, random, advise_ord, verify, false, facts)
+        Seg::open_full(dir, name, random, advise_ord, verify, KeyRow::Known, facts)
+    }
+
+    /// `open_landed` for a segment in its place whose sync is still running:
+    /// its ordered index has its name only once synced (`sync_landing`), and
+    /// stands under its temp name before.
+    pub(super) fn open_landing(
+        dir: &Path,
+        name: &str,
+        random: bool,
+        advise_ord: bool,
+        verify: bool,
+        facts: Option<(BlockedBloom, Tombs)>,
+    ) -> Result<Seg> {
+        Seg::open_full(
+            dir,
+            name,
+            random,
+            advise_ord,
+            verify,
+            KeyRow::Landing,
+            facts,
+        )
     }
 
     /// What an open of segment `name` that failed with `e` answers. Under
@@ -395,15 +429,30 @@ impl Seg {
         vault::reworded(&e, format!("segment {}: {e}", vault::shown(dir, name)))
     }
 
-    pub(super) fn open_full(
-        dir: &Path,
-        name: &str,
-        random: bool,
-        advise_ord: bool,
-        verify: bool,
-        verify_index: bool,
-        facts: Option<(BlockedBloom, Tombs)>,
-    ) -> Result<Seg> {
+    /// Whether segment `name`, which a slot names, reads as one: mapped, its
+    /// superblock and its key section's checksum row held, its first and last
+    /// keys in the range its name gives, and nothing written, its ordered
+    /// index not asked for. The row is held where the open holds it and,
+    /// `removes`, where a read would, what is about to go being the one other
+    /// copy; whether it was is the answer.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn check(dir: &Path, name: &str, opts: &Options, removes: bool) -> Result<bool> {
+        let row = match opts.key_check {
+            KeyCheck::AtFirstRead if !removes => KeyRow::Known,
+            KeyCheck::Never => KeyRow::Known,
+            _ => KeyRow::Verify,
+        };
+        Seg::map(dir, name, opts.segment.checksums, row)?;
+        if !Db::holds_keys_of(dir, name, Db::name_fits) {
+            return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
+        }
+        Ok(row == KeyRow::Verify)
+    }
+
+    /// Segment `name` mapped and its superblock read, `verify` and
+    /// `row` as `open` has them.
+    fn map(dir: &Path, name: &str, verify: bool, row: KeyRow) -> Result<Blob<MmapBytes>> {
         let src = vault::map(dir.join(name)).map_err(|e| {
             // A manifest naming a segment that is not on disk is a damaged
             // store, not a missing file, and saying so is the difference
@@ -419,23 +468,35 @@ impl Seg {
                 vault::context(e, &format!("segment {shown}"))
             }
         })?;
-        let file_len = crate::bytes::Bytes::len(&src);
-        let blob = Blob::open_with(
+        Blob::open_with(
             src,
             crate::blob::BlobOptions {
                 verify_checksums: verify,
-                verify_index,
+                verify_index: row == KeyRow::Verify,
                 ..Default::default()
             },
         )
-        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
+        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))
+    }
+
+    pub(super) fn open_full(
+        dir: &Path,
+        name: &str,
+        random: bool,
+        advise_ord: bool,
+        verify: bool,
+        row: KeyRow,
+        facts: Option<(BlockedBloom, Tombs)>,
+    ) -> Result<Seg> {
+        let blob = Seg::map(dir, name, verify, row)?;
+        let file_len = crate::bytes::Bytes::len(blob.source());
         // A plain segment opened outside a phase of point reads keeps
         // the kernel's default advice, which reads around a fault; a
         // paged mapping's envelope is opened advised for reads far
         // apart (`pager::Back::open`), so it is given the default here
         // (`Bytes::advise_default`, nothing for a mapped file), as
         // `Db::advise` gives it every segment at a switch, and kept for
-        // the envelope where a seal's segment lands readable before it
+        // the envelope where a seal's segment is opened before it
         // has one (`pager::Paged::advise`). Left random, a segment
         // landed in a phase of long scans was read a page a fault where
         // the plain store's was read a window a fault, until the next
@@ -450,18 +511,54 @@ impl Seg {
         }
         let data = blob
             .payload_bytes()
-            .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0);
+            .unwrap_or(file_len / DATA_PER_FILE.1 * DATA_PER_FILE.0)
+            .min(DATA_MOST);
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let (mut ord, ord_rebuilt) = Seg::open_ord(dir, name, &oname, &blob, random)
-            .map_err(|e| Seg::refused(dir, name, e))?;
+        let first = blob.key_at(0);
+        let last = blob
+            .keys()
+            .checked_sub(1)
+            .and_then(|i| blob.key_at(i))
+            .unwrap_or_default();
+        // Before the ordered index, which an open that finds it to be of
+        // other bytes writes again from these.
+        if first.is_some_and(|first| !Db::name_fits(name, first, last)) {
+            // Said of keys no checksum was asked of: those first, all of them
+            // where the index is another file's too. Beside its own index, a
+            // key whose piece is damaged says nothing of the file's range,
+            // and the reads of that piece answer for it.
+            if row != KeyRow::Verify {
+                let own = key_row_crc(&blob).is_ok_and(|crc| {
+                    crate::ordindex::OrdIndex::open_bound(&dir.join(&oname), blob.keys(), crc)
+                        .is_ok()
+                });
+                if !own {
+                    return Seg::open_full(
+                        dir,
+                        name,
+                        random,
+                        advise_ord,
+                        verify,
+                        KeyRow::Verify,
+                        facts,
+                    );
+                }
+            }
+            if row == KeyRow::Verify || !Db::holds_keys_of(dir, name, Db::name_fits) {
+                return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
+            }
+        }
+        let (mut ord, ord_rebuilt) =
+            Seg::open_ord(dir, name, &oname, &blob, random, row == KeyRow::Landing)
+                .map_err(|e| Seg::refused(dir, name, e))?;
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
-        let first = blob.key_at(0);
         if let Some(first) = first {
             ord.learn_prefix(first);
             key0_len = first.len() as u32;
         }
+        let last = last.into();
         // Taken from the POLICY, not from the phase the store is in. The
         // segment's advice follows the workload and `Db::advise` flips it;
         // the companion is binary-searched in either phase, so a segment
@@ -529,6 +626,7 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
+                last,
                 slot_ask,
                 key_hash,
                 bloom: Some(bloom),
@@ -584,6 +682,7 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
+                last,
                 slot_ask,
                 key_hash,
                 bloom: None,
@@ -632,6 +731,7 @@ impl Seg {
             z_drop_noted: std::sync::atomic::AtomicBool::new(false),
             z_stride_no: std::sync::atomic::AtomicU8::new(0),
             key0_len,
+            last,
             slot_ask,
             key_hash,
             bloom: Some(bloom),
@@ -668,28 +768,43 @@ impl Seg {
     }
 
     /// The segment's ordered index, mapped, and whether it had to be
-    /// rebuilt: an index missing, torn, or describing another segment --
-    /// what a crash leaves beside a segment whose index was written
-    /// unsynced (`Options::ord_durable`), or an orphan a crashed merge
-    /// left under an id handed out again -- is composed again from the
+    /// rebuilt: an index missing, damaged, describing another segment or
+    /// named unsynced -- what a power cut before the name was durable
+    /// leaves, an orphan a crashed merge left under an id handed out again,
+    /// or an older release's (`ordindex::SOURCE_SYNCED`) -- is composed again from the
     /// segment's keys exactly as its writer composed it, written synced
     /// under its name, and mapped. The walk is one pass over the key
-    /// section, on an open after a crash and nowhere else.
+    /// section, on an open after a crash and nowhere else. Where there is no
+    /// room to write it, the open goes on over the index in memory, and the
+    /// next one composes it again.
     pub(super) fn open_ord(
         dir: &Path,
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
         random: bool,
+        landing: bool,
     ) -> Result<(crate::ordindex::OrdIndex, bool)> {
         let path = dir.join(oname);
         let row = key_row_crc(blob)?;
-        let first = match crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row) {
+        let at = |p: &Path| crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row);
+        // The temp name first: the seal's thread takes the one away as it
+        // gives the other.
+        let found = if landing {
+            at(&dir.join(format!("{oname}.tmp"))).or_else(|_| at(&path))
+        } else {
+            at(&path)
+        };
+        let first = match found {
             Ok(ord) => return Ok((ord, false)),
             Err(e) => e,
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
-        write_ord(dir, name, &b.finish_bound_in(row), true)?;
+        let bytes = b.finish_bound_in(row);
+        if !Seg::ord_written(dir, name, &bytes)? {
+            let ord = crate::ordindex::OrdIndex::open_in_memory(&bytes, blob.keys(), row)?;
+            return Ok((ord, true));
+        }
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             vault::context(
                 std::io::Error::from(e),
@@ -697,6 +812,25 @@ impl Seg {
             )
         })?;
         Ok((ord, true))
+    }
+
+    /// An index an open composed again written under its name (`write_ord`), or
+    /// `false` where there was no room for it (`no_room`): a file the store
+    /// can do without refuses no store.
+    #[cold]
+    #[inline(never)]
+    fn ord_written(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
+        match write_ord(dir, name, bytes) {
+            Err(e) if no_room(&e).is_some() => {
+                // Part of one is no index, and the room it takes is the
+                // store's.
+                if let Some(o) = Db::ord_name_for(name) {
+                    let _ = vault::remove_file(dir.join(format!("{o}.tmp")));
+                }
+                Ok(false)
+            }
+            r => r.map(|()| true),
+        }
     }
 
     /// The builder an open composes `blob`'s ordered index in again, every
@@ -734,14 +868,13 @@ impl Seg {
         Ok(b)
     }
 
-    /// The Bloom for a level-0 piece, whether any of its extents carries
-    /// the tombstone flag and whether any of its records holds no value:
-    /// one walk of the key section for all three, which a piece pays for
-    /// the Bloom anyway.
     /// A level-0 piece's ordered index written again from its keys with the
     /// Bloom and tombstone flags its open walked for (`piece_facts`), so the
     /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
     /// file renamed over the old, as an open's rebuild of an index is.
+    ///
+    /// Where there is no room to write it (`ord_written`) the next open walks
+    /// for the facts again.
     pub(super) fn write_facts(dir: &Path, name: &str, seg: &Seg) -> Result<()> {
         let Some(bloom) = seg.bloom.as_ref() else {
             return Ok(());
@@ -757,7 +890,7 @@ impl Seg {
         // (`ordindex::SOURCE_AT`), or the open after refuses it.
         let ord =
             crate::ordindex::with_facts(b.finish_bound_in(row), &piece_facts(bloom, tombs, row));
-        write_ord(dir, name, &ord, true)
+        Seg::ord_written(dir, name, &ord).map(|_| ())
     }
 
     /// The ordered index taken again from its file, as the open takes it,
@@ -796,11 +929,12 @@ impl Seg {
     /// index the open rebuilt from its keys, read unverified, is opened
     /// again so. The ordered index itself is checked at the open, as every
     /// open checks it. Out of line of every other open.
-    #[inline(never)]
+    ///
     /// `damage` is where a failure of one of its pieces is kept for the
     /// store (`StoreChecks`), and `carried` the checks the same file's reader
     /// under another name made, a promotion's: taken over, what was
     /// verified and what failed under them stands.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_first_read(
         dir: &Path,
@@ -818,7 +952,8 @@ impl Seg {
         // random once the index's writing again has walked its keys in
         // order (`Walk`).
         let checked = |walked: bool, rebuilt: bool, misbound: bool| -> Result<Seg> {
-            let mut seg = Seg::open_full(dir, name, false, advise_ord, verify, true, None)?;
+            let mut seg =
+                Seg::open_full(dir, name, false, advise_ord, verify, KeyRow::Verify, None)?;
             seg.ord_rebuilt |= rebuilt;
             if walked {
                 Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
@@ -859,7 +994,7 @@ impl Seg {
             random,
             advise_ord,
             verify,
-            false,
+            KeyRow::Known,
             facts.map(|((b, t, _), _)| (b, t)),
         )?;
         // An index the open rebuilt from the piece's keys -- another
@@ -907,6 +1042,18 @@ impl Seg {
                     return Err(Seg::refused(dir, name, err(&why)));
                 }
             }
+            // The last key again too, through the checks: the store counts
+            // its greatest key from it (`Seg::last`).
+            match seg.blob.0.key_at(seg.blob.0.keys() - 1) {
+                Some(last) => seg.last = last.into(),
+                None => {
+                    let why = match checks.as_ref().and_then(|c| c.failed()) {
+                        Some(p) => format!("key index checksum mismatch in piece {p}"),
+                        None => "its last key does not read".to_string(),
+                    };
+                    return Err(Seg::refused(dir, name, err(&why)));
+                }
+            }
         }
         seg.lazy = Some(Box::new(SegLazy {
             keys: checks,
@@ -919,6 +1066,10 @@ impl Seg {
         Ok(seg)
     }
 
+    /// The Bloom for a level-0 piece, whether any of its extents carries
+    /// the tombstone flag and whether any of its records holds no value:
+    /// one walk of the key section for all three, which a piece pays for
+    /// the Bloom anyway.
     pub(super) fn bloom_and_tombs(
         blob: &Blob<MmapBytes>,
         walk: Walk,
@@ -932,7 +1083,7 @@ impl Seg {
             let (k, exts) = blob
                 .exts_at(rank)
                 .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
-            bloom.add_word(kh.hash(k));
+            bloom.add_word(kh.hash(k).bits());
             // A record with no value is a delete's, which carries the flag:
             // only a flagged record is asked whether it holds one.
             if exts.iter().any(|e| e.is_tombstone()) {
@@ -1087,7 +1238,7 @@ impl Seg {
     /// The bits of `w`, which is this segment's word and no other's: for
     /// this segment's filter, its slots and its lookup.
     #[inline(always)]
-    pub(super) fn bits(&self, w: SegWord) -> u64 {
+    pub(super) fn bits(&self, w: SegWord) -> flatindex::IndexHash {
         #[cfg(debug_assertions)]
         assert!(
             w.of == self.blob.id(),
@@ -1109,7 +1260,7 @@ impl Seg {
     pub(super) fn filter_may(&self, w: SegWord) -> bool {
         self.bloom
             .as_ref()
-            .is_none_or(|b| b.maybe_contains_word(self.bits(w)))
+            .is_none_or(|b| b.maybe_contains_word(self.bits(w).bits()))
     }
 
     /// `may_hold` for a read that may never look the key up here, the
@@ -1135,7 +1286,7 @@ impl Seg {
     #[inline(always)]
     pub(super) fn prefetch_probe(&self, w: SegWord) {
         match &self.bloom {
-            Some(b) => b.prefetch_word(self.bits(w)),
+            Some(b) => b.prefetch_word(self.bits(w).bits()),
             None => self.prefetch_slot(w),
         }
     }
@@ -1146,7 +1297,7 @@ impl Seg {
     /// without a slot table.
     #[inline(always)]
     pub(super) fn prefetch_slot(&self, w: SegWord) {
-        if let Some(a) = self.slot_addr(self.bits(w)) {
+        if let Some(a) = self.slot_addr(self.bits(w).bits()) {
             prefetch_lines(a as *const u8, crate::flatindex::SLOT_BYTES);
         }
     }

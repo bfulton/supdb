@@ -170,7 +170,9 @@ fn kind_of(e: &std::io::Error) -> ErrorKind {
         K::InvalidInput => ErrorKind::Refused,
         K::Unsupported => ErrorKind::Unsupported,
         K::PermissionDenied => ErrorKind::WrongKey,
-        K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted => ErrorKind::Io,
+        K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted | K::DirectoryNotEmpty => {
+            ErrorKind::Io
+        }
         K::Other => ErrorKind::Internal,
         // A kind the library makes no error of: its own, never the
         // system's.
@@ -217,7 +219,32 @@ impl From<Error> for std::io::Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.say(f)
+    }
+}
+
+impl Error {
+    /// The error's words, and behind them the limit a caller raises where
+    /// the system's code says one was met and not which. Out of line: laid
+    /// in a caller that words the errors of its reads, it was an
+    /// instruction a read there.
+    #[cold]
+    #[inline(never)]
+    fn say(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)?;
+        #[cfg(unix)]
+        match self.raw_os_error() {
+            Some(libc::EMFILE) => {
+                f.write_str("; the process's limit of open files is `ulimit -n`")?
+            }
+            #[cfg(target_os = "linux")]
+            Some(libc::ENOMEM) => f.write_str(
+                "; a process of many mappings meets this at `vm.max_map_count`, whatever memory \
+                 is free, and `/proc/PID/maps` has a line for each it holds",
+            )?,
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -225,7 +252,7 @@ impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Error")
             .field("kind", &self.kind())
-            .field("words", &self.0.to_string())
+            .field("words", &self.to_string())
             .finish()
     }
 }

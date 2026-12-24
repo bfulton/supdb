@@ -306,9 +306,10 @@ them as the owner's word, whatever else its brief says.
 - **`count_fixed` claims a count only when two independent quantities
   agree.**
 - **Crash discipline is an order.** A commit is a WAL append and one
-  fdatasync. A seal writes a temp name, renames, publishes, fsyncs, then
-  writes the manifest slot; no manifest is written while a seal's segments
-  are published and unsynced, and seals land in the order handed. Replay
+  fdatasync. A seal writes a temp name, renames, fsyncs, publishes, then
+  writes the manifest slot: a reader is given bytes from memory, or from a
+  file whose sync has returned `Ok`. No manifest is written while a seal is
+  between its publish and its end, and seals land in the order handed. Replay
   applies a batch whole or not at all. A run of ordered ingest takes
   sequence numbers, the open walks frames and runs as one history, a sync
   that acknowledges covers everything written before it, a run's temp name
