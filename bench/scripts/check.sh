@@ -130,6 +130,7 @@ for g in $groups; do
       python3 scripts/final_rows.py --self-test
       sh scripts/pair-gate.sh --self-test
       sh scripts/target.sh --self-test
+      sh scripts/whole.sh --self-test
       python3 scripts/rocksdb_platform.py
       ;;
     figures)
@@ -137,6 +138,7 @@ for g in $groups; do
       cargo build --release --bin bench
       sh scripts/figures.sh --check
       t=$(sh scripts/target.sh) || exit 2
+      sh scripts/whole.sh "$t/release/bench"
       "$t/release/bench" readme --red ../README.md
       "$t/release/bench" readme ../README.md
       ;;

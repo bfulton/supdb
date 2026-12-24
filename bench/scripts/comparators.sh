@@ -103,7 +103,7 @@ fi
 # The LMDB tool, against the vendored LMDB, at the level the suite's LMDB is
 # compiled at (`cc` with the release profile's opt-level) and its flags.
 # shellcheck disable=SC2086 # a list of flags
-if ! cc -O3 $cflags -o "$out/tools/lmdb_bench" tools/lmdb_bench.c "$lmdb_src/mdb.c" "$lmdb_src/midl.c" \
+if ! cc -O3 -DNDEBUG $cflags -o "$out/tools/lmdb_bench" tools/lmdb_bench.c "$lmdb_src/mdb.c" "$lmdb_src/midl.c" \
     -I"$lmdb_src" -lpthread 2> "$out/tools/cc.log"; then
   echo "comparators: building lmdb_bench failed" >&2
   cat "$out/tools/cc.log" >&2
