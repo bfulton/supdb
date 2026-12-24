@@ -990,6 +990,8 @@ pub(super) const FAIL_SYNC_DIR: u8 = 4;
 pub(super) const WATCH_SYNC_LIVE: u8 = 8;
 /// The handle a loose rotation keeps of the file it closes is refused.
 pub(super) const FAIL_KEEP_LOOSE: u8 = 16;
+/// The write that chains a loose file's header is refused (`Wal::chain`).
+pub(super) const FAIL_CHAIN: u8 = 32;
 
 /// The most plaintext one sealed log record holds: its length's word.
 #[cfg(feature = "cipher")]
@@ -2813,13 +2815,18 @@ impl Wal {
     /// descriptor to spare can sync. The byte reaches the device with the
     /// file's next sync, which is what follows it (`Db::sync_wal`).
     ///
-    /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite.
+    /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite, and
+    /// so is `fail` (`Db::fail_next_wal_header`).
     ///
     /// Under a cipher the key is wrapped as of the kind, and the header is
     /// written whole from the kind on, in one write inside its first
     /// sector: a power loss before the sync leaves the loose header or the
     /// chained one, each opening as itself (`Wal::sealed`).
-    pub(super) fn chain(&mut self, trace: &mut Option<Vec<(PathBuf, Option<u64>)>>) -> Result<()> {
+    pub(super) fn chain(
+        &mut self,
+        trace: &mut Option<Vec<(PathBuf, Option<u64>)>>,
+        fail: &mut u8,
+    ) -> Result<()> {
         if !self.loose {
             return Ok(());
         }
@@ -2851,11 +2858,13 @@ impl Wal {
                 at + w.len()
             }
         };
-        let at = WAL_HEAD.len() as u64;
-        if self.fail_next.is_some() {
-            return Err(self.fail_injected(at, &[], 0));
+        if *fail & FAIL_CHAIN != 0 {
+            *fail &= !FAIL_CHAIN;
+            return Err(std::io::Error::other(
+                "injected: the log's header was not written",
+            ));
         }
-        self.file.write_all_at(&head[..n], at)?;
+        self.file.write_all_at(&head[..n], WAL_HEAD.len() as u64)?;
         // The next write into page 0 names no less (`ride`).
         if self.enc.is_none() && self.run_end > 0 && self.paged {
             self.durable = known;

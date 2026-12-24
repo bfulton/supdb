@@ -6068,11 +6068,14 @@ impl File {
     }
 
     /// The pages of `[at, at + len)` the page cache holds, a length of
-    /// nothing reaching the file's end: `mincore` over a read-only shared
-    /// mapping of the range's pages, which faults nothing in and is unmapped
-    /// before the count returns, so the kernel's answer and not the store's
-    /// record of what it asked. `None` where the count cannot be made, and
-    /// off Linux.
+    /// nothing reaching the file's end: `mincore` over a shared mapping of
+    /// the range's pages that gives no access, which faults nothing in and is
+    /// unmapped before the count returns, so the kernel's answer and not the
+    /// store's record of what it asked. No access, since valgrind reads the
+    /// head of every file mapped to be read, looking for a program's tables,
+    /// and those pages would then be found held behind each drop of an open
+    /// it counts (scripts/cost-red.sh, D). `None` where the count cannot be
+    /// made, and off Linux.
     #[inline(never)]
     pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
         let pages = self.pages_cached(at, len)?;
@@ -6100,14 +6103,14 @@ impl File {
             let first = at & !(page - 1);
             let span = usize::try_from((at + len).next_multiple_of(page) - first).ok()?;
             let off = libc::off_t::try_from(first).ok()?;
-            // SAFETY: a read-only shared mapping of pages of an open file,
-            // nothing read through it, and unmapped below before the
-            // function returns.
+            // SAFETY: a shared mapping of pages of an open file, which nothing
+            // can be read through, and unmapped below before the function
+            // returns.
             let base = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     span,
-                    libc::PROT_READ,
+                    libc::PROT_NONE,
                     libc::MAP_SHARED,
                     fd,
                     off,

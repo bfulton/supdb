@@ -2006,7 +2006,13 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     crate::bytes::wait_for("a cache full at its floor", || {
         handle.scan(&rest_key(from), 1_000, |_, _| ()).unwrap();
         from = (from + 1_000) % N;
-        pager.pressed() && !pager.crowded()
+        // The evictor held from the look on: a turn of it begun over what
+        // the scan read gives back under the commit, and the cache is full
+        // no longer.
+        pager.hold_evictor(true);
+        let full = pager.pressed() && !pager.crowded();
+        pager.hold_evictor(full);
+        full
     });
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
@@ -2022,6 +2028,7 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     );
     assert_eq!(now.breaths, was.breaths, "waits");
     assert_eq!(now.given_up, was.given_up + 1);
+    pager.hold_evictor(false);
     for r in [&*db, &handle] {
         let mut i = 0;
         r.scan(b"", usize::MAX, |key, v| {

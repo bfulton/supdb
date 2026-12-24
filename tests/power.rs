@@ -7830,7 +7830,7 @@ fn log_and_dir_syncs(trail: &[String], d: &Path) -> (usize, usize) {
 /// The mappings a crashed store (`Db::crash`) left of the files in `d` taken
 /// away, as a dead process's go with it: an open gives back the pages of what
 /// it reads, and copies and syncs a file whose pages a mapping holds
-/// (`vault::from_device`), which is no sync of what it replays. How many
+/// (`vault::drop_pages`), which is no sync of what it replays. How many
 /// there were.
 fn unmap_the_dead(d: &Path) -> usize {
     let under = format!("{}/", std::fs::canonicalize(d).unwrap().display());

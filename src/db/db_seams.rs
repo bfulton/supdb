@@ -1905,6 +1905,15 @@ impl Db {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
     }
 
+    /// A test's: the write that chains the live file's header, once nothing
+    /// before the file is loose (`Db::sync_wal`), is refused. Apart from a
+    /// write of the log's frames (`fail_next_wal_write`), which is put back.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_wal_header(&mut self) {
+        self.fail_log_sync |= FAIL_CHAIN;
+    }
+
     /// A test's: the next loose rotation is refused the handle it keeps of
     /// the file it closes (`Db::rotate_wal`), as at the process's limit of
     /// open files.

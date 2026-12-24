@@ -2338,6 +2338,20 @@ fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> supdb::Result<Vec<V
     Err(std::io::Error::other("a handle's read-modify-write refused past every commit").into())
 }
 
+/// A write of the log that failed behind a commit is answered by the next,
+/// which commits nothing of its own: `staged` made again, and dropped.
+fn answered_once(d: &mut Db, staged: &[Op]) -> Result<(), String> {
+    for op in staged {
+        make(op, d);
+    }
+    match d.commit() {
+        Err(e) if e.to_string().contains("injected") => Ok(()),
+        other => Err(format!(
+            "a log write that failed behind a commit was answered by the next as {other:?}"
+        )),
+    }
+}
+
 /// `ZFUZZ_ROLLBACK`: what is staged dropped on both stores, one of three
 /// ways, and counted in `rolled` (`Stats::rolled`). The model takes
 /// nothing, except where a commit made to fail answered `Ok` on a store
@@ -2402,20 +2416,18 @@ fn drop_batch(
                         // again, which the model does not take a second
                         // time.
                         if !armed {
-                            for op in staged.iter() {
-                                make(op, d);
-                            }
-                            match d.commit() {
-                                Err(e) if e.to_string().contains("injected") => {}
-                                other => {
-                                    return Err(format!(
-                                        "a log write that failed behind a commit was answered by the next as {other:?}"
-                                    ))
-                                }
-                            }
+                            answered_once(d, staged)?;
                         }
                     }
-                    Err(e) if e.to_string().contains("injected") => {}
+                    Err(e) if e.to_string().contains("injected") => {
+                        // The run's write was the commit's, and the run
+                        // closed behind it: the header that says what the
+                        // log stands past took the log's failure, which
+                        // the next commit answers as above.
+                        if run_took && !armed {
+                            answered_once(d, staged)?;
+                        }
+                    }
                     Err(e) => return Err(format!("a commit under a failed log write: {e}")),
                 }
             }
