@@ -7887,6 +7887,10 @@ enum Moved {
     /// The compactions its load queued left running at its `sync`, which
     /// flushes the memtables alone, as supdb's leaves a merge in flight.
     NoCompactionWait,
+    /// The memtable left as the load leaves it: a `sync` that syncs the log
+    /// and flushes nothing, so that a store no larger than a write buffer
+    /// is read from memory and a crashed one is replayed from its log.
+    Memtable,
 }
 
 /// The tuned arm a priced one is, but for the setting it moves.
@@ -7903,7 +7907,7 @@ enum Tuned {
 /// The arms that price one setting of the tuned RocksDB: the arm, the one
 /// it differs from, and the setting it moves. The rosters hold
 /// `-smallbuffers` everywhere and `rocksdb-tuned-lz4-block4k` under a bound.
-const ROCKS_PRICED: [(&str, Tuned, Moved); 26] = [
+const ROCKS_PRICED: [(&str, Tuned, Moved); 28] = [
     (
         "rocksdb-tuned-smallbuffers",
         Tuned::Durable,
@@ -7981,6 +7985,12 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 26] = [
         "rocksdb-tuned-nosync-nowait",
         Tuned::Buffered,
         Moved::NoCompactionWait,
+    ),
+    ("rocksdb-tuned-memtable", Tuned::Durable, Moved::Memtable),
+    (
+        "rocksdb-tuned-nosync-memtable",
+        Tuned::Buffered,
+        Moved::Memtable,
     ),
     (
         "rocksdb-tuned-norecyclelog",
@@ -8879,6 +8889,10 @@ impl Engine for Rocks {
         }
         if self.moved == Some(Moved::NoCompactionWait) {
             return self.db.flush().map_err(|e| e.to_string());
+        }
+        if self.moved == Some(Moved::Memtable) {
+            self.db.flush_wal(true).map_err(|e| e.to_string())?;
+            return self.settle();
         }
         if self.tuned {
             let mut w = rocksdb::WaitForCompactOptions::default();
@@ -14048,6 +14062,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The arm that keeps its memtable reads what a `sync` left there and
+    /// no file, and has it back from the log after a crash's copy.
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn a_sync_that_keeps_the_memtable_flushes_nothing() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-memt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for of in [Tuned::Durable, Tuned::Buffered] {
+            let (live, copy) = (root.join("live"), root.join("copy"));
+            let mut e = Rocks::create_moved(&live, of, Moved::Memtable).unwrap();
+            e.write_batch(&[(b"k", b"vv"), (b"l", b"v")]).unwrap();
+            e.sync().unwrap();
+            assert_eq!(e.memtable_entries(), Some(2), "{of:?}");
+            assert_eq!(e.sst_levels(), Some((0, 0)), "{of:?}");
+            assert_eq!(e.get(b"k").unwrap(), 2);
+            std::fs::create_dir_all(&copy).unwrap();
+            for f in std::fs::read_dir(&live).unwrap().flatten() {
+                std::fs::copy(f.path(), copy.join(f.file_name())).unwrap();
+            }
+            let mut back = Rocks::create_moved(&copy, of, Moved::Memtable).unwrap();
+            assert_eq!(back.get(b"k").unwrap(), 2, "{of:?}");
+            drop((e, back));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// What the row says a RocksDB arm was opened with is what the arm
     /// opens with that a stock store does not, and moves with a setting.
     #[test]
@@ -14070,7 +14110,7 @@ mod tests {
         let lz4 = of("rocksdb-tuned-lz4", None);
         for (arm, of_, moved) in ROCKS_PRICED {
             // A wait is no option of RocksDB's.
-            let same = moved == Moved::NoCompactionWait;
+            let same = matches!(moved, Moved::NoCompactionWait | Moved::Memtable);
             let base = match of_ {
                 Tuned::Durable => &tuned,
                 Tuned::Buffered => &buffered,
@@ -14292,6 +14332,7 @@ mod tests {
             ),
             // A wait is no option of RocksDB's.
             (Moved::NoCompactionWait, &[]),
+            (Moved::Memtable, &[]),
         ];
         for (m, _) in moves {
             assert!(ROCKS_PRICED.iter().any(|(.., of)| of == m), "{m:?}");
