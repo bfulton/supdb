@@ -235,12 +235,15 @@ keys are the row's. They read an engine whose application batches its writes.
 A mix named alone, as *mix A* or *the scrambled A*, is of the second family.
 *Mix A with adjacent hot keys*, or *the plain A*, is of the first.
 
-Before each family the store is read through by the arm's own reads, outside
-the clock (`run::rewarm`). FASTER has no ordered scan, so its first mix would
-follow its point reads where every other arm's follows threaded scans that
-have pushed the store's index out of the last-level cache. The step brings
-every arm to the state the arm with no scans already begins in, and
-[`EVIDENCE.md`](EVIDENCE.md) has what it moves.
+Before each family, and before each burst of the lag sweep that writes, the
+store is read through by the arm's own reads, outside the clock
+(`run::rewarm`): as many point reads of keys drawn at random as the read
+pass makes. FASTER has no ordered scan, so its first mix would follow its
+point reads where every other arm's follows threaded scans that have pushed
+the store's index out of the last-level cache, and its bursts a burst where
+every other arm's follow scans. The step brings every arm to the state the
+arm with no scans already begins in, and [`EVIDENCE.md`](EVIDENCE.md) has
+what it moves.
 
 A row from before the families had these names calls them `ycsb-A..F` and
 `ycsbs-A..F`, and is read under these (`Row::read`): the cells are the same.

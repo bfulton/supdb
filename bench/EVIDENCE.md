@@ -174,8 +174,9 @@ orders (`SUPDB_REWARM=none` against `SUPDB_REWARM=mixes,scrambled,lag`,
 | B and scrambled B | 1.00-1.22x | 0.84-1.19x, as every mix |
 | the lag bursts | level | 1.09-1.69x, faster in every pair |
 
-So the step leaves FASTER's mixes as they were. It would change FASTER's
-bursts, so no arm's store is read through before them. The effect on C
+So the step leaves FASTER's mixes as they were and makes its bursts faster,
+and every arm's store is read through before both, by the rule that a phase
+whose predecessor differs by arm begins from one state. The effect on C
 resolves at thirty reps and not at ten: C is a pass of some 17 ms at this
 size, and reads two speeds of the host by rep. The threaded mixes run on a
 store loaded for them, and are not read through.
