@@ -700,9 +700,8 @@ impl Source {
 
     /// `alloc(len, false)`, and whether the block's pages are still to be
     /// made: one the pool held was written before, or put there whole
-    /// (`BlockPool::stock`). One the pool holds none for is mapped on huge
-    /// pages where `large` (`map_huge`).
-    pub(crate) fn alloc_told(&self, len: usize, large: bool) -> std::io::Result<(*mut u8, bool)> {
+    /// (`BlockPool::stock`).
+    pub(crate) fn alloc_told(&self, len: usize) -> std::io::Result<(*mut u8, bool)> {
         let Some(pool) = self.pool.as_ref().filter(|_| maps(len, self.mapped)) else {
             return Ok((self.alloc(len, false)?, true));
         };
@@ -711,12 +710,7 @@ impl Source {
             Some(p) => (p, false),
             None => {
                 pool.missed(len);
-                let p = if large {
-                    alloc_huge(len)?
-                } else {
-                    alloc(len, false, true)?
-                };
-                (p, true)
+                (alloc(len, false, true)?, true)
             }
         };
         if let Some(c) = &self.charge {
@@ -784,7 +778,7 @@ impl Source {
 
 /// A store's mapped blocks given back by the tables it dropped, kept for
 /// its next tables' blocks of the same lengths instead of unmapped; and the
-/// next block of a run's table, made ahead of it by the run's helper
+/// next blocks of a run's table, made ahead of it by the run's helper
 /// (`stock`). A table's blocks are mapped fresh, and
 /// every page of them is a fault at its first touch -- a microsecond and
 /// more on this guest, half of an update's time where the writer faulted
@@ -894,23 +888,24 @@ impl BlockPool {
         self.on.load(Ordering::Relaxed) && self.bytes.load(Ordering::Relaxed) + len <= self.cap
     }
 
-    /// A block of `len` bytes made where the pool holds none and would keep
-    /// one, mapped on huge pages (`map_huge`) and all of it in memory: by a
-    /// thread beside the writer that is to fill it, whose writes would else
-    /// wait for every page in turn. None is made where the kernel refuses it.
-    pub(crate) fn stock(&self, len: usize) {
-        {
+    /// Blocks of `len` bytes made until the pool holds `ready` of them, or
+    /// keeps no more, or the kernel refuses one, each mapped on huge pages
+    /// (`map_huge`) and all of it in memory: by a thread beside the writer
+    /// that is to fill them, whose writes would else wait for every page in
+    /// turn. `wanted` is asked before each.
+    pub(crate) fn stock(&self, len: usize, ready: usize, wanted: impl Fn() -> bool) {
+        let short = || {
             let mut held = self.held();
-            if !self.keeps(len) || !held.stack(len).is_empty() {
-                return;
+            self.keeps(len) && held.stack(len).len() < ready
+        };
+        while wanted() && short() {
+            let Ok(p) = alloc_huge(len) else { return };
+            // SAFETY: the `len` bytes just mapped, nobody's yet.
+            unsafe { populate_write(p, len) };
+            if !self.give(p, len) {
+                // SAFETY: mapped above with this length, and nobody's still.
+                return unsafe { free(p, len, true) };
             }
-        }
-        let Ok(p) = alloc_huge(len) else { return };
-        // SAFETY: the `len` bytes just mapped, nobody's yet.
-        unsafe { populate_write(p, len) };
-        if !self.give(p, len) {
-            // SAFETY: mapped above with this length, and nobody's still.
-            unsafe { free(p, len, true) };
         }
     }
 
@@ -2768,39 +2763,37 @@ mod tests {
         drop(pool);
     }
 
-    /// `stock` makes a block where a pool holds none of its length, and none
-    /// where it holds one, would not keep one, or is off. A block it made is
-    /// handed out as one whose pages are all there, and one mapped at the ask
-    /// as one whose are not.
+    /// `stock` makes the blocks a pool is short of what is asked ready, and
+    /// none past those, past what the pool keeps, while it is off, or once
+    /// none is wanted. A block it made is handed out as one whose pages are
+    /// all there, and one mapped at the ask as one whose are not.
     #[test]
-    fn a_pool_is_stocked_with_one_block_and_only_where_it_keeps_it() {
+    fn a_pool_is_stocked_to_what_is_asked_and_no_further() {
         const LEN: usize = HUGE;
-        let pool = std::sync::Arc::new(BlockPool::new(LEN + MAP_FROM, true));
-        for _ in 0..2 {
-            pool.stock(LEN);
-            assert_eq!(pool.counts(), (LEN, 0, 1), "one of the length");
+        let pool = std::sync::Arc::new(BlockPool::new(3 * LEN + MAP_FROM, true));
+        for (ready, held) in [(1, 1), (1, 1), (2, 2), (9, 3), (1, 3)] {
+            pool.stock(LEN, ready, || true);
+            assert_eq!(pool.counts(), (held * LEN, 0, held), "{ready} asked for");
         }
-        pool.stock(LEN / 2);
-        assert_eq!(pool.counts(), (LEN, 0, 1), "past the cap");
-        let src = Source::new(true, Some(pool.clone()));
-        let (p, fresh) = src.alloc_told(LEN, true).unwrap();
-        assert!(!fresh, "a block made ahead");
         pool.set_on(false);
-        pool.stock(LEN);
+        pool.stock(LEN, 2, || true);
         assert_eq!(pool.counts().0, 0, "made while off");
         pool.set_on(true);
-        let (q, small) = src.alloc_told(2 * LEN, false).unwrap();
-        let (r, large) = src.alloc_told(LEN, true).unwrap();
-        assert!(small && large, "a block nobody made");
-        assert_eq!((pool.counts().1, pool.misses()), (1, (2, 3 * LEN)));
-        assert!((r as usize).is_multiple_of(HUGE), "{r:?}");
+        let asked = std::cell::Cell::new(0);
+        pool.stock(LEN, 3, || asked.replace(asked.get() + 1) < 2);
+        assert_eq!(pool.counts().0, 2 * LEN, "made once none is wanted");
+        let src = Source::new(true, Some(pool.clone()));
+        let (p, fresh) = src.alloc_told(LEN).unwrap();
+        assert!(!fresh, "a block made ahead");
+        let (q, other) = src.alloc_told(2 * LEN).unwrap();
+        assert!(other, "a block of a length nobody made");
+        assert_eq!((pool.counts().1, pool.misses()), (1, (1, 2 * LEN)));
         #[cfg(all(target_os = "linux", not(supdb_emulated)))]
-        for (block, len, there) in [(p, LEN, LEN), (q, 2 * LEN, 0), (r, LEN, 0)] {
-            assert_eq!(resident_of(block, len), there);
-        }
-        for (block, len) in [(p, LEN), (q, 2 * LEN), (r, LEN)] {
-            // SAFETY: from this source with this length, read no more here.
-            unsafe { src.free(block, len) };
+        assert_eq!((resident_of(p, LEN), resident_of(q, 2 * LEN)), (LEN, 0));
+        // SAFETY: from this source with these lengths, read no more here.
+        unsafe {
+            src.free(p, LEN);
+            src.free(q, 2 * LEN);
         }
     }
 

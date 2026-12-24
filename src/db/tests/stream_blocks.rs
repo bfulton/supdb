@@ -53,48 +53,49 @@ fn a_streams_fresh_blocks_are_given_their_pages_a_step_at_a_time() {
     }
 }
 
-/// Where each of a stream's blocks comes from. One a run's helper made
-/// (`blocks::BlockPool::stock`) is taken where the pool holds it, in memory to
-/// its last page, and the stream asks for none of its pages. Of those it maps
-/// itself the second alone is one the kernel can back with a huge page, for
-/// one fault in a run that fills its first; the pages of any other are given
-/// it a step at a time.
+/// The blocks a run's helper makes (`blocks::BlockPool::stock`) are the ones
+/// its stream takes next, its first among them where they are there: each is
+/// in memory to its last page, mapped for the kernel to back with one, and the
+/// stream asks for none of its pages. Past them it maps a fresh one, which it
+/// is given a step at a time. The kernel's flags are not read under qemu-user
+/// (`supdb_emulated`), which passes the advice to no kernel.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_stream_takes_the_block_made_for_it_and_maps_its_second_on_a_huge_page() {
-    let thp = !cfg!(supdb_emulated)
-        && std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists();
-    // By the block that the helper has made when the stream comes to it.
-    for made in 0..4 {
-        let pool = std::sync::Arc::new(blocks::BlockPool::new(64 << 20, true));
-        let src = blocks::Source::new(true, Some(pool.clone()));
-        let a = ByteArena::with_shift(STREAM_SHIFT, src);
-        let block = a.block_len();
-        // SAFETY: the arena is this test's own, written on its thread.
-        let writing = || unsafe { Writing::for_test() };
-        for i in 0..4 {
-            if i == made {
-                pool.stock(block);
-                assert_eq!(pool.counts().0, block, "the premise");
-            }
-            let n = if i == 0 { 1 } else { block };
-            a.reserve_contig(writing(), n).unwrap();
-            let p = a.blocks[i].load(AtomicOrdering::Relaxed);
-            let what = format!("block {i}, {made} made ahead");
-            let ready = a.tail.with(writing(), |t| t.ready) - i * block;
-            assert_eq!(ready, if i == made { block } else { STREAM_STEP }, "{what}");
-            let large = i == made || i == 1;
+fn a_stream_takes_the_blocks_made_for_it_and_asks_for_none_of_their_pages() {
+    let thp = std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists();
+    let pool = std::sync::Arc::new(blocks::BlockPool::new(64 << 20, true));
+    let src = blocks::Source::new(true, Some(pool.clone()));
+    let a = ByteArena::with_shift(STREAM_SHIFT, src);
+    let block = a.block_len();
+    pool.stock(block, 2, || true);
+    assert_eq!(pool.counts(), (2 * block, 0, 2), "the premise");
+    // SAFETY: the arena is this test's own, written on its thread.
+    let writing = || unsafe { Writing::for_test() };
+    for (i, n) in [1, block, block].into_iter().enumerate() {
+        a.reserve_contig(writing(), n).unwrap();
+        let p = a.blocks[i].load(AtomicOrdering::Relaxed);
+        let ahead = i < 2;
+        let ready = a.tail.with(writing(), |t| t.ready) - i * block;
+        assert_eq!(ready, if ahead { block } else { STREAM_STEP }, "block {i}");
+        if !cfg!(supdb_emulated) {
             let huge = blocks::vm_flags(p).split_whitespace().any(|f| f == "hg");
-            assert_eq!(huge, large && thp, "{what}");
-            if large {
-                assert!((p as usize).is_multiple_of(blocks::HUGE), "{what}: {p:?}");
-            }
-            if i == made && !cfg!(supdb_emulated) {
-                assert_eq!(blocks::resident_of(p, block), block, "{what}");
+            assert_eq!(huge, ahead && thp, "block {i}");
+        }
+        if ahead {
+            assert!(
+                (p as usize).is_multiple_of(blocks::HUGE),
+                "block {i}: {p:?}"
+            );
+            if !cfg!(supdb_emulated) {
+                assert_eq!(blocks::resident_of(p, block), block, "block {i}");
             }
         }
-        assert_eq!((pool.counts().1, pool.misses().0), (1, 3), "{made} made");
     }
+    assert_eq!(
+        (pool.counts().1, pool.misses().0),
+        (2, 1),
+        "taken, and mapped"
+    );
 }
 
 /// What is made is past everything reserved before, whatever the lengths, so
