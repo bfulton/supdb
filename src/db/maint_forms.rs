@@ -2090,7 +2090,7 @@ impl Maint {
         let paths: Vec<PathBuf> = names.iter().map(|n| self.dir.join(n)).collect();
         zfile::ZEvents::add(&self.shared.z.rewarms, 1);
         zfile::ZEvents::add(&self.shared.z.rewarm_files, paths.len() as u64);
-        self.z_ask_pending = true;
+        self.z_ask_pending.get_or_insert(AskedInto::Budget);
         let (trims, shared, trace) = (
             self.opts.zpages_rewarm_trims,
             self.shared.clone(),
@@ -2501,14 +2501,14 @@ impl Maint {
     /// looks with no page more after the last of them -- a device that has
     /// stopped, or a page cache giving the pages up as fast as they come
     /// -- or at `ASK_JOIN_CAP`. Files the page cache cannot hold together
-    /// beside what else of the store stands in it are not asked for again
-    /// (`z_cache_holds`), since what the kernel left short it had no page
-    /// for: the ordered indexes, and the raw records no ask drops. Once an
+    /// beside what else of the store stands in it, by the room the ask was
+    /// made into (`AskedInto`), are not asked for again, since what the
+    /// kernel left short it had no page for: the ordered indexes, and the raw records no ask drops. Once an
     /// ask: a settle after it finds nothing pending.
     pub(super) fn z_join_asks(&mut self) {
-        if !std::mem::take(&mut self.z_ask_pending) {
+        let Some(into) = self.z_ask_pending.take() else {
             return;
-        }
+        };
         struct Asked {
             seg: PathBuf,
             records: Option<(u64, u64)>,
@@ -2579,7 +2579,12 @@ impl Maint {
                 }
             }
         };
-        let reask_most = if self.z_cache_holds(size.saturating_add(beside as u64)) {
+        let room = match into {
+            AskedInto::Budget => self.z_budget(),
+            AskedInto::ColdRoom => self.z_cold_room(),
+        };
+        let all = size.saturating_add(beside as u64);
+        let reask_most = if room.is_none_or(|room| all <= room) {
             ASK_JOIN_REASKS
         } else {
             0
@@ -2805,7 +2810,7 @@ impl Maint {
         if !self.z_crossed && matches!(d.event, Some(zselect::Event::BuildStart)) {
             self.z_crossed = true;
             self.z_cross();
-            self.z_ask_pending = true;
+            self.z_ask_pending = Some(AskedInto::ColdRoom);
             zfile::ZEvents::add(&self.shared.z.buy_crosses, 1);
         }
         // Whether the controller is leaving the store raw at the census
@@ -4747,7 +4752,7 @@ impl Maint {
         if self.z_land_past && !self.z_crossed {
             self.z_crossed = true;
             self.z_cross();
-            self.z_ask_pending = true;
+            self.z_ask_pending = Some(AskedInto::ColdRoom);
         }
     }
 

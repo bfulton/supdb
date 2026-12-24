@@ -9143,8 +9143,14 @@ fn a_store_back_from_a_crossing_sleeps_with_no_settle() {
         db.zpage_counts().phase == 0
     });
     assert_eq!(db.zpage_counts().ask_joins, 0, "premise: no settle");
-    let was = h.idle_counts().clock_sleeps;
-    common::wait_for("asleep at rest", || h.idle_counts().clock_sleeps > was);
+    // With a deadline or with none: the controller's tick that crossed may
+    // have read the budget before it was given back or after.
+    let sleeps = || {
+        let c = h.idle_counts();
+        c.sleeps + c.clock_sleeps
+    };
+    let was = sleeps();
+    common::wait_for("asleep at rest", || sleeps() > was);
     db.settle().unwrap();
     assert_eq!(
         db.zpage_counts().ask_joins,
@@ -13423,8 +13429,9 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
 /// count. And the wait's bound, through the seam that holds its looks
 /// (`ZInject::hold_asked`): with every look reading nothing resident it
 /// asks again as often as it may and gives up at the looks a stall is after
-/// the last, and files the budget cannot hold together it asks for no more
-/// (`Case::Unfit`), nor files it cannot hold beside the ordered indexes
+/// the last, those the budget holds with its margin alone among them
+/// (`Case::Margin`), and files that room cannot hold together it asks for no
+/// more (`Case::Unfit`), nor files it cannot hold beside the ordered indexes
 /// (`Case::Beside`) or a sealed piece (`Case::Piece`) that stand in the
 /// cache; the records an ask drops first take no room (`Case::Held`). A settle before any ask and a settle after the wait look at
 /// nothing, and the store reads as it did throughout.
@@ -13442,6 +13449,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         Evicted,
         Short,
         Held,
+        Margin,
         Unfit,
         Beside,
         Piece,
@@ -13450,6 +13458,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         Case::Evicted,
         Case::Short,
         Case::Held,
+        Case::Margin,
         Case::Unfit,
         Case::Beside,
         Case::Piece,
@@ -13549,7 +13558,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             by_file(),
             form_files(&dir)
         );
-        if matches!(case, Case::Held | Case::Unfit | Case::Beside | Case::Piece) {
+        if !matches!(case, Case::Evicted | Case::Short) {
             inject.hold_asked(100);
         }
         if case == Case::Held {
@@ -13598,8 +13607,13 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             assert!(piece > 0, "{what}: premise, a piece stands in the cache");
             inject.set_budget(size + ords + piece / 2);
         }
-        if case == Case::Unfit {
+        if matches!(case, Case::Unfit | Case::Margin) {
             inject.set_budget(size - 1);
+        }
+        if case == Case::Margin {
+            // The crossing asked into the margin too, which holds what the
+            // budget does not.
+            inject.set_margin(raw);
         }
         db.settle().unwrap();
         let c = db.zpage_counts();
@@ -13616,7 +13630,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
                     "{what}: the settle returned without the files: {resident} of {size}: {c:?}"
                 );
             }
-            Case::Held => {
+            Case::Held | Case::Margin => {
                 // No look found a page more: two looks and an ask again,
                 // three times over, then the looks a stall is -- the first
                 // look, six beside the asks, and nine before the tenth
@@ -18787,6 +18801,8 @@ fn a_settle_asks_no_form_file_back_of_a_partition_served_raw() {
     let (_, ords) = resident_under(&dir, "ord-");
     inject.hold_asked(100);
     inject.set_budget(forms + ords + raw_one / 2);
+    // Nor in the margin, which a rewarm leaves.
+    inject.set_margin(raw_one * 4);
     db.settle().unwrap();
     let after = db.zpage_counts();
     assert_eq!(
