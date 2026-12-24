@@ -3599,8 +3599,8 @@ impl Options {
     /// none of the three (`Standing`). What the block caches were granted
     /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's
     /// place where it is the larger, the step: the most the others and the
-    /// kernel have grown between two readings of this store, by more
-    /// than those grants (`Room::stepped`); under a memory stated,
+    /// kernel have grown between two readings of this store (`Room`),
+    /// such a grant among it; under a memory stated,
     /// whose owners are counted and not read, the reserve alone.
     #[cold]
     #[inline(never)]
@@ -3680,7 +3680,7 @@ impl Options {
         // What the others may take before the next reading: the most they
         // have between two so far, or the merge's cuts where a store with
         // no such history yet would hold more.
-        let step = kept.stepped(held, unfilled, landings);
+        let step = kept.stepped(held, landings);
         // No step measured yet: the others are supposed able to grow by
         // what they hold, an eighth of the limit at most, so a store whose
         // tables are a small part of its room asks nothing until they are
