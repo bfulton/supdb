@@ -152,6 +152,10 @@ the open, and refuses a newer one by its version.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer
   panics in a store larger than memory.
+- A write the device refused while an ordered index was being written was
+  told to nobody, and most range scans then left keys out, with no error,
+  until the store was opened again; point reads were right. The store now
+  answers the failure and takes no further commit until it is reopened.
 
 ## 0.1.0 (2026-12-03)
 
