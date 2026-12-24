@@ -289,20 +289,25 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
     sed -n 's/^test result: .* finished in \(.*\)$/\1/p' "$rlog") of it the model, preemptions ${bound:-its own})"
 }
 
-M=db::loom_models::a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction
-red held-again src/db/memtable.rs "$M" "Causality violation" <<'EOF'
+red held-again src/db/memtable.rs \
+  db::loom_models::a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction \
+  "Causality violation" <<'EOF'
             s.page.store(e, AtomicOrdering::SeqCst);
 =>
             s.page.store(e, AtomicOrdering::Release);
 EOF
 
-red held-unheard src/db/memtable.rs "$M" "Causality violation" <<'EOF'
+red held-unheard src/db/memtable.rs \
+  db::loom_models::a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction \
+  "Causality violation" <<'EOF'
                     p => Some(p.max(e)),
 =>
                     p => Some(p.max(e)).filter(|_| false),
 EOF
 
-red given-up src/db/memtable.rs "$M" "Causality violation" <<'EOF'
+red given-up src/db/memtable.rs \
+  db::loom_models::a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction \
+  "Causality violation" <<'EOF'
         s.page.store(to, AtomicOrdering::SeqCst);
 =>
         s.page.store(to, AtomicOrdering::Relaxed);
