@@ -141,7 +141,7 @@ fn a_dirty_scan_a_put_lands_inside_hands_over_one_version() {
 #[test]
 fn a_cut_pass_leaves_a_frozen_tables_writes_owed_with_nothing_new_to_read() {
     const KEYS: u32 = 2000;
-    let d = std::env::temp_dir().join(format!("supdb-next-owed-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("supdb-next-owed-tail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
