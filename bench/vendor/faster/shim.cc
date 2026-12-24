@@ -92,19 +92,20 @@ typedef FASTER::device::FileSystemDisk<handler_t, 1073741824ull> disk_t;
 static constexpr uint32_t kKey = 16;
 static constexpr uint32_t kValue = 100;
 
+/// Two bytes at a time, since FASTER's hash multiplies once an element.
 class Key {
  public:
   explicit Key(const uint8_t* b) { std::memcpy(k_, b, kKey); }
   Key(const Key& other) { std::memcpy(k_, other.k_, kKey); }
   inline static constexpr uint32_t size() { return static_cast<uint32_t>(sizeof(Key)); }
   inline KeyHash GetHash() const {
-    return KeyHash{ Utility::FasterHash::compute(k_, kKey) };
+    return KeyHash{ Utility::FasterHash::compute(k_, kKey / 2) };
   }
   inline bool operator==(const Key& other) const { return std::memcmp(k_, other.k_, kKey) == 0; }
   inline bool operator!=(const Key& other) const { return !(*this == other); }
 
  private:
-  uint8_t k_[kKey];
+  uint16_t k_[kKey / 2];
 };
 
 class Value {
