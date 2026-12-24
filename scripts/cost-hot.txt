@@ -413,3 +413,12 @@ scan_at_probe::scans
 # open that takes flags: 26 instructions a file, in a function of its own.
 +merge: supdb::bytes::MmapBytes::open_store 0.02
 +land: supdb::bytes::MmapBytes::open_store 0.0105
+# Every file the segment work retires goes by one call, which counts an unlink
+# that fails and keeps it to be tried again: the unlink's own instructions are
+# counted under it, where they stood in `vault::remove_file`. A rename looks for
+# the file's guard again once it is made, and its body is a function of its own.
++land: supdb::db::Maint::unlink_retired 0.006
++land: supdb::db::Maint::retire_segs 0.0009
++land_many: supdb::db::Maint::unlink_retired 5.3
++land_many: supdb::db::Maint::retire_segs 0.75
++merge: supdb::db::vault::rename_only 0.013

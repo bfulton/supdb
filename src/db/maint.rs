@@ -2833,6 +2833,8 @@ impl Maint {
                 .map(|n| self.dir.join(n))
                 .collect()
         };
+        // Nothing is lent here: a turn of the loop is in no operation, and a
+        // landing's (`retire_covered`) has said it holds nothing.
         let mut tries = UNLINKS_A_TURN;
         self.unlinks_owed.retain_mut(|o| {
             if live.contains(&o.path) {
