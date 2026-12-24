@@ -197,3 +197,75 @@ fn killed_lives_leave_many_files_of_the_log_and_an_open_holds_few() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A run of ordered ingest whose file is made and whose next step finds no
+/// descriptor is not begun: the commit answers the limit and its file is
+/// gone, however often it is tried, and with a descriptor back the batch
+/// commits once.
+#[test]
+fn a_run_refused_as_it_begins_leaves_no_file() {
+    let _turn = LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = common::scratch("nofile-run");
+    let opts = Options {
+        one_file: false,
+        run_spare: false,
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        ..common::options()
+    };
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.append(b"a", b"first");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let runs = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|n| n.starts_with("direct-"))
+            .collect();
+        names.sort();
+        names
+    };
+    // The flushed run's, where its name stands until a later slot.
+    let stood = runs();
+    // Every number below the last one taken here is in use, so the limit
+    // says how many are left: one, for the file, and none for its watch.
+    let null = || std::fs::File::open("/dev/null");
+    let fill: Vec<_> = (0..64).map(|_| null().unwrap()).collect();
+    let last = std::os::fd::AsRawFd::as_raw_fd(fill.last().unwrap());
+    let mut was = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a limit read into a value of its type.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut was) }, 0);
+    lift(libc::rlimit {
+        rlim_cur: last as u64 + 2,
+        rlim_max: was.rlim_max,
+    });
+    {
+        let _one = null().expect("premise: one descriptor is left");
+        let e = null().expect_err("premise: and no second");
+        assert_eq!(e.raw_os_error(), Some(libc::EMFILE));
+    }
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        db.append(b"b", b"second");
+        answers.push(db.commit());
+    }
+    lift(was);
+    for a in answers {
+        let e = a.expect_err("no descriptor for the run's watch");
+        assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}");
+    }
+    assert_eq!(runs(), stood, "files of runs never begun");
+    db.append(b"b", b"second");
+    db.commit().unwrap();
+    drop((db, fill));
+    let db = Db::open(&dir, opts).unwrap();
+    let mut got = Vec::new();
+    db.read_all(b"b", |v| got.push(v.to_vec())).unwrap();
+    assert_eq!(got, [b"second".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

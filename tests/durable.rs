@@ -3024,6 +3024,42 @@ fn a_runs_first_write_that_failed_drops_the_run() {
     }
 }
 
+/// A run refused as it begins, its head already on the file and saying
+/// where the run starts, is no run to the open: the batch commits with the
+/// next run, and a store killed there opens with it once.
+#[test]
+fn a_run_refused_with_its_head_written_is_no_run_to_the_open() {
+    let d = scratch("dur-run-note");
+    let mut o = Options {
+        one_file: false,
+        sync: SyncPolicy::Always,
+        direct_ingest: true,
+        run_spare: false,
+        ..common::options()
+    };
+    o.segment.write_piece = 4096;
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.fail_next_run_note();
+    db.append(b"k1", b"v1");
+    injected(db.commit(), "the run's first commit");
+    let runs = || {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter(|n| n.starts_with("direct-"))
+            .count()
+    };
+    assert_eq!(runs(), 0, "the refused run's file is gone");
+    db.append(b"k1", b"again");
+    db.commit().expect("the commit after");
+    assert_eq!(runs(), 1, "premise: a run of its own");
+    db.crash();
+    let db = Db::open(&d, o).expect("one run in the history");
+    reads(&db, "k1", "again", "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A commit whose batch carries the run's file across a write piece, and
 /// whose piece write fails: the commit answers the device's error and
 /// commits nothing, the failure kept (`a_run_write_that_failed`), and the

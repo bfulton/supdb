@@ -3356,6 +3356,10 @@ impl SegmentWriter {
         let seed = seed.unwrap_or_else(|| draw_run_seed(seq));
         let note = run_note(seq, chained, Some(seed));
         self.out.patch_head(RUN_NOTE_OFF, &note)?;
+        if self.out.fault & RUN_FAULT_SEAM == RUN_FAULT_NOTE {
+            self.out.fault &= !RUN_FAULT_SEAM;
+            return Err(err("injected: the copy of a run's note was not written"));
+        }
         self.out.patch_head(RUN_NOTE_COPY, &note)?;
         self.run_start = Some((seq, chained));
         self.mark_seed = Some(seed);

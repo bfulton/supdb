@@ -445,6 +445,31 @@ fn a_failed_commit_of_a_run_gives_up_no_block_of_its_batch() {
     a_failed_commit_gives_up_no_block(Options::default(), false);
 }
 
+/// The file of a run that could not be begun is emptied before its name
+/// goes, so that a name a power cut brings back is no run to the open: read
+/// here through a second name of the file. One that cannot be emptied is
+/// kept for every call after to answer.
+#[test]
+fn a_run_not_begun_empties_its_file_before_its_name_goes() {
+    let dir = fresh("run-not-begun");
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let (tmp, second) = (dir.join("direct-77777777.tmp"), dir.join("second"));
+    std::fs::write(&tmp, [7; 5000]).unwrap();
+    std::fs::hard_link(&tmp, &second).unwrap();
+    let e = db.run_not_begun(&tmp, std::io::Error::other("the step's"));
+    assert_eq!(e.to_string(), "the step's");
+    assert!(!tmp.exists());
+    assert_eq!(std::fs::metadata(&second).unwrap().len(), 0);
+    assert!(db.lost.is_none());
+    // A directory in the file's place: no open of it writes.
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(tmp.join("in it"), b"x").unwrap();
+    db.run_not_begun(&tmp, std::io::Error::other("the step's"));
+    assert!(db.lost.is_some(), "kept");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A batch of an ordered run whose marker would take the run past its
 /// section's limit is refused at its commit, the store as it was: the
 /// marker is counted with the records it closes. Acknowledged, it was

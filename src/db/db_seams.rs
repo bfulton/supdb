@@ -2033,6 +2033,14 @@ impl Db {
         self.run_fault(RUN_FAULT_SHORT);
     }
 
+    /// A test's: the next run of ordered ingest is refused as it begins,
+    /// its note written in the head and the note's copy not.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_run_note(&mut self) {
+        self.run_fault_open = RUN_FAULT_NOTE;
+    }
+
     /// A test's: the next fdatasync of the direct run's file (as
     /// `fail_next_run_write` names it) fails, having synced nothing.
     #[cfg(feature = "testing")]
