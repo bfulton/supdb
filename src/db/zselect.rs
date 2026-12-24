@@ -1066,7 +1066,7 @@ pub struct Build {
     /// Builds collected since the last step that failed.
     pub failed: u32,
     /// How long the builds collected since the last step ran, summed: of
-    /// those that wrote a file.
+    /// those that wrote a file or that a merge took the partition of.
     pub spent: Duration,
 }
 

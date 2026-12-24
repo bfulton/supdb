@@ -643,7 +643,8 @@ fn a_builders_job_that_panics_is_said_ended() {
 }
 
 /// What the selector sizes its dwell by is reported by the collect of every
-/// build: how long each ran on its thread (`zselect::Build::spent`).
+/// build: how long each ran on its thread (`zselect::Build::spent`), one
+/// cancelled for the merge that took its partition too.
 #[test]
 fn the_builds_time_is_reported_to_the_selector() {
     let dir = std::env::temp_dir().join(format!("supdb-next-zspent-{}", std::process::id()));
@@ -667,7 +668,8 @@ fn the_builds_time_is_reported_to_the_selector() {
     let op = m.op();
     let part = (m.segs().iter().find(|s| s.level > 0)).cloned();
     drop(op);
-    m.z_start(part.expect("a partition"), ZKind::Build, false);
+    let part = part.expect("a partition");
+    m.z_start(part.clone(), ZKind::Build, false);
     let b = m.zbuild.take().expect("a build started");
     crate::bytes::wait_for("the build's end", || b.job.is_finished());
     let op = m.op();
@@ -677,6 +679,22 @@ fn the_builds_time_is_reported_to_the_selector() {
     assert!(wall > 0, "the premise: a build timed");
     let spent = m.z_report.spent.as_micros() as u64;
     assert_eq!(spent, wall);
+
+    m.z_report = zselect::Build::default();
+    Db::set_zhold(&m.shared.zbuild_hold, ZHOLD_START, true);
+    m.z_start(part, ZKind::Build, false);
+    let b = m.zbuild.take().expect("a build started");
+    b.cancel.store(true, AtomicOrdering::Release);
+    Db::set_zhold(&m.shared.zbuild_hold, ZHOLD_START, false);
+    crate::bytes::wait_for("the cancelled build's end", || b.job.is_finished());
+    let ran = b.started.elapsed();
+    let cancelled = |m: &Maint| m.shared.z.build_cancelled.load(AtomicOrdering::Relaxed);
+    let before = cancelled(m);
+    let op = m.op();
+    m.z_collect(b);
+    drop(op);
+    assert_eq!(cancelled(m), before + 1, "the premise: a build cancelled");
+    assert!(m.z_report.spent >= ran, "{:?}", m.z_report.spent);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

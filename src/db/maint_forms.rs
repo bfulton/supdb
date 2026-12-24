@@ -5573,6 +5573,7 @@ impl Maint {
             }
             Ok(zfile::Outcome::Cancelled) => {
                 zfile::ZEvents::add(&ev.build_cancelled, 1);
+                self.z_report.spent += started.elapsed();
                 // By the merge that took its partition (`z_cancel_inputs`),
                 // and not by a decision that wants no build: a build
                 // wasted, as one that ended past the landing is. One ahead
