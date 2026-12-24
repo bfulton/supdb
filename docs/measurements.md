@@ -1013,6 +1013,10 @@ pass's p99, and its rate beside LMDB at the suite's values, are behind for it
 (`ROADMAP.md`). A read takes fewer major faults than LMDB's at either value,
 0.78 and 0.81 against 0.84.
 
+Both RocksDB arms are here without a retired log kept to write over. The
+arms keep one, and run mix F faster for it ([the
+pairing](../bench/EVIDENCE.md#recycled-logs-under-a-memory-limit)).
+
 `sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000 --reps 3
 --arms supdb,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4 --passes
 read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and with

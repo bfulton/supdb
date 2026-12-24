@@ -75,13 +75,14 @@ better in seven of eight, the durable shuffled load 0.94x and 0.95x at a
 million and level at a hundred thousand, the other loads level
 (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-block16k SIZE --passes
 load,read,read-threaded,scan,mixes`, at `92e93ad8`). At ten and thirty
-thousand keys, durable, blocks of 4 KiB over 16 scan 0.64x-0.89x and read and
-load neither way (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-block4k
-SIZE --passes load,read,read-threaded,scan --reps 5`, at `d28ae0d1`). Under a
-bound of 1 GiB at ten million keys, blocks of 4 KiB over 16 read points
-1.36x-1.61x on one to three threads and scans 0.61x and 0.62x, the loads
-level or 1.1x (the same with `10000000 --bound 1073741824 --ops-div 10
---reps 2`, at `11082119`).
+thousand keys, durable, blocks of 4 KiB over 16 scan 0.64x-0.89x and read
+and load neither way (`bench/scripts/pair.sh rocksdb-tuned
+rocksdb-tuned-block4k SIZE --passes load,read,read-threaded,scan --reps 5`,
+at `d28ae0d1`). Under a bound of 1 GiB at ten million keys, blocks of 4 KiB
+over 16 read points 1.36x-1.61x on one to three threads and scans 0.61x and
+0.62x, the loads level or 1.1x (the same with `10000000 --bound 1073741824
+--ops-div 10 --reps 2`, at `11082119`, where neither side [kept a retired
+log](#recycled-logs-under-a-memory-limit)).
 
 **`bytes_per_sync`** (`bytespersync`): the durable loads 1.01x-1.10x with it,
 the rest level. **A cache of a third of the memory** over 256 MB
