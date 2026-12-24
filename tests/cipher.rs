@@ -6342,7 +6342,9 @@ fn a_retired_log_put_back_from_another_history_is_not_read() {
 fn a_changed_version_word_in_a_stores_envelope_is_damage() {
     let _one = one_at_a_time();
     let dir = common::scratch_name("version-word");
-    let mut db = Db::create(&dir, under(14)).unwrap();
+    // Envelopes by their names in the directory.
+    let opts = || common::files(under(14));
+    let mut db = Db::create(&dir, opts()).unwrap();
     for i in 0..2000 {
         db.put(&k(i), &v(i, 1));
     }
@@ -6362,7 +6364,7 @@ fn a_changed_version_word_in_a_stores_envelope_is_damage() {
         b[8] ^= 1;
         std::fs::write(dir.join(&name), &b).unwrap();
         // An index is made again; what is a segment's refuses.
-        if let Err(e) = Db::open(&dir, under(14)) {
+        if let Err(e) = Db::open(&dir, opts()) {
             assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{name}: {e}");
             refused += 1;
         }

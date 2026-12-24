@@ -2991,6 +2991,10 @@ fn a_seal_after_a_failed_seal_stands_in_the_room_the_failure_was_in() {
                 batch(&mut db, 0).unwrap();
                 db.flush().unwrap();
                 db.settle().unwrap();
+                // Its form file's build, where the options ask for one, syncs
+                // the data file too, and a sync of its own that fails is no
+                // commit's: over before the fault is armed.
+                db.zpages_settle().unwrap();
                 batches = 2;
             }
             batch(&mut db, batches - 1).unwrap();

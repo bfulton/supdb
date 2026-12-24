@@ -1892,6 +1892,180 @@ fn a_plan_that_lands_a_merge_gives_away_what_it_emptied() {
     }
 }
 
+/// The partitions that hold no key.
+fn empties(db: &mut Db) -> usize {
+    db.with_maint(|m| {
+        let empty = |s: &&std::sync::Arc<Seg>| s.level > 0 && s.blob.keys() == 0;
+        Ok(m.segs().iter().filter(empty).count())
+    })
+    .unwrap()
+}
+
+/// A store of `n` partitions of ten keys, a hundred apart, that joins none
+/// until `joins_on`, and whose merges take `cap` bytes.
+fn apart(d: &Path, model: &mut Model, n: u32, partition_on_flush: bool, cap: u64) -> Db {
+    let o = Options {
+        join_partitions: false,
+        partition_on_flush,
+        partition_bytes: Some(1 << 20),
+        l0_trigger: 64,
+        merge_bytes_cap: cap,
+        merge_parallel: 1,
+        ..opts()
+    };
+    let mut db = Db::create(d, o).unwrap();
+    for r in 0..n {
+        write(&mut db, model, r * 100..r * 100 + 10, 0);
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(db.levels(), (n as usize, 0), "premise");
+    db
+}
+
+fn joins_on(db: &mut Db) {
+    db.with_maint(|m| {
+        m.r.opts.join_partitions = true;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The keys from `r * 100 + from` of each range `r` deleted, and sealed.
+fn thin(db: &mut Db, model: &mut Model, ranges: &[u32], from: u32) {
+    for k in ranges.iter().flat_map(|r| r * 100 + from..r * 100 + 10) {
+        db.delete(&key(k));
+        model.remove(&key(k));
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+}
+
+/// A failed join keeps its own inputs from a settle's fold and no others,
+/// and none once one of them is gone.
+#[test]
+fn a_failed_join_holds_back_no_fold_but_its_own() {
+    // The failed join's inputs, and the ranges emptied after it.
+    for (inputs, gone) in [(0..2, [3, 4]), (0..5, [1, 3])] {
+        let d = scratch(&format!("fold-beside-{}", inputs.end));
+        let mut model = Model::new();
+        let mut db = apart(&d, &mut model, 6, true, MERGE_BYTES_CAP);
+        joins_on(&mut db);
+        db.with_maint(|m| {
+            let names = m.segs()[inputs.clone()].iter().map(|s| s.name.clone());
+            let names = names.collect();
+            m.not_yet_again(names, true);
+            for f in &mut m.failing {
+                f.until += std::time::Duration::from_secs(3600);
+            }
+            Ok(())
+        })
+        .unwrap();
+        thin(&mut db, &mut model, &gone, 0);
+        db.settle().unwrap();
+        assert_eq!(empties(&mut db), 0, "a join of {inputs:?} failed");
+        holds(&db, &model, "folded");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A settle that merges a range due by its deletes makes no fold that failed
+/// again before its wait is past, and merges the range where the failed fold
+/// was of it too.
+#[test]
+fn a_settle_with_a_range_due_makes_no_failed_fold_again() {
+    // Two clear of the failed fold's inputs, of which the seal's landing
+    // merges one, and one that is of them, which it leaves.
+    for due in [&[5, 6][..], &[2]] {
+        let d = scratch(&format!("fold-again-{}", due.len()));
+        let mut model = Model::new();
+        let mut db = apart(&d, &mut model, 8, true, 1);
+        thin(&mut db, &mut model, &[1], 0);
+        db.flush().unwrap();
+        assert_eq!((db.levels(), empties(&mut db)), ((8, 0), 1), "premise");
+        let links = |db: &Db| db.shared.refuse_links.1.load(AtomicOrdering::Acquire);
+        db.shared
+            .refuse_links
+            .0
+            .store(libc::ENOSPC, AtomicOrdering::Release);
+        joins_on(&mut db);
+        db.with_maint(|m| {
+            m.fold_emptied()?;
+            let joins: Vec<bool> = m.failing.iter().map(|f| f.join).collect();
+            assert_eq!(joins, [true], "premise: the fold failed");
+            let at = m.segs()[2].name.clone();
+            m.failing[0].until += std::time::Duration::from_secs(3600);
+            if !m.failing[0].inputs.contains(&at) {
+                m.failing[0].inputs.push(at);
+            }
+            Ok(())
+        })
+        .unwrap();
+        thin(&mut db, &mut model, due, 5);
+        let was = links(&db);
+        db.settle().unwrap();
+        assert_eq!(db.levels().1, 0, "ranges {due:?} merged");
+        if due.len() == 2 {
+            assert_eq!(links(&db), was, "the fold was made again");
+        }
+        holds(&db, &model, "settled");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A flush that does not partition, and an inline store's commit, land a
+/// merge that has ended, and give away what it emptied.
+#[test]
+fn a_flush_or_a_commit_that_lands_a_merge_gives_away_what_it_emptied() {
+    for commit in [false, true] {
+        let d = scratch(&format!("flush-lands-{commit}"));
+        let mut model = Model::new();
+        let mut db = apart(&d, &mut model, 8, false, MERGE_BYTES_CAP);
+        joins_on(&mut db);
+        db.hold_merge_landing(commit);
+        thin(&mut db, &mut model, &[1], 0);
+        db.with_maint(|m| {
+            // The seal's landing begins the merge its deletes make due.
+            m.join_seal(false)?;
+            assert_eq!((m.compacting.len(), m.l0_len()), (1, 1), "premise");
+            Ok(())
+        })
+        .unwrap();
+        if commit {
+            db.flush().unwrap();
+            assert_eq!(db.levels().1, 1, "premise: the flush left it in flight");
+            db.hold_merge_landing(false);
+        }
+        db.with_maint(|m| {
+            crate::bytes::wait_for("the merge's end", || m.merge_finished());
+            Ok(())
+        })
+        .unwrap();
+        if commit {
+            write(&mut db, &mut model, 0..1, 1);
+        } else {
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels().1, 0, "premise: it landed");
+        assert_eq!(empties(&mut db), 0, "commit {commit}");
+        // The join of the small ones left is landed by the next commit.
+        db.with_maint(|m| {
+            assert_eq!(m.compacting.len(), 1, "premise: a join begun");
+            crate::bytes::wait_for("the join's end", || m.merge_finished());
+            Ok(())
+        })
+        .unwrap();
+        let parts = db.levels().0;
+        write(&mut db, &mut model, 1..2, 1);
+        assert!(db.levels().0 < parts, "commit {commit}: the join stands");
+        holds(&db, &model, "given away");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Emptied partitions count for no bytes where a join is chosen and where it
 /// is begun: on a filesystem of no links, whose joins are merges, a run of
 /// them longer than an output's bytes in files is joined, and not asked for
