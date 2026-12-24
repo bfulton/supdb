@@ -2326,6 +2326,10 @@ pub struct IdleWakes {
     /// The jobs it found handed when it read its channel again past the
     /// idle flag, where it would otherwise have slept (`Maint::second_look_due`).
     pub late_jobs: u64,
+    /// The looks at whether a trim may be due (`Maint::trim_ask`), and
+    /// those that asked the trim thread.
+    pub trim_asks: u64,
+    pub trim_wants: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
@@ -2353,6 +2357,8 @@ pub(super) struct IdleCounts {
     pub(super) held: AtomicU64,
     pub(super) floor_looks: AtomicU64,
     pub(super) late_jobs: AtomicU64,
+    pub(super) trim_asks: AtomicU64,
+    pub(super) trim_wants: AtomicU64,
 }
 
 impl IdleCounts {
@@ -2373,6 +2379,8 @@ impl IdleCounts {
             held: g(&self.held),
             floor_looks: g(&self.floor_looks),
             late_jobs: g(&self.late_jobs),
+            trim_asks: g(&self.trim_asks),
+            trim_wants: g(&self.trim_wants),
             upkeep_parks: g(&lend.parks),
             upkeep_sleeps: g(&lend.sleeps),
             upkeep_wakes: g(&lend.wakes),

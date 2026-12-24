@@ -1578,7 +1578,7 @@ pub(super) struct Shared {
     pub(super) room_trim_asks: AtomicU64,
     pub(super) trim_returned: AtomicU64,
     /// The next look is a landing's, for the room, with no stride to wait
-    /// for; or that of a store about to go quiet, whose freed memory
+    /// for but what turnover lets stand (`Trim::rest`); or that of a store about to go quiet, whose freed memory
     /// nothing is about to take again (`TrimFor`).
     pub(super) trim_for_room: std::sync::atomic::AtomicBool,
     pub(super) trim_for_quiet: std::sync::atomic::AtomicBool,
@@ -1586,10 +1586,14 @@ pub(super) struct Shared {
     /// (`Reader::leave_forms`) since the segment work last looked at what
     /// is resident.
     pub(super) handles_freed: AtomicUsize,
-    /// The most the store has held in its caches since its last trim, with
-    /// what its handles freed, as the segment work's looks found it
+    /// Of `handles_freed`, the memos', which are in no count of what the
+    /// caches hold: told to the trim at the segment work's next look
+    /// (`Trim::freed`).
+    pub(super) memos_freed: AtomicUsize,
+    /// The most the store has held in its caches since its last trim
     /// (`Shared::own_bytes`): the most of the allocator's free memory that
-    /// is the store's own, and what its close trims by (`TrimAtClose`).
+    /// is the store's own, and what the segment work's looks
+    /// (`Maint::trim_ask`) and its close (`TrimAtClose`) trim by.
     pub(super) own_most: AtomicUsize,
     /// The looks the thread made at the allocator, those that trimmed and
     /// those that found too little free to, and the time they took
@@ -1856,7 +1860,8 @@ impl Resident {
 
 /// Who asked for a look at the allocator: a handle's frees or the segment
 /// work's look, which wait for a stride; a landing, for a room that fell
-/// short, which waits for none; and the segment work about to go quiet.
+/// short, which waits for no more than what turnover has shown is taken
+/// again (`Trim::rest`); and the segment work about to go quiet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TrimFor {
     Stride,
@@ -1897,12 +1902,11 @@ pub(super) struct Trim {
     /// The last look: what it read, the bytes the caches held beside it,
     /// and when.
     pub(super) looked: Option<(Resident, usize, std::time::Instant)>,
-    /// The bytes handles have freed as they went over the store's life, and
-    /// as many of them as the last look was made after. A handle's memo is
-    /// in no count of the caches: resident at the look and still, it showed
-    /// as nothing moved (`worth`), and a store at rest kept the memos of
-    /// every handle that had gone. A form's are counted twice, which brings
-    /// a look forward.
+    /// The bytes of the handles' memos freed as they went over the store's
+    /// life, and as many of them as the last look was made after. A memo is
+    /// in no count of the caches (`Shared::cached_bytes`): resident at the
+    /// look and still, it showed as nothing moved (`worth`), and a store at
+    /// rest kept the memos of every handle that had gone.
     pub(super) freed: usize,
     pub(super) freed_then: usize,
 }
@@ -1953,11 +1957,40 @@ impl Trim {
         let Some((was, had, at)) = self.looked else {
             return true;
         };
-        let moved = anon.saturating_sub(was.anon)
-            + had.saturating_sub(cached)
-            + self.freed.wrapping_sub(self.freed_then);
+        let moved = anon.saturating_sub(was.anon) + had.saturating_sub(cached) + self.memos_left();
         moved >= due.saturating_sub(was.beyond) / 2
             || now.saturating_duration_since(at) >= TRIM_LOOK_AGAIN
+    }
+
+    /// The bytes of memos freed since the last look.
+    pub(super) fn memos_left(&self) -> usize {
+        self.freed.wrapping_sub(self.freed_then)
+    }
+
+    /// `look` for the trim thread, on a copy put back, so that the segment
+    /// work's look, which tells the shared one what it saw (`saw`), waits
+    /// for no trim; a peak it told meanwhile of what the last trim left is
+    /// kept, where this look has not judged it, and so are the floor a moved
+    /// limit set (`Db::limit_moved`) and what handles have freed, which is
+    /// the next look's.
+    pub(super) fn look_of(
+        shared: &std::sync::Mutex<Trim>,
+        stride: usize,
+        most: usize,
+        of: TrimFor,
+        read: impl Fn() -> Option<(Resident, usize, std::time::Instant)>,
+        trim: impl FnOnce(),
+    ) -> Option<usize> {
+        let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut own = *lock();
+        let gave = own.look(stride, most, of, read, trim);
+        let mut now = lock();
+        if let (None, Some((_, _, seen)), Some(_)) = (gave, now.gave, own.gave) {
+            own.saw(seen);
+        }
+        (own.least, own.freed) = (now.least, now.freed);
+        *now = own;
+        gave
     }
 
     /// One look at what is resident beyond use (`read`), and the pages given
@@ -2013,21 +2046,9 @@ impl Trim {
 /// heap's top.
 pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     let t = std::time::Instant::now();
-    // Copied out and put back, since only this thread writes it and the
-    // segment work's look does not wait for a trim. The floor a moved limit
-    // sets meanwhile (`Db::limit_moved`) is kept.
     let read = || heap::resident().map(|r| (r, shared.cached_bytes(), std::time::Instant::now()));
-    let lock = || shared.trim.lock().unwrap_or_else(|e| e.into_inner());
-    let mut trim = *lock();
     let most = shared.trim_most.load(AtomicOrdering::Relaxed);
-    let gave = trim.look(stride, most, of, read, heap::trim);
-    {
-        let mut now = lock();
-        trim.least = now.least;
-        // What went while the pages were given back is the next look's.
-        trim.freed = now.freed;
-        *now = trim;
-    }
+    let gave = Trim::look_of(&shared.trim, stride, most, of, read, heap::trim);
     if let Some(gave) = gave {
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
         shared
@@ -3016,10 +3037,12 @@ impl Shared {
         stride > 0 && self.handles_freed.load(AtomicOrdering::SeqCst) >= stride.div_ceil(2)
     }
 
-    /// The most the store has held since its last trim, now counted in:
-    /// what the caches hold and `left`, what the handles that went freed.
-    pub(super) fn own_bytes(&self, left: usize) -> usize {
-        let now = self.cached_bytes() + left;
+    /// The most the store has held since its last trim, what the caches
+    /// hold now counted in: asked by a handle that goes before its forms do
+    /// (`Reader::leave_forms`), by the segment work's looks and at the
+    /// close.
+    pub(super) fn own_bytes(&self) -> usize {
+        let now = self.cached_bytes();
         self.own_most
             .fetch_max(now, AtomicOrdering::Relaxed)
             .max(now)

@@ -781,9 +781,10 @@ impl Drop for CopyCharge {
 /// tables the room those bytes then took. Where the top fell, what of the
 /// others' growth is the allocator's free pages is the library's to give
 /// back before the tables are squeezed for it: the trim thread is asked,
-/// once a reading, to trim whatever the allocator holds free, past the
-/// stride a handle's ask waits for (`Options::forms_trim_bytes`). No limit
-/// read, no top and no ask.
+/// once a reading, to trim what the allocator holds free without waiting
+/// for the stride a handle's ask waits for (`Options::forms_trim_bytes`),
+/// but for what earlier trims gave back and saw taken again
+/// (`TrimFor::Room`). No limit read, no top and no ask.
 #[cold]
 #[inline(never)]
 pub(super) fn room_reread(

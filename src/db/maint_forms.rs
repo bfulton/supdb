@@ -4983,16 +4983,40 @@ impl Maint {
     /// since the look before, with no commit and no cache grown or shrunk,
     /// has nothing about to take the memory again (`TrimFor::Quiet`), and
     /// the loop does not sleep for good before one look has found it so
-    /// (`clock_due`).
+    /// (`clock_due`). At most once a period: a loop that looks again at the
+    /// floor calls it each turn, as one that handles left something to look
+    /// at does until the period is up (`fall_asleep`). And only for a store
+    /// that held a stride since its last trim (`Shared::own_bytes`): the
+    /// walk and the trim take the lock of every arena, for as long as what
+    /// the whole program has free in it takes, and a smaller store has left
+    /// it nothing to give back; or for one whose handles left half a stride
+    /// of memos since the last look, which are in no count of what it held.
     pub(super) fn trim_ask(&mut self, now: std::time::Instant) {
         let stride = self.opts.forms_trim_bytes;
         if stride == 0 {
             return;
         }
+        if self
+            .trim_last
+            .is_some_and(|t| now.saturating_duration_since(t) < SHORT_LOOK_PERIOD)
+        {
+            return;
+        }
+        self.trim_last = Some(now);
         // Taken before the look, so that a handle that goes meanwhile is
         // counted toward the next.
         let left = self.shared.handles_freed.swap(0, AtomicOrdering::SeqCst);
-        self.shared.own_bytes(left);
+        IdleCounts::add(&self.shared.idle.trim_asks);
+        let memos = self.shared.memos_freed.swap(0, AtomicOrdering::Relaxed);
+        let memos = {
+            let mut trim = self.shared.trim.lock().unwrap_or_else(|e| e.into_inner());
+            trim.freed = trim.freed.wrapping_add(memos);
+            trim.memos_left()
+        };
+        if self.shared.own_bytes() < stride && memos < stride.div_ceil(2) {
+            self.trim_clock = false;
+            return;
+        }
         let Some(anon) = heap::resident_anon() else {
             return;
         };
@@ -5010,7 +5034,6 @@ impl Maint {
         let trim = {
             let mut trim = self.shared.trim.lock().unwrap_or_else(|e| e.into_inner());
             trim.saw(anon);
-            trim.freed = trim.freed.wrapping_add(left);
             *trim
         };
         self.trim_clock = !stood && trim.could(anon, stride);
@@ -5024,6 +5047,7 @@ impl Maint {
                 .store(true, AtomicOrdering::Release);
         }
         self.shared.trim_wanted.store(true, AtomicOrdering::Release);
+        IdleCounts::add(&self.shared.idle.trim_wants);
         if let Some(t) = self.shared.trim_thread.get() {
             t.unpark();
         }

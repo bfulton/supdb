@@ -931,6 +931,17 @@ impl Maint {
     }
 }
 
+impl Db {
+    /// `Shared::own_bytes` as the store closes, with the memos of the
+    /// handles that went since the last look, which no cache's count has.
+    pub(super) fn own_at_close(&self) -> usize {
+        let trim = self.shared.trim.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.own_bytes()
+            + trim.memos_left()
+            + self.shared.memos_freed.load(AtomicOrdering::Relaxed)
+    }
+}
+
 /// Dropping a `Db` without `close` commits nothing more: what is staged
 /// is lost, what is committed stays where its policy put it, and under
 /// `SyncPolicy::Explicit` what the log holds goes to its file, unsynced.
@@ -968,8 +979,7 @@ impl Drop for Db {
         // work writing the directory of a store whose lock was given up.
         let upkeeps = self.stop_upkeep();
         self.stop_trimmer();
-        let left = self.shared.handles_freed.load(AtomicOrdering::Relaxed);
-        self.trim_at_close.own = self.shared.own_bytes(left + self.fs().cache_bytes.get());
+        self.trim_at_close.own = self.own_at_close();
         let ahead = self.fs().ahead.borrow_mut().take();
         let builders = ahead.and_then(|a| self.end_builder(a));
         // The segment work's stop joins every seal and merge in flight,
