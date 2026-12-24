@@ -856,6 +856,8 @@ pub enum Calls {
     All(libc::c_long),
     /// `mmap` of a file, shared: a store's own memory is mapped still.
     SharedMaps,
+    /// `madvise` with this advice.
+    Advice(libc::c_int),
 }
 
 /// From here on `calls` made by this thread, and by the threads it starts,
@@ -880,6 +882,14 @@ pub fn refuse(calls: Calls, code: i32) {
             op(EQ, u32::MAX, 3, 0),
             op(LOAD, 16 + 8 * 3, 0, 0),
             op(ANY_BIT, libc::MAP_SHARED as u32, 0, 1),
+            refused,
+            served,
+        ],
+        Calls::Advice(advice) => vec![
+            op(LOAD, 0, 0, 0),
+            op(EQ, libc::SYS_madvise as u32, 0, 3),
+            op(LOAD, 16 + 8 * 2, 0, 0),
+            op(EQ, advice as u32, 0, 1),
             refused,
             served,
         ],
