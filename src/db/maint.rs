@@ -1324,6 +1324,7 @@ impl Maint {
             watch_rest: std::time::Duration::ZERO,
             trim_stands: None,
             trim_clock: false,
+            trim_last: None,
             floor_look: false,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
@@ -1843,10 +1844,8 @@ impl Maint {
         self.r.reads_pinned();
         // SAFETY: this handle is pinned for its operation, as the publish
         // below reads the state.
-        let live = std::sync::Arc::ptr_eq(
-            &unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) }.mem,
-            table,
-        );
+        let now = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
+        let live = std::sync::Arc::ptr_eq(&now.mem, table);
         let fresh = if live {
             SealCounts::add(&self.shared.seal_counts.landing_tables, 1);
             // Bound by its records as every table the writer makes is
@@ -1858,7 +1857,10 @@ impl Maint {
                 // What a merge over the set this publishes would hold for
                 // its cuts, which the room a fresh table is given leaves
                 // out.
-                &segs,
+                Standing {
+                    segs: &segs,
+                    ..self.shared.standing(now)
+                },
                 &self.shared.seal_counts.publishes,
                 Platform::Unread(&self.shared.table_pool.3),
             )?;
@@ -2710,8 +2712,8 @@ impl Maint {
             // store far from its limit pays the question alone.
             if Options::room_near(&self.shared.table_pool) {
                 // SAFETY: just published, and this operation is pinned.
-                let live = &unsafe { &*p }.mem;
-                room_reread(&self.opts, &self.shared, live, &segs);
+                let st = unsafe { &*p };
+                room_reread(&self.opts, &self.shared, &st.mem, self.shared.standing(st));
             }
             retire_state(&self.shared, cur_p);
             break;

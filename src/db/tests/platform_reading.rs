@@ -112,7 +112,7 @@ fn every_owner_is_out_of_the_memory_stated() {
         unsafe { src.free(block, bytes) };
     }
     let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
-    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 0, 128]);
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 0, 128, 0]);
     assert_eq!(budget(&own).budget, LEAVES - (255 << 20));
     // The blocks no form has, until their pages go back.
     let block = || FormBuf::<u8>::with_capacity(256 << 10, own.form_pool());
@@ -120,6 +120,14 @@ fn every_owner_is_out_of_the_memory_stated() {
     assert_eq!(own.by_owner()[7], ("forms' pool", 1 << 20));
     assert_eq!(budget(&own).budget, LEAVES - (256 << 20));
     own.formed().expect("made by the first").release();
+    // The replaced forms, those a pin keeps and those the next publish
+    // retires.
+    own.forms_kept.store(256 * MB, at);
+    own.forms_over.store(512 * MB, at);
+    assert_eq!(own.by_owner()[9].1, 768 << 20);
+    assert_eq!(budget(&own).budget, LEAVES - ((255 + 768) << 20));
+    own.forms_kept.store(0, at);
+    own.forms_over.store(0, at);
     assert_eq!(budget(&own).budget, LEAVES - (255 << 20));
 
     // The caches' floors, ten megabytes each, of which they hold two and
@@ -148,7 +156,8 @@ fn every_owner_is_out_of_the_memory_stated() {
     // (the writer's cache two megabytes, the handles' four, the memos 122);
     // and no step: what they hold has nothing unseen in it.
     let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
-    let top = |own: &StoreBytes| opts.room_top(&pool, 0, 0, 0, Platform::Unread(own));
+    let top =
+        |own: &StoreBytes| opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Unread(own));
     let others = STATED / 20 + ((254 + 2 + 4 + 122) << 20);
     assert_eq!(top(&own) as u64, (STATED - others) / 3);
     let grants = || [0, 1].map(|i| own.cache_grants[i].load(at));
@@ -399,6 +408,179 @@ fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
     drop(db);
     let db = Db::open(&d, opts).unwrap();
     assert_eq!(own(&db), 1 << 27, "opened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The tables' room is what the others leave, less the tables replaced that
+/// a pin holds and what the block caches were granted and have not taken;
+/// and a store no pin holds a table of reads the room it did.
+#[test]
+fn a_table_a_pin_holds_and_a_grant_not_taken_are_out_of_the_tables_room() {
+    const LIMIT: u64 = 3 << 30;
+    let d = std::env::temp_dir().join(format!("supdb-next-pinned-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_room(LIMIT, 100 << 20, 0);
+    let opts = Options {
+        zpages_inject: Some(inject),
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let pool = db.shared.table_pool.clone();
+    let top = |standing: Standing<'_>| {
+        opts.room_top(&pool, 1 << 30, 0, standing, Platform::Unread(&pool.3)) as u64
+    };
+    let named = |db: &Db| {
+        let _in = db.r.entered();
+        let st = db.r.state();
+        (top(db.shared.standing(st)), top(Standing::segs(&st.segs)))
+    };
+    let (now, all) = named(&db);
+    assert_eq!(now, all, "no table is a pin's");
+    // What the store's tables hold, and of it what the state names.
+    let tables = |db: &Db| {
+        let _in = db.r.entered();
+        let named = db.shared.standing(db.r.state()).tables;
+        let counted = pool.1.as_ref().unwrap().load(AtomicOrdering::Relaxed);
+        (counted, named.expect("the premise: a caller holds").0)
+    };
+    let room = pool.2.as_ref().unwrap();
+    let most = |held: u64| (LIMIT - (200 << 20) - held) / 3;
+    let fill = |db: &mut Db| {
+        for k in 0..2000u32 {
+            db.put(&k.to_be_bytes(), &[7u8; 512]);
+        }
+        db.commit().unwrap();
+    };
+    for snapshot in [false, true] {
+        fill(&mut db);
+        let a = db.reader().unwrap();
+        // A handle inside an operation, and one a snapshot is all of.
+        let pin = if snapshot {
+            a.set_isolation(Isolation::Snapshot);
+            assert!(a.scan(b"", 10, |_, _| {}).unwrap() > 0);
+            None
+        } else {
+            Some(a.entered())
+        };
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (counted, named_too) = tables(&db);
+        if !snapshot {
+            assert_eq!(counted, named_too, "kept for the upkeep's look");
+        }
+        // The look past it, which keeps it no more.
+        for _ in 0..2 {
+            assert!(db.scan(b"", 100, |_, _| {}).unwrap() > 0);
+            fill(&mut db);
+        }
+        db.settle().unwrap();
+        let (counted, others) = tables(&db);
+        let held = (counted - others) as u64;
+        assert!(held > 4 << 20, "the premise: {held} B held");
+        let (now, all) = named(&db);
+        assert!(
+            (all - now).abs_diff(held / 3) <= 1,
+            "{all} and {now}, {held} held"
+        );
+        // And the live table's top as a freeze and its landing leave it.
+        room.reach.store(0, AtomicOrdering::Relaxed);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        // So it is by each of the writer's readings alone: a fresh table's,
+        // the one before a seal's copy, and a table's on its way to its top.
+        for by in 0..4 {
+            db.mem_bytes = db.mem_bytes.max(SEAL_CAP_FLOOR);
+            let op = db.op();
+            let mem = db.state().mem.clone();
+            room.reach.store(0, AtomicOrdering::Relaxed);
+            let live = &mem.charge;
+            if by > 0 {
+                live.set_room(usize::MAX - 1, 0);
+            }
+            let top = match by {
+                0 => live.top(),
+                1 => db.fresh_table().unwrap().charge.top(),
+                2 => {
+                    assert!(db.charge_copy(&mem).is_some());
+                    live.top()
+                }
+                _ => {
+                    assert!(!db.room_floor());
+                    live.top()
+                }
+            };
+            assert!(top as u64 <= most(held), "{by}: {top} with {held} held");
+            drop(op);
+        }
+        drop(pin);
+        drop(a);
+        fill(&mut db);
+        db.settle().unwrap();
+        let (now, all) = named(&db);
+        assert_eq!(now, all, "the pin gone, and its table");
+    }
+    let of = &db.shared.retired_forms.bytes;
+    assert!(std::sync::Arc::ptr_eq(of, &db.shared.own().forms_kept));
+    let (_, all) = named(&db);
+    let unfilled = &db.shared.own().unfilled;
+    unfilled.fetch_add(90 << 20, AtomicOrdering::Relaxed);
+    let less = all - named(&db).1;
+    unfilled.fetch_sub(90 << 20, AtomicOrdering::Relaxed);
+    assert_eq!(less, 30 << 20);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A state names each of its tables once, one in two of its lists with it.
+#[test]
+fn a_replaced_tables_copy_is_left_out_once() {
+    let standing = |tables| Standing { segs: &[], tables };
+    assert_eq!(standing(None).replaced(900, 50), (0, 50));
+    assert_eq!(standing(Some((900, 50))).replaced(900, 50), (0, 50));
+    // Of 600 replaced bytes 40 are a copy's, and no part of the copies.
+    assert_eq!(standing(Some((300, 10))).replaced(900, 50), (600, 10));
+    // Counts read while a table comes or goes.
+    assert_eq!(standing(Some((901, 60))).replaced(900, 50), (0, 50));
+}
+
+/// A frozen table a seal still has is one of the store's own and no pin's,
+/// where no look of the upkeep's keeps it too.
+#[test]
+fn a_frozen_table_is_no_pins() {
+    let d = std::env::temp_dir().join(format!("supdb-next-frozen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        freeze_settles: true,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..2000u32 {
+        db.put(&k.to_be_bytes(), &[7u8; 512]);
+    }
+    db.commit().unwrap();
+    let a = db.reader().unwrap();
+    let pin = a.entered();
+    db.hold_seal_landing(true);
+    let sealed = db.seal();
+    let op = db.op();
+    let st = db.r.state();
+    let kept = (st.frozen.len(), st.replaced().len());
+    let named = db.shared.standing(st).tables;
+    let counted = db.shared.own().tables.load(AtomicOrdering::Relaxed);
+    let frozen_bytes: usize = st.frozen.iter().map(|t| t.charge.bytes()).sum();
+    db.hold_seal_landing(false);
+    drop(op);
+    drop(pin);
+    drop(a);
+    sealed.unwrap();
+    db.settle().unwrap();
+    assert_eq!(kept, (1, 0), "the premise: frozen, and in no look's list");
+    assert!(frozen_bytes > 1 << 20, "{frozen_bytes}");
+    assert_eq!(named.map(|t| t.0), Some(counted));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

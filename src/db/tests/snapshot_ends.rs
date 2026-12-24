@@ -1284,6 +1284,32 @@ fn a_landings_table_is_stamped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// And the one a rollback makes.
+#[test]
+fn a_rollbacks_table_is_stamped() {
+    let (dir, mut db) = fixture("snapshot-ends-rollback-table", inline());
+    fill(&mut db, 1);
+    let was = {
+        let _op = db.op();
+        db.state().mem.born
+    };
+    // Out of order, which no run of ordered ingest takes.
+    db.put(b"b", b"1");
+    db.put(b"a", b"1");
+    db.rollback().unwrap();
+    let r = db.reader().unwrap();
+    r.snapshot();
+    assert!(!r.state().mem.ordered, "premise: a table of the hashed way");
+    let (born, end) = (r.state().mem.born, r.upto.get());
+    assert!(
+        born > was && born <= end,
+        "the rollback's table {born}, after {was}, of {end}"
+    );
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A segment returned to the plain mapping (`Db::key_check_return`) is one
 /// no older snapshot reaches: what is replaced in it waits for none.
 #[test]
@@ -1568,9 +1594,10 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The bytes of forms allocated, each once: the writer's table's, the
-/// state's and the replaced ones that wait.
-fn forms_allocated(db: &Db) -> usize {
+/// The bytes of the forms the census finds, each at its first owner: the
+/// writer's table, the handles', the state, what waits retired, and the
+/// retired states last.
+fn forms_of(db: &Db, owners: &[&str]) -> usize {
     // As the store counts them (`Reader::fbytes`).
     let counted = if db.opts.counts_capacity() {
         "_cap"
@@ -1579,14 +1606,18 @@ fn forms_allocated(db: &Db) -> usize {
     };
     db.memory_census()
         .iter()
-        .filter(|(k, _)| {
-            k.ends_with(counted)
-                && ["tab_", "tabshared_", "pub_", "retf_"]
-                    .iter()
-                    .any(|pre| k.starts_with(pre))
-        })
+        .filter(|(k, _)| k.ends_with(counted) && owners.iter().any(|o| k.starts_with(o)))
         .map(|(_, v)| *v as usize)
         .sum()
+}
+
+fn forms_allocated(db: &Db) -> usize {
+    forms_of(db, &["tab_", "tabshared_", "pub_", "retf_", "rets_"])
+}
+
+/// The forms a retired state alone keeps, which the bound does not count.
+fn forms_uncounted(db: &Db) -> usize {
+    forms_of(db, &["rets_"])
 }
 
 /// Under a cursor at rest whose pin has no end a pass that files writes to every block copies
@@ -1624,6 +1655,596 @@ fn a_grown_budget_lets_a_standing_cursor_hold_no_more() {
             ..inline()
         },
     );
+}
+
+/// What a cursor at rest keeps of the forms is held to the share across
+/// freezes, whose states publish no form, so that no publish retires what
+/// the state before one held.
+#[test]
+fn freezes_beside_a_standing_cursor_keep_a_share_of_the_forms() {
+    let budget = 1 << 20;
+    let (dir, mut db) = published(
+        "snapshot-ends-freezes",
+        Options {
+            scan_cache_bytes: budget,
+            ..inline()
+        },
+    );
+    let sh = db.shared.clone();
+    let r = db.reader().unwrap();
+    let round = |db: &mut Db, round: u8| {
+        // A fifth of the blocks, another each round.
+        let from = u32::from(round) % 5 * 800;
+        for i in from..from + 800 {
+            db.put(&i.to_be_bytes(), &[round; 100]);
+        }
+        db.commit().unwrap();
+        db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+        db.flush().unwrap();
+    };
+    for n in 2..12 {
+        round(&mut db, n);
+    }
+    let before = forms_allocated(&db);
+    let mut c = endless(&r);
+    assert!(c.next_value().unwrap().is_some());
+    let mut most = 0;
+    for n in 12..42 {
+        round(&mut db, n);
+        most = most.max(forms_allocated(&db));
+        assert_eq!(forms_uncounted(&db), 0, "round {n}");
+    }
+    assert!(before > budget / 4, "premise: {before} bytes of forms");
+    assert!(
+        most <= before + budget / 4 + (32 << 10),
+        "{before} bytes of forms before the cursor and {most} beside it"
+    );
+    let mut n = 1;
+    while c.next_value().unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 4000);
+    drop(c);
+    assert_eq!(waits(&sh), [0; 5]);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same where the writer drops its forms whole after each freeze, and
+/// builds them all again over the states a cursor keeps with theirs.
+#[test]
+fn forms_dropped_whole_beside_a_standing_cursor_are_counted() {
+    let budget = 1 << 20;
+    let (dir, mut db) = published(
+        "snapshot-ends-dropped",
+        Options {
+            scan_cache_bytes: budget,
+            ..inline()
+        },
+    );
+    let sh = db.shared.clone();
+    let r = db.reader().unwrap();
+    let round = |db: &mut Db, round: u8| {
+        for i in (0..4000u32).step_by(3) {
+            db.put(&i.to_be_bytes(), &[round; 100]);
+        }
+        db.commit().unwrap();
+        db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+        db.put(&5u32.to_be_bytes(), &[round; 100]);
+        db.commit().unwrap();
+        let most = forms_allocated(db);
+        db.flush().unwrap();
+        let _op = db.op();
+        db.drop_blocks();
+        most
+    };
+    let before = (2..6).map(|n| round(&mut db, n)).max().unwrap();
+    let mut c = endless(&r);
+    assert!(c.next_value().unwrap().is_some());
+    let most = (6..36).map(|n| round(&mut db, n)).max().unwrap();
+    assert!(before > budget / 8, "premise: {before} bytes of forms");
+    // The forms that passed the share were a round's.
+    assert!(
+        most <= 2 * before + budget / 4,
+        "{before} bytes of forms a round before the cursor and {most} beside it"
+    );
+    drop(c);
+    assert_eq!(waits(&sh), [0; 5]);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With no budget to take a share of, what a cursor at rest keeps is a
+/// fixed least or a share of what the writer's cache holds.
+#[test]
+fn a_store_with_no_budget_bounds_what_a_standing_cursor_holds() {
+    let (dir, mut db) = published(
+        "snapshot-ends-no-budget",
+        Options {
+            scan_cache_auto: false,
+            ..inline()
+        },
+    );
+    let sh = db.shared.clone();
+    let kept = || sh.retired_forms.bytes.load(AtomicOrdering::Relaxed);
+    let round = |db: &mut Db, round: u8| {
+        for i in 0..4000u32 {
+            db.put(&i.to_be_bytes(), &[round; 100]);
+        }
+        db.commit().unwrap();
+        sees(db, round);
+        db.put(&5u32.to_be_bytes(), &[round; 100]);
+        db.commit().unwrap();
+    };
+    let r = db.reader().unwrap();
+    round(&mut db, 2);
+    round(&mut db, 3);
+    let before = forms_allocated(&db);
+    let mut c = endless(&r);
+    assert!(c.next_value().unwrap().is_some());
+    let mut most = 0;
+    for n in 4..40 {
+        round(&mut db, n);
+        most = most.max(kept());
+    }
+    let least = HELD_FORMS_LEAST;
+    assert!(
+        most > least / 2 && most <= least + before,
+        "{most} bytes kept, {before} stood"
+    );
+    drop(c);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A form the writer lets go of is retired where the state does not publish
+/// it, and is the next publish's to retire where it does; the writer's
+/// drop of all it holds leaves none to that publish.
+#[test]
+fn a_form_the_writer_lets_go_of_is_retired_once() {
+    let (dir, mut db) = published("snapshot-ends-leave", inline());
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    sees_all(&db);
+    for _ in 0..2 {
+        db.put(&5u32.to_be_bytes(), &[2; 100]);
+        db.commit().unwrap();
+        sees_all(&db);
+    }
+    let r = db.reader().unwrap();
+    sees_all(&r);
+    let sh = db.shared.clone();
+    let kept = || sh.retired_forms.bytes.load(AtomicOrdering::Relaxed);
+    let _op = db.op();
+    let own = |b: usize| {
+        let tables = db.fs().tables.borrow();
+        let held = tables[0].borrow();
+        held.as_ref().unwrap().slots[b].clone().unwrap()
+    };
+    let (one, two) = (own(0), own(1));
+    assert_eq!(kept(), 0);
+    assert!(!db.leave_form(0, 0, &one), "published");
+    assert_eq!(kept(), 0);
+    assert!(db.leave_form(0, 0, &two), "another is published there");
+    assert!(db.leave_form(usize::MAX, 0, &one), "none is");
+    assert_eq!(kept(), db.fbytes(&one) + db.fbytes(&two));
+    // What a close trims by is the allocator's part of the forms.
+    assert_eq!(db.own_at_close(), sh.heap_forms());
+    {
+        let tables = db.fs().tables.borrow();
+        let mut held = tables[0].borrow_mut();
+        let t = held.as_mut().unwrap();
+        let bytes = db.fbytes(t.slots[2].as_ref().unwrap());
+        db.convert_settled(0, 2, t);
+        assert!(matches!(t.slots[2].as_deref(), Some(Cached::Block(_))));
+        assert_eq!(sh.own().forms_over.load(AtomicOrdering::Relaxed), bytes);
+        // One the state publishes no more, held by a reader's walk.
+        let walked = t.slots[3].clone().unwrap();
+        db.publish_marker(0, 3);
+        let before = kept();
+        db.unlist(0, 3, t);
+        assert_eq!(kept(), before + db.fbytes(&walked), "unlisted");
+    }
+    db.drop_blocks();
+    assert_eq!(sh.own().forms_over.load(AtomicOrdering::Relaxed), 0);
+    drop((one, two, _op, r));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The shed to a budget lets go of a form of another partition than the one
+/// in hand as it does of one of that partition's own.
+#[test]
+fn a_form_shed_from_another_partition_is_retired_as_well() {
+    let budget = 64 << 20;
+    let (dir, db) = published(
+        "snapshot-ends-shed",
+        Options {
+            partition_bytes: Some(64 << 10),
+            scan_cache_bytes: budget,
+            ..inline()
+        },
+    );
+    let mut db = db;
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    sees_all(&db);
+    db.commit().unwrap();
+    let _op = db.op();
+    let kept = || {
+        let bytes = &db.shared.retired_forms.bytes;
+        bytes.load(AtomicOrdering::Relaxed)
+    };
+    let tables = db.fs().tables.borrow();
+    // What readers' walks hold of the second partition, which the state
+    // publishes no more.
+    let walked: Vec<_> = {
+        let second = tables[1].borrow();
+        let slots = &second.as_ref().unwrap().slots;
+        (0..slots.len()).filter_map(|b| slots[b].clone()).collect()
+    };
+    for b in 0..walked.len() {
+        db.publish_marker(1, b);
+    }
+    let of = |forms: &[std::sync::Arc<Cached>]| -> usize {
+        let forms = forms.iter().filter(|f| !matches!(***f, Cached::Clean));
+        forms.map(|f| db.fbytes(f)).sum()
+    };
+    let bytes = of(&walked);
+    assert!(bytes > 0, "premise");
+    let before = kept();
+    let mut held = tables[0].borrow_mut();
+    let t = held.as_mut().unwrap();
+    // No form of the first is published either, nor held but by its table.
+    for b in 0..t.slots.len() {
+        db.publish_marker(0, b);
+    }
+    let own = kept() - before;
+    db.set_cache_bytes(db.fs().cache_bytes.get() + budget);
+    db.shed(0, 0, t);
+    drop(held);
+    let left = tables[1].borrow();
+    assert!(left.as_ref().unwrap().slots.iter().all(|s| s.is_none()));
+    assert_eq!(kept(), before + own + bytes);
+    drop(left);
+    drop((walked, tables, _op));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sees_all(r: &Reader) {
+    assert_eq!(
+        r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap(),
+        4000
+    );
+}
+
+/// Past the share nobody makes a form or a larger one of what stands: not a
+/// scan, a pass that files, the fill or the builder ahead. The count of
+/// what waits is raised by hand, so that all of them are asked past it.
+#[test]
+fn past_the_share_no_form_is_made() {
+    let budget = 8 << 20;
+    let ahead = |upkeep| Options {
+        scan_cache_ahead: true,
+        scan_cache_ahead_min_blocks: 0,
+        ahead_in_core_scans_div: 0,
+        scan_cache_bytes: budget,
+        upkeep,
+        ..Options::default()
+    };
+    let scans = Options {
+        forms_from_reader_scans: 0,
+        ..Options::default()
+    };
+    // With a handle to publish to every form of the writer's is held by the
+    // state too, and with none it is the writer's alone.
+    for (n, (opts, live)) in [
+        (inline(), true),
+        (inline(), false),
+        (scans.clone(), true),
+        (scans, false),
+        (ahead(Upkeep::Inline), true),
+        (ahead(Upkeep::Background(1)), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (dir, mut db) = published(
+            &format!("snapshot-ends-makers-{n}"),
+            Options {
+                // The store's own: a budget given binds, and a bound cache
+                // converts nothing.
+                scan_cache_auto_bytes: budget,
+                seal_bytes: 256 << 20,
+                ..opts
+            },
+        );
+        let r = live.then(|| db.reader().unwrap());
+        // `per` writes to a block a commit, and every way a form is asked for.
+        let round = |db: &mut Db, round: u8, per: u32| {
+            for i in (0..4000u32).filter(|i| i % 64 < per) {
+                db.put(&i.to_be_bytes(), &[round; 100]);
+            }
+            db.commit().unwrap();
+            if let Some(r) = &r {
+                sees_all(r);
+            }
+            // A short one, which starts the builder ahead of it.
+            db.scan(b"", 3, |_: &[u8], _: &[u8]| {}).unwrap();
+            db.settle().unwrap();
+            sees_all(db);
+        };
+        let sh = db.shared.clone();
+        let past = |by: usize| {
+            let bytes = &sh.retired_forms.bytes;
+            bytes.store(by, AtomicOrdering::Relaxed);
+        };
+        // The writer's sparse forms and its copies.
+        let made = |db: &Db| {
+            let (_, sparse, copies, _) = db.block_cache_kinds();
+            (sparse, copies)
+        };
+        for i in 2..6 {
+            round(&mut db, i, 6);
+        }
+        assert_eq!(made(&db), (63, 0), "{n}: premise");
+        past(budget);
+        for (i, per) in [(6, 12), (7, 24), (8, 40)] {
+            round(&mut db, i, per);
+            let (sparse, copies) = made(&db);
+            assert_eq!(copies, 0, "{n}: made larger at {per} a block");
+            assert!(!live || sparse == 0, "{n}: {sparse} copied to write into");
+        }
+        // A state anew, which the builder starts at once for each.
+        db.flush().unwrap();
+        {
+            let _op = db.op();
+            db.drop_blocks();
+        }
+        for i in 9..12 {
+            round(&mut db, i, 6);
+            assert_eq!(made(&db), (0, 0), "{n}: made anew");
+        }
+        past(0);
+        for i in 12..12 + SHARE_TURNS as u8 {
+            round(&mut db, i, 6);
+        }
+        let (sparse, copies) = made(&db);
+        assert_eq!(sparse + copies, 63, "{n}: made again within it");
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The tables of partitions a merge rewrote go whole, and the forms in them
+/// that the state before it alone keeps, for a cursor, are counted.
+#[test]
+fn forms_of_partitions_rewritten_beside_a_standing_cursor_are_counted() {
+    let (dir, mut db) = published(
+        "snapshot-ends-rebase",
+        Options {
+            partition_bytes: Some(64 << 10),
+            l0_trigger: 1,
+            ..inline()
+        },
+    );
+    let r = db.reader().unwrap();
+    // A form for every block, published.
+    for round in 2..4 {
+        for i in (0..4000u32).step_by(7) {
+            db.put(&i.to_be_bytes(), &[round; 100]);
+        }
+        db.commit().unwrap();
+        sees_all(&db);
+    }
+    db.commit().unwrap();
+    let layout = |db: &Db| {
+        let _op = db.op();
+        db.state().layout.clone()
+    };
+    let before = layout(&db);
+    let held = forms_allocated(&db);
+    assert!(held > 64 << 10, "premise: {held} bytes of forms");
+    let mut c = endless(&r);
+    assert!(c.next_value().unwrap().is_some());
+    // A key more in every block, so that each is cut anew.
+    for i in (0..4000u32).step_by(16) {
+        db.put(&[&i.to_be_bytes()[..], b"+"].concat(), &[4; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.scan(b"", 1, |_: &[u8], _: &[u8]| {}).unwrap();
+    let after = layout(&db);
+    assert!(
+        before.iter().all(|l| !after.contains(l)),
+        "premise: {before:?} and {after:?}"
+    );
+    // A job that ends lets go of the state it started from; what the cursor
+    // keeps stays.
+    let t = std::time::Instant::now();
+    while forms_uncounted(&db) > 0 {
+        let left = forms_uncounted(&db);
+        assert!(t.elapsed().as_secs() < 20, "{left} bytes uncounted");
+        std::thread::yield_now();
+    }
+    drop(c);
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bound under the store's own threads: freezes, merges and the
+/// upkeep's fills beside a cursor at rest, with every kind of form.
+#[test]
+fn merges_and_fills_beside_a_standing_cursor_keep_a_share_of_the_forms() {
+    for upkeep in [Upkeep::Background(1), Upkeep::Inline] {
+        let budget = 2 << 20;
+        let (dir, mut db) = published(
+            &format!("snapshot-ends-merges-{upkeep:?}"),
+            Options {
+                scan_cache_bytes: budget,
+                upkeep,
+                seal_bytes: 256 << 10,
+                partition_bytes: Some(64 << 10),
+                l0_trigger: 2,
+                ..Options::default()
+            },
+        );
+        let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
+        let mut x = 1u32;
+        // New keys as well, for partitions to be cut anew.
+        let mut keys = 4000u32;
+        let mut round = |db: &mut Db, round: u8, most: &mut usize| {
+            for _ in 0..8 {
+                for _ in 0..500 {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    db.put(&((x >> 8) % keys).to_be_bytes(), &[round; 100]);
+                }
+                db.commit().unwrap();
+                keys += 50;
+                db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+                o.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+                *most = forms_allocated(db).max(*most);
+            }
+        };
+        let (mut before, mut most) = (0, 0);
+        for n in 2..12 {
+            round(&mut db, n, &mut before);
+        }
+        let mut c = endless(&r);
+        assert!(c.next_value().unwrap().is_some());
+        for n in 12..52 {
+            round(&mut db, n, &mut most);
+        }
+        assert!(
+            most <= 2 * before + budget / 4,
+            "{upkeep:?}: {before} bytes of forms before the cursor and {most} beside it"
+        );
+        drop(c);
+        drop((r, o));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A caller stands where its pin has no end: a snapshot's, which reaches
+/// nothing published since, does not, nor does the engine's own.
+#[test]
+fn a_caller_stands_with_no_end_alone() {
+    let (dir, mut db) = fixture("snapshot-ends-stands", inline());
+    // A key for the scan that makes the cursor.
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let stands = || db.shared.readers.a_caller_stands();
+    let r = db.reader().unwrap();
+    assert!(!stands(), "a handle at rest");
+    r.snapshot();
+    assert!(!stands(), "a snapshot");
+    r.release();
+    {
+        let _op = db.op();
+        assert!(!stands(), "the writer");
+    }
+    {
+        let mut c = endless(&r);
+        let _ = c.next_value().unwrap();
+        assert!(stands(), "a cursor made in a scan");
+    }
+    {
+        let mut c = r.cursor(b"", usize::MAX);
+        let _ = c.next_value().unwrap();
+        assert!(!stands(), "a cursor at rest, which reaches its state alone");
+    }
+    assert!(!stands());
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same where the writes stay in the live table, so that a block with
+/// no form is one a scan and a fill would build with bytes of its own, by
+/// the writer's thread and by the upkeep's.
+#[test]
+fn nothing_is_built_beside_a_standing_cursor_past_the_share() {
+    for upkeep in [Upkeep::Inline, Upkeep::Background(1)] {
+        let budget = 800 << 10;
+        let (dir, mut db) = published(
+            &format!("snapshot-ends-built-{upkeep:?}"),
+            Options {
+                scan_cache_bytes: budget,
+                upkeep,
+                forms_from_reader_scans: 0,
+                ..inline()
+            },
+        );
+        let sh = db.shared.clone();
+        let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
+        // Every third key, a few to a block's form, and the rest as filled.
+        let filed = |db: &mut Db, round: u8| {
+            for from in 0..4 {
+                for i in (from * 3..4000u32).step_by(12) {
+                    db.put(&i.to_be_bytes(), &[round; 100]);
+                }
+                db.commit().unwrap();
+                db.scan(b"", 1, |_: &[u8], _: &[u8]| {}).unwrap();
+            }
+        };
+        let look = |r: &Reader, round: u8| {
+            let mut n = 0u32;
+            r.scan(b"", usize::MAX, |k: &[u8], v: &[u8]| {
+                assert_eq!(k, n.to_be_bytes());
+                assert_eq!(
+                    v,
+                    [if n.is_multiple_of(3) { round } else { 1 }; 100],
+                    "key {n}"
+                );
+                n += 1;
+            })
+            .unwrap();
+            assert_eq!(n, 4000);
+        };
+        for _ in 0..2 {
+            filed(&mut db, 2);
+            look(&db, 2);
+        }
+        let before = forms_allocated(&db);
+        let mut c = endless(&r);
+        assert!(c.next_value().unwrap().is_some());
+        let mut most = 0;
+        for round in 3..9 {
+            filed(&mut db, round);
+            most = most.max(forms_allocated(&db));
+            look(&db, round);
+            most = most.max(forms_allocated(&db));
+            look(&o, round);
+        }
+        assert!(
+            most <= before + budget / 4 + (32 << 10),
+            "{upkeep:?}: {before} bytes of forms before the cursor and {most} beside it"
+        );
+        while c.next_value().unwrap().is_some() {}
+        drop(c);
+        assert_eq!(waits(&sh), [0; 5]);
+        look(&db, 8);
+        let after = forms_allocated(&db);
+        assert!(
+            after > before / 2,
+            "{upkeep:?}: built again: {after} of {before}"
+        );
+        look(&o, 8);
+        drop((r, o));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn copies_a_share(name: &str, budget: usize, opts: Options) {

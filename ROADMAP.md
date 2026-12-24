@@ -515,6 +515,12 @@ such citation to its commit.
   the key section's headers and leaves the rest to a verify paced behind the
   reads. Done when the open is level with the comparators with the passes
   after it no slower.
+- [ ] **Opening at first read costs the point reads after it.** Under
+  `KeyCheck::AtFirstRead`, at ten million keys under 1 GiB, point reads are
+  slower than the default's in every pair of two sittings, while the open is
+  several times faster in both load orders. Done when the open keeps its
+  gain and no read cell is slower past the pairing's lean, with a shuffled
+  read cell in the suite.
 - [ ] **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one
   run in twenty-eight of three million keys is killed in `beside-rewrite`,
   the group's anonymous memory going from 83 to 252 MB in 0.58 s (`sh

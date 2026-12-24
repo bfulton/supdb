@@ -1324,7 +1324,10 @@ pub struct Options {
     /// forms or form files take (`settle_room_bytes`) and what another cache
     /// was granted and has not filled. It grows by an eighth of that budget
     /// at a time, the room read again at every crossing, and binds only once
-    /// the room is under an eighth of what it already allows. An eighth of the limit bound at three million keys
+    /// the room is under an eighth of what it already allows. What it has
+    /// grown by gives way where the tables, the forms pins keep or anyone
+    /// else come to hold half the margin (`Reader::hold_grown`), and comes
+    /// back by the same steps. An eighth of the limit bound at three million keys
     /// under 1.25 GiB, where the store and a cache of its own size fit:
     /// after the lag sweep's full rewrite the pass's working set was 388 MB
     /// of forms against a budget of 160, and the bound cache shed what the
@@ -3437,11 +3440,11 @@ impl Options {
         &self,
         pool: &TablePool,
         cap: usize,
-        segs: &[std::sync::Arc<Seg>],
+        standing: Standing<'_>,
         landings: &AtomicU64,
         platform: Platform<'_>,
     ) -> std::io::Result<MemTable> {
-        self.table_of(self.shared_writers, pool, cap, segs, landings, platform)
+        self.table_of(self.shared_writers, pool, cap, standing, landings, platform)
     }
 
     /// A fresh live table of the kind asked for: `shared`, the handles'
@@ -3450,8 +3453,8 @@ impl Options {
     /// (`share_on_write`) for what its writer last chose (`Db::fresh_table`).
     ///
     /// Its top is the room's, read here where the tables that stand are in
-    /// reach of the top last read (`room_near`) over `segs`, the set a merge
-    /// would walk (`merge_reserve`); out of reach it is the top last read.
+    /// reach of the top last read (`room_near`) over what `standing` names, the
+    /// set a merge would walk among it (`merge_reserve`); out of reach it is the top last read.
     /// An open hands down the one reading it took (`Platform`).
     ///
     /// Read before the table is made, since a shared one's index is never
@@ -3464,13 +3467,13 @@ impl Options {
         shared: bool,
         pool: &TablePool,
         cap: usize,
-        segs: &[std::sync::Arc<Seg>],
+        standing: Standing<'_>,
         landings: &AtomicU64,
         platform: Platform<'_>,
     ) -> std::io::Result<MemTable> {
         let room = blocks::Charge::new(&Default::default());
         if Options::room_near(pool) {
-            self.room_for(pool, &room, segs, landings, platform);
+            self.room_for(pool, &room, standing, landings, platform);
         } else if let Some(last) = &pool.2 {
             room.set_room(
                 last.top.load(AtomicOrdering::Relaxed),
@@ -3525,20 +3528,20 @@ impl Options {
         &self,
         pool: &TablePool,
         charge: &blocks::Charge,
-        segs: &[std::sync::Arc<Seg>],
+        standing: Standing<'_>,
         landings: &AtomicU64,
         platform: Platform<'_>,
     ) {
         let Some(room) = pool.2.as_ref() else {
             return;
         };
-        let reserve = merge_reserve(segs, self.partition_limit(), self.merges_most());
+        let reserve = merge_reserve(standing.segs, self.partition_limit(), self.merges_most());
         let read = room.ordered(&mut || {
             let top = self.room_top(
                 pool,
                 reserve,
                 landings.load(AtomicOrdering::Relaxed),
-                pieces_standing(segs),
+                standing,
                 platform,
             );
             charge.set_room(top, reserve);
@@ -3585,9 +3588,12 @@ impl Options {
     /// table of ordered ingest, which is its run's file and no block of
     /// the store's, takes none either.
     ///
-    /// Two things more are left out. The seals' copies of frozen tables
+    /// Four things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
-    /// and none of the three, with the next seal's ahead of it. And, in the reserve's place where it is the
+    /// and none of the three, with the next seal's ahead of it. The tables
+    /// replaced that a pin still holds, which are the tables' bytes too and
+    /// none of the three (`Standing`). What the block caches were granted
+    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's place where it is the
     /// larger, the step: the most the others and the kernel have grown
     /// between two readings of this store (`Room`); under a memory stated,
     /// whose owners are counted and not read, the reserve alone.
@@ -3598,9 +3604,10 @@ impl Options {
         pool: &TablePool,
         reserve: u64,
         landings: u64,
-        pieces: usize,
+        standing: Standing<'_>,
         platform: Platform<'_>,
     ) -> usize {
+        let pieces = pieces_standing(standing.segs);
         let Some(kept) = pool.2.as_ref() else {
             return usize::MAX;
         };
@@ -3612,7 +3619,11 @@ impl Options {
         // tables' bytes and out of the others', and taken out of the room
         // here, since a copy stands beside the three tables and is none of
         // them.
-        let mut copies = kept.copies.load(AtomicOrdering::Relaxed) as u64;
+        let copies = kept.copies.load(AtomicOrdering::Relaxed);
+        // And a table replaced that a pin still holds, with its copy: it is
+        // none of the three either, and stands until the pin goes.
+        let (replaced, copies) = standing.replaced(tables as usize, copies);
+        let mut copies = copies as u64;
         // And the copy the next seal will make, taken as the largest one
         // made so far, while fewer than two stand: the kept table's and
         // the frozen one's are the most that do, one frozen table standing
@@ -3656,7 +3667,10 @@ impl Options {
                 None => return unread(),
             },
         };
-        let others = anon.saturating_sub(tables);
+        // What the block caches were granted and have not taken is in no
+        // reading, and theirs to take unasked.
+        let unfilled = pool.3.unfilled.load(AtomicOrdering::Relaxed) as u64;
+        let others = anon.saturating_sub(tables).saturating_add(unfilled);
         let held = others.saturating_add(kernel);
         // What the others may take before the next reading: the most they
         // have between two so far, or the merge's cuts where a store with
@@ -3676,7 +3690,8 @@ impl Options {
         let room = limit
             .saturating_sub(held)
             .saturating_sub(back)
-            .saturating_sub(copies);
+            .saturating_sub(copies)
+            .saturating_sub(replaced as u64);
         let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
         kept.pieces(pieces, held, top);

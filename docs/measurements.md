@@ -1337,8 +1337,7 @@ faults fall to none from 0.0053.
 
 Forms are fitted to their budget only where the store is short of memory
 (`Options::forms_fit_when_short`): the segment work asks once a second
-whether the partitions' raw bytes exceed the controller's budget, and the
-trim thread starts at the first look that finds it short.
+whether the partitions' raw bytes exceed the controller's budget.
 
 At ten million keys under 1.25 GiB E reads 1.11x and 1.31x, ahead in all
 four pairs, with a half and three fifths of the major faults; the point

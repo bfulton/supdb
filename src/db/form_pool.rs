@@ -21,12 +21,11 @@
 //! One short lock a class: under it a stack is pushed, popped or cut, and
 //! nothing is mapped, advised or allocated.
 
-use super::{blocks, forked};
+use super::*;
 use crate::sync::Mutex;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The blocks' lengths: four a doubling where that is whole pages. The
@@ -99,7 +98,7 @@ impl Class {
     fn with<R>(&self, f: impl FnOnce(&mut Free) -> R) -> R {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         let r = f(&mut free);
-        self.warm.store(free.warm.len(), Ordering::Relaxed);
+        self.warm.store(free.warm.len(), AtomicOrdering::Relaxed);
         r
     }
 
@@ -143,7 +142,7 @@ impl Class {
     /// as `most` says of so many, the longest idle first. They are the
     /// caller's, to `give`.
     pub(super) fn idle(&self, most: impl FnOnce(usize) -> usize) -> Vec<usize> {
-        let mut out = Vec::with_capacity(self.warm.load(Ordering::Relaxed));
+        let mut out = Vec::with_capacity(self.warm.load(AtomicOrdering::Relaxed));
         self.with(|f| {
             let due = f.low.min(f.was);
             let n = due.min(most(due)).min(out.capacity());
@@ -156,7 +155,7 @@ impl Class {
 
     /// Every warm block, as `idle` answers some.
     pub(super) fn all(&self) -> Vec<usize> {
-        let mut out = Vec::with_capacity(self.warm.load(Ordering::Relaxed));
+        let mut out = Vec::with_capacity(self.warm.load(AtomicOrdering::Relaxed));
         self.with(|f| {
             let n = f.warm.len().min(out.capacity());
             out.extend(f.warm.drain(..n));
@@ -210,7 +209,13 @@ pub(super) struct FormPool {
     forks: u64,
     /// The bytes given back over the pool's life.
     given: AtomicU64,
+    heap: Heap,
 }
+
+/// The bytes the allocator holds of the buffers too small for a block, on a
+/// line of its own: every thread that makes a form writes it.
+#[repr(align(128))]
+struct Heap(AtomicUsize);
 
 impl FormPool {
     pub(super) fn new() -> Arc<FormPool> {
@@ -221,6 +226,7 @@ impl FormPool {
             page: blocks::page_size(),
             forks: forked::forks_now(),
             given: AtomicU64::new(0),
+            heap: Heap(AtomicUsize::new(0)),
         })
     }
 
@@ -257,7 +263,7 @@ impl FormPool {
             .unwrap_or_else(|e| e.into_inner())
             .push(at);
         let (size, n) = (SIZES[c], CHUNK / SIZES[c]);
-        let total = self.cut[c].fetch_add(n, Ordering::Relaxed) + n;
+        let total = self.cut[c].fetch_add(n, AtomicOrdering::Relaxed) + n;
         // Room past what there is, so that a class that grows a mapping at a
         // time moves its stacks once a doubling.
         self.classes[c].grow(
@@ -304,14 +310,36 @@ impl FormPool {
             let pages = |p, len| unsafe { blocks::give_pages(p as *mut u8, len) };
             bytes += k.give(size, of(k, size), pages);
         }
-        self.given.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.given.fetch_add(bytes as u64, AtomicOrdering::Relaxed);
         bytes
     }
 
     /// The idle blocks' bytes whose pages are resident.
     pub(super) fn idle_bytes(&self) -> usize {
-        let of = |(k, size): (&Class, &usize)| k.warm.load(Ordering::Relaxed) * size;
+        let of = |(k, size): (&Class, &usize)| k.warm.load(AtomicOrdering::Relaxed) * size;
         self.classes.iter().zip(&SIZES).map(of).sum()
+    }
+
+    /// The bytes of the pool the kernel has resident, asked of it for each
+    /// run of mappings that lie together. A block's length does not say it:
+    /// a buffer need not fill its block.
+    #[cfg(target_os = "linux")]
+    pub(super) fn resident_bytes(&self) -> usize {
+        let mut at = {
+            let chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            chunks.clone()
+        };
+        at.sort_unstable();
+        at.chunk_by(|a, b| a + CHUNK == *b)
+            .map(|run| blocks::resident_of(run[0] as *mut u8, run.len() * CHUNK))
+            .sum()
+    }
+
+    /// Where the kernel cannot be asked, every mapped byte, as
+    /// `blocks::mapped_resident_bytes` answers.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.bytes().mapped
     }
 
     pub(super) fn bytes(&self) -> PoolBytes {
@@ -322,9 +350,14 @@ impl FormPool {
         }
     }
 
+    /// The allocator's bytes of this pool's buffers.
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.heap.0.load(AtomicOrdering::Relaxed)
+    }
+
     /// The bytes given back over the pool's life.
     pub(super) fn given(&self) -> u64 {
-        self.given.load(Ordering::Relaxed)
+        self.given.load(AtomicOrdering::Relaxed)
     }
 }
 
@@ -451,6 +484,9 @@ impl<T: Copy> FormBuf<T> {
             if !matches!(Self::whose(&to.pool, want), Whose::Heap) {
                 to.pool = None;
             }
+            if let Some(pool) = &to.pool {
+                pool.heap.0.fetch_add(want, AtomicOrdering::Relaxed);
+            }
             let layout = Self::layout(want);
             // SAFETY: a layout of `want` bytes, which are some.
             let p = unsafe { std::alloc::alloc(layout) };
@@ -557,8 +593,13 @@ impl<T: Copy> Drop for FormBuf<T> {
             (Whose::Pool(c), Some(pool)) => pool.put(c, p),
             // SAFETY: mapped by `regrow` with this length.
             (Whose::Map, _) => unsafe { blocks::free(p.as_ptr(), bytes, true) },
-            // SAFETY: the allocator's, by `regrow` with this layout.
-            _ => unsafe { std::alloc::dealloc(p.as_ptr(), Self::layout(bytes)) },
+            (_, pool) => {
+                // SAFETY: the allocator's, by `regrow` with this layout.
+                unsafe { std::alloc::dealloc(p.as_ptr(), Self::layout(bytes)) };
+                if let Some(pool) = pool {
+                    pool.heap.0.fetch_sub(bytes, AtomicOrdering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -683,7 +724,7 @@ mod tests {
         let used = pool
             .cut
             .iter()
-            .filter(|n| n.load(Ordering::Relaxed) > 0)
+            .filter(|n| n.load(AtomicOrdering::Relaxed) > 0)
             .count();
         assert!(used > SIZES.len() / 2, "premise: {used} classes");
         drop(all);
@@ -754,6 +795,13 @@ mod tests {
         let mapped = p.bytes().mapped;
         drop(blocks(&pool, n, SIZE));
         assert_eq!(p.bytes().mapped, mapped);
+        // The allocator's part, while it stands.
+        let mut small = FormBuf::<u32>::with_capacity(8, &pool);
+        assert_eq!(p.heap_bytes(), 32);
+        small.reserve_exact(100);
+        assert_eq!(p.heap_bytes(), 400);
+        small.reserve_exact(4 << 10);
+        assert_eq!(p.heap_bytes(), 0, "grown to a block");
     }
 
     /// A child forked with the pool takes nothing of it and gives nothing

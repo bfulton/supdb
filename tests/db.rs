@@ -10952,7 +10952,7 @@ fn given_up_under_a_pin(pin: &str) {
             held.scan(b"", 1, kv(made)).unwrap();
         }
     }
-    let begun = db.forms_trims_begun();
+    let mut begun = db.forms_trims_begun();
     db.add_upkeep_wait(3_600_000_000_000);
     assert_eq!(db.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
     db.put(&key(2), b"c");
@@ -10965,14 +10965,16 @@ fn given_up_under_a_pin(pin: &str) {
         wait_for("the store looking again beside the cursor", || {
             idle(&watch).floor_looks > looks
         });
-        assert!(db.forms_waiting_trim() > 0, "{pin}: it holds the copies");
-        assert_eq!(db.forms_trims_begun(), begun, "{pin}: and none is asked");
+        // The trims begun are the segment work's looks' too, which a stride
+        // of one byte has ask at any time: what waits is the forms' alone.
+        let waits = db.forms_waiting_trim();
+        assert!(waits > 0, "{pin}: it holds the copies, and none is asked");
+        begun = db.forms_trims_begun();
         drop(cursor.take());
     }
-    wait_past("the trim the freed forms asked for", begun, || {
-        db.forms_trims_begun()
+    wait_for("the trim the freed forms asked for", || {
+        db.forms_waiting_trim() == 0 && db.forms_trims_begun() > begun
     });
-    assert_eq!(db.forms_waiting_trim(), 0, "{pin}: asked once");
     drop(cursor);
 }
 

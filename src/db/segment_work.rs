@@ -1542,6 +1542,8 @@ pub(super) struct Maint {
     /// to look at again (`clock_due`).
     pub(super) trim_stands: Option<(u64, usize, usize)>,
     pub(super) trim_clock: bool,
+    /// When `trim_ask` last looked.
+    pub(super) trim_last: Option<std::time::Instant>,
     /// The last quiet sweep left something a read in flight holds, and
     /// the park it asked for is a look again at the floor, no sleep
     /// (`fall_asleep`).

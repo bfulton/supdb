@@ -974,7 +974,9 @@ fn a_grant_held_or_given_back_is_of_the_whole_budget() {
     let before = a.cache_budget();
     assert_eq!(before, grown - grown / 3, "the premise: a share");
     let room = 4 * grown as u64;
+    a.fs().auto_cut.set(1 << 20);
     assert!(a.grant_copies(room, before), "the premise: a grant");
+    a.fs().auto_base.set(grown);
     let granted = a.cache_budget();
     let own = db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) as u64;
     let step = zselect::grow_step(room, own) as usize;
@@ -1030,6 +1032,8 @@ fn a_cache_grows_by_steps_and_leaves_out_what_another_was_granted() {
     let over = (1 << 20) + 1;
     let op = db.op();
     db.r.set_cache_bytes(over);
+    // What it was short by before is no part of what it grows to.
+    db.r.fs().auto_cut.set(step);
     assert!(db.r.grow_auto_budget());
     assert_eq!(db.r.cache_budget(), over + step, "a step and not the room");
     assert_eq!(unfilled(&db), step);
@@ -1071,6 +1075,108 @@ fn a_cache_grows_by_steps_and_leaves_out_what_another_was_granted() {
     db.r.set_cache_bytes(over + 1);
     assert_eq!(unfilled(&db), step - 1);
     db.r.set_cache_bytes(0);
+    drop(op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A budget grown into room the others then take is cut by what the memory
+/// is read short, to the store's own at the least, the part not filled
+/// first of all; and it comes back by steps where the room does.
+#[test]
+fn a_grown_budget_gives_way_to_what_the_others_come_to_hold() {
+    const MIB: usize = 1 << 20;
+    let d = std::env::temp_dir().join(format!("supdb-next-gives-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let op = db.op();
+    let (r, at) = (&db.r, AtomicOrdering::Relaxed);
+    db.shared.auto_cache_bytes.store(100 * MIB, at);
+    r.set_cache_bytes(260 * MIB);
+    r.fs().auto_own.set(100 * MIB);
+    r.fs().auto_grown.set(300 * MIB);
+    r.grant_to(300 * MIB);
+    let unfilled = || db.shared.own().unfilled.load(at);
+    assert_eq!((r.cache_budget(), unfilled()), (300 * MIB, 40 * MIB));
+    // Of a gibibyte, 64 the margin: 920 held and 40 promised is the whole.
+    let read = |anon: usize| zselect::Budget::of(1 << 30, (anon * MIB) as u64, None);
+    r.hold_grown(&read(920));
+    assert_eq!(r.cache_budget(), 300 * MIB, "nothing short");
+    r.hold_grown(&read(970));
+    assert_eq!(r.cache_budget(), 250 * MIB, "short by fifty");
+    assert_eq!(unfilled(), 0, "and nothing promised");
+    // The cache as it was brought to its budget, and the others' growth
+    // past all it has to give.
+    r.set_cache_bytes(250 * MIB);
+    r.hold_grown(&read(960));
+    assert_eq!(r.cache_budget(), 250 * MIB, "the memory as it was left");
+    r.hold_grown(&read(1000));
+    assert_eq!(r.cache_budget(), 210 * MIB, "short by forty more");
+    r.hold_grown(&read(4000));
+    assert_eq!(r.cache_budget(), 100 * MIB, "the store's own");
+    // Room again: a step of what there is, at least of the store's own, and
+    // no further than where it was.
+    r.set_cache_bytes(100 * MIB);
+    r.hold_grown(&read(560));
+    assert_eq!(r.cache_budget(), 150 * MIB, "an eighth of four hundred");
+    assert_eq!(unfilled(), 50 * MIB);
+    r.set_cache_bytes(150 * MIB);
+    r.hold_grown(&read(955));
+    assert_eq!(r.cache_budget(), 155 * MIB, "and no more than there is");
+    for _ in 0..20 {
+        r.hold_grown(&read(0));
+    }
+    assert_eq!(r.cache_budget(), 300 * MIB, "where it had grown to");
+    r.set_cache_bytes(0);
+    r.grant_to(0);
+    drop(op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The look at a grown budget is the commit's, and reads the store's own
+/// memory: of one stated, what its other owners came to hold.
+#[test]
+fn a_commit_looks_at_what_the_others_hold_of_a_stated_memory() {
+    const MIB: usize = 1 << 20;
+    let d = std::env::temp_dir().join(format!("supdb-next-looks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        memory_budget: Some(1 << 30),
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let op = db.op();
+    let (r, at) = (&db.r, AtomicOrdering::Relaxed);
+    let own = db.shared.auto_cache_bytes.load(at);
+    r.fs().auto_own.set(own);
+    r.fs().auto_grown.set(own + 300 * MIB);
+    r.hold_budget_look();
+    assert_eq!(r.cache_budget(), own + 300 * MIB, "room for all of it");
+    // Looked at just now.
+    db.shared.own().forms_kept.fetch_add(1100 * MIB, at);
+    let now = std::time::Instant::now();
+    r.fs().credit_looked.set(Some(now + SETTLE_ROOM_PERIOD));
+    r.hold_budget_look();
+    assert_eq!(r.cache_budget(), own + 300 * MIB, "not looked at again");
+    r.fs().credit_looked.set(None);
+    r.hold_budget_look();
+    let cut = r.fs().auto_cut.get();
+    assert!(cut >= 100 * MIB, "{cut} B given up");
+    assert_eq!(r.cache_budget(), own + 300 * MIB - cut);
+    db.shared.own().forms_kept.fetch_sub(1100 * MIB, at);
     drop(op);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

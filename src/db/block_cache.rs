@@ -906,6 +906,10 @@ pub(super) const SHARE_BLOCKS: usize = 4;
 /// budget comes to, the one in this many it builds a form of.
 pub(super) const SHARE_TURNS: u32 = 8;
 
+/// The least the forms kept for pins may come to where the cache has no
+/// budget (`Reader::held_forms_past`).
+pub(super) const HELD_FORMS_LEAST: usize = 4 << 20;
+
 /// PROTOTYPE: a sparse block's keys above the partition, resolved once:
 /// each key's bytes, where it cuts the walk, and its values as (source,
 /// position) pairs read from the source at walk time -- the partition or
