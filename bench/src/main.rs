@@ -378,7 +378,7 @@ fn known(a: &Args, command: &str) -> Result<(), String> {
             continue;
         }
         if !number && !is(words) {
-            return Err(format!("bench {command} takes no {arg}"));
+            return Err(format!("takes no {arg}"));
         }
         let value = at.next().ok_or(format!("{arg} takes a value"))?;
         if number && value.replace('_', "").parse::<u64>().is_err() {
@@ -2004,15 +2004,15 @@ mod tests {
                 "--top takes a whole number, not \"1e6\"",
             ),
             ("ab", "--reps 3o", "--reps takes a whole number, not \"3o\""),
-            ("run", "--size 10", "bench run takes no --size"),
-            ("ab", "--top 10", "bench ab takes no --top"),
-            ("ab", "--rep 3", "bench ab takes no --rep"),
-            ("run", "quick", "bench run takes no quick"),
+            ("run", "--size 10", "takes no --size"),
+            ("ab", "--top 10", "takes no --top"),
+            ("ab", "--rep 3", "takes no --rep"),
+            ("run", "quick", "takes no quick"),
             ("run", "--scale quick --top", "--top takes a value"),
             ("ab", "--size 1 --size 2", "--size is given twice"),
-            ("long", "--workload moves", "bench long takes no --workload"),
+            ("long", "--workload moves", "takes no --workload"),
             ("long", "--quarter --quarter", "--quarter is given twice"),
-            ("run", "--quarter", "bench run takes no --quarter"),
+            ("run", "--quarter", "takes no --quarter"),
         ] {
             assert_eq!(of(command, line), Err(why.to_string()), "{line}");
         }

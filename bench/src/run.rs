@@ -17,7 +17,7 @@
 //! not the end of the run.
 
 use crate::absent::{self, load as load_absent};
-use crate::bound::Bound;
+use crate::bound::{Bound, BoundStat};
 use crate::engines::{self, Batch, Engine, Features, ZState};
 use crate::env::{self, IoCounters};
 use crate::gate;
@@ -3972,12 +3972,7 @@ impl PhaseTrace {
     pub(crate) fn mark(&self, phase: String, bound: Option<&Bound>) {
         let stat = bound.and_then(|b| b.stat().ok());
         let killed = self.kill_after.as_ref() == Some(&phase);
-        let mark = PhaseMark {
-            phase,
-            rss_bytes: stat.map(|s| s.rss),
-            cache_bytes: stat.map(|s| s.cache),
-            shared_bytes: stat.map(|s| s.shmem),
-        };
+        let mark = PhaseMark::of(phase, stat);
         if let Ok(text) = serde_json::to_string(&mark) {
             let _ = std::fs::write(&self.file, text);
         }
@@ -4011,6 +4006,17 @@ pub(crate) struct PhaseMark {
     pub rss_bytes: Option<u64>,
     pub cache_bytes: Option<u64>,
     pub shared_bytes: Option<u64>,
+}
+
+impl PhaseMark {
+    fn of(phase: String, stat: Option<BoundStat>) -> PhaseMark {
+        PhaseMark {
+            phase,
+            rss_bytes: stat.map(|s| s.rss),
+            cache_bytes: stat.map(|s| s.cache),
+            shared_bytes: stat.map(|s| s.shmem),
+        }
+    }
 }
 
 /// Takes the readings around a bounded pass's phases, and nothing for
@@ -11611,6 +11617,22 @@ mod tests {
     /// What a coin marks is under one in twenty at every count of pairs: none
     /// below six, two splits of sixty-four at six, and at sixteen the four at
     /// each end.
+    /// A phase's mark has each count of its group under its own name.
+    #[test]
+    fn a_phases_mark_is_its_groups_counts() {
+        let stat = BoundStat {
+            rss: 1,
+            cache: 2,
+            shmem: 3,
+            ..Default::default()
+        };
+        let m = PhaseMark::of("load".into(), Some(stat));
+        let read = (m.rss_bytes, m.cache_bytes, m.shared_bytes);
+        assert_eq!(read, (Some(1), Some(2), Some(3)));
+        let m = PhaseMark::of("load".into(), None);
+        assert_eq!(m.shared_bytes.or(m.rss_bytes).or(m.cache_bytes), None);
+    }
+
     #[test]
     fn a_coin_marks_what_its_splits_allow() {
         assert_eq!(coin_marks(5), 0.0);

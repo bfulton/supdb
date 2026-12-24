@@ -33,7 +33,8 @@
 # these run on has been restarted inside the second more than once. The
 # head file is then left as the first run wrote it, and a binary of another
 # stamp than the one it names is refused: once the tree has moved on, the
-# first run's is named with `BIN`.
+# first run's is named with `BIN`. So are other variables or options than the
+# first sitting's, and a sitting whose head file is gone.
 set -u
 SETS=""
 while [ $# -gt 0 ]; do
@@ -59,16 +60,34 @@ NAME=${NAME:-$A-vs-$B}
 # the stamp says none.
 stamp=$("$BIN" stamp 2>/dev/null | head -1)
 [ -n "$stamp" ] || stamp="no stamp: $BIN"
+# What the build is of (`bench/build.rs`, the manifests and the compiler's).
+SOURCES="src Cargo.toml Cargo.lock .cargo rust-toolchain.toml bench/src bench/Cargo.toml bench/Cargo.lock bench/build.rs bench/.cargo bench/shim bench/vendor"
+H=$OUT/$NAME-$SIZE-head.txt
 kept=
-[ "${RESUME:-}" != 1 ] || [ ! -s "$OUT/$NAME-$SIZE-head.txt" ] || kept=$(head -1 "$OUT/$NAME-$SIZE-head.txt")
+if [ "${RESUME:-}" = 1 ]; then
+  [ ! -s "$H" ] || kept=$(head -1 "$H")
+  if [ -z "$kept" ] && [ -s "$OUT/$NAME-$SIZE-1.out" ]; then
+    echo "pair.sh: $OUT/$NAME-$SIZE-1.out has no head file to say what made it: begin again without RESUME" >&2
+    exit 2
+  fi
+fi
 if [ -n "$kept" ]; then
+  # A head file from before a line of these has none to hold the run to.
+  for line in "arms: $A $B" "set:$SETS" "options: $*"; do
+    had=$(grep "^${line%%:*}:" "$H" | tail -1)
+    [ -z "$had" ] || [ "$had" = "$line" ] || {
+      echo "pair.sh: the pairing under way has \"$had\" and this run \"$line\"" >&2
+      exit 2
+    }
+  done
   [ "$stamp" = "$kept" ] || {
     echo "pair.sh: the pairing under way is of $kept and $BIN is of $stamp: name the first one's binary with BIN" >&2
     exit 2
   }
 elif [ -z "$GIVEN" ]; then
   head=$(git -C "$HERE" rev-parse HEAD) || exit 2
-  edited=$(git -C "$HERE/.." status --porcelain -uno -- src Cargo.toml bench/src bench/Cargo.toml) || exit 2
+  # shellcheck disable=SC2086
+  edited=$(git -C "$HERE/.." status --porcelain -uno -- $SOURCES) || exit 2
   case "$stamp" in
     "$head "*) ;;
     *)
@@ -83,7 +102,7 @@ elif [ -z "$GIVEN" ]; then
 fi
 mkdir -p "$OUT"
 if [ -z "$kept" ]; then
-  { echo "$stamp"; git -C "$HERE" rev-parse --short HEAD; git -C "$HERE" status --short; echo "set:$SETS"; } > "$OUT/$NAME-$SIZE-head.txt"
+  { echo "$stamp"; git -C "$HERE" rev-parse --short HEAD; git -C "$HERE" status --short; echo "arms: $A $B"; echo "set:$SETS"; echo "options: $*"; } > "$H"
 fi
 UNSET="-u GLIBC_TUNABLES -u MALLOC_ARENA_MAX"
 for v in $(env | sed -n 's/^\(SUPDB_[A-Za-z0-9_]*\)=.*/\1/p'); do

@@ -224,7 +224,8 @@ fn a_stopped_build_of_a_release_puts_the_lock_file_back() {
 
 /// A pairing by hand is of the tree's own binary, or of one the caller names;
 /// its head file has the binary's stamp first; and a second sitting's binary is
-/// the first's, wherever the tree has gone since.
+/// the first's, wherever the tree has gone since, as are its variables and its
+/// options.
 #[test]
 fn a_pairing_by_hand_is_of_the_trees_binary_or_a_named_one() {
     let dir = scratch("byhand");
@@ -232,7 +233,25 @@ fn a_pairing_by_hand_is_of_the_trees_binary_or_a_named_one() {
     let tree = dir.join("tree");
     std::fs::create_dir_all(tree.join("bench/scripts")).unwrap();
     std::fs::create_dir_all(tree.join("src")).unwrap();
-    std::fs::write(tree.join("src/lib.rs"), "one").unwrap();
+    // Everything the build reads.
+    let sources = [
+        "src/lib.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "bench/src/lib.rs",
+        "bench/Cargo.toml",
+        "bench/Cargo.lock",
+        "bench/build.rs",
+        "bench/.cargo/config.toml",
+        "bench/shim/a.c",
+        "bench/vendor/b/b.h",
+    ];
+    for f in sources {
+        std::fs::create_dir_all(tree.join(f).parent().unwrap()).unwrap();
+        std::fs::write(tree.join(f), "one").unwrap();
+    }
     let pair = tree.join("bench/scripts/pair.sh");
     std::fs::copy(script("pair.sh"), &pair).unwrap();
     stub(
@@ -317,9 +336,38 @@ fn a_pairing_by_hand_is_of_the_trees_binary_or_a_named_one() {
         refused(&two, named, true, &format!("under way is of {one}"));
     }
     assert_eq!(first(), stamped(&one));
+    let resumed = |set: &[&str], more: &[&str]| {
+        let mut c = Command::new("sh");
+        c.arg(&pair).args(set).args(["a", "b", "1"]).args(more);
+        c.env("OUT", dir.join("out")).env("RESUME", "1");
+        c.env("BIN", dir.join("target/release/bench"));
+        said(&c.output().unwrap())
+    };
+    runs(&one, true, true);
+    assert_eq!(resumed(&[], &[]).0, Some(0));
+    for (set, more, why) in [
+        (&["X=1"][..], &[][..], "this run \"set: X=1\""),
+        (&[], &["--reps", "3"], "this run \"options: --reps 3\""),
+    ] {
+        let (code, _, err) = resumed(set, more);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains(why), "{err}");
+    }
+    // The other order of the arms under one name, and a head file that is gone.
+    let named = std::fs::read_to_string(&head).unwrap();
+    std::fs::write(&head, named.replace("arms: a b", "arms: b a")).unwrap();
+    refused(&one, true, true, "has \"arms: b a\"");
+    std::fs::remove_file(&head).unwrap();
+    refused(&one, true, true, "no head file");
+    assert!(!head.exists());
     // The tree's own binary beside sources edited since.
-    std::fs::write(tree.join("src/lib.rs"), "two").unwrap();
-    refused(&two, false, false, "sources are edited since");
+    runs(&two, false, false);
+    for f in sources {
+        std::fs::write(tree.join(f), "two").unwrap();
+        refused(&two, false, false, "sources are edited since");
+        git(&["checkout", "-q", "--", f]);
+    }
+    std::fs::write(tree.join(sources[0]), "two").unwrap();
     runs(&two, true, false);
     std::fs::remove_dir_all(&dir).unwrap();
 }

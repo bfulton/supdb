@@ -104,6 +104,18 @@ fn row_in(dir: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(rows.remove(0)).unwrap()).unwrap()
 }
 
+/// The ledger's first sitting put on a machine of another kernel; the one it
+/// was on.
+fn elsewhere(ledger: &Path) -> serde_json::Value {
+    let head = ledger.join("head.json");
+    let mut h: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&head).unwrap()).unwrap();
+    let kernel = h["machine"]["kernel"].take();
+    h["machine"]["kernel"] = "an earlier one".into();
+    std::fs::write(&head, serde_json::to_string_pretty(&h).unwrap()).unwrap();
+    kernel
+}
+
 /// (workload, arm, quantity) to its sample count.
 fn counts(row: &serde_json::Value) -> BTreeMap<(String, String, String), usize> {
     row["measurements"]
@@ -917,12 +929,7 @@ fn a_run_taken_up_in_one_process_warms_it_first() {
     assert!(!text(&cut).1.contains("a round unrecorded"));
     // The first sitting was on a machine of another kernel.
     let ledger = ledger_in(&out.join("passes"));
-    let head = ledger.join("head.json");
-    let mut h: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&head).unwrap()).unwrap();
-    let kernel = h["machine"]["kernel"].clone();
-    h["machine"]["kernel"] = "an earlier one".into();
-    std::fs::write(&head, serde_json::to_string_pretty(&h).unwrap()).unwrap();
+    let kernel = elsewhere(&ledger);
     // A second one, cut too, leaves the head the first one's.
     let cut = bench()
         .args(["run", "--resume"])
@@ -964,9 +971,22 @@ fn a_run_taken_up_in_one_process_warms_it_first() {
         .output()
         .unwrap();
     assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
-    let taken = resume(&ledger_in(&out.join("passes")), &tmp, &["--reps", "2"]);
-    let (_, err) = text(&taken);
-    assert!(taken.status.success(), "{err}");
+    // The row banked as its first rung ends is of the first sitting's machine.
+    let ledger = ledger_in(&out.join("passes"));
+    elsewhere(&ledger);
+    let _ = std::fs::remove_dir_all(out.join("passes/quick"));
+    let cut = bench()
+        .args(["run", "--resume"])
+        .arg(&ledger)
+        .args(["--reps", "2"])
+        .env("TMPDIR", &tmp)
+        .env("SUPDB_BENCH_STOP_AFTER", "30000-2")
+        .output()
+        .unwrap();
+    let (_, err) = text(&cut);
+    assert_eq!(cut.status.code(), Some(1), "{err}");
     assert_eq!(rounds(&err), ["10000 before 2", "30000 before 2"], "{err}");
+    let row = row_in(&out.join("passes/quick"));
+    assert_eq!(row["machine"]["kernel"], "an earlier one");
     let _ = std::fs::remove_dir_all(&base);
 }
