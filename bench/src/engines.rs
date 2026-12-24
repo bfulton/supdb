@@ -774,13 +774,19 @@ pub trait ThreadWriter {
 /// write through for as long as their handles live.
 pub type WriterOpener<'a> = Box<dyn FnOnce() -> Res<Box<dyn ThreadWriter + 'a>> + Send + 'a>;
 
-/// Every file under `p` at any depth, in the blocks the filesystem has
-/// given them rather than their lengths: a file's length can run past what
-/// was ever written to it, and a store that reserves a map it has not
-/// filled would be charged for the reservation. Measured on the arms here
-/// the two agree within a thousandth, so this is robustness against a
-/// sparse file rather than a correction to one -- but `du` is what a user
-/// checks, and `du` counts blocks.
+/// The bytes a file holds of what was written to it: the lesser of the
+/// blocks the filesystem has given it and its length to the end of a page.
+/// Its length alone runs past them where a store reserves a map it has not
+/// filled, as LMDB's writable one, and its blocks alone where a store
+/// allocates ahead of its writes, as RocksDB does for its log and its
+/// manifest and gives back when it closes the file. Neither is a price of
+/// what the store holds, so neither is counted, for any engine.
+fn held_bytes(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    (m.blocks() * 512).min(m.len().next_multiple_of(4096))
+}
+
+/// Every file under `p` at any depth, each by `held_bytes`.
 pub(crate) fn dir_size(p: &Path) -> u64 {
     let mut seen = std::collections::HashSet::new();
     dir_size_into(p, &mut seen)
@@ -799,11 +805,11 @@ fn dir_size_into(p: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> 
             if m.is_dir() {
                 total += dir_size_into(&e.path(), seen);
             } else if seen.insert((m.dev(), m.ino())) {
-                total += m.blocks() * 512;
+                total += held_bytes(&m);
             }
         }
     } else if let Ok(m) = std::fs::metadata(p) {
-        total = m.blocks() * 512;
+        total = held_bytes(&m);
     }
     total
 }
@@ -8526,7 +8532,6 @@ impl Rocks {
     /// and, where its memtables hold nothing, every one, the log it is to
     /// write next being a retired file still of its old length.
     fn retired_logs_bytes(&self) -> u64 {
-        use std::os::unix::fs::MetadataExt;
         let of = |p: &rocksdb::properties::PropName| self.db.property_int_value(p).ok().flatten();
         let least = match self.memtable_entries() {
             Some(0) => u64::MAX,
@@ -8543,7 +8548,7 @@ impl Rocks {
             .flat_map(|files| files.flatten())
             .filter(|f| retired(&f.file_name()))
             .filter_map(|f| f.metadata().ok())
-            .map(|m| m.blocks() * 512)
+            .map(|m| held_bytes(&m))
             .sum()
     }
 }
@@ -14059,6 +14064,59 @@ mod tests {
         assert_eq!(owed(&e), 0);
         assert_eq!(e.memtable_entries(), Some(1), "and nothing is flushed");
         drop(e);
+    /// What a store's files are said to hold while it is open is what they
+    /// hold once it is closed, but for a tenth: what it allocates ahead of its
+    /// writes, or maps and has not filled, is no part of either.
+    #[test]
+    fn a_stores_bytes_are_those_it_holds_once_closed() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let keys: Vec<Vec<u8>> = (0..10_000)
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        let arms = ["supdb", "supdb-ingest"].into_iter();
+        #[cfg(feature = "lmdb")]
+        let arms = arms.chain(["lmdb", "lmdb-nosync-writemap"]);
+        #[cfg(feature = "rocksdb")]
+        let arms = arms.chain([
+            "rocksdb-tuned",
+            "rocksdb-tuned-nosync",
+            "rocksdb-tuned-memtable",
+            "rocksdb-tuned-nosync-memtable",
+        ]);
+        #[cfg(faster)]
+        let arms = arms.chain(["faster"]);
+        for arm in arms {
+            let dir = root.join(arm);
+            let mut e = open(arm, &dir, 1).unwrap();
+            for chunk in keys.chunks(1000) {
+                let items: Vec<(&[u8], &[u8])> =
+                    chunk.iter().map(|k| (&k[..], &[9u8; 100][..])).collect();
+                e.write_batch(&items).unwrap();
+            }
+            e.sync().unwrap();
+            e.settle().unwrap();
+            let open = dir_size(&dir);
+            assert!(e.size_bytes() <= open, "{arm}");
+            // FASTER's checkpoint writes its index whole, which is sized
+            // here to no count of keys.
+            let most = if arm == "faster" {
+                1 << 28
+            } else {
+                3 * 10_000 * 116
+            };
+            assert!(open < most, "{arm}: {open}");
+            drop(e);
+            let closed = dir_size(&dir);
+            eprintln!("{arm}: {open} open, {closed} closed");
+            assert!(
+                open.abs_diff(closed) * 10 < closed,
+                "{arm}: {open}, {closed}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

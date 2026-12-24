@@ -619,14 +619,14 @@ Linux it leaves out the files' preallocation, the range sync, the adaptive
 mutex, the caches' charge of the bytes an allocation was given and the
 128-bit arithmetic. `.cargo/config.toml` gives RocksDB every macro its own
 build defines on the target, and `scripts/rocksdb_platform.py`, in `lint`,
-holds that list to RocksDB's own detection run on the host. On Linux the
-preallocation moves one quantity: RocksDB allocates its files ahead
-(`fallocate` with `FALLOC_FL_KEEP_SIZE`) and gives back what it did not
-write when it closes one, so the store's blocks after the load, read while
-it is open, count the whole allocation. The memtables flushed at `sync`, no
-log holds a record of the store and none is counted (`Rocks::size_bytes`),
-and the MANIFEST's 4 MiB allocation is most of a small store: 4.65, 2.21,
-1.36 and 1.11 bytes a byte of either guarantee at ten, thirty, a hundred and
+holds that list to RocksDB's own detection run on the host. RocksDB
+allocates its files ahead (`fallocate` with `FALLOC_FL_KEEP_SIZE`) and gives
+back what it did not write when it closes one. A store's bytes on disk count
+none of it, for any engine: a file is counted at the lesser of its blocks
+and its length (`engines::held_bytes`), which is what stands once the store
+is closed. Rows from before this counted the blocks, and at small sizes the
+MANIFEST's 4 MiB allocation was most of RocksDB's figure: 4.65, 2.21, 1.36
+and 1.11 bytes a byte of either guarantee at ten, thirty, a hundred and
 three hundred thousand keys (`bench run --scale quick --reps 1 --passes load
 --arms rocksdb-tuned,rocksdb-tuned-nosync`, at `1a0ad76e1`). `check_reach
 SIZE rocksdb-tuned` lists the files beside the tables. The quantity is the

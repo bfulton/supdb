@@ -305,6 +305,15 @@ with the greatest sum, at the largest store in memory and under each limit.
 Both are recorded beside the bytes on disk, and neither is a cell or judged by
 the gate.
 
+**The bytes on disk** are the store's files, each at the lesser of the
+blocks the filesystem gave it and its length (`engines::held_bytes`), so
+that neither what an engine allocates ahead of its writes nor a map it has
+not filled counts, for any engine: it is what a file holds once the store is
+closed. Bytes an engine has written ahead, as zeros, count. RocksDB's figure
+leaves out its retired logs. A row banked by a build that counted the blocks
+alone has in RocksDB's figure what RocksDB allocated ahead, and is no series
+with a later one in this quantity.
+
 In memory the group's limit is the machine's memory. The run makes it for its
 memory passes and removes it at its end. A run has no cell of the page cache
 where the host lets it make no group, where its passes share its own group,
