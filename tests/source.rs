@@ -6655,6 +6655,9 @@ fn the_loom_groups_list_names_every_model() {
     let unset = "unset SUPDB_LOOM_PREEMPTIONS LOOM_MAX_PERMUTATIONS LOOM_MAX_DURATION LOOM_CHECKPOINT_FILE\n";
     let first = script.find("\nrun \"$root\"").expect("the tree's run");
     assert!(script[..first].contains(unset), "a caller's bound is kept");
+    // Its logs are read by their lines, which a workflow's colours break.
+    let plain = "\nexport CARGO_TERM_COLOR=never\n";
+    assert!(script[..first].contains(plain), "a coloured log");
     for f in ["src/db/loom_models.rs", "src/db/pager.rs"] {
         let text = std::fs::read_to_string(root().join(f)).expect("read");
         let bounds = text.matches("preemption_bound = ").count();
