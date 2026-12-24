@@ -304,6 +304,15 @@ fn a_locked_store_is_refused_by_name_and_opens_under_its_key() {
     db.close().unwrap();
     let unlocked = names(&dir);
 
+    // A key that is not the directory's gives nothing up, and nor does any
+    // of a directory in the clear.
+    let e = dirkey::lock(&dir, &other).expect_err("another key given up");
+    assert_eq!(e.kind(), supdb::ErrorKind::WrongKey, "{e}");
+    assert_eq!(dirkey::state(&dir).unwrap(), DirState::Unlocked);
+    let e = dirkey::lock(&encrypting().0, &key).expect_err("a key of the clear given up");
+    assert_eq!(e.kind(), supdb::ErrorKind::WrongKey, "{e}");
+    assert_eq!(dirkey::state(&dir).unwrap(), DirState::Unlocked);
+
     // Under a file still open the key is given up and not yet forgotten:
     // what is open reads on, and nothing else opens.
     let held = std::fs::File::open(dir.join(&unlocked[0])).unwrap();
@@ -553,8 +562,8 @@ fn a_directory_under_one_key_refuses_a_store_under_another() {
     fill(&mut db, 1_000);
     holds(&db, 1_000);
     drop(db);
+    assert!(dirkey::lock(&outer, &key).unwrap());
     let _ = std::fs::remove_dir_all(&outer);
-    assert!(dirkey::lock(&encrypting().0, &key).unwrap());
 }
 
 /// A store is kept one way, and is refused the other. A cipher given to a
