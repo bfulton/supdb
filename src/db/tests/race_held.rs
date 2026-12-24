@@ -518,6 +518,55 @@ fn a_fill_stops_for_no_commit_that_waits_for_the_whole_pass() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A fill does not stop for the commit its own pass has just filed
+/// (`Reader::commit_waits`), whose thread is told so ahead of the fill and
+/// says that it waits until it has woken: it is made to the end, and none of
+/// it is owed to the next commit's pass.
+#[test]
+fn a_fill_stops_for_no_commit_its_own_pass_has_filed() {
+    const KEYS: u32 = 20_000;
+    const FILLING: u8 = 32;
+    let (d, mut db, h) = paced("fill-told", KEYS, 1);
+    let shared = db.shared.clone();
+    let made = || (shared.seal_counts.tables_remade).load(AtomicOrdering::Relaxed);
+    let before = made();
+    paced_batch(&mut db, KEYS, 4000, 1, b'x');
+    for k in 0..4000u32 {
+        db.put(format!("new{k:05}").as_bytes(), b"x");
+    }
+    db.rollback().unwrap();
+    assert_eq!(made(), before + 1, "the premise: every form dropped");
+    let built = || shared.forms_events[6].load(AtomicOrdering::Relaxed);
+    let left = || shared.fill_deferred.load(AtomicOrdering::Relaxed);
+    let (at, was) = (built(), left());
+    shared
+        .upkeep_hold_at
+        .fetch_or(FILLING, AtomicOrdering::AcqRel);
+    paced_batch(&mut db, KEYS, 100, 3, b'c');
+    db.commit().unwrap();
+    crate::bytes::wait_for("the pass ahead of its fill", || {
+        shared.upkeep_holding.load(AtomicOrdering::Acquire)
+    });
+    assert_eq!(db.upkeep_behind(), 0, "the premise: the commit told");
+    // The word of a writer that has yet to wake (`Db::hold_within`).
+    shared.upkeep.paced.store(true, AtomicOrdering::Release);
+    shared
+        .upkeep_hold_at
+        .fetch_and(!FILLING, AtomicOrdering::AcqRel);
+    db.hold_for_upkeep();
+    shared.upkeep.paced.store(false, AtomicOrdering::Release);
+    assert_eq!(
+        left(),
+        was,
+        "the fill left to a pass no commit had asked for"
+    );
+    assert!(built() - at > 20, "forms built behind the commit");
+    assert_eq!(whole_count(&h, b'c'), (KEYS, 100));
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A commit held to the pace goes on after `PACE_WAIT_MOST` with the thread
 /// no nearer, until the thread trails by `PACE_SHARES` of what the commit is
 /// held to: the one past that waits for the thread. Nothing the thread has

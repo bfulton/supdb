@@ -2079,7 +2079,7 @@ impl Db {
         let t = std::time::Instant::now();
         let lend = &self.shared.upkeep;
         lend.paced
-            .store(self.upkeep_behind() > within, AtomicOrdering::Relaxed);
+            .store(self.upkeep_behind() > within, AtomicOrdering::Release);
         // Asked again once this thread is named the waiter
         // (`tell_and_take`).
         while self.upkeep_behind() > within
