@@ -446,7 +446,8 @@ scan_at_probe::scans
 # A landing's look for neighbouring partitions to make one, so that a store
 # flushed in small batches keeps few, and its plan's for pieces whose deletes
 # make their range due.
-+land: supdb::db::Maint::join_ranges 0.0178
++land: supdb::db::Maint::join_ranges 0.0118
++land: supdb::db::Maint::fold_ranges 0.0102
 # A landing's look for a range that is due a merge whatever the store is doing,
 # by its deletes or by deletes sealed at no live range's fences, and an answer's
 # for a merge that was put off and is owed.
@@ -457,6 +458,9 @@ scan_at_probe::scans
 # compiler leaves out of line of it.
 +land: supdb::db::Maint::merge_opts 0.0016
 +land: alloc::boxed::box_new_uninit 0.001
+# A settle's look for ranges its merges emptied.
++land: supdb::db::Maint::answer 0.00082
++land_many: supdb::db::Maint::answer 0.0038
 # The same over thousands of partitions: a plan adds up the deletes over each
 # range, so that a queue's are merged by them.
 +land_many: supdb::db::Reader::merge_due_in 1.59
@@ -768,15 +772,14 @@ scan_at_probe::scans
 # behind its merges, by its pieces or its deletes, what lies under a piece, and
 # a merge's options and the ends of a form's build as it starts and lands. Once
 # a landing, over the segments that stand.
-+land_many: supdb::db::Maint::join_ranges 2.06
++land_many: supdb::db::Maint::join_ranges 1.44
++land_many: supdb::db::Maint::fold_ranges 1.37
 +land_many: supdb::db::Maint::join_z_finishes 0.00445
 +land_many: supdb::db::Maint::may_join 0.00376
 +land_many: supdb::db::Maint::merge_opts 0.0032
-+land_many: supdb::db::Maint::under_pieces 2.34
 +land_many: supdb::db::Reader::range_behind 35.8
 +land_many: supdb::db::Reader::whole_dead 0.00687
 +land: supdb::db::Maint::join_z_finishes 0.002
-+land: supdb::db::Maint::under_pieces 0.00695
 +land: supdb::db::Maint::write_slot 0.000707
 # An open checks what it trusts as it reads it: the key section's pieces, the
 # names of the directory by the kinds the store writes, and what the cache holds

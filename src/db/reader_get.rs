@@ -63,16 +63,6 @@ impl Reader {
         }
     }
 
-    /// The partitions' file bytes and their key and value bytes: the two
-    /// sizes `seal_threshold` can take the store by.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn sized_bytes(&self) -> (u64, u64) {
-        let _e = self.entered();
-        let st = self.state();
-        (st.store_bytes, st.data_bytes)
-    }
-
     /// Order `pieces` by first key and check the chain: every piece's first
     /// key, taken as a fence, must lie strictly above what came before it
     /// (the partition's last key, then the previous piece's last key) and

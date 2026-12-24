@@ -1845,20 +1845,6 @@ impl Reader {
         behind || loose
     }
 
-    /// Whether a merge is due that no count of pieces or deletes makes due
-    /// (`merge_due_in`): of a piece cut at fences that have moved since, or
-    /// of a partition an older release left holding a deleted key. A landing
-    /// asks it beside `range_behind`, since nothing else plans for one in a
-    /// store at rest; a settle and an open leave these to their landings.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn odd_behind(&self) -> bool {
-        let segs = self.segs();
-        let (parts, l0) = segs.split_at(segs.partition_point(|s| s.level > 0));
-        !parts.is_empty()
-            && (self.bare_due() || l0.iter().any(|s| part_at(parts, &s.lo, &s.hi).is_none()))
-    }
-
     /// Whether a store of no partition is due a merge by its deletes, as a
     /// partition is by those over it (`dead_due`): their count against the
     /// keys the pieces hold a value of. One piece alone holds none that is

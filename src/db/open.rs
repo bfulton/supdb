@@ -537,7 +537,6 @@ impl Db {
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
             );
             let mean_key_bytes = 0;
-            let store_bytes = 0;
             let data_bytes = 0;
             let l0_aligned = false;
             let segs_tombs = false;
@@ -580,7 +579,6 @@ impl Db {
                 lives: 0,
                 replaced: std::sync::Mutex::new(Vec::new()),
                 mean_key_bytes,
-                store_bytes,
                 data_bytes,
                 l0_aligned,
                 parts,
@@ -2796,7 +2794,6 @@ impl Db {
         // The pool starts empty (the spares, above).
         let spare_wal: *mut PathBuf = std::ptr::null_mut();
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
-        let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
@@ -2839,7 +2836,6 @@ impl Db {
             lives: 0,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes,
-            store_bytes,
             data_bytes,
             l0_aligned,
             parts,
