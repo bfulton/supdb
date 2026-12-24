@@ -2570,7 +2570,14 @@ impl ZSelect {
                     t.low_run = if low { t.low_run.saturating_add(1) } else { 0 };
                 }
                 let filled = t.faults as f64 >= TRIAL_FAULT_FACTOR * t.pages as f64;
-                let waited = now.saturating_sub(t.started) >= self.trial_wall(t.pages);
+                // Where no refaults are counted a first touch reads as a fault
+                // the raw form keeps taking, and a slow reader is still making
+                // them when the wall has passed: it is given a dwell.
+                let wall = match input.census.refaults {
+                    Some(_) => self.trial_wall(t.pages),
+                    None => self.trial_wall(t.pages).max(self.dwell()),
+                };
+                let waited = now.saturating_sub(t.started) >= wall;
                 let settled = t.low_run >= TRIAL_LOW_INTERVALS;
                 if filled || waited || settled {
                     t.judged = Some(now);
@@ -6048,6 +6055,28 @@ mod tests {
             faults < cell.budget() / PAGE,
             "the premise: under a cacheful"
         );
+
+        // A hot set of that size read so slowly that most of it is still to
+        // be touched when the wall has passed: every fault is a first touch,
+        // and the raw form is found to fit once they are over.
+        for per_s in [1_000.0, 5_000.0] {
+            let mut sim = trial_from(bought(), &cell, 50_000_000);
+            let pages = (50_000_000 / PAGE) as f64;
+            let (reads, mut cold) = (per_s * DT.as_secs_f64(), pages);
+            let (start, wall) = (sim.now, sim.sel.trial_wall(pages as u64));
+            let mut at_wall = 0.0;
+            while sim.last.phase == Phase::Trial {
+                let phi = cold / pages;
+                sim.load = raw_interval(reads, phi, 50_000_000);
+                sim.step();
+                cold = (cold - (reads * phi).round()).max(0.0);
+                if sim.now - start <= wall {
+                    at_wall = cold;
+                }
+            }
+            assert!(at_wall > 0.4 * pages, "the premise: {at_wall} of {pages}");
+            assert_eq!(sim.last.event, Some(Event::Exit(Exit::E2)), "{per_s}");
+        }
     }
 
     /// The costs a sample measured price the thresholds after the partitions
@@ -8213,15 +8242,29 @@ mod tests {
             );
             assert_eq!(judged(&sel), over, "{faults}");
         }
-        // Or when the wall has passed, to the step, and the wall is capped.
-        for pages in [1000, 100_000_000] {
-            let wall = ZSelect::new().trial_wall(pages);
-            assert!(wall <= TRIAL_WALL_CAP);
+        // Or when the wall has passed, to the step, and the wall is capped;
+        // where no refaults are counted, when a dwell has.
+        for (pages, refaults) in [(1000, Some(0)), (100_000_000, Some(0)), (1000, None)] {
+            let new = ZSelect::new();
+            let wall = new.trial_wall(pages);
+            assert!(wall <= TRIAL_WALL_CAP && wall < new.dwell());
+            let wall = if refaults.is_some() {
+                wall
+            } else {
+                new.dwell()
+            };
+            let input = Input {
+                census: Census {
+                    refaults,
+                    ..Census::default()
+                },
+                ..Input::default()
+            };
             let mut sel = in_a_trial(pages);
-            sel.trial_step(&Input::default(), wall - Duration::from_nanos(1));
-            assert!(!judged(&sel), "{pages}");
-            sel.trial_step(&Input::default(), wall);
-            assert!(judged(&sel), "{pages}");
+            sel.trial_step(&input, wall - Duration::from_nanos(1));
+            assert!(!judged(&sel), "{pages} {refaults:?}");
+            sel.trial_step(&input, wall);
+            assert!(judged(&sel), "{pages} {refaults:?}");
         }
         // Or when the rate has settled under the entry threshold, which with
         // the costs at round numbers is three quarters of a fault a read: a
