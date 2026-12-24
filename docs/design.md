@@ -504,7 +504,7 @@ The threads of a store:
   never takes a lock the upkeep thread holds;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is
-  written;
+  written, and maps a run's next blocks of memory;
 - **form builders**, and threads that warm a form file into the page cache,
   sample partitions, and give freed pages back;
 - under a cipher, the cache's evictor.

@@ -214,6 +214,123 @@ fn a_helpers_wait_ends_at_what_is_written() {
     assert_eq!(out.file_taken(), out.written, "taken past what is written");
 }
 
+/// The helper of a run whose table takes its blocks from a pool starts while
+/// the run fills its first block, and makes the next one there; once a block
+/// is full it keeps two ready, made before it waits for the device. The finish
+/// begun, it makes no more.
+#[test]
+fn a_runs_helper_makes_the_tables_next_blocks_before_it_waits() {
+    const PIECE: usize = 64 << 10;
+    const BLOCK: usize = 1 << STREAM_SHIFT;
+    const AHEAD: u64 = 8 << 20;
+    let dir = fresh("helper-stocks");
+    let file = crate::db::vault::create_rw(dir.join("file")).unwrap();
+    let maps = SegmentOptions::default().piece_maps();
+    let mut out = AlignedWriter::new(file, PIECE, AHEAD, maps).unwrap();
+    let pool = std::sync::Arc::new(blocks::BlockPool::new(64 << 20, true));
+    let src = blocks::Source::new(true, Some(pool.clone()));
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.answer_ranges(true);
+    fault.hold_wait(true);
+    out.back = RUN_BACK;
+    out.stock = Some(pool.clone());
+    out.helper_fault = Some(fault.clone());
+    let ready = || pool.counts().0 / BLOCK;
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let began = std::time::Instant::now();
+        while !done() {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(20),
+                "{what}: {} ready",
+                ready()
+            );
+            std::thread::yield_now();
+        }
+    };
+    let write_to = |out: &mut AlignedWriter, end: u64| {
+        while out.written < end {
+            out.write_all(&[7; PIECE]).unwrap();
+        }
+    };
+    write_to(&mut out, RUN_STOCKS_FROM - PIECE as u64);
+    assert!(out.helper.is_none(), "a thread for a run of a few records");
+    write_to(&mut out, RUN_STOCKS_FROM);
+    until("the block after the first", &|| ready() == 1);
+    // The writer comes to it, and fills the one before.
+    let (p, fresh) = src.alloc_told(BLOCK).unwrap();
+    assert!(!fresh, "the block made for it");
+    write_to(&mut out, BLOCK as u64);
+    until("the helper at its wait", &|| fault.at_wait());
+    assert_eq!(ready(), 2, "before the wait");
+    let (q, _) = src.alloc_told(BLOCK).unwrap();
+    out.end_waits();
+    fault.hold_wait(false);
+    // A sync falls due, so the thread has a turn past the wait.
+    write_to(&mut out, AHEAD + BLOCK as u64);
+    let shared = out.helper.as_ref().expect("a helper runs").shared.clone();
+    until("the sync past the wait", &|| {
+        shared.synced.load(AtomicOrdering::Acquire) >= AHEAD
+    });
+    out.helper.as_mut().expect("a helper runs").stop();
+    assert_eq!(ready(), 1, "made for a finish");
+    // SAFETY: from this source with this length, read no more here.
+    unsafe {
+        src.free(p, BLOCK);
+        src.free(q, BLOCK);
+    }
+}
+
+/// A store's run whose commits are not synced finds its table's second block
+/// made: its helper puts it in the pool the table takes its blocks from. One
+/// whose commits are synced starts no thread for it, and maps the block fresh.
+#[test]
+fn a_run_of_unsynced_commits_finds_its_next_block_made() {
+    const BLOCK: u64 = 1 << STREAM_SHIFT;
+    for (name, sync, made) in [
+        ("run-blocks", SyncPolicy::EveryN(u32::MAX), true),
+        ("run-blocks-synced", SyncPolicy::Always, false),
+    ] {
+        let dir = fresh(name);
+        let opts = Options {
+            sync,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut key = 0u64;
+        let mut grow = |db: &mut Db, to: u64| {
+            while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
+                for _ in 0..500 {
+                    db.put(&key.to_be_bytes(), &[7; 100]);
+                    key += 1;
+                }
+                db.commit().unwrap();
+            }
+        };
+        grow(&mut db, RUN_STOCKS_FROM);
+        let out = &db.direct.as_ref().expect("a run is open").w.0.out;
+        assert!(out.written < BLOCK - STREAM_STEP as u64, "{name}: premise");
+        assert_eq!(out.helper.is_some(), made, "{name}: a helper");
+        if made {
+            crate::bytes::wait_for("the second block", || db.block_pool_counts().2 > 0);
+        }
+        grow(&mut db, BLOCK + STREAM_STEP as u64);
+        {
+            let _op = db.op();
+            // SAFETY: this thread is the store's writer, inside no write.
+            let writing = unsafe { Writing::for_test() };
+            let tail = &db.r.mem().vals.tail;
+            // A block mapped fresh is given its pages a step at a time.
+            let (block, fresh) =
+                tail.with(writing, |t| (t.block_start as u64, t.ready < t.block_end));
+            assert_eq!(block, BLOCK, "{name}: premise: in the second block");
+            assert_eq!(fresh, !made, "{name}: the second block mapped fresh");
+        }
+        assert_eq!(db.block_pool_counts().1 > 0, made, "{name}: taken");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A helper started early for a run's waits is handed the hashing where
 /// any helper starts, an `ahead` into the file, and waits for nothing once
 /// the finish begins, nor is one started there; the section's row is right

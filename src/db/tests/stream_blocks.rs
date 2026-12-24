@@ -53,27 +53,47 @@ fn a_streams_fresh_blocks_are_given_their_pages_a_step_at_a_time() {
     }
 }
 
-/// The blocks past a run's first are mapped for the kernel to back each with
-/// one page; the first, which is all that a run of a few records has, is not.
+/// The blocks a run's helper makes (`blocks::BlockPool::stock`) are the ones
+/// its stream takes next, its first among them where they are there: each is
+/// in memory to its last page, mapped for the kernel to back with one, and the
+/// stream asks for none of its pages. Past them it maps a fresh one, which it
+/// is given a step at a time.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_streams_blocks_past_its_first_are_mapped_on_huge_pages() {
+fn a_stream_takes_the_blocks_made_for_it_and_asks_for_none_of_their_pages() {
     let thp = !cfg!(supdb_emulated)
         && std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists();
-    let a = stream();
+    let pool = std::sync::Arc::new(blocks::BlockPool::new(64 << 20, true));
+    let src = blocks::Source::new(true, Some(pool.clone()));
+    let a = ByteArena::with_shift(STREAM_SHIFT, src);
     let block = a.block_len();
+    pool.stock(block, 2, || true);
+    assert_eq!(pool.counts(), (2 * block, 0, 2), "the premise");
     // SAFETY: the arena is this test's own, written on its thread.
-    let writing = unsafe { Writing::for_test() };
-    a.reserve_contig(writing, 3 * block).unwrap();
-    for (i, p) in a.blocks[..3].iter().enumerate() {
-        let p = p.load(AtomicOrdering::Relaxed);
+    let writing = || unsafe { Writing::for_test() };
+    for (i, n) in [1, block, block].into_iter().enumerate() {
+        a.reserve_contig(writing(), n).unwrap();
+        let p = a.blocks[i].load(AtomicOrdering::Relaxed);
+        let ahead = i < 2;
+        let ready = a.tail.with(writing(), |t| t.ready) - i * block;
+        assert_eq!(ready, if ahead { block } else { STREAM_STEP }, "block {i}");
         let huge = blocks::vm_flags(p).split_whitespace().any(|f| f == "hg");
-        assert_eq!(huge, thp && i > 0, "block {i}");
-        assert!(
-            i == 0 || (p as usize).is_multiple_of(blocks::HUGE),
-            "block {i} at {p:?}"
-        );
+        assert_eq!(huge, ahead && thp, "block {i}");
+        if ahead {
+            assert!(
+                (p as usize).is_multiple_of(blocks::HUGE),
+                "block {i}: {p:?}"
+            );
+            if !cfg!(supdb_emulated) {
+                assert_eq!(blocks::resident_of(p, block), block, "block {i}");
+            }
+        }
     }
+    assert_eq!(
+        (pool.counts().1, pool.misses().0),
+        (2, 1),
+        "taken, and mapped"
+    );
 }
 
 /// What is made is past everything reserved before, whatever the lengths, so
