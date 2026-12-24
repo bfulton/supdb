@@ -16,7 +16,7 @@ cargo build --release                           # about ten minutes the first ti
 ./target/release/bench run --scale full --top 1000000  # hours, on a quiet machine
 sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
-./target/release/bench long --size 10000000       # ten-minute passes, a count a second (DESIGN.md, Long passes); hours
+./target/release/bench long --size 10000000       # passes of ten minutes and more, a count a second (DESIGN.md, Long passes); hours
 ./target/release/bench long --row ROW --workloads ycsb1-A  # a cut sitting, taken up where it stopped
 ./target/release/bench long --show ROW --figures DIR  # a long row's tables, and its figures in DIR
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
@@ -45,8 +45,10 @@ row from that, so a run that was cut is resumed rather than repeated;
 a bounded row with a pass the bound killed lands under `runs/killed/`
 instead, with the kill named, and the command exits 137.
 
-The rows the README counts are taken by name, each whole on a machine of its
-own: `python3 scripts/final_rows.py --list` prints them. The call that takes
+The rows counted here were run by the commands in their table; the two under
+a limit were each taken up twice at ten million keys. The next are taken by
+name, each whole on a machine of its own:
+`python3 scripts/final_rows.py --list` prints them. The call that takes
 one checks the machine first, starts it apart from the shell, and is the call
 that says how it stands, takes it up after a restart and reads `bench gate` at
 its end.
@@ -151,7 +153,7 @@ RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and
 
 <!-- printed: what the rows leave out -->
 
-Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it. What else no row holds is in the [roadmap](../ROADMAP.md#evidence).
+Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it. Beside a writer, these rows let each engine write as fast as it can, so those cells compare engines that made different numbers of updates; the suite now offers every engine the same rates of updates, and no row here holds them. What else no row holds is in the [roadmap](../ROADMAP.md#evidence).
 
 <!-- /printed -->
 

@@ -14,7 +14,8 @@
 #
 # Writes OUT/NAME-SIZE-1.{out,err} and OUT/NAME-SIZE-2.{out,err}, the table
 # on stdout and the progress on stderr, OUT defaulting to `pairs` and NAME
-# to `A-vs-B`; the commit and the tree's state go to OUT/NAME-SIZE-head.txt.
+# to `A-vs-B`; the binary's stamp, the commit and the tree's state go to
+# OUT/NAME-SIZE-head.txt.
 # Every SUPDB_ variable the shell exported is unset, and glibc's two
 # tunables with them, so both arms run alike whatever the shell carried:
 # the timers, counters and traces turn on for supdb's arms alone, and
@@ -43,6 +44,7 @@ done
 [ $# -ge 3 ] || { echo "usage: pair.sh [VAR=VALUE ...] A B SIZE [bench ab options]" >&2; exit 2; }
 A=$1; B=$2; SIZE=$3; shift 3
 HERE=$(cd "$(dirname "$0")/.." && pwd)
+GIVEN=${BIN:-}
 if [ -z "${BIN:-}" ]; then
   t=$(sh "$HERE/scripts/target.sh" "$HERE") || exit 2
   BIN=$t/release/bench
@@ -50,9 +52,20 @@ fi
 OUT=${OUT:-pairs}
 NAME=${NAME:-$A-vs-$B}
 [ -x "$BIN" ] || { echo "pair.sh: no bench binary at $BIN (cargo build --release)" >&2; exit 2; }
+# The binary's own commit, which a figure is cited at: one the script chose
+# is the tree's, and one the caller gave is whatever the head file says.
+stamp=$("$BIN" stamp | head -1)
+head=$(git -C "$HERE" rev-parse HEAD)
+case "$stamp" in
+  "$head"*) ;;
+  *) [ -n "$GIVEN" ] || {
+    echo "pair.sh: $BIN is of $stamp and the tree is at $head: build it, or name it with BIN" >&2
+    exit 2
+  } ;;
+esac
 mkdir -p "$OUT"
 if [ "${RESUME:-}" != 1 ] || [ ! -s "$OUT/$NAME-$SIZE-head.txt" ]; then
-  { git -C "$HERE" rev-parse --short HEAD; git -C "$HERE" status --short; echo "set:$SETS"; } > "$OUT/$NAME-$SIZE-head.txt"
+  { echo "$stamp"; git -C "$HERE" rev-parse --short HEAD; git -C "$HERE" status --short; echo "set:$SETS"; } > "$OUT/$NAME-$SIZE-head.txt"
 fi
 UNSET="-u GLIBC_TUNABLES -u MALLOC_ARENA_MAX"
 for v in $(env | sed -n 's/^\(SUPDB_[A-Za-z0-9_]*\)=.*/\1/p'); do

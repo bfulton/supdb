@@ -12,15 +12,17 @@
 //! (DESIGN.md, *Long passes*, has its price). The slowest read of a second is
 //! the slowest of those timed.
 //!
-//! An operation belongs to the second it ends in. A second in which nothing
+//! An operation belongs to the second it ends in, but for a read that is not
+//! timed, which is counted in the second it begins in. A second in which nothing
 //! ended is there with none, so a stall is a gap in the line and not a line
 //! with fewer seconds. The counts are read as the first call past a second's
 //! end returns, and once for each second a stall covered.
 
+use crate::bound::{page_size, Bound};
 use crate::engines::{Engine, Features, ReaderOpener, Res, ZState};
 use crate::env::DeviceWrites;
 use crate::hist::Hist;
-use crate::run::free_bytes;
+use crate::run::{free_bytes, PhaseTrace};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +62,33 @@ impl Asked {
     }
 }
 
+/// What a pass's group had done and held as a phase began or the pass ended
+/// (`Bound::stat`): the kernel's count of the file pages it read back in after
+/// taking them, of the major faults, and the bytes the pass's process read
+/// from the device; and what was charged to the group, and the least room the
+/// groups above it left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    pub refaults: u64,
+    pub majfaults: u64,
+    pub read_bytes: Option<u64>,
+    pub charge: u64,
+    pub room_above: Option<u64>,
+}
+
+impl Taken {
+    fn now(group: &Bound) -> Option<Taken> {
+        let s = group.stat().ok()?;
+        Some(Taken {
+            refaults: s.workingset_refault_file,
+            majfaults: s.pgmajfault,
+            read_bytes: crate::run::process_read_bytes(),
+            charge: group.usage().ok()?,
+            room_above: group.room_above(),
+        })
+    }
+}
+
 /// Where a phase of a pass began (`Timed::phase`), which is seldom at a
 /// second's start.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -76,6 +105,9 @@ pub struct Phase {
     /// The engine's own counts (`Engine::marks`) by then.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub counts: BTreeMap<String, u64>,
+    /// The group's memory by then, under a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Taken>,
 }
 
 /// A stretch of a pass: a phase, or the whole of a pass of none.
@@ -99,7 +131,7 @@ impl Span<'_> {
     }
 }
 
-/// A pass by the second. The first five lists have an element a second; the
+/// A pass by the second. The first four lists have an element a second; the
 /// device's bytes and the engine's counts are as read, at the pass's start
 /// and then at each second's end, so they have one more.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -130,6 +162,11 @@ pub struct Line {
     /// The engine's own counts as the last phase ended.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub counts: BTreeMap<String, u64>,
+    /// The group's memory at the pass's start and at its end, under a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_start: Option<Taken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Taken>,
     /// The pass's seconds, and those of them the reading of the counts took.
     pub secs: f64,
     pub sampling_secs: f64,
@@ -160,6 +197,17 @@ impl Line {
             }
         };
         self.phases.iter().zip(ends).map(of).collect()
+    }
+
+    /// The bytes of file pages each phase read back in after the kernel had
+    /// taken them, or none where a phase's group was not read.
+    pub fn refaulted_bytes(&self) -> Option<Vec<u64>> {
+        let ends = self.phases.iter().skip(1).map(|p| p.memory);
+        let ends = ends.chain([self.memory]);
+        let back = |(p, end): (&Phase, Option<Taken>)| {
+            Some((end?.refaults.saturating_sub(p.memory?.refaults)) * page_size())
+        };
+        self.phases.iter().zip(ends).map(back).collect()
     }
 
     /// How far the engine's own count `name` moved over each phase, or none
@@ -202,6 +250,10 @@ pub struct Timed<'a> {
     inserted: Option<f64>,
     /// The records the phase is to write, over how many seconds.
     pace: Option<(u64, f64)>,
+    /// The pass's group, and where each phase's end is left for the process
+    /// that started it.
+    group: Option<Bound>,
+    trace: Option<PhaseTrace>,
     /// Why the pass was stopped, where it was.
     pub stopped: Option<String>,
 }
@@ -242,10 +294,32 @@ impl<'a> Timed<'a> {
             commits: Hist::new(),
             inserted: None,
             pace: None,
+            group: None,
+            trace: None,
             stopped: None,
         };
         t.sample();
         t
+    }
+
+    /// Reads `group`'s memory at the start, at each phase and at the end, and
+    /// leaves each phase's name in `trace` as it ends.
+    pub fn watching(mut self, group: Option<&Bound>, trace: PhaseTrace) -> Timed<'a> {
+        self.group = group.cloned();
+        self.trace = Some(trace);
+        self.line.memory_start = self.taken();
+        self
+    }
+
+    fn taken(&self) -> Option<Taken> {
+        self.group.as_ref().and_then(Taken::now)
+    }
+
+    /// Leaves word that the phase at hand has ended, where there is one.
+    fn ended(&self) {
+        if let (Some(trace), Some(p)) = (&self.trace, self.line.phases.last()) {
+            trace.mark(p.name.clone(), self.group.as_ref());
+        }
     }
 
     fn started(&mut self) -> Instant {
@@ -262,13 +336,16 @@ impl<'a> Timed<'a> {
     pub fn phase(&mut self, name: &str) -> f64 {
         let at = self.elapsed();
         self.pace = None;
+        self.ended();
         let counts = self.counts();
+        let memory = self.taken();
         self.line.phases.push(Phase {
             name: name.into(),
             at,
             before: self.line.asked,
             ahead: None,
             counts,
+            memory,
         });
         at
     }
@@ -289,6 +366,8 @@ impl<'a> Timed<'a> {
         if !self.line.phases.is_empty() {
             self.line.counts = self.counts();
         }
+        self.ended();
+        self.line.memory = self.taken();
         self.line.secs = secs;
         self.line
     }
@@ -588,6 +667,19 @@ mod tests {
         assert_eq!((line.asked.ops(), line.asked.written()), (11, 1));
         // The nines were not timed, and the twos were.
         assert!((2e4..8e4).contains(&line.slowest_us[0]), "{line:?}");
+    }
+
+    /// A read that is not timed is in no slowest call and is counted in the
+    /// second it begins in; what is after it shows as the seconds it took.
+    #[test]
+    fn a_stall_in_an_untimed_read_is_seconds_after_it() {
+        let mut slow = Slow(0);
+        let mut t = Timed::begin(&mut slow, &std::env::temp_dir(), 0, 1e3, 4);
+        t.get(&[220]).unwrap();
+        t.write_batch(&[(b"a", b"1")]).unwrap();
+        let line = t.finish();
+        assert_eq!(line.ops, [1, 0], "{line:?}");
+        assert!(line.slowest_us.iter().all(|us| *us < 1e6), "{line:?}");
     }
 
     /// The inserts end at the return of the last commit of them, and only

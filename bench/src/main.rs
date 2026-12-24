@@ -30,7 +30,7 @@ usage:
   bench db-bench-flags ARM KEYS
   bench db-bench-apart ARM KEYS DB_BENCH_STORE
   bench long [--workloads a,b,...] [--arms a,b,...] [--size KEYS] [--secs SECS] [--runs N] [--every N]
-             [--bound BYTES|--quarter] [--keys numbered|ids] [--value-size BYTES] [--out DIR|--row ROW.json]
+             [--bound BYTES|--quarter|--no-limit] [--keys numbered|ids] [--value-size BYTES] [--out DIR|--row ROW.json]
   bench long --show ROW.json [--figures DIR]
   bench gate ROW.json [--runs DIR] [--cut [--pass-limit SECS]]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
@@ -103,24 +103,26 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
        one. scripts/zram.sh runs ab on zram for counts.
 ab     two arms in one process, alternating and paired rep by rep, for choosing
        between them rather than for the series: the order swaps every other rep
-       so neither stands first more often, and the verdict is a sign test over
+       so neither stands first more often by more than one rep, and the verdict is a sign test over
        the pairs. Reports the counts an engine keeps beside the timings.
-       --size  keys (default 100000)   --reps  pairs after the warmup (default 12)
+       --size  keys (default 100000)   --reps  pairs after the warmup (default 16)
        --len   entries a scan takes (default 100). Swept, it separates what a
                scan pays once from what it pays per entry.
        --pairs every pair, rep by rep, of each quantity whose name holds TEXT.
        --bound as for run: the pairing under a memory bound, with the counts per
                operation a bounded row records paired like any other quantity.
-       --passes a comma-separated subset of load,read,read-threaded,scan,scan-threaded,
-               mixes,scan-mixed,mixes-scrambled,lag,recover,mixes-threaded,ycsb (default: all
-               but recover, mixes-threaded and ycsb),
+       --passes a comma-separated subset of load, read, read-threaded, scan, scan-threaded,
+               mixes, scan-mixed, mixes-scrambled, read-cold, lag, recover, mixes-threaded,
+               beside, beside-paced, multi, load-put, ycsb, read-absent, memory (default: all
+               but recover, mixes-threaded, ycsb and memory; read-cold and mixes-threaded run
+               under no bound, and lag runs under one without its held snapshot),
                for a question one phase answers at a rung where the whole pass is an hour.
        --ops-div as for run, here at any scale (default 1): the read passes' counts
                divided, for a pairing at a rung where the whole pass is an hour.
        --min-pass-ms as for run: the least a timed pass lasts (default 100).
        --compress the fraction of each value that is a repeated phrase (default 0.5,
                the suite's); 0.0 is the incompressible control for a compact form.
-       --keys  what the stores' keys are: numbered, db_bench's sixteen decimal digits of the
+       --keys  what the stores' keys are: numbered, sixteen decimal digits of the
                key's index and every row's (the default), or ids, sixteen hex digits of a
                random 64-bit id that ascends with the index, so no key is the next number
                after another and a key inserted later falls among the loaded ones, or long,
@@ -143,7 +145,8 @@ long   passes of minutes, read by the second (DESIGN.md, Long passes), each a pr
        --secs  of a pass (default 600), or of each of the seven phases of moves (default 180)
        --size  keys (default 10000000)   --runs  of each arm and workload, drawn apart (default 3)
        --every reads for each one timed (default 16)
-       --bound as for run, --quarter a quarter of the store's records
+       --bound as for run, --quarter a quarter of the store's records; moves wants one of them,
+               or --no-limit for a run in memory that is no row
        --show  print a row's tables, and with --figures draw its figures into DIR
        --row   run what this row lacks of --runs, which the same binary wrote on a machine
                of the same class
@@ -286,6 +289,77 @@ const ONE_PROCESS_BOUND: &str =
      this process would run outside it";
 
 struct Args(Vec<String>);
+/// What `bench run` and `bench ab` take, and whether a number follows, a
+/// word, or nothing.
+const NUMBERS: [&str; 10] = [
+    "--top",
+    "--bottom",
+    "--reps",
+    "--size",
+    "--len",
+    "--bound",
+    "--ops-div",
+    "--value-size",
+    "--min-pass-ms",
+    "--pass-limit",
+];
+const WORDS: [&str; 9] = [
+    "--arms",
+    "--passes",
+    "--without",
+    "--keys",
+    "--compress",
+    "--out",
+    "--scale",
+    "--resume",
+    "--pairs",
+];
+const BARE: [&str; 5] = [
+    "--fresh-process",
+    "--one-process",
+    "--print-plan",
+    "--release",
+    "--resume-passes",
+];
+
+/// Refuses an argument neither command takes, one that is the other's, and
+/// a number that is none, each of which would else run the defaults under a
+/// line that said not.
+fn known(a: &Args, command: &str) -> Result<(), String> {
+    let not_of = match command {
+        "ab" => &[
+            "--top",
+            "--bottom",
+            "--scale",
+            "--out",
+            "--without",
+            "--resume",
+            "--resume-passes",
+            "--print-plan",
+            "--release",
+            "--value-size",
+            "--pass-limit",
+        ][..],
+        _ => &["--size", "--len", "--pairs"][..],
+    };
+    let mut at = a.0.iter();
+    while let Some(arg) = at.next() {
+        let is = |of: &[&str]| of.contains(&arg.as_str()) && !not_of.contains(&arg.as_str());
+        let number = is(&NUMBERS);
+        if is(&BARE) {
+            continue;
+        }
+        if !number && !is(&WORDS) {
+            return Err(format!("bench {command} takes no {arg}"));
+        }
+        let value = at.next().ok_or(format!("{arg} takes a value"))?;
+        if number && value.replace('_', "").parse::<u64>().is_err() {
+            return Err(format!("{arg} takes a whole number, not {value:?}"));
+        }
+    }
+    Ok(())
+}
+
 impl Args {
     fn get(&self, n: &str) -> Option<&str> {
         self.0
@@ -474,6 +548,7 @@ fn cmd_machine() -> i32 {
         build: String::new(),
         left_out: Vec::new(),
         opened: Vec::new(),
+        asked: None,
         commits: Default::default(),
         fresh_process: None,
         measurements: vec![],
@@ -760,6 +835,9 @@ fn cmd_gate(a: Args) -> i32 {
     match judged {
         Ok(rep) => {
             print!("{}", rep.render());
+            for short in row.falls_short() {
+                println!("falls short of what its run was asked for: {short}");
+            }
             rep.exit_code()
         }
         Err(e) => {
@@ -848,6 +926,13 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
         (false, true) => Some((size * record / 4) >> 20 << 20),
         _ => bound_arg(a)?,
     };
+    if moving && limit.is_none() && !a.has("--no-limit") {
+        return Err(
+            "moves is of a store that outgrows its limit, and in memory the default has no layout \
+             to choose: --quarter, --bound BYTES, or --no-limit for a run that is no row"
+                .into(),
+        );
+    }
     let arms = list(
         "--arms",
         match (moving, limit) {
@@ -924,6 +1009,10 @@ fn cmd_ab(a: Args) -> i32 {
         run::sha(),
         run::features()
     );
+    if let Err(e) = known(&a, "ab") {
+        eprintln!("bench ab: {e}\n\n{USAGE}");
+        return 2;
+    }
     let arms: Vec<String> = a
         .get("--arms")
         .unwrap_or_default()
@@ -943,9 +1032,9 @@ fn cmd_ab(a: Args) -> i32 {
         }
     }
     let size = a.num("--size").unwrap_or(100_000);
-    let reps = a.num("--reps").unwrap_or(12).max(1) as usize;
+    let reps = a.num("--reps").unwrap_or(16).max(1) as usize;
     let passes = match a.get("--passes") {
-        Some(list) => match run::Passes::parse(list) {
+        Some(list) => match run::Passes::parse(list).and_then(|p| p.under(a.has("--bound"))) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("{e}\n\n{USAGE}");
@@ -1093,16 +1182,16 @@ fn cmd_ab(a: Args) -> i32 {
         "\n{:<34} {:>13} {:>13} {:>8} {:>9} {:>8}",
         "quantity", a0, b0, "B/A", "B above A", "sign p"
     );
-    let held = run::holm(
-        &got.iter().map(|q| q.p).collect::<Vec<_>>(),
-        run::SIGN_ALPHA,
-    );
-    for (q, held) in got.iter().zip(&held) {
+    let judged = |q: &&run::AbQuantity| !run::is_a_record(&q.quantity);
+    let ps: Vec<f64> = got.iter().filter(judged).map(|q| q.p).collect();
+    let held = run::holm(&ps, run::SIGN_ALPHA);
+    let mut each = held.iter();
+    for q in &got {
+        let held = judged(&q).then(|| *each.next().expect("a verdict for each"));
         // A ratio is only the size of the thing; the sign test is whether
         // there is a thing. Marked where a coin would give this or worse
         // less than one time in twenty, and marked twice where that holds
-        // for the table as a whole: an arm against itself marks one or
-        // two of its three dozen quantities once.
+        // for the table as a whole; a record of the pass is not marked.
         let ratio = if q.a != 0.0 { q.b / q.a } else { f64::NAN };
         println!(
             "{:<34} {:>13.4} {:>13.4} {:>7.3}x {:>5}/{:<3} {:>8.3}{}",
@@ -1114,26 +1203,39 @@ fn cmd_ab(a: Args) -> i32 {
             q.n,
             q.p,
             match (held, q.p < 0.05) {
-                (true, _) => "  **",
-                (false, true) => "  *",
+                (Some(true), _) => "  **",
+                (Some(false), true) => "  *",
                 _ => "",
             }
         );
     }
-    let marked = got.iter().filter(|q| q.p < 0.05).count();
+    let marked = ps.iter().filter(|p| **p < 0.05).count();
     println!(
-        "\n{} quantities: {marked} marked *, where a coin marks about {:.1}; {} marked **, \
-         which holds for the table as a whole (Holm)",
+        "\n{} quantities: {} are the pass's own records, and of the rest {marked} are marked *, \
+{}; {} marked **, which holds for the table as a whole (Holm)",
         got.len(),
-        got.len() as f64 * 0.05,
+        got.len() - ps.len(),
+        // Under six pairs even all of them one way marks nothing.
+        if reps < 6 {
+            String::new()
+        } else {
+            format!(", where a coin marks about {:.1}", ps.len() as f64 * 0.05)
+        },
         held.iter().filter(|h| **h).count()
     );
+    let wanted = run::pairs_wanted(ps.len());
+    if reps < wanted {
+        println!(
+            "{reps} pairs can mark nothing **, every pair one way or not: {} quantities want {wanted}",
+            ps.len()
+        );
+    }
     if let Some(text) = a.get("--pairs") {
         for q in got.iter().filter(|q| q.quantity.contains(text)) {
             println!("\n{} by rep (A first on even reps):", q.quantity);
-            for (i, (x, y)) in q.pairs.iter().enumerate() {
+            for ((x, y), rep) in q.pairs.iter().zip(&q.reps) {
                 let r = if *x != 0.0 { y / x } else { f64::NAN };
-                println!("  rep {:>3}  {:>15.2} {:>15.2}  {:>7.3}x", i + 1, x, y, r);
+                println!("  rep {rep:>3}  {x:>15.2} {y:>15.2}  {r:>7.3}x");
             }
         }
     }
@@ -1366,6 +1468,10 @@ fn cmd_run(a: Args) -> i32 {
         run::sha(),
         run::features()
     );
+    if let Err(e) = known(&a, "run") {
+        eprintln!("bench run: {e}\n\n{USAGE}");
+        return 2;
+    }
     if let Some(dir) = a.get("--resume").map(PathBuf::from) {
         return cmd_resume(&dir, a);
     }
@@ -1596,7 +1702,7 @@ fn cmd_run(a: Args) -> i32 {
     // written under `<out>/passes/<scale>/`, its ledger beside it.
     let some_passes = a.get("--passes").is_some() || a.get("--without").is_some();
     if let Some(list) = a.get("--passes") {
-        match run::Passes::parse(list) {
+        match run::Passes::parse(list).and_then(|p| p.under(bounded)) {
             Ok(p) => passes = Some(p),
             Err(e) => {
                 eprintln!("{e}\n\n{USAGE}");
@@ -1724,7 +1830,11 @@ fn cmd_run(a: Args) -> i32 {
     if let Some(p) = passes {
         plan.passes = p;
     }
-    let out = if some_passes { out.join("passes") } else { out };
+    let out = if some_passes {
+        out.join(row::PASSES_DIR)
+    } else {
+        out
+    };
     let out = if pass_limit.is_some() {
         out.join(run::LIMITED_DIR)
     } else {
@@ -1837,5 +1947,42 @@ mod tests {
         let text = bound_arg(&args("64MiB")).unwrap_err();
         assert!(text.contains("takes a number"), "{text}");
         assert_eq!(bound_arg(&Args(vec![])).unwrap(), None);
+    }
+
+    /// An argument a command does not take, a number that is none and a value
+    /// left out are refused by name.
+    #[test]
+    fn an_argument_that_is_not_the_commands_is_refused() {
+        let of = |command: &str, line: &str| {
+            let args = line.split_whitespace().map(String::from).collect();
+            known(&Args(args), command)
+        };
+        let run = "--scale quick --top 1_000_000 --reps 3 --arms supdb --fresh-process --out d";
+        assert_eq!(of("run", run), Ok(()));
+        assert_eq!(of("ab", "--arms a,b --size 10 --pairs count"), Ok(()));
+        for (command, line, why) in [
+            (
+                "run",
+                "--top 1e6",
+                "--top takes a whole number, not \"1e6\"",
+            ),
+            ("ab", "--reps 3o", "--reps takes a whole number, not \"3o\""),
+            ("run", "--size 10", "bench run takes no --size"),
+            ("ab", "--top 10", "bench ab takes no --top"),
+            ("ab", "--rep 3", "bench ab takes no --rep"),
+            ("run", "quick", "bench run takes no quick"),
+            ("run", "--scale quick --top", "--top takes a value"),
+        ] {
+            assert_eq!(of(command, line), Err(why.to_string()), "{line}");
+        }
+    }
+
+    /// The usage names every pass a line may, in the order they are taken.
+    #[test]
+    fn the_usage_names_every_pass() {
+        let list = USAGE.split("--passes a comma-separated subset of ").nth(1);
+        let list = list.unwrap().split(" (default").next().unwrap();
+        let named: Vec<&str> = list.split(',').map(str::trim).collect();
+        assert_eq!(named, run::Passes::NAMES);
     }
 }

@@ -38,7 +38,7 @@ impl Db {
     ///
     /// A key longer than [`MAX_KEY_LEN`] bytes or a value longer than
     /// [`MAX_VALUE_LEN`] is refused: nothing of it is written, and the next
-    /// `commit` answers `InvalidInput` and commits nothing of the batch
+    /// `commit` answers `ErrorKind::Refused` and commits nothing of the batch
     /// the write was part of (`commit`).
     pub fn append(&mut self, key: &[u8], value: &[u8]) {
         let _op = self.op();
@@ -52,7 +52,7 @@ impl Db {
     /// the pin and its fence a record were three percent of an ordered
     /// load's writer. A batch with a key or a value past the limits
     /// `append` names is refused whole: none of it is written, and the next
-    /// `commit` answers `InvalidInput` and commits nothing, as it does for
+    /// `commit` answers `ErrorKind::Refused` and commits nothing, as it does for
     /// one write refused.
     pub fn append_batch(&mut self, items: &[(&[u8], &[u8])]) {
         let _op = self.op();

@@ -1,6 +1,6 @@
 # File layout
 
-This document gives the byte layout of every file a supdb store writes in the clear. Store format 4 is a store of files. Store format 5 is a store kept in one file. [`scripts/layout.py`](../scripts/layout.py) is a reader of the two written from this document alone, and the checks hold it to the stores in the clear under [`tests/data/v4`](../tests/data/v4).
+This document gives the byte layout of every file a supdb store writes in the clear. Store format 4 is a store of files. Store format 5 is a store kept in one file. [`scripts/layout.py`](../scripts/layout.py) is a reader of the two written from this document alone, and the checks hold it to the stores in the clear under [`tests/data/v4`](../tests/data/v4). None of those stores has an ordered index's facts (section 8.1); in a form file, a record with no page, a group stored verbatim or record-coded (section 9.2), the sparse version or a codec but the first (section 9.3); or a slot that is torn, pending or a newer release's. What this document says of those has been read against the source, and no check holds it.
 
 Under a cipher, segments, ordered indexes and form files are envelopes. [`tests/data/crypt-v2.bin`](../tests/data/crypt-v2.bin) holds the envelope's layout on record, and [`src/crypt.rs`](../src/crypt.rs) writes it. The plaintext inside an envelope is the layout given here. The log and the slots are sealed in layouts of their own, which section 2.4 gives beside the names of the cipher's own files.
 
@@ -164,7 +164,7 @@ ext    = the last ".xxx" of the name, if it is at most 8 bytes and holds no '-';
 
 A sealed log is one chain of records over all its files. A record is `len u32 ‖ nonce (12) ‖ ciphertext ‖ tag (16)`, laid in the log's stream (section 5.2). Its tag covers, beside the ciphertext, `id u64 ‖ offset u64 ‖ len u32 ‖ previous (16)`: the file's id, where in the file's stream the record begins, and the tag of the record before it. A file's header holds the file's link, 16 bytes at offset 16: the tag of the last record sealed before the file, or that file's own link where it held none, or zeroes in the store's first file. A file's first record has the link as its previous tag.
 
-A slot's plaintext is `image_len u32 ‖ image ‖ place (49) ‖ files`. The place is where in the log the sequences the slot covers end:
+A slot's `sealed` is `salt (16) ‖ nonce (12) ‖ ciphertext ‖ tag (16)`. Its plaintext is `image_len u32 ‖ image ‖ place (49) ‖ files`, where `files` is, for each named segment, `token (16) ‖ len u8 ‖ wrapped key (len)`. The place is where in the log the sequences the slot covers end:
 
 | Offset | Size | Type | Field | Value |
 |---|---|---|---|---|
@@ -174,7 +174,7 @@ A slot's plaintext is `image_len u32 ‖ image ‖ place (49) ‖ files`. The pl
 | 25 | 8 | u64 | `at` | Where in the file's stream the last record before the place ends. |
 | 33 | 16 | bytes | `tag` | That record's tag, or the file's link where the place is before its first record. |
 
-A place is exact where no record behind it holds a sequence the slot covers. An open reads the log from the place. It reads no file of a smaller id, and no record before `at`. The file the place is in may be begun again there: its header then holds the place's `tag` as its link, and it is read from its first record. A record that does not open behind the place ends the file's walk. Where flag 8 is set and the file is the log's last, an open refuses a file whose first 512 bytes are zeroes.
+A place is exact where no record behind it holds a sequence the slot covers. An open reads the log from the place. Of a file of a smaller id it reads the page headers alone, for what they name durable (section 5.6), and it reads no record before `at`. The file the place is in may be begun again there: its header then holds the place's `tag` as its link, and it is read from its first record. A record that does not open behind the place ends the file's walk. Where flag 8 is set and the file is the log's last, an open refuses a file whose first 512 bytes are zeroes.
 
 v0.1.0 wrote sealed logs of magic `"SUPDBWE"`, with no link in the header and no previous tag under a record's, and slots of magic `"SUPDBMAE\x01"`, with no place.
 
@@ -288,16 +288,16 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 
 ### 3.5 Which slot an open takes
 
-1. Each slot is read whole. A missing or empty file is skipped. A newer release's slot refuses the store. A torn slot is set aside.
+1. Each slot is read whole. A missing or empty file is skipped. A newer release's slot refuses the store. A torn slot is set aside, and so is one whose `seq` or `covered` is 2⁶² or more, or that names anything but one plain file of the directory (an empty name, `.`, `..`, a name with a separator).
 2. The valid slots are ordered by `seq`, the greater first. On equal `seq`, `manifest` comes before `manifest.alt`.
 3. `format` must be 2, 3, 4 or 5 in every valid slot. Formats 3 and 5 are a store in one file and need a table.
 4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment that carries superblock flags this release does not know refuses the store.
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
 6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. Where it is 0 in a slot of format 4 or 5, `wal-00000000` is needed once any later `wal-` file is in the directory. A checkpoint's slot is written before that file is made. The open refuses too where bit 1 of `checks` is set and the directory holds no `wal-` file.
-7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Otherwise the open refuses.
+7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Otherwise the open refuses. It refuses too where a number in a named segment's name, or in the name of a `wal-`, `direct-` or `cov-` file of the directory, is 2⁶² or more.
 8. A segment file the slot does not name is one a crash left, and the open removes it. The open refuses instead where such a file shows that the slot is not the store's newest. That is so in two cases, each for a file of `seg-`, `par-` or `pcs-` name:
    - Its `end` is above `covered`, it carries a run's note (section 6.3), and no `direct-` file of its id stands.
-   - It opens, and its last key is in no segment that may hold it: none the slot names, and no unnamed one whose id has a `direct-` file. This is asked of a file with a merge note whose `end` is above `covered`, and of a file whose `end` is at most `covered` and whose id is above every named segment's.
+   - It opens, and its last key is in no segment that may hold it: none the slot names, and no unnamed one whose id has a `direct-` file. This is asked of a file with a merge note whose `end` is above `covered`, of a file whose `end` is `covered` and whose run's note starts at or past it, and of a file whose `end` is at most `covered` and whose id is above every named segment's.
 
 The open also refuses for what it finds in the log (section 5.6) and in a run (sections 7.3 to 7.5).
 
@@ -399,9 +399,9 @@ A frame is `len u32 ‖ crc u32 ‖ body[len]`. `len` counts the body in stream 
 | `WAL_DEL` | 1 | `klen` uvarint, then the key; nothing follows it. The record ends every value of the key. | 0 |
 | `WAL_COMMIT` | 2 | `batch_crc u32`. `len` is always 13. | `crc32c(body) ^ wal_seed(id)` |
 
-- A replace (`put`) is logged as a `WAL_DEL` and a `WAL_PUT` of the same key in one batch.
+- A replace (`put`) is logged as a `WAL_DEL` and a `WAL_PUT` of the same key in one batch. A `put` of a key above every key of the store has nothing to replace, and is one `WAL_PUT`.
 - A batch is one or more record frames followed by one commit frame.
-- Every frame takes the next sequence number, the commit frame included. Inside a file, sequences rise by one from frame to frame. A run's records take numbers between two batches, and those numbers are then missing from the log. The walk fills them from the run (section 5.6).
+- Every frame takes the next sequence number, the commit frame included. Inside a file, sequences rise by one from frame to frame. A run's records take numbers between two batches, and those numbers are then missing from the log. The walk fills them from the run (section 5.6). Under `SyncPolicy::Explicit` batches that a durable manifest covers may be missing too, a gap below `covered`.
 - `batch_crc = crc32c(stream bytes from the start of the frame after the previous commit frame, or the file's first frame, to the commit frame's start) ^ wal_seed(id)`. Every frame in that span counts, a malformed one passed by `len` included. Page headers are not included.
 
 The first 84 bytes of a new file with id 0 and `durable` 0 hold one batch: add `v` to `k` (seq 0), delete `k` (seq 1), and the commit (seq 2).
@@ -864,7 +864,7 @@ Example: with seed `0x0123456789ABCDEF`, `crc32c(seed)` is `0x65B0D823`. The rec
 
 ### 7.3 Where the run ends
 
-1. Find the note: 2048, then 3072 (section 6.3). With no valid note, an unseeded run is placed by its segment's name where section 11 says so. Any other run with no valid note has no place in the history, and its records are not read. If its id is not a named segment's, walk it as step 2 does, holding each marker to its `len` and `count` alone, since the seed was in the note. A marker whose `named` is not 0 says a sync covered the note, so the note is damaged and the open refuses. Otherwise the open removes the file.
+1. Find the note: 2048, then 3072 (section 6.3). With no valid note, an unseeded run is placed by its segment's name where section 11 says so. Any other run with no valid note has no place in the history, and its records are not read. If its id is not a named segment's, walk it as step 2 does, holding each marker to its `len` and `count` alone, since the seed was in the note. The word at 2560 (section 6.3), or a marker whose `named` is not 0, says a sync covered the note, so the note is damaged and the open refuses. Otherwise the open removes the file.
 2. From `p` = 4288, while `p + 4 ≤ length`:
    - If `klen` and `n` are both 0, it is a marker. Require `p + 24 ≤ length`, the tag `SUPE`, `len == p − batch start`, `count` equal to the records parsed so far, and the CRC. If all hold, the commit point is `p + 24`. Otherwise stop.
    - Otherwise parse a record: one extent, inline, not a tombstone, wholly inside the file. Otherwise stop.
@@ -896,7 +896,7 @@ The finished file is linked under a `seg-` name, or a `pcs-` one once the store 
 
 ### 7.7 The range an open notes, `cov-<a>-<b>`
 
-`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32 of the key. An open refuses a note whose CRC fails, or whose key is in no named segment, unless the run's temp file still holds all `b - a` records. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
+`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32C of the key. An open refuses a note whose CRC fails, or whose key is in no named segment, unless the run's temp file still holds all `b - a` records. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
 
 ## 8. Ordered index `ord-<id>-<end>.oidx`
 

@@ -20,7 +20,8 @@ A tracked Markdown file cites more: any path in backticks that `at` and a
 commit follow at once, and a command, which is spans in backticks with the
 commit it ran at after them in the same paragraph. The commit is held to the
 same, the path to its tree, every arm a command names to the suite's roster
-in that tree (`bench/src/engines.rs`), and every script and every example it
+in that tree (`bench/src/engines.rs`), which holds no side of a pairing (`A B`,
+`supdb,ARM`) that is named nowhere after it, and every script and every example it
 runs to a file of it. Every other commit in backticks, on its own, is held to
 being one that is reached.
 `pair.sh` is let off before the commit that brought it (`PAIR_SINCE`): the
@@ -55,6 +56,9 @@ COMMIT = re.compile(r"[0-9a-f]{7,40}")
 ALONE = re.compile(r"`((?=[a-f]*[0-9])(?=[0-9]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40}))`")
 ARM = re.compile(r"(?<![\w./-])(?:supdb|lmdb|rocksdb|faster)(?:-[a-z0-9]+)+(?![\w./-])")
 EXAMPLE = re.compile(r"--example[ =]([\w-]+)")
+# A side of a pairing that stands for an arm named after the command. An `ARM`
+# alone is each arm in turn, which the text about it tells.
+STANDS = re.compile(r"(?<![\w./-])[AB](?=[ ,])|(?<=,)ARM\b")
 SCRIPT = re.compile(r"(?<![\w./-])((?:[\w-]+/)*[\w-]+\.(?:sh|py))(?![\w/])")
 PAIR_SINCE = "00c5af0b"
 ROSTER = "bench/src/engines.rs"
@@ -94,6 +98,12 @@ def commands(name, text):
         for m in SPAN.finditer(flat):
             span = m.group(1)
             if COMMIT.fullmatch(span) and flat[: m.start()].endswith((" at ", "(at ")):
+                # One no arm is named for is an arm the suite never had.
+                last = max((i for i, w in enumerate(waiting) if w.startswith("stands ")), default=None)
+                if last is not None:
+                    named = any(w.startswith("arm ") for w in waiting[last:])
+                    unnamed = [] if named else ["arm " + waiting[last].split()[1]]
+                    waiting = [w for w in waiting if not w.startswith("stands ")] + unnamed
                 out += [(name, what, span) for what in waiting if what]
                 waiting = []
                 continue
@@ -104,6 +114,7 @@ def commands(name, text):
                 waiting += [f"script examples/{x}.rs" for x in EXAMPLE.findall(span)]
             if waiting:
                 waiting += ["arm " + a for a in ARM.findall(span)]
+                waiting += ["stands " + a for a in STANDS.findall(span)[:1]] if " " in span else []
     return out
 
 
@@ -225,6 +236,10 @@ def red():
         ("an arm of the suite", f"`pair.sh {arm} lmdb 1` at `{head}`", 2, 0, None),
         ("an arm the suite never had", f"`bench ab --arms supdb,supdb-nosuch`, at `{head}`", 1, 1, None),
         ("an arm named after its command", f"`pair.sh A lmdb 1`, A `supdb-nosuch`, at `{head}`", 2, 1, None),
+        ("an arm that is named nowhere", f"`bench ab --arms {arm},ARM --size 1`, at `{head}`", 2, 1, None),
+        ("each arm in turn", f"`point_ops ARM 1` of `pair.sh`, at `{head}`", 0, 0, None),
+        ("two arms that are named nowhere", f"`pair.sh A B 1`, at `{head}`", 2, 1, None),
+        ("arms named after their command", f"`pair.sh A lmdb 1`, A `{arm}`, at `{head}`", 2, 0, None),
         ("an arm no command stands before", f"`supdb-nosuch` came at `{head}`", 0, 0, None),
         ("a script its commit does not hold", f"`python3 scripts/nosuch.py x` at `{head}`", 1, 1, None),
         ("an example its commit does not hold", f"`cargo run --example nosuch -- 1`, at `{head}`", 1, 1, None),

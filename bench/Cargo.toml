@@ -158,14 +158,6 @@ codecs = ["lz4-c", "dep:zstd", "dep:snap"]
 alloc-census = []
 
 [[example]]
-name = "store_size"
-required-features = ["rocksdb"]
-
-[[example]]
-name = "merge_cipher"
-required-features = ["cipher"]
-
-[[example]]
 name = "zdecode"
 required-features = ["lz4-c"]
 

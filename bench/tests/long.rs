@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use supdb_bench::long::{self, LongRow};
-use supdb_bench::moves;
+use supdb_bench::{moves, run};
 
 struct Dir(PathBuf);
 
@@ -25,10 +25,17 @@ impl Drop for Dir {
 }
 
 fn bench(args: &[&str], dir: &Path) -> (Option<i32>, String, String) {
+    killed(args, dir, "")
+}
+
+/// `bench`, whose run is killed where `at` says (`run::KILL_AFTER`), as its
+/// limit would.
+fn killed(args: &[&str], dir: &Path, at: &str) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_bench"))
         .arg("long")
         .args(args)
         .env("TMPDIR", dir)
+        .envs((!at.is_empty()).then_some((run::KILL_AFTER, at)))
         .output()
         .unwrap();
     let said = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -69,8 +76,8 @@ fn every_workload_is_a_line_by_the_second() {
         }
         assert_eq!(l.marks.is_empty(), r.arm == "lmdb", "{of}");
         assert!(r.end.bytes_on_disk > 20_000 * 50, "{of}");
-        // The mixes insert what the suite's count inserts and no more, so
-        // the store does not follow the rate.
+        // The mixes insert what the suite's count inserts and no more
+        // (`run::tests::past_its_count_a_mix_inserts_no_new_key`).
         assert!(r.end.bytes_on_disk < 20_000 * 116 * 40, "{of}");
     }
     let at = path.to_str().unwrap();
@@ -93,7 +100,12 @@ fn every_workload_is_a_line_by_the_second() {
         &dir.0,
     );
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(table.matches("| updates-uniform | supdb |").count(), 2);
+    assert_eq!(
+        table
+            .matches("| updates-uniform | a crash of the machine | supdb |")
+            .count(),
+        2
+    );
     for w in &long::WORKLOADS[..4] {
         let svg = std::fs::read_to_string(figures.join(format!("long-{w}.svg"))).unwrap();
         assert!(svg.contains("LMDB") && svg.ends_with("</svg>\n"), "{w}");
@@ -140,14 +152,17 @@ fn an_arm_that_cannot_run_is_in_the_row_with_why() {
 }
 
 /// A sitting an arm fails in has said where its row is, and the row holds the
-/// runs before it. The arm is one the default build refuses at its open.
+/// runs before it: here a held layout no partition takes, after the default.
+/// An arm this build cannot open is refused before the first run.
 #[test]
 fn a_sitting_that_fails_leaves_the_runs_it_made() {
     let dir = Dir::new("fails");
     let out = dir.0.join("runs");
     let args = [
         "--size",
-        "20000",
+        "60000",
+        "--value-size",
+        "1024",
         "--secs",
         "1",
         "--runs",
@@ -155,15 +170,68 @@ fn a_sitting_that_fails_leaves_the_runs_it_made() {
         "--out",
         out.to_str().unwrap(),
         "--workloads",
-        "updates-uniform",
+        "moves",
+        "--no-limit",
         "--arms",
-        "supdb,supdb-cipher",
     ];
-    let (code, stdout, err) = bench(&args, &dir.0);
-    assert_eq!(code, Some(2), "{err}");
-    let (_, row) = row_at(&stdout);
-    let arms: Vec<&str> = row.runs.iter().map(|r| r.arm.as_str()).collect();
-    assert_eq!(arms, ["supdb"], "{err}");
+    for (of, made) in [("supdb,supdb-zstrideforced", 1), ("supdb,supdb-cipher", 0)] {
+        let (code, stdout, err) = bench(&[&args[..], &[of]].concat(), &dir.0);
+        assert_eq!(code, Some(2), "{err}");
+        let (_, row) = row_at(&stdout);
+        let arms: Vec<&str> = row.runs.iter().map(|r| r.arm.as_str()).collect();
+        assert_eq!(arms, vec!["supdb"; made], "{err}");
+    }
+}
+
+/// A run that is killed is in the row with what it had finished, and one
+/// killed as its engine settles keeps the line of its pass.
+#[test]
+fn a_killed_run_says_what_it_had_finished() {
+    let dir = Dir::new("killed");
+    let out = dir.0.join("runs");
+    let base = ["--secs", "1", "--runs", "1", "--out", out.to_str().unwrap()];
+    // Under a limit too, where this host has cgroup v1's memory controller
+    // to make one with (`tests/bound_isolation.rs`).
+    let of = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let v1 = |l: &str| (l.split(':').nth(1)).is_some_and(|c| c.split(',').any(|c| c == "memory"));
+    let limited = of.lines().any(v1);
+    let more = |w| {
+        let size = if w == "moves" { "60000" } else { "20000" };
+        ["--arms", "supdb", "--workloads", w, "--size", size]
+    };
+    for (w, past, seconds, begun) in [
+        ("updates-uniform", "load", 0, false),
+        ("updates-uniform", "read-through", 0, false),
+        ("updates-uniform", "pass", 1, true),
+        ("moves", "grow", 0, true),
+    ] {
+        let args = [&base[..], &more(w)[..], &["--no-limit"]].concat();
+        let (code, stdout, err) = killed(&args, &dir.0, &format!("supdb:{past}:1"));
+        assert_eq!(code, Some(137), "{w} {past}: {err}");
+        let (_, row) = row_at(&stdout);
+        let r = &row.runs[0];
+        assert!(r.killed && r.killed_past.as_deref() == Some(past), "{err}");
+        assert_eq!(r.line.ops.len(), seconds, "{w} {past}");
+        assert_eq!(r.killed_after.is_some(), begun, "{w} {past}");
+        assert!(err.contains("killed under its limit"), "{err}");
+    }
+    if limited {
+        let limit = [&more("updates-uniform")[..], &["--bound", "268435456"]].concat();
+        let args = [&base[..], &limit].concat();
+        let (code, stdout, err) = killed(&args, &dir.0, "supdb:pass:1");
+        assert_eq!(code, Some(137), "{err}");
+        let r = &row_at(&stdout).1.runs[0];
+        let (own, cache) = r.killed_holding.expect("what its group held");
+        assert!(own > 0 && own + cache <= 256 << 20, "{own} {cache}");
+        assert!(err.contains(" MiB of its own and "), "{err}");
+        // Each phase began, and the line ended, with its memory read.
+        assert!(r.line.memory_start.is_some_and(|m| m.charge > 0));
+        assert!(r.line.memory.is_some_and(|m| m.charge > 0));
+    }
+    // Another run's kill is not this one's.
+    let args = [&base[..], &more("updates-uniform")[..]].concat();
+    let (code, _, err) = killed(&args, &dir.0, "supdb:load:2");
+    assert_eq!(code, Some(0), "{err}");
 }
 
 /// A number that is none is refused, and never the default in its place. No
@@ -185,6 +253,8 @@ fn a_flag_that_is_no_number_is_refused() {
     refused(&["--bound"], "--bound takes a number of bytes");
     refused(&["--bound", "1000000"], "is below the");
     refused(&["--bound", "289406977"], "whole number of mebibytes");
+    refused(&["--workloads", "moves"], "outgrows its limit");
+    refused(&["--workloads", "moves", "--no-limit"], "--secs 0");
     for flag in ["--size", "--value-size", "--runs", "--every"] {
         for flags in [&[flag, "1e6"][..], &[flag, "-1"], &[flag]] {
             refused(flags, &format!("{flag} takes a whole number"));
@@ -222,6 +292,7 @@ fn the_moving_store_is_the_same_for_every_layout() {
         &[
             "--workloads",
             "moves",
+            "--no-limit",
             "--size",
             "600000",
             "--secs",
@@ -268,7 +339,7 @@ fn the_moving_store_is_the_same_for_every_layout() {
 #[test]
 fn a_held_layout_no_partition_takes_is_refused() {
     let dir = Dir::new("declined");
-    let args = "--workloads moves --arms supdb-zstrideforced --value-size 1024 \
+    let args = "--workloads moves --no-limit --arms supdb-zstrideforced --value-size 1024 \
                 --size 60000 --secs 1 --runs 1 --out";
     let args: Vec<&str> = args.split_whitespace().chain(dir.0.to_str()).collect();
     let (code, _, err) = bench(&args, &dir.0);

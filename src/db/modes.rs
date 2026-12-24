@@ -16,11 +16,11 @@ use super::*;
 /// files it was in; and a sync, the policy's or `Db::sync`, covers every
 /// file written before it.
 ///
-/// It exists because the device was measured serving ~2,700 barriers a
-/// second however they are issued -- sharding cannot scale past 1.6x --
-/// so on a barrier-bound device the lever is fewer barriers per record.
+/// `EveryN` spends fewer syncs a record, for a device whose syncs bound a
+/// writer.
 ///
-/// Frames an open replays count as unsynced under every policy, since a
+/// Under `Always` an open returns with what it replayed durable. Under
+/// `EveryN` and `Explicit` the frames it replays count as unsynced, since a
 /// process kill leaves them in the page cache alone: the next sync the
 /// policy makes of the log, a `sync`, a `flush`, the durable landing of
 /// the seal they go to, or the first sync the policy makes of an ordered
@@ -67,7 +67,8 @@ use super::*;
 /// whatever the policy. A run in the clear closed under `EveryN` -- by
 /// any write the run cannot take (an `append` of a key at or below its
 /// greatest, of an empty key or one longer than `u16::MAX` bytes, or of a
-/// value that does not inline; any `put`; any `delete`), or by a seal
+/// value that does not inline; a `put` of a key at or below its greatest;
+/// any `delete`), or by a seal
 /// (`Db::seal`, or the one a commit makes at the seal threshold) -- with
 /// commits no sync covered is synced by the next sync, before the log,
 /// whether or not its seal has landed. The run's file reaches the device
@@ -329,11 +330,10 @@ pub enum Upkeep {
     /// commits do not take it back, so the thread works beside the next
     /// batch. The level is how eagerly it files:
     ///
-    /// - 1: what a commit would have filed, by the same rules, and no
-    ///   commit waits for it: the default, so a write never waits on work
-    ///   done for the reads -- except that a commit with no fsync to work
-    ///   beside files a burst's batch itself when reads are around
-    ///   (`Options::upkeep_inline_bursts`).
+    /// - 1: what a commit would have filed, by the same rules: the default.
+    ///   With no scan near no commit waits for it. Beside scans a commit
+    ///   that syncs waits until the thread is close behind it, and one that
+    ///   does not may file its batch itself (`Options::upkeep`).
     /// - 2: what `Inline` does, except that while reads are around -- a
     ///   scan over the store within the last two stores' worth of writes
     ///   -- a commit whose own rules would leave its batch to the next

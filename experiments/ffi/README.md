@@ -37,10 +37,7 @@ lead measured natively could be narrower through a binding. Two halves:
   loaded through it, py-lmdb and rocksdict.
 
 The results of 2026-09-29, of the engine before 0.1.0, are in
-`experiments/ffi/results-2026-09-29.md` at `37ea8f2a9`. Two of its sentences
-disagree with its own tables, which say that the first binding's shape is worth
-114-134 ns a call, a third of the lean one's read, and that at 4 KiB the
-memoryview reads about 70 ns over the borrowed C read plus the call.
+`experiments/ffi/results-2026-09-29.md` at `37ea8f2a9`.
 
 ## Running it
 

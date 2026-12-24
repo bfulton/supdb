@@ -78,9 +78,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   both arms' are.
 - **The buffered arm against LMDB without sync.** LMDB leads the ordered load
   below a million keys, by up to a quarter, and the tail of its commits at
-  every size; Supdb leads the shuffled load and its tail at every size. Over
-  random ids LMDB leads mix E. Done when each is won in both
-  orders.
+  every size; Supdb leads the shuffled load and its tail at every size. Done when
+  each is won in both orders.
 - **The durable ordered load.** LMDB leads it on average at 10,000 to 30,000
   keys and at 300,000, by up to a fifth, and leads the p99 of its commits at
   ten million under both bounds, by more than half again. The shuffled load
@@ -149,6 +148,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   limit, turns from point reads to scans and back, and shrinks again, with a
   line for each forced layout and a mark at each switch; and the median is 1.00,
   with no cell lost to a fixed layout by more than a tenth in two sittings.
+- **The default on a small store under a limit.** In the first limited run of
+  the store that moves (`bench long --workloads moves --quarter`, just before
+  `616ee66b6`), the default read 3.5 times slower than the stride form held from
+  the start, both before the store grew and after it had shrunk again. Done when
+  the default is within a tenth of the best layout held in both phases.
 - **Rows the defaults were not chosen on.** The rows behind the README's table
   are of consecutive numbers, which Supdb has a layout for, and of one 100-byte
   value a key, which it keeps inside the record. Done when a full row and both
@@ -171,10 +175,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   workload with a row, beside every comparator that can run it.
 - **Passes as long as the store's own work.** A pass ends at its count of
   operations or at a tenth of a second. The loads and the full rewrites hold
-  flushes and merges; the mixes do not, and two switches of layout are at least a
-  minute apart. `bench long` runs mix A, mix E and uniform updates of a loaded
-  store for ten minutes each, with every second, flush, merge, stall and switch
-  and the bytes still owed at the end
+  flushes and merges; the mixes do not, and two of the controller's switches of
+  layout are at least a minute apart. `bench long` runs mix A, mix E and uniform
+  updates of a loaded store for ten minutes each, with every second, flush,
+  merge, stall and switch and the bytes still owed at the end
   ([Long passes](bench/DESIGN.md#long-passes)). Done when its rows are committed
   beside every comparator that can run them, in memory and past the limit.
 - **What each engine holds in memory.** No row says how much memory an engine
@@ -188,8 +192,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   (`bench/runs/full/20261219T134122Z-4c44eb6.json`), and nothing accounts for it.
   Done when `docs/measurements.md` gives a point read, a scan of a hundred and a
   scan inside mix E, for Supdb, LMDB and RocksDB, in instructions, simulated
-  misses, sorted runs visited, keys stepped over and bytes copied, and says
-  whether the parts give the measured ratio.
+  misses, sorted runs visited, keys stepped over and bytes copied
+  (`bench/examples/read_cost.rs` runs each alone), and says whether the parts
+  give the measured ratio.
 - **A row from one dedicated machine.** The rows come from virtual machines of
   three CPU models, with no hardware counters and no more than three reader
   threads. Most of their stores in memory are smaller than the host's shared
@@ -253,15 +258,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   across the return. Done when that state is carried or the return waits for
   it, and the form tests of `tests/zpages.rs` pass with the check at first read
   as the default.
-- **A store's thread that gives up its count before the store.** Some of the
-  store's threads drop their count (`Life`) before their `Shared`, so one can
-  tear the store down after whoever waited for it has returned; under a cipher
-  that panics the thread. The form builders do not: they drop what they hold
-  under the count. Done when every such closure does as they do.
-- **A staged batch a dirty handle scanned, after a failed sync.** A handle
-  under `Isolation::Dirty` that scanned a batch staged on an ordered run scans
-  it still after its commit failed, where every other read has lost it. Done
-  when it loses it too.
 - **The rest of the unsafe code under Miri.** The `miri` group runs the key
   index, the block decoder and a segment's reads. Not run under it: `reserve`,
   `crypt`, `ordindex`, `block`, and in the store the radix index, the memtable
@@ -610,8 +606,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   drains answered at a readable landing, copies claimed by key sequence, packed
   copies, frozen tables held to bytes and a run's file made ahead were written
   for a store in the clear. Done when each is read for the bytes it reads and
-  held under a cipher by a test where it reads a file, and the fuzz runs
-  `ZFUZZ_SHARE` there.
+  held under a cipher by a test where it reads a file.
 - **Timing rows against the store before the encryption merge.** A count held
   that a store in the clear pays nothing, and a count sees no stall. Done when
   rows at `09cadec` and `99d44af` on one host leave no plain cell on the worse
@@ -694,9 +689,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   shuffled load of 100 GiB is banked beside RocksDB's, with the sizes of the
   table and the log and the bytes written, and the growth is bounded or stated
   as a price.
-- **The forms in the store's own memory.** Forms live in the host's allocator,
-  so the store trims the host's heap. A heap of the store's own, on no branch
-  now (`src/db/formheap.rs` at the commit
+- **The forms in the store's own memory.** Forms live in the host's allocator. A
+  heap of the store's own, on no branch now (`src/db/formheap.rs` at the commit
   `git fetch origin f0fdefdef3f239d2a6405aa28e818170d00f3427` gets), met the bar
   on faults and peak memory and cost the conversions' builds up to a fifth
   before its last change, which is unpriced. Done when that is priced, and one
@@ -849,17 +843,15 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.
-- **The store's threads joined at close.** ThreadSanitizer sees two threads
-  still running after a store is dropped, and `scripts/tsan.sh` turns that
-  report off (`report_thread_leaks=0`), so nothing fails. Done when `close` and
-  `Drop` join both, or each is called detached where it is spawned, and
-  `report_thread_leaks=0` is gone.
+- **ThreadSanitizer's report of threads left at an exit.** `scripts/tsan.sh`
+  turns it off (`report_thread_leaks=0`) for threads that a test shows end with
+  their store. Done when `report_thread_leaks=0` is gone.
 - **What a publish ships.** `publish = false` stands until the owner says
   otherwise. `cargo audit` runs in no workflow. Done when `cargo package` leaves
   out the documents and `cargo audit` runs in a workflow.
 - **What a git dependency fetches.** `README.md` gives a git dependency as the
-  way in, and cargo fetches the whole repository and checks the tree out: 137 MB
-  of files, 102 MB of them `bench/runs` and 17 MB `tests/data`. Done when a
+  way in, and cargo fetches the whole repository and checks the tree out, most
+  of it rows of the suite (`git ls-tree -r -l HEAD`). Done when a
   library's user fetches neither, by a crate on crates.io or by the rows kept
   outside this tree.
 - **A library's manners in a host process.** The store trims the host's heap, and
@@ -867,21 +859,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   ([what a store takes](docs/rust.md#what-a-store-takes-from-the-program)). Done
   when the trim is the caller's choice or the store's own memory, and the cut
   file is an error or stays the contract with the reason.
-- **A stopped store that cannot sleep.** After the seal queue stops, a merge held
-  at its landing, or a read's wake to shape under `Options::adaptive_shape`,
-  keeps the segment work polling. Done when a count says so for each and both
-  sleep, held by tests.
 
 ## Chores
 
 Work on what holds the engine, not on the engine itself.
-
-### First
-
-- **A test that answers ok over a store's thread that panicked.** The fuzz fails
-  a seed over which a thread of the store panicked (`common::panics::seen`); the other
-  tests' binaries print the panic and pass. Done when a panic on any thread of a
-  store fails the test binary that saw it, with a red input.
 
 ### Tests, checks and tools
 
@@ -909,6 +890,10 @@ Work on what holds the engine, not on the engine itself.
   a hash of what it reads and exits with the recorded code where that key has
   run, held by tests that move a file inside and outside the key. A timing is
   recorded and never answered from the record.
+- **Layouts no second reader has read.** No checked-in store has the parts that
+  the head of [the layout](docs/layout.md) names, so `scripts/layout.py` passes
+  over what the document says of them. Done when a fixture or a self test's bytes
+  hold each, and the script prints what it read.
 - **The tools in Rust.** Most of `scripts/` and `bench/scripts/` is shell and
   Python, the gates' verdicts included. Done when only what installs the
   toolchain is, with `scripts/layout.py` still linking nothing of the crate.
@@ -944,10 +929,6 @@ Work on what holds the engine, not on the engine itself.
   counts retired states before and after, and a sweep between the two can free
   older ones. Failed once on macOS. Done when it reads a quantity no other
   thread moves, or the engine is shown to free what a pin holds.
-- **Readers beside writers that no writer waits for.** Ten tests start readers no
-  writer waits for, so a machine that starves the readers fails five of them
-  and leaves the other five holding nothing. Done when each holds its reads
-  beside its writes by a count, as `shared_table::Beside` does.
 - **The piece wait's test never stands in a store of two partitions.** There the
   writer waits through the plan its landing is owed into the merge it starts,
   the shape the test once deadlocked in. Done when it runs a second store whose
@@ -955,25 +936,14 @@ Work on what holds the engine, not on the engine itself.
 - **The syncs an open issues, failed in turn.** `tests/everysync.rs` fails each
   sync of a store it creates, and none of an open's own. Done when it counts
   and fails those too.
-- **The owed slot after a kept failure, held by a test.** A drain's unsynced slot
-  is synced after a failure and its logs retired behind it
-  (`Maint::sync_owed_slot`), and no test builds the state. Done when one does,
-  the slot's own failed sync beside it.
-- **The wait for forced forms under a kept failure.** `Db::zpages_settle` answers
-  a kept failure under `ZPages::Always` alone. Done when it does under every
-  option, or is said not to.
-- **A creation's steps that are not syncs failed by a test.** The power-cut layer
-  fails syncs alone. Done when it can fail a name change, and the test fails
-  every step of a creation.
 - **The crash seam's threads with no hold.** A piece merge cannot be held in
   flight at a crash. The builder ahead, the sampler and a form file's warm have
   holds (`Db::hold_ahead`, `Reader::hold_zpage_thread`, `hold_zpage_warm`), and
   no crash test takes the builder's. Done when each is held at a crash, and its
   mutant fails.
 - **Two states of the settle no test builds.** A frozen batch cut by a budget,
-  and the cache's bind at the fill's check; and no test fails a
-  `State::keeps_short` that reads the position before the kept list. Done when
-  a test builds each, or the path is shown unreachable and removed.
+  and the cache's bind at the fill's check. Done when a test builds each, or the
+  path is shown unreachable and removed.
 - **Seams and steps that nothing holds.** A merge's test hold waits outside
   `Life::held_while`, so a crash does not see it. Two comments say other than
   the code does (`RetireList`'s, `close_run`'s). No test fails a promotion's
@@ -985,11 +955,12 @@ Work on what holds the engine, not on the engine itself.
   block table, a block's chunks, the superblock's slots, a form file, and all
   of it through the wasm ABI. Done when each is, with a known-red run, and the
   long ranges run under AddressSanitizer.
-- **Formal checks beyond the loom models.** Done when a loom model holds the
-  upkeep word's hand-over; Kani harnesses hold that no decode panics or reads
-  out of range and no flipped byte is an answer; and a model of the commit,
-  the seal and the manifest runs over the kernel's crash states. Each fails on
-  a planted defect. They stand in the order of their cost.
+- **Formal checks beyond the loom models.** Models for the upkeep's lend and for
+  the cipher cache's unit states, which only forced orders hold today. Done when
+  a loom model holds the upkeep word's hand-over; Kani harnesses hold that no
+  decode panics or reads out of range and no flipped byte is an answer; and a
+  model of the commit, the seal and the manifest runs over the kernel's crash
+  states. Each fails on a planted defect. They stand in the order of their cost.
 - **A cover job every change runs.** The `cover` group runs by hand, since three
   whole runs on one tree do not agree, and `tests/data/unreached.txt` is behind
   the tree. Done when the list is made again from a run of `main`, with every

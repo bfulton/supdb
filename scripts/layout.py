@@ -338,6 +338,40 @@ def selftest():
     assert stride_page_crc(bytes(4096), 0xC666F105, 3) == 0x8439DDA7
 
 
+def selftest_chunks():
+    """Section 6.11's chunked blocks and section 6.1's chunk size, which no
+    checked-in store has."""
+    sizes = [file_chunk(k << 8) for k in range(256)]
+    assert sizes == [4096] + [0] * 8 + [1 << k for k in range(9, 17)] + [0] * 239
+    assert file_chunk(1) == 4096 and file_chunk(0x901) == 512
+    assert not any(file_chunk(1 << b) for b in list(range(1, 8)) + list(range(16, 64)))
+
+    def block(cs, chunks, sums=True):
+        out = struct.pack("<II", cs, len(chunks)) + struct.pack("<I", 0)
+        for j in range(len(chunks)):
+            out += struct.pack("<I", sum(map(len, chunks[:j + 1])))
+        return out + b"".join(struct.pack("<I", crc32c(c) if sums else 0) for c in chunks) + b"".join(chunks)
+
+    seg = Segment.__new__(Segment)
+    seg.name, seg.chunk, seg.no_block_sums = "a block", 512, False
+    # A chunk that did not shrink, as it is, then 100 bytes of one letter: a
+    # literal, a match of 4 + 15 + 75 one back, and five literals.
+    first, last = bytes(range(256)) * 2, b"\x1fa\x01\x00\x4b\x50aaaaa"
+    whole = block(512, [first, last])
+    assert seg.chunked(whole, 612, 0) == first + b"a" * 100
+    for why, raw in (("chunk header", block(600, [first, last])), ("chunk header", block(512, [first])),
+                     ("CRC fails", whole[:-1] + b"b"), ("CRC fails", block(512, [first, last], False)),
+                     ("starts decrease", whole[:8] + struct.pack("<I", 1 << 20) + whole[12:])):
+        try:
+            seg.chunked(raw, 612, 0)
+        except Bad as e:
+            assert why in str(e), str(e)
+            continue
+        raise AssertionError("a block that must be refused was read: " + why)
+    seg.no_block_sums = True
+    assert seg.chunked(block(512, [first, last], False), 612, 0) == first + b"a" * 100
+
+
 def selftest_runs():
     """Sections 3.6, 5.6 and 7 over histories made here, for the states no
     checked-in store is in."""
@@ -405,8 +439,23 @@ def selftest_runs():
     assert read({WAL: before, RUN: run(7, [A, B])}) == (ONE, 9)
     assert read({WAL: before, RUN: run(7, [A, B])}, seg) == (ONE, 9)
     assert read({WAL: before, cov: A}, seg) == (ONE, 9)
-    # A run below what the slot covers holds nothing the segments do not.
     other = [("seg-00000009-0000000000000005.sup", seg[0][1])]
+    # The same with the key behind its magic and CRC, and with no key, which
+    # says nothing of a delete.
+    note = b"SUPDBCOV" + struct.pack("<I", crc32c(A)) + A
+    assert read({WAL: after, cov: note}, seg) == (want, 12)
+    assert read({WAL: before, cov: note}, seg) == (ONE, 9)
+    assert read({WAL: before, cov: b""}, seg) == ({A: [b"r"]}, 9)
+    # A note whose CRC fails, one with no key behind its magic, one of a key no
+    # named segment has: refused, unless a file of the run has every record.
+    torn = note[:8] + b"\0" + note[9:]
+    assert torn != note
+    for bad in (torn, note[:12], note[:10], b"zz", note[:8] + struct.pack("<I", crc32c(b"zz")) + b"zz"):
+        refused("no file of the run has its records", {WAL: before, cov: bad}, seg)
+        refused("no file of the run has its records", {WAL: before, cov: bad, RUN: run(7, [A])}, other)
+        assert read({WAL: before, cov: bad, RUN: run(7, [A, B])}, []) == (ONE, 9)
+    assert read({WAL: before, cov: b"", RUN: run(7, [A, B])}, []) == (ONE, 9)
+    # A run below what the slot covers holds nothing the segments do not.
     assert read({RUN: run(3, [A, B])}, other) == (ONE, 5)
     # And one whose range is noted, under a segment of another id.
     assert read({WAL: after, cov: A, RUN: run(7, [A, B])}, other) == (want, 12)
@@ -709,6 +758,15 @@ def run_last(run, count, fixed):
     return lastp
 
 
+def file_chunk(flags):
+    """Section 6.1, field 9: the chunk size a segment's superblock flags name,
+    0 where they hold a bit or a size this document does not give."""
+    k = flags >> 8
+    if flags & 0xFE or not (k == 0 or 9 <= k <= 16):
+        return 0
+    return 1 << (k or 12)
+
+
 class Segment:
     """A segment file (section 6), read and checked whole."""
 
@@ -745,7 +803,8 @@ class Segment:
          log_off, log_len, _) = f
         need(key_unc == self.key_stored, "%s: field 5 != field 4" % name)
         need(blk_unc == self.blk_stored, "%s: field 8 != field 7" % name)
-        need(flags & ~1 == 0, "%s: superblock flags 0x%x" % (name, flags))
+        self.chunk = file_chunk(flags)
+        need(self.chunk, "%s: superblock flags 0x%x" % (name, flags))
         self.no_block_sums = bool(flags & 1)
         need(len(d) >= self.high_water, "%s: file shorter than high_water" % name)
         need(self.key_off + self.key_stored <= self.high_water, "%s: key section past high_water" % name)
@@ -902,8 +961,7 @@ class Segment:
 
     def chunked(self, raw, unc, i):
         cs, n = struct.unpack_from("<II", raw, 0)
-        # The file's chunk size: 4096, the flags' bits 8-15 being zero (the superblock).
-        need(cs == 4096 and 1 <= n <= 1 << 20 and n == -(-unc // cs), "%s: block %d chunk header" % (self.name, i))
+        need(cs == self.chunk and 1 <= n <= 1 << 20 and n == -(-unc // cs), "%s: block %d chunk header" % (self.name, i))
         start = [u32(raw, 8 + 4 * j) for j in range(n + 1)]
         crcs = [u32(raw, 8 + 4 * (n + 1) + 4 * j) for j in range(n)]
         at = 8 + 8 * n + 4
@@ -1052,6 +1110,15 @@ def walk_run(d, name):
             if run_marker_crc(d[q - ln:q], d[q:q + 24], seed) == u32(d, q + 8):
                 named = max(named, BASE + u32(d, q + 20))
     return note, batches, commit, named
+
+
+def run_range_key(d):
+    """Section 7.7: the key a `cov-` file holds, empty where it holds none and
+    None where its CRC fails."""
+    if d[:8] != b"SUPDBCOV":
+        return d
+    key = d[12:]
+    return key if key and u32(d, 8) == crc32c(key) else None
 
 
 def noteless_names_a_sync(d):
@@ -1448,12 +1515,12 @@ class Store:
             self.one = self.read("store.one")
             one = self.one
             need(one[:8] == b"SUPDBONE" and u32(one, 12) == crc32c(one[:12]), "store.one: header")  # section 4
-            end, rows = s["table"]
+            _, rows = s["table"]
             self.rows = {}
             spans = {}
             for nm, base, ln, hc in rows:
                 need(base % 4096 == 0 and base >= 1 << 20, "table: %s base %d" % (nm, base))
-                need(base + ln <= end and base + ln <= len(one), "table: %s past end" % nm)
+                need(base + ln <= len(one), "table: %s past end" % nm)
                 if base in spans:
                     need(spans[base] == ln, "table: rows share base %d with lengths %d and %d" % (base, spans[base], ln))
                 spans[base] = ln
@@ -1527,6 +1594,22 @@ class Store:
                 self.notes.append("zpg %08d: %s form" % (sid, form))
 
     # -- section 7
+    def range_held(self, nm, a, b):
+        """Section 7.7: whether the named segments hold the run of `nm`'s
+        range. False where the run's own file is to be taken again."""
+        runs = [d for n in self.names if n.startswith("direct-") and n.endswith(".tmp")
+                for d in [self.read(n)] if d]
+        again = [w for w in (walk_run(d, nm) for d in runs) if w and w[0][1] == a]
+        key = run_range_key(self.read(nm))
+        if key == b"" and not again:
+            return True
+        if key and any(k == key for _, seg in self.segs for k, _, _ in seg.kv):
+            return True
+        need(any(sum(map(len, w[1])) >= b - a for w in again),
+             "%s: %s, and no file of the run has its records" % (
+                 nm, "a damaged note" if key is None else "its key is in no named segment"))
+        return False
+
     def walk_runs(self):
         """Sorts the runs by section 3.6: `runs` holds the ones the walk may
         take, by start, and `held` the ranges [a, b) whose records the named
@@ -1539,8 +1622,8 @@ class Store:
         for nm in self.names:
             if nm.startswith("cov-"):
                 a, b = (int(x) for x in nm[4:].split("-"))
-                if b > covered:
-                    self.held.append((a, b, self.read(nm) or None))
+                if b > covered and self.range_held(nm, a, b):
+                    self.held.append((a, b, run_range_key(self.read(nm)) or None))
         noted = [(a, b) for a, b, _ in self.held]
         for nm in self.names:
             if not (nm.startswith("direct-") and nm.endswith(".tmp")):
@@ -1861,6 +1944,7 @@ def main(argv):
     args = [a for a in args if a != "-v"]
     try:
         selftest()
+        selftest_chunks()
         selftest_runs()
         if len(args) == 2 and args[0] == "--red":
             return red(args[1])

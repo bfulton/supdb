@@ -552,7 +552,8 @@ fn overview_panels((family, name): (&str, &str)) -> Vec<(String, String, String)
 /// Small multiples of the durable engines over the ladder, from the newest
 /// row of the suite's shape that holds every panel for every arm over the
 /// scale's whole ladder, into `LATEST`, and from the newest such row of ids
-/// into `LATEST_IDS`: one panel a workload, one machine, one sitting.
+/// into `LATEST_IDS`: one panel a workload, one machine, and the sittings said
+/// where there was more than one.
 /// Nothing where no row holds it.
 fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rendered>> {
     let Ok(rd) = std::fs::read_dir(runs.join(scale.as_str())) else {
@@ -687,12 +688,16 @@ fn overview_of(row: &Row, family: (&str, &str)) -> Option<String> {
             }
         )),
         esc(&format!(
-            "{} · {} · {}-{}-{}",
+            "{} · {} · {}-{}-{}{}",
             row.class(),
             &row.sha[..row.sha.len().min(7)],
             &row.utc[..4],
             &row.utc[4..6],
-            &row.utc[6..8]
+            &row.utc[6..8],
+            match row.resumptions.len() {
+                0 => String::new(),
+                n => format!(" · {} sittings, each round of one", n + 1),
+            }
         ))
     );
     let (lx0, lx1) = ((smin as f64).log10(), (smax as f64).log10());
@@ -979,17 +984,29 @@ fn ratio_figure(
             .and_then(|(_, p)| p.iter().find(|a| (a.ratio - xmax).abs() < 1e-9))
             .map(|a| a.point.reps())
     };
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     if let Some(m) = at("supdb") {
-        for comp in ["lmdb-nordahead", "rocksdb-tuned"] {
+        // Each comparator drawn that stands for its engine, in their order.
+        let drawn = |c: &&&str| curves.iter().any(|(a, _)| a == **c);
+        for comp in (crate::cells::COMPARATORS.iter())
+            .filter(|c| (drawn_rows.iter()).any(|r| crate::cells::stands_for_engine(r, c)))
+            .filter(drawn)
+        {
             // A rate, and the cell's verdict by the one rule.
             let Some(standing) = at(comp).and_then(|c| standing("reads_per_s", m, c)) else {
                 continue;
             };
-            parts.push(match said(&standing, pretty(comp)) {
+            let part = match said(&standing, pretty(comp)) {
                 Some((Verdict::Level, name)) => format!("level with {name}"),
                 Some((_, phrase)) => phrase,
                 None => continue,
+            };
+            // The word once, where one after another is ahead: three of them
+            // with it are wider than the figure.
+            let again = " ahead of ";
+            parts.push(match parts.last() {
+                Some(p) if p.contains(again) || p.contains("× of ") => part.replace(again, " of "),
+                _ => part,
             });
         }
     }
@@ -1050,19 +1067,40 @@ fn ratio_figure(
         s,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="{FONT}" fill="{INK}">
 <rect width="{W}" height="{H}" fill="white"/>
-<text x="{LEFT}" y="28" font-size="15" font-weight="600">{}</text>
+<text x="{LEFT}" y="28" font-size="{}" font-weight="600">{}</text>
 <text x="{LEFT}" y="47" font-size="12">{}</text>
 <text x="{}" y="64" font-size="11" fill="{MUTED}">{}</text>"#,
+        if title.chars().count() > 90 { 13 } else { 15 },
         esc(&title),
         esc(context),
         LEFT - 62.0,
         esc(&provenance)
     );
+    let mut notes = Vec::new();
     if rows > 1 {
+        notes.push(
+            "A line joins the sizes of one row; two rows may be of two machines of the class."
+                .to_string(),
+        );
+    }
+    let sittings: Vec<usize> = drawn_rows.iter().map(|r| r.resumptions.len() + 1).collect();
+    let most = sittings.iter().max().copied().unwrap_or(1);
+    if most > 1 {
+        notes.push(format!(
+            "A row is of {} sittings, each round of one.",
+            if sittings.iter().all(|n| *n == most) {
+                most.to_string()
+            } else {
+                format!("up to {most}")
+            }
+        ));
+    }
+    if !notes.is_empty() {
         let _ = writeln!(
             s,
-            r#"<text x="{LEFT}" y="{}" font-size="11" fill="{MUTED}">A line joins the sizes of one row; two rows may be of two machines of the class.</text>"#,
-            TOP - 8.0
+            r#"<text x="{LEFT}" y="{}" font-size="11" fill="{MUTED}">{}</text>"#,
+            TOP - 8.0,
+            esc(&notes.join(" "))
         );
     }
     let _ = writeln!(
@@ -1864,6 +1902,7 @@ fn message(
             let what = match (what, point) {
                 ("cache", "mix") => "page cache of its files at its most across",
                 ("cache", _) => "page cache of its files after",
+                ("shmem", _) => "bytes of memory files after",
                 _ => "anonymous bytes at their peak across",
             };
             let phase = match point {
@@ -2267,6 +2306,7 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
@@ -2443,6 +2483,7 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
@@ -2457,7 +2498,32 @@ mod tests {
             ("20260102T020000Z", "bbbbbbb", 553, 0.0, 2.0e5),
             ("20260102T030000Z", "bbbbbbb", 1106, 0.0, 4.0e5),
         ] {
-            row(utc, sha, mib, c, v).write(&runs).unwrap();
+            let mut r = row(utc, sha, mib, c, v);
+            // One row was taken up again.
+            if (mib, c) == (553, 0.5) && sha == "bbbbbbb" {
+                r.resumptions = vec![crate::row::Resumption {
+                    utc: utc.to_string(),
+                    size: 10_000_000,
+                    rep: 2,
+                    passes_kept: false,
+                    machine: None,
+                }];
+            }
+            // Every comparator, and one that prices a setting, in the figure
+            // of the values that do not compress.
+            for (arm, by) in [
+                ("rocksdb-tuned", 4.0),
+                ("rocksdb-tuned-lz4", 3.0),
+                ("rocksdb-tuned-lz4-block4k", 2.5),
+            ] {
+                if c == 0.0 {
+                    let mut m = r.measurements[0].clone();
+                    m.arm = arm.to_string();
+                    m.samples.iter_mut().for_each(|x| *x /= by);
+                    r.measurements.push(m);
+                }
+            }
+            r.write(&runs).unwrap();
         }
         // The divisors each row's audit records, and a buffered arm the
         // durable figure leaves out.
@@ -2537,7 +2603,14 @@ mod tests {
         assert_eq!(text.matches("killed").count(), 2, "{text}");
         assert!(text.contains(">10×<"), "{text}");
         assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
-        assert!(std::fs::read_to_string(&c0).unwrap().contains("/c0"));
+        let c0 = std::fs::read_to_string(&c0).unwrap();
+        assert!(c0.contains("/c0"));
+        assert!(text.contains("A row is of up to 2 sittings"), "{text}");
+        assert!(!c0.contains("sittings"), "{c0}");
+        // The title names each comparator that stands for its engine.
+        let title = "supdb reads 2.0× ahead of LMDB (no readahead), 4.0× of RocksDB, \
+                     3.0× of RocksDB (LZ4)<";
+        assert!(c0.contains(title), "{c0}");
         // Another size under a bound that has a row, in a row of its own: both
         // are drawn. The row that holds both sizes is newer than either, and
         // joins them.
@@ -2640,6 +2713,7 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
                 measurements,
@@ -2749,6 +2823,7 @@ mod tests {
             build: String::new(),
             left_out: Vec::new(),
             opened: Vec::new(),
+            asked: None,
             commits: Default::default(),
             fresh_process: None,
             measurements: ms,
@@ -2841,6 +2916,7 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: ms,
@@ -2977,6 +3053,7 @@ mod tests {
                 build: String::new(),
                 left_out: Vec::new(),
                 opened: Vec::new(),
+                asked: None,
                 commits: Default::default(),
                 fresh_process: None,
                 measurements,

@@ -26,7 +26,7 @@ use crate::ledger::{Head, Ledger, RepState};
 use crate::memory::{self, Memory};
 use crate::multi::{self, Multi, HELDOUT_WORKLOAD, MULTI_WORKLOAD};
 use crate::row::{
-    ColdRefused, Commits, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row,
+    Asked, ColdRefused, Commits, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row,
 };
 use crate::workload::{KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
 use crate::ycsb;
@@ -446,6 +446,20 @@ impl Passes {
         }
     }
 
+    /// These passes as they were named, refused where one of them runs under no
+    /// bound and there is one: the store would be loaded and nothing of what
+    /// was asked for measured.
+    pub fn under(self, bounded: bool) -> Result<Passes, String> {
+        let none = [
+            ("read-cold", self.read_cold),
+            ("mixes-threaded", self.mixes_threaded),
+        ];
+        match none.iter().find(|p| bounded && p.1) {
+            Some((name, _)) => Err(format!("{name} runs under no bound")),
+            None => Ok(self),
+        }
+    }
+
     /// Whether `arm`'s pass runs the threaded mixes: named for every arm,
     /// or a row's for an arm of FASTER's guarantee (`threads_held`).
     pub fn threaded_runs(&self, arm: &str) -> bool {
@@ -664,7 +678,7 @@ pub struct Plan {
     /// 0.0 stores the same number of bytes that nothing can shrink, which is
     /// what a compact form of the records is priced against.
     pub compress: f64,
-    /// What the stores' keys are (`KeyShape`): db_bench's numbered keys in
+    /// What the stores' keys are (`KeyShape`): numbered keys in
     /// every row of the series so far, or random ids, over which the same
     /// workloads run from the same indexes (`Plan::keymap`).
     #[serde(default)]
@@ -970,7 +984,7 @@ enum ThreadedMix {
 /// `threads-RMW` and `threads-RMW-uniform`: point gets and puts from
 /// several threads at once, which no other workload here has -- the
 /// threaded passes read with the writer idle, and the mixes write from
-/// one thread. They are the two workloads FASTER's own benchmark runs
+/// one thread. They are two of the four workloads of FASTER's own benchmark
 /// (`cc/benchmark-dir`: 50:50 reads and upserts, and 100% read-modify-
 /// write), each under YCSB's Zipfian (`KeyDist::Scrambled`) and uniform,
 /// as that benchmark's key files are. Every key is one the load wrote:
@@ -1036,11 +1050,6 @@ pub(crate) fn mix_ops_of(size: u64) -> u64 {
 /// rather than counts so a quantity means the same thing at every rung.
 const LAG_PCT: [u64; 4] = [0, 1, 10, 100];
 
-/// With `SUPDB_LAG_MARK` set, the monotonic clock at a lag pass's edges on
-/// stderr, so a profile of the whole process can be cut to the pass:
-/// `perf record -k CLOCK_MONOTONIC`, then the times `perf script` prints
-/// against these. The pass itself is timed by `Instant` as before; this
-/// adds two clock reads outside it.
 /// Minor page faults so far of every thread of this process named `comm`,
 /// from `/proc/self/task/*/stat`: the eighth field after the comm's closing
 /// parenthesis. Zero for a name no thread has.
@@ -1140,7 +1149,6 @@ pub fn thread_switches() -> (u64, u64) {
     )
 }
 
-/// This thread's minor page faults so far.
 /// Major faults so far of this process's threads named `comm`, and of this
 /// thread: `[upkeep, segment work, this thread]` for the lag sweep's
 /// `lagmajflt` line. A thread that has ended took its count with it, so
@@ -1617,6 +1625,11 @@ fn lag_touch(arm: &str, pct: u64, dir: &Path) {
     );
 }
 
+/// With `SUPDB_LAG_MARK` set, the monotonic clock at a lag pass's edges on
+/// stderr, so a profile of the whole process can be cut to the pass:
+/// `perf record -k CLOCK_MONOTONIC`, then the times `perf script` prints
+/// against these. The pass itself is timed by `Instant` as before; this
+/// adds two clock reads outside it.
 pub fn lag_mark(arm: &str, pct: u64, edge: &str) {
     if edge == "start" {
         crate::duet::meet();
@@ -1771,26 +1784,34 @@ impl Samples {
 /// leaves it -- and at full scale that is tens of gigabytes. Two
 /// cancelled runs on the self-hosted M2 stranded their stores and
 /// nothing reclaimed them, because the cleanup here only knew its own
-/// pid. Two timing runs may not share a machine anyway, so anything
-/// matching the pattern is garbage from a run that is over. Apart from
+/// pid. A directory whose process lives is its own, and is left. Apart from
 /// `run` so that a bounded run can write the scan floor's file here
 /// before it enters its bound (`write_scan_floor`).
 pub fn prepare_root() -> Result<PathBuf, String> {
     let tmp = std::env::temp_dir();
-    if let Ok(entries) = std::fs::read_dir(&tmp) {
+    clear_over(&tmp);
+    let root = tmp.join(format!("supdb-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    Ok(root)
+}
+
+/// Removes the working directories of runs that are over from `tmp`.
+fn clear_over(tmp: &Path) {
+    if let Ok(entries) = std::fs::read_dir(tmp) {
         for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("supdb-bench-")
-            {
+            let name = entry.file_name();
+            let of = name.to_str().and_then(|n| n.strip_prefix("supdb-bench-"));
+            // The name ends in the pid, or goes on past it for a file beside.
+            let pid = of.map(|n| n.split('-').next().unwrap_or(n).parse::<u32>());
+            let lives = |pid: u32| {
+                pid != std::process::id()
+                    && std::num::NonZeroU32::new(pid).is_some_and(crate::bound::alive)
+            };
+            if of.is_some() && !pid.is_some_and(|p| p.is_ok_and(lives)) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
     }
-    let root = tmp.join(format!("supdb-bench-{}", std::process::id()));
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    Ok(root)
 }
 
 /// The scan floor's file size for a ladder topping at `top`: the top
@@ -2488,6 +2509,7 @@ pub fn run(
         }
     }
     let mut todo: Vec<(u64, usize, Vec<String>)> = Vec::new();
+    let mut passes_kept = false;
     for &size in &rungs {
         for rep in first..=plan.reps {
             let Some(l) = &ledger else {
@@ -2497,6 +2519,7 @@ pub fn run(
             match l.rep_state(size, rep, &plan.arms) {
                 RepState::Whole => {}
                 RepState::Cut(done) if passes_only => {
+                    passes_kept |= !done.is_empty();
                     let left: Vec<String> = plan
                         .arms
                         .iter()
@@ -2537,6 +2560,8 @@ pub fn run(
                 utc: crate::row::utc_now(),
                 size: *size,
                 rep: *rep,
+                passes_kept,
+                machine: Some(machine.clone()),
             });
             if let Some(l) = &ledger {
                 l.write_head(&Head {
@@ -2601,6 +2626,21 @@ pub fn run(
                 bytes as f64 / 1e9
             ));
         }
+    }
+
+    // A run taken up in one process past its warmup warms this process too: a
+    // round at the rung it takes up at, whose passes nothing records.
+    if let Some((size, rep, _)) = todo.first().filter(|t| resumed && first == 0 && t.1 > 0) {
+        let map_gb = lmdb_map_gb(*size, plan.keys.key_len() + plan.value_size);
+        for arm in &plan.arms {
+            let dir = root.join(format!("{arm}-{size}-again"));
+            one_pass(arm, &dir, *size, map_gb, plan, &payload, None)?;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        log(&format!(
+            "{:>7}s  size {size:>9}  a round unrecorded before rep {rep} (warmup)",
+            started.elapsed().as_secs()
+        ));
     }
 
     let unbounded = memory::CacheGroup::default();
@@ -3012,6 +3052,11 @@ fn row_of(
         build: build_of(&plan.arms).unwrap_or_else(|e| format!("{}; {e}", build())),
         left_out: [left_out(plan), left.to_vec()].concat(),
         opened: engines::opened_with(&plan.arms, plan.bound_bytes()),
+        asked: Some(Asked {
+            bottom: plan.bottom,
+            top: plan.top,
+            reps: plan.reps,
+        }),
         commits: Commits {
             load: plan.batch as u64,
             mix: MIX_BATCH as u64,
@@ -4225,13 +4270,20 @@ fn counts_since(begun: OwnCounts) -> OwnCounts {
 /// `/proc/thread-self/io`; `None` where the file or the field is
 /// missing, never a zero that reads as a count.
 fn thread_read_bytes() -> Option<u64> {
-    std::fs::read_to_string("/proc/thread-self/io")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("read_bytes:"))
-                .and_then(|v| v.trim().parse().ok())
-        })
+    read_bytes_of("/proc/thread-self/io")
+}
+
+/// The same of every thread of the process, from `/proc/self/io`.
+pub(crate) fn process_read_bytes() -> Option<u64> {
+    read_bytes_of("/proc/self/io")
+}
+
+fn read_bytes_of(file: &str) -> Option<u64> {
+    std::fs::read_to_string(file).ok().and_then(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("read_bytes:"))
+            .and_then(|v| v.trim().parse().ok())
+    })
 }
 
 /// This thread's major page faults so far: the tenth field after the
@@ -4893,7 +4945,7 @@ fn beside_rewrite(
     )
 }
 
-/// `beside_rewrite` with the bytes the device wrote an update, to the end
+/// `beside_rewrite` with the bytes the device wrote a byte updated, to the end
 /// of a `sync` and the merges it leaves: a buffered commit's bytes are in no
 /// device before the one, nor all of a store's rewriting before the other.
 fn beside_rewrite_priced(
@@ -6337,7 +6389,7 @@ fn one_pass(
                 absent::draws(size),
                 &km,
                 READ_ABSENT_SEED,
-                Op::Absent(size),
+                Op::Absent,
                 c0.is_some(),
                 plan.min_pass_secs,
             )?;
@@ -6741,7 +6793,8 @@ fn unrecovered(
 /// does.
 ///
 /// Then, outside the clock, the store is held to what was acknowledged, a
-/// batch at a time by its first and last key. Under either guarantee the
+/// batch at a time: every key of it with the bytes written for it, and under
+/// a memory bound its first and its last key. Under either guarantee the
 /// batches it holds are a prefix of the ones acknowledged, each whole, and
 /// no key of the staged tail is there: a batch in part, a batch behind a
 /// missing one, or a tail that came back is a store nobody was promised,
@@ -8009,9 +8062,8 @@ fn malloc_arenas() -> MallocArenas {
 /// Two arms in one process, alternating, paired rep by rep.
 ///
 /// The row series answers whether a quantity moved between commits, and
-/// is the wrong instrument for whether one option beats another: its arms
-/// run in a fixed order, so the first pays a few milliseconds nobody else
-/// does, and a median of five whole-pass throughputs carries about as
+/// is the wrong instrument for whether one option beats another: two of its
+/// arms may stand a whole roster apart within a rep, and a median of five whole-pass throughputs carries about as
 /// much spread as a fifteen percent option is worth. Both were measured.
 /// A gate on the canonical forms read 1.156x and 1.186x for maintaining
 /// regardless over two rows and 1.247x the other way over a third, per
@@ -8036,6 +8088,7 @@ pub fn ab(
     let root = std::env::temp_dir().join(format!("supdb-ab-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&root);
     let mut pairs: std::collections::BTreeMap<String, Vec<(f64, f64)>> = Default::default();
+    let mut reps_of: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut killed: Vec<Kill> = Vec::new();
     let unbounded = memory::CacheGroup::default();
     let t0 = Instant::now();
@@ -8108,6 +8161,7 @@ pub fn ab(
                     } else {
                         (second, *first)
                     };
+                    reps_of.entry(name.clone()).or_default().push(rep);
                     pairs.entry(name).or_default().push((a, b));
                 }
             }
@@ -8133,6 +8187,7 @@ pub fn ab(
     // for it; lower is better, as `p99_us` is.
     let entries = ((size / plan.scan_len as u64).max(1) * plan.scan_len as u64) as f64;
     let mut total: Vec<(f64, f64)> = Vec::new();
+    let swept = format!("scan-lag entries_per_s{}", lag_suffix(LAG_PCT[1]));
     for w in LAG_PCT.windows(2) {
         let (prev, pct) = (w[0], w[1]);
         let e = pairs.get(&format!("scan-lag entries_per_s{}", lag_suffix(pct)));
@@ -8161,7 +8216,14 @@ pub fn ab(
     Ok((
         pairs
             .into_iter()
-            .map(|(quantity, v)| AbQuantity::of(quantity, v))
+            .map(|(quantity, v)| {
+                // The sweep's sums are of the reps its rates are of.
+                let of = match quantity.starts_with("scan-lag weighted_ms") {
+                    true => reps_of.get(&swept).cloned(),
+                    false => reps_of.get(&quantity).cloned(),
+                };
+                AbQuantity::of(quantity, v, of.unwrap_or_default())
+            })
             .collect(),
         killed,
     ))
@@ -8177,19 +8239,14 @@ pub struct AbQuantity {
     pub n: usize,
     /// Two-sided sign test over those pairs.
     pub p: f64,
-    /// The pairs themselves, (A, B), in rep order.
+    /// The pairs themselves, (A, B), in rep order, and the rep of each.
     pub pairs: Vec<(f64, f64)>,
+    pub reps: Vec<usize>,
 }
 
 impl AbQuantity {
-    fn of(quantity: String, v: Vec<(f64, f64)>) -> AbQuantity {
-        let med = |mut x: Vec<f64>| -> f64 {
-            x.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
-            if x.is_empty() {
-                return f64::NAN;
-            }
-            x[x.len() / 2]
-        };
+    fn of(quantity: String, v: Vec<(f64, f64)>, reps: Vec<usize>) -> AbQuantity {
+        let med = |x: Vec<f64>| crate::stats::Samples::new(x).median();
         let a = med(v.iter().map(|p| p.0).collect());
         let b = med(v.iter().map(|p| p.1).collect());
         let up = v.iter().filter(|(x, y)| y > x).count();
@@ -8202,8 +8259,27 @@ impl AbQuantity {
             n,
             p: sign_p(up, n),
             pairs: v,
+            reps,
         }
     }
+}
+
+/// Whether a quantity of a pairing's table says how a pass went and nothing
+/// of how good an arm is: its operations, seconds and commits, the pool's
+/// priming and the audit. It is printed and marked by nothing, and is no
+/// member of the family a mark holds for (`holm`).
+pub fn is_a_record(quantity: &str) -> bool {
+    let (workload, q) = quantity.split_once(' ').unwrap_or(("", quantity));
+    ["prime", AUDIT_WORKLOAD].contains(&workload) || is_ops(q) || is_secs(q) || q == "commits"
+}
+
+/// The pairs a family of `m` wants before any of it can be marked for the
+/// whole table: the fewest whose sign test, every pair one way, is within
+/// Holm's first bound.
+pub fn pairs_wanted(m: usize) -> usize {
+    (1..)
+        .find(|n| sign_p(*n, *n) <= SIGN_ALPHA / m.max(1) as f64)
+        .unwrap_or(1)
 }
 
 /// Which of `ps` hold at `alpha` for the family as a whole, by Holm's
@@ -8247,9 +8323,8 @@ fn sign_p(up: usize, n: usize) -> f64 {
 enum Op {
     Get,
     Range(usize),
-    /// A get of a key that a store of so many (`absent::load`) does not
-    /// hold.
-    Absent(u64),
+    /// A get of a key that a store of `absent::load` does not hold.
+    Absent,
 }
 
 /// The thread counts of the reads of absent keys: one, and the plan's; one
@@ -8381,8 +8456,8 @@ fn threaded_w<const N: usize>(
                                     km.key_into(n, &mut kb);
                                     r.range(&kb, entries)?
                                 }
-                                Op::Absent(size) => {
-                                    km.key_into(absent::gone(size, n), &mut kb);
+                                Op::Absent => {
+                                    km.key_into(absent::gone(n), &mut kb);
                                     r.get(&kb)?
                                 }
                             } as u64;
@@ -8844,10 +8919,6 @@ fn thread_usage() -> [u64; 4] {
     [0; 4]
 }
 
-/// One mix in YCSB's proportions over a loaded store: `ops` operations (`mix_ops_of`,
-/// divided out of core), writes batched by `MIX_BATCH` and the tail
-/// flushed inside the timed region, inserts taking fresh keys past the
-/// loaded range. Returns seconds.
 /// With `SUPDB_MIX_KINDS` set, a mix's time by the kind of operation --
 /// the reads, the scans and the commits -- summed over the mix and printed
 /// as one `mixkinds` line a mix on stderr, for both arms alike, since the
@@ -9342,7 +9413,10 @@ fn mix_in<const N: usize, const CUT: bool>(
     Ok((made, total))
 }
 
-/// `mix_in` with no limit: the series' loop.
+/// `mix_in` with no limit, the series' loop: one mix in YCSB's proportions over a loaded store: `ops` operations (`mix_ops_of`,
+/// divided out of core), writes batched by `MIX_BATCH` and the tail
+/// flushed inside the timed region, inserts taking fresh keys past the
+/// loaded range. Returns seconds.
 #[allow(clippy::too_many_arguments)]
 fn mix_w<const N: usize>(
     e: &mut dyn Engine,
@@ -10855,19 +10929,6 @@ fn populate_write(_ptr: *mut libc::c_void, _len: usize) -> bool {
     false
 }
 
-/// One first touch per page of a fresh anonymous mapping, timed: the
-/// price this host charges for a page nobody has touched since it was
-/// freed. Where the guest still backs the page it is the kernel's zeroing,
-/// about a microsecond; where the guest's balloon has handed the block to
-/// the host it is the host's fault and allocation, five to fifteen. Every
-/// write path's fresh memory pays it -- an engine's tables and arenas,
-/// the page cache's pages behind a `write` -- and which price a load gets
-/// depends on how much was freed before it and how long ago, so a row's
-/// loads can read at a third of the rows before with every comparator in
-/// band and the other three floors within their window, which is the row
-/// this floor came from. It is sampled through the row, not only at its
-/// start, because the price moves within one. Pages a second, and the
-/// mapping for the caller to hold.
 /// The page floor's pages held to the run's end (`FreshPages`), except
 /// where the run's process shares its bound with the passes
 /// (`Mode::Shared`): there every page it holds is a page no pass may use,
@@ -10884,6 +10945,19 @@ fn hold_floor(plan: &Plan, fresh: &mut Vec<FreshPages>, held: FreshPages) {
     }
 }
 
+/// One first touch per page of a fresh anonymous mapping, timed: the
+/// price this host charges for a page nobody has touched since it was
+/// freed. Where the guest still backs the page it is the kernel's zeroing,
+/// about a microsecond; where the guest's balloon has handed the block to
+/// the host it is the host's fault and allocation, five to fifteen. Every
+/// write path's fresh memory pays it -- an engine's tables and arenas,
+/// the page cache's pages behind a `write` -- and which price a load gets
+/// depends on how much was freed before it and how long ago, so a row's
+/// loads can read at a third of the rows before with every comparator in
+/// band and the other three floors within their window, which is the row
+/// this floor came from. It is sampled through the row, not only at its
+/// start, because the price moves within one. Pages a second, and the
+/// mapping for the caller to hold.
 fn page_floor() -> Result<(f64, FreshPages), String> {
     // SAFETY: a plain query of the system's page size.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -11499,6 +11573,43 @@ mod tests {
         let mut ps = vec![0.5; 36];
         ps[7] = p6;
         assert!(holm(&ps, 0.05).iter().all(|h| !h));
+        // The fewest pairs that can hold one, and one fewer that cannot.
+        for (m, n) in [(1, 6), (36, 11), (100, 12), (110, 13), (400, 14)] {
+            assert_eq!(pairs_wanted(m), n, "{m}");
+            let mut ps = vec![1.0; m];
+            ps[0] = sign_p(n, n);
+            assert!(holm(&ps, SIGN_ALPHA)[0]);
+            ps[0] = sign_p(n - 1, n - 1);
+            assert!(!holm(&ps, SIGN_ALPHA)[0]);
+        }
+    }
+
+    /// What a pass records of itself is no quantity a pairing marks.
+    #[test]
+    fn a_pairings_records_are_told_from_its_quantities() {
+        for q in [
+            "read ops",
+            "scan ops_3t",
+            "load secs",
+            "scan-lag secs_upd1pct",
+            "load commits",
+            "load-put commits",
+            "prime us_per_page",
+        ] {
+            assert!(is_a_record(q), "{q}");
+        }
+        assert!(is_a_record(&format!("{AUDIT_WORKLOAD} group_bytes")));
+        for q in [
+            "read reads_per_s_1t",
+            "load ops_per_s",
+            "threads-A ops_per_s_3t",
+            "load commit_p99_us",
+            "count upkeep_cpu_us",
+            "recover open_ms",
+            "load cpu_us_per_op",
+        ] {
+            assert!(!is_a_record(q), "{q}");
+        }
     }
 
     /// The guard in `Samples::push` is the whole reason a quantity cannot be
@@ -11522,9 +11633,6 @@ mod tests {
         );
     }
 
-    /// A run's row is of its plan's keys: a run over ids writes rows of
-    /// ids from its first banked rung, in the ids' class, and one over the
-    /// numbered keys a row that says nothing of them.
     /// The premise's test is the sign test at the pairing's level: of 32
     /// rounds, 23 the slower is past chance and 22 is not (two-sided p
     /// 0.020 and 0.050), and the churn's own test reads the same rule at
@@ -14331,6 +14439,7 @@ mod tests {
             build: String::new(),
             left_out: Vec::new(),
             opened: Vec::new(),
+            asked: None,
             commits: Default::default(),
             fresh_process: None,
             measurements: ms,
@@ -14891,13 +15000,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The divisor: at thirty million keys the point reads, the scans, the
-    /// mix operations and the lag scans each divide by it, read from the
-    /// constant and not written out, so that moving the constant moves
-    /// the test with it; at ten thousand keys every divided count sits
-    /// on the floor of a thousand, or at the rung where the rung is
-    /// smaller; and at the two unbounded scales nothing is divided at
-    /// all.
     /// A rung's divisor is the base times its store's ratio to the bound,
     /// rounded up, and the base for a store the bound holds: ten at three
     /// million keys under a gibibyte, eleven at ten million, eighteen at
@@ -14944,6 +15046,13 @@ mod tests {
         assert_eq!(p.at_rung(10_000_000).ops_div, OOC_OPS_DIV);
     }
 
+    /// The divisor: at thirty million keys the point reads, the scans, the
+    /// mix operations and the lag scans each divide by it, read from the
+    /// constant and not written out, so that moving the constant moves
+    /// the test with it; at ten thousand keys every divided count sits
+    /// on the floor of a thousand, or at the rung where the rung is
+    /// smaller; and at the two unbounded scales nothing is divided at
+    /// all.
     #[test]
     fn the_divisor_floors_at_a_thousand_and_divides_nothing_at_quick_and_full() {
         let ooc = Plan::new(Scale::Ooc, vec![], 30_000_000, 4);
@@ -15209,5 +15318,50 @@ mod tests {
             assert!(f.amplification >= 0.0);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pass that runs under no bound is refused where one is named, and a
+    /// pairing's table is of the middle of its pairs and of the reps they ran.
+    #[test]
+    fn a_pass_named_under_a_bound_is_one_that_runs_there() {
+        for name in ["read-cold", "mixes-threaded"] {
+            let p = || Passes::parse(&format!("load,{name}")).unwrap();
+            let why = p().under(true).unwrap_err();
+            assert_eq!(why, format!("{name} runs under no bound"));
+            assert!(p().under(false).is_ok());
+        }
+        assert!(Passes::parse("load,lag").unwrap().under(true).is_ok());
+        let v = vec![(1.0, 4.0), (2.0, 1.0), (3.0, 9.0), (8.0, 8.0)];
+        let q = AbQuantity::of("x".into(), v, vec![1, 2, 4, 5]);
+        assert_eq!((q.a, q.b, q.up, q.n), (2.5, 6.0, 2, 3));
+        assert_eq!(q.reps, [1, 2, 4, 5]);
+    }
+
+    /// A working directory of a run that is over is cleared by the next, and
+    /// one whose process lives is left.
+    #[test]
+    fn a_living_runs_directory_is_left() {
+        let tmp = std::env::temp_dir().join(format!("supdb-clears-{}", std::process::id()));
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let of = |rest: &str| tmp.join(format!("supdb-bench-{}{rest}", sleeper.id()));
+        let (lives, beside) = (of(""), of("-x"));
+        let own = tmp.join(format!("supdb-bench-{}", std::process::id()));
+        let (odd, other) = (tmp.join("supdb-bench-old"), tmp.join("supdb-other-1"));
+        for d in [&lives, &beside, &own, &odd, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        clear_over(&tmp);
+        let there = |of: [&PathBuf; 5]| of.map(|d| d.exists());
+        let stood = there([&lives, &beside, &own, &odd, &other]);
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        clear_over(&tmp);
+        let after = there([&lives, &beside, &own, &odd, &other]);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(stood, [true, true, false, false, true]);
+        assert_eq!(after, [false, false, false, false, true]);
     }
 }

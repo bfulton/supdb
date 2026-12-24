@@ -187,16 +187,16 @@ margin, read again as the store runs. What the store holds in plaintext is
 memory the kernel cannot take back, as it can take back a plain store's page
 cache, so the store gives way itself as the process grows. Where the store's
 memory is stated (`Options::memory_budget`), the cache is that less a margin,
-whatever the process holds. A size you set is held whatever the process does
-beside it, except while one read holds more than it: what a read is lent stays
-until the read ends or rests, and a key's values are read in one piece, so a key
-whose values outrun the cache holds it past its size for that read. A scan or a
-cursor made outside any other read rests by the bytes of the records it passes,
-deleted ones among them: four mebibytes between two rests, or eight where its
-keys are so few that no key section is read to tell, and at the least one key. A
-file being
-written is in memory whole until it is sealed into the directory, so beside the
-cache the store holds what it has in flight, a seal's or a merge's output
+and at least 64 MiB, or all of a smaller one, whatever the process holds. A size
+you set is held whatever the process does beside it, except while one read holds
+more than it: what a read is lent stays until the read ends or rests, and a
+key's values are read in one piece, so a key whose values outrun the cache holds
+it past its size for that read. A scan or a cursor made outside any other read
+rests by the bytes of the records it passes, deleted ones among them: four
+mebibytes between two rests, or eight where its keys are so few that no key
+section is read to tell, and at the least one key. A file being written is in
+memory whole until it is sealed into the directory, so beside the cache the
+store holds what it has in flight, a seal's or a merge's output
 (`Options::seal_bytes`, `partition_bytes`). The store's own work waits for a
 cache that has run past its budget, and a read of yours waits only for one
 further past it. What the cache does not count is what any store holds in the
@@ -236,9 +236,9 @@ found. `tests/cipher.rs` and the `vault` module's tests hold each row.
 | a byte of a log record the newest slot covers | nothing: the slot says the place in the log where what it covers ends, and the `open` reads nothing before it |
 | a byte of a log record past that, which a page's header names as durable | the `open` is refused |
 | a byte of a log record no header names yet | the log ends before it, as at a torn write, or the `open` is refused where a mark names more |
-| a byte of a log file's header | the `open` is refused |
-| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. A file from before the slot's place is not read |
-| the store replaced by another under the same key, or taken back to before a mark you hold, or its log cut before it | the `open` is refused |
+| a byte of the header of a log file the `open` walks | the `open` is refused |
+| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. Of a file from before the slot's place only the page headers are read |
+| with [a mark you hold](#a-mark-you-hold): the store replaced by another under the same key, or taken back to before the mark, or its log cut before it | the `open` is refused |
 
 A log header the store wrote for another file, which a crash at a rotation
 leaves, reads as a log with nothing in it.
@@ -256,8 +256,9 @@ reads the id without the key.
 
 #### What is not detected
 
-- without a mark, the store taken back to an earlier state of itself: the
-  directory put back from an older copy, or the log cut at a record's end.
+- without a mark, another store under the same key put in this one's place, or
+  the store taken back to an earlier state of itself: the directory put back
+  from an older copy, or the log cut at a record's end.
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
 - with a mark, another history of the same store. A mark names a store and a
@@ -289,11 +290,12 @@ An envelope names its version the same way, and is refused the same way.
 
 Beside the cipher's own time, an ordered load is written to the log as well as
 to its segment, and the copy of the ordered index's heads is not made.
-`Options::key_check` does nothing: each chunk is authenticated as it is
-decrypted, so no key index is checked apart.
+`Options::key_check` checks nothing apart, since each chunk is authenticated as
+it is decrypted. `KeyCheck::AtFirstRead` still spares an `open` the walk of each
+level-0 piece's keys, whose filter it takes from the piece's index.
 `Db::checkpoint` is refused, as it is under `Encryption::Kernel`, before it
-touches the store or the destination. `Db::cipher_counts` says what
-the cache holds, has decrypted and has given back.
+touches the store or the destination. `Db::cipher_counts` says what the cache
+holds, has decrypted and has given back.
 
 `cargo run --release --features cipher --example cipher_store` has the adapter
 and opens a store under a cache smaller than it. The `supdb::db::vault` module

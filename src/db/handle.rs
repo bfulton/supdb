@@ -1057,6 +1057,8 @@ impl FormsCell {
     }
 }
 
+/// A store, open for writing: the one writer, which also reads
+/// (`Db::reader` makes a handle for another thread).
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'
@@ -2209,6 +2211,10 @@ impl Reader {
     /// documented options open: it takes `SyncPolicy::Explicit` over a log
     /// that holds no frames (`Options::held_frames` off), where a table is
     /// shared with the handle that writes, or `Options::shared_writers`.
+    ///
+    /// Made from inside a read's callback, it moves the handle's own reads:
+    /// those begun after it, until the outermost read ends, are of the store
+    /// as it stood at the write.
     ///
     /// `value` put to `key` from this handle's thread, beside the writer and
     /// every other handle that writes, with no lock between them. Every read

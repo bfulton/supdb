@@ -196,6 +196,7 @@ fn a_run_cut_between_reps_is_taken_up_at_the_next_and_composes_the_row() {
     assert_eq!(r.len(), 1);
     assert_eq!(r[0]["size"], 10000);
     assert_eq!(r[0]["rep"], 2);
+    assert!(r[0].get("passes_kept").is_none());
     assert!(row.get("killed").is_none());
 
     // Against the same run in one sitting.
@@ -278,7 +279,10 @@ fn a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept() {
     assert!(err.contains("rep 1  lmdb"), "lmdb ran: {err}");
     assert!(!err.contains("rep 1  supdb"), "supdb was kept: {err}");
     assert!(!err.contains("taken again whole"), "{err}");
-    let row = row_in(&kept_out.join("quick"));
+    // Its rep is of two sittings, so it is no row of the series.
+    assert!(!kept_out.join("quick").exists());
+    let row = row_in(&kept_out.join("passes").join("quick"));
+    assert_eq!(row["resumptions"][0]["passes_kept"], true);
     let c = counts(&row);
     assert_eq!(
         c[&("read".into(), "supdb".into(), "reads_per_s_1t".into())],
@@ -735,7 +739,13 @@ fn pairing(passes: &str, kill: &str, tmp: &Path) -> Output {
         "--reps",
         "2",
     ]);
-    c.args(["--fresh-process", "--passes", passes]);
+    c.args([
+        "--fresh-process",
+        "--pairs",
+        "reads_per_s",
+        "--passes",
+        passes,
+    ]);
     c.env("TMPDIR", tmp).env("SUPDB_BENCH_KILL_AFTER", kill);
     c.output().unwrap()
 }
@@ -762,6 +772,12 @@ fn a_pairing_loses_a_killed_reps_pair_and_goes_on() {
     assert!(
         stdout.contains("read reads_per_s_1t"),
         "the table is the pairs that ran: {stdout}"
+    );
+    // The pair printed is named by its rep, the second of the two.
+    let pairs: Vec<&str> = stdout.lines().filter(|l| l.starts_with("  rep ")).collect();
+    assert!(
+        !pairs.is_empty() && pairs.iter().all(|l| l.starts_with("  rep   2 ")),
+        "{stdout}"
     );
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -852,5 +868,46 @@ fn a_refused_cold_cell_is_replayed_into_the_row_a_resume_writes() {
         )),
         "no sample of a refused cell"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A run in one process that is taken up past its warmup makes a round first
+/// that nothing records, since the process it goes on in is a new one.
+#[test]
+fn a_run_taken_up_in_one_process_warms_it_first() {
+    let _alone = alone();
+    let base = scratch("warm");
+    let (out, tmp) = (base.join("out"), base.join("tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let begin = |stop: &str| {
+        bench()
+            .args("run --scale quick --top 10000 --reps 2 --arms supdb --one-process".split(' '))
+            .args(["--passes", "load,read", "--out"])
+            .arg(&out)
+            .env("TMPDIR", &tmp)
+            .env("SUPDB_BENCH_STOP_AFTER", stop)
+            .output()
+            .unwrap()
+    };
+    let said = "a round unrecorded before rep 2 (warmup)";
+    let cut = begin("10000-1");
+    assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
+    assert!(!text(&cut).1.contains("a round unrecorded"));
+    let taken = resume(&ledger_in(&out.join("passes")), &tmp, &[]);
+    let (_, err) = text(&taken);
+    assert!(taken.status.success() && err.contains(said), "{err}");
+    let row = row_in(&out.join("passes/quick"));
+    let read = ("read", "supdb", "reads_per_s_1t");
+    let read = (read.0.to_string(), read.1.to_string(), read.2.to_string());
+    assert_eq!(counts(&row)[&read], 2, "the round is in no cell");
+    assert_eq!(row["asked"]["reps"], 2);
+    assert_eq!(row["resumptions"][0]["machine"], row["machine"]);
+    // One cut in its warmup takes it again and needs no other.
+    let cut = begin("10000-0-supdb");
+    assert_eq!(cut.status.code(), Some(1), "{}", text(&cut).1);
+    let taken = resume(&ledger_in(&out.join("passes")), &tmp, &[]);
+    let (_, err) = text(&taken);
+    assert!(taken.status.success(), "{err}");
+    assert!(!err.contains("a round unrecorded"), "{err}");
     let _ = std::fs::remove_dir_all(&base);
 }

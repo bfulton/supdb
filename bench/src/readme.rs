@@ -2731,6 +2731,14 @@ fn gaps(rows: &[Row]) -> Option<String> {
              which no default was chosen on, and no row here holds it.",
         );
     }
+    let paced = |of: fn(&str) -> bool| !arms(&|w| of(w)).is_empty();
+    if paced(crate::run::is_beside_unpaced) && !paced(crate::run::is_beside_paced) {
+        out.push(
+            "Beside a writer, these rows let each engine write as fast as it can, so those cells \
+             compare engines that made different numbers of updates; the suite now offers every \
+             engine the same rates of updates, and no row here holds them.",
+        );
+    }
     (!out.is_empty()).then(|| {
         out.push("What else no row holds is in the [roadmap](../ROADMAP.md#evidence).");
         out.join(" ")
@@ -5457,6 +5465,12 @@ mod tests {
         assert!(text.contains(waits), "{text}");
         assert!(text.ends_with("(../ROADMAP.md#evidence)."), "{text}");
         assert_eq!(of(&both[2..]), None);
+        // A writer at each engine's own pace is said to be, until a row
+        // offers a rate; a row with no writer has nothing to say of one.
+        let own = [at("lmdb", "beside"), at("lmdb", "heldout")];
+        let text = of(&own).unwrap();
+        assert!(text.contains("different numbers of updates"), "{text}");
+        assert_eq!(of(&[own[0], own[1], at("lmdb", "beside-10k")]), None);
     }
 
     /// A comparator of the roster that no row holds is said to be missing,

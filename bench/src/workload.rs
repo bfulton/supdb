@@ -250,7 +250,7 @@ fn zeta(n: u64, theta: f64) -> f64 {
     s
 }
 
-/// Sixteen decimal digits, db_bench's key shape, into a caller-owned buffer.
+/// Sixteen decimal digits, the numbered key's shape, into a caller-owned buffer.
 ///
 /// Fixed-width decimal is also the shape that broke FxHash in the design
 /// document, so it is the right default for anything touching the key table.
@@ -269,8 +269,8 @@ pub fn db_key_into(n: u64, buf: &mut [u8; 16]) {
 /// measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum KeyShape {
-    /// Sixteen decimal digits of the key's index (`db_key_into`): db_bench's
-    /// keys, a dense run of numbers in which the next key is the next number.
+    /// Sixteen decimal digits of the key's index (`db_key_into`): a
+    /// dense run of numbers in which the next key is the next number.
     /// Every row before the shape was a parameter is of these.
     #[default]
     Numbered,
@@ -480,7 +480,7 @@ impl KeyMap {
         }
     }
 
-    /// db_bench's keys, which need no count.
+    /// The numbered keys, which need no count.
     pub fn numbered() -> KeyMap {
         KeyMap::new(KeyShape::Numbered, 0)
     }
@@ -647,7 +647,7 @@ mod tests {
                 );
             }
         }
-        // The numbered shape is db_bench's, whatever the count.
+        // The numbered shape is one, whatever the count.
         let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
         KeyMap::numbered().key_into(42, &mut a);
         db_key_into(42, &mut b);
