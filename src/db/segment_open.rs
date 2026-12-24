@@ -552,6 +552,7 @@ impl Seg {
                 z_warmed: std::sync::atomic::AtomicBool::new(false),
                 z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
                 heads: std::sync::Mutex::new(None),
+                _pad: [0; 2],
                 below_fence,
             });
         }
@@ -607,6 +608,7 @@ impl Seg {
                 z_warmed: std::sync::atomic::AtomicBool::new(false),
                 z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
                 heads: std::sync::Mutex::new(None),
+                _pad: [0; 2],
                 below_fence: false,
             });
         }
@@ -655,6 +657,7 @@ impl Seg {
             z_warmed: std::sync::atomic::AtomicBool::new(false),
             z_ahead_cold: std::sync::atomic::AtomicBool::new(false),
             heads: std::sync::Mutex::new(None),
+            _pad: [0; 2],
             below_fence: false,
         })
     }

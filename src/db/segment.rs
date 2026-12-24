@@ -1238,6 +1238,9 @@ pub(super) struct Seg {
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
     pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+    /// Read by nobody: the variant of a measurement alone.
+    #[allow(dead_code)]
+    pub(super) _pad: [u64; 2],
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing
