@@ -2504,6 +2504,126 @@ fn the_pages_a_failed_sync_lost_read_as_the_device_holds_them_once_given_back() 
     }
 }
 
+/// The layer's own litmus: a page a failed sync lost is dirty again once a
+/// call writes it or cuts the file within it, though it then holds the bytes
+/// that were lost, and the next sync covers it.
+#[test]
+fn a_lost_page_brought_back_to_the_bytes_lost_is_covered_by_the_next_sync() {
+    use std::os::fd::AsRawFd;
+    // A header, and zeroes the cut takes off, so that no call here leaves
+    // the page's bytes other than they were.
+    let head = [[7u8; 24].as_slice(), &[0; 8]].concat();
+    let calls = [
+        "none",
+        "write",
+        "writev",
+        "pwrite",
+        "pwritev",
+        "copy_file_range",
+        "ftruncate",
+    ];
+    for call in calls {
+        let d = scratch(&format!("lost-again-{call}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = cutfs::watch(&[&d]);
+        let p = d.join("file");
+        std::fs::write(&p, &head).unwrap();
+        sync_dir(&d);
+        let from = d.join("from");
+        std::fs::write(&from, &head).unwrap();
+        let from = std::fs::File::open(&from).unwrap();
+        // Its offset at the header's start, for the calls that have none.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        let mut armed = true;
+        s.fault(Box::new(move |w: &str, _: &Path| {
+            (w == "fdatasync" && std::mem::take(&mut armed)).then_some(libc::EIO)
+        }));
+        f.sync_data().expect_err("the device's error");
+        let (fd, at, n) = (f.as_raw_fd(), head.as_ptr().cast(), head.len());
+        let iov = libc::iovec {
+            iov_base: head.as_ptr().cast_mut().cast(),
+            iov_len: n,
+        };
+        // SAFETY: calls on an open file with the bytes of `head`, which
+        // outlives them.
+        let done = unsafe {
+            match call {
+                "none" => 0,
+                "write" => libc::write(fd, at, n),
+                "writev" => libc::writev(fd, &iov, 1),
+                "pwrite" => libc::pwrite64(fd, at, n, 0),
+                "pwritev" => libc::pwritev(fd, &iov, 1, 0),
+                "copy_file_range" => {
+                    let (a, b) = (std::ptr::null_mut(), std::ptr::null_mut());
+                    libc::copy_file_range(from.as_raw_fd(), a, fd, b, n, 0)
+                }
+                _ => libc::ftruncate64(fd, 24) as isize + n as isize,
+            }
+        };
+        assert_eq!(done, if call == "none" { 0 } else { n as isize }, "{call}");
+        f.sync_data().expect("the error was told once");
+        s.cut_now();
+        s.restore(Mode::Drop);
+        let read = std::fs::read(&p).unwrap();
+        assert_eq!(read.starts_with(&head[..24]), call != "none", "{call}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The layer's own litmus: what a second failed sync loses stays lost past a
+/// later sync that answers `Ok`, a page written between the two failures
+/// too, and so does what the first lost where that sync began between them.
+#[test]
+fn what_a_second_failed_sync_loses_is_not_covered_by_the_sync_after_it() {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Arc;
+    for between in [false, true] {
+        let d = scratch(&format!("lost-twice-{between}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = cutfs::watch(&[&d]);
+        let p = d.join("file");
+        let f = Arc::new(std::fs::File::create(&p).unwrap());
+        f.write_all_at(&[1; 8192], 0).unwrap();
+        f.sync_all().unwrap();
+        sync_dir(&d);
+        let fail = Arc::new(AtomicBool::new(true));
+        let armed = fail.clone();
+        s.fault(Box::new(move |w: &str, _: &Path| {
+            (w == "fdatasync" && armed.swap(false, SeqCst)).then_some(libc::EIO)
+        }));
+        f.write_all_at(&[2; 4096], 0).unwrap();
+        f.sync_data().expect_err("the first failure");
+        let second = {
+            let (f, fail) = (f.clone(), fail.clone());
+            move |page: u64| {
+                f.write_all_at(&[3; 4096], page * 4096).unwrap();
+                fail.store(true, SeqCst);
+                f.sync_data().expect_err("the second failure");
+            }
+        };
+        if between {
+            // While the sync that answers `Ok` is with the device.
+            let once = std::sync::Once::new();
+            s.in_flight(Arc::new(move |_: &str, _: &Path| {
+                once.call_once(|| second(1));
+            }));
+        } else {
+            second(0);
+        }
+        f.sync_data().expect("each error was told once");
+        s.cut_now();
+        s.restore(Mode::Drop);
+        let read = std::fs::read(&p).unwrap();
+        assert_eq!([read[0], read[4096]], [1, 1], "between {between}");
+        // The session first: it closes no file of its hook's under its lock.
+        drop(s);
+        drop(f);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// An ask for a range gives back the lost pages of that range and touches no
 /// other: what another thread wrote beside it meanwhile stands.
 #[test]
