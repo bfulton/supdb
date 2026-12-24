@@ -3083,8 +3083,8 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             let mut w = PieceWriter::create(&tmp, &opts, 0, self.opts.inline_bytes)?;
-            // Where each commit syncs, its sync has covered every block.
-            if self.opts.sync != SyncPolicy::Always {
+            // As before: the blocks wait for the syncs, whatever the policy.
+            if false && self.opts.sync != SyncPolicy::Always {
                 w.set_gives_up();
             }
             // A run whose file is a memory file until its envelope has no

@@ -635,7 +635,9 @@ impl AlignedWriter {
         // Woken for work and at no landing between: a wake gives the
         // writer's processor away where the two share one, for a turn that
         // finds nothing to do.
-        if h.shared.owes(self.written) {
+        // As before: at every landing.
+        let _ = h.shared.owes(self.written);
+        {
             #[cfg(test)]
             {
                 h.wakes += 1;
