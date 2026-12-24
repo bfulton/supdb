@@ -1760,11 +1760,7 @@ impl Reader {
         let Some(table) = held.as_mut() else {
             return;
         };
-        for (b, lost) in blocks_past_lost(seg, key) {
-            if table.lost_over(b as usize).is_none() {
-                table.unplaced.push((b, lost));
-            }
-            let b = b as usize;
+        for b in blocks_past_lost(seg, key, &mut table.unplaced) {
             // An empty slot of complete tables says a clean block, to the
             // writer and to who reads its forms.
             if self.unlist(at, b, table) == 0 && self.opts.commit_forms() && self.slot.is_none() {
@@ -4637,15 +4633,25 @@ fn owner_past_lost(seg: &Seg, key: &[u8]) -> (usize, u32) {
     }
 }
 
-/// The blocks `key` may stand in where no record that reads places it, each
-/// with the first record it may be: a block holds its records and the keys
-/// past its last one, so that the record before the lost ones counts.
+/// The blocks `key` may stand in where no record that reads places it, none
+/// where one does: a block holds its records and the keys past its last one, so
+/// that the record before the lost ones counts. `held` keeps each once, with
+/// the first record the key may be (`BlockTable::unplaced`).
 #[cold]
 #[inline(never)]
-pub(super) fn blocks_past_lost(seg: &Seg, key: &[u8]) -> Vec<(u32, u32)> {
+pub(super) fn blocks_past_lost(
+    seg: &Seg,
+    key: &[u8],
+    held: &mut Vec<(u32, u32)>,
+) -> std::ops::Range<usize> {
     let Stands::Among(lost) = place_past_lost(seg, key) else {
-        return Vec::new();
+        return 0..0;
     };
-    let blocks = lost.start.saturating_sub(1) / CACHE_BLOCK..=(lost.end - 1) / CACHE_BLOCK;
-    blocks.map(|b| (b as u32, lost.start as u32)).collect()
+    let blocks = lost.start.saturating_sub(1) / CACHE_BLOCK..lost.end.div_ceil(CACHE_BLOCK);
+    for b in blocks.clone() {
+        if held.iter().all(|&(h, _)| h as usize != b) {
+            held.push((b as u32, lost.start as u32));
+        }
+    }
+    blocks
 }

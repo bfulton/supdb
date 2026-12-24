@@ -490,7 +490,7 @@ impl Reader {
                         let key = st.mem.key_of(st.mem.entry(slot as usize));
                         let (b, cut) = self.cache_owner_of(seg, key, 0);
                         if cut == LAZY_CUT {
-                            t.unplaced.extend(blocks_past_lost(seg, key));
+                            blocks_past_lost(seg, key, &mut t.unplaced);
                         }
                         if let Some(list) = t.added.get_mut(b) {
                             list.push((slot, cut));
@@ -519,11 +519,7 @@ impl Reader {
             t.reads.fill(0);
             t.touched.fill(0);
             if !keep_snap {
-                for list in &mut t.added {
-                    list.clear();
-                }
-                t.filed = 0;
-                t.unplaced.clear();
+                t.unfile();
             }
         }
         // A partition this handle carries no table to holds no form of
@@ -3014,10 +3010,7 @@ impl Reader {
             let tables = self.fs().tables.borrow();
             for p in 0..np {
                 if let Some(t) = tables[p].borrow_mut().as_mut() {
-                    for list in &mut t.added {
-                        list.clear();
-                    }
-                    t.filed = 0;
+                    t.unfile();
                     for b in 0..t.slots.len() {
                         if matches!(t.slots[b].as_deref(), Some(Cached::Wide(_))) {
                             self.unlist(p, b, t);
@@ -6364,7 +6357,7 @@ impl Reader {
             }
             let (b, cut) = self.cache_owner_of(seg, key, 0);
             if cut == LAZY_CUT {
-                unplaced.extend(blocks_past_lost(seg, key));
+                blocks_past_lost(seg, key, &mut unplaced);
             }
             added[b].push((slot, cut));
         }
