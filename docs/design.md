@@ -510,8 +510,7 @@ The threads of a store:
 - a segment writer's **helper**, which syncs a file in slices as it is
   written;
 - **form builders**, and threads that warm a form file into the page cache,
-  sample partitions, free what replaced states leave, and give freed pages
-  back;
+  sample partitions, and free replaced states and give pages back;
 - under a cipher, the cache's evictor.
 
 ## Crashes
