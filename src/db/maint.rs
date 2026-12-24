@@ -2270,6 +2270,7 @@ impl Maint {
             {
                 let id = Db::wal_id_of(&old).unwrap_or(0);
                 let spare = Db::spare_path(&self.dir, id);
+                vault::door_waits("keeps a spare log");
                 if vault::rename(&old, &spare).is_ok() {
                     if hold_spare(&spare, self.opts.seal_bytes as u64).is_ok() {
                         self.shared.offer_spare(spare);
@@ -3005,7 +3006,6 @@ impl Maint {
     /// One name of `retire_segs`, with the two fields of every live
     /// segment's name, sorted.
     fn retire_seg(&mut self, name: &str, live: &[(u64, u64)]) {
-        let _io = self.r.unlend();
         self.unlink_retired(self.dir.join(name));
         let Some(fields) = zfile::zpg_fields(name) else {
             return;
@@ -3057,6 +3057,9 @@ impl Maint {
     /// failure was dropped, and the file stood for the life of the open,
     /// its room taken with nothing to say so.
     pub(super) fn unlink_retired(&mut self, path: PathBuf) {
+        // A freed inode is a wait on the device.
+        let _io = self.r.unlend();
+        vault::door_waits("frees a file");
         if let Err(e) = vault::remove_file(&path) {
             self.unlink_failed(path, &e);
         }
@@ -3124,6 +3127,7 @@ impl Maint {
         };
         // Nothing is lent here: a turn of the loop is in no operation, and a
         // landing's (`retire_covered`) has said it holds nothing.
+        vault::door_waits("frees the files it owes");
         let mut tries = UNLINKS_A_TURN;
         self.unlinks_owed.retain_mut(|o| {
             if live.contains(&o.path) {
@@ -3774,7 +3778,6 @@ impl Maint {
     #[cold]
     #[inline(never)]
     pub(super) fn unlink_promoted(&mut self, linked: &[(usize, String, String)]) {
-        let _io = self.r.unlend();
         for (_, _, new) in linked {
             self.unlink_retired(self.dir.join(new));
         }

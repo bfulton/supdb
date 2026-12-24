@@ -6808,7 +6808,7 @@ pub(super) fn door(_what: &'static str) {
 /// `door` at a wait on the device, for which the store's own thread holds
 /// nothing (`pager::holds_nothing`).
 #[inline(always)]
-fn door_waits(what: &'static str) {
+pub(crate) fn door_waits(what: &'static str) {
     door(what);
     super::pager::holds_nothing(what);
 }

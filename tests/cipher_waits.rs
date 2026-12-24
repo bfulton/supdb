@@ -125,12 +125,14 @@ fn every_wait_of_a_store_under_a_cipher_holds_nothing_of_its_cache() {
     }
     let asked = Db::waits_asked();
     for what in [
+        "frees a file",
         "joins a build of a form",
         "joins a form's build",
         "joins a merge",
         "joins a seal",
         "joins the segment work",
         "joins the upkeep",
+        "keeps a spare log",
         "syncs a directory",
         "syncs a file",
         "waits for a landing",

@@ -206,7 +206,10 @@ src/db.rs	Maint::one_look	vault::under	code	1	S6	the segment work's look at what
 src/db.rs	Maint::publish	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::rank_before_publish	pager	code	1	stays	a landing under a cipher reads the top levels of the indexes it publishes (tops_before_publish): one test a landing, of whether the store has a cache
 src/db.rs	Maint::retire_covered	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
-src/db.rs	Maint::retire_seg	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::unlink_retired	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::retire_covered	vault::door_waits	code	1	stays	a log kept as the spare is cut to its length, a wait on the device asked for whether it is made over the cache
+src/db.rs	Maint::unlink_owed_at	vault::door_waits	code	1	stays	an inode freed is a wait on the device, asked whether it is made over the cache
+src/db.rs	Maint::unlink_retired	vault::door_waits	code	1	stays	an inode freed is a wait on the device, asked whether it is made over the cache
 src/db.rs	Maint::seal_phase_wait	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::sync_owed_slot	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::z_collect	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
@@ -367,6 +370,7 @@ src/db/onefile.rs	One::open	path out of the encryption modules	code	1	stays	the 
 src/db/onefile.rs	One::parse	vault::plain_name	code	1	stays	a name the one-file store's table of extents holds is held to the door's plain-name test the same way, before it is joined to the store's directory
 src/db/onefile.rs	One::section_crc	path out of the encryption modules	code	2	stays	the manifest's table of places is checked by the format's CRC (block::crc32), over the manifest's sequence and the table
 src/db/onefile.rs	One::still_held	vault::data_file	code	1	stays	an open drops the pages of the free room neither slot names and counts what stayed, through an open of its own of the data file by the door's own words
+src/db/onefile.rs	One::sync	vault::door_waits	code	1	stays	the data file's sync for what rode, asked whether it is made over the cache as every other sync is
 src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	LogCipher::<item>	log record	code	3	S6	one of them the impl of the build without the cipher, whose log cipher is a type nothing makes
 src/db/vault.rs	LogCipher::reaches	log record	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
@@ -589,7 +593,6 @@ src/db/vault.rs	Vault::log_begin_v2	log record	test	2	stays	a test's seam: a log
 src/db/vault.rs	a_look_past_a_hole_finds_what_it_found_before_later_lives_appended	log record	test	5	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	cipher	test	4	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
-src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
 src/db.rs	Reader::snap_ahead	pager	code	1	stays	a scan puts its cursor down before the bounds a build walks where the store has a cache
 src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	a_copy_is_made_under_a_new_name_alone	vault::copy_synced	test	2	stays	a checkpoint's copy is made under a new name alone: the test calls the door's copy
@@ -679,12 +682,12 @@ src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	pager	t
 src/db.rs	rounds	pager	test	1	stays	quiet_litmus: one thread gives up a pin another took, which the checked build counts by thread
 src/db.rs	Db::stop_trimmer	unlent/unlend	code	1	stays	the close's join of the trimmer holds nothing of the cache
 src/db.rs	Db::stop_upkeep	unlent/unlend	code	2	stays	the close's waits for the upkeep's last pass and its thread hold nothing of the cache the pass may rest at
-src/db.rs	Db::sync_run	unlent/unlend	code	1	stays	a sync of a run of ordered ingest waits on the device as the log's does, holding nothing of the cache
 src/db.rs	Db::with_maint	unlent/unlend	code	1	stays	the writer drives the segment work under the work's own slot: its own holds nothing through the work's waits
 src/db.rs	Maint::dir_sync	unlent/unlend	code	1	stays	a sync of the store's directory waits on the device holding nothing of the cache
 src/db.rs	Maint::front_failed	unlent/unlend	code	1	stays	the join of a seal that failed holds nothing of the cache
 src/db.rs	Maint::join_merge	unlent/unlend	code	1	stays	the join of a merge, which reads its inputs into the cache as it runs, holds nothing of it
 src/db.rs	Maint::join_z_finishes_slow	unlent/unlend	code	1	stays	the wait for the form files' finishes and their rewarm holds nothing of the cache they rest at
+src/db.rs	Maint::land_readable	unlent/unlend	code	2	stays	a pending slot's envelopes and its helper's syncs wait on the device holding nothing of the cache
 src/db.rs	Maint::one_look	unlent/unlend	code	1	stays	the data file's sync in a store kept in one waits on the device holding nothing of the cache
 src/db.rs	Maint::publish_unsynced	unlent/unlend	code	1	stays	a slot's syncs wait on the device holding nothing of the cache
 src/db.rs	Maint::seal_placed_wait	unlent/unlend	code	1	stays	a drain's wait for a seal's segments holds nothing of the cache

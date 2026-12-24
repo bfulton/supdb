@@ -3763,8 +3763,8 @@ impl Db {
         let Some(d) = self.direct.as_mut() else {
             return Ok(());
         };
-        // A wait on the device, as the log's sync is (`sync_wal`).
-        let _io = self.r.unlend();
+        // Under a cipher nothing here waits for the device: the file is one
+        // of memory, whose name nothing is owed.
         if d.unsynced {
             if let Err(e) = d.w.sync() {
                 return Err(self.run_failed(e));
