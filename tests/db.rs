@@ -9874,11 +9874,6 @@ fn a_handles_grant_of_the_records_place_is_beside_the_others_forms() {
         inject.set_budget(raw + lack as u64);
         h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
         assert!(grants() > was, "handle {i} took the place");
-        eprintln!(
-            "DBG {i} {:?} own {} others {others}",
-            h.cache_place(raw),
-            h.block_cache_bytes()
-        );
         let (place, _, _, budget) = h.cache_place(raw);
         let own = h.block_cache_bytes();
         assert!(own > 256 << 10, "handle {i} built: {own}");
