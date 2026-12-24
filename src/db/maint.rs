@@ -354,9 +354,8 @@ impl Maint {
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
                 self.plan_made();
             }
-            // Behind every merge that is due, by the plan's own rule.
-            let due = |m: &Self| m.merge_due(base, false).is_some_and(|d| !d.is_empty());
-            if done.is_ok() && (plans || !due(self)) {
+            // Behind every merge that is due.
+            if done.is_ok() && (plans || !self.range_behind(base)) {
                 done = self.join_ranges(false).map(|_| ());
             }
         }

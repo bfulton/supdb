@@ -1725,41 +1725,30 @@ impl Reader {
     }
 
     /// Whether a range is so far behind its merges that a landing plans the
-    /// next whatever the store is doing: one that holds `deep` pieces, or
-    /// one due by its deletes. Out of line of the landings, which ask it
-    /// only where nothing else has them plan.
+    /// next whatever the store is doing: one that holds `deep` pieces, one
+    /// due by its deletes, one under a piece cut at fences that have moved
+    /// since, or a partition an older release left holding a deleted key
+    /// (`merge_due_in`), which no count of pieces makes due. Out of line of
+    /// the landings, which ask it only where nothing else has them plan.
     #[cold]
     #[inline(never)]
     pub(super) fn range_behind(&self, deep: usize) -> bool {
-        let mut behind = false;
-        self.each_range(|p, pieces, dels| {
-            behind |= pieces >= deep || dead_due(dels, p.blob.keys());
-        });
-        behind
-    }
-
-    /// `f` of each partition, with the count of the pieces cut at its
-    /// fences and of the deletes they hold: one walk of the segments, each
-    /// piece found among the partitions by its lower fence.
-    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) {
-        let mut parts: Vec<(&Seg, usize, usize)> = self
-            .segs()
-            .iter()
-            .filter(|s| s.level > 0)
-            .map(|s| (&**s, 0, 0))
-            .collect();
-        debug_assert!(parts.windows(2).all(|w| w[0].0.lo < w[1].0.lo));
-        for s in self.segs().iter().filter(|s| s.level == 0) {
-            if let Ok(i) = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo)) {
-                if parts[i].0.hi == s.hi {
-                    parts[i].1 += 1;
-                    parts[i].2 += s.dels;
-                }
-            }
+        let segs = self.segs();
+        let (parts, l0) = segs.split_at(segs.partition_point(|s| s.level > 0));
+        if parts.is_empty() {
+            return false;
         }
-        for (p, pieces, dels) in parts {
-            f(p, pieces, dels);
+        let mut held = vec![(0usize, 0usize); parts.len()];
+        for s in l0 {
+            let Some(i) = part_at(parts, &s.lo, &s.hi) else {
+                return true;
+            };
+            held[i].0 += 1;
+            held[i].1 += s.dels;
         }
+        parts.iter().zip(held).any(|(p, (pieces, dels))| {
+            (p.bare && self.bare_due()) || pieces >= deep || dead_due(dels, p.blob.keys())
+        })
     }
 
     /// The first of the partitions `segs[..np]` that may hold a key at or

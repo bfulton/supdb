@@ -1155,7 +1155,7 @@ fn a_join_waits_for_the_seals() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A merge's landing begins no join while a range is due a merge, by
+/// A merge's landing makes the merge that is due and no join ahead of it,
 /// whatever makes it due: here a partition an older release left holding a
 /// deleted key, which no piece stands over.
 #[test]
@@ -1211,16 +1211,9 @@ fn a_join_waits_for_the_merge_that_is_due() {
         })
         .unwrap()
     };
-    assert_eq!(begun(&mut db), (0, 1), "a join ahead of a due merge");
-    // The plan makes the due merge, and with none due the landing joins.
-    let made = db.with_maint(|m| {
-        m.maybe_compact_at(1)?;
-        m.join_compact()
-    });
-    made.unwrap();
-    let (joined, bare) = begun(&mut db);
+    assert_eq!(begun(&mut db), (1, 0), "a join ahead of the due merge");
+    let (joined, _) = begun(&mut db);
     assert!(joined >= 4, "premise: they were there to join: {joined}");
-    assert_eq!(bare, 0, "premise: the due merge was the bare partition's");
     holds(&db, &model, "joined");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
