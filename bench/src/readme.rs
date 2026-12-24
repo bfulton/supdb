@@ -3549,11 +3549,9 @@ impl Band {
 
 /// The rows a README names, by the comment that names each, with each one's
 /// path from the suite's directory. Refused by name, whatever the others
-/// hold, is a row that counts nothing against RocksDB in a guarantee where it
-/// holds another comparator, that holds no LMDB where another syncs, that
-/// holds less than its run was asked for, or a kill, or that was run with a
-/// limit on a pass's length, which the first version's row alone may be. `dir`
-/// is the README's, from which its paths are read.
+/// hold, is a row the gate fails for what it is (`gate::refused_alone`), in the
+/// gate's words, and one that holds no LMDB where another comparator syncs.
+/// `dir` is the README's, from which its paths are read.
 fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
     let mut out = Named::new();
     for key in ["rows", "ids", "numbered", "first-version", "band"] {
@@ -3564,11 +3562,10 @@ fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
             .iter()
             .map(|p| {
                 let r = Row::read(&dir.join(p)).map_err(|e| format!("{p}: {e}"))?;
-                if let Some((_, why)) = cells::rocksdb_missing(&r).into_iter().next() {
-                    return Err(why);
-                }
-                if let Some(short) = r.falls_short().into_iter().next() {
-                    return Err(format!("{} falls short: {short}", r.file_name()));
+                // The first version's row is run with a limit by plan.
+                let limit = r.pass_limit_secs.filter(|_| key == "first-version");
+                if let Some(no) = crate::gate::refused_alone(&r, limit).first() {
+                    return Err(format!("{}: {no}", r.file_name()));
                 }
                 let synced: BTreeSet<_> = (r.measurements.iter())
                     .filter(|m| m.guarantee == Guarantee::Durable)
@@ -3576,15 +3573,6 @@ fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
                     .collect();
                 if !synced.is_empty() && !synced.contains("LMDB") {
                     return Err(format!("{} holds no LMDB that syncs", r.file_name()));
-                }
-                if let Some(k) = r.killed.first() {
-                    return Err(format!("{} holds a kill: {}", r.file_name(), k.describe()));
-                }
-                if let Some(l) = r.pass_limit_secs.filter(|_| key != "first-version") {
-                    return Err(format!(
-                        "{} was run with a pass limit of {l} s",
-                        r.file_name()
-                    ));
                 }
                 Ok((p.trim_start_matches("bench/").to_string(), r))
             })
@@ -6001,7 +5989,10 @@ mod tests {
         asked.reps = 4;
         short.asked = Some(asked);
         let why = named(&short).unwrap_err();
-        assert!(why.contains("falls short: 10000 keys: 3 of the 4"), "{why}");
+        assert!(
+            why.contains("what its run was asked for: 10000 keys: 3 of the 4"),
+            "{why}"
+        );
         let why = named(&of(&["rocksdb-tuned"])).unwrap_err();
         assert!(why.contains("holds no LMDB that syncs"), "{why}");
         let mut killed = whole.clone();
@@ -6019,14 +6010,17 @@ mod tests {
         }];
         let why = named(&killed).unwrap_err();
         assert!(
-            why.contains("holds a kill: lmdb at rep 1 of 10000"),
+            why.contains("KILLED: 1 pass killed under the bound (lmdb at rep 1 of 10000"),
             "{why}"
         );
         // The first version's row alone may have been run with a limit.
         let mut limited = whole.clone();
         limited.pass_limit_secs = Some(5.0);
         let why = named(&limited).unwrap_err();
-        assert!(why.contains("a pass limit of 5 s"), "{why}");
+        assert!(
+            why.contains("LIMITED: the mixes ran under a limit of 5 s"),
+            "{why}"
+        );
         std::fs::write(dir.join("2.json"), serde_json::to_string(&limited).unwrap()).unwrap();
         let text = ["rows", "ids", "numbered", "first-version", "band"].map(|key| {
             let of = if key == "first-version" { "2" } else { "0" };
