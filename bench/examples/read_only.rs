@@ -46,7 +46,12 @@ fn form(c: &[(&'static str, f64)]) -> String {
     format!(
         "parts {:.0} files {:.0} stride_files {:.0} reads {:.0} stride_reads {:.0} checks {:.0} cursor {:.0} raw {:.0} builds {:.0} stride_builds {:.0} declined [{}]",
         get(c, "zpage_partitions_at_end"),
-        get(c, "zpage_form_files_at_end"),
+        // A count of this tree against one from before the name had no space
+        // in it (`scripts/cost.sh`) runs this over both.
+        match c.iter().find(|(m, _)| *m == "zpage_form files_at_end") {
+            Some((_, v)) => *v,
+            None => get(c, "zpage_form_files_at_end"),
+        },
         get(c, "zpage_stride_files_at_end"),
         get(c, "zpage_reads"),
         get(c, "zpage_stride_reads"),
