@@ -777,8 +777,10 @@ impl AlignedWriter {
         }
     }
 
-    /// The key section ends at `end`, every byte of it on the file: the
-    /// helper hashes what it has not and exits. Before anything is written
+    /// The key section ends at `end`, every byte of it given to the output:
+    /// the helper hashes the whole pieces that are on the file and exits, and
+    /// the writer hashes the rest, some of it still in the buffer
+    /// (`SegmentWriter::row_for`). Before anything is written
     /// past the section, since a piece the helper finds whole is one it
     /// hashes.
     pub(super) fn end_section(&mut self, end: u64) {
@@ -2861,9 +2863,12 @@ impl SegmentWriter {
         self.out.file_written()
     }
 
-    /// Write everything given so far to the file and fdatasync it: what a
-    /// caller spreads a large file's syncs with. The bytes are durable and
-    /// the file is no segment before `finish`; of a writer set to mark, a
+    /// Write what is ready to the file and fdatasync it: what a caller
+    /// spreads a large file's syncs with. Records in the file's order are
+    /// ready as they are given. The block still filling is not, nor are
+    /// blocks and records held for the finish, which stay in memory until
+    /// it. What was written is durable and the file is no segment before
+    /// `finish`; of a writer set to mark, a
     /// recovery reads what stands before the last marker. A failed
     /// fdatasync is every later `sync`'s answer and the finish's, and a
     /// write that failed in the middle of a batch or a block refuses them.

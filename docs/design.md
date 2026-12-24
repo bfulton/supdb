@@ -579,8 +579,8 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
 
 - **Transactional safety.** The kernel may write a dirty mapped page back
   before its transaction commits. Here file mappings are read-only and a
-  named file never changes. All writes to files go through write calls and
-  explicit syncs, so there is no dirty mapped page to write back.
+  named file never changes. All writes to files go through write calls, and
+  none counts as durable before a sync, so no dirty mapped page is written back.
 - **I/O stalls.** A read of a page that is not in memory is a page fault,
   and it blocks the calling thread. The store does not remove this: there is
   no asynchronous read, and a caller that wants several reads in flight uses

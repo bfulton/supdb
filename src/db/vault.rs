@@ -7269,7 +7269,9 @@ fn trace_file_synced(path: &Path) {
 /// a description opened after the copy's writes would not be told of a
 /// writeback error recorded before it was opened, and would answer `Ok`
 /// over what the device lost. `to` is a new name: one that stands may be a
-/// link to another store's file, and is refused. The bytes copied.
+/// link to another store's file, and is refused, but for a copy within a
+/// store kept in one file, whose table's names are no links: there it is
+/// replaced. The bytes copied.
 pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
     door("copies a file");
     let (from, to) = (from.as_ref(), to.as_ref());
