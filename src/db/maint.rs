@@ -4232,7 +4232,7 @@ impl Maint {
         // made so the checkpoint is taken back, under its temp name first,
         // so that `dest` is never part of a store.
         let parent = parent_of(dest);
-        vault::sync_dir(parent).map_err(|e| {
+        vault::sync_dir_alone(parent).map_err(|e| {
             if let Err(back) = vault::rename(dest, &tmp) {
                 let at = dest.display();
                 let what = format!(
@@ -4242,7 +4242,7 @@ impl Maint {
                 return vault::reworded(&e, what);
             }
             let _ = std::fs::remove_dir_all(&tmp);
-            let _ = vault::sync_dir(parent);
+            let _ = vault::sync_dir_alone(parent);
             e
         })
     }
@@ -4279,7 +4279,7 @@ impl Maint {
             &[],
             false,
         )?;
-        vault::sync_dir(tmp)
+        vault::sync_dir_alone(tmp)
     }
 
     pub(super) fn publish(&mut self) -> Result<()> {

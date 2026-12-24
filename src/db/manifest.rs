@@ -806,7 +806,7 @@ pub(super) fn put_back(
     lock: Option<StoreLock>,
     e: std::io::Error,
 ) -> std::io::Error {
-    let synced = |d: &Path, slot: bool| match vault::sync_dir(d) {
+    let synced = |d: &Path, slot: bool| match vault::sync_dir_alone(d) {
         Err(b) if slot => Err(b),
         _ => Ok(()),
     };
@@ -1648,8 +1648,9 @@ pub(super) fn manifest_write_slot_unsynced(
 /// file is there to say the crossing is done, since an open that finds
 /// both files makes nothing and fsyncs no directory before it removes
 /// what the manifest renamed into place stopped naming, and an open
-/// killed between the make and the fsync after it leaves both. `fail` is a test's (`Options::fail_open_dir_sync`):
-/// the fsync after the make fails, where one is made.
+/// killed between the make and the fsync after it leaves both. `fail` is a
+/// test's (`Options::fail_open_dir_sync`): the fsync after the make fails,
+/// where one is made.
 pub(super) fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Result<()> {
     let mut made = false;
     for slot in MANIFEST_SLOTS {
@@ -1669,9 +1670,14 @@ pub(super) fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Resul
     }
     if made {
         if fail {
+            vault::mark_dir_lost(dir);
             return Err(err("a test failed the open's directory fsync"));
         }
-        vault::sync_dir(dir)?;
+        if settle {
+            vault::sync_dir(dir)?;
+        } else {
+            vault::sync_dir_alone(dir)?;
+        }
     }
     Ok(())
 }

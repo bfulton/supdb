@@ -801,9 +801,7 @@ impl Db {
 
     /// The files `names`, whose pages the kernel keeps, made anew from what
     /// the open read of them (`vault::copy_held`), the manifest's slots before
-    /// the files they are held to, each durable but an
-    /// ordered index, which need not be where it is first written either:
-    /// torn, it is composed again from its segment (`Seg::open_ord`).
+    /// the files they are held to, each durable.
     ///
     /// Whether a copy was made, which may read otherwise than the open read:
     /// off Linux each is written again where it lies, and none is. `heard`'s
@@ -821,7 +819,7 @@ impl Db {
             .partition(|n| MANIFEST_SLOTS.contains(&n.as_str()));
         for name in slots.into_iter().chain(others) {
             let p = dir.join(name);
-            let taken = vault::copy_held(&p, !name.ends_with(".oidx")).and_then(|copy| {
+            let taken = vault::copy_held(&p).and_then(|copy| {
                 copied |= copy;
                 match heard.iter_mut().find(|(n, _)| copy && n == name) {
                     Some((_, f)) => vault::open_rw(&p).map(|new| *f = new),
@@ -946,19 +944,6 @@ impl Db {
         format!("cov-{a:016}-{b:016}")
     }
 
-    /// An open's sync of the store's directory. One that fails leaves the
-    /// mark that says so (`vault::DIR_LOST_MARK`): the names the failure was
-    /// for read as there until the machine stops, a sync asked again answers
-    /// `Ok` over them, and the next open makes each anew. The mark itself
-    /// asks for no sync, since past a stop the directory reads as the device
-    /// has it. Where the directory takes no new entry, nothing more is
-    /// promised than without it.
-    pub(super) fn sync_names(dir: &Path) -> Result<()> {
-        vault::sync_dir(dir).inspect_err(|_| {
-            let _ = vault::create(dir.join(vault::DIR_LOST_MARK));
-        })
-    }
-
     pub(super) fn cov_range(name: &str) -> Option<(u64, u64)> {
         let (a, b) = name.strip_prefix("cov-")?.split_once('-')?;
         let (a, b) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
@@ -982,7 +967,7 @@ impl Db {
                 f.write_all(&note)?;
                 f.sync_data()?;
             }
-            Db::sync_names(dir)?;
+            vault::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -1152,7 +1137,7 @@ impl Db {
         // Where links are refused the piece is a copy, synced before it
         // has its name.
         Db::name_run(dir, id, tmp, &name, None)?;
-        Db::sync_names(dir)?;
+        vault::sync_dir(dir)?;
         // What the finish's pass over the keys composed, for this open's
         // own open of the piece (`Seg::open_landed`): the walk held every
         // record to its marker and the finish read the section back for
@@ -1651,7 +1636,7 @@ impl Db {
             // inside them, as it would a log past the end of history.
             if run.is_empty() {
                 vault::remove_emptied(&tmp)?;
-                Db::sync_names(dir)?;
+                vault::sync_dir(dir)?;
                 break;
             }
             let held = heard.iter().position(|(n, _)| tmp.ends_with(n));

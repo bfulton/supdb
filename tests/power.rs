@@ -8292,6 +8292,246 @@ fn an_open_whose_directory_sync_failed_has_the_next_make_the_logs_names_anew() {
     }
 }
 
+/// The first sync of the directory after a call `at` names fails with `EIO`,
+/// and each after it is taken as not made until a file whose name begins with
+/// `name` is given that name again: what the kernel does with an entry a
+/// failed sync was to write, which it marks clean, so that a sync asked again
+/// answers `Ok` with nothing written for it.
+fn a_dir_sync_lost_after(
+    s: &cutfs::Session,
+    at: impl Fn(&str, &Path) -> bool + Send + 'static,
+    name: &'static str,
+) {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    // 0 before the call, 1 after it, 2 once the sync failed, 3 once the
+    // name was made anew.
+    let stage = std::sync::Arc::new(AtomicU8::new(0));
+    let seen = stage.clone();
+    s.fault(Box::new(move |w, p| {
+        match seen.load(SeqCst) {
+            0 if at(w, p) => seen.store(1, SeqCst),
+            1 if a_dir_sync(w, p) => {
+                seen.store(2, SeqCst);
+                return Some(libc::EIO);
+            }
+            2 if (w == "rename" || w == "link") && named(p, name) && !p.ends_with(".guard") => {
+                seen.store(3, SeqCst)
+            }
+            _ => {}
+        }
+        None
+    }));
+    s.skip(Box::new(move |w, p| {
+        a_dir_sync(w, p) && stage.load(SeqCst) == 2
+    }));
+}
+
+/// A checkpoint has one slot, and its first open makes the other. Where the
+/// sync of the directory behind that fails, the open after it makes the
+/// slot's name anew: the store goes on to write its newest slot there and
+/// to retire the log files before it, and refused every open once a power cut
+/// took the name.
+#[test]
+fn an_open_after_a_failed_sync_of_the_second_slots_name_makes_it_anew() {
+    for (name, opts) in [("slot-dir-lost", common::files(every(u32::MAX)))]
+        .into_iter()
+        .chain(ciphered([(
+            "slot-dir-lost-cipher",
+            common::files(every(u32::MAX)),
+        )]))
+    {
+        // A checkpoint of a store in the clear, and under a cipher, which
+        // makes none, the store closed with its second slot taken away.
+        let from = scratch(&format!("{name}-from"));
+        let d = scratch(name);
+        std::fs::remove_dir(&d).unwrap();
+        let mut db = Db::create(&from, opts.clone()).unwrap();
+        write(&mut db, 0);
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let clear = !name.ends_with("cipher");
+        if clear {
+            db.checkpoint(&d).unwrap();
+        }
+        db.close().unwrap();
+        if !clear {
+            std::fs::rename(&from, &d).unwrap();
+            std::fs::remove_file(d.join("manifest")).unwrap();
+            std::fs::rename(d.join("manifest.alt"), d.join("manifest")).unwrap();
+        }
+        assert!(!d.join("manifest.alt").exists(), "{name}: premise");
+        let s = cutfs::watch(&[&d]);
+        a_dir_sync_lost_after(
+            &s,
+            |w, p| w == "create" && named(p, "manifest.alt"),
+            "manifest.alt",
+        );
+        let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+        assert_eq!(s.faults(), 1, "{name}: premise, one sync failed: {e}");
+        assert!(d.join("dir-lost").exists(), "{name}: {:?}", names(&d));
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        let mut made = 1;
+        while !d.join("wal-00000002").exists() {
+            write(&mut db, made);
+            db.commit().unwrap();
+            made += 1;
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(!d.join("wal-00000000").exists(), "{name}: premise, retired");
+        s.cut_now();
+        gone(db, &opts);
+        s.restore(Mode::Drop);
+        drop(s);
+        holds_a_prefix(&d, &opts, made, made).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&from);
+    }
+}
+
+/// A log file the kernel keeps the pages of, another having it mapped, is
+/// copied by the open and the copy given its name. Where the sync of the
+/// directory behind that fails, the open after it makes the log file's own
+/// name anew, whether or not a guard stands beside it: the name led past a
+/// power cut to the file before the copy, and the commits made since, synced
+/// and acknowledged, were not in it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_after_a_failed_sync_of_a_copied_logs_name_makes_it_anew() {
+    for guard in [false, true] {
+        let opts = Options {
+            recycle_wal: false,
+            run_spare: false,
+            ..no_runs(common::files(every(u32::MAX)))
+        };
+        let d = scratch(&format!("copied-log-dir-lost-{guard}"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        write(&mut db, 0);
+        db.commit().unwrap();
+        db.sync().unwrap();
+        db.crash();
+        let live = d.join("wal-00000000");
+        if guard {
+            std::fs::hard_link(&live, d.join("wal-00000000.guard")).unwrap();
+        }
+        let f = std::fs::File::open(&live).unwrap();
+        // SAFETY: a file of the test's own, which the open copies and never
+        // cuts while it is mapped.
+        let map = unsafe { memmap2::Mmap::map(&f) }.unwrap();
+        assert!(map.iter().any(|b| *b != 0), "premise: every page mapped");
+        let s = cutfs::watch(&[&d]);
+        a_dir_sync_lost_after(&s, |w, p| w == "rename" && named(p, "wal-"), "wal-");
+        let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+        assert_eq!(s.faults(), 1, "{guard}: premise, one sync failed: {e}");
+        assert!(d.join("dir-lost").exists(), "{guard}: {:?}", names(&d));
+        drop(map);
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        assert!(
+            !d.join("wal-00000000.guard").exists(),
+            "{guard}: {:?}",
+            names(&d)
+        );
+        write(&mut db, 1);
+        db.commit().unwrap();
+        db.sync().unwrap();
+        s.cut_now();
+        gone(db, &opts);
+        s.restore(Mode::Drop);
+        drop(s);
+        holds_a_prefix(&d, &opts, 2, 2).unwrap_or_else(|e| panic!("{guard}: {e}"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A sync of the directory the segment work asks for and that fails leaves
+/// the mark an open's does, whoever's names it was for: a log file a
+/// rotation made and no barrier had covered, whose commits an open after
+/// it acknowledged and a power cut took with the name, and a segment a slot
+/// names before it is durable (`Options::manifest_pending`), without which
+/// the store was refused.
+#[test]
+fn an_open_after_the_segment_works_failed_directory_sync_makes_the_names_anew() {
+    for (name, pending) in [("work-dir-lost", false), ("work-dir-lost-pending", true)] {
+        let opts = Options {
+            recycle_wal: false,
+            run_spare: false,
+            manifest_pending: pending,
+            ..no_runs(common::files(every(u32::MAX)))
+        };
+        let d = scratch(name);
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.hold_readable_landing(true);
+        let (at, of) = if pending {
+            ("manifest", "seg-")
+        } else {
+            ("seg-", "wal-")
+        };
+        // The landing's: the slot's write behind the segment's name, or the
+        // segment's name itself.
+        a_dir_sync_lost_after(
+            &s,
+            move |w, p| named(p, at) && (w == "fdatasync" || w == "rename"),
+            of,
+        );
+        let mut made = 0;
+        while !d.join("wal-00000001").exists() {
+            write(&mut db, made);
+            db.commit().unwrap();
+            made += 1;
+        }
+        let segs = |d: &Path| {
+            let of = |n: &String| n.starts_with("seg-") || n.starts_with("pcs-");
+            names(d).iter().filter(|n| of(n)).count()
+        };
+        write(&mut db, made);
+        db.commit().unwrap();
+        made += 1;
+        db.seal().unwrap();
+        db.hold_readable_landing(false);
+        common::wait_for_with(
+            || db.seals_wedged(),
+            || format!("{name}: the queue to stop: {:?}", s.trail()),
+        );
+        assert_eq!(s.faults(), 1, "{name}: premise, one sync failed");
+        assert!(segs(&d) > 0, "{name}: premise: {:?}", names(&d));
+        gone(db, &opts);
+        assert!(d.join("dir-lost").exists(), "{name}: {:?}", names(&d));
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        assert!(!d.join("dir-lost").exists(), "{name}: {:?}", names(&d));
+        write(&mut db, made);
+        db.commit().unwrap();
+        db.sync().unwrap();
+        s.cut_now();
+        gone(db, &opts);
+        s.restore(Mode::Drop);
+        drop(s);
+        holds_a_prefix(&d, &opts, made + 1, made + 1).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A sync of the directory that fails behind a cipher's marker written over
+/// the one that stood leaves the mark as any does: it covers whatever names
+/// the store had made as well.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_marker_written_anew_whose_directory_sync_fails_leaves_the_mark() {
+    let opts = cipher(base());
+    let (d, _) = closed_store("marker-dir-lost", &opts, 9);
+    common::marker_as_v2(&d, &common::Gcm::new(&[0x5a; 32]));
+    let s = cutfs::watch(&[&d]);
+    a_dir_sync_lost_after(&s, |w, p| w == "rename" && named(p, "supdb.cipher"), "wal-");
+    let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+    assert!(e.to_string().contains("was written and stands"), "{e}");
+    assert!(d.join("dir-lost").exists(), "{:?}", names(&d));
+    holds_a_prefix(&d, &opts, 9, 9).unwrap();
+    assert!(!d.join("dir-lost").exists(), "{:?}", names(&d));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A log file whose name no sync of the directory covered, replayed by an
 /// open after a kill, is owed that sync: the first `sync` by policy that
 /// answers `Ok` after the open covers the file's name as well as its

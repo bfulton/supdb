@@ -319,8 +319,8 @@ impl Db {
             match dir_verdict_at(dir, &names) {
                 DirVerdict::Empty => {}
                 DirVerdict::Unfinished => {
-                    unmake(dir, &names, |d| vault::sync_dir(d))?;
-                    vault::sync_dir(dir)?;
+                    unmake(dir, &names, |d| vault::sync_dir_alone(d))?;
+                    vault::sync_dir_alone(dir)?;
                 }
                 v => return Err(create_refused(dir, &names, &v)),
             }
@@ -384,7 +384,7 @@ impl Db {
             // itself (`vault::sync_made`).
             for p in fresh.iter().rev() {
                 let over = parent_of(p);
-                match vault::sync_dir(over) {
+                match vault::sync_dir_alone(over) {
                     Err(e)
                         if !made_dir.get()
                             && matches!(
@@ -418,7 +418,7 @@ impl Db {
             let decoy: Option<PathBuf> = None;
             let at = decoy.as_deref().unwrap_or(dir);
             vault::create(at.join(CREATE_TEMP))?;
-            vault::sync_dir(at)
+            vault::sync_dir_alone(at)
         })();
         let found = Found {
             dir: !made_dir.get(),
@@ -494,7 +494,7 @@ impl Db {
                 Wal::create(&spare, 0, WAL_CHAINED, 0, [0; vault::TAG_LEN])?
                     .prefill(opts.seal_bytes as u64)?;
                 spare_wal = Box::into_raw(Box::new(spare));
-                vault::sync_dir(dir)?;
+                vault::sync_dir_alone(dir)?;
             }
             // A manifest from birth, naming nothing. Without one, `open` takes
             // every `seg-` file in the directory as live and skips the WAL
@@ -1509,7 +1509,8 @@ impl Db {
                 .collect();
             let mut restored = false;
             for g in &guards {
-                // The suffix twice is a guard's own entry being made anew.
+                // The suffix twice is its file's own entry being made anew
+                // beside the guard.
                 let name = g.trim_end_matches(vault::GUARD_SUFFIX);
                 let file = dir.join(name);
                 let place = listed.partition_point(|n| n.as_str() < name);
@@ -1530,7 +1531,7 @@ impl Db {
             listed.retain(|n| !n.ends_with(vault::GUARD_SUFFIX));
             listed.sort_unstable();
             if restored {
-                Db::sync_names(dir)?;
+                vault::sync_dir(dir)?;
             }
         }
         // A segment whose name is past what a directory takes stands
@@ -1710,32 +1711,37 @@ impl Db {
             &mut open_synced,
             &mut wal_opened,
         )?;
-        // The last life kept a directory failure it could not guard, or an
-        // open's own sync of the directory failed (`vault::DIR_LOST_MARK`):
-        // the names, seen here in the kernel's cache, may be ones the failed
-        // fsync dropped, which an fsync through this open's descriptor says
-        // nothing of. Each log file and run temp name gets a guard, a new
-        // entry the sync after it covers -- or, where links are refused, its
-        // own entry made anew, and where a guard stands, which may be another
-        // name a failed sync dropped, the guard's -- and a range's note its
-        // own entry made anew, before the mark goes.
+        // The last life kept a directory failure it could not guard, or a sync
+        // of the directory failed that no guard answers
+        // (`vault::DIR_LOST_MARK`): the names, seen here in the kernel's
+        // cache, may be ones the failed fsync dropped, which an fsync through
+        // this open's descriptor says nothing of. Each log file, run temp name
+        // and range's note gets its own entry anew, a guard beside it or none:
+        // the name may lead past a power cut to the file it was copied from,
+        // where a guard is of no use. So does each file read before the
+        // guards are asked, by a copy in one step: the slots, and the
+        // segments the slot taken says may not be durable yet. The guards go
+        // once the sync has answered, and then the mark.
         if listed.iter().any(|n| n == vault::DIR_LOST_MARK) {
             for n in &listed {
-                if Db::log_id(n).is_some() || Db::run_id(n).is_some() {
-                    let file = dir.join(n);
-                    if guarded.contains(n) {
-                        vault::renew_entry(&vault::guard_path(&file))?;
-                        continue;
-                    }
-                    match vault::guard(&file)? {
-                        vault::Linked::Made => {}
-                        vault::Linked::NoLinks(_) => vault::renew_entry(&file)?,
-                    }
-                } else if Db::cov_range(n).is_some() {
+                let anew = Db::log_id(n).is_some()
+                    || Db::run_id(n).is_some()
+                    || Db::cov_range(n).is_some();
+                if anew {
                     vault::renew_entry(&dir.join(n))?;
                 }
             }
+            let slots = MANIFEST_SLOTS.iter().map(|s| dir.join(s));
+            for p in slots
+                .filter(|p| vault::exists(p))
+                .chain(pending.iter().map(|n| dir.join(n)))
+            {
+                vault::made_anew(&p)?;
+            }
             vault::sync_dir(dir)?;
+            for n in &guarded {
+                vault::unguard(&dir.join(n))?;
+            }
             vault::remove_file(dir.join(vault::DIR_LOST_MARK))?;
             listed.retain(|n| n != vault::DIR_LOST_MARK);
         }
@@ -1807,7 +1813,7 @@ impl Db {
             // slot naming it was (`manifest_image`).
             if !pending.is_empty() && held.is_none() {
                 Db::sync_pending(dir, &opts, &pending, &heard_pending, &mut open_synced)?;
-                Db::sync_names(dir)?;
+                vault::sync_dir(dir)?;
                 open_synced.push(".".into());
             }
             mseq += 1;
@@ -1982,7 +1988,7 @@ impl Db {
                     for &(a, b) in covs.iter().filter(|&&(a, b)| a <= start && start < b) {
                         vault::sync_file(dir.join(Db::cov_name(a, b)), None)?;
                     }
-                    Db::sync_names(dir)?;
+                    vault::sync_dir(dir)?;
                     let _ = vault::remove_file(&tmp);
                 }
                 // Named above what the manifest covers: an open took the
@@ -2092,14 +2098,14 @@ impl Db {
                 vault::remove_emptied(&tmp)?;
             }
             if cut {
-                Db::sync_names(dir)?;
+                vault::sync_dir(dir)?;
             }
         }
         if !noteless.is_empty() {
             for tmp in std::mem::take(&mut noteless) {
                 vault::remove_emptied(&tmp)?;
             }
-            Db::sync_names(dir)?;
+            vault::sync_dir(dir)?;
         }
         for name in placing {
             let _ = vault::remove_file(dir.join(name));
@@ -2445,7 +2451,7 @@ impl Db {
         // to be read after them once those frames are durable. A spare a
         // cut brings back is removed by the next open again.
         if !wal_later.is_empty() {
-            Db::sync_names(dir)?;
+            vault::sync_dir(dir)?;
         }
         // The same for ordered indexes, which outlive their segment by a
         // crash window at either end: written before a seal's rename, and
@@ -2678,7 +2684,7 @@ impl Db {
                 wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
                 cut = true;
                 if applied.get(live_wal) == Some(&true) && !log_synced.contains(&wal_id) {
-                    Db::sync_names(dir)?;
+                    vault::sync_dir(dir)?;
                     open_synced.push(".".into());
                 }
             }

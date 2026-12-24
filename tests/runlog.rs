@@ -1003,18 +1003,18 @@ fn a_barrier_whose_guard_fails_is_kept() {
         );
         db.crash();
         let db = Db::open(&d, common::options()).unwrap();
-        // The open in the same boot guards every log file it lists, a new
-        // entry the sync after it covers, and takes the mark away.
+        // The open in the same boot makes every log file's own entry anew,
+        // which the sync after it covers, so that none is left a guard, and
+        // takes the mark away
+        // (`a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open`
+        // reads the calls).
         assert!(!d.join("dir-lost").exists(), "link {link}: the mark taken");
         let logs = names(&d, "wal-");
         assert!(!logs.is_empty());
         for w in &logs {
-            if w.ends_with(".guard") {
-                continue;
-            }
             assert!(
-                Db::is_guarded(&d.join(w)),
-                "link {link}: {w} guarded by the open after the kept failure"
+                !w.ends_with(".guard") && !Db::is_guarded(&d.join(w)),
+                "link {link}: {w} guarded behind the open"
             );
         }
         assert_eq!(values(&db, &key(1_000 * BATCH)), vec![VALUE.to_vec()]);
