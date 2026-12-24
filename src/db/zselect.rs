@@ -7837,22 +7837,6 @@ mod tests {
 
     #[test]
     fn a_refill_that_cures_nothing_leaves_the_rent_paid() {
-        // Forms given up and taken back again and again, the reads faulting
-        // throughout: the room is no more than a pause where the store did
-        // not fit without them either, and a buy where the rent comes to it.
-        let bought = |cures: bool| {
-            let mut sel = ZSelect::new();
-            (1..=2_000).find(|&step| {
-                let refilling = step > 20 && step % 10 < 5;
-                let paid = sel.excess();
-                let d = pressed(&mut sel, step, refilling, cures);
-                if refilling && !cures {
-                    assert_eq!(sel.excess(), paid, "step {step}");
-                    assert!(!sel.pressure(), "step {step}");
-                }
-                d.event == Some(Event::BuildStart)
-            })
-        };
         let alone = {
             let mut sel = ZSelect::new();
             (1..=200)
@@ -7861,18 +7845,38 @@ mod tests {
         };
         // Over a refill of two dwells the rent does not age.
         let mut sel = ZSelect::new();
-        for step in 1..=20 {
-            pressed(&mut sel, step, false, false);
-        }
+        let begun = (1..alone)
+            .find(|&step| {
+                pressed(&mut sel, step, false, false);
+                sel.excess() > 0.0
+            })
+            .expect("premise: rent is paid before the buy");
         let paid = sel.excess();
-        assert!(paid > 0.0, "premise");
         let dwells = (sel.dwell().as_nanos() / DT.as_nanos()) as u64 * 2;
-        for step in 21..=21 + dwells {
+        for step in begun + 1..=begun + 1 + dwells {
             pressed(&mut sel, step, true, false);
         }
         assert_eq!(sel.excess(), paid);
-        let paused = bought(false).expect("so do the reads between the pauses");
-        assert!(paused <= 3 * alone, "{alone} {paused}");
+        // Forms given up and taken back again and again, the reads asking in
+        // one step of ten: a refill is no more than a pause where the store
+        // did not fit without them either, and a buy comes with the rent.
+        let mut sel = ZSelect::new();
+        let mut stood = 0;
+        let paused = (1..=2_000)
+            .find(|&step| {
+                let refilling = step % 10 != 5;
+                let paid = sel.excess();
+                let d = pressed(&mut sel, step, refilling, false);
+                if refilling {
+                    assert_eq!(sel.excess(), paid, "step {step}");
+                    assert!(!sel.pressure(), "step {step}");
+                    stood += u32::from(paid > 0.0);
+                }
+                d.event == Some(Event::BuildStart)
+            })
+            .expect("so do the reads between the pauses");
+        assert!(stood > 0, "premise: a pause with rent paid");
+        assert!(paused <= 10 * alone, "{alone} {paused}");
     }
 
     #[test]
