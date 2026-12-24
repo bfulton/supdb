@@ -522,9 +522,9 @@ fn allocated(rows: &[Row]) -> String {
     }
 }
 
-/// The most memory a store of Supdb's that is counted keeps for a held snapshot, as a factor of the
-/// bytes stored, which is no cell; nothing where it keeps none or a competitor
-/// keeps as much.
+/// The most memory a store of Supdb's that is counted keeps for a held
+/// snapshot, as a factor of the bytes stored, which is no cell; nothing where
+/// it keeps none or a competitor keeps as much.
 fn kept_in_memory(rows: &[Row]) -> String {
     let most = |own: bool| {
         rows.iter()
@@ -1264,11 +1264,11 @@ fn medians<'a>(
 }
 
 /// What a crash's recovery costs on the largest store the rows reopen, loaded
-/// in order and loaded in random order where the row has both: the open with the page cache dropped, the durable default against each
-/// engine by its fastest durable configuration in the same row, one that is
-/// in no count too, and where
-/// several rows reopen it, of the one the default is slowest in: a loss is
-/// told against what is to be beaten.
+/// in order and loaded in random order where the row has both: the open with
+/// the page cache dropped, the durable default against each engine by its
+/// fastest durable configuration in the same row, one that is in no count too,
+/// and where several rows reopen it, of the one the default is slowest in,
+/// after either load: a loss is told against what is to be beaten.
 fn reopen(rows: &[Row]) -> Result<String, String> {
     let loads = [
         ("recover", "in order"),
@@ -6324,6 +6324,28 @@ mod tests {
                     .ends_with("; and loaded in random order, in 382 ms, against 1.5 ms for LMDB."),
             "{said}"
         );
+        // The row is the one slowest after either load, the random one too.
+        let two = |ordered, shuffled| {
+            row(&[
+                ("supdb", Durable, w, q, 3_000_000, ordered),
+                ("lmdb", Durable, w, q, 3_000_000, 1.0),
+                ("supdb", Durable, "recover-shuffled", q, 3_000_000, shuffled),
+                ("lmdb", Durable, "recover-shuffled", q, 3_000_000, 1.0),
+            ])
+        };
+        let (by_order, by_random) = (two(300.0, 310.0), two(100.0, 400.0));
+        for rows in [
+            [by_order.clone(), by_random.clone()],
+            [by_random.clone(), by_order.clone()],
+        ] {
+            let said = reopen(&rows).unwrap();
+            assert!(
+                said.contains(" 100 ms,") && said.contains(" 400 ms,"),
+                "{said}"
+            );
+        }
+        let said = reopen(&[by_order, two(320.0, 90.0)]).unwrap();
+        assert!(said.contains(" 320 ms,"), "{said}");
         // One that prices a setting, and is in no count, is a configuration.
         let mut small = r.clone();
         small.measurements.extend(
