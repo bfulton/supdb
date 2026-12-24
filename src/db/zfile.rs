@@ -207,11 +207,6 @@ pub(super) enum Reject {
     Identity(String),
 }
 
-/// The stored filter `words`, held to the running engine: the trailer's
-/// signature and parameters are the engine's, the words are the size the
-/// engine builds for `nkeys`, and every key of `fence` tests present. Each
-/// failure is an identity refusal, since the file is whole and of something
-/// this engine does not compute.
 /// A form file's filter, with the hash its words were taken by
 /// (`Blob::key_hash`) settled where the file opens: a read's ask of it
 /// tests the one tag that says the filter is there and how a key reaches
@@ -258,6 +253,11 @@ impl ZFilter {
     }
 }
 
+/// The stored filter `words`, held to the running engine: the trailer's
+/// signature and parameters are the engine's, the words are the size the
+/// engine builds for `nkeys`, and every key of `fence` tests present. Each
+/// failure is an identity refusal, since the file is whole and of something
+/// this engine does not compute.
 fn engine_filter(
     t: &Trailer,
     words: &[u8],
@@ -619,7 +619,12 @@ fn mend_coded(
     )
 }
 
-/// A position in a covered partition (3.10), for the merge that walks a
+/// The bytes of the next entry's page a cursor asks for at the last group
+/// of a page: the header, the directory and
+/// the start of the first group, sixteen lines.
+const ZGROUP_AHEAD: usize = 1024;
+
+/// A position in a covered partition, for the merge that walks a
 /// partition a key at a time beside the pieces over it
 /// (`Reader::scan_merged`): the entry the rank falls in, its group held in
 /// the cursor's own buffer across the calls that walk it, the record's
@@ -633,11 +638,6 @@ fn mend_coded(
 /// The cursor holds the thread's group buffer for its life; a read of a
 /// covered partition made inside the walk makes a buffer of its own, as a
 /// callback's nested read does.
-/// The bytes of the next entry's page a cursor asks for at the last group
-/// of a page: the header, the directory and
-/// the start of the first group, sixteen lines.
-const ZGROUP_AHEAD: usize = 1024;
-
 pub(super) struct ZCursor<'a> {
     memo: &'a ZMemo,
     zfile: &'a ZFile,
@@ -1034,7 +1034,7 @@ impl<'a> ZCursor<'a> {
         if decoded {
             self.decoded += 1;
         }
-        // The memo's group is held by its `Rc`; a borrowed one is the
+        // The memo's group is held by its `Arc`; a borrowed one is the
         // buffer's or the page's, and its borrow ends here.
         // A coded group read in place is the page's payload, taken from
         // the view, whose borrow is the mapping's and not the buffer's.
@@ -1422,7 +1422,20 @@ impl<'a> ZCursor<'a> {
         self.place();
     }
 
-    /// The key at the position, or `None` past the end.
+    /// Where the position has no key: whether it is past the last one, or the
+    /// damage of a record that does not read (`Blob::ends_at`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn ends(&self) -> Result<()> {
+        // The end is the file's own to know, with no look at the raw form.
+        if self.rank >= self.zfile.nkeys {
+            return Ok(());
+        }
+        self.raw().ends_at(self.rank)
+    }
+
+    /// The key at the position, or `None` past the end and where the raw
+    /// form's record does not read (`ends`).
     pub(super) fn key(&self) -> Option<&[u8]> {
         debug_assert!(
             self.rank < self.end || matches!(self.group, Group::None | Group::Raw),
@@ -1896,6 +1909,7 @@ impl<'a> ZCursor<'a> {
                 while n < limit && matches!(self.group, Group::Raw) {
                     self.want = (limit - n).saturating_add(self.ahead);
                     let Some(k) = self.raw().key_at(self.rank) else {
+                        self.raw().ends_at(self.rank)?;
                         return Ok((n, Some(KeyOrder::Greater)));
                     };
                     if let Some(u) = until {
@@ -1961,6 +1975,8 @@ impl<'a> ZCursor<'a> {
     /// file cannot say -- out of service, an entry or a page that fails a
     /// check, a record that does not parse -- after which the cursor has
     /// fallen (`fell_back`) and the caller takes the cut from the raw form.
+    /// `Less`, which no cut is, where the record it stands at, one the raw
+    /// form reads, does not read.
     pub(super) fn skip_to(&mut self, until: &[u8]) -> Option<KeyOrder> {
         if self.fell || self.zfile.gate_out() {
             // A stride file's cut is the seek's arithmetic, from any
@@ -1984,6 +2000,7 @@ impl<'a> ZCursor<'a> {
         // record is.
         if self.last_ok && self.last.as_slice() <= until {
             match self.key().map(|k| k.cmp(until)) {
+                None if self.rank < self.zfile.nkeys => return Some(KeyOrder::Less),
                 None => return Some(KeyOrder::Greater),
                 Some(KeyOrder::Less) => {}
                 Some(order) => {
@@ -2037,6 +2054,9 @@ impl<'a> ZCursor<'a> {
         if self.fell {
             return None;
         }
+        if order == KeyOrder::Less {
+            return Some(order);
+        }
         self.remember(until);
         Some(order)
     }
@@ -2051,7 +2071,8 @@ impl<'a> ZCursor<'a> {
     /// The records from the position parsed for their keys until one is not
     /// below `until`, or the end: the held group first, then the page's
     /// next and the next entry's, each opened once. How the key it stands
-    /// at compares with `until`, `Greater` at the end; a record that does
+    /// at compares with `until`, `Greater` at the end, and `Less` where it is
+    /// one of the raw form's that does not read; a record of a group that does
     /// not parse is damage, the page out of service and the cursor fallen,
     /// which the caller reads before the answer.
     fn advance_until(&mut self, until: &[u8]) -> KeyOrder {
@@ -2067,8 +2088,10 @@ impl<'a> ZCursor<'a> {
                     if self.fell {
                         return KeyOrder::Greater;
                     }
+                    // The run lies below the key count, so no key here is a
+                    // record that does not read.
                     let Some(k) = self.raw().key_at(self.rank) else {
-                        return KeyOrder::Greater;
+                        return KeyOrder::Less;
                     };
                     match k.cmp(until) {
                         KeyOrder::Less => self.advance(),
@@ -2542,7 +2565,7 @@ enum Locate<'a> {
     /// The record: the group it lies in as it was opened, its offset in
     /// the group, the page, and whether a page was decoded. The caller
     /// parses the record out of the group, which the `Opened` keeps alive
-    /// -- an `Rc` into the memo where the group came from there.
+    /// -- an `Arc` into the memo where the group came from there.
     Found {
         opened: Opened<'a>,
         off: usize,
@@ -6127,14 +6150,14 @@ impl ZFile {
             + self.stride().map_or(0, StrideBody::heap_bytes)
     }
 
-    /// A group's decode begun: whether it is the one in sixteen this
-    /// thread counts (`ZFile::decodes16`), with its start where this form
-    /// file times the decodes it counts (`ZFile::time_decodes`).
     /// The decoder this file's block-coded groups are decoded by.
     fn dec(&self) -> Dec {
         Dec::of(self.own_decoder, self.flat_decoder).with_slack(self.flat_slack)
     }
 
+    /// A group's decode begun: whether it is the one in sixteen this
+    /// thread counts (`ZFile::decodes16`), with its start where this form
+    /// file times the decodes it counts (`ZFile::time_decodes`).
     fn decode_tick(&self) -> (bool, Option<std::time::Instant>) {
         thread_local! {
             static TICK: Cell<u32> = const { Cell::new(0) };
@@ -7811,6 +7834,11 @@ trait PieceSink {
     fn put(&mut self, at: u64, piece: &[u8]) -> Result<()>;
 }
 
+/// The file a build's writer makes under the temporary name, kept for the
+/// build's syncs through it (`name_built`); made again where a stride
+/// writer's late decline hands the name to the block body's.
+type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
+
 /// The build's sink: a piece written to the file whole, and handed to the
 /// device with a hint at once, nothing waited for -- or, where the file is
 /// to stay out of the page cache (`BuildPlan::drop_output`), the piece
@@ -7818,11 +7846,6 @@ trait PieceSink {
 /// file are cached at once: a build ahead beside a raw form that fits, whose
 /// dirty pages pushed the raw form's out until the file was dropped whole
 /// at its end, and the raw form's refaults read as the group's pressure.
-/// The file a build's writer makes under the temporary name, kept for the
-/// build's syncs through it (`name_built`); made again where a stride
-/// writer's late decline hands the name to the block body's.
-type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
-
 struct FileSink<'a> {
     file: &'a super::vault::File,
     drop: bool,
@@ -7991,6 +8014,11 @@ pub(super) fn swap_ahead(seg: &super::vault::File, at: u64, len: u64, form: &Pat
     ask_file(form)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(super) fn swap_ahead(_seg: &super::vault::File, _at: u64, _len: u64, _form: &Path) -> u64 {
+    0
+}
+
 /// The whole pages of `[at, at + len)` of `seg` dropped from the page cache:
 /// `swap_ahead`'s first half, and all of it for a form file the cache has no
 /// room for.
@@ -8000,11 +8028,6 @@ pub(super) fn drop_records(seg: &super::vault::File, at: u64, len: u64) {
     if a < b {
         seg.drop_range(a, b - a);
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn swap_ahead(_seg: &super::vault::File, _at: u64, _len: u64, _form: &Path) -> u64 {
-    0
 }
 
 /// The file at `form` asked of the kernel whole (`POSIX_FADV_WILLNEED`), in
@@ -11348,8 +11371,6 @@ pub(super) const SAMPLE_CHAIN: usize = 3;
 /// with little for a page to hold.
 pub(super) const SAMPLE_PAST: usize = 64;
 
-/// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
-/// the partition is declined (`Options::zpages_min_bytes`).
 /// The fill's shape a sample and a build take from the options: the
 /// decoded bytes a group is cut at, the coding of the groups that compress,
 /// whether every tail is stored raw, and which encoder writes the block
@@ -11390,6 +11411,8 @@ impl FillShape {
     }
 }
 
+/// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
+/// the partition is declined (`Options::zpages_min_bytes`).
 pub(super) fn sample(
     blob: &Blob<MmapBytes>,
     id: u64,
@@ -22231,5 +22254,46 @@ mod tests {
             v.push([head, &[last.wrapping_add(1)][..]].concat());
         }
         v
+    }
+
+    /// The position a move left stands on a record the raw form reads: asked
+    /// for a later key once that record does not read, it answers the damage
+    /// and not the partition's end.
+    #[test]
+    fn a_position_whose_raw_record_is_lost_is_no_end() {
+        const AT: usize = 2000;
+        let mut recs = suite(4000, 81);
+        let mut rng = Rng(77);
+        // A record no page holds.
+        recs[AT].1 = vec![(0..12_000).map(|_| rng.below(256) as u8).collect()];
+        let fx = Fixture::new("lost-position", recs, 1 << 20);
+        let zfile = fx.zfile();
+        let key = fx.recs[AT].0.clone();
+        let mut past = key.clone();
+        past.push(0);
+        let mut c = ZCursor::unplaced(&fx.memo, &zfile, &fx.blob);
+        assert_eq!(c.skip_to(&key), Some(KeyOrder::Equal));
+        assert!(matches!(c.group, Group::Raw), "premise: no page holds it");
+        // Its word of the directory, found by three records' places.
+        let bytes = std::fs::read(&fx.seg).unwrap();
+        let place = |r: usize| {
+            let k = &fx.recs[r].0;
+            bytes.windows(k.len()).position(|w| w == &k[..]).unwrap() as u32
+        };
+        let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let (before, after) = (place(AT) - place(AT - 1), place(AT + 1) - place(AT));
+        let slot = (4..bytes.len() - 8)
+            .step_by(4)
+            .find(|&i| {
+                word(i).wrapping_sub(word(i - 4)) == before
+                    && word(i + 4).wrapping_sub(word(i)) == after
+            })
+            .expect("the directory");
+        let f = OpenOptions::new().write(true).open(&fx.seg).unwrap();
+        f.write_all_at(&0xffff_fff0u32.to_le_bytes(), slot as u64)
+            .unwrap();
+        assert!(fx.blob.key_at(AT).is_none(), "premise: the record is lost");
+        assert_eq!(c.skip_to(&past), Some(KeyOrder::Less));
+        assert!(c.ends().is_err());
     }
 }

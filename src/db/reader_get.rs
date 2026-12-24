@@ -1,6 +1,7 @@
 //! Point reads, and the calls a scan starts by.
 
 use super::*;
+use crate::ordindex::Stands;
 
 impl Reader {
     /// The memtable bytes at which the next commit seals: the larger of
@@ -1569,14 +1570,19 @@ impl Reader {
 
     /// `OrdIndex::seek_exact` for the block cache: the rank of the first
     /// key at or after `key`, the key count past every key, and whether
-    /// the key there is `key`. Through the form file's fence and one group
+    /// the key there is `key`, `None` where its record does not read. Through the form file's fence and one group
     /// where `zc` says so (`ZFile::seek`, a group decoded counted on this
     /// handle's line, a check that failed a fallback to the heads), the
     /// heads and the raw records otherwise. The fence seek answers for the
     /// whole partition and takes no floor; `floor` is the heads' gallop
     /// hint, the rank the key before this one resolved to
     /// (`OrdIndex::seek_exact_from`).
-    pub(super) fn cache_seek_exact(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, bool) {
+    pub(super) fn cache_seek_exact(
+        &self,
+        seg: &Seg,
+        key: &[u8],
+        floor: usize,
+    ) -> (usize, Option<bool>) {
         let keys = seg.blob.keys();
         if let Some(z) = self.zc(seg) {
             let r = z.seek(&self.zmemo, key);
@@ -1587,15 +1593,14 @@ impl Reader {
                         self.zbump(|s| &s.zscangroups);
                     }
                     let rank = rank.min(keys);
-                    return (rank, rank < keys && at == Ordering::Equal);
+                    return (rank, Some(rank < keys && at == Ordering::Equal));
                 }
                 zfile::ZSeek::Fallback => self.zbump(|s| &s.zfallbacks),
                 zfile::ZSeek::Out | zfile::ZSeek::NoPage => {}
             }
         }
         let (rank, exact) = seg.ord.seek_exact_from(floor, key, |r| seg.raw().key_at(r));
-        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
-        (rank, same)
+        (rank, same_at(seg, key, rank, exact))
     }
 
     /// The rank of the first of `seg`'s keys not below `cursor`, and
@@ -1611,11 +1616,10 @@ impl Reader {
     /// function holds the scan to the shape it was counted in (`cost`, the
     /// `scan` probe).
     #[inline(never)]
-    pub(super) fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, bool) {
+    pub(super) fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, Option<bool>) {
         if self.zc(seg).is_some() {
             return self.cache_seek_exact(seg, cursor, 0);
         }
-        let keys = seg.blob.keys();
         let (rank, exact) = seg.ord.seek_exact_hint(
             cursor,
             |r| seg.raw().key_at(r),
@@ -1625,8 +1629,7 @@ impl Reader {
                 fs.dir_prefetches.set(fs.dir_prefetches.get() + 1);
             },
         );
-        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(cursor));
-        (rank, same)
+        (rank, same_at(seg, cursor, rank, exact))
     }
 
     /// The block whose key range holds `key`, and the key's cut as the
@@ -1717,7 +1720,9 @@ impl Reader {
         for e in sb.ents.iter_mut() {
             let (at, len) = e.key;
             let key = &keys[at as usize..(at + len) as usize];
-            let (rank, same) = self.cache_seek_exact(seg, key, floor);
+            let (rank, Some(same)) = self.cache_seek_exact(seg, key, floor) else {
+                return false;
+            };
             let owner = if same { rank } else { rank.saturating_sub(1) };
             if owner / CACHE_BLOCK != b || rank < floor {
                 return false;
@@ -1744,10 +1749,47 @@ impl Reader {
         true
     }
 
+    /// Every block `key` may stand in let go from the table of partition `at`,
+    /// for a write no record that reads places: no form of them stands for the
+    /// write, and none is made while the table does (`BlockTable::unplaced`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unplaced(&self, at: usize, seg: &Seg, key: &[u8]) {
+        let tables = self.fs().tables.borrow();
+        let mut held = tables[at].borrow_mut();
+        let Some(table) = held.as_mut() else {
+            return;
+        };
+        for (b, lost) in blocks_past_lost(seg, key) {
+            if table.lost_over(b as usize).is_none() {
+                table.unplaced.push((b, lost));
+            }
+            let b = b as usize;
+            // An empty slot of complete tables says a clean block, to the
+            // writer and to who reads its forms.
+            if self.unlist(at, b, table) == 0 && self.opts.commit_forms() && self.slot.is_none() {
+                table.marked[b] = true;
+                self.publish_marker(at, b);
+            }
+        }
+        self.fs().tables_complete.set(false);
+    }
+
+    /// `scan_seek`'s answer for a cursor it stopped short of at a record that
+    /// does not read: the cursor's rank by the records that do, and `None`
+    /// beside the first of those it may be where they do not say.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn start_past_lost(&self, seg: &Seg, cursor: &[u8]) -> (usize, Option<bool>) {
+        match place_past_lost(seg, cursor) {
+            Stands::At(rank, same) => (rank, Some(same)),
+            Stands::Among(lost) => (lost.start, None),
+        }
+    }
+
     pub(super) fn cache_owner_of(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, u32) {
         let (rank, same) = self.cache_seek_exact(seg, key, floor);
-        let owner = if same { rank } else { rank.saturating_sub(1) };
-        (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
+        owner_at(seg, key, rank, same)
     }
 
     /// `cache_owner_of` over the raw form's heads for a key whose stride
@@ -1760,13 +1802,10 @@ impl Reader {
         key: &[u8],
         plan: crate::ordindex::SeekPlan,
     ) -> (usize, u32) {
-        let keys = seg.blob.keys();
         let (rank, exact) = seg
             .ord
             .seek_exact_planned(plan, key, |r| seg.raw().key_at(r));
-        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
-        let owner = if same { rank } else { rank.saturating_sub(1) };
-        (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
+        owner_at(seg, key, rank, same_at(seg, key, rank, exact))
     }
 
     /// The keys that bound block `b` of `seg` for a splice (`BlockBounds`):
@@ -4553,4 +4592,60 @@ impl Reader {
         self.publish_snapshot(&kept);
         true
     }
+}
+
+/// Whether the key at `rank` of `seg`, the first not below `key` by a seek's
+/// answer, is `key`: by the heads where they said (`exact`) and by the record
+/// otherwise, `None` where that does not read.
+#[inline(always)]
+fn same_at(seg: &Seg, key: &[u8], rank: usize, exact: Option<bool>) -> Option<bool> {
+    if rank >= seg.blob.keys() {
+        return Some(false);
+    }
+    exact.or_else(|| seg.raw().key_at(rank).map(|k| k == key))
+}
+
+/// The block that owns `key` by the seek's answer, and its cut as the forms
+/// carry it (`BuildCtx::cut_known`).
+#[inline(always)]
+fn owner_at(seg: &Seg, key: &[u8], rank: usize, same: Option<bool>) -> (usize, u32) {
+    let Some(same) = same else {
+        return owner_past_lost(seg, key);
+    };
+    let owner = if same { rank } else { rank.saturating_sub(1) };
+    (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
+}
+
+/// Where `key` stands among `seg`'s records, for a seek that stopped at one
+/// that does not read.
+#[cold]
+#[inline(never)]
+pub(super) fn place_past_lost(seg: &Seg, key: &[u8]) -> Stands {
+    (seg.ord).place_past_lost(key, |r| seg.raw().key_at(r))
+}
+
+/// `owner_at` for a key whose seek stopped at a record that does not read. One
+/// that no record which reads places is given the first lost record's block and
+/// an unresolved cut: whoever files it lets go of every block it may stand in
+/// (`Reader::unplaced`).
+#[cold]
+#[inline(never)]
+fn owner_past_lost(seg: &Seg, key: &[u8]) -> (usize, u32) {
+    match place_past_lost(seg, key) {
+        Stands::At(rank, same) => owner_at(seg, key, rank, Some(same)),
+        Stands::Among(lost) => (lost.start / CACHE_BLOCK, LAZY_CUT),
+    }
+}
+
+/// The blocks `key` may stand in where no record that reads places it, each
+/// with the first record it may be: a block holds its records and the keys
+/// past its last one, so that the record before the lost ones counts.
+#[cold]
+#[inline(never)]
+pub(super) fn blocks_past_lost(seg: &Seg, key: &[u8]) -> Vec<(u32, u32)> {
+    let Stands::Among(lost) = place_past_lost(seg, key) else {
+        return Vec::new();
+    };
+    let blocks = lost.start.saturating_sub(1) / CACHE_BLOCK..=(lost.end - 1) / CACHE_BLOCK;
+    blocks.map(|b| (b as u32, lost.start as u32)).collect()
 }

@@ -1603,7 +1603,14 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         let before = pager.counts().fills;
         let last = key(2 * KEYS - 4);
         assert_eq!(
-            advance_piece(p, 0, p.blob.keys(), &last, &db.r),
+            advance_piece(
+                p,
+                0,
+                p.blob.keys(),
+                &last,
+                &db.r,
+                &std::cell::Cell::new(None)
+            ),
             p.blob.keys() - 2,
             "{what}"
         );

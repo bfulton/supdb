@@ -1850,7 +1850,7 @@ impl OrdIndex {
         // `lim` is `n`, so the one bound is both of its tests.
         match heads.get(lo) {
             Some(x) if u64::from_be_bytes(*x) == h => self.exact_tied(lo, h, key, key_at),
-            _ => (lo, self.uniform_len.map(|_| false)),
+            _ => (lo, Some(false)),
         }
     }
 
@@ -1914,10 +1914,9 @@ impl OrdIndex {
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
     ) -> (usize, Option<bool>) {
         if lo >= self.n || self.head(lo) != h {
-            // No head ties the query: with heads that are whole keys the
-            // key at the rank is not the query; otherwise the records
-            // would have to say.
-            return (lo, self.uniform_len.map(|_| false));
+            // No head ties the query, and equal keys have equal heads: the
+            // key at the rank is not the query.
+            return (lo, Some(false));
         }
         self.exact_tied(lo, h, key, key_at)
     }
@@ -1955,6 +1954,54 @@ impl OrdIndex {
         }
         (a, None)
     }
+
+    /// Where `key` stands by its head and by the records that read, for a
+    /// seek that stopped at one that does not: a search that asks the next
+    /// record that reads in a lost one's place.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn place_past_lost<'a>(
+        &self,
+        key: &[u8],
+        key_at: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> Stands {
+        if let Some((rank, _)) = self.outside_prefix(key, &key_at) {
+            return Stands::At(rank, false);
+        }
+        let h = head_of(key, self.pfx);
+        let lo = crate::db::select_lower_bound(self.n, |i| self.head(i) < h);
+        if lo >= self.n || self.head(lo) != h {
+            return Stands::At(lo, false);
+        }
+        let end = self.run_end(h, lo);
+        let reads = |from: usize, to: usize| (from..to).find_map(|r| key_at(r).map(|k| (r, k)));
+        // `a` is past every record that reads and is below the key.
+        let (mut a, mut b) = (lo, end);
+        while a < b {
+            let m = a + (b - a) / 2;
+            match reads(m, b) {
+                Some((r, k)) if k < key => a = r + 1,
+                _ => b = m,
+            }
+        }
+        match reads(a, end) {
+            _ if a == end => Stands::At(a, false),
+            Some((r, k)) if k == key => Stands::At(r, true),
+            Some((r, _)) if r == a => Stands::At(a, false),
+            Some((r, _)) => Stands::Among(a..r),
+            None => Stands::Among(a..end),
+        }
+    }
+}
+
+/// Where a key stands in a segment some of whose records do not read
+/// (`OrdIndex::place_past_lost`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stands {
+    /// At this rank, the first not below it, and whether the key there is it.
+    At(usize, bool),
+    /// At one of these ranks, none of whose records reads, or just past them.
+    Among(std::ops::Range<usize>),
 }
 
 /// Two slices of one short length compared in place, a word at a time
@@ -3220,6 +3267,55 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// Over records of which any may be lost, a key is placed at its own rank
+    /// wherever that is said, and is among the ranks said where it is not: the
+    /// lost ones alone, no fewer than hold it, and none where a record that
+    /// reads tells.
+    #[test]
+    fn a_key_is_placed_by_the_records_that_read() {
+        let owned: Vec<Vec<u8>> = (0u32..4)
+            .flat_map(|i| {
+                let n = [1u32, 6, 2, 3][i as usize];
+                (0..n).map(move |j| format!("pre{i:02}000000{j:02}").into_bytes())
+            })
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
+        let p = write(&build(&keys), "placed");
+        let mut idx = OrdIndex::open(&p, keys.len()).expect("opens");
+        idx.learn_prefix(keys[0]);
+        let mut probes: Vec<Vec<u8>> = vec![b"".to_vec(), b"pre".to_vec(), b"z".to_vec()];
+        for k in &owned {
+            let mut over = k.clone();
+            over.push(0);
+            probes.extend([k.clone(), over, k[..11].to_vec()]);
+        }
+        let (mut placed, mut among) = (0, 0);
+        for lost in 0u32..1 << keys.len() {
+            let reads = |r: usize| lost >> r & 1 == 0;
+            let key_at = |r: usize| keys.get(r).filter(|_| reads(r)).copied();
+            for q in &probes {
+                let (rank, what) = (lower_bound(&keys, q), format!("{q:02x?} lost {lost:b}"));
+                match idx.place_past_lost(q, key_at) {
+                    Stands::At(at, same) => {
+                        assert_eq!(at, rank, "{what}");
+                        assert_eq!(same, keys.get(at) == Some(&q.as_slice()), "{what}");
+                        placed += 1;
+                    }
+                    Stands::Among(r) => {
+                        assert!((r.start..=r.end).contains(&rank), "{what}: {r:?}");
+                        assert!(!r.is_empty() && !r.clone().any(reads), "{what}: {r:?}");
+                        among += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            placed > 1000 && among > 1000,
+            "{placed} placed, {among} not"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// The flag `seek_exact` returns is believed: a point read
     /// (`Options::point_via_ord`) answers a key absent from `Some(false)`
     /// with no record read. So it is held to the keys and not only to the
@@ -3303,7 +3399,14 @@ mod tests {
                 assert_eq!(got, rank, "{what}: the rank");
                 match flag {
                     Some(f) => assert_eq!(f, is_key, "{what}: the flag against the key at {rank}"),
-                    None => assert!(!idx.uniform(), "{what}: a uniform index always says"),
+                    None => {
+                        assert!(!idx.uniform(), "{what}: a uniform index always says");
+                        let h = head_of(q, idx.pfx);
+                        assert!(
+                            (0..keys.len()).any(|r| idx.head(r) == h),
+                            "{what}: no head ties"
+                        );
+                    }
                 }
                 if !idx.uniform() {
                     assert_ne!(flag, Some(true), "{what}: only a uniform index says yes");

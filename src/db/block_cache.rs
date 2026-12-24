@@ -1427,6 +1427,10 @@ pub(super) struct BlockTable {
     /// again while this table stands (`Reader::block_not_made`), and a
     /// scan that walks one reads it and answers the damage.
     pub(super) unbuildable: Vec<u32>,
+    /// The blocks a filed key may stand in that no record which reads places,
+    /// each with the first of the partition's records it may be: a build of
+    /// one answers that record's damage (`Reader::unplaced`).
+    pub(super) unplaced: Vec<(u32, u32)>,
     /// The layout (`State::layout`) and the blob this table was built
     /// over: carried to a later state's partition of the same layout, and
     /// rebased where the blob is another -- a merge's rewrite over the
@@ -1516,6 +1520,14 @@ impl BlockTable {
     #[inline]
     pub(super) fn is_unbuildable(&self, b: usize) -> bool {
         !self.unbuildable.is_empty() && self.unbuildable.contains(&(b as u32))
+    }
+
+    /// The lost record that keeps block `b` from being built, where a key filed
+    /// may stand in the block and none says so (`unplaced`).
+    #[inline]
+    pub(super) fn lost_over(&self, b: usize) -> Option<usize> {
+        let at = self.unplaced.iter().find(|&&(u, _)| u as usize == b)?;
+        Some(at.1 as usize)
     }
 
     /// PROTOTYPE: nothing above the partition anywhere in its range: no
