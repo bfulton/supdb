@@ -501,6 +501,139 @@ fn a_scan_is_refused_at_a_record_that_runs_on_into_the_next() {
     }
 }
 
+/// Two rows of the block table that name the same bytes are two blocks to a
+/// walk that holds what it hands out apart by block and offset: every read
+/// that touches either is refused, by whichever reader, and the other blocks
+/// are read. Without block checksums the open refuses the file.
+#[test]
+fn two_blocks_of_the_same_bytes_are_refused_and_the_others_read() {
+    let of = |k: &[u8], b: u8| (k.to_vec(), vec![vec![b; 50_000]]);
+    let m: Model = [
+        of(b"a", 1),
+        of(b"b", 1),
+        of(b"c", 3),
+        of(b"d", 4),
+        of(b"e", 5),
+    ]
+    .into();
+    for sums in [true, false] {
+        let good = {
+            let dir = common::scratch("hostile-two-rows");
+            let path = dir.join("segment.supdb");
+            let opts = SegmentOptions {
+                checksums: sums,
+                ..SegmentOptions::default()
+            };
+            let mut w = SegmentWriter::create(&path, &opts).unwrap();
+            w.set_inline_max(64);
+            w.set_compress(true);
+            for (k, vs) in &m {
+                w.begin(k).unwrap();
+                w.value(&vs[0]);
+                w.end().unwrap();
+            }
+            w.finish(1).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        assert_eq!(blocks_of(&good), 5, "premise: a block a key");
+        // The second row of the first's bytes, whole; and of the first byte of
+        // the third's.
+        let same = |b: &mut Vec<u8>| {
+            let (from, to) = (block_row(b, 0), block_row(b, 1));
+            b.copy_within(from..from + 32, to);
+            let row = block_row(b, 0) + blocks_of(b) * 32;
+            b.copy_within(row..row + 64, row + 64);
+        };
+        let part = |b: &mut Vec<u8>| {
+            let off = u64::from_le_bytes(b[block_row(b, 2)..][..8].try_into().unwrap());
+            let at = block_row(b, 1);
+            b[at..at + 8].copy_from_slice(&(off - 1).to_le_bytes());
+        };
+        // One that lies over two others, of which the later is told by how
+        // far it reaches.
+        let over = |b: &mut Vec<u8>| {
+            let place = |i: usize| {
+                let at = block_row(b, i);
+                let off = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+                (off, off + u64::from(b[at + 8]) + u64::from(b[at + 9]) * 256)
+            };
+            let (from, to) = (place(2).0 - 1, place(3).1);
+            let at = block_row(b, 1);
+            b[at..at + 8].copy_from_slice(&from.to_le_bytes());
+            b[at + 8..at + 12].copy_from_slice(&((to - from) as u32).to_le_bytes());
+        };
+        type Forge<'a> = &'a dyn Fn(&mut Vec<u8>);
+        let cases: [(&str, Forge, &[usize]); 3] = [
+            ("the same", &same, &[0, 1]),
+            ("a part", &part, &[1, 2]),
+            ("two", &over, &[1, 2, 3]),
+        ];
+        for (what, forge, shared) in cases {
+            let mut b = good.clone();
+            forge(&mut b);
+            let words = "two blocks name the same bytes";
+            if !sums {
+                let e = [
+                    Blob::open(SliceBytes(&b)).map(|_| ()),
+                    Blob::open(Copying(b.clone())).map(|_| ()),
+                    SparseBlob::open(SliceBytes(&b)).map(|_| ()),
+                ];
+                for e in e.map(|e| e.expect_err(what).to_string()) {
+                    assert!(e.contains(words), "{what}: {e}");
+                }
+                continue;
+            }
+            fn hold<B: Bytes>(what: &str, blob: &Blob<B>, m: &Model, shared: &[usize]) {
+                let mut out = 0;
+                let r = blob.scan(b"", usize::MAX, kv(&mut |_, v| out += v.len()));
+                assert!(r.is_err(), "{what}: a scan");
+                assert!(out <= 50_000, "{what}: {out} bytes handed out");
+                for (rank, (k, vs)) in m.iter().enumerate() {
+                    let mut got = Vec::new();
+                    let r = blob.read_all(k, vf(&mut |v| got.push(v.to_vec())));
+                    let at = blob.values_at(rank, vf(&mut |_| ()));
+                    let plan = blob.ranges_for(k);
+                    if shared.contains(&rank) {
+                        let e = r.expect_err(what).to_string();
+                        assert!(
+                            e.contains("two blocks name the same bytes"),
+                            "{what}: {rank}: {e}"
+                        );
+                        assert!(at.is_err() && plan.is_err(), "{what}: {rank}");
+                    } else {
+                        r.unwrap();
+                        assert_eq!(got, *vs, "{what}: {rank}");
+                        assert!(at.is_ok() && plan.is_ok(), "{what}: {rank}");
+                    }
+                }
+            }
+            for verify_checksums in [true, false] {
+                let opts = supdb::blob::BlobOptions {
+                    verify_checksums,
+                    ..Default::default()
+                };
+                // Unverified, a plain block is lent with nothing asked of it.
+                assert!(good.len() < 50_000, "premise: compressed blocks");
+                let lent = Blob::open_with(SliceBytes(&b), opts).unwrap();
+                hold(&format!("{what}, lent"), &lent, &m, shared);
+                let copied = Blob::open_with(Copying(b.clone()), opts).unwrap();
+                hold(&format!("{what}, copied"), &copied, &m, shared);
+            }
+            let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
+            let mut plans = Vec::new();
+            sparse
+                .dictionary_walk(b"", None, |_: &[u8], e: &[supdb::index::Ext], _: &[u8]| {
+                    plans.push(sparse.ranges_for_exts(e).is_err());
+                    true
+                })
+                .unwrap();
+            for (rank, refused) in plans.iter().enumerate() {
+                assert_eq!(*refused, shared.contains(&rank), "{what}: plan {rank}");
+            }
+        }
+    }
+}
+
 /// A block of one LZ4 stream longer than a chunk, which no writer makes, is
 /// refused by every read of it: a stream is decoded whole for each key that
 /// names a part of it, so a long one of many keys was decoded for all of

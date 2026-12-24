@@ -1181,6 +1181,9 @@ pub struct Blob<B: Bytes> {
     /// The chunk size of the file's compressed blocks, as its superblock
     /// says it (`format::chunk_of`).
     chunk: usize,
+    /// The blocks whose rows name bytes another block's does, a bit each and
+    /// empty where none do: found at the first read of a block (`apart`).
+    shared: std::sync::OnceLock<Vec<u64>>,
     /// How many times a block was actually decompressed. The saving is
     /// invisible to any correctness check -- the bytes are identical either
     /// way -- so a test needs to be able to count the work instead.
@@ -1733,6 +1736,7 @@ impl<B: Bytes> Blob<B> {
             verified: verified.into_iter().map(AtomicU64::new).collect(),
             id: ReaderId::next(),
             chunk,
+            shared: std::sync::OnceLock::new(),
             decodes: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             advised_random: std::sync::atomic::AtomicBool::new(false),
@@ -1745,16 +1749,64 @@ impl<B: Bytes> Blob<B> {
     /// alone: those bytes would be two things, whatever checksums hold there.
     /// Asked where a block is first read (`verify`, `entry_holds`) and where a
     /// read of it is planned (`plan_exts`), so that a block read again pays
-    /// nothing for it.
+    /// nothing for it. A block whose bytes another row names too is refused
+    /// with it: what is handed out of the blocks is held to be apart by their
+    /// numbers (`RunsApart`), so two numbers have to be two places.
     #[cold]
     #[inline(never)]
-    fn apart(&self, loc: &BlockLoc) -> Result<()> {
-        let (key, len) = (self.index_offset(), self.index_bytes() as u64);
-        let (off, n) = (loc.off, u64::from(loc.stored));
-        if n != 0 && off < key.saturating_add(len) && off.saturating_add(n) > key {
+    fn apart(&self, id: u32, loc: &BlockLoc) -> Result<()> {
+        if self.over_the_keys(loc) {
             return Err(corrupt("a block lies over the key index"));
         }
+        let shared = self.shared.get_or_init(|| self.shared_blocks());
+        if (shared.get(id as usize / 64)).is_some_and(|w| w >> (id % 64) & 1 != 0) {
+            return Err(corrupt("two blocks name the same bytes of the file"));
+        }
         Ok(())
+    }
+
+    /// Whether a block's row names bytes of the key section.
+    fn over_the_keys(&self, loc: &BlockLoc) -> bool {
+        let (key, len) = (self.index_offset(), self.index_bytes() as u64);
+        let (off, n) = (loc.off, u64::from(loc.stored));
+        n != 0 && off < key.saturating_add(len) && off.saturating_add(n) > key
+    }
+
+    /// The blocks whose bytes another row of the table names too, a bit a
+    /// block; empty where there are none. A writer lays blocks one after
+    /// another in the table's order, which one pass finds; a table in no
+    /// such order, a damaged one's, is asked in the order of the places, and
+    /// a row over the key section, whose reads are refused for that, costs no
+    /// other row its own. A source by the piece is not asked, as it is not for
+    /// the directory: its table is its envelope's to vouch for.
+    fn shared_blocks(&self) -> Vec<u64> {
+        let Ok(sec) = self.blk_sec() else {
+            return Vec::new();
+        };
+        let rows = || (0..self.blocks.len()).filter_map(|i| Some((i, self.blocks.get(sec, i)?)));
+        let end = |loc: &BlockLoc| loc.off.saturating_add(loc.stored.into());
+        let mut past = 0;
+        if rows().all(|(_, loc)| loc.off >= std::mem::replace(&mut past, end(&loc))) {
+            return Vec::new();
+        }
+        let mut by_place: Vec<(u64, u64, usize)> = rows()
+            .filter(|(_, loc)| loc.stored > 0 && !self.over_the_keys(loc))
+            .map(|(i, loc)| (loc.off, end(&loc), i))
+            .collect();
+        by_place.sort_unstable();
+        let mut shared = vec![0u64; self.blocks.len().div_ceil(64)];
+        // The row that reaches furthest of those before.
+        let (mut past, mut whose) = (0, 0);
+        for (off, end, i) in by_place {
+            if off < past {
+                shared[i / 64] |= 1 << (i % 64);
+                shared[whose / 64] |= 1 << (whose % 64);
+            }
+            if end > past {
+                (past, whose) = (end, i);
+            }
+        }
+        shared
     }
 
     /// `apart` of every row of a file with no block checksums, whose blocks no
@@ -1766,7 +1818,7 @@ impl<B: Bytes> Blob<B> {
         for i in 0..self.blocks.len() {
             // A row that does not read costs its own block's reads.
             if let Ok(loc) = self.loc_of(i as u32) {
-                self.apart(&loc)?;
+                self.apart(i as u32, &loc)?;
             }
         }
         Ok(())
@@ -2677,7 +2729,7 @@ impl<B: Bytes> Blob<B> {
                 continue;
             }
             let loc = self.loc_of(e.block)?;
-            self.apart(&loc)?;
+            self.apart(e.block, &loc)?;
             let (a, b) = chunk_span(&loc, e);
             // An empty span is dropped from the plan (`merge_ranges`), so
             // the place of a block never written is no matter.
@@ -2817,7 +2869,7 @@ impl<B: Bytes> Blob<B> {
             // to check, and its block may be one the table does not hold
             // (`no_block`).
             if lo == hi {
-                return this.apart(&loc);
+                return this.apart(id, &loc);
             }
             // Only a plain block is verified as chunked by its entry, and a
             // plain block is not chunked: its decoded length is damaged to
@@ -2832,7 +2884,7 @@ impl<B: Bytes> Blob<B> {
             if !FRESH && this.is_verified(id, 0) {
                 return Ok(());
             }
-            this.apart(&loc)?;
+            this.apart(id, &loc)?;
             if block::crc32(raw) != loc.crc {
                 return Err(corrupt("block checksum mismatch"));
             }
@@ -2871,7 +2923,7 @@ impl<B: Bytes> Blob<B> {
             if !FRESH && self.is_verified(id, j) {
                 continue;
             }
-            self.apart(&loc)?;
+            self.apart(id, &loc)?;
             if block::crc32(&raw[a - base..b - base]) != want {
                 return Err(corrupt("block checksum mismatch"));
             }
@@ -3060,7 +3112,7 @@ impl<B: Bytes> Blob<B> {
     #[cold]
     #[inline(never)]
     fn entry_holds(&self, id: u32, loc: BlockLoc) -> Result<()> {
-        self.apart(&loc)?;
+        self.apart(id, &loc)?;
         if !self.opts.verify_checksums {
             return Ok(());
         }
@@ -4735,6 +4787,7 @@ impl<B: Bytes> SparseBlob<B> {
                 open_ahead: (0, 0),
                 id: ReaderId::next(),
                 chunk,
+                shared: std::sync::OnceLock::new(),
                 decodes: AtomicU64::new(0),
                 #[cfg(debug_assertions)]
                 advised_random: std::sync::atomic::AtomicBool::new(false),
