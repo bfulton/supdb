@@ -174,8 +174,8 @@ loads in order at 0.95x and 1.01x, 1.05x and 0.86x, 1.12x and 1.01x, and
 1.05x and 0.90x, and shuffled at 1.03x and 1.04x, 0.97x and 0.92x, 0.97x and
 1.00x, and 1.08x and 0.93x. It reads points at 0.96x-1.13x and scans at
 0.98x-1.09x; under the buffered arm the scans are 1.00x-1.11x and the rest
-divide alike (`ROUNDS=4 bench/scripts/pair_builds.py` of the build and its
-twin of `--features rocksdb-jemalloc`, `--arms
+divide alike (`ROUNDS=4 bench/scripts/pair_builds.py` of the build and of
+one with the suite's jemalloc feature, `--arms
 rocksdb-tuned-memtable,rocksdb-tuned-nosync-memtable --passes
 load,read,scan,mixes-scrambled`, at `804436a97`). A switch of the suite's
 RocksDB to jemalloc is made with the row that priced it, never by the table
