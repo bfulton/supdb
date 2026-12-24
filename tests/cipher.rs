@@ -5802,9 +5802,10 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     }
     let want = digest_of_model(&model);
     // The files the policy left loose, before the sync that chains them:
-    // read with the segment work paused, which retires files beside.
+    // read with the segment work paused, which retires files beside, and as
+    // they stood at one moment, since the store's other threads go on.
     let paused = db.pause_segment_work();
-    let listed = snapshot(&dir);
+    let listed = snapshot_beside(&dir);
     drop(paused);
     let loose: Vec<(String, Vec<u8>)> = listed
         .into_iter()
