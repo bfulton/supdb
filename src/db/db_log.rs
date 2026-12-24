@@ -684,7 +684,10 @@ impl Db {
     /// name goes, and never by a name that cannot be found: a lookup that
     /// fails says nothing of the file, and a file forgotten over commits no
     /// sync covered is one the next sync answers `Ok` without. The notes
-    /// are taken with it, since they are of these lists alone.
+    /// are taken with it, whoever they name. A drain's own run
+    /// (`Db::drain_run`) is in none of the lists, and its note is not to be
+    /// taken before the run is: nothing between its hand-over and
+    /// `note_loose_run`, which lists it first, comes here.
     pub(super) fn forget_retired(&mut self) {
         let gone = std::mem::take(
             &mut *self
