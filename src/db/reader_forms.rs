@@ -565,8 +565,8 @@ impl Reader {
     /// allocator holds free (`Options::forms_trim_bytes`): asked of the
     /// trim thread, which makes the look and the trim on a thread of its
     /// own whoever freed. A store with no trim thread (the stride zero, or
-    /// the option off) is asked nothing, and one whose thread is gone is
-    /// asked in vain.
+    /// the option off) is asked nothing, one whose thread is gone is asked in
+    /// vain, and one whose forms are its pool's has given the allocator none.
     pub(super) fn note_freed(&self, bytes: usize) {
         if self.opts.forms_to_fit || self.fits_short() {
             self.freed(bytes);
@@ -577,7 +577,7 @@ impl Reader {
     /// release frees too (`Reader::release`).
     pub(super) fn freed(&self, bytes: usize) {
         let stride = self.opts.forms_trim_bytes;
-        if stride == 0 || bytes == 0 {
+        if stride == 0 || bytes == 0 || !self.shared.forms_are_heaps() {
             return;
         }
         let total = self.fs().freed.get() + bytes;

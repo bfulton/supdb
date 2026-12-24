@@ -195,6 +195,20 @@ fn alone(name: &str) -> bool {
     false
 }
 
+/// The blocks' pages that come out of a reading of the process are the more
+/// of those before it and after, whichever way they went meanwhile.
+#[test]
+fn a_reading_leaves_out_the_blocks_whose_pages_went_or_came_beside_it() {
+    for (before, after) in [(8, 3), (3, 8)] {
+        let pages = std::cell::Cell::new(before);
+        let read = || {
+            pages.set(after);
+            Some(20)
+        };
+        assert_eq!(with_most_of(|| pages.get(), read), Some((20, 8)));
+    }
+}
+
 /// What the pool gave back is no memory about to be taken, which the room of
 /// a cipher's cache is read less (`zfile::unreclaimable_slack`), and a
 /// buffer mapped by itself and not written is.

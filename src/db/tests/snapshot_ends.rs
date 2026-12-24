@@ -632,17 +632,19 @@ fn a_snapshots_scans_look_at_what_is_replaced_in_place_and_keep_its_end() {
 }
 
 /// The forms a snapshot's state held are asked of the allocator at its
-/// release, by a store that fits no forms and so had no trim thread.
+/// release, by a store that fits no forms and so had no trim thread; and
+/// where they are the forms' pool's it is asked nothing.
 #[test]
 fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
     if !Db::trim_supported() {
         return;
     }
-    for stride in [1, 1 << 40] {
+    for (stride, form_pool) in [(1, false), (1 << 40, false), (1, true)] {
         let (dir, mut db) = fixture(
             "ends-trim",
             Options {
                 forms_trim_bytes: stride,
+                form_pool,
                 // No segment work's thread, whose own look would ask.
                 ..inline()
             },
@@ -666,12 +668,15 @@ fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
         r.snapshot();
         fill(&mut db, 2);
         r.release();
-        if stride == 1 {
+        if stride == 1 && !form_pool {
             crate::bytes::wait_for("the look the release asked for", || {
                 db.shared.trim_begun.load(AtomicOrdering::Acquire) > 0
             });
         } else {
-            assert!(db.shared.trim_thread.get().is_none(), "less than a stride");
+            let none = db.shared.trim_thread.get().is_none();
+            assert!(none, "stride {stride}, pool {form_pool}");
+            let asked = db.shared.trim_wanted.load(AtomicOrdering::Acquire);
+            assert!(!asked, "stride {stride}, pool {form_pool}");
         }
         drop(r);
         drop(db);

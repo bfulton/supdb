@@ -1786,9 +1786,11 @@ pub(super) mod heap {
     /// The allocator's count walks every free chunk under its arena's lock.
     pub fn resident() -> Option<super::Resident> {
         let f = mallinfo2()?;
-        let anon = resident_anon()?;
-        // SAFETY: reads the allocator's own totals under its own locks.
-        let mi = unsafe { f() };
+        let blocks = super::blocks::mapped_resident_bytes;
+        let ((anon, mi), blocks) = super::with_most_of(blocks, || {
+            // SAFETY: reads the allocator's own totals under its own locks.
+            Some((resident_anon()?, unsafe { f() }))
+        })?;
         // The engine's own mapped blocks are anonymous bytes the
         // allocator knows nothing of, so what of them
         // is resident comes out too, read from the kernel and never the
@@ -1797,7 +1799,7 @@ pub(super) mod heap {
         // arena of thirty-two megabytes as seven.
         let beyond = anon
             .saturating_sub(mi.uordblks.saturating_add(mi.hblkhd))
-            .saturating_sub(super::blocks::mapped_resident_bytes());
+            .saturating_sub(blocks);
         Some(super::Resident { beyond, anon })
     }
 
@@ -1838,6 +1840,19 @@ pub(super) mod heap {
     pub fn trim() {}
 
     pub fn set_mmap_threshold(_bytes: usize) {}
+}
+
+/// What `read` answers and the more of `count` before it and after: what
+/// is to come out of a reading made beside threads that move the count
+/// is under neither side of it, so a block whose pages went or came
+/// meanwhile is never taken for memory the allocator holds free.
+pub(super) fn with_most_of<T>(
+    count: impl Fn() -> usize,
+    read: impl FnOnce() -> Option<T>,
+) -> Option<(T, usize)> {
+    let before = count();
+    let t = read()?;
+    Some((t, before.max(count())))
 }
 
 /// The process's anonymous bytes resident, and those of them the allocator
@@ -2059,8 +2074,8 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
         }
     }
     let read = || {
-        let mut r = heap::resident()?;
-        r.anon = r.anon.saturating_sub(shared.pool_resident());
+        let (mut r, pool) = with_most_of(|| shared.pool_resident(), heap::resident)?;
+        r.anon = r.anon.saturating_sub(pool);
         Some((r, shared.heap_forms(), std::time::Instant::now()))
     };
     let gave = Trim::look_of(
@@ -3144,7 +3159,8 @@ impl Shared {
 
     /// The process's anonymous bytes resident, less the forms' pool's.
     pub(super) fn resident_anon(&self) -> Option<usize> {
-        Some(heap::resident_anon()?.saturating_sub(self.pool_resident()))
+        let (anon, pool) = with_most_of(|| self.pool_resident(), heap::resident_anon)?;
+        Some(anon.saturating_sub(pool))
     }
 
     /// The allocator's bytes of the forms' buffers, whose fall is what a trim
@@ -3154,6 +3170,12 @@ impl Shared {
             Some(pool) => pool.heap_bytes(),
             None => self.cached_bytes(),
         }
+    }
+
+    /// Whether forms freed go to the allocator, whose pages a trim gives
+    /// back, and not to the forms' pool alone.
+    pub(super) fn forms_are_heaps(&self) -> bool {
+        self.own().formed().is_none_or(|p| p.leaves_some())
     }
 
     /// The reads the handles made of a store with pieces and no partition

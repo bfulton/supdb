@@ -2636,7 +2636,8 @@ pub struct Options {
     /// asks once a second, by a count of the kernel's that takes no lock of
     /// the allocator's, and before it sleeps; and a handle that has freed
     /// this many bytes of forms, by a snapshot's release or, with
-    /// `forms_to_fit`, by a shed or by dropping its tables, asks at once.
+    /// `forms_to_fit`, by a shed or by dropping its tables, asks at once
+    /// where those bytes are the allocator's.
     /// Forms given up until a scan that come to a stride ask as well,
     /// fitted or not, and the raw form's files are asked back into the
     /// page cache after that trim.
@@ -2648,7 +2649,8 @@ pub struct Options {
     /// The forms' buffers are blocks of the store's own pool and not the
     /// allocator's (`form_pool`): what of them nobody asks for goes back at
     /// the same looks, whatever this says, and every idle one before a trim
-    /// for room or for quiet. This is for the rest: the handles' memos, and
+    /// for room or for quiet. This is for the rest: the handles' memos, by
+    /// which alone the segment work and a close then ask, and
     /// the buffers a machine of large pages has no block for, which go back
     /// to the arena their thread took them from, and an arena gives memory to
     /// the system only from its top.

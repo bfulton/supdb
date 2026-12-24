@@ -2529,7 +2529,8 @@ impl Db {
         c.push(("block_pool_missed_kib_n".to_string(), (missed >> 10) as u64));
         let forms = self.r.shared.own().formed();
         let held = forms.map(|p| p.bytes()).unwrap_or_default();
-        c.push(("form_pool".to_string(), held.idle as u64));
+        let slack = forms.map_or(0, |p| p.slack_bytes());
+        c.push(("form_pool".to_string(), (held.idle + slack) as u64));
         c.push(("form_pool_mapped_n".to_string(), held.mapped as u64));
         let given = forms.map_or(0, |p| p.given());
         c.push(("form_pool_given_kib_n".to_string(), given >> 10));

@@ -64,7 +64,7 @@ fn written_twice(db: &mut Db, keys: u32) {
     }
 }
 
-/// Handles of a store under the default options, each on a thread of its
+/// Handles of a store whose forms are the allocator's, each on a thread of its
 /// own, build tens of megabytes of forms and drop them, round after round:
 /// the pages they leave in the dead threads' arenas go back each time. The
 /// allocator's count of free bytes stands as high after the first trim as
@@ -564,10 +564,13 @@ fn forms_of_the_stores_pool_go_back_with_no_trim() {
         let mapped = of_pool(&db, "form_pool_mapped_n");
         assert!(mapped > 24 * MB, "premise: {mapped} of the pool's blocks");
         drop(handles);
+        // The first round's building leaves the allocator a few megabytes,
+        // which the next take again; the forms of one round are many times
+        // that, and the pool's.
         let left = beyond();
         assert!(
-            left < base + 4 * MB,
-            "round {round}: {left} beyond use, {base} before"
+            left < base + mapped / 4,
+            "round {round}: {left} beyond use, {base} before, of {mapped}"
         );
         wait_for_with(
             || of_pool(&db, "form_pool") == 0,

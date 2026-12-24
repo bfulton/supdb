@@ -426,7 +426,7 @@ impl FormPool {
     /// is not whole pages of this machine's.
     #[inline]
     fn part(&self, bytes: usize) -> Option<usize> {
-        let small = bytes <= PARTS[PARTS.len() - 1] && SLAB_BYTES.is_multiple_of(self.page);
+        let small = bytes <= PARTS[PARTS.len() - 1] && !self.leaves_some();
         small.then(|| PARTS.partition_point(|&s| s < bytes))
     }
 
@@ -614,6 +614,12 @@ impl FormPool {
     /// The allocator's bytes of this pool's buffers.
     pub(super) fn heap_bytes(&self) -> usize {
         self.heap.0.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Whether some of the buffers are the allocator's for their length: on a
+    /// machine whose page a slab is no multiple of.
+    pub(super) fn leaves_some(&self) -> bool {
+        !SLAB_BYTES.is_multiple_of(self.page)
     }
 
     /// The bytes given back over the pool's life.

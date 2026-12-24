@@ -168,7 +168,8 @@ pub(super) struct StoreBytes {
     pub(super) pools: [std::sync::OnceLock<std::sync::Arc<blocks::BlockPool>>; 2],
     /// The pool of the forms' buffers (`StoreBytes::form_pool`), made for
     /// the first of them. The buffers out are counted where the forms are,
-    /// the writer's and the handles', at their capacity.
+    /// the writer's and the handles', by the count the caches are held to
+    /// (`Reader::fbytes`), and what is idle or a slab's free parts here.
     pub(super) forms: std::sync::OnceLock<Pool>,
 }
 
