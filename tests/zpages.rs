@@ -77,7 +77,7 @@ struct Segment {
 
 /// The records of the segment at `path` as images, each held to the bytes
 /// the writer's own encoder makes of the record the reader reads back, and
-/// the pages `fill_group` builds over them, each decoded and held to its
+/// the pages `fill_page` builds over them, each decoded and held to its
 /// images and to the check a reader's first decode makes.
 fn check_segment(path: &Path) -> Segment {
     let src = unsafe { MmapBytes::open(path) }.unwrap();
