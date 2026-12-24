@@ -2477,20 +2477,26 @@ impl ByteArena {
 
     /// Writer: a fresh block's pages made as far as the tail has come, a
     /// `STREAM_STEP` in one call where each was a fault of its own at its
-    /// first byte. A run keeps its blocks until the device has their bytes
+    /// first byte; all of them where the kernel gave one page for the block. A
+    /// run keeps its blocks until the device has their bytes
     /// (`recycle_below`), so a load writes most of its records to fresh ones.
     fn pages_to(&self, t: &mut ArenaTail) {
         if t.at <= t.ready {
             return;
         }
         let step = Self::step(t);
-        if self.src.mapped && self.block_len() >= blocks::MAP_FROM && !step.is_empty() {
-            let p = self.blocks[t.block_start >> self.shift].load(AtomicOrdering::Relaxed);
-            // SAFETY: inside the tail's block, and past every range reserved
-            // in it before this one (`step`), so nobody's bytes yet.
-            unsafe { blocks::populate_write(p.add(step.start - t.block_start), step.len()) };
-        }
         t.ready = step.end;
+        if !self.src.mapped || self.block_len() < blocks::MAP_FROM || step.is_empty() {
+            return;
+        }
+        let p = self.blocks[t.block_start >> self.shift].load(AtomicOrdering::Relaxed);
+        let first = (step.start == t.block_start).then(std::time::Instant::now);
+        // SAFETY: inside the tail's block, and past every range reserved
+        // in it before this one (`step`), so nobody's bytes yet.
+        unsafe { blocks::populate_write(p.add(step.start - t.block_start), step.len()) };
+        if first.is_some_and(|at| self.src.came_whole(p, self.block_len(), at.elapsed())) {
+            t.ready = t.block_end;
+        }
     }
 
     /// The pages `pages_to` makes for a tail past `ready`: from there to the
@@ -2541,8 +2547,10 @@ impl ByteArena {
             Some(p) => p,
             // Freed by `Drop`. One of the pool's is in memory already: a
             // run's helper puts the next ones there (`HelperShared::stock`).
+            // A run that filled its first block is taken to fill the next; the
+            // first may hold a few records and no more.
             None => {
-                let (p, fresh) = self.src.alloc_told(self.block_len())?;
+                let (p, fresh) = self.src.alloc_told(self.block_len(), b > 0)?;
                 if fresh {
                     t.fresh.push(b);
                 }

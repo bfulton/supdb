@@ -64,6 +64,7 @@ fn a_streams_fresh_blocks_are_given_their_pages_a_step_at_a_time() {
 fn a_stream_takes_the_blocks_made_for_it_and_asks_for_none_of_their_pages() {
     let thp = std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists();
     let pool = std::sync::Arc::new(blocks::BlockPool::new(64 << 20, true));
+    pool.set_large(false);
     let src = blocks::Source::new(true, Some(pool.clone()));
     let a = ByteArena::with_shift(STREAM_SHIFT, src);
     let block = a.block_len();
@@ -100,6 +101,54 @@ fn a_stream_takes_the_blocks_made_for_it_and_asks_for_none_of_their_pages() {
         (2, 1),
         "taken, and mapped"
     );
+}
+
+/// Past its first block a run's writer maps the next for a huge page where its
+/// pool says one is quick to come (`blocks::BlockPool::large`), and for small
+/// ones where not; the first, which may hold a few records and no more, for
+/// small ones always. A block the kernel gave one page is ready to its end from
+/// its first byte, and one it did not a step at a time. A mapping refused is the
+/// reservation's error, with the tail where it was.
+#[cfg(all(target_os = "linux", feature = "testing"))]
+#[test]
+fn a_writer_maps_a_block_past_its_first_for_a_huge_page_where_one_is_quick() {
+    let thp = std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists();
+    for large in [false, true] {
+        let pool = std::sync::Arc::new(blocks::BlockPool::new(64 << 20, true));
+        pool.set_large(large);
+        let src = blocks::Source::new(true, Some(pool.clone())).role(blocks::FOR_ARENA);
+        let a = ByteArena::with_shift(STREAM_SHIFT, src);
+        let block = a.block_len();
+        // SAFETY: the arena is this test's own, written on its thread.
+        let writing = || unsafe { Writing::for_test() };
+        for (i, n) in [1, block, block].into_iter().enumerate() {
+            let huge = large && i > 0;
+            // One of the other kind refused is nobody's: what is asked is
+            // this kind, which is refused once.
+            let (this, other) = match huge {
+                true => (blocks::BY_HUGE, blocks::BY_MAP),
+                false => (blocks::BY_MAP, blocks::BY_HUGE),
+            };
+            let before = a.tail.with(writing(), |t| (t.at, t.ready));
+            pool.refusal.arm(blocks::FOR_ARENA, this, 0, 1);
+            a.reserve_contig(writing(), n).expect_err("a block refused");
+            assert_eq!(a.tail.with(writing(), |t| (t.at, t.ready)), before);
+            pool.refusal.arm(blocks::FOR_ARENA, other, 0, u64::MAX);
+            a.reserve_contig(writing(), n).unwrap();
+            if cfg!(supdb_emulated) {
+                continue;
+            }
+            let p = a.blocks[i].load(AtomicOrdering::Relaxed);
+            let flags = blocks::vm_flags(p);
+            let advised = flags.split_whitespace().any(|f| f == "hg");
+            assert_eq!(advised, huge && thp, "block {i} of {large}: {flags}");
+            let ready = a.tail.with(writing(), |t| t.ready) - i * block;
+            let whole = i > 0 && blocks::resident_of(p, block) == block;
+            let to = if whole { block } else { STREAM_STEP };
+            assert_eq!(ready, to, "block {i} of {large}");
+        }
+        assert_eq!((pool.made(), pool.misses().0), (0, 3), "each the writer's");
+    }
 }
 
 /// What is made is past everything reserved before, whatever the lengths, so

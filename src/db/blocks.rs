@@ -703,23 +703,49 @@ impl Source {
     /// made: one the pool held is taken to have them, made there whole
     /// (`BlockPool::stock`) or given back by a table that filled it. Of the
     /// last block a table came to, which it left part full, the rest are each
-    /// a fault at the first touch.
-    pub(crate) fn alloc_told(&self, len: usize) -> std::io::Result<(*mut u8, bool)> {
+    /// a fault at the first touch. One the pool holds none for is mapped for
+    /// a huge page where the caller will fill it (`whole`) and the pool's
+    /// writers take theirs (`BlockPool::large`).
+    pub(crate) fn alloc_told(&self, len: usize, whole: bool) -> std::io::Result<(*mut u8, bool)> {
         let Some(pool) = self.pool.as_ref().filter(|_| maps(len, self.mapped)) else {
             return Ok((self.alloc(len, false)?, true));
         };
-        self.ask(BY_MAP)?;
+        let large = whole && len >= HUGE && pool.large();
+        self.ask(if large { BY_HUGE } else { BY_MAP })?;
         let (p, fresh) = match pool.take(len) {
             Some(p) => (p, false),
             None => {
                 pool.missed(len);
-                (alloc(len, false, true)?, true)
+                let p = if large {
+                    alloc_huge(len)?
+                } else {
+                    alloc(len, false, true)?
+                };
+                (p, true)
             }
         };
         if let Some(c) = &self.charge {
             c.add(len);
         }
         Ok((p, fresh))
+    }
+
+    /// Whether all of `p`, a block of `len` bytes mapped fresh, came into
+    /// memory with the first of it that was touched, which took `took`: it
+    /// does where the kernel gives it one page (`BlockPool::large`).
+    pub(crate) fn came_whole(&self, p: *mut u8, len: usize, took: std::time::Duration) -> bool {
+        if let Some(pool) = &self.pool {
+            pool.large_took(took);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            resident_of(p, len) == len
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (p, len);
+            false
+        }
     }
 
     fn alloc_uncharged(&self, len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
@@ -809,6 +835,9 @@ pub(crate) struct BlockPool {
     /// pages are each a fault at the first touch.
     misses: AtomicUsize,
     missed_bytes: AtomicUsize,
+    /// Whether the writer of a run maps its table's blocks for huge pages
+    /// (`large`).
+    large: std::sync::atomic::AtomicBool,
     /// A test's: the store's blocks refused (`Refusal`).
     pub(crate) refusal: Refusal,
 }
@@ -838,7 +867,32 @@ impl BlockPool {
             made: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
             missed_bytes: AtomicUsize::new(0),
+            large: std::sync::atomic::AtomicBool::new(huge_is_cheap()),
             refusal: Refusal::default(),
+        }
+    }
+
+    /// Whether a writer that fills a block of `HUGE` bytes maps it for a huge
+    /// page (`Source::alloc_told`), which the kernel zeroes whole at its first
+    /// touch, inside one commit: on a processor that is quick about it
+    /// (`huge_is_cheap`), until the kernel has not been (`large_took`).
+    pub(crate) fn large(&self) -> bool {
+        self.large.load(Ordering::Relaxed)
+    }
+
+    /// `large` set, for a test of either.
+    #[cfg(test)]
+    pub(crate) fn set_large(&self, on: bool) {
+        self.large.store(on, Ordering::Relaxed);
+    }
+
+    /// The first touch of a block mapped for a huge page took `took`: past
+    /// `HUGE_WAIT` the writers of this pool's store map no more of them. A
+    /// kernel with no such page free moves others out of its way to make one,
+    /// on the time of whoever asked.
+    pub(crate) fn large_took(&self, took: std::time::Duration) {
+        if took > HUGE_WAIT {
+            self.large.store(false, Ordering::Relaxed);
         }
     }
 
@@ -2040,6 +2094,50 @@ fn map(len: usize) -> Option<*mut u8> {
 /// A transparent huge page's bytes, the alignment `map_huge` maps at.
 pub(crate) const HUGE: usize = 2 << 20;
 
+/// What a writer's first touch of a huge page may take before its store's
+/// writers ask for no more (`BlockPool::large_took`): longer than the 512
+/// small pages in its place take on any processor `huge_is_cheap` was
+/// read on.
+pub(crate) const HUGE_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Whether this processor zeroes a huge page soon enough for a commit to wait
+/// for it (`BlockPool::large`), by its maker: AMD's take 75 to 112
+/// microseconds, where the small pages in its place take 560 to 840, and
+/// Intel's 198 to 225, where they take 370 to 505 (`python3
+/// scripts/pageprobe.py`). A commit that waited 200 was the slowest of its
+/// load, or the next to it.
+fn huge_is_cheap() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+    {
+        static CHEAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CHEAP.get_or_init(|| zeroes_soon(&maker()))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(miri))))]
+    false
+}
+
+/// `huge_is_cheap` of a processor by its maker's name.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", not(miri))))]
+fn zeroes_soon(maker: &[u8; 12]) -> bool {
+    maker == b"AuthenticAMD"
+}
+
+/// The name this processor's maker gave it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+fn maker() -> [u8; 12] {
+    let r = std::arch::x86_64::__cpuid(0);
+    let mut name = [0; 12];
+    for (at, word) in name
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([r.ebx, r.edx, r.ecx])
+    {
+        *at = word.to_le_bytes();
+    }
+    name
+}
+
 /// `len` bytes mapped as `map` maps them, at an address a multiple of
 /// `HUGE` and advised `MADV_HUGEPAGE`, so that the kernel can back every
 /// whole `HUGE` of it with one page, which a mapping at an address the
@@ -2809,6 +2907,60 @@ mod tests {
         assert_eq!(pool.refusal.refused(), 1);
     }
 
+    /// A writer waits for one slow huge page and no more: the next block is
+    /// mapped for small ones. A block is told to have come whole where every
+    /// page of it is in memory, and not where some are.
+    #[cfg(all(target_os = "linux", feature = "testing"))]
+    #[test]
+    fn a_huge_page_slow_to_come_is_the_last_a_writer_waits_for() {
+        let pool = std::sync::Arc::new(BlockPool::new(4 * HUGE, true));
+        let src = Source::new(true, Some(pool.clone())).role(FOR_ARENA);
+        pool.set_large(true);
+        let (p, _) = src.alloc_told(HUGE, true).unwrap();
+        // SAFETY: the block just mapped, this test's alone.
+        unsafe { populate_write(p, HUGE) };
+        let whole = src.came_whole(p, HUGE, HUGE_WAIT);
+        assert_eq!((whole, pool.large()), (!cfg!(supdb_emulated), true));
+        let slow = HUGE_WAIT + std::time::Duration::from_nanos(1);
+        let whole = src.came_whole(p, HUGE, slow);
+        assert_eq!((whole, pool.large()), (!cfg!(supdb_emulated), false));
+        pool.refusal.arm(FOR_ARENA, BY_HUGE, 0, u64::MAX);
+        let (q, _) = src.alloc_told(HUGE, true).unwrap();
+        assert_eq!(pool.refusal.refused(), 0);
+        for touched in [0, MAP_FROM] {
+            // SAFETY: as above.
+            unsafe { populate_write(q, touched) };
+            assert!(!src.came_whole(q, HUGE, slow), "{touched} bytes touched");
+        }
+        // SAFETY: from this source with this length, read no more here.
+        unsafe {
+            src.free(p, HUGE);
+            src.free(q, HUGE);
+        }
+    }
+
+    /// A processor is taken for quick about a huge page by the name of its
+    /// maker, which is read as the kernel reads it.
+    #[test]
+    fn a_processor_is_taken_for_quick_about_a_huge_page_by_its_maker() {
+        for (maker, quick) in [
+            (b"AuthenticAMD", true),
+            (b"GenuineIntel", false),
+            (b"HygonGenuine", false),
+            (&[0; 12], false),
+        ] {
+            assert_eq!(zeroes_soon(maker), quick, "{}", maker.escape_ascii());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+        {
+            let said = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+            let id = said.lines().find(|l| l.starts_with("vendor_id")).unwrap();
+            assert!(id.as_bytes().ends_with(&maker()), "{id}");
+            assert_eq!(huge_is_cheap(), id.ends_with("AuthenticAMD"));
+            assert_eq!(BlockPool::new(0, true).large(), huge_is_cheap());
+        }
+    }
+
     /// `stock` makes the blocks a pool is short of what is asked ready, and
     /// none past those, past what the pool keeps, while it is off, or once
     /// none is wanted. A block it made is handed out as one whose pages are
@@ -2831,9 +2983,9 @@ mod tests {
         assert_eq!(pool.counts().0, 2 * LEN, "made once none is wanted");
         assert_eq!(pool.made(), 5);
         let src = Source::new(true, Some(pool.clone()));
-        let (p, fresh) = src.alloc_told(LEN).unwrap();
+        let (p, fresh) = src.alloc_told(LEN, false).unwrap();
         assert!(!fresh, "a block made ahead");
-        let (q, other) = src.alloc_told(2 * LEN).unwrap();
+        let (q, other) = src.alloc_told(2 * LEN, false).unwrap();
         assert!(other, "a block of a length nobody made");
         assert_eq!((pool.counts().1, pool.misses()), (1, (1, 2 * LEN)));
         #[cfg(all(target_os = "linux", not(supdb_emulated)))]

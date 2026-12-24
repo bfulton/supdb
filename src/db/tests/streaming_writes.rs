@@ -247,7 +247,7 @@ fn a_runs_helper_makes_the_tables_next_blocks_before_it_waits() {
     assert_eq!(ready(), 2, "before the wait");
     let shared = out.helper.as_ref().expect("a helper runs").shared.clone();
     // The writer comes to the first of them.
-    let (p, fresh) = src.alloc_told(BLOCK).unwrap();
+    let (p, fresh) = src.alloc_told(BLOCK, true).unwrap();
     assert!(!fresh, "the block made for it");
     out.end_waits();
     fault.hold_wait(false);
