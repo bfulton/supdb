@@ -11843,7 +11843,8 @@ fn a_memory_limit_that_comes_down_is_followed() {
 /// partitions built ahead, every one's records dropped and the form files of
 /// as many as fit asked for. The settle after waits for those files and
 /// brings in no other. The same of a store reopened on its form files, which
-/// crosses at its first step before a read has come.
+/// crosses at its first step before a read has come. Form files are asked
+/// for into the budget's margin too.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_crossing_asks_for_what_the_budget_holds() {
@@ -11874,6 +11875,8 @@ fn the_crossing_asks_for_what_the_budget_holds() {
         assert!(cold * 10 < size, "{what}: out: {cold} of {size}");
         let budget = raw / share;
         inject.set_budget(budget);
+        // The margin is the form files' to be asked into, and no records'.
+        inject.set_margin(raw);
         wait_steps(&db, 5);
         let c = db.zpage_counts();
         assert_eq!((c.attached, c.ahead_swapped), (0, 0), "{what}: {c:?}");
@@ -11945,37 +11948,51 @@ fn the_crossing_asks_for_what_the_budget_holds() {
     );
     db.close().unwrap();
 
-    if common::one_file_switch() {
-        // No file in it has a place of its own while no store is open.
-        evict(&dir.join("store.one"));
-    } else {
-        cold();
+    // Reopened with no margin, and with one the files past the budget fit.
+    for margin in [0, forms - budget] {
+        let what = format!("reopened, a margin of {margin}");
+        if common::one_file_switch() {
+            // No file in it has a place of its own while no store is open.
+            evict(&dir.join("store.one"));
+        } else {
+            cold();
+        }
+        let again = std::sync::Arc::new(supdb::ZInject::new());
+        again.set_budget(budget);
+        again.set_margin(margin);
+        again.set_refault_rate(0.0);
+        again.set_fault_cost(FAULT_40US);
+        again.set_decode_cost(DECODE_5US);
+        again.advance(std::time::Duration::from_millis(1));
+        let mut o = Options {
+            zpages: ZPages::Auto,
+            zpages_min_bytes: 0,
+            zpages_land_pct: 50,
+            zpages_inject: Some(again),
+            zpages_hot_raw: false,
+            zpages_stride: ZStride::Off,
+            one_file: common::one_file_switch(),
+            ..Options::default()
+        };
+        set(&mut o);
+        let db = Db::open(&dir, o).unwrap();
+        wait_steps(&db, 5);
+        if margin == 0 {
+            fits(&db, &what);
+        } else {
+            let c = db.zpage_counts();
+            assert_eq!(
+                (c.cross_raw_asks, c.cross_ask_bytes),
+                (0, forms),
+                "{what}: {c:?}"
+            );
+        }
+        let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
+        let r = db.reader().unwrap();
+        check(&r, &model, &keys, &what);
+        drop(r);
+        db.close().unwrap();
     }
-    let again = std::sync::Arc::new(supdb::ZInject::new());
-    again.set_budget(budget);
-    again.set_refault_rate(0.0);
-    again.set_fault_cost(FAULT_40US);
-    again.set_decode_cost(DECODE_5US);
-    again.advance(std::time::Duration::from_millis(1));
-    let mut o = Options {
-        zpages: ZPages::Auto,
-        zpages_min_bytes: 0,
-        zpages_land_pct: 50,
-        zpages_inject: Some(again),
-        zpages_hot_raw: false,
-        zpages_stride: ZStride::Off,
-        one_file: common::one_file_switch(),
-        ..Options::default()
-    };
-    set(&mut o);
-    let db = Db::open(&dir, o).unwrap();
-    wait_steps(&db, 5);
-    fits(&db, "reopened");
-    let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
-    let r = db.reader().unwrap();
-    check(&r, &model, &keys, "reopened");
-    drop(r);
-    db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
