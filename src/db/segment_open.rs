@@ -430,22 +430,24 @@ impl Seg {
     }
 
     /// Whether segment `name`, which a slot names, reads as one: mapped, its
-    /// superblock and, unless `opts` checks none, its key section's checksum
-    /// row held, its first and last keys in the range its name gives, and
-    /// nothing written, its ordered index not asked for.
+    /// superblock and its key section's checksum row held, its first and last
+    /// keys in the range its name gives, and nothing written, its ordered
+    /// index not asked for. The row is held where the open holds it and,
+    /// `removes`, where a read would, what is about to go being the one other
+    /// copy; whether it was is the answer.
     #[cold]
     #[inline(never)]
-    pub(super) fn check(dir: &Path, name: &str, opts: &Options) -> Result<()> {
-        let row = if opts.key_check == KeyCheck::Never {
-            KeyRow::Known
-        } else {
-            KeyRow::Verify
+    pub(super) fn check(dir: &Path, name: &str, opts: &Options, removes: bool) -> Result<bool> {
+        let row = match opts.key_check {
+            KeyCheck::AtFirstRead if !removes => KeyRow::Known,
+            KeyCheck::Never => KeyRow::Known,
+            _ => KeyRow::Verify,
         };
         Seg::map(dir, name, opts.segment.checksums, row)?;
         if !Db::holds_keys_of(dir, name, Db::name_fits) {
             return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
         }
-        Ok(())
+        Ok(row == KeyRow::Verify)
     }
 
     /// Segment `name` mapped and its superblock read, `verify` and

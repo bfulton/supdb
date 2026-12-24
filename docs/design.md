@@ -531,21 +531,21 @@ leaves a state the open understands.
 
 An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
-anything. Where the slot cannot be the store, it refuses, every file
-left as found. Segments checked, it removes what the manifest does not name,
-and replays log and runs as one history past the manifest's sequence, under a
-cipher from the place the slot names. It reads the log and a run's unsynced end
-from the device, since the page cache keeps what a failed writeback lost, and
-syncs them before it returns.
+anything. A slot that cannot be the store it refuses, every file left as
+found. Segments checked, it removes what the manifest does not name, and
+replays log and runs as one history past the slot's sequence, under a cipher
+from the place the slot names. It reads its log and a run's unsynced end from
+the device, as the page cache keeps what a failed writeback lost: after a
+kill, at most the log and standing runs are written and read back. It syncs
+them before it returns.
 
-A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which what the device holds is not known. Such a
-failure is kept, never retried. Linux reports a writeback error once and
-marks the pages clean, so a second sync would answer `Ok` over bytes never
-written. A failed sync, a failed seal, and a write that cannot be put back
-are kept (`Db::lost`): no manifest is written
-after them, and every later commit, `sync`, `flush` and `settle` answers the
-first until a reopen; reads go on.
+A commit that returns `Err` has committed none of its batch, unless a sync
+failed: then what the device holds is unknown. Linux reports
+a writeback error once and marks the pages clean, so a second sync would
+answer `Ok` over bytes never written. A failed sync or seal, and a write that
+cannot be put back, are kept (`Db::lost`), never retried: no manifest follows,
+and every later commit, `sync`, `flush` and `settle` answers the first until
+a reopen; reads continue.
 
 The tests hold the store to this by cutting its history. A file layer under
 the whole test binary (`tests/cutfs`) keeps only what a sync covered, drops
