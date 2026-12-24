@@ -2210,6 +2210,119 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Forms given up are dropped by the end of the writer's operation that gave
+/// them up, wherever it ends: a fill that fails past the look, a settle for
+/// a handle that does, and a freeze's walk of the bounds. Left to the next
+/// scan of the writer's, its settle stopped at the first look and the scan
+/// walked forms short of the writes after it.
+#[cfg(feature = "testing")]
+#[test]
+fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
+    const N: u32 = 20_000;
+    // Alike past what a head holds, so that a walk of the bounds reads the
+    // keys themselves.
+    let key = |i: u32| format!("{:08} alike for the head {:04}", i / 1000, i % 1000).into_bytes();
+    for end in ["fill", "handle", "freeze"] {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-given-{end}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: Encryption::Cipher(vault::tests::cipher(15).cache_bytes(64 << 20)),
+                upkeep: Upkeep::Inline,
+                freeze_settles: true,
+                forms_settle_every: end != "handle",
+                partition_bytes: (end == "freeze").then_some(32 << 10),
+                l0_trigger: 100,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        for i in 0..N {
+            db.put(&key(i), b"old");
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let write = |db: &mut Db, at: u32| {
+            for i in (at..N).step_by(50) {
+                db.put(&key(i), b"new");
+            }
+        };
+        if end == "freeze" {
+            // A piece over every partition.
+            write(&mut db, 0);
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        // The handle whose scans are what the writer keeps forms for.
+        let beside = db.reader().unwrap();
+        let scan = |r: &Reader, new: u32| {
+            let mut i = 0;
+            r.scan(b"", usize::MAX, |k, v| {
+                let want: &[u8] = if i % 50 < new { b"new" } else { b"old" };
+                assert!(k == key(i) && v == want, "{end}: {k:?} {v:?}");
+                i += 1;
+            })
+            .unwrap();
+            assert_eq!(i, N);
+        };
+        if end != "freeze" {
+            scan(&db, 0);
+            scan(&beside, 0);
+            write(&mut db, 0);
+            db.commit().unwrap();
+        }
+        scan(&beside, 1);
+        scan(&db, 1);
+        let gave = db.shared.abandons.load(AtomicOrdering::Relaxed);
+        match end {
+            "fill" => {
+                write(&mut db, 1);
+                reader_forms::SETTLE_FAILS.set(true);
+                db.commit().unwrap();
+            }
+            "handle" => {
+                write(&mut db, 1);
+                db.commit().unwrap();
+                // Few, and no scan before them: the commit files nothing.
+                for i in (1..N).step_by(500) {
+                    db.put(&key(i), b"new");
+                }
+                db.commit().unwrap();
+                reader_forms::SETTLE_FAILS.set(true);
+                drop(db.reader().unwrap());
+            }
+            _ => {
+                write(&mut db, 1);
+                db.commit().unwrap();
+                // The pieces' bounds the freeze's to walk.
+                {
+                    let _op = db.op();
+                    let pieces = db.r.segs().iter().filter(|s| s.level == 0);
+                    assert!(pieces.map(|p| p.bounds.forget()).count() > 0, "premise");
+                }
+                db.shared.pager.clone().unwrap().press();
+                db.seal().unwrap();
+            }
+        }
+        assert!(
+            !reader_forms::SETTLE_FAILS.take(),
+            "{end}: premise: no settle"
+        );
+        assert_eq!(
+            db.shared.abandons.load(AtomicOrdering::Relaxed),
+            gave + 1,
+            "{end}"
+        );
+        scan(&db, 2);
+        scan(&beside, 2);
+        drop((beside, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A commit that waits for room, which a seal's landing or a merge's makes,
 /// puts what it waits for ahead of the readers of the cache for the length
 /// of its wait and no longer.

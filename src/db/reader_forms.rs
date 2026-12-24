@@ -3,6 +3,13 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: this thread's next settle of a write or more given up at
+    /// its first look and failed past it.
+    pub(super) static SETTLE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Reader {
     /// The memtables of `st` noted as the ones this handle's upkeep is
     /// now current over; see `FormsState::over`.
@@ -1832,10 +1839,8 @@ impl Reader {
             return;
         }
         let moved = self.sync_log();
-        if moved && self.settle_pending().is_err() {
-            return;
-        }
-        if self.abandon_forms() {
+        let failed = moved && self.settle_pending().is_err();
+        if self.abandon_forms() || failed {
             return;
         }
         // A snapshot the arena cannot be given a block for is none
@@ -2477,6 +2482,8 @@ impl Reader {
         }
         if let Err(e) = self.fill_forms() {
             self.form_not_made(&e);
+            // It may have been given up before it failed.
+            self.abandon_forms();
         }
     }
 
@@ -4019,6 +4026,11 @@ impl Reader {
     ) -> Result<()> {
         if pending.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if SETTLE_FAILS.take() {
+            self.fs().abandoned.set(self.shared.scans_all());
+            return Err(err("injected: a settle given up failed"));
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         // Resolved first, applied in the partition's order. A write's
