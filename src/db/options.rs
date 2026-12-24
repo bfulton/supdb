@@ -307,10 +307,14 @@ pub struct Options {
     /// writing a store grows faster than the store. It sizes what the store
     /// keeps and is no ceiling on what the process takes.
     ///
-    /// Under a cipher the segments a seal writes stand in memory until their
-    /// envelopes are written, over the cache's bound where it is smaller
-    /// than they are: after a flush answered before that (`Db::flush`) for a
-    /// moment longer than the call.
+    /// Under a cipher the segments a seal or a merge writes stand in memory
+    /// until their envelopes are written, over the cache's bound where it is
+    /// smaller than they are: after a flush answered before that
+    /// (`Db::flush`) for a moment longer than the call. A merge writes files
+    /// of up to `partition_bytes`, whatever is stated here, and the cache is
+    /// given all of a budget of 64 MiB or less, beside the tables and those
+    /// files. A caller who has to hold near a small budget states
+    /// `partition_bytes` and `StoreCipher::cache_bytes` as shares of it.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default. Fewer are merged where the deletes
