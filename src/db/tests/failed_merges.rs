@@ -616,7 +616,21 @@ impl Flipped {
 /// of any size, and the upkeep on the writer, and otherwise no builder and
 /// the upkeep on its thread, whose fill makes a form of four keys dense.
 fn blocks_of_a_partition(d: &Path, model: &mut Model, ahead: bool) -> (Db, u32) {
-    let o = Options {
+    let mut db = Db::create(d, blocks_opts(ahead)).unwrap();
+    write(&mut db, model, 0..2000, 0);
+    db.flush().unwrap();
+    let lo = 2 * CACHE_BLOCK as u32;
+    let _op = db.op();
+    let keys = db.segs()[0].blob.keys();
+    assert!(keys > 3 * CACHE_BLOCK, "premise: {keys} keys");
+    assert_eq!(db.segs()[0].raw().key_at(lo as usize), Some(&key(lo)[..]));
+    drop(_op);
+    (db, lo)
+}
+
+/// The settings `blocks_of_a_partition` makes its store under.
+fn blocks_opts(ahead: bool) -> Options {
+    Options {
         l0_trigger: 100,
         upkeep: if ahead {
             Upkeep::Inline
@@ -632,17 +646,7 @@ fn blocks_of_a_partition(d: &Path, model: &mut Model, ahead: bool) -> (Db, u32) 
             ..SegmentOptions::default()
         },
         ..opts()
-    };
-    let mut db = Db::create(d, o).unwrap();
-    write(&mut db, model, 0..2000, 0);
-    db.flush().unwrap();
-    let lo = 2 * CACHE_BLOCK as u32;
-    let _op = db.op();
-    let keys = db.segs()[0].blob.keys();
-    assert!(keys > 3 * CACHE_BLOCK, "premise: {keys} keys");
-    assert_eq!(db.segs()[0].raw().key_at(lo as usize), Some(&key(lo)[..]));
-    drop(_op);
-    (db, lo)
+    }
 }
 
 /// The rows `r` gives of the `n` keys from `from`, against the model's.
@@ -865,6 +869,82 @@ fn a_block_whose_end_does_not_read_is_no_form_of_the_builder_aheads() {
         let made = db.shared.forms_events[3].load(AtomicOrdering::Relaxed);
         assert_eq!(made, u64::from(!damaged), "installed");
         drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A block the builder ahead cannot build, a value it copies damaged, and a
+/// partition whose bounds it cannot read, over a piece and over unsealed
+/// keys: counted, and what comes after is built.
+#[test]
+fn what_the_builder_ahead_cannot_build_ends_no_other() {
+    use std::os::unix::fs::FileExt;
+    #[derive(Debug, PartialEq)]
+    enum Bad {
+        Value,
+        PieceBounds,
+        UnsealedBounds,
+    }
+    for bad in [Bad::Value, Bad::PieceBounds, Bad::UnsealedBounds] {
+        let d = scratch("ends-no-other");
+        let mut model = Model::new();
+        let (lo, far) = (2 * CACHE_BLOCK as u32, 1_990);
+        let o = Options {
+            bounds_by_heads: false,
+            ..blocks_opts(true)
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        if bad != Bad::Value {
+            // A key of another length: a head is no whole key, and a
+            // boundary's record is read.
+            db.put(b"key-000000-longer", b"v");
+        }
+        write(&mut db, &mut model, 0..2000, 0);
+        db.flush().unwrap();
+        let next = lo + CACHE_BLOCK as u32 + 5;
+        for k in (lo..lo + 40).chain([next, far]) {
+            db.put(&key(k), b"later");
+        }
+        db.commit().unwrap();
+        if bad == Bad::PieceBounds {
+            landed(&mut db);
+        }
+        let part = {
+            let _op = db.op();
+            let part = |k: u32| db.segs().iter().position(|s| s.may_hold(&key(k)));
+            assert_eq!((part(lo), part(next)), (Some(0), Some(0)), "premise");
+            assert_ne!(part(far), Some(0), "premise: two partitions");
+            let piece = db.segs().iter().any(|s| s.level == 0);
+            assert_eq!(piece, bad == Bad::PieceBounds, "premise: a piece");
+            assert_eq!(db.mem().is_empty(), piece, "premise: unsealed keys");
+            db.segs()[0].name.clone()
+        };
+        let path = d.join(&part);
+        if bad == Bad::Value {
+            Flipped::of(&d, &part, &value(lo + CACHE_BLOCK as u32 - 1, 0));
+        } else {
+            // The length of the key a block begins at, three bytes before
+            // it.
+            let (bytes, k) = (std::fs::read(&path).unwrap(), key(lo - 1));
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            for at in (0..bytes.len() - k.len()).filter(|&at| bytes[at..].starts_with(&k)) {
+                f.write_all_at(&[0xff], at as u64 - 3).unwrap();
+            }
+            let _op = db.op();
+            assert_eq!(db.segs()[0].raw().key_at(lo as usize), None, "premise");
+        }
+        {
+            let _op = db.op();
+            db.start_ahead();
+            db.join_ahead();
+        }
+        let count = (
+            db.shared.forms_events[9].load(AtomicOrdering::Relaxed),
+            db.shared.forms_not_made.load(AtomicOrdering::Relaxed),
+        );
+        let built = 1 + u64::from(bad == Bad::Value);
+        assert_eq!(count, (built, 1), "{bad:?}: built, not made");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
