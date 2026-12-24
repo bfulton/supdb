@@ -119,13 +119,14 @@
 #      another: exit 2 over the durable load, in which it starts.
 #   E. the scan's probe run as the count runs it (`cost.sh --counted`), under
 #      two environments and from two directories with two TMPDIRs: one listing,
-#      to the instruction, but for the allocator's own functions, which follow
-#      what the load's threads gave back and when. And what holds it there,
-#      each part taken out: with the caller's environment let in and the
-#      probe's key anywhere on the stack, some length of its variables moves
-#      libc's compare, and with the caller's TMPDIR alone let in some length
-#      of that does; at that length the count's own environment holds that
-#      probe, and a key at a page's start holds with the caller's.
+#      to the instruction. So does a copy of it that reads one entry more where
+#      the stack begins at an odd multiple of sixteen; and that copy's count
+#      moves with sixteen bytes more of the caller's variables where the
+#      caller's environment is let in, and with sixteen more of its TMPDIR
+#      where that alone is. And the probe over a heap that does not begin each
+#      block at a page's start says so and does not run: there libc's compare
+#      and its copy count by where a block lies, which follows what the store's
+#      own threads allocated, and when.
 #   D. the job's merge probe, which opens a store a round, over a scratch copy
 #      whose count of a file's cached pages (`vault::File::cached_pages`) maps
 #      it to be read, against HEAD: exit 1, `cost: RED`, and the copy an open
@@ -497,9 +498,9 @@ printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 5" "+a51: $of 2" "+a50: $
 [ "$(diffs a50 toggle "$OWN")" = 0 ] || fail "A: a line of another probe or function was taken for a second one"
 # The heap a landing probe brings is held as a library is, and another
 # function of the probe's as the engine is.
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 land_probe::heap::free bench/examples/land_probe.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/base"
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,040,000 land_probe::heap::free bench/examples/land_probe.rs; row 1,040,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a53"
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,300,000 land_probe::heap::free bench/examples/land_probe.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a54"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 land_probe::heap::free bench/examples/heap/mod.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/base"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,040,000 land_probe::heap::free bench/examples/heap/mod.rs; row 1,040,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a53"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,300,000 land_probe::heap::free bench/examples/heap/mod.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a54"
 printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
 [ "$(diffs a53 toggle "$OWN")" = 1 ] && [ "$(grep 'GAINED: ' "$R/fx/a53.out" | cut -d' ' -f3-5)" = 'HOT GAINED: land_probe::rounds' ] ||
     fail "A: the probe's heap was not held as a library: $(cat "$R/fx/a53.out")"
@@ -1080,53 +1081,55 @@ counts() { # script probe directory pad -> the listing, by function, at $e/said
         'supdb_bench::engines::supdb_range' "/tmp/supdb-cost/red-$2" supdb-nocachezstride 100000 1) ||
         { python3 "$ROOT/scripts/said.py" "$e/run.vg"; fail "E: the probe did not run"; }
     callgrind_annotate --auto=no --inclusive=no --threshold=100 "$e/run.out" |
-        grep -E '^ *[0-9,]+ \(' | grep -v -e 'PROGRAM TOTALS' -e '/malloc/malloc\.c:' -e '/malloc/arena\.c:' >"$e/said"
+        grep -E '^ *[0-9,]+ \(' >"$e/said"
     grep -q 'supdb' "$e/said" || fail "E: the listing names nothing of the engine's"
 }
-compare() { grep '__memcmp' "$e/said" || true; }
 copy "$R/h"
 if [ -d "$ROOT/bench/vendor/faster/src" ]; then
     rm -rf "$R/h/bench/vendor/faster"
     cp -R "$ROOT/bench/vendor/faster" "$R/h/bench/vendor/faster"
 fi
 probed page
-edit "$R/h/bench/examples/lag0_probe.rs" '#[repr(align(4096))]' '#[repr(align(16))]'
-probed anywhere
+# An entry more where the stack begins at an odd multiple of sixteen bytes: the
+# kernel lays the variables' strings above it, so sixteen bytes of them move it
+# from the one to the other, whatever the build.
+edit "$R/h/bench/examples/lag0_probe.rs" 'e.range(kb, len)' 'e.range(kb, len + {
+                    unsafe extern "C" {
+                        static environ: *const u8;
+                    }
+                    (unsafe { environ } as usize >> 4) & 1
+                })'
+probed deep
+edit "$R/h/bench/examples/lag0_probe.rs" 'HEAP_LEAST: usize = 4096' 'HEAP_LEAST: usize = 1'
+probed loose
 cp "$ROOT/scripts/cost.sh" "$e/env.sh"
 edit "$e/env.sh" 'env -i PATH=/usr/bin:/bin TMPDIR=' 'env TMPDIR='
 cp "$ROOT/scripts/cost.sh" "$e/tmpdir.sh"
 edit "$e/tmpdir.sh" 'PATH=/usr/bin:/bin TMPDIR="$RUN/tmp"' 'PATH=/usr/bin:/bin TMPDIR="$TMPDIR"'
+if (counts "$ROOT/scripts/cost.sh" loose a 1) >"$e/loose" 2>&1; then
+    fail "E: the probe ran over a heap whose blocks lie anywhere in a page"
+fi
+grep -q "a block's place in its page" "$e/loose" || { cat "$e/loose"; fail "E: the probe over a loose heap did not say what was wrong"; }
+for script in tmpdir env; do
+    counts "$e/$script.sh" deep a 1
+    cp "$e/said" "$e/held"
+    counts "$e/$script.sh" deep a 17
+    ! cmp -s "$e/held" "$e/said" || fail "E: sixteen bytes more of what $script.sh lets in did not move the count"
+done
 long=a-directory-of-a-longer-name-than-the-other-by-some-way
-# The length that moves the compare: the stack's place in steps of half a
-# cache line, up to the longest path the kernel takes, so that some step of
-# them meets the heap's.
-moves() { # script -> the length, at $pad
-    counts "$1" anywhere a 1
-    first=$(compare)
-    [ -n "$first" ] || fail "E: the scan's probe ran no compare of libc's"
-    pad=33
-    while counts "$1" anywhere a "$pad"; [ "$(compare)" = "$first" ]; do
-        pad=$((pad + 32))
-        [ "$pad" -le 3800 ] || fail "E: no length of what $(basename "$1") lets in moved the compare"
-    done
-    echo "cost-red: E: $(basename "$1"): the compare moved at $pad bytes"
-}
-moves "$e/tmpdir.sh"
-moves "$e/env.sh"
-for probe in anywhere page; do
+for probe in deep page; do
     counts "$ROOT/scripts/cost.sh" "$probe" a 1
     cp "$e/said" "$e/held"
-    counts "$ROOT/scripts/cost.sh" "$probe" "$long" "$pad"
-    if ! diff "$e/held" "$e/said" >"$e/parted"; then
-        head -10 "$e/parted"
-        fail "E: $probe: another environment and directory moved the count"
-    fi
+    for at in "a 17" "$long 1000"; do
+        # shellcheck disable=SC2086
+        counts "$ROOT/scripts/cost.sh" "$probe" $at
+        if ! diff "$e/held" "$e/said" >"$e/parted"; then
+            head -10 "$e/parted"
+            fail "E: $probe: another environment and directory moved the count"
+        fi
+    done
 done
-counts "$e/env.sh" page a 1
-first=$(compare)
-counts "$e/env.sh" page a "$pad"
-[ "$(compare)" = "$first" ] || fail "E: a key at a page's start left the compare to the stack's place"
-rm -rf "$R/h" "$e" /tmp/supdb-cost/red-page /tmp/supdb-cost/red-anywhere
+rm -rf "$R/h" "$e" /tmp/supdb-cost/red-page /tmp/supdb-cost/red-deep /tmp/supdb-cost/red-loose
 echo "cost-red: E ok"
 }
 
