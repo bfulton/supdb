@@ -1374,7 +1374,6 @@ impl Db {
                 && slots.first().is_none_or(|o| o.seq <= manifest.seq),
             "the slot taken is the newest that checks and is not passed over"
         );
-        #[cfg(feature = "testing")]
         let slot_fell_back = passed_over.is_some()
             || (slots.is_empty()
                 && slot_files[1 - manifest.slot]
