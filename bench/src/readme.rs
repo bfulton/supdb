@@ -2371,11 +2371,7 @@ fn opened_then(rows: &[Row], then: &[&Row]) -> Result<Option<String>, String> {
     }
     let alike =
         "RocksDB was opened alike for both kinds of row, and not as in the rows above: with ";
-    let silent = |r: &&&Row| {
-        audited(r, cells::rocksdb_in(r)[0].0, "write_buffer_bytes")
-            .next()
-            .is_none()
-    };
+    let silent = |r: &&&Row| audited_of_rocksdb(r, "write_buffer_bytes").next().is_none();
     let Some(r) = then.iter().find(silent) else {
         let of: Vec<Row> = then.iter().map(|r| (*r).clone()).collect();
         let theirs = write_buffers(&of)?;
@@ -2414,6 +2410,13 @@ fn audited<'a>(r: &'a Row, arm: &'a str, quantity: &'a str) -> impl Iterator<Ite
         .flat_map(|m| m.samples.iter().copied())
 }
 
+/// What the settings of the arms that stand for RocksDB were, by the audit the
+/// row records: a row of one guarantee alone records one arm's.
+fn audited_of_rocksdb<'a>(r: &'a Row, quantity: &'a str) -> impl Iterator<Item = f64> + 'a {
+    let arms = cells::rocksdb_in(r).map(|(stands, _)| stands);
+    arms.into_iter().flat_map(move |a| audited(r, a, quantity))
+}
+
 /// The size of the tuned RocksDB's block cache in memory, in words. An error
 /// where the rows have two, which one sentence cannot say.
 fn cache_in_memory(rows: &[Row]) -> Result<String, String> {
@@ -2421,8 +2424,7 @@ fn cache_in_memory(rows: &[Row]) -> Result<String, String> {
         .iter()
         .filter(|r| r.machine.mem_limit_bytes.is_none() && holds_tuned(r))
         .flat_map(|r| {
-            let mut of: Vec<f64> =
-                audited(r, cells::rocksdb_in(r)[0].0, "block_cache_bytes").collect();
+            let mut of: Vec<f64> = audited_of_rocksdb(r, "block_cache_bytes").collect();
             if of.is_empty() {
                 of.push(f64::from(256 << 20));
             }
@@ -5640,6 +5642,44 @@ mod tests {
         assert_eq!(says(&[of(Some("the kernel's pages"))]), Ok(true));
         assert_eq!(says(&[of(Some("pages of 2 MiB"))]), Ok(false));
         assert!(says(&[of(None), of(Some("pages of 2 MiB"))]).is_err());
+    }
+
+    /// A run cut by what a commit survives has a row of the buffered arms
+    /// alone, which records its RocksDB's settings by the arm it holds.
+    #[test]
+    fn a_row_of_the_buffered_arms_says_how_its_rocksdb_was_opened() {
+        let audit = crate::run::AUDIT_WORKLOAD;
+        let third = f64::from(1 << 30);
+        let of = |arms: &[(&str, Guarantee)]| {
+            let all: Vec<_> = arms
+                .iter()
+                .flat_map(|&(a, g)| {
+                    [
+                        (a, g, "read", "reads_per_s", 10_000, 1.0),
+                        (a, g, audit, "block_cache_bytes", 10_000, third),
+                        (a, g, audit, "write_buffer_bytes", 10_000, 67_108_864.0),
+                    ]
+                })
+                .collect();
+            let mut r = row(&all);
+            r.machine.mem_total_kb = 3 << 20;
+            r.utc = "20261225T000000Z".into();
+            r.sha = "of another commit".into();
+            r
+        };
+        let durable = ("rocksdb-tuned-memtable", Durable);
+        let buffered = ("rocksdb-tuned-nosync-memtable", Guarantee::Buffered);
+        let cut = [of(&[durable, buffered]), of(&[durable]), of(&[buffered])];
+        assert_eq!(
+            cache_in_memory(&cut).as_deref(),
+            Ok("a third of the machine's memory")
+        );
+        assert_eq!(opened_then(&cut, &[&cut[2]]), Ok(None));
+        // One that records nothing is still told of.
+        let mut silent = cut[2].clone();
+        silent.measurements.retain(|m| m.workload != audit);
+        assert!(cache_in_memory(&[cut[0].clone(), silent.clone()]).is_err());
+        assert!(opened_then(&cut, &[&silent]).is_err());
     }
 
     /// Rows of a day when another RocksDB stood, with none of it, are refused
