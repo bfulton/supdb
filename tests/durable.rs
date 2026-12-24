@@ -4724,6 +4724,17 @@ fn life_two(d: &Path, opts: Options) -> Db {
     db
 }
 
+/// The syncs of the live log `live` an open makes before it cuts it, the file
+/// `len` bytes as the open found it: none where the open can tell what the
+/// kernel holds of it, and anywhere else (`common::PAGES_COUNTED`) the one
+/// behind its writing the file again.
+fn written_again(live: &Path, len: u64) -> Vec<(PathBuf, Option<u64>)> {
+    match common::PAGES_COUNTED {
+        true => vec![],
+        false => vec![(live.to_path_buf(), Some(len))],
+    }
+}
+
 fn a_sync_after_a_reopen(tag: &str, life1: Options, opts: Options, head: u64) {
     let d = scratch(&format!("dur-reopen-sync-{tag}"));
     let crash = scratch(&format!("dur-reopen-sync-{tag}-cut"));
@@ -5266,14 +5277,17 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
                     std::fs::write(&last, vec![0u8; len]).unwrap();
                 }
             }
+            let last = d.join(wal_names(&d).last().unwrap());
+            let found = std::fs::metadata(last).unwrap().len();
             let mut db = Db::open(&d, opts.clone()).unwrap();
             db.trace_wal_syncs(true);
             let at_open = db.wal_syncs_traced();
             let (live, _, written) = db.wal_durable();
             if how == 2 {
+                let mut want = written_again(&live, found);
+                want.push((live.clone(), Some(written)));
                 assert_eq!(
-                    at_open,
-                    vec![(live.clone(), Some(written))],
+                    at_open, want,
                     "{tag}: the open's cut synced the live file to its frames"
                 );
             } else if how == 4 {
@@ -6090,14 +6104,13 @@ fn a_sync_after_a_reopen_that_cut_a_torn_tail(tag: &str, opts: Options) {
             .unwrap();
         std::io::Write::write_all(&mut f, &[9, 0, 0, 0, 1, 2, 3]).unwrap();
     }
+    let torn = std::fs::metadata(d.join("wal-00000000")).unwrap().len();
     let mut db = life_two(&d, opts.clone());
     let at_open = db.wal_syncs_traced();
     let (live, _, written) = db.wal_durable();
-    assert_eq!(
-        at_open,
-        vec![(live, Some(written))],
-        "{tag}: the open's cut synced the live file"
-    );
+    let mut want = written_again(&live, torn);
+    want.push((live, Some(written)));
+    assert_eq!(at_open, want, "{tag}: the open's cut synced the live file");
     db.sync().unwrap();
     assert_eq!(
         db.wal_syncs_traced(),
@@ -6105,7 +6118,9 @@ fn a_sync_after_a_reopen_that_cut_a_torn_tail(tag: &str, opts: Options) {
         "{tag}: nothing more owed after the open's sync"
     );
     copy_live(&db, &d, &crash);
-    power_cut_logs(&crash, &[&one, &db.wal_syncs_traced()], WAL_HEAD, &[]);
+    // The syncs from the cut on: one before it covered what the cut took.
+    let since = db.wal_syncs_traced()[at_open.len() - 1..].to_vec();
+    power_cut_logs(&crash, &[&one, &since], WAL_HEAD, &[]);
     drop(db);
     let db = Db::open(&crash, opts).unwrap();
     every_key_of(

@@ -202,6 +202,13 @@ pub fn machine_options() -> supdb::Options {
     }
 }
 
+/// Whether an open can tell the pages of a file the kernel would not give
+/// back, which it can on Linux alone. Anywhere else it takes every file as
+/// held: it writes each again and syncs it before it trusts one, and walks
+/// its log ahead of the replay, as it does wherever it is to write.
+#[allow(dead_code)]
+pub const PAGES_COUNTED: bool = cfg!(target_os = "linux");
+
 /// Whether the tests' stores are kept in one file (`Options::one_file`):
 /// `SUPDB_TEST_ONEFILE=1`, read once. The option is off in the engine, so
 /// a run of the tests under the switch is the one run that takes every

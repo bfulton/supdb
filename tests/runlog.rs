@@ -4054,7 +4054,7 @@ fn an_open_walks_its_log_ahead_only_where_a_run_or_a_range_stands() {
     let db = Db::open(&d, opts.clone()).unwrap();
     assert_eq!(
         db.seal_waits().log_dry_walks,
-        0,
+        u64::from(!common::PAGES_COUNTED),
         "a log beside an empty temp name alone, walked ahead of its replay"
     );
     for b in 0..3 {

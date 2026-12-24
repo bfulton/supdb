@@ -850,17 +850,32 @@ fn a_run_finished_again_by_an_open_leaves_a_checkpoints_segment_as_it_was() {
     let mut b = std::fs::read(d.join(&slot)).unwrap();
     b[25] ^= 0x5a;
     std::fs::write(d.join(&slot), &b).unwrap();
-    let written = std::fs::metadata(c.join(&seg_names(&c)[0])).unwrap();
-    let written = (written.mtime(), written.mtime_nsec());
+    let time = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        (m.mtime(), m.mtime_nsec())
+    };
+    // Whether a link alone moves a file's time here, on a file of the test's
+    // own: where it does, the time says nothing of a write, and the bytes
+    // below are what is held.
+    let own = root_of(&d).join("linked");
+    std::fs::write(&own, b"a file").unwrap();
+    let was = std::fs::File::options().write(true).open(&own).unwrap();
+    was.set_modified(std::time::UNIX_EPOCH).unwrap();
+    std::fs::hard_link(&own, own.with_extension("too")).unwrap();
+    let told = time(&own) == (0, 0);
+    assert!(
+        told || !cfg!(target_os = "linux"),
+        "premise: a link is no write"
+    );
+    let written = time(&c.join(&seg_names(&c)[0]));
 
     let db = Db::open(&d, opts.clone()).unwrap();
     assert_eq!(dump(&db), want);
     drop(db);
-    let now = std::fs::metadata(c.join(&seg_names(&c)[0])).unwrap();
-    assert_eq!(
-        (now.mtime(), now.mtime_nsec()),
-        written,
-        "the checkpoint's segment was written"
+    let now = time(&c.join(&seg_names(&c)[0]));
+    assert!(
+        now == written || !told,
+        "the checkpoint's segment was written: {written:?}, {now:?}"
     );
     assert!(files() == before, "the checkpoint's files changed");
     assert_eq!(dump(&Db::open(&c, opts).unwrap()), want);

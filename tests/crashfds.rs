@@ -141,14 +141,19 @@ fn a_crashed_store_holds_no_descriptor_and_no_ended_threads_stack() {
     let d = common::scratch_name("crashfds-stacks");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(&d, base()).unwrap();
-    let before = guards();
-    for i in 0..KILLS {
+    // The C library keeps some for the threads to come, and comes to a number
+    // of them over the first crashes: a stack a crash left behind is one more
+    // for each crash after those too.
+    let mut before = 0;
+    for i in 0..2 * KILLS {
+        if i == KILLS {
+            before = guards();
+        }
         db.append(format!("k{i:05}").as_bytes(), b"a value");
         db.commit().unwrap();
         db.crash();
         db = Db::open(&d, base()).unwrap();
     }
-    // The C library keeps some for the threads to come.
     let more = guards().saturating_sub(before);
     assert!(more < KILLS / 2, "{more} stacks more past {KILLS} crashes");
     drop(db);
