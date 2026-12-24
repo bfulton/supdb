@@ -92,7 +92,15 @@
 #                     word unwritten while the advice reads no envelope.
 #                     The advice's side keeps its own fence: the pair
 #                     fenced on one side only, which the memory model does
-#                     not order.
+#                     not order;
+#   held again        the hold's store a release (`Readers::page_pin_at`): the
+#                     evictor reads the slot still holding nothing, and frees
+#                     a unit the read found lent from;
+#   held not heard    the evictor's look passing over what a slot says it
+#                     holds (`Readers::oldest_lent`);
+#   given up          a slot's word that it holds nothing a relaxed store
+#                     (`Readers::page_set_at`): the free is not ordered after
+#                     the read before it.
 # Two mutants of the wake's pair survive and are not red inputs: the
 # push's count weakened to relaxed (`RetireList::push`) and the
 # retirement's read of the flag weakened (`asleep_seen`). The sweep that
@@ -180,6 +188,7 @@ db::loom_models::a_read_beside_a_runs_cut_is_not_short
 db::loom_models::a_lent_upkeep_is_one_sides_at_a_time
 db::loom_models::a_lent_upkeep_is_brought_to_the_last_commit_past_a_sleep
 db::loom_models::a_lent_upkeep_taken_back_past_a_sleep_wakes_at_the_next_lend
+db::loom_models::a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
@@ -279,6 +288,30 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
   echo "loom: the red input $name fails $model ($(($(date +%s) - began)) s, $(
     sed -n 's/^test result: .* finished in \(.*\)$/\1/p' "$rlog") of it the model, preemptions ${bound:-its own})"
 }
+
+red held-again src/db/memtable.rs \
+  db::loom_models::a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction \
+  "Causality violation" <<'EOF'
+            s.page.store(e, AtomicOrdering::SeqCst);
+=>
+            s.page.store(e, AtomicOrdering::Release);
+EOF
+
+red held-unheard src/db/memtable.rs \
+  db::loom_models::a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction \
+  "Causality violation" <<'EOF'
+                    p => Some(p.max(e)),
+=>
+                    p => Some(p.max(e)).filter(|_| false),
+EOF
+
+red given-up src/db/memtable.rs \
+  db::loom_models::a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction \
+  "Causality violation" <<'EOF'
+        s.page.store(to, AtomicOrdering::SeqCst);
+=>
+        s.page.store(to, AtomicOrdering::Relaxed);
+EOF
 
 red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
   "Causality violation: Concurrent read and write accesses" <<'EOF'
