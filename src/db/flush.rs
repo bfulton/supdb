@@ -1531,7 +1531,8 @@ impl Db {
             // seal, the handed table's, which replaces the table whatever
             // the pieces stand at, so what it keeps is the states retired
             // while that one seal is written.
-            self.r.unlent(|| std::thread::park_timeout(floor));
+            self.r
+                .unlent(|| parked("waits for room for a table", floor));
         }
         drop(waiting);
         self.mem_handed = None;

@@ -75,6 +75,30 @@ impl Reader {
         self.enter_by(1, true)
     }
 
+    /// This handle's slot pinned at the epoch as it stands.
+    #[inline(always)]
+    fn pin_own(&self) {
+        self.lent_by_pin(true);
+        self.shared.readers.pin_at(self.own());
+    }
+
+    /// `pin_own`'s pin given up.
+    #[inline(always)]
+    fn unpin_own(&self) {
+        self.lent_by_pin(false);
+        self.shared.readers.unpin_at(self.own());
+    }
+
+    /// A pin of the store's own, in a store under a cipher, counted for the
+    /// checked build's question of its waits (`pager::holds_nothing`).
+    #[inline(always)]
+    fn lent_by_pin(&self, _taken: bool) {
+        #[cfg(debug_assertions)]
+        if self.pin_slot.is_some() && self.shared.pager.is_some() {
+            pager::debug_lent(_taken);
+        }
+    }
+
     /// `entered` for one of the writer's own operations (`Db::op`):
     /// deeper by `WRITER_OP`, which is how the handle knows it is in one,
     /// at the cost of the constant it adds and nothing counted beside it.
@@ -112,7 +136,7 @@ impl Reader {
         if self.pin_slot.is_some() {
             // The writer's own: pinned and held, and read as its latest,
             // with no watermark and no log bound.
-            self.shared.readers.pin_at(self.own());
+            self.pin_own();
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
         }
@@ -125,7 +149,7 @@ impl Reader {
                 // and its end, out of line (`paged_begin`, `end_slow`).
                 Isolation::Snapshot => {}
                 Isolation::Latest => {
-                    self.shared.readers.pin_at(self.own());
+                    self.pin_own();
                     let p = self.shared.state.load(AtomicOrdering::Acquire);
                     self.held.store(p, AtomicOrdering::Relaxed);
                     // SAFETY: pinned above, so not freed under this handle.
@@ -219,7 +243,7 @@ impl Reader {
         if self.pin_slot.is_some() {
             self.held
                 .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-            self.shared.readers.unpin_at(self.own());
+            self.unpin_own();
             // The states this operation replaced waited for its own pin;
             // swept now rather than at the next publish, which a writer
             // gone quiet may never make, and which left the frozen
@@ -269,7 +293,7 @@ impl Reader {
             if self.isolation.get() != Isolation::Snapshot {
                 self.held
                     .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-                self.shared.readers.unpin_at(self.own());
+                self.unpin_own();
             } else if self.snap_owed.get() {
                 // A snapshot taken inside this operation: from here its
                 // pin is the snapshot's alone.
@@ -1156,7 +1180,7 @@ impl Reader {
     #[cold]
     #[inline(never)]
     fn enter_dirty(&self) -> Entered<'_> {
-        self.shared.readers.pin_at(self.own());
+        self.pin_own();
         let (p, (log, len, wm)) = self.dirty_at();
         self.held.store(p, AtomicOrdering::Relaxed);
         self.log_bound.set(log);
@@ -1393,7 +1417,7 @@ impl Reader {
         if self.depth.get() > 0 {
             return self.move_to(Isolation::Snapshot);
         }
-        self.shared.readers.pin_at(self.own());
+        self.pin_own();
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
         // SAFETY: pinned above, so not freed under this handle.
@@ -1436,11 +1460,11 @@ impl Reader {
         if self.isolation.get() == Isolation::Snapshot {
             self.release();
         }
-        self.shared.readers.pin_at(self.own());
+        self.pin_own();
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         // SAFETY: pinned above, so not freed under this handle.
         if unsafe { &*p }.gen != gen {
-            self.shared.readers.unpin_at(self.own());
+            self.unpin_own();
             return false;
         }
         self.held.store(p, AtomicOrdering::Relaxed);
@@ -1480,7 +1504,7 @@ impl Reader {
         let snap = attn_paged(self.attn.get()) && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
             // The count the idle took back, for the unpin to take.
-            pager::debug_pinned(true);
+            self.shared.readers.held(self.own(), true);
         }
         // Before the unpin: from here the slot's pin is an operation's.
         self.shared.write_counts[slot]

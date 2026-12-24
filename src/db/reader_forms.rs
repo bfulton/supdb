@@ -1835,6 +1835,7 @@ impl Reader {
         if self.slot.is_some() || !self.cache_on() {
             return;
         }
+        self.fs_back();
         let st = self.state();
         let mem = self.mem();
         if mem.log_len() != mem.committed_log() {

@@ -2780,6 +2780,7 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn forget_cut_entries(&mut self) {
+        self.take_back_upkeep();
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
@@ -2996,6 +2997,7 @@ impl Db {
         if mem.log_len() == mem.committed_log() {
             return Ok(());
         }
+        self.take_back_upkeep();
         // The fresh table and its copy need blocks: one the kernel or the
         // allocator will not give leaves the batch where it is, and is
         // kept as any batch that cannot be dropped is (`rollback`).
@@ -3751,6 +3753,8 @@ impl Db {
         let Some(d) = self.direct.as_mut() else {
             return Ok(());
         };
+        // A wait on the device, as the log's sync is (`sync_wal`).
+        let _io = self.r.unlend();
         if d.unsynced {
             if let Err(e) = d.w.sync() {
                 return Err(self.run_failed(e));
@@ -3834,6 +3838,7 @@ impl Db {
     /// run's table is frozen under it, what the run has not committed cut
     /// from it at the freeze: the caller has it in `fresh`, or has none.
     pub(super) fn close_direct_under(&mut self, fresh: std::sync::Arc<MemTable>) -> Result<()> {
+        self.take_back_upkeep();
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.drop_blocks_for(4);

@@ -199,12 +199,23 @@ impl Maint {
     /// out, holding nothing the cache may be asked for (`Reader::unlent`):
     /// a build reads its segment through the cache and rests for it to be
     /// given back, which is a wait for this thread's pin.
+    ///
+    /// Inline, the look alone where neither is there.
+    #[inline(always)]
     fn join_z_finishes(&mut self) {
+        if self.shared.z_finish_live.load(AtomicOrdering::Acquire) != 0 || self.z_rewarm.is_some() {
+            self.join_z_finishes_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn join_z_finishes_slow(&mut self) {
         let rewarm = self.z_rewarm.take();
         self.r.unlent(|| {
             z_finish_wait(&self.shared);
             if let Some(h) = rewarm {
-                let _ = h.join();
+                let _ = thread_joined("joins a rewarm", h);
             }
         });
     }
@@ -299,7 +310,8 @@ impl Maint {
                     }
                     let floor = self.settle_floor(job.floor());
                     job.count_park();
-                    self.r.unlent(|| std::thread::park_timeout(floor));
+                    self.r
+                        .unlent(|| parked("waits for the work a settle asks for", floor));
                 }
                 drop((waits, finish, job));
                 // Swept here, where nothing is building and nothing starts
@@ -531,7 +543,7 @@ impl Maint {
             });
             IdleCounts::add(&IDLE_PROCESS_SLEEPS);
         }
-        std::thread::park_timeout(d);
+        parked("sleeps until it is woken", d);
         self.awake(true);
     }
 
@@ -943,7 +955,9 @@ impl Maint {
         // manifest covered this seal's sequence with its segments
         // unnamed, so a reopen skipped the WAL that had them.
         if let Some(s) = self.sealing.pop_front() {
-            let _ = s.handle.join();
+            let _ = self
+                .r
+                .unlent(|| thread_joined("joins a failed seal", s.handle));
         }
         // Stopped before it is counted out, so no reader of the
         // count finds it gone beside a table no landing will
@@ -1126,9 +1140,7 @@ impl Maint {
         // A seal joined here that failed stops the queue as a landing's
         // failure does, so the close names nothing of it durable below.
         while let Some(job) = self.sealing.pop_front() {
-            let joined = job
-                .handle
-                .join()
+            let joined = thread_joined("joins a seal at the close", job.handle)
                 .map_err(|_| std::io::Error::other("seal thread panicked"))
                 .and_then(|r| r);
             if let Err(e) = joined {
@@ -1139,7 +1151,7 @@ impl Maint {
         // which tells them from the live set by the manifest; one that
         // failed gives back what it wrote, as at its landing.
         for m in std::mem::take(&mut self.compacting) {
-            let e = match m.handle.join() {
+            let e = match thread_joined("joins a merge at the close", m.handle) {
                 Ok(Ok(_)) => continue,
                 Ok(Err(e)) => e,
                 Err(_) => std::io::Error::other("compaction thread panicked"),
@@ -1191,12 +1203,12 @@ impl Maint {
             }
         }
         if let Some(s) = self.z_sampling.take() {
-            let _ = s.handle.join();
+            let _ = thread_joined("joins a sample", s.handle);
         }
         // The rewarm's asks, which map the store's files by name, joined
         // as every other job is: left, it ran on past the close.
         if let Some(h) = self.z_rewarm.take() {
-            let _ = h.join();
+            let _ = thread_joined("joins a rewarm", h);
         }
     }
 
@@ -1223,7 +1235,7 @@ impl Maint {
             self.shared
                 .finish_joining
                 .store(true, AtomicOrdering::Release);
-            let _ = h.join();
+            let _ = thread_joined("joins a merge's build", h);
         }
     }
 
@@ -1294,7 +1306,11 @@ impl Maint {
             let since = *self.one_wait.get_or_insert_with(std::time::Instant::now);
             if now || since.elapsed() >= ONE_RIDE_WAIT {
                 self.one_wait = None;
-                if let Err(e) = one.sync() {
+                let synced = {
+                    let _io = self.r.unlend();
+                    one.sync()
+                };
+                if let Err(e) = synced {
                     self.post(e);
                     return;
                 }
@@ -1595,7 +1611,7 @@ impl Maint {
                 Some(w) => {
                     w.count_park();
                     let floor = w.floor();
-                    self.r.unlent(|| std::thread::park_timeout(floor));
+                    self.r.unlent(|| parked("waits for a seal's phase", floor));
                 }
                 None => waiting = Some(shared.seal_wakers.enter()),
             }
@@ -1604,8 +1620,8 @@ impl Maint {
 
     /// The front seal's segments waited for until they are in place, and
     /// whether they are: false once its thread has ended or the queue has
-    /// stopped. Woken as `seal_phase_wait` is, and never inlined for its
-    /// reason. A drain's, which holds the writer: nothing is unlent.
+    /// stopped. Woken as `seal_phase_wait` is, and under `unlent` and never
+    /// inlined for its reasons.
     #[inline(never)]
     fn seal_placed_wait(&mut self) -> bool {
         let shared = self.shared.clone();
@@ -1624,7 +1640,7 @@ impl Maint {
                 return false;
             }
             match &waiting {
-                Some(w) => w.park(),
+                Some(w) => self.r.unlent(|| w.park()),
                 None => waiting = Some(shared.seal_wakers.enter()),
             }
         }
@@ -1773,7 +1789,7 @@ impl Maint {
             .fetch_add(1, AtomicOrdering::AcqRel);
         let joined = self
             .r
-            .unlent(|| handle.join())
+            .unlent(|| thread_joined("joins a seal", handle))
             .map_err(|_| std::io::Error::other("seal thread panicked"));
         self.shared.drain_steps.stamp(10);
         let waited = t.elapsed().as_nanos() as u64;
@@ -2016,6 +2032,7 @@ impl Maint {
     /// a seal's names, a promotion's, the spare run file's -- but the sync
     /// helper's, which takes the description itself.
     pub(super) fn dir_sync(&mut self) -> Result<()> {
+        let _io = self.r.unlend();
         let r = self.dir_held.sync();
         if let Err(e) = &r {
             self.dir_failed_beside(e);
@@ -3929,6 +3946,9 @@ impl Maint {
     /// `publish` for a drain's landing: the slot written and the sequence
     /// named, the fdatasync owed (`sync_owed_slot`).
     pub(super) fn publish_unsynced(&mut self) -> Result<()> {
+        // A wait on the device, the names' envelopes written and synced
+        // before the slot that says them (`Reader::unlend`).
+        let _io = self.r.unlend();
         debug_assert!(
             !self.seal_between_phases(),
             "a manifest written while a seal's segments are published and not durable"

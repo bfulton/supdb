@@ -3184,6 +3184,33 @@ impl Reader {
         }
     }
 
+    /// The upkeep home, where an operation of the writer's that is not
+    /// inside another has read nothing yet or keeps nothing it read: its
+    /// wait for the pass in flight holds nothing of the store's files
+    /// (`Reader::unlent`), which the pass may be resting for. Inside
+    /// another -- a handle made in a read's callback -- what that one was
+    /// lent is held, and the pass goes on at its breath's end.
+    #[inline]
+    pub(super) fn fs_back(&self) {
+        if !self.fs_home() {
+            self.fs_back_waited();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fs_back_waited(&self) {
+        let _waits = self.inside_none().then(|| self.unlend());
+        self.take_back_fs();
+    }
+
+    /// Whether at most one operation is in progress, the writer's or a
+    /// call's, whatever cursors stand.
+    fn inside_none(&self) -> bool {
+        let calls = self.depth_plain() - self.cursors.get();
+        calls <= 1 || calls == 1 + WRITER_OP
+    }
+
     #[cold]
     pub(super) fn take_back_fs(&self) -> &FormsState {
         if let Some(p) = self.bring_fs_home() {
@@ -3200,6 +3227,9 @@ impl Reader {
     /// This handle's upkeep taken back from the upkeep thread, which has
     /// it, and the panic of a pass that unwound.
     pub(super) fn bring_fs_home(&self) -> Option<ThreadPanic> {
+        if self.inside_none() {
+            pager::holds_nothing("waits for the upkeep in flight");
+        }
         let (fs, unwound) = self.shared.upkeep.take_back();
         if unwound.is_some() {
             self.upkeep_unwound(fs);

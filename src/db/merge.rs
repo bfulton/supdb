@@ -1728,7 +1728,9 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
     // given, a key short of its values or a rank short of its key, and
     // its outputs replace its inputs: refused here, before they are named.
     vault::check(&dir)?;
-    vault::persist(&dir, || Db::with_ords(&out.names))?;
+    // Waited for holding nothing, as each output's is (`rest_output`): the
+    // write takes its turn behind any other envelope's.
+    rest.unheld(|| vault::persist(&dir, || Db::with_ords(&out.names)))?;
     // The directory's fsync that names the outputs is the caller's, after
     // this returns (`compact_job`), outside the step timed here.
     steps.step("finish");

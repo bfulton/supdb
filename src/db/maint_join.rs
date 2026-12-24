@@ -1136,7 +1136,7 @@ impl Maint {
             self.flush_merge = false;
         }
         let t = std::time::Instant::now();
-        let ran = self.r.unlent(|| handle.join());
+        let ran = self.r.unlent(|| thread_joined("joins a merge", handle));
         let panicked = ran.is_err();
         let ran = ran.unwrap_or_else(|_| Err(std::io::Error::other("compaction thread panicked")));
         let merged = match self.merged_set(ran, &inputs, began, why) {
@@ -1333,7 +1333,7 @@ impl Drop for Db {
                     t.unpark();
                 }
                 if let Some(h) = a.handle.take() {
-                    let _ = self.r.unlent(|| h.join());
+                    let _ = self.r.unlent(|| thread_joined("joins the segment work", h));
                 }
             }
         }

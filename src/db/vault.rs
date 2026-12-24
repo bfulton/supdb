@@ -3863,6 +3863,7 @@ impl Vault {
         named: bool,
         dir_sync: bool,
     ) -> Result<Vec<FileKey>> {
+        super::pager::holds_nothing("waits for another's envelope");
         let _one = lock(&self.persisting);
         // The directory held before the first envelope is made, for the
         // fsync that names them: one opened at the fsync answers `Ok` over
@@ -5713,7 +5714,7 @@ impl Plain<'_> {
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
-        door("syncs a file");
+        door_sync(self.0);
         self.0.sync_data().map_err(sync_failed)
     }
 
@@ -5726,7 +5727,7 @@ impl Plain<'_> {
     /// its writer has put in it.
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
-        door("syncs a file");
+        door_sync(self.0);
         self.0.sync_data().map_err(sync_failed)?;
         if tracing() {
             note_synced(path, covers);
@@ -5882,7 +5883,10 @@ impl File {
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
-        door("syncs a file");
+        match self.kept() {
+            Kept::Os(f) => door_sync(f),
+            Kept::Ext(_) => door_waits("syncs a file"),
+        }
         match self.kept() {
             Kept::Os(f) => f.sync_data().map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
@@ -5906,7 +5910,10 @@ impl File {
     /// `File::sync_all`.
     #[inline]
     pub(crate) fn sync_all(&self) -> Result<()> {
-        door("syncs a file");
+        match self.kept() {
+            Kept::Os(f) => door_sync(f),
+            Kept::Ext(_) => door_waits("syncs a file"),
+        }
         match self.kept() {
             Kept::Os(f) => f.sync_all().map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
@@ -6786,6 +6793,28 @@ impl Drop for Counted {
 pub(super) fn door(_what: &'static str) {
     #[cfg(debug_assertions)]
     door_asked(_what);
+}
+
+/// `door` at a wait on the device, for which the store's own thread holds
+/// nothing (`pager::holds_nothing`).
+#[inline(always)]
+fn door_waits(what: &'static str) {
+    door(what);
+    super::pager::holds_nothing(what);
+}
+
+/// `door` before `_f` is synced: a wait on the device where the file has a
+/// name. One that has none is a memory file, whose sync waits for nothing.
+#[inline(always)]
+fn door_sync(_f: &OsFile) {
+    door("syncs a file");
+    #[cfg(debug_assertions)]
+    if _f
+        .metadata()
+        .is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 0)
+    {
+        super::pager::holds_nothing("syncs a file");
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -8097,7 +8126,7 @@ pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
 /// (`UNMARKED_DIR_SYNCS`). An fsync, recorded once it has returned, where
 /// `trace_io` is on.
 pub(crate) fn sync_dir_alone(dir: impl AsRef<Path>) -> Result<()> {
-    door("syncs a directory");
+    door_waits("syncs a directory");
     let dir = dir.as_ref();
     match under(dir) {
         Some(v) => OsFile::open(v.real())?.sync_all(),
@@ -8117,7 +8146,7 @@ pub(crate) fn sync_dir_alone(dir: impl AsRef<Path>) -> Result<()> {
 #[cold]
 #[inline(never)]
 pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
-    door("syncs a filesystem");
+    door_waits("syncs a filesystem");
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -8211,7 +8240,7 @@ impl HeldDir {
     /// guard for each name it was for (`Db::dir_barrier`).
     #[inline]
     pub(crate) fn sync_unmarked(&mut self) -> Result<()> {
-        door("syncs a directory");
+        door_waits("syncs a directory");
         let seams = IO_SEAMS.load(Ordering::Relaxed);
         if seams != 0 {
             return self.sync_seamed(seams).map_err(sync_failed);

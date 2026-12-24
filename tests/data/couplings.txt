@@ -242,7 +242,6 @@ src/db.rs	Reader::read_all_in	attn/rest word	code	1	stays	the handle bit (ATTN_P
 src/db.rs	Reader::read_rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::read_rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::read_values	attn/rest word	code	1	stays	the handle bit (ATTN_PAGED) where a conditional write or a read-modify-write ends its read below a shared table, before its write: a store under a cipher answers the failure the read met (Reader::end_slow)
-src/db.rs	Reader::release	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	pager	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::rest	vault/pager method	code	2	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
 src/db.rs	Reader::start_ahead	attn/rest word	code	1	stays	Reader read path: ATTN_PAGED, rests, pager waits (forms.md R4: runtime split stays)
@@ -367,8 +366,6 @@ src/db/onefile.rs	One::open	path out of the encryption modules	code	1	stays	the 
 src/db/onefile.rs	One::parse	vault::plain_name	code	1	stays	a name the one-file store's table of extents holds is held to the door's plain-name test the same way, before it is joined to the store's directory
 src/db/onefile.rs	One::section_crc	path out of the encryption modules	code	2	stays	the manifest's table of places is checked by the format's CRC (block::crc32), over the manifest's sequence and the table
 src/db/onefile.rs	One::still_held	vault::data_file	code	1	stays	an open drops the pages of the free room neither slot names and counts what stayed, through an open of its own of the data file by the door's own words
-src/db/pager.rs	Paged::make	file name prefix/suffix	code	1	S1	regenerable by the form file's name; R8 makes a form file's failure its own with the layer (decision 19)
-src/db/pager.rs	Paged::make	kind of form file	code	1	S1	regenerable by the form file's name; R8 makes a form file's failure its own with the layer (decision 19)
 src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	LogCipher::<item>	log record	code	3	S6	one of them the impl of the build without the cipher, whose log cipher is a type nothing makes
 src/db/vault.rs	LogCipher::reaches	log record	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
@@ -405,7 +402,7 @@ src/db/vault.rs	Vault::ord_envelope	kind of form file	code	1	S6	envelope naming 
 src/db/vault.rs	Vault::ord_envelope	seg/ord/form ident	code	2	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope written ahead of its segment's in a store kept in one file, and behind it in a store of files
 src/db/vault.rs	Vault::ord_settled	seg/ord/form ident	code	3	S6	envelope naming by kind, the persist and companion cascade, the sweep rule; the index's envelope named and handed to the cache, out of persist_with where it is called twice
 src/db/vault.rs	Vault::persist_form	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
-src/db/vault.rs	Vault::persist_form	seg/ord/form ident	code	6	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
+src/db/vault.rs	Vault::persist_form	seg/ord/form ident	code	7	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::persist_with	kind of form file	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::persist_with	manifest	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	Vault::persist_with	seg/ord/form ident	code	16	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
@@ -553,8 +550,6 @@ src/db.rs	write_ord_ahead	vault::under	code	1	stays	an ordered index has its nam
 src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Reader::drop	pager	code	1	stays	a caller's handle dropped: under a cipher the cache counts its users, and the last ends its evictor
 src/db.rs	Reader::new_reader	pager	code	2	stays	a caller's handle made: under a cipher its looks are rests, written with its other fields (CLAUDE.md, the plain store price: a handle made), and the cache counts it among its users
-src/db.rs	Readers::page_back_at	pager	code	1	stays	pager::debug_pinned hook
-src/db.rs	Readers::page_idle_at	pager	code	1	stays	pager::debug_pinned hook in the reader table
 src/db.rs	Readers::pin_at	pager	code	1	stays	pager::debug_pinned hook
 src/db.rs	Readers::unpin_at	pager	code	1	stays	pager::debug_pinned hook
 src/db.rs	a_handle_past_its_store_reads_within_the_caches_budget	cipher	test	5	stays	the cache of a store under a cipher held to its budget under a handle that outlives the store, read through its own handle
@@ -593,7 +588,6 @@ src/db/vault.rs	Vault::log_begin_v2	log record	test	2	stays	a test's seam: a log
 src/db/vault.rs	a_look_past_a_hole_finds_what_it_found_before_later_lives_appended	log record	test	5	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	cipher	test	4	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
-src/db.rs	Maint::merged_set	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
 src/db.rs	Reader::snap_ahead	pager	code	1	stays	a scan puts its cursor down before the bounds a build walks where the store has a cache
 src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
@@ -604,9 +598,6 @@ src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	8	stay
 src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	vault::tests	test	1	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
 src/db.rs	Reader::enter_writer	cipher	test	1	stays	the start of an operation of the writer's counts for a test how many of them are nested
 src/db.rs	a_read_that_outlives_the_cursor_it_began_beside_settles_the_handles_move	cipher	test	1	stays	cipher_looks: the same calls are read in the clear and under a cipher
-src/db.rs	store_of_keys_sealed_at	cipher	test	2	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
-src/db.rs	store_of_keys_sealed_at	crypt	test	2	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
-src/db.rs	store_of_keys_sealed_at	vault::tests	test	1	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_index_composed_again_leaves_the_view_over_the_first_reading_the_first	file name prefix/suffix	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db/vault.rs	an_index_composed_again_leaves_the_view_over_the_first_reading_the_first	seg/ord/form ident	test	1	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
@@ -645,6 +636,9 @@ src/db.rs	<item:unlinks>	item used from an encryption module	test	3	stays	the se
 src/db.rs	<item:unlinks>	use of an encryption module	test	1	stays	the same
 src/db.rs	<item:unlinks>	vault::tests	test	1	stays	the same
 src/db/vault.rs	a_removal_that_cannot_unlink_an_envelope_keeps_the_name	file name prefix/suffix	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm
+src/db/vault.rs	a_cold_forms_view_holds_nothing_once_it_has_its_envelope	file name prefix/suffix	test	4	stays	a form file built cold, beside its segment, by the names the vault knows the two by
+src/db/vault.rs	Vault::back_of	kind of form file	code	1	stays	whether an envelope is a form file's, which the store can make again, told to the cache at its view
+src/db/vault.rs	a_cold_forms_view_holds_nothing_once_it_has_its_envelope	seg/ord/form ident	test	9	stays	a form file built cold, beside its segment, by the names the vault knows the two by
 src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	cipher	test	2	stays	cipher_looks: a commit beside a cache full at its floor, held to the bytes its thread put there
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	cipher	test	7	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
 src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	crypt	test	2	stays	cipher_looks: a commit beside a cache full at its floor, held to the bytes its thread put there
@@ -655,7 +649,6 @@ src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	pager	test	9	sta
 src/db.rs	a_commit_waiting_for_room_puts_the_merges_ahead	pager	test	5	stays	cipher_looks: a commit held at a landing, and which of the cache's lines the merges wait at meanwhile
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	pager	test	3	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
 src/db.rs	Db::settle	unlent/unlend	code	1	stays	the settle's wait for the builds it is owed holds nothing of the cache they rest at
-src/db.rs	Maint::join_z_finishes	unlent/unlend	code	1	stays	the wait for the form files' finishes holds nothing of the cache they rest at
 src/db.rs	Reader::writer_rest	vault/pager method	code	1	stays	the writer's own rest beside a crowded cache: given up at the cache's floor or past its share (WriterRests), and counted there
 src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	vault/pager method	test	1	stays	cipher_looks: a commit beside a cache full at its floor, held to the bytes its thread put there
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	vault/pager method	test	1	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
@@ -663,3 +656,43 @@ src/db.rs	a_commit_fills_nothing_into_a_cache_full_at_its_floor	vault::tests	tes
 src/db.rs	commits_beside_a_crowded_cache_rest_a_share_of_their_time	vault::tests	test	1	stays	cipher_looks: the writer's rests over many commits, by the cache's counts of its waits
 src/db.rs	SegmentWriter::recover_direct	vault::open_given	code	1	stays	a file of the caller's is opened by the name the caller gives it, however long
 src/db.rs	Maint::checkpoint_into	vault::rename_dir	code	2	stays	a checkpoint's directory takes the name the caller gives it, however long
+src/db.rs	a_keys_sources_are_read_under_a_hold_of_the_cache	cipher	test	3	stays	cipher_looks: a handle asked where a key stands in a store under a cipher, held to the hold its slot says it has
+src/db.rs	an_open_looks_at_a_few_files_a_segment	cipher	test	3	stays	cipher_looks: the looks an open of a store under a cipher takes at its table of files, by the vault's own count
+src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	cipher	test	2	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
+src/db.rs	store_of_keys_with	cipher	test	2	stays	cipher_looks: the store of numbered keys under a cipher the tests here begin from
+src/db.rs	a_keys_sources_are_read_under_a_hold_of_the_cache	crypt	test	2	stays	cipher_looks: a handle asked where a key stands in a store under a cipher, held to the hold its slot says it has
+src/db.rs	an_open_looks_at_a_few_files_a_segment	crypt	test	2	stays	cipher_looks: the looks an open of a store under a cipher takes at its table of files, by the vault's own count
+src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	crypt	test	2	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
+src/db.rs	store_of_keys_with	crypt	test	2	stays	cipher_looks: the store of numbered keys under a cipher the tests here begin from
+src/db.rs	Db::maint_request	pager	code	1	stays	the writer's wait for the segment work's answer held to holding nothing of the cache, in a checked build
+src/db.rs	Db::waits_asked	pager	code	1	stays	a test seam: the kinds of wait a checked build has asked of
+src/db.rs	Reader::bring_fs_home	pager	code	1	stays	the wait for a pass of the upkeep held to holding nothing of the cache, in a checked build
+src/db.rs	Reader::lent_by_pin	pager	code	2	stays	a pin of the store's own slot counted among what its thread holds of the cache, in a checked build
+src/db.rs	Reader::unpinned	pager	code	2	stays	a wait whose slot already says it holds nothing gives up a pin that was counted out: the checked build's count kept to it
+src/db.rs	Readers::held	pager	code	2	stays	what a slot holds of the cache counted for its thread, and beside it whether the slot is the store's own, in a checked build
+src/db.rs	SyncHelper::wait	pager	code	1	stays	the wait for the manifest's syncs held to holding nothing of the cache, in a checked build
+src/db.rs	parked	pager	code	1	stays	every sleep of the store's work to a wake held to holding nothing of the cache, in a checked build
+src/db.rs	slept	pager	code	1	stays	every sleep of the store's work held to holding nothing of the cache, in a checked build
+src/db.rs	thread_joined	pager	code	1	stays	every join of a thread of the store's held to holding nothing of the cache, in a checked build
+src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	pager	test	1	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
+src/db.rs	rounds	pager	test	1	stays	quiet_litmus: one thread gives up a pin another took, which the checked build counts by thread
+src/db.rs	Db::stop_trimmer	unlent/unlend	code	1	stays	the close's join of the trimmer holds nothing of the cache
+src/db.rs	Db::stop_upkeep	unlent/unlend	code	2	stays	the close's waits for the upkeep's last pass and its thread hold nothing of the cache the pass may rest at
+src/db.rs	Db::sync_run	unlent/unlend	code	1	stays	a sync of a run of ordered ingest waits on the device as the log's does, holding nothing of the cache
+src/db.rs	Db::with_maint	unlent/unlend	code	1	stays	the writer drives the segment work under the work's own slot: its own holds nothing through the work's waits
+src/db.rs	Maint::dir_sync	unlent/unlend	code	1	stays	a sync of the store's directory waits on the device holding nothing of the cache
+src/db.rs	Maint::front_failed	unlent/unlend	code	1	stays	the join of a seal that failed holds nothing of the cache
+src/db.rs	Maint::join_merge	unlent/unlend	code	1	stays	the join of a merge, which reads its inputs into the cache as it runs, holds nothing of it
+src/db.rs	Maint::join_z_finishes_slow	unlent/unlend	code	1	stays	the wait for the form files' finishes and their rewarm holds nothing of the cache they rest at
+src/db.rs	Maint::one_look	unlent/unlend	code	1	stays	the data file's sync in a store kept in one waits on the device holding nothing of the cache
+src/db.rs	Maint::publish_unsynced	unlent/unlend	code	1	stays	a slot's syncs wait on the device holding nothing of the cache
+src/db.rs	Maint::seal_placed_wait	unlent/unlend	code	1	stays	a drain's wait for a seal's segments holds nothing of the cache
+src/db.rs	Maint::z_join_asks	unlent/unlend	code	1	stays	the naps of a settle's wait for the form files it asked for hold nothing of the cache
+src/db.rs	Maint::z_raw_settle	unlent/unlend	code	1	stays	the naps of a settle's wait for the raw forms' files hold nothing of the cache
+src/db.rs	Reader::fs_back_waited	unlent/unlend	code	1	stays	the wait for the upkeep home, at the head of an operation, holds nothing of the cache the pass may rest at
+src/db.rs	an_open_looks_at_a_few_files_a_segment	vault (field or module word)	test	1	stays	cipher_looks: the looks an open of a store under a cipher takes at its table of files, by the vault's own count
+src/db.rs	an_open_looks_at_a_few_files_a_segment	vault/pager method	test	1	stays	cipher_looks: the looks an open of a store under a cipher takes at its table of files, by the vault's own count
+src/db.rs	a_keys_sources_are_read_under_a_hold_of_the_cache	vault::tests	test	1	stays	cipher_looks: a handle asked where a key stands in a store under a cipher, held to the hold its slot says it has
+src/db.rs	an_open_looks_at_a_few_files_a_segment	vault::tests	test	1	stays	cipher_looks: the looks an open of a store under a cipher takes at its table of files, by the vault's own count
+src/db.rs	forms_given_up_are_dropped_wherever_the_writers_operation_ends	vault::tests	test	1	stays	cipher_looks: the writer's forms given up beside a crowded cache, at each place its operation ends
+src/db.rs	store_of_keys_with	vault::tests	test	1	stays	cipher_looks: the store of numbered keys under a cipher the tests here begin from

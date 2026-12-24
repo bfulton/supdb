@@ -1283,8 +1283,9 @@ impl Db {
         // what the open reads -- a header, a key or two, a level-0 piece's
         // keys for its Bloom -- and this thread, which pins no slot of a
         // reader table until the store exists, holds the store's cache
-        // for those reads (`pager::Hold`).
-        let opening = held.as_ref().map(|h| h.vault().pager().hold());
+        // for those reads (`pager::Hold`), through its own syncs too, since
+        // nothing else fills the cache of a store not yet open.
+        let opening = held.as_ref().map(|h| h.vault().pager().hold().alone());
         // The manifest is the truth, and every store made by `create` has
         // one from birth; a store without one is refused
         // (`Db::no_slot_refusal`).
