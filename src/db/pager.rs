@@ -33,6 +33,10 @@
 //! last looked is passed over and its chunks marked unread, so a unit
 //! goes when a whole pass has found nothing of it wanted.
 //!
+//! What the cache holds is counted by the page (`Paged::pages`): a chunk
+//! read far from any other is the two pages it lies in, and counted by its
+//! own bytes a cache of such chunks held nearly twice what it was told.
+//!
 //! A reader holds what it was lent for the length of its operation, and
 //! nothing says where in the mapping that is. So a unit is given back in
 //! three steps. Its chunks are marked dying, after which a reader that
@@ -591,17 +595,19 @@ fn look_again() {
 /// A pager's counts, read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PagerCounts {
-    /// The plaintext the cache may hold, bytes, and what it holds now.
+    /// The plaintext the cache may hold in memory, bytes, and what it holds
+    /// now: whole pages of the platform's, so that a chunk read by itself is
+    /// the pages it lies in.
     pub budget: u64,
     pub held: u64,
     /// The most it has held.
     pub peak: u64,
     /// Chunks decrypted.
     pub fills: u64,
-    /// Plaintext taken whole from files just written, bytes: what the
+    /// Plaintext taken whole from files just written, their bytes: what the
     /// cache held without decrypting it.
     pub adopted_bytes: u64,
-    /// Units given back, and the plaintext in them.
+    /// Units given back, and the memory they held.
     pub evicted_units: u64,
     pub evicted_bytes: u64,
     /// Units marked and taken back by a reader before their pages went.
@@ -2139,6 +2145,13 @@ pub(crate) struct Paged {
     dropping: Box<[AtomicBool]>,
     /// By unit, the bytes of it counted in `Pager::unwilling`.
     unwilling: Box<[AtomicU64]>,
+    /// The pages of memory the file holds, a bit each, `page_words` words a
+    /// unit: what is counted in `Pager::held`, since a chunk present alone
+    /// holds the two pages it lies in. A bit is set by the first fill that
+    /// touches the page (`page_in`) and all of a unit's are cleared as its
+    /// pages go (`free`).
+    pages: Box<[AtomicU64]>,
+    page_words: usize,
     back: OnceLock<Back>,
     /// The view advised for reads in order (`Paging::advise` with `random`
     /// false), which its envelope is given where it has one and when it
@@ -2310,6 +2323,17 @@ impl Paged {
         };
         let chunks = size.div_ceil(CHUNK);
         let unit_chunks = unit_chunks();
+        let unit_pages = unit_chunks * CHUNK / page;
+        let page_words = unit_pages.div_ceil(64);
+        // A file adopted holds every page of it.
+        let whole = |w: usize| {
+            let (u, at) = (w / page_words, w % page_words * 64);
+            let n = (mapped / page - u * unit_pages).min(unit_pages);
+            match n.saturating_sub(at) {
+                n if n < 64 => (1 << n) - 1,
+                _ => u64::MAX,
+            }
+        };
         let p = Arc::new(Paged {
             pager: pager.clone(),
             base,
@@ -2329,6 +2353,10 @@ impl Paged {
             unwilling: (0..chunks.div_ceil(unit_chunks))
                 .map(|_| AtomicU64::new(0))
                 .collect(),
+            pages: (0..chunks.div_ceil(unit_chunks) * page_words)
+                .map(|w| AtomicU64::new(if first == EMPTY { 0 } else { whole(w) }))
+                .collect(),
+            page_words,
             back: OnceLock::new(),
             around: Flag(AtomicBool::new(false)),
             label: label.to_string(),
@@ -2345,9 +2373,10 @@ impl Paged {
         });
         if first != EMPTY {
             pager.counts.adopted_bytes.fetch_add(len, Ordering::Relaxed);
-            pager.unbacked.fetch_add(len, Ordering::Relaxed);
-            PUT.set(PUT.get() + len);
-            pager.add(len);
+            let held = mapped as u64;
+            pager.unbacked.fetch_add(held, Ordering::Relaxed);
+            PUT.set(PUT.get() + held);
+            pager.add(held);
         }
         pager.list(&p);
         Ok(p)
@@ -2447,7 +2476,9 @@ impl Paged {
         let (set, around) =
             back_then_around::<true, _>(|| self.back.set(back).is_ok(), &self.around);
         if set {
-            self.pager.unbacked.fetch_sub(self.len, Ordering::Relaxed);
+            self.pager
+                .unbacked
+                .fetch_sub(self.mapped as u64, Ordering::Relaxed);
         }
         if around {
             self.advise_back(false);
@@ -2479,6 +2510,33 @@ impl Paged {
 
     fn chunk_len(&self, c: usize) -> usize {
         (self.len - (c * CHUNK) as u64).min(CHUNK as u64) as usize
+    }
+
+    /// The pages of chunk `c`, just filled, said to be held: the bytes of
+    /// those no chunk had brought in. Two fills of chunks that share a page
+    /// count it once between them, and the evictor clears a unit's pages
+    /// with no fill of it under way (`free`).
+    fn page_in(&self, c: usize) -> u64 {
+        let page = page_size();
+        let (u, at) = (c / self.unit_chunks, c % self.unit_chunks * CHUNK);
+        let mut new = 0;
+        for p in at / page..=(at + self.chunk_len(c) - 1) / page {
+            let bit = 1 << (p % 64);
+            let was = self.pages[u * self.page_words + p / 64].fetch_or(bit, Ordering::Relaxed);
+            new += u64::from(was & bit == 0);
+        }
+        new * page as u64
+    }
+
+    /// The words of unit `u`'s pages.
+    fn pages_of_unit(&self, u: usize) -> &[AtomicU64] {
+        &self.pages[u * self.page_words..][..self.page_words]
+    }
+
+    /// What `pages` hold, bytes, as `read` takes a word of them.
+    fn pages_held(pages: &[AtomicU64], read: impl Fn(&AtomicU64) -> u64) -> u64 {
+        let n: u64 = pages.iter().map(|w| u64::from(read(w).count_ones())).sum();
+        n * page_size() as u64
     }
 
     /// Chunk `c` decrypted into its place. The caller moved it to `BUSY`.
@@ -2655,10 +2713,11 @@ impl Paged {
                     match self.fill(c) {
                         Ok(()) => {
                             self.present.fetch_add(1, Ordering::Relaxed);
+                            let held = self.page_in(c);
                             claim.filled();
                             Counts::bump(&self.pager.counts.fills);
-                            PUT.set(PUT.get() + self.chunk_len(c) as u64);
-                            self.pager.add(self.chunk_len(c) as u64);
+                            PUT.set(PUT.get() + held);
+                            self.pager.add(held);
                             return true;
                         }
                         Err(e) => {
@@ -2730,13 +2789,20 @@ impl Paged {
         if !evicting::<true>(&self.unit[u]) {
             return 0;
         }
-        let mut bytes = 0u64;
-        for (i, s) in self.state[lo..hi].iter().enumerate() {
-            if dying::<true>(s) {
-                bytes += self.chunk_len(lo + i) as u64;
-            }
+        let mut any = false;
+        for s in &self.state[lo..hi] {
+            any |= dying::<true>(s);
         }
-        bytes
+        if any {
+            self.unit_held(u)
+        } else {
+            0
+        }
+    }
+
+    /// The memory unit `u` holds, bytes.
+    fn unit_held(&self, u: usize) -> u64 {
+        Paged::pages_held(self.pages_of_unit(u), |w| w.load(Ordering::Relaxed))
     }
 
     /// A mark lifted with nothing given back.
@@ -2804,10 +2870,7 @@ impl Paged {
             };
             if went.is_err() {
                 Counts::bump(&self.pager.counts.kept);
-                let stays = (lo..hi)
-                    .filter(|&c| !matches!(self.state[c].load(Ordering::SeqCst), EMPTY | BUSY))
-                    .map(|c| self.chunk_len(c) as u64);
-                self.keep(u, stays.sum());
+                self.keep(u, self.unit_held(u));
                 self.unit[u].store(LIVE, Ordering::SeqCst);
                 if self.dropping[u].load(Ordering::Relaxed)
                     && !self.drop_asked[u].swap(true, Ordering::AcqRel)
@@ -2823,7 +2886,6 @@ impl Paged {
         }
         #[cfg(test)]
         stand_there(&self.pause_sweep);
-        let mut bytes = 0u64;
         let mut chunks = 0usize;
         for (i, s) in self.state[lo..hi].iter().enumerate() {
             let was = taken_back(s);
@@ -2836,11 +2898,11 @@ impl Paged {
                 lo + i
             );
             if matches!(was, DYING | COLD | HOT) {
-                bytes += self.chunk_len(lo + i) as u64;
                 chunks += 1;
             }
         }
         self.present.fetch_sub(chunks, Ordering::Relaxed);
+        let bytes = Paged::pages_held(self.pages_of_unit(u), |w| w.swap(0, Ordering::Relaxed));
         self.pager.sub(bytes);
         self.keep(u, 0);
         self.unit[u].store(LIVE, Ordering::SeqCst);
@@ -2909,16 +2971,10 @@ impl Paged {
         self.given.load(Ordering::Relaxed)
     }
 
-    /// The plaintext this file holds present, bytes: its chunks' count,
-    /// the last being short.
-    pub(crate) fn present_bytes(&self) -> u64 {
-        let mut bytes = 0u64;
-        for (c, s) in self.state.iter().enumerate() {
-            if matches!(s.load(Ordering::Relaxed), COLD | HOT | DYING) {
-                bytes += self.chunk_len(c) as u64;
-            }
-        }
-        bytes
+    /// The memory this file holds, bytes: its pages with a chunk present in
+    /// them, whole.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        Paged::pages_held(&self.pages, |w| w.load(Ordering::Relaxed))
     }
 }
 
@@ -2951,7 +3007,7 @@ impl Drop for Paged {
         if let Some(ino) = self.viewed {
             lock(&VIEWED).remove(&ino);
         }
-        self.pager.sub(self.present_bytes());
+        self.pager.sub(self.held_bytes());
         for u in 0..self.unwilling.len() {
             self.keep(u, 0);
         }
@@ -2966,7 +3022,9 @@ impl Drop for Paged {
         }
         if !self.backed() {
             // Taken whole and gone before it had an envelope.
-            self.pager.unbacked.fetch_sub(self.len, Ordering::Relaxed);
+            self.pager
+                .unbacked
+                .fetch_sub(self.mapped as u64, Ordering::Relaxed);
         }
         if self.mapped > 0 {
             // SAFETY: the mapping made in `make`, and nothing borrows from
@@ -5077,7 +5135,7 @@ mod tests {
                 });
             });
             assert_eq!(pager.held(), bytes.len() as u64, "counted still");
-            assert_eq!(p.present_bytes(), bytes.len() as u64);
+            assert_eq!(p.held_bytes(), bytes.len() as u64);
             assert_eq!(resident(&p), p.mapped, "the premise: the pages are there");
             assert!(!has_flag(p.base, "lo"), "locked by the cache");
             let c = pager.counts();
@@ -5961,6 +6019,69 @@ mod tests {
         assert_eq!(CHUNK, 4080);
     }
 
+    /// The pages the chunks `at` of `bytes` lie in, whole, bytes.
+    fn pages_under(bytes: &[u8], at: &[usize]) -> u64 {
+        let mut pages = std::collections::BTreeSet::new();
+        for c in at {
+            let end = ((c + 1) * CHUNK).min(bytes.len());
+            pages.extend((c * CHUNK..end).map(|b| b / page_size()));
+        }
+        (pages.len() * page_size()) as u64
+    }
+
+    /// The cache counts the pages its chunks lie in: one two chunks share
+    /// once, whichever comes first, in each unit by itself, and counted
+    /// again once the unit has gone and come back; a file taken whole by all
+    /// of its pages, the last a part of one.
+    #[test]
+    fn a_page_two_chunks_share_is_counted_once() {
+        let dir = scratch("shared-pages");
+        let n = unit_chunks();
+        let bytes = plain(2 * n * CHUNK + 5_000, 3);
+        envelope(&dir.join("e"), &bytes, 7);
+        let pager = Pager::new(u64::MAX);
+        let p = sparse(&pager, &dir.join("e"), 7);
+        let h = pager.hold();
+        let mut had = Vec::new();
+        for c in [70, 69, 71, 0, n - 1, n, n + 65, 2 * n + 1, 2 * n] {
+            assert!(p.ensure((c * CHUNK) as u64, 1));
+            had.push(c);
+            assert_eq!(pager.held(), pages_under(&bytes, &had), "after chunk {c}");
+        }
+        drop(h);
+        let of = |u: usize| -> Vec<usize> {
+            let here = had.iter().copied().filter(|c| c / n == u);
+            here.collect()
+        };
+        for u in 0..3 {
+            let held = pages_under(&bytes, &of(u));
+            assert_eq!(p.mark(u), held, "what the mark holds of unit {u}");
+            let before = pager.held();
+            assert_eq!(p.free(u), held, "what unit {u} gave back");
+            assert_eq!(pager.held(), before - held);
+        }
+        assert_eq!(pager.held(), 0);
+        let h = pager.hold();
+        assert!(p.ensure((70 * CHUNK) as u64, 1));
+        assert_eq!(pager.held(), pages_under(&bytes, &[70]), "come back");
+        drop((h, p));
+        assert_eq!(pager.held(), 0);
+
+        let mem = memfile().unwrap();
+        std::io::Write::write_all(&mut &mem, &bytes).unwrap();
+        mem.set_len(bytes.len().next_multiple_of(page_size()) as u64)
+            .unwrap();
+        let p = Paged::adopt(&pager, &mem, bytes.len() as u64, "a file").unwrap();
+        let whole = bytes.len().next_multiple_of(page_size()) as u64;
+        assert_eq!((pager.held(), pager.unbacked()), (whole, whole));
+        assert_eq!(p.held_bytes(), whole);
+        assert_eq!(p.unit_held(2), 2 * page_size() as u64, "the last unit");
+        drop(p);
+        assert_eq!((pager.held(), pager.unbacked()), (0, 0));
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Every range reads as the plaintext does, a chunk is decrypted once,
     /// and nothing is present that was not asked for.
     #[test]
@@ -5992,7 +6113,11 @@ mod tests {
             6,
             "a chunk present is not decrypted again"
         );
-        assert_eq!(pager.held(), 5 * 4080 + (bytes.len() % 4080) as u64);
+        let last = bytes.len() / CHUNK;
+        assert_eq!(
+            pager.held(),
+            pages_under(&bytes, &[0, 1, 245, 246, 247, last])
+        );
         drop(p);
         assert_eq!(pager.held(), 0, "a file gone gives back what it held");
         pager.stop();
@@ -6694,7 +6819,8 @@ mod tests {
             // Let go before anything is asserted, so that a failure ends.
             p.pause_claim.store(0, Ordering::SeqCst);
             let (first, second) = (first.join().unwrap(), second.join().unwrap());
-            assert_eq!(given, CHUNK as u64, "the one chunk that was present");
+            let held = pages_under(&bytes, &[0]);
+            assert_eq!(given, held, "the pages of the one chunk present");
             assert_eq!(unit, LIVE);
             assert_eq!(claimed, BUSY, "the pass took a reader's claim from it");
             assert_eq!(first.as_deref(), Some(&bytes[CHUNK..CHUNK + 100]));
@@ -6702,7 +6828,7 @@ mod tests {
         });
         assert_eq!(pager.counts().fills, fills + 1, "one chunk, one fill");
         assert_eq!(p.present_chunks(), 1);
-        assert_eq!(pager.held(), CHUNK as u64);
+        assert_eq!(pager.held(), pages_under(&bytes, &[1]));
         drop(h);
         drop(p);
         pager.stop();
@@ -6855,15 +6981,16 @@ mod tests {
         // Asserted before anything reads the chunk or marks its unit, either
         // of which would wait for ever for a chunk left `BUSY`.
         assert_eq!(p.state[1].load(Ordering::SeqCst), EMPTY);
-        assert_eq!((p.present_chunks(), pager.held()), (1, CHUNK as u64));
+        assert_eq!(p.present_chunks(), 1);
+        assert_eq!(pager.held(), pages_under(&bytes, &[0]));
         assert!(pager.check().is_ok(), "a panic is no damage");
         assert_eq!(
             read(&p, CHUNK as u64, 100).as_deref(),
             Some(&bytes[CHUNK..CHUNK + 100])
         );
-        assert_eq!(pager.held(), 2 * CHUNK as u64);
+        assert_eq!(pager.held(), pages_under(&bytes, &[0, 1]));
         wait_for("the unit marked", || p.mark(0) > 0);
-        assert_eq!(p.free(0), 2 * CHUNK as u64);
+        assert_eq!(p.free(0), pages_under(&bytes, &[0, 1]));
         drop(h);
         drop(p);
         pager.stop();
