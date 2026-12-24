@@ -601,3 +601,9 @@ scan_at_probe::scans
 +commit_durable: supdb::db::ByteArena::contig_blocks 0.0031
 +commit_buffered: supdb::db::ByteArena::contig_blocks 0.0072
 +land: supdb::db::ByteArena::with_shift 0.0008
+# A walk over a block's copy is a function of its own (`CachedBlock::walk`), so
+# that its loop has the registers to itself, where `Reader::scan_blocks` had
+# none left for it: the call and what it hands back.
++scan,scan_long: supdb::db::Reader::scan_blocks 7.4
++land: supdb::db::CachedBlock::walk 0.0491
++land_many: supdb::db::CachedBlock::walk 0.0824
