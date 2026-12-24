@@ -1142,16 +1142,15 @@ impl Pager {
     /// The share of the store the evictor was given (`PagerGrace`) goes
     /// after it is joined: where the store's own has gone before
     /// (`vault::Held`), the store ends here, on the caller's thread. In a
-    /// child the process forked there is no evictor to stop, and its locks
-    /// are as the fork found them: the share goes where its lock is free.
+    /// child the process forked there is no evictor to stop, and the
+    /// store's locks are as the fork found them: the share stays where it
+    /// is, and the store with it, until the child ends.
     pub(crate) fn leave(&self) {
         if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
             if self.pid != std::process::id() {
                 if let Ok(mut t) = self.thread.try_lock() {
                     std::mem::forget(t.take());
                 }
-                let grace = self.grace.try_write().ok().and_then(|mut g| g.take());
-                drop(grace);
                 return;
             }
             self.stop();

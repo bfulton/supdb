@@ -2859,11 +2859,11 @@ fn a_store_does_not_end_on_its_caches_evictor() {
     }
 }
 
-/// And in a child the process forked, whose locks are as the fork found
-/// them and which has no evictor, the last handle's drop ends it too.
+/// In a child the process forked, whose locks are as the fork found them,
+/// the last handle's drop returns and leaves the store as it is.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_store_ends_with_its_last_handle_in_a_forked_child() {
+fn a_store_does_not_end_in_a_forked_child() {
     let dir = std::env::temp_dir().join(format!("supdb-next-grace-child-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
@@ -2885,15 +2885,15 @@ fn a_store_ends_with_its_last_handle_in_a_forked_child() {
         unsafe { libc::alarm(20) };
         let drops = std::panic::AssertUnwindSafe(|| drop(r));
         let ok = std::panic::catch_unwind(drops).is_ok();
-        let ended = hold.ended_on.try_lock().is_ok_and(|on| on.is_some());
+        let stands = hold.ended_on.try_lock().is_ok_and(|on| on.is_none());
         // SAFETY: as above.
-        unsafe { libc::_exit(i32::from(!(ok && ended))) };
+        unsafe { libc::_exit(i32::from(!(ok && stands))) };
     }
     assert!(pid > 0, "no child");
     let mut status = 0;
     // SAFETY: a wait for the child just made.
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    assert_eq!(status, 0, "the child's store did not end");
+    assert_eq!(status, 0, "the child ended the store, or hung");
     assert!(hold.ended_on.lock().unwrap().is_none());
     drop(r);
     assert!(hold.ended_on.lock().unwrap().is_some());
