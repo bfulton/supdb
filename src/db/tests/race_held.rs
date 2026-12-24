@@ -1842,7 +1842,13 @@ fn a_shed_that_frees_nothing_yet_asks_for_no_other() {
 fn a_cache_bound_by_what_stood_beside_it_is_free_when_that_goes() {
     let d = std::env::temp_dir().join(format!("supdb-next-bound-beside-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    // Room for the fills' forms, whatever the machine reads back from its
+    // device as the test runs: with none a commit builds nothing, and a
+    // cache past its budget is bound by a later one.
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_refault_rate(0.0);
     let opts = |auto| Options {
+        zpages_inject: Some(inject.clone()),
         partition_bytes: Some(64 << 10),
         l0_trigger: 64,
         scan_cache_ahead: false,
