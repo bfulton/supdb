@@ -2117,6 +2117,16 @@ impl Maint {
             form: PathBuf,
             map: MmapBytes,
         }
+        impl Asked {
+            /// Whether asking for the file drops the records it stands for.
+            fn drops(&self) -> bool {
+                self.drop_records && self.records.is_some()
+            }
+            /// Whether the file is in already, and not asked for.
+            fn is_in(&self) -> bool {
+                map_resident_share(&self.map) >= HOT_RAW_RESIDENT
+            }
+        }
         // Before any install a partition past the line has its records
         // dropped for its form file, as the crossing left it; after one,
         // only a partition its form serves: one served raw on purpose
@@ -2125,13 +2135,7 @@ impl Maint {
         let mut beside = 0.0f64;
         let asked: Vec<Asked> = {
             let _op = self.op();
-            for s in self.segs().iter() {
-                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
-                if s.level == 0 || (installed && s.z.get().is_none()) {
-                    beside += s.records_resident() * s.foot().1 as f64;
-                }
-            }
-            self.segs()
+            let asked: Vec<Asked> = (self.segs())
                 .iter()
                 .filter(|s| {
                     s.level > 0
@@ -2149,7 +2153,18 @@ impl Maint {
                         map,
                     })
                 })
-                .collect()
+                .collect();
+            for s in self.segs().iter() {
+                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
+                let dropped = asked
+                    .iter()
+                    .any(|a| a.drops() && !a.is_in() && a.seg == self.dir.join(&s.name));
+                if !dropped {
+                    let (hash, records) = s.foot();
+                    beside += s.records_resident() * hash.saturating_add(records) as f64;
+                }
+            }
+            asked
         };
         let size: u64 = asked.iter().map(|a| map_len(&a.map) as u64).sum();
         if size == 0 {
@@ -2167,7 +2182,7 @@ impl Maint {
         };
         let ask_again = || {
             for a in &asked {
-                if map_resident_share(&a.map) >= HOT_RAW_RESIDENT {
+                if a.is_in() {
                     continue;
                 }
                 match (a.drop_records, a.records, vault::open(&a.seg)) {
@@ -5306,6 +5321,9 @@ impl Maint {
         // its plan (`z_coded_record`), before the body was known: a stride
         // file is on no record (`z_coded_entry`).
         if let Ok(zfile::Outcome::Built(b)) = &outcome {
+            if !convert {
+                self.z_report.spent += std::time::Duration::from_micros(b.wall_us);
+            }
             if b.coding != zfile::FileCoding::Stride && !convert {
                 let seg = live.as_ref().unwrap_or(&seg);
                 let (block, stride) = self.z_block_built;
@@ -5315,9 +5333,6 @@ impl Maint {
                 );
             }
             if !z_on_record(b) {
-            if !convert {
-                self.z_report.spent += std::time::Duration::from_micros(b.wall_us);
-            }
                 self.z_ahead_coding.remove(&zfile::zpg_name(id, end));
             }
         }

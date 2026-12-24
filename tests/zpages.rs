@@ -12278,7 +12278,9 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
                 model.get_mut(&k).unwrap().push(v);
             }
             db.commit().unwrap();
+            let landed = db.tables_landed();
             db.seal().unwrap();
+            common::wait_past("the piece's landing", landed, || db.tables_landed());
             let mut seen = 0usize;
             db.scan(b"", 2000, kv(&mut |_, _| seen += 1)).unwrap();
             let (_, ords) = resident_under(&dir, "ord-");
@@ -12410,6 +12412,78 @@ fn a_settle_brings_in_the_form_files_of_partitions_merged_since_the_ask() {
     let r = db.reader().unwrap();
     check(&r, &model, &some, what);
     drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A settle between the crossing and the install asks again for no file that
+/// does not fit beside the records that stand: those of a partition whose
+/// form file is in the cache already, which the ask passes by, and under a
+/// cipher every partition's, which no ask drops.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settle_after_the_crossing_counts_the_records_that_stand() {
+    standing_records(false);
+    #[cfg(feature = "cipher")]
+    standing_records(true);
+}
+
+#[cfg(target_os = "linux")]
+fn standing_records(cipher: bool) {
+    let what = format!("standing records, cipher {cipher}");
+    let name = format!("auto-join-standing-{cipher}");
+    let (dir, mut db, _, inject, raw) = land_store_with(&name, 50, |o| {
+        #[cfg(feature = "cipher")]
+        if cipher {
+            o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                common::Gcm::new(&[0x5a; 32]),
+                common::Gcm::new,
+            ));
+        }
+        o.zpages_cover_resident = false;
+        o.zpages_suspect_at_crossing = false;
+        o.zpages_attach_eager = false;
+    });
+    inject.set_budget(raw * 3 / 2);
+    assert!(
+        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
+        "{what}: built ahead: {:?}",
+        db.zpage_counts()
+    );
+    inject.set_budget(raw * 2 / 3);
+    assert!(
+        tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
+        "{what}: swapped: {:?}",
+        db.zpage_counts()
+    );
+    let mut bytes = 0u64;
+    db.scan(b"", usize::MAX, kv(&mut |_, v| bytes += v.len() as u64))
+        .unwrap();
+    let c = db.zpage_counts();
+    assert!(bytes > 0 && c.sel_installs == 0, "{what}: {c:?}");
+    // The files in the cache; or, under a cipher, their envelopes out.
+    let mut forms = 0;
+    for p in common::store_paths(&dir) {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("zpg-") || name.ends_with(".z") {
+            forms += common::store_len(&p);
+            if cipher {
+                evict(&p);
+            } else {
+                use std::os::unix::fs::FileExt;
+                let (file, at, len) = common::store_place(&p);
+                let f = std::fs::File::open(file).unwrap();
+                f.read_exact_at(&mut vec![0; len as usize], at).unwrap();
+            }
+        }
+    }
+    assert!(forms > 0, "{what}: no form file");
+    let (_, ords) = resident_under(&dir, "ord-");
+    inject.hold_asked(100);
+    inject.set_budget(forms + ords + bytes / 2);
+    db.settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!((c.ask_joins, c.ask_join_reasks), (1, 0), "{what}: {c:?}");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -12988,6 +13062,15 @@ fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() {
+    for cipher in [false, true] {
+        if cfg!(feature = "cipher") || !cipher {
+            finish_coding_taken_back(cipher);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_coding_taken_back(cipher: bool) {
     assert!(Options::default().zpages_build_at_finish);
     let (dir, mut db, mut model, inject) = auto_store_with(
         &format!("coding-repick-finish-{cipher}"),
@@ -13000,6 +13083,13 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
             o.zpages_ahead_builders = 8;
             o.partition_bytes = Some(1 << 20);
             o.l0_trigger = 1;
+            #[cfg(feature = "cipher")]
+            if cipher {
+                o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                    common::Gcm::new(&[0x5a; 32]),
+                    common::Gcm::new,
+                ));
+            }
         },
         |_| {},
     );
@@ -13062,15 +13152,6 @@ fn a_form_file_built_at_a_merges_finish_in_a_coding_taken_back_is_built_again() 
     // Every live partition served, by the files installed now
     // (`ZCounts::form_files`) and not by the attaches ever made, which the
     // partitions the merges retired attached once each: seven attaches over
-    for cipher in [false, true] {
-        if cfg!(feature = "cipher") || !cipher {
-            finish_coding_taken_back(cipher);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn finish_coding_taken_back(cipher: bool) {
     // six partitions read every partition served with the two outputs of
     // the merge not yet attached, and with nothing given back yet. A settle
     // joins the finish builds and attaches nothing.
@@ -13083,13 +13164,6 @@ fn finish_coding_taken_back(cipher: bool) {
     );
     let c = db.zpage_counts();
     assert!(
-            #[cfg(feature = "cipher")]
-            if cipher {
-                o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
-                    common::Gcm::new(&[0x5a; 32]),
-                    common::Gcm::new,
-                ));
-            }
         c.finish_builds >= 1 && c.ahead_recoded >= 1,
         "the outputs built at their finish raw-tailed given back: {c:?}"
     );
