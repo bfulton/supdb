@@ -2370,7 +2370,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(seg.said("segment read", e))),
+                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
                 }
             }
         }
@@ -2497,7 +2497,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, None), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(seg.said("segment read", e))),
+                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
                 }
             }
         }
@@ -2587,7 +2587,7 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
                 {
                     Ok(k) => below = k,
-                    Err(e) => return Some(Err(seg.said("segment read", e))),
+                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
                 }
             }
         }
