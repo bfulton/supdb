@@ -1149,13 +1149,13 @@ impl Db {
     /// the clear the segments' ordered indexes are taken so too.
     ///
     /// What the open replays from the log is visible from the open on, and
-    /// durable once the open has returned, under every `SyncPolicy`: after a
-    /// process kill it is read out of the page cache, where a power cut can
-    /// still take it, so the open syncs each log file it replayed a frame
-    /// of, and fails where that sync does. A log file that begins
-    /// with a sector of zeroes, the first page of a file no sync ever
-    /// covered and a power cut lost, is a log with nothing in it; a header
-    /// that is neither a log's nor zeroes over its first sector is refused.
+    /// durable once the open has returned, under every `SyncPolicy`: a power
+    /// cut can still take it out of the device's own cache, so the open syncs
+    /// each log file it replayed a frame of, and fails where that sync does. A
+    /// log file that begins with a sector of zeroes, the first page of a file
+    /// no sync ever covered and a power cut lost, is a log with nothing in it;
+    /// a header that is neither a log's nor zeroes over its first sector is
+    /// refused.
     ///
     /// Both manifest slots are fdatasynced as the open found them before it
     /// removes any file the slot it takes does not name -- under a cipher,
@@ -1752,8 +1752,8 @@ impl Db {
         // the same file. But one that is all that says where its run starts
         // (`Db::run_start_by_name`) stands until the finish has written the
         // run a note and a slot names its piece (`placing`). The other
-        // segments no slot names go once those the slot names check
-        // out (`unnamed`, below).
+        // segments no slot names go once those the slot names check out
+        // (`unnamed`, below).
         let linked = |name: &String| {
             Db::name_id(name).is_some_and(|id| {
                 let tmp = format!("direct-{id:08}.tmp");
