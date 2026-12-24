@@ -2500,3 +2500,429 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A store of forms past what an operation frees itself, published and
+/// current, its commits' passes on the writer's thread.
+fn wide_forms(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
+    let (dir, mut db) = fixture(name, opts);
+    for k in 0..40_000u32 {
+        db.put(&k.to_be_bytes(), &[1; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let all = |r: &Reader| r.scan(b"", usize::MAX, |_, _| ()).unwrap();
+    let r = db.reader().unwrap();
+    for from in 0..16 {
+        all(&db);
+        all(&r);
+        for k in (from * 2500..(from + 1) * 2500).step_by(8) {
+            db.put(&u32::to_be_bytes(k), &[2; 1000]);
+        }
+        db.commit().unwrap();
+    }
+    db.settle().unwrap();
+    // A landing's state has none until the next pass.
+    for _ in 0..8 {
+        if db.forms_in_states().0 > 2 << 20 {
+            break;
+        }
+        all(&db);
+        all(&r);
+        db.put(&0u32.to_be_bytes(), &[2; 1000]);
+        db.commit().unwrap();
+    }
+    drop(r);
+    let bytes = db.forms_in_states().0;
+    assert!(bytes > 2 << 20, "premise: {bytes} bytes published");
+    (dir, db)
+}
+
+/// A state replaced while a pin holds it, and the pin gone with nothing
+/// swept: the next sweep, whoever's, finds it. Returned is its table, which
+/// nothing else holds.
+fn state_left_waiting(db: &mut Db) -> std::sync::Weak<MemTable> {
+    let sh = db.shared.clone();
+    let slot = sh.readers.claim().unwrap();
+    sh.readers.pin(slot);
+    let table = std::sync::Arc::downgrade({
+        let _op = db.op();
+        db.mem()
+    });
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert!(db.shared.retired.len() > 1, "premise: held by the pin");
+    assert!(table.strong_count() > 1, "premise: by more states than one");
+    FORMS_FREED.set(0);
+    sh.readers.unpin(slot);
+    sh.readers.release(slot);
+    table
+}
+
+/// Commits' passes on the writer's thread, the segment work on its own.
+pub(super) fn threaded() -> Options {
+    Options {
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    }
+}
+
+/// The trim thread held at the head of its turn, before it frees or takes an
+/// ask, and standing there once this returns where one runs; or let go.
+pub(super) fn hold_frees(sh: &Shared, on: bool) {
+    let [hold, stands] = &sh.free_hold;
+    hold.store(on, AtomicOrdering::Release);
+    if let Some(t) = sh.trim_thread.get() {
+        t.unpark();
+        crate::bytes::wait_for("the thread at the hold", || {
+            stands.load(AtomicOrdering::Acquire) == on
+        });
+    }
+}
+
+/// Every sweep of `list` done with what no pin holds: the segment work's
+/// thread pins and sweeps as it likes.
+fn swept<T>(sh: &Shared, list: &RetireList<T>) {
+    crate::bytes::wait_for("the list swept", || {
+        list.sweep(&sh.readers);
+        list.len() == 0
+    });
+}
+
+/// The forms states handed over that are not freed yet.
+fn states_forms_waiting(sh: &Shared) -> usize {
+    let mut n = 0;
+    let states = &sh.readers.freer.states;
+    states.census(&sh.readers, |f| {
+        let slots = f.forms.0.iter().flat_map(|f| f.iter());
+        n += slots
+            .filter(|s| !s.load(AtomicOrdering::Relaxed).is_null())
+            .count();
+    });
+    n
+}
+
+/// A commit whose end finds a replaced state no pin holds any more frees
+/// none of its forms: the trim thread does, which the commit has not waited
+/// for. The state's table goes at once, whose blocks are the next one's.
+#[test]
+fn a_commit_frees_no_replaced_states_forms_itself() {
+    for stride in [Options::default().forms_trim_bytes, 0] {
+        let (dir, mut db) = wide_forms(
+            "aside-commit",
+            Options {
+                forms_trim_bytes: stride,
+                ..threaded()
+            },
+        );
+        let sh = db.shared.clone();
+        hold_frees(&sh, true);
+        let table = state_left_waiting(&mut db);
+        db.put(&1u32.to_be_bytes(), &[3; 100]);
+        db.commit().unwrap();
+        swept(&sh, &sh.retired);
+        assert_eq!(FORMS_FREED.get(), 0, "forms freed by the commit's thread");
+        crate::bytes::wait_for("the table freed", || table.strong_count() == 0);
+        assert!(states_forms_waiting(&sh) > 0, "handed over");
+        assert!(db.forms_in_states().1, "and said to be held");
+        hold_frees(&sh, false);
+        crate::bytes::wait_for("the frees", || states_forms_waiting(&sh) == 0);
+        assert_eq!(FORMS_FREED.get(), 0);
+        db.close().unwrap();
+        drop(sh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// What the thread has not freed as the store closes the close frees.
+#[test]
+fn a_close_frees_what_was_handed_over() {
+    let (dir, mut db) = wide_forms("aside-close", threaded());
+    let sh = db.shared.clone();
+    hold_frees(&sh, true);
+    state_left_waiting(&mut db);
+    db.put(&1u32.to_be_bytes(), &[3; 100]);
+    db.commit().unwrap();
+    swept(&sh, &sh.retired);
+    let waiting = states_forms_waiting(&sh);
+    assert!(waiting > 0, "handed over");
+    assert_eq!(FORMS_FREED.get(), 0);
+    db.close().unwrap();
+    assert!(FORMS_FREED.get() >= waiting as u64, "freed by the close");
+    assert_eq!(states_forms_waiting(&sh), 0);
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two states with one segment between them, which a merge has replaced and
+/// nothing else holds: a commit that finds both frees neither the segment
+/// nor its file's blocks, whichever state goes first.
+#[test]
+fn a_commit_frees_no_replaced_segments_itself() {
+    let (dir, mut db) = fixture(
+        "aside-segs",
+        Options {
+            direct_ingest: false,
+            ..threaded()
+        },
+    );
+    let round = |db: &mut Db| {
+        for k in 0..4000u32 {
+            db.put(&k.to_be_bytes(), &[1; 1000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+    };
+    round(&mut db);
+    let sh = db.shared.clone();
+    let seg = {
+        let _op = db.op();
+        db.segs()[0].clone()
+    };
+    // Its count as this test's alone: replaced, and every state that held it
+    // gone.
+    for _ in 0..50 {
+        round(&mut db);
+        if std::sync::Arc::strong_count(&seg) == 1 {
+            break;
+        }
+    }
+    assert_eq!(std::sync::Arc::strong_count(&seg), 1, "premise: the last");
+    assert!(seg.file_bytes() >= FREED_HERE as u64, "premise: much");
+    let states: Vec<_> = {
+        let _op = db.op();
+        let fresh = db.state().mem.clone();
+        let made = (0..2).map(|_| {
+            let mut st = Db::frozen_over(db.state(), &fresh, None);
+            st.segs = vec![seg.clone()];
+            Box::new(st)
+        });
+        made.collect()
+    };
+    let weak = std::sync::Arc::downgrade(&seg);
+    drop(seg);
+    hold_frees(&sh, true);
+    for st in states {
+        sh.retired.push(0, sh.readers.bump(), st);
+    }
+    db.put(&1u32.to_be_bytes(), &[3; 100]);
+    db.commit().unwrap();
+    swept(&sh, &sh.retired);
+    assert_eq!(weak.strong_count(), 1, "handed over");
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || weak.strong_count() == 0);
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store with no thread of its own frees them where it finds them.
+#[test]
+fn an_inline_store_frees_its_replaced_states_itself() {
+    let (dir, mut db) = wide_forms("aside-inline", inline());
+    let table = state_left_waiting(&mut db);
+    PARTS_READ.set(0);
+    db.put(&1u32.to_be_bytes(), &[3; 100]);
+    db.commit().unwrap();
+    assert!(FORMS_FREED.get() > 0, "freed by the commit's thread");
+    assert_eq!(PARTS_READ.get(), 0, "and not weighed for a hand-over");
+    assert_eq!(table.strong_count(), 0);
+    assert!(db.shared.trim_thread.get().is_none(), "no thread");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A form of `bytes`, as the count has it, retired with no pin to hold it,
+/// and swept.
+pub(super) fn form_swept(sh: &Shared, bytes: usize) {
+    let form = std::sync::Arc::new(Cached::Wide(WideBlock {
+        sorted: Vec::new(),
+        seen: 0,
+        covered: false,
+        walks: 0,
+        rent_keys: 0,
+        heavy: false,
+        short: false,
+    }));
+    let form = Box::into_raw(Box::new(CanonicalForm { form, bytes, at: 0 }));
+    let list = &sh.retired_forms;
+    list.push(REACHED_OPEN, sh.readers.bump(), RetiredForm(form));
+    swept(sh, list);
+}
+
+/// What is handed over is counted until it is freed, by the bound on the
+/// forms and by the census; what is little goes at once, on the sweep's
+/// thread, and so does everything once the store has closed.
+#[test]
+fn forms_handed_over_are_counted_until_they_are_freed() {
+    let (dir, db) = fixture("aside-bytes", threaded());
+    let sh = db.shared.clone();
+    let bytes = || sh.retired_forms.bytes.load(AtomicOrdering::Relaxed);
+    let seen = || {
+        let mut n = 0;
+        sh.retired_forms.census(&sh.readers, |f| {
+            // SAFETY: the list's, while its census runs.
+            n += unsafe { &*f.0 }.bytes;
+        });
+        n
+    };
+    FORMS_FREED.set(0);
+    form_swept(&sh, FREED_HERE - 1);
+    assert_eq!((FORMS_FREED.get(), bytes()), (1, 0), "little");
+    assert!(sh.trim_thread.get().is_none(), "no thread for it");
+    hold_frees(&sh, true);
+    form_swept(&sh, FREED_HERE);
+    assert_eq!((FORMS_FREED.get(), bytes()), (1, FREED_HERE), "handed over");
+    assert_eq!(seen(), FREED_HERE, "in the census");
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the thread to free it", || bytes() == 0);
+    assert_eq!((FORMS_FREED.get(), seen()), (1, 0));
+    // And of a thread that has nothing else to wake for.
+    for _ in 0..20 {
+        form_swept(&sh, FREED_HERE);
+        crate::bytes::wait_for("the thread woken", || bytes() == 0);
+    }
+    // Before the look asked for past it, which is held as it begins.
+    let begun = || sh.trim_begun.load(AtomicOrdering::Acquire);
+    let was = begun();
+    hold_frees(&sh, true);
+    db.hold_trim(true);
+    form_swept(&sh, FREED_HERE);
+    sh.ask_trim();
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the look", || begun() > was);
+    assert_eq!(bytes(), 0, "freed before the look");
+    db.hold_trim(false);
+    // And where the thread's turn came while a census had it in its hands.
+    hold_frees(&sh, true);
+    form_swept(&sh, FREED_HERE);
+    sh.retired_forms.census(&sh.readers, |_| {
+        let was = begun();
+        sh.ask_trim();
+        hold_frees(&sh, false);
+        crate::bytes::wait_for("the turn", || begun() > was);
+    });
+    crate::bytes::wait_for("the census's frees", || bytes() == 0);
+    assert_eq!(FORMS_FREED.get(), 1);
+    db.close().unwrap();
+    form_swept(&sh, FREED_HERE);
+    assert_eq!((FORMS_FREED.get(), bytes()), (2, 0), "past the close");
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The refill owed for forms given up is asked for by the look made after
+/// their frees, not by one that had begun: that one leaves the word.
+#[test]
+fn a_look_begun_before_the_frees_leaves_their_refill_to_the_next() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let (dir, db) = fixture("aside-refill", threaded());
+    let sh = db.shared.clone();
+    let is = |f: &std::sync::atomic::AtomicBool| f.load(AtomicOrdering::Acquire);
+    hold_frees(&sh, true);
+    form_swept(&sh, FREED_HERE);
+    db.hold_trim(true);
+    let was = sh.trim_begun.load(AtomicOrdering::Acquire);
+    sh.ask_trim();
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("a look begun", || {
+        sh.trim_begun.load(AtomicOrdering::Acquire) > was
+    });
+    // Past the frees of its turn, and to stand at the head of the next.
+    let [hold, stands] = &sh.free_hold;
+    hold.store(true, AtomicOrdering::Release);
+    form_swept(&sh, FREED_HERE);
+    sh.owe_trim(1);
+    sh.trim_swept();
+    assert!(is(&sh.trim_refills), "premise: asked");
+    db.hold_trim(false);
+    crate::bytes::wait_for("the next turn", || is(stands));
+    assert!(is(&sh.trim_refills), "left for the look past the frees");
+    let looks = sh.trim_begun.load(AtomicOrdering::Acquire);
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("that look", || {
+        sh.trim_begun.load(AtomicOrdering::Acquire) > looks
+    });
+    assert!(!is(&sh.trim_refills), "taken by it");
+    // Nor taken by a turn that only frees, its word still to come.
+    sh.trim_refills.store(true, AtomicOrdering::Release);
+    form_swept(&sh, FREED_HERE);
+    let bytes = &sh.retired_forms.bytes;
+    crate::bytes::wait_for("the frees", || bytes.load(AtomicOrdering::Relaxed) == 0);
+    assert!(is(&sh.trim_refills), "left for the look asked for");
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sweep waits for no lock another thread holds to start the thread that
+/// would free for it: it frees where it is.
+#[test]
+fn a_sweep_waits_for_no_start_of_the_trim_thread() {
+    let (dir, db) = fixture("aside-lock", threaded());
+    let sh = db.shared.clone();
+    let (held, go) = (std::sync::Barrier::new(2), std::sync::mpsc::channel::<()>());
+    let (done, over) = go;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let over = over;
+            let _slot = sh.trimmer.lock().unwrap();
+            held.wait();
+            // An end for a sweep that does wait.
+            let _ = over.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        held.wait();
+        FORMS_FREED.set(0);
+        form_swept(&sh, FREED_HERE);
+        assert_eq!(FORMS_FREED.get(), 1, "freed here");
+        drop(done);
+    });
+    assert!(sh.trim_thread.get().is_none(), "none started");
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A close waits for the trim thread holding nothing of the store's cache.
+#[test]
+fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
+    // In the clear there is no cache to hold.
+    for (name, opts) in each_store().into_iter().skip(1) {
+        let opts = Options {
+            forms_to_fit: true,
+            publish_in_background: true,
+            ..opts
+        };
+        let (dir, db) = fixture(&format!("aside-join-{name}"), opts);
+        let sh = db.shared.clone();
+        assert!(sh.trim_thread.get().is_some(), "premise: the thread");
+        let slot = db.pin_slot.expect("the writer's slot");
+        let (gate, gone) = (
+            sh.trim_gate.clone(),
+            std::sync::atomic::AtomicBool::new(false),
+        );
+        std::thread::scope(|s| {
+            let shut = gate.lock().unwrap();
+            s.spawn(|| {
+                drop(db);
+                gone.store(true, AtomicOrdering::Release);
+            });
+            // The join of the trim's thread is the first wait of a close with
+            // nothing in flight; the thread is at its gate until `shut` goes.
+            let idle = || sh.readers.page_is_idle_at(&sh.readers.slots[slot]);
+            crate::bytes::wait_for("the close to join it", || sh.trimmer.lock().unwrap().closed);
+            let t = std::time::Instant::now();
+            while !idle() && t.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            let (idle, gone) = (idle(), gone.load(AtomicOrdering::Acquire));
+            drop(shut);
+            assert!(idle && !gone, "{name}: idle {idle}, gone {gone}");
+        });
+        drop(sh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

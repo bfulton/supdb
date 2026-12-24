@@ -28,8 +28,8 @@ use super::{
     name_and_read, publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped,
     retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock,
     stop_over, sweep_quiet_lists, take_waiting, tell_and_take, write_begins, write_is_out,
-    write_nests, write_reads_closed, CommitMarks, QuietEnd, QuietList, Readers, RetireList,
-    REACHED_OPEN,
+    write_nests, write_reads_closed, CommitMarks, Freer, QuietEnd, QuietList, Readers, RetireList,
+    RetireNode, REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -850,6 +850,28 @@ fn an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first() {
         reader.join().unwrap();
         w.retired.sweep(&w.readers);
         assert_eq!(w.retired.len(), 0, "an item left behind past every pin");
+    });
+}
+
+/// What a sweep hands over (`RetireList::hand`) beside the store's close:
+/// the giver puts it and reads whether the store is open, the close says it
+/// is not and then looks at what was put. One of them frees it, whichever
+/// way the two cross.
+#[test]
+fn what_is_handed_over_beside_a_close_is_freed_by_one_of_the_two() {
+    model(3, || {
+        let w = World::new(1);
+        let freer = Arc::new(Freer::default());
+        freer.open.store(true, Release);
+        let p = w.make();
+        let (l, f, given) = (w.clone(), freer.clone(), p as usize);
+        let giver = loom::thread::spawn(move || {
+            let node = RetireNode::alone(Gone(given as *mut Payload));
+            l.retired.hand(node, &f);
+        });
+        freer.close(|| w.retired.free_given());
+        giver.join().unwrap();
+        assert!(dead(p), "handed over and freed by neither");
     });
 }
 

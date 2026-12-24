@@ -11898,8 +11898,8 @@ fn the_seal_grows_with_the_store() {
 /// segment work finds the store short while its partitions' raw bytes
 /// exceed the budget the memory available leaves, here the one a test
 /// sets through the seam, and not short once the budget holds them, and
-/// the trim thread starts at the first look that finds it short and not
-/// before; without the option it never looks and no thread starts.
+/// the trim thread starts at the first look that finds it short, a store
+/// this small giving its sweeps nothing to start it for; without the option it never looks and no thread starts.
 #[test]
 fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
     let wait = |db: &Db, want: bool, what: &str| {
@@ -11925,7 +11925,9 @@ fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
         };
         let mut db = Db::create(&d, opts).unwrap();
         let val = vec![7u8; 200];
-        for k in 0..5_000u32 {
+        // Less than a megabyte, which the thread is started to free the
+        // replaced files of.
+        for k in 0..2_500u32 {
             db.append(format!("key-{k:06}").as_bytes(), &val);
         }
         db.commit().unwrap();

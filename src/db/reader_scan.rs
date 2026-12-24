@@ -1535,21 +1535,26 @@ impl Reader {
         mems.extend(st.replaced().iter().map(|m| (3, m.clone())));
         let mut rets = FormTally::default();
         let mut rets_n = 0u64;
-        self.shared.retired.census(rd, |b| {
-            rets_n += 1;
-            if !b.forms_moved.load(AtomicOrdering::Relaxed) {
-                for slot in b.forms.iter().flat_map(|f| f.iter()) {
-                    let p = slot.load(AtomicOrdering::Relaxed);
-                    if p.is_null() {
-                        continue;
-                    }
-                    // SAFETY: held by the retired state until it is freed.
-                    let cf = unsafe { &*p };
-                    if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
-                        rets.add(&cf.form);
-                    }
+        let mut of_state = |seen: &mut CensusSeen, forms: &[Box<[AtomicPtr<CanonicalForm>]>]| {
+            for slot in forms.iter().flat_map(|f| f.iter()) {
+                let p = slot.load(AtomicOrdering::Relaxed);
+                if p.is_null() {
+                    continue;
+                }
+                // SAFETY: held by the retired state until it is freed, or by
+                // what it handed over of itself (`State::hand_parts`).
+                let cf = unsafe { &*p };
+                if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
+                    rets.add(&cf.form);
                 }
             }
+        };
+        rd.freer
+            .states
+            .census(rd, |f| of_state(&mut seen, &f.forms.0));
+        self.shared.retired.census(rd, |b| {
+            rets_n += 1;
+            of_state(&mut seen, &b.forms);
             let sp = b.snap.load(AtomicOrdering::Relaxed);
             if !sp.is_null() && seen.snaps.insert(sp as usize) {
                 // SAFETY: as the state's forms above.

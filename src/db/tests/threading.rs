@@ -164,6 +164,46 @@ fn a_forked_childs_drop_leaves_the_memo_and_a_handed_table() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// And of what the parent's sweeps had handed to its trim thread, which the
+/// child has not: it gives that up, and hands over nothing of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_child_gives_up_what_was_handed_over() {
+    use super::snapshot_ends::{form_swept, hold_frees, threaded};
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-given-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let db = super::Db::create(&d, threaded()).unwrap();
+    let sh = db.shared.clone();
+    hold_frees(&sh, true);
+    form_swept(&sh, super::FREED_HERE);
+    let freer = &sh.readers.freer;
+    let parts = super::StateParts {
+        forms: super::StateForms(Vec::new()),
+        _segs: Vec::new(),
+    };
+    freer.states.hand(super::RetireNode::alone(parts), freer);
+    let none = || {
+        let forms = sh.retired_forms.given.load(super::AtomicOrdering::Relaxed);
+        let states = freer.states.given.load(super::AtomicOrdering::Relaxed);
+        forms.is_null() && states.is_null()
+    };
+    assert!(!none(), "premise: handed over, and not freed");
+    forked_beside_held_locks(&db, |db| {
+        let left = none();
+        form_swept(&sh, super::FREED_HERE);
+        drop(db);
+        if !(left && none()) {
+            // SAFETY: the child's end, with nothing run on the way.
+            unsafe { libc::_exit(1) };
+        }
+    });
+    hold_frees(&sh, false);
+    db.close().unwrap();
+    assert!(none(), "the parent's own are freed");
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `child` run on a copy of `of` in a forked child, every lock the store's
 /// memory goes back through, and its trim thread's, held by another thread of
 /// this process at the fork: the list of mapped blocks until the fork waits

@@ -2625,7 +2625,6 @@ impl Maint {
             let mut next = State {
                 layout,
                 forms: Reader::forms_for(&segs),
-                forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
                 forms_at: AtomicUsize::new(FORMS_AT_NONE),

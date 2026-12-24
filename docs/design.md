@@ -508,10 +508,9 @@ The threads of a store:
   less what scans used, than a rebuild takes, for an eighth of the time or
   on faults alone;
 - the **manifest thread**, which syncs the slots;
-- a segment writer's **helper**, which syncs a file in slices as it is
-  written;
+- a segment writer's **helper**, which syncs a file as it is written;
 - **form builders**, and threads that warm a form file into the page cache,
-  sample partitions, and give freed pages back;
+  sample partitions, and free replaced states and trim;
 - under a cipher, the cache's evictor.
 
 ## Crashes

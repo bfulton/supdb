@@ -919,3 +919,13 @@ scan_at_probe::scans
 # the stack in `emit_unsealed` and one call's arguments pushed in `scan`.
 +work: supdb::db::Reader::emit_unsealed 1.69
 +work: supdb::db::Reader::scan 0.669
+# A sweep asks what freeing what it found would take, and hands what is much to
+# the trim thread, which a commit does not wait for (`Freer`).
++load_buffered: supdb::db::RetireList::free 0.0107
++land: supdb::db::RetireList::free 0.0069
++land_many: supdb::db::RetireList::free 0.0137
++land: supdb::db::RetireList::sweep_taking 0.0025
++land_many: supdb::db::RetireList::sweep_taking 0.0044
++land: <<supdb::db::RetireList>::new::{closure#2} as core::ops::function::FnOnce>::call_once (over the engine) 0.0011
++land: core::ptr::drop_glue (over the engine) 0.1435
++land: supdb::db::Reader::abandon_forms 0.0009

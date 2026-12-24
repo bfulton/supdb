@@ -87,6 +87,9 @@
 #                     at (`RetireList::take_back`): retired again by its
 #                     later owner's birth it is past the end of the snapshot
 #                     that reads it, and the next sweep frees it;
+#   given             the close's look at what was handed over before it
+#                     says it closes (`Freer::close`): what is handed over
+#                     between them is left to a thread that is gone;
 #   a close           the flag relaxed and the bump relaxed at a scan's close
 #                     (`close_to_writes`): a write that read the table open
 #                     beside a close that read its pin out. The flag
@@ -205,6 +208,7 @@ db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing
 db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
 db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first
+db::loom_models::what_is_handed_over_beside_a_close_is_freed_by_one_of_the_two
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
@@ -597,6 +601,15 @@ red birth src/db.rs db::loom_models::an_item_a_later_owner_asks_for_is_held_for_
 if found.is_none() && n.born == born && want(&n._item) {
 =>
 if found.is_none() && n.born <= born && want(&n._item) {
+EOF
+
+red given src/db.rs db::loom_models::what_is_handed_over_beside_a_close_is_freed_by_one_of_the_two \
+  "handed over and freed by neither" <<'EOF'
+        self.open.store(false, AtomicOrdering::Release);
+        last();
+=>
+        last();
+        self.open.store(false, AtomicOrdering::Release);
 EOF
 
 red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for \

@@ -2656,7 +2656,7 @@ pub struct Options {
     /// held, tens of milliseconds for an arena of tens of thousands of
     /// small free chunks, and a thread that allocates or frees in it
     /// waits meanwhile -- the thread that freed the forms among them.
-    /// Zero is never. There is no trim where the allocator is not
+    /// Zero is never: the thread then only frees what replaced states leave. There is no trim where the allocator is not
     /// glibc's, or is older than 2.33, which has no `mallinfo2` to count
     /// the free bytes by; the engine does not link against it, so such a
     /// build still links.
@@ -2674,7 +2674,8 @@ pub struct Options {
     /// once a second and publishes what it finds; inline, it never looks
     /// and the forms are not fitted. A store that fits is never short, so
     /// in core the option changes nothing; the trim thread starts at the
-    /// look that first finds the store short, or where forms are given up.
+    /// look that first finds the store short, where forms are given up, or
+    /// where a replaced state leaves more than its sweep frees itself.
     /// Under 1.25 GiB at ten
     /// million keys it read E 1.11x and 1.31x in two sittings, the
     /// point-read mixes 0.78-1.11x, unresolved, and the lag sweep's

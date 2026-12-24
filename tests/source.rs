@@ -10734,8 +10734,9 @@ const THREADS: &[(&str, &str)] = &[
     ("src/db.rs", "SyncHelper::spawn"),
     // Joined by its writer's finish, on a counted thread.
     ("src/db.rs", "WriterHelper::spawn"),
-    // Touches no file, and joined by the close (`Db::stop_trimmer`).
-    ("src/db.rs", "start_trimmer"),
+    // Reads and writes no file: it lets go the last mappings of files a
+    // merge replaced. Joined by the close (`Db::stop_trimmer`).
+    ("src/db.rs", "start_trim_thread"),
     // Joined before the call that makes them returns.
     ("src/db.rs", "in_order"),
     ("src/flatindex.rs", "on_threads"),

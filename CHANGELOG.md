@@ -88,6 +88,10 @@ the open, and refuses a newer one by its version.
   `settle` and `close`, and its drop writes nothing.
 - `Db::checkpoint` to a place another checkpoint is being made at answers
   `ErrorKind::Locked`.
+- `count` of a key with many values not yet sealed no longer walks them: its time
+  does not follow their number.
+- `put_if` and `delete_if` read the key's newest value alone, so a condition on a
+  key with many values costs what one on a key with few does.
 - `count_fixed` and `scan_counts_fixed` answer only a count the key's records
   state.
 - `read_all`, `count`, `count_hashed`, `intersect_fixed`, `scan_counts`,

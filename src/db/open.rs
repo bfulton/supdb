@@ -530,7 +530,6 @@ impl Db {
                 .collect();
             let state = State {
                 forms: Reader::forms_for(&segs),
-                forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(0),
                 forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -871,6 +870,8 @@ impl Db {
                 trimmer: std::sync::Mutex::new(TrimSlot::default()),
                 trim_hold: std::sync::atomic::AtomicBool::new(false),
                 trim_begun: AtomicU64::new(0),
+                #[cfg(test)]
+                free_hold: Default::default(),
             });
             shared.list()?;
             // The cache's evictor waits out this table's readers from here on
@@ -2731,7 +2732,6 @@ impl Db {
             .collect();
         let state = State {
             forms: Reader::forms_for(&segs),
-            forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(0),
             forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -3055,6 +3055,8 @@ impl Db {
             trimmer: std::sync::Mutex::new(TrimSlot::default()),
             trim_hold: std::sync::atomic::AtomicBool::new(false),
             trim_begun: AtomicU64::new(0),
+            #[cfg(test)]
+            free_hold: Default::default(),
         });
         shared.list()?;
         // The cache's evictor waits out this table's readers from here on
