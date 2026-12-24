@@ -3344,6 +3344,26 @@ impl Vault {
         Ok(page)
     }
 
+    /// The views of `name`'s envelope let go, under every name over it: another
+    /// file stands in its place, and the next view is of that one. A view
+    /// kept would read the file that was for as long as the store is open,
+    /// and what the new one holds would be found at the next open.
+    fn view_anew(&self, name: &str) {
+        let mut files = self.files();
+        let Some(d) = files.get(name).and_then(|e| e.disk.clone()) else {
+            return;
+        };
+        let over = |e: &&mut Entry| e.disk.as_ref().is_some_and(|x| x.same(&d));
+        let gone: Vec<_> = files
+            .values_mut()
+            .filter(over)
+            .map(|e| e.page.take())
+            .collect();
+        // Freed with the lock given back.
+        drop(files);
+        drop(gone);
+    }
+
     fn len(&self, name: &str) -> Result<u64> {
         let disk = {
             let files = self.files();
@@ -7122,6 +7142,10 @@ pub(crate) fn copy_held(path: impl AsRef<Path>) -> Result<bool> {
     copied_anew(&f, &at, &tmp).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
+    #[cfg(feature = "cipher")]
+    if let Behind::Vault(v, name) = behind(path) {
+        v.view_anew(&name);
+    }
     unguard(path)?;
     Ok(true)
 }
