@@ -2833,7 +2833,6 @@ impl Maint {
                 .map(|n| self.dir.join(n))
                 .collect()
         };
-        let _io = self.r.unlend();
         let mut tries = UNLINKS_A_TURN;
         self.unlinks_owed.retain_mut(|o| {
             if live.contains(&o.path) {

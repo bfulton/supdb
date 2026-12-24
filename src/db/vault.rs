@@ -7033,7 +7033,11 @@ fn unguard(path: &Path) -> Result<()> {
     };
     let g = guard_path(path);
     let r = match locate(&g) {
-        None => std::fs::remove_file(&g),
+        None => {
+            #[cfg(all(test, target_os = "linux"))]
+            tests::unlink_fails(&g)?;
+            std::fs::remove_file(&g)
+        }
         Some((v, name)) if passes(&name) => std::fs::remove_file(v.real().join(name)),
         Some((v, name)) => v.remove(&name),
     };
@@ -7047,7 +7051,14 @@ fn unguard(path: &Path) -> Result<()> {
 }
 
 /// `std::fs::rename`. The file's guard goes before its old name does, and
-/// is looked for again once that has gone, as at a removal.
+/// is looked for again once that has gone, as at a removal. An error is so
+/// not always of a file that stands where it did: where the guard found at
+/// the second look cannot be unlinked, the file is under `to` already. A
+/// caller that takes the error as "not renamed" leaves a file no manifest
+/// names, as a kill after the rename does, and the open sweeps it. Only a
+/// log file kept as the spare is renamed under a name that can have a
+/// guard: a seal, a merge and a form's build each rename a temp name of
+/// their own.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     door("renames a file");
     let (from, to) = (from.as_ref(), to.as_ref());
@@ -8446,9 +8457,9 @@ pub(crate) mod tests {
 
     /// What a test does at a removal between the guard's unlink and the
     /// file's, or once a guard's link is made.
-    type GuardHook = Box<dyn FnOnce() + Send>;
+    pub(crate) type GuardHook = Box<dyn FnOnce() + Send>;
     static AT_LINK: Mutex<Option<(PathBuf, GuardHook)>> = Mutex::new(None);
-    static BETWEEN_UNLINKS: Mutex<Option<(PathBuf, GuardHook)>> = Mutex::new(None);
+    pub(crate) static BETWEEN_UNLINKS: Mutex<Option<(PathBuf, GuardHook)>> = Mutex::new(None);
 
     fn take_hook(at: &Mutex<Option<(PathBuf, GuardHook)>>, path: &Path) -> Option<GuardHook> {
         let mut h = at.lock().unwrap_or_else(|e| e.into_inner());
@@ -8488,7 +8499,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         for renamed in [false, true] {
-            let f = d.join(format!("direct-0000000{}.tmp", 8 + usize::from(renamed)));
+            let f = d.join(format!("a-run-{renamed}"));
             let to = d.join(format!("renamed-{renamed}"));
             let go = {
                 let (f, to) = (f.clone(), to.clone());
@@ -8546,34 +8557,34 @@ pub(crate) mod tests {
     #[cfg(feature = "cipher")]
     #[test]
     fn a_removal_that_cannot_unlink_an_envelope_keeps_the_name() {
-        for form in [false, true] {
-            let real = dir(&format!("keepname-{form}"));
+        const HELD: &str = "par-1.sup";
+        const BESIDE: &str = "zpg-1.zpg";
+        for beside in [false, true] {
+            let real = dir(&format!("keepname-{beside}"));
             let held = Vault::create(&real, &cipher(4)).unwrap();
             let (d, v) = (held.dir(), held.vault());
-            put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
-            v.persist(&pair("par-1.sup", None), false).unwrap();
-            put(&d.join("zpg-1.zpg"), &b"a form file ".repeat(100));
-            assert!(v.persist_form("par-1.sup", "zpg-1.zpg", None).unwrap().0);
+            put(&d.join(HELD), &b"a segment ".repeat(100));
+            v.persist(&pair(HELD, None), false).unwrap();
+            put(&d.join(BESIDE), &b"built over it ".repeat(100));
+            assert!(v.persist_form(HELD, BESIDE, None).unwrap().0);
+            let on_disk = |name: &str| v.files()[name].disk.clone().unwrap().name();
+            let (own, z) = (on_disk(HELD), on_disk(BESIDE));
             // Held by no name, as one no open of the store attached is.
-            let z = v.files().remove("zpg-1.zpg").unwrap().disk.unwrap().name();
-            let seg = v.files()["par-1.sup"].disk.clone().unwrap().name();
-            let word: &'static str = String::leak(if form { z.clone() } else { seg.clone() });
-            UNLINK_FAILS.lock().unwrap().push((real.clone(), word, 1));
-            // The segment's name is in its form's as well.
-            if !form {
+            v.files().remove(BESIDE);
+            // Its own envelope's name is in the other's as well.
+            if !beside {
                 std::fs::remove_file(real.join(&z)).unwrap();
             }
-            assert!(remove_file(d.join("par-1.sup")).is_err(), "form {form}");
+            let word: &'static str = String::leak(if beside { z.clone() } else { own.clone() });
+            UNLINK_FAILS.lock().unwrap().push((real.clone(), word, 1));
+            assert!(remove_file(d.join(HELD)).is_err(), "beside {beside}");
             assert!(
-                v.files().contains_key("par-1.sup") && real.join(&seg).exists(),
-                "form {form}: forgotten, or taken without its form"
+                v.files().contains_key(HELD) && real.join(&own).exists(),
+                "beside {beside}: forgotten, or taken without the other"
             );
-            remove_file(d.join("par-1.sup")).unwrap();
-            assert!(!v.files().contains_key("par-1.sup"));
-            assert!(
-                !real.join(&seg).exists() && !real.join(&z).exists(),
-                "form {form}"
-            );
+            remove_file(d.join(HELD)).unwrap();
+            assert!(!v.files().contains_key(HELD));
+            assert!(!real.join(&own).exists() && !real.join(&z).exists());
             drop(held);
             let _ = std::fs::remove_dir_all(&real);
         }
@@ -8585,7 +8596,7 @@ pub(crate) mod tests {
         let d = std::env::temp_dir().join(format!("supdb-vault-no-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let f = d.join("direct-00000005.tmp");
+        let f = d.join("a-run");
         assert_eq!(guard(&f).err().unwrap().kind(), ErrorKind::NotFound);
         assert!(!guarded(&f));
         let _ = std::fs::remove_dir_all(&d);

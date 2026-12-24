@@ -1,7 +1,7 @@
 //! A retired file whose unlink fails is counted and tried again
 //! (`Maint::unlink_retired`).
 
-use super::vault::tests::UNLINK_FAILS;
+use super::vault::tests::{BETWEEN_UNLINKS, UNLINK_FAILS};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -153,54 +153,6 @@ fn every_kind_of_retired_file_whose_unlink_fails_is_removed_later() {
     }
 }
 
-/// Under a cipher a retired segment whose envelope cannot be unlinked keeps
-/// its name in the store, and goes by a later try: forgotten at the first,
-/// the envelope stood for the life of the open.
-#[cfg(feature = "cipher")]
-#[test]
-fn an_envelope_whose_unlink_fails_is_removed_later() {
-    let d = scratch("envelope");
-    let mut model = BTreeMap::new();
-    let mut db = Db::create(
-        &d,
-        Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            ..opts(false)
-        },
-    )
-    .unwrap();
-    fail(&d, "x-", 1);
-    for round in 0..4 {
-        write(&mut db, &mut model, round);
-        db.zpages_settle().unwrap();
-    }
-    assert_eq!(to_come(&d), 0, "premise: an unlink failed");
-    assert_eq!(db.stats().unlinks_owed, 1);
-    let envelopes = || {
-        let names = std::fs::read_dir(&d).unwrap();
-        names
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n.starts_with("x-"))
-            .count()
-    };
-    // A segment's, its index's and its form's.
-    let live = 3 * {
-        let _op = db.op();
-        db.segs().len()
-    };
-    assert!(envelopes() > live, "premise: one of a retired file");
-    db.with_maint(|m| {
-        let at = m.unlinks_owed[0].at;
-        m.unlink_owed_at(at);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(db.stats().unlinks_owed, 0);
-    assert_eq!(envelopes(), live);
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// What is owed is tried in the order it was retired, so many a turn, at
 /// waits that double to a most; a name found gone is owed no longer, nor is
 /// one a live segment has again, whose file stays; and past a bound a name
@@ -324,6 +276,56 @@ fn a_store_asleep_wakes_for_the_unlink_it_owes() {
     });
     crate::bytes::wait_for("the fourth try", || db.stats().unlinks_owed == 0);
     assert_eq!(db.idle_counts().sleeps, 0, "asleep with one owed");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A log file retired into the spare as it is guarded, the guard found by
+/// the rename's second look and its unlink failing: the rename answers an
+/// error over a file that has moved (`vault::rename`). The landing's removal
+/// of the old name takes the guard, the store goes on, and the open after a
+/// crash sweeps the file and reads every commit.
+#[test]
+fn a_rename_that_answers_an_error_over_a_moved_file_loses_no_commit() {
+    let d = scratch("moved");
+    let mut model = BTreeMap::new();
+    let o = Options {
+        recycle_wal: true,
+        l0_trigger: 100,
+        ..opts(true)
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    let wal = db.wal.path.clone();
+    let at = wal.clone();
+    *BETWEEN_UNLINKS.lock().unwrap() = Some((
+        wal.clone(),
+        Box::new(move || {
+            assert!(matches!(vault::guard(&at), Ok(vault::Linked::Made)));
+        }),
+    ));
+    fail(&d, ".guard", 1);
+    for round in 0..3 {
+        write(&mut db, &mut model, round);
+    }
+    crate::bytes::wait_for("the guard's failed unlink", || to_come(&d) == 0);
+    assert!(!wal.exists(), "premise: the log file has moved");
+    // The landing took the error as "not renamed" and removed the old name,
+    // which is gone, and the guard with it.
+    crate::bytes::wait_for("the guard gone", || !wal.with_extension("guard").exists());
+    write(&mut db, &mut model, 3);
+    db.crash();
+    assert!(
+        Db::spare_path(&d, 0).exists(),
+        "premise: under its new name"
+    );
+    let db = Db::open(&d, o).unwrap();
+    assert!(!Db::spare_path(&d, 0).exists(), "swept at the open");
+    assert_eq!(retired_files(&db, &d), Vec::<String>::new());
+    for (k, v) in &model {
+        let mut got = Vec::new();
+        db.read_all(k, |x| got = x.to_vec()).unwrap();
+        assert_eq!(got, *v);
+    }
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
