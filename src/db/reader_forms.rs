@@ -600,10 +600,9 @@ impl Reader {
     /// `abandon_asked` where the forms' word is not "not asked": an ask a
     /// step noted before, which still holds, or the word of a store under
     /// a cipher (`REST_HERE`), where the look is a rest (`build_rest`).
-    /// The writer's own fill, inside one of its operations, rests and
-    /// gives nothing up: a commit of a batch over every block, filed by
-    /// the commit, was otherwise the store read into the cache under the
-    /// commit's one pin. The thread's pass rests between the writer's ask
+    /// The writer's own fill, inside one of its operations, rests as
+    /// long as its commit may and then gives its forms up
+    /// (`writer_rest`). The thread's pass rests between the writer's ask
     /// and its own pin's, and a cache crowded past the rest and a wait is
     /// one something else holds: the pass gives its forms up as it does
     /// for the tables behind its pin. Every look is between two blocks or
@@ -616,7 +615,7 @@ impl Reader {
         }
         if !self.understudy {
             if self.depth_plain() >= WRITER_OP {
-                let _ = self.build_rest();
+                return self.writer_rest();
             } else if self.outermost() {
                 self.rest_ahead();
             }
@@ -631,6 +630,47 @@ impl Reader {
             return true;
         }
         self.abandon_by_pin(now)
+    }
+
+    /// A look's rest inside one of the writer's own operations, in a store
+    /// under a cipher: `build_rest`, while the writer has worked off what
+    /// its fills have rested (`WriterRests`). Past that, with the cache
+    /// crowded still, and wherever the cache is full at the least its room
+    /// leaves it (`pager::Pager::pressed`), the forms are given up as the
+    /// thread's pass gives its own (`abandon_forms`): the caller's commit
+    /// waits for them, and the reads can do without. Whether they are. The
+    /// first look of a fill comes ahead of the first block it reads.
+    ///
+    /// Without the rest a commit that files over every block reads the
+    /// store into the cache under its one pin; without the bound it waits
+    /// at each block for as long as the readers beside it keep the cache
+    /// full. What a fill given up has not filed reads as filed nowhere:
+    /// the writer's tables go, every form the state publishes as a block
+    /// becomes the mark that says to build it, and neither the forms'
+    /// position nor their completeness moves. A scan builds what it walks,
+    /// and the first commit a scan precedes fills again, or lends its batch
+    /// to the upkeep thread, whose waits no commit pays.
+    pub(super) fn writer_rest(&self) -> bool {
+        let Some(p) = self.shared.pager.as_ref() else {
+            return false;
+        };
+        let pressed = p.pressed();
+        if !pressed && !p.crowded() {
+            // The hold taken anew, and no wait should one come due here.
+            let _ = self.build_rest_unless(|| true);
+            return false;
+        }
+        let mut rests = self.fs().rests.get().look();
+        let give_up = pressed || rests.spent();
+        if give_up {
+            p.gave_up();
+            self.fs().abandoned.set(self.shared.scans_all());
+        } else {
+            let _ = self.build_rest_unless(|| false);
+            rests.rest();
+        }
+        self.fs().rests.set(rests);
+        give_up
     }
 
     /// A look's rest inside a read, in a store under a cipher: where the
@@ -667,8 +707,16 @@ impl Reader {
     /// writer's operation, a caller's read's for a handle's outermost, and
     /// none inside a read's callback, which is lent what that read is.
     pub(super) fn bounds_rest(&self) {
-        if self.understudy || self.depth_plain() >= WRITER_OP {
+        if self.understudy {
             let _ = self.build_rest();
+        } else if self.depth_plain() >= WRITER_OP {
+            // Given up already, the walk goes on to its end, holding
+            // nothing between two keys and waiting at none.
+            if self.abandon_pending() {
+                let _ = self.build_rest_unless(|| true);
+            } else {
+                let _ = self.writer_rest();
+            }
         } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
             self.read_rest();
         }
@@ -1781,8 +1829,17 @@ impl Reader {
         // The log read and the batch settled first, which is the order a
         // snapshot may move in; then the snapshot brought current and
         // published, so the handle adopts it.
+        // Not inside a scan of the writer's own, whose callback made the
+        // handle: the scan holds the snapshot and a table of the forms for
+        // its walk. The handle makes its own of what it reads.
+        if self.fs().scan_keys.try_borrow_mut().is_err() {
+            return;
+        }
         let moved = self.sync_log();
         if moved && self.settle_pending().is_err() {
+            return;
+        }
+        if self.abandon_forms() {
             return;
         }
         // A snapshot the arena cannot be given a block for is none
@@ -1932,16 +1989,23 @@ impl Reader {
     /// Where a key's block stands: its partition, its block,
     /// whether the block is held as a copy too, the entries reads have
     /// taken from it since it was written, and the cheap form's shape.
+    /// Nothing inside the callback of a scan that walks the block's
+    /// partition, which has the forms in hand.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
         self.await_landing();
         let _e = self.entered();
+        // The records of the partition are read below, which a store under
+        // a cipher is told at a read's start.
+        if attn_paged(self.attn.get()) {
+            self.zcensus_begin(false);
+        }
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
         let seg = self.segs()[..np].get(at)?;
         let (b, _) = self.cache_owner_of(seg, key, 0);
-        let tables = self.fs().tables.borrow();
-        let held = tables.get(at)?.borrow();
+        let tables = self.fs().tables.try_borrow().ok()?;
+        let held = tables.get(at)?.try_borrow().ok()?;
         let t = held.as_ref()?;
         if b >= t.slots.len() {
             return None;
@@ -2357,6 +2421,7 @@ impl Reader {
                 }
             }
             *cache = Some((gen, snap));
+            self.keeps_list();
             // Every key created since the old snapshot is in the new one:
             // the lists that held them are emptied, and the bounds each
             // table walked are walked again on its next touch.
@@ -2410,6 +2475,12 @@ impl Reader {
                 .store(self.fs().cache_bytes.get(), AtomicOrdering::Relaxed);
         }
         if self.settle_due(true) != Some(true) {
+            return;
+        }
+        // Ahead of the first key resolved, which reads the key index: the
+        // thread's pass has made this look before it came here.
+        if !self.understudy && self.abandon_asked() {
+            self.abandon_forms();
             return;
         }
         if let Err(e) = self.fill_forms() {
@@ -5008,7 +5079,7 @@ impl Reader {
                 self.fs().copy_patches.add(usize::from(!at_rank), 1);
                 let (i, found) = if at_rank {
                     debug_assert!(
-                        key_cmp(blk.key_i(c - lo), key) == Ordering::Equal,
+                        cfg!(supdb_guided) || key_cmp(blk.key_i(c - lo), key) == Ordering::Equal,
                         "a copy's identity entry disagrees with its search"
                     );
                     (c - lo, true)
@@ -5018,9 +5089,8 @@ impl Reader {
                     let n = blk.len();
                     let past = n > 0 && key_cmp(blk.key_i(n - 1), key) == Ordering::Less;
                     if past {
-                        debug_assert_eq!(
-                            blk.lower_bound(key),
-                            n,
+                        debug_assert!(
+                            cfg!(supdb_guided) || blk.lower_bound(key) == n,
                             "a key above a copy's last entry is searched to another place"
                         );
                         self.fs().settle_short.add(1, 1);

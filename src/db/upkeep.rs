@@ -287,13 +287,13 @@ impl PaceRuns {
 
     /// The odds that the run ends at the commit just noted, as the
     /// runs that ended there and the runs that reached it, each with the
-    /// uniform prior's one and two added; past the longest count kept
-    /// apart, none is known to have ended there.
+    /// uniform prior's one and two added; from the last count, which the
+    /// longer runs share, none is known to have ended there.
     pub(super) fn ends_here(&self) -> (u64, u64) {
         let k = self.len.max(1) as usize;
         let at = k.min(PACE_RUN_HIST) - 1;
         let reached: u64 = self.ended[at..].iter().map(|&n| u64::from(n)).sum();
-        let ended = if k > PACE_RUN_HIST {
+        let ended = if k >= PACE_RUN_HIST {
             0
         } else {
             u64::from(self.ended[at])
@@ -730,6 +730,66 @@ mod pace_runs_tests {
             "past the counts kept apart, none ended here"
         );
     }
+
+    /// Runs longer than the counts kept apart share the last count and
+    /// ended at none known: the commit that comes to it is held no more
+    /// than the ones before and after. A run that ended one short of it is
+    /// known to have.
+    #[test]
+    fn long_runs_are_not_expected_to_end_at_the_last_count() {
+        let after = |runs: [usize; 2], at: usize| {
+            let mut r = PaceRuns::default();
+            for n in runs.into_iter().chain([at]) {
+                for k in 0..n {
+                    r.note(k == 0, true);
+                }
+            }
+            r.hold_pays()
+        };
+        for at in PACE_RUN_HIST - 1..=PACE_RUN_HIST + 1 {
+            assert!(!after([PACE_RUN_HIST + 6; 2], at), "at {at}");
+        }
+        assert!(after([PACE_RUN_HIST - 1; 2], PACE_RUN_HIST - 1));
+    }
+
+    /// The same of a store's commits: after two runs of eighty between
+    /// scans, no commit of the next eighty waits for the whole backlog.
+    #[test]
+    fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-pace-long-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: Upkeep::Background(1),
+                sync: SyncPolicy::Explicit,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        for i in 0..2_000u32 {
+            db.put(&i.to_be_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            db.scan(b"", 1, |_, _| ()).unwrap();
+            for k in 1..=80u32 {
+                db.put(&k.to_be_bytes(), b"w");
+                db.commit().unwrap();
+                assert_eq!(db.pace_runs.len, k, "premise: one run a scan");
+                if db.pace_runs.hold_pays() {
+                    held.push(k);
+                }
+            }
+        }
+        assert_eq!(db.pace_runs.ended[PACE_RUN_HIST - 1], 2, "premise");
+        assert_eq!(held, []);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 /// The steps a pass on the upkeep thread reads and settles in where it
 /// yields (`Options::upkeep_yields`): entries of the live log a step, or
@@ -975,6 +1035,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(0),
             slot: None,
             pin_slot,
@@ -1304,7 +1365,7 @@ pub(super) fn merge_runs<'a>(
         let r = tree[1];
         let at = runs[r].0;
         debug_assert!(
-            at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
+            cfg!(supdb_guided) || at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
             "a piece's keys over a block are in key order"
         );
         out.push(held[at]);
@@ -1673,6 +1734,7 @@ impl Db {
                         self.r.form_not_made(&e);
                     }
                 }
+                self.r.abandon_forms();
                 false
             }
             // A burst's batch lent: the thread brought within a share of
@@ -1875,6 +1937,11 @@ impl Db {
             heads_beside_copies: ld(&sh.heads_events[2]),
             merges_in_flight: sh.in_merge.load(AtomicOrdering::Acquire),
             merge_in_flight_bytes: sh.in_merge_bytes.load(AtomicOrdering::Acquire),
+            merges_put_off: ld(&sh.merges_put_off),
+            merge_put_off_for: match sh.merge_put_off_for.load(AtomicOrdering::Relaxed) {
+                0 => None,
+                code => Some(code),
+            },
             open_replayed_log_bytes: self.open_replayed[0],
             open_replayed_table_bytes: self.open_replayed[1],
             forms_rebased: ld(&sh.forms_rebased),
@@ -2013,8 +2080,9 @@ impl Db {
         self.shared.slot_fell_back
     }
 
-    /// Ordered indexes this open found missing, torn or describing another
-    /// segment and rebuilt from their segments' keys (`Options::ord_durable`).
+    /// Ordered indexes this open made again from their segments' keys: those
+    /// missing, damaged or describing another segment, and those an older
+    /// release wrote, which gave an index its name unsynced.
     pub fn ord_rebuilt(&self) -> u64 {
         self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
     }

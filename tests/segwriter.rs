@@ -793,17 +793,24 @@ fn a_finish_answers_ok_over_every_key_or_not_at_all() {
 #[test]
 fn a_spread_sync_that_failed_is_every_later_answer() {
     let dir = common::scratch("spread-sync");
-    let mut w = SegmentWriter::create(&dir.join("s.sup"), &opts()).unwrap();
-    w.set_sync_every(4096);
-    w.fail_next_sync();
-    let mut failed = false;
-    for i in 0..200u32 {
-        let r = w.put_one(format!("key-{i:06}").as_bytes(), &[b'v'; 1000]);
-        failed |= r.is_err();
+    for inline in [0, 1000] {
+        let o = SegmentOptions {
+            write_piece: 4096,
+            ..opts()
+        };
+        let mut w = SegmentWriter::create(&dir.join("s.sup"), &o).unwrap();
+        w.set_inline_max(inline);
+        w.set_sync_every(4096);
+        w.fail_next_sync();
+        let mut failed = false;
+        for i in 0..200u32 {
+            let r = w.put_one(format!("key-{i:06}").as_bytes(), &[b'v'; 1000]);
+            failed |= r.is_err();
+        }
+        assert!(failed, "premise: a spread sync failed under a put");
+        w.sync().expect_err("a sync after it");
+        w.finish(1).expect_err("the finish");
     }
-    assert!(failed, "premise: a spread sync failed under a put");
-    w.sync().expect_err("a sync after it");
-    w.finish(1).expect_err("the finish");
 }
 
 /// A value given with no key open, or behind a `begin` that was refused,
@@ -2208,5 +2215,175 @@ fn a_key_with_no_values_and_nothing_inline_reads_in_every_reader() {
             .expect("copying scan");
         assert_eq!(sa, sb, "{block_size}/{compress}: the two scans");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Every head reserve is read as written, by a reader that maps the file and
+/// by one that copies ranges out of it: one the writer rounded, and one an
+/// earlier release's did not.
+#[test]
+fn a_head_reserve_of_any_length_reads_back() {
+    struct Ranges(Vec<u8>);
+    impl supdb::Bytes for Ranges {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+            dst.copy_from_slice(&self.0[off as usize..off as usize + dst.len()]);
+            Ok(())
+        }
+    }
+    let path = common::scratch("reserve-any").join("seg.sup");
+    let value = vec![7u8; 1000];
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    fn sparse_reads<B: supdb::Bytes>(sparse: &SparseBlob<B>, what: &str) {
+        let mut walked = 0;
+        sparse
+            .dictionary_walk(b"", None, |k, exts, tail| {
+                let want: &[u8] = if walked % 2 == 0 {
+                    &[7; 1000]
+                } else {
+                    b"short"
+                };
+                assert_eq!(k, format!("key-{walked:05}").as_bytes(), "{what}, sparse");
+                let mut got = Vec::new();
+                sparse
+                    .read_exts(exts, tail, vf(&mut |v| got.push(v.to_vec())))
+                    .unwrap();
+                assert_eq!(got, [want], "{what}: key {walked}, sparse");
+                walked += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(walked, 50, "{what}, sparse");
+    }
+    for reserve in (1..=8).chain([10_001]) {
+        for rounded in [true, false] {
+            let _ = std::fs::remove_file(&path);
+            let mut w = SegmentWriter::create(&path, &opts()).expect("create");
+            w.set_inline_max(256);
+            if rounded {
+                w.set_head_reserve(reserve);
+                w.set_head_reserve(reserve);
+            } else {
+                w.set_head_reserve_unrounded(reserve);
+            }
+            for k in 0..50 {
+                w.begin(&key(k)).unwrap();
+                // One in a block, one inline.
+                w.value(if k % 2 == 0 { &value } else { b"short" });
+                if rounded {
+                    w.set_head_reserve(reserve);
+                }
+                w.end().unwrap();
+            }
+            w.finish(1)
+                .expect("the reserve set again is the one there was");
+            let what = format!("reserve {reserve}, rounded {rounded}");
+            let blob = open(&path);
+            assert_eq!(
+                blob.index_offset().is_multiple_of(8),
+                rounded || reserve.is_multiple_of(8),
+                "{what}"
+            );
+            let mut scanned = 0;
+            for k in 0..50 {
+                let want: &[u8] = if k % 2 == 0 { &value } else { b"short" };
+                let mut got = Vec::new();
+                blob.read_all(&key(k), vf(&mut |v| got.push(v.to_vec())))
+                    .unwrap();
+                assert_eq!(got, [want], "{what}: key {k}");
+                got.clear();
+                assert_eq!(blob.count(&key(k)).unwrap(), 1, "{what}: key {k}");
+                assert!(blob.lookup(&key(k)).is_some(), "{what}: key {k}");
+            }
+            blob.scan(b"", usize::MAX, kv(&mut |_, _| scanned += 1))
+                .unwrap();
+            assert_eq!(scanned, 50, "{what}");
+            let copies = Ranges(std::fs::read(&path).unwrap());
+            sparse_reads(&SparseBlob::open(copies).unwrap(), &what);
+            let lends = unsafe { MmapBytes::open(&path) }.unwrap();
+            sparse_reads(&SparseBlob::open(lends).unwrap(), &what);
+        }
+    }
+}
+
+/// The values two keys have in common, whatever order they were put in and
+/// whatever their widths: little-endian integers in value order, which do not
+/// ascend as bytes, inline and in blocks, over a mapping and a copy.
+#[test]
+fn an_intersection_of_values_in_any_order_is_theirs() {
+    let path = common::scratch("intersect-any").join("seg.sup");
+    type Values = Vec<Vec<u8>>;
+    let le4 = |step: usize| -> Values {
+        (0u32..3000)
+            .step_by(step)
+            .map(|i| i.to_le_bytes().to_vec())
+            .collect()
+    };
+    let le8 = |step: usize| -> Values {
+        (0u64..3000)
+            .step_by(step)
+            .map(|i| i.to_le_bytes().to_vec())
+            .collect()
+    };
+    let le3 = |step: usize| -> Values {
+        (0u32..3000)
+            .step_by(step)
+            .map(|i| i.to_le_bytes()[..3].to_vec())
+            .collect()
+    };
+    let words = |w: &[&str]| -> Values { w.iter().map(|w| w.as_bytes().to_vec()).collect() };
+    for (what, width, a, b, common) in [
+        ("four", 4, le4(3), le4(5), 200),
+        ("eight", 8, le8(3), le8(5), 200),
+        ("three", 3, le3(3), le3(5), 200),
+        (
+            "one side out of order",
+            4,
+            words(&["bbbb", "aaaa"]),
+            words(&["aaaa", "bbbb"]),
+            2,
+        ),
+        // Two values a run in blocks: each run ascends, and the next starts
+        // below where it ended.
+        (
+            "runs out of order",
+            4,
+            words(&["aaaa", "cccc", "bbbb", "dddd"]),
+            words(&["aaaa", "bbbb", "cccc", "dddd"]),
+            4,
+        ),
+        (
+            "mixed widths",
+            4,
+            words(&["pear", "fig", "apple"]),
+            words(&["fig", "date", "apple"]),
+            2,
+        ),
+        (
+            "a value held twice",
+            4,
+            words(&["bbbb", "aaaa", "bbbb"]),
+            words(&["bbbb", "bbbb", "bbbb"]),
+            2,
+        ),
+    ] {
+        for inline in [0, 60_000] {
+            let _ = std::fs::remove_file(&path);
+            let mut w = SegmentWriter::create(&path, &opts()).expect("create");
+            w.set_inline_max(inline);
+            w.set_max_extent(8);
+            for (key, values) in [(b"a", &a), (b"b", &b)] {
+                w.begin(key).unwrap();
+                values.iter().for_each(|v| w.value(v));
+                w.end().unwrap();
+            }
+            w.finish(1).unwrap();
+            for (x, y) in [(b"a", b"b"), (b"b", b"a")] {
+                let got = open(&path).intersect_fixed(x, y, width).unwrap();
+                assert_eq!(got, common, "{what}, inline up to {inline}");
+            }
+        }
     }
 }

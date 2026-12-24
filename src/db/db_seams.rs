@@ -83,6 +83,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(0),
             slot: None,
             pin_slot,
@@ -148,6 +149,7 @@ impl Reader {
                 zmemo: self.opts.handle_memo(),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(bits),
+                lists_at: std::cell::Cell::new(LISTS_LOOK),
                 attn: std::cell::Cell::new(bits),
                 slot: Some(slot),
                 pin_slot: None,
@@ -287,6 +289,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(u8::from(
                 counted && self.opts.zpages == ZPages::Auto && !z_auto_inert(&self.opts),
             )),
@@ -902,6 +905,9 @@ impl Db {
         let mut waited = false;
         let mut by_bytes = false;
         let mut by_pieces = false;
+        // Under a cipher, from the first park to the return: the merges
+        // waited for go ahead of the reads (`pager::Pager::hurry`).
+        let mut hurry = None;
         // Woken at each publish of the segment work's and at a stop of
         // its queue (`Shared::room_wakers`). Entered before the first
         // look and not after it, as the other waits are: the look at the
@@ -933,6 +939,7 @@ impl Db {
             if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                 return Err(self.keep_wedged());
             }
+            hurry.get_or_insert_with(|| self.shared.pager.as_ref().map(|p| p.hurry()));
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();
@@ -1373,6 +1380,16 @@ impl Db {
         )
     }
 
+    /// Partitions that held no key and gave their range to a neighbour, or
+    /// to one another (`Maint::fold_ranges`), since the open; for a test
+    /// that asserts the arm was reached or was not.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn ranges_given(&self) -> u64 {
+        let c = &self.shared.seal_counts;
+        c.ranges_given.load(AtomicOrdering::Relaxed)
+    }
+
     /// A test's: how many of the words kept for the stride files a build
     /// of this process left on disk (`Shared::z_left_seals`) name a live
     /// partition's form file -- each such partition's until the attach that
@@ -1713,15 +1730,6 @@ impl Db {
         self.shared.open_synced.clone()
     }
 
-    /// A test's: whether a fault set by `fail_next_seal_sync` or
-    /// `fail_next_seal_dir_sync` is still waiting for the sync it fails.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn seal_sync_fault_pending(&self) -> bool {
-        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
-            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
-    }
-
     /// A test's: the live log's next write hands the file the first
     /// `after` bytes of what it writes and then fails, as a device error
     /// part way through the write would; at zero, a write that failed
@@ -1801,9 +1809,8 @@ impl Db {
     /// a log file this life is at least what its last recorded sync
     /// covered, and a header rewritten after its file's last sync may be
     /// lost (`wal_syncs_traced`). A trace begins with the fdatasyncs the
-    /// open made of the log: of each file it replayed, where the policy
-    /// has it sync them or it took a run, and of the live file where it
-    /// cut a torn tail off it.
+    /// open made of the log: of each file it replayed, and of the live
+    /// file where it cut a torn tail off it.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trace_wal_syncs(&mut self, on: bool) {
@@ -1896,6 +1903,15 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_loose_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
+    }
+
+    /// A test's: the next loose rotation is refused the handle it keeps of
+    /// the file it closes (`Db::rotate_wal`), as at the process's limit of
+    /// open files.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_loose_wal_handle(&mut self) {
+        self.fail_log_sync |= FAIL_KEEP_LOOSE;
     }
 
     /// A test's: under a cipher, the record at `record` (from 0) among the
@@ -2072,7 +2088,14 @@ impl Db {
     pub fn run_device_synced(&self) -> Option<(u64, u64)> {
         self.direct.as_ref().map(|d| {
             let out = &d.w.0.out;
-            (out.file_synced(), out.flushes.load(AtomicOrdering::Relaxed))
+            let helper = out
+                .helper
+                .as_ref()
+                .map_or(0, |h| h.shared.synced.load(AtomicOrdering::Acquire));
+            (
+                out.synced.max(helper),
+                out.flushes.load(AtomicOrdering::Relaxed),
+            )
         })
     }
 
@@ -2777,14 +2800,20 @@ impl Db {
             // jobs it never took, a closed run's writer among them, go
             // with the channel's last sender: dropped, they write nothing.
             // SAFETY: as above.
-            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+            // And its handle, ended as it is: a thread nobody detaches or
+            // joins keeps its stack mapped, and a test binary that leaves a
+            // store so at every cut of a history runs out of mappings.
+            MaintHome::Away(a) => unsafe {
+                drop(std::ptr::read(&a.tx));
+                drop(std::ptr::read(&a.handle));
+            },
         }
         // SAFETY: `me` is never dropped, and nothing of the store runs:
         // each field is read here once and closed once.
         unsafe {
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
-            drop(std::ptr::read(&me.loose_wal_files));
+            drop(std::ptr::read(&me.loose_wals));
             // The runs of ordered ingest: the one open, its writer's file
             // and the thread that syncs beside it, which stops without a
             // sync (`WriterHelper::stop`), and those closed loose.
@@ -2795,11 +2824,15 @@ impl Db {
             }
             drop(std::ptr::read(&me.loose_runs));
             drop(std::ptr::read(&me.drain_run));
+            if let Some(u) = &me.upkeeper {
+                drop(std::ptr::read(&u.handle));
+            }
         }
         me.lock.release();
-        // The lock's own description last, as the kernel closes a dead
-        // process's: given up above by its unlock.
+        // The lock's own descriptions last, `LOCK`'s and the directory's, as
+        // the kernel closes a dead process's: given up above by its unlock.
         // SAFETY: as above.
+        drop(unsafe { std::ptr::read(&me.lock.dir) });
         drop(unsafe { std::ptr::read(&me.lock.file) });
     }
 
@@ -3149,7 +3182,7 @@ impl Db {
             live.filter_map(zfile::zpg_name_for).collect();
         let mut removed = 0;
         for name in vault::names(dir)? {
-            if zfile::is_zpg_file(&name)
+            if matches!(name_kind(&name), Some((Named::Form, _)))
                 && !claimed.contains(&name)
                 && vault::remove_file(dir.join(&name)).is_ok()
             {

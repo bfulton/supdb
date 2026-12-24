@@ -76,6 +76,7 @@ for sitting in 1 2; do
   rc=$?
   if [ $rc -ne 0 ] || ! grep -q ' quantities: ' "$f.out"; then
     echo "pair.sh: sitting $sitting did not finish (exit $rc); see $f.err" >&2
+    python3 "$HERE/../scripts/said.py" "$f.err" >&2
     exit 1
   fi
 done

@@ -193,16 +193,6 @@ impl Reader {
         }
     }
 
-    // The starvation lesson that shaped `merge_due`: EVERY range that is
-    // over its bound merges in one job, not just the worst. A per-range
-    // merge has to run once per range where the whole-store merge ran once,
-    // so picking a single range per seal starved it -- with sixteen ranges
-    // and one merge in flight, pieces accumulated faster than they were
-    // consumed and a read ended up walking ten of them. That starvation
-    // cost more than the whole-store rewrite it replaced (the canonical read
-    // comparison went from 0.846x to 0.561x), which is the measurement that
-    // produced the rule.
-
     pub(super) fn l0_len(&self) -> usize {
         self.segs().iter().filter(|s| s.level == 0).count()
     }
@@ -406,6 +396,15 @@ impl Reader {
     #[doc(hidden)]
     pub fn merge_cap_cuts(&self) -> u64 {
         self.shared.merge_cap_cuts.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The times the writers of seals and merges went from holding their
+    /// blocks to holding their records, or back, over the store's life
+    /// (`SegmentWriter::hold_records`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn writer_turns(&self) -> u64 {
+        self.shared.writer_turns.load(AtomicOrdering::Relaxed)
     }
 
     /// A test's: each merge started from here on ends its outputs ahead
@@ -1945,18 +1944,20 @@ impl Reader {
             if !seg.tombs {
                 continue;
             }
-            let exts = match words.held(l0.len() - 1 - i, seg, key) {
+            // A piece whose record for the key does not read is held: the
+            // value pass or the count asks it, and answers the damage.
+            let tomb = match words.held(l0.len() - 1 - i, seg, key) {
                 None => None,
-                Some(w) => seg.raw().lookup_hashed(key, seg.bits(w)),
+                Some(w) => seg.raw().tomb_hashed(key, seg.bits(w)),
             };
             if i < 64 {
-                if exts.is_some() {
+                if tomb.is_some() {
                     probed.held |= 1 << i;
                 } else {
                     probed.absent |= 1 << i;
                 }
             }
-            if exts.is_some_and(|exts| exts.iter().any(|e| e.is_tombstone())) {
+            if tomb == Some(true) {
                 return (1 + i, probed);
             }
         }
@@ -2029,9 +2030,7 @@ impl Reader {
         if !PAGED {
             self.advise(true);
             self.note_read(false);
-            if self.attn.get() != 0
-                && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
-            {
+            if self.looks_at_start() {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
                 if unsafe { std::ptr::read_volatile(self.attn.as_ptr()) } & (ATTN_PAGED | ATTN_LAZY)
@@ -2193,7 +2192,12 @@ impl Reader {
     /// `had` is that word where the read took it already, with the ask
     /// for the partition's first slot (`Fell`, `Reader::place_at`).
     #[inline(always)]
-    pub(super) fn placed_word(&self, seg: &Seg, key: &[u8], had: Option<SegWord>) -> u64 {
+    pub(super) fn placed_word(
+        &self,
+        seg: &Seg,
+        key: &[u8],
+        had: Option<SegWord>,
+    ) -> crate::flatindex::IndexHash {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
         debug_assert!(seg.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
         seg.bits(match had {
@@ -2683,7 +2687,7 @@ impl Reader {
         mut f: F,
     ) -> Result<u64> {
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = BELOW || mem.is_empty();
+        let mem_empty = BELOW || mem.holds_none();
         // The key's word once under the live table's seed (`KeyWord`),
         // and under its own by each other source, a fold of two multiplies
         // for the suite's keys: each source hashing the key itself by FNV, a byte at a time and a multiply a
@@ -3027,6 +3031,13 @@ impl Reader {
         // the answer, four a key of the work probe's (`scripts/cost.sh`,
         // read by instruction).
         let entered = self.enter();
+        // In the library's own unit tests every callback through one
+        // pointer, so that they compile the scan once and not a copy for
+        // each closure of a test's.
+        #[cfg(test)]
+        let mut f = f;
+        #[cfg(test)]
+        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
         let r = entered.r.scan_in(from, limit, f);
         entered.finish(r).map_err(crate::Error::from)
     }
@@ -3237,6 +3248,11 @@ impl Reader {
     /// scan's callback does. The cursor copies each value it hands over,
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
+    ///
+    /// One given to `std::mem::forget` keeps its state until the handle is
+    /// dropped. Where the cursor was the store's own (`Db::cursor`), that is
+    /// until the store closes, and under a cipher the store keeps in its
+    /// cache what its last write read as well.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);
@@ -3979,6 +3995,38 @@ impl Reader {
         Ok(snap)
     }
 
+    /// This handle's note, its log position and what it keeps over the
+    /// state's sources moved to `st`, a state published since the one they
+    /// are of: carried where they stand in it, dropped where they do not.
+    #[inline(never)]
+    pub(super) fn log_moved(&self, st: &State) {
+        // The keys kept for scans inside a scan are the old state's,
+        // whatever else is carried.
+        *self.fs().nested_keys.borrow_mut() = None;
+        if self.rebase_tables(st) {
+            return;
+        }
+        // Asked of the note before the note moves to `st`.
+        let stands = self.snapshot_stands(st);
+        self.note_over(st);
+        self.fs().log_gen.set(st.gen);
+        // A new state counts its own scans from zero, so the count
+        // this handle last maintained at belongs to the old one.
+        self.fs().scans_seen.set(0);
+        if !stands {
+            self.fs().log_seen.set(0);
+            self.fs().snap_entries.set(0);
+            *self.fs().scan_keys.borrow_mut() = None;
+            self.fs().snap_added.borrow_mut().clear();
+            self.fs().snap_stale.borrow_mut().clear();
+        }
+        self.fs().pending.borrow_mut().clear();
+        self.drop_blocks_for(1);
+        if self.fs().tables.borrow().len() != st.segs.len() {
+            *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
+        }
+    }
+
     /// PROTOTYPE: every cached block dropped, and the flag that says a
     /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
@@ -3995,31 +4043,9 @@ impl Reader {
     pub(super) fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
-        if self.fs().log_gen.get() != st.gen && self.rebase_tables(st) {
+        if self.fs().log_gen.get() != st.gen {
+            self.log_moved(st);
             moved = true;
-        } else if self.fs().log_gen.get() != st.gen {
-            moved = true;
-            // Asked of the note before the note moves to `st`.
-            let stands = self.snapshot_stands(st);
-            self.note_over(st);
-            self.fs().log_gen.set(st.gen);
-            // A new state counts its own scans from zero, so the count
-            // this handle last maintained at belongs to the old one.
-            self.fs().scans_seen.set(0);
-            // The keys kept for scans inside a scan are the old state's.
-            *self.fs().nested_keys.borrow_mut() = None;
-            if !stands {
-                self.fs().log_seen.set(0);
-                self.fs().snap_entries.set(0);
-                *self.fs().scan_keys.borrow_mut() = None;
-                self.fs().snap_added.borrow_mut().clear();
-                self.fs().snap_stale.borrow_mut().clear();
-            }
-            self.fs().pending.borrow_mut().clear();
-            self.drop_blocks_for(1);
-            if self.fs().tables.borrow().len() != st.segs.len() {
-                *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
-            }
         }
         let mem = &st.mem;
         let mut n = mem.log_end(self.log_bound.get());
@@ -4156,7 +4182,21 @@ impl Reader {
                     return false;
                 }
                 let retired = over.frozen.len() - st.frozen.len();
-                *snap = std::sync::Arc::new(snap.with_bases(snap.bases[retired..].to_vec()));
+                let bases = &snap.bases[retired..];
+                // The state's, where another handle was here first: this one
+                // without its landed bases, or a longer one, for which this
+                // one goes and which the next scan takes. Copied by each, a
+                // list of every unsealed key was held once a handle. One
+                // past this handle's commit is none it may take
+                // (`refresh_snapshot_to`).
+                let there = self
+                    .adopt_snapshot()
+                    .filter(|s| s.live_len <= self.mem_len() && s.rank() >= snap.rank_over(bases));
+                *snap = match there {
+                    Some(s) if s.live_as(snap) => s,
+                    Some(_) => return false,
+                    None => std::sync::Arc::new(snap.with_bases(bases.to_vec())),
+                };
             }
             *g = st.gen;
             snap.clone()

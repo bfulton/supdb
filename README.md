@@ -32,7 +32,7 @@ db.close()?;
 
 The [usage guide](docs/rust.md) covers transactions, reader threads, snapshots, checkpoints, errors, and what each sync policy promises. A store can be [encrypted](docs/encryption.md).
 
-The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and macOS. Choosing a layout at run time and encrypting a live store need Linux. The reader alone also runs in a browser. C, Python, and JavaScript bindings are on the [roadmap](ROADMAP.md).
+The engine runs on little-endian 64-bit Unix; CI covers Linux on x86-64 and ARM, and macOS. Choosing a layout at run time and encrypting a live store need Linux. The reader alone also runs in a browser. C, Python, and JavaScript bindings are on the [roadmap](ROADMAP.md).
 
 ## When not to use it
 
@@ -106,7 +106,7 @@ The largest store reopened after a crash holds 3M keys. With a cold cache Supdb 
 Each layout and path below ships in some engine, where the application picks it. Supdb picks among them itself, at run time, from what it measures:
 
 - **Read layout:** a hash index over uncompressed records, which is how every store starts. Once the store does not fit in memory, a second copy of the same records may stand in for them: records compressed into pages, or a plain array of values where the keys are consecutive numbers and the values one length. RocksDB ships the first two as its PlainTable and block-based formats, and [Berkeley DB](https://docs.oracle.com/database/bdb181/html/gsg/JAVA/accessmethods.html) the third as Queue, its method for records of a fixed length.
-- **Write path:** through the write-ahead log, or appended straight to a data file. The second is taken when keys arrive above the greatest key, and begins only while the live table is empty and nothing is staged. In RocksDB an application gets it by writing sorted files with `SstFileWriter` and [ingesting them](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/sst_file_writer.h).
+- **Write path:** through the write-ahead log, or appended straight to a data file. The second is taken in a store in the clear, for keys that arrive above the greatest key with values of at most 256 bytes (`Options::inline_bytes`), and begins only while the live table is empty and nothing is staged. In RocksDB an application gets it by writing sorted files with `SstFileWriter` and [ingesting them](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/sst_file_writer.h).
 
 The suite also runs Supdb with one layout choice held fixed. These are the rates and latencies the default wins, holds level or on mixed rounds, and loses against each:
 
@@ -129,7 +129,7 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 
 ## How it is tested
 
-- **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every acknowledged commit must be there after.
+- **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every commit its sync policy had made durable must be there after, and none in part.
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
 - **Damage:** files [altered with their checksums recomputed](tests/forged.rs) must make no reader panic or hang, and are refused where a check covers what was altered.
 - **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish and the other lock-free protocols, and the whole suite on ARM, whose memory order is weaker.

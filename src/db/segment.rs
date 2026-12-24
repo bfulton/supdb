@@ -263,7 +263,7 @@ impl BlockedBloom {
     /// there: `BLOOM_SIG` moves with any edit to it, and `zpages` pins the
     /// words.
     pub(super) fn hash(kh: &flatindex::KeyHash, key: &[u8]) -> u64 {
-        BlockedBloom::finalize(kh.hash(key))
+        BlockedBloom::finalize(kh.hash(key).bits())
     }
 
     /// The filter a walk of a segment's keys would build, from the keys'
@@ -398,6 +398,10 @@ pub(super) struct Merging {
     pub(super) fences: Option<Vec<Fence>>,
     pub(super) handle: MergeHandle,
     pub(super) why: (usize, bool),
+    /// A join of small partitions (`Maint::join_ranges`).
+    pub(super) join: bool,
+    /// Begun by the store's open and by nobody's ask (`Maint::unasked`).
+    pub(super) unasked: bool,
     pub(super) began: Option<std::time::Instant>,
     /// The ids the merge's outputs took (`Emitter::take_id`), for the
     /// removal of what it wrote where it lands nothing
@@ -974,6 +978,11 @@ impl SegBlob {
         self.0.index_bytes()
     }
 
+    /// The most the segment's data blocks take of its file.
+    pub(super) fn block_region_most(&self) -> u64 {
+        self.0.block_region_most()
+    }
+
     /// Whether any run lies in a data block: where none does, each is in
     /// its record and no longer than `Options::inline_bytes`.
     pub(super) fn has_blocks(&self) -> bool {
@@ -1052,6 +1061,19 @@ impl SegLazy {
             build_checks: Default::default(),
         }
     }
+}
+
+/// What an open of a segment knows of the bytes it opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyRow {
+    /// Nothing: the key index's checksum row is read back.
+    Verify,
+    /// That this process has just read them, or written them.
+    Known,
+    /// That this process has just written them and their sync has not
+    /// answered: the ordered index may stand under its temp name
+    /// (`sync_landing`).
+    Landing,
 }
 
 pub(super) struct Seg {
@@ -1155,6 +1177,9 @@ pub(super) struct Seg {
     /// (`Seg::walk_bare`), and while one that does stands the scans take
     /// the merge paths (`State::segs_bare`).
     pub(super) bare: bool,
+    /// How many records here hold no value: what makes a range due by its
+    /// deletes (`dead_due`).
+    pub(super) dels: usize,
     /// The key and value bytes the segment holds, as its writer recorded
     /// them; for a segment that recorded none, two thirds of its file,
     /// the ratio `seal_threshold` is calibrated at.
@@ -1197,6 +1222,10 @@ pub(super) struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     pub(super) key0_len: u32,
+    /// The last key as it read at the open, or as the segment was published:
+    /// the greatest the segment holds, whatever its file has become since
+    /// (`Db::recount_max_key`).
+    pub(super) last: Box<[u8]>,
     /// A `pcs-` piece whose first key lies below the low fence its name
     /// gives: a run of ordered ingest a writer before `Db::run_opens_at`
     /// opened below the last partition's fence and laid over it. Found
@@ -1238,6 +1267,16 @@ pub(super) struct Seg {
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
     pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+}
+
+/// Whether `dels` deletes in the pieces over a partition of `keys` keys
+/// make it due a merge whatever the count of pieces: a quarter of the keys.
+/// The deletes of a queue or of a bulk delete come in one or two seals,
+/// which are too few pieces to be due by, and their values stand, and are
+/// stepped over by every scan, until a merge. At a quarter a merge writes
+/// at most four keys for each delete it settles.
+pub(super) fn dead_due(dels: usize, keys: usize) -> bool {
+    dels > 0 && dels >= keys / 4
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing

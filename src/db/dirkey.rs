@@ -432,26 +432,32 @@ mod sys {
 
     /// Whether the directory is encrypted, by the attribute a filesystem
     /// shows of it to anyone (`STATX_ATTR_ENCRYPTED`): what is asked where
-    /// the kernel is not to be asked for the policy itself.
+    /// the kernel is not to be asked for the policy itself. Asked by the
+    /// call's number, since a glibc before 2.28 has no `statx`, nor has the
+    /// oldest `libc` the manifest takes, on musl.
     fn marked_encrypted(dir: &std::fs::File) -> Result<bool> {
-        // SAFETY: plain integers, for which zero is a value.
-        let mut st: libc::statx = unsafe { std::mem::zeroed() };
+        const STATX_TYPE: libc::c_uint = 1;
+        const STATX_ATTR_ENCRYPTED: u64 = 0x800;
+        /// Of the 32 words of `struct statx` the second is the attributes.
+        const ATTRIBUTES: usize = 1;
+        let mut st = [0u64; 32];
         // SAFETY: an open descriptor, a path of nothing but its end, which
-        // `AT_EMPTY_PATH` reads as the descriptor's own file, and room for
-        // the answer.
+        // `AT_EMPTY_PATH` reads as the descriptor's own file, and the 256
+        // bytes the kernel answers in.
         let rc = unsafe {
-            libc::statx(
+            libc::syscall(
+                libc::SYS_statx,
                 dir.as_raw_fd(),
                 c"".as_ptr(),
                 libc::AT_EMPTY_PATH,
-                libc::STATX_TYPE,
-                &mut st,
+                STATX_TYPE,
+                st.as_mut_ptr(),
             )
         };
         if rc != 0 {
             return Err(Error::last_os_error());
         }
-        Ok(st.stx_attributes & libc::STATX_ATTR_ENCRYPTED as u64 != 0)
+        Ok(st[ATTRIBUTES] & STATX_ATTR_ENCRYPTED != 0)
     }
 
     /// The directory's policy: `None` for a directory with none, and for a

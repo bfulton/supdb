@@ -242,3 +242,84 @@ fn a_key_section_forged_under_a_valid_row_panics_and_stalls_no_reader() {
     assert!(opened > (to - from) / 4, "{opened} forgeries opened");
     assert!(bad.is_empty(), "{} forgeries broke a reader", bad.len());
 }
+
+/// Bytes that count each ask past their end.
+struct Held(Vec<u8>, std::sync::atomic::AtomicU64);
+
+impl Bytes for Held {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        if off.saturating_add(dst.len() as u64) > self.len() {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        SliceBytes(&self.0).read_at(off, dst)
+    }
+}
+
+/// The order of the keys is the writer's word, as docs/layout.md 6.6 says: a
+/// section whose directory names two keys in each other's place, under a row
+/// that matches, opens, and a reader that holds it whole reads it without an
+/// error: a key's own read finds every key, and a walk from a key passes over
+/// some. One that reads the directory by range refuses a range where
+/// it meets the two out of order. Nothing is read outside the
+/// file.
+#[test]
+fn a_section_whose_keys_are_out_of_order_is_read_and_finds_some() {
+    let (pristine, keys) = segment(7);
+    let blob = Blob::open(SliceBytes(&pristine)).unwrap();
+    let facts = blob.z_source_facts().expect("a row");
+    let (base, len) = (facts.key_off as usize, facts.crc_off as usize);
+    let hdr = flatindex::Header::parse(&pristine[base..]).unwrap();
+    let (mut missed, mut dict_refused) = (0, 0);
+    // Pairs a fence samples neither of, one of, and both of: every 16th.
+    for (a, b) in [(3, 301), (8, 9), (160, 161), (16, 320), (0, 399)] {
+        let mut bytes = pristine.clone();
+        for i in 0..4 {
+            let dir = base + hdr.dir_off + i;
+            bytes.swap(dir + a * 4, dir + b * 4);
+        }
+        let row = flatindex::checksum_row(
+            &bytes[base..base + len],
+            flatindex::PIECE_SHIFT,
+            base as u64,
+        );
+        bytes[base + len..base + len + row.len()].copy_from_slice(&row);
+        let held = Blob::open(Held(bytes.clone(), Default::default())).unwrap();
+        let n = held.scan_at(0, usize::MAX, kv(&mut |_, _| {})).unwrap();
+        assert_eq!(n, blob.scan_at(0, usize::MAX, kv(&mut |_, _| {})).unwrap());
+        for k in &keys {
+            assert_eq!(held.count(k).unwrap(), blob.count(k).unwrap());
+            missed += u32::from(held.key_at(held.seek(k)) != Some(&k[..]));
+        }
+        assert_eq!(
+            held.source().1.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let sparse = SparseBlob::open(Held(bytes, Default::default())).unwrap();
+        for k in &keys {
+            let mut first = None;
+            let walked = sparse.dictionary_walk(k, None, |key, _, _| {
+                first.get_or_insert_with(|| key.to_vec());
+                true
+            });
+            match walked {
+                Ok(_) => assert_eq!(first.as_ref(), Some(k), "ranks {a} and {b}"),
+                Err(e) => {
+                    let e = e.to_string();
+                    assert!(
+                        e.contains("out of key order") || e.contains("its rank does not hold"),
+                        "ranks {a} and {b}: {e}"
+                    );
+                    dict_refused += 1;
+                }
+            }
+        }
+        assert_eq!(
+            sparse.source().1.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+    assert!(missed > 0 && dict_refused > 0, "{missed}, {dict_refused}");
+}

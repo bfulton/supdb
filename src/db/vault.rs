@@ -475,11 +475,13 @@ impl StoreCipher {
     /// Whether a merge reads its inputs beside the store's cache: each
     /// chunk decrypted into a buffer of the merge's own, which its rests
     /// write again, a chunk the cache holds copied from it, and nothing of
-    /// the inputs put into the cache or given back from it. As shipped,
-    /// off: priced against the shape that reads them through the cache it
-    /// read the pass after a full rewrite better and the passes after the
-    /// load worse, the cache coming out of the load holding the merges'
-    /// outputs where it had held their inputs (`ROADMAP.md`).
+    /// the inputs put into the cache or given back from it. A merge does so
+    /// whatever this says where the cache has the least its room leaves it
+    /// (`pager::Hold::beside`). As shipped, off elsewhere: priced against
+    /// the shape that reads them through the cache it read the pass after a
+    /// full rewrite better and the passes after the load worse, the cache
+    /// coming out of the load holding the merges' outputs where it had held
+    /// their inputs (`ROADMAP.md`).
     #[doc(hidden)]
     pub fn merges_beside_cache(mut self, on: bool) -> StoreCipher {
         self.beside = on;
@@ -892,15 +894,36 @@ impl Nonces {
     }
 }
 
+/// What `write`, which encrypts under the caller's cipher, answers, with a
+/// panic of that cipher (`Aead::encrypt`) the failure of what was to be
+/// written: it has no other way to say one, and an unwind through a commit
+/// would pass every step that takes a failed write back (`Wal::put_back`),
+/// leaving the batch it closed at the head of the next commit's, whose
+/// checksum no replay then finds.
+#[cfg(feature = "cipher")]
+fn caught<T>(write: impl FnOnce() -> Result<T>) -> Result<T> {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
+    ran.unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        Err(Error::other(format!(
+            "the store's cipher panicked as it encrypted: {why}"
+        )))
+    })
+}
+
 /// `plain` sealed under `aead`: `nonce | ciphertext | tag`.
 #[cfg(feature = "cipher")]
-fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(NONCE + plain.len() + TAG);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(plain);
-    let tag = aead.encrypt(&nonce, aad, &mut out[NONCE..]);
+    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out[NONCE..])))?;
     out.extend_from_slice(&tag);
-    out
+    Ok(out)
 }
 
 /// What `seal` sealed, or nothing where the tag does not hold: zeroed
@@ -1375,6 +1398,13 @@ impl Disk {
         disk_name(&self.token, self.kind)
     }
 
+    /// The name it is written under before it has its own
+    /// (`Vault::env_named`).
+    #[cfg(feature = "cipher")]
+    fn tmp_name(&self) -> String {
+        format!("{}{ENVELOPE_TMP}", self.name())
+    }
+
     #[cfg(feature = "cipher")]
     fn same(&self, other: &Disk) -> bool {
         self.token == other.token && self.kind == other.kind
@@ -1488,11 +1518,14 @@ pub(crate) fn plain_name(name: &str) -> bool {
 /// Whether `name` is a file whose bytes the engine seals itself, record by
 /// record or slot by slot, and which therefore lives in the directory as
 /// it is: the log, a retired log file kept to be the next one
-/// (`Options::recycle_wal`), and the manifest. Every other name is kept
-/// in memory and reaches the directory as an envelope, a name nobody
-/// thought of included.
+/// (`Options::recycle_wal`), and the manifest; and the mark of a lost
+/// directory sync, which has none. Every other name is kept in memory and
+/// reaches the directory as an envelope, a name nobody thought of included.
 fn passes(name: &str) -> bool {
-    name.starts_with("wal-") || name.starts_with("spare-") || name.starts_with("manifest")
+    name.starts_with("wal-")
+        || name.starts_with("spare-")
+        || name.starts_with("manifest")
+        || name == DIR_LOST_MARK
 }
 
 /// What a store under a cipher counts of its own work.
@@ -1848,9 +1881,15 @@ pub(crate) struct Coming {
 
 #[cfg(feature = "cipher")]
 impl Coming {
+    /// `mem` is to hold `bytes`. The files no writer holds any more go here
+    /// as well as at a reading (`bytes`): a cache of a stated size reads no
+    /// room, and the list was then of every file the store ever wrote.
     #[cfg(feature = "cipher")]
     fn expect(&self, mem: &Arc<Descriptor>, bytes: u64) {
-        lock(&self.files).push((Arc::downgrade(mem), bytes));
+        let mut c = lock(&self.files);
+        c.retain(|(f, _)| f.strong_count() > 0);
+        c.push((Arc::downgrade(mem), bytes));
+        drop(c);
         self.said.fetch_add(bytes, Ordering::Relaxed);
     }
 
@@ -3011,7 +3050,7 @@ impl Vault {
     /// has the store open may rotate its log, and a marker naming that file
     /// as the first of this layout would refuse the store's own log. No
     /// other process begins one from here.
-    fn owe_under_lock(&self, cipher: &StoreCipher) -> Result<()> {
+    pub(crate) fn owe_under_lock(&self, cipher: &StoreCipher) -> Result<()> {
         let mut owed = lock(&self.owed_marker);
         let Some((_, anew)) = owed.as_mut() else {
             return Ok(());
@@ -3131,7 +3170,7 @@ impl Vault {
         let aead = self.sealer(&salt)?;
         let mut out = Vec::with_capacity(SALT + NONCE + plain.len() + TAG);
         out.extend_from_slice(&salt);
-        out.extend_from_slice(&seal(&*aead, nonce, aad, plain));
+        out.extend_from_slice(&seal(&*aead, nonce, aad, plain)?);
         Ok(out)
     }
 
@@ -3156,7 +3195,7 @@ impl Vault {
     fn wrap_v2(&self, of: &[u8], key: &Key) -> Result<Wrapped> {
         let mut nonce = [0u8; NONCE];
         drawn(&mut nonce)?;
-        let w = seal(self.store_v2()?, nonce, of, &key.0[..]);
+        let w = seal(self.store_v2()?, nonce, of, &key.0[..])?;
         Ok(Wrapped::read(&w).expect("a wrap is a wrap's length"))
     }
 
@@ -3694,9 +3733,10 @@ impl Vault {
     /// the token and wrapped key of each segment, in order: what a manifest
     /// that names them is written after and carries.
     ///
-    /// A segment is synced and its index is not, as a plain store leaves
-    /// them: an index is a function of its segment's keys, and an open that
-    /// finds it missing or failing its check composes it again.
+    /// Both are synced, as a plain store syncs them (`db::sync_landing`):
+    /// the cache reads either back from its envelope, and a chunk of one the
+    /// device refused fails its tag, which the store then answers for the
+    /// rest of its life.
     ///
     /// `named` is a manifest's call, for which a name the store does not
     /// hold is an error: the manifest would name nothing. Without it the
@@ -3789,7 +3829,7 @@ impl Vault {
                     mem.with(|f| self.write_envelope(f, &disk, &key, true))
                         .inspect_err(|_| {
                             if let Some((_, odisk, _)) = &ahead {
-                                let _ = self.env_remove(&odisk.name());
+                                let _ = self.env_remove(&odisk.tmp_name());
                             }
                         })?;
                     made = true;
@@ -3859,8 +3899,9 @@ impl Vault {
     }
 
     /// The ordered index `ord` of the segment under `disk`, written as an
-    /// envelope under the segment's token and `key` with no sync of its
-    /// own, where the store holds it in memory with none: the memory
+    /// envelope under the segment's token and `key` and synced, or in the
+    /// store's data file left to a sync of that, where the store holds it in
+    /// memory with none: the memory
     /// file, the envelope's place and whether the cache keeps the
     /// plaintext, for `ord_settled`. Nothing where the store holds no
     /// such file or it has its envelope.
@@ -3884,13 +3925,23 @@ impl Vault {
             ..disk.clone()
         };
         let keep = self.keeps(&mem);
-        mem.with(|f| self.write_envelope(f, &odisk, key, false))?;
+        // Under a temp name until it is written, and in a directory synced:
+        // a manifest on the device may name the segment already, whose
+        // token names the index, an envelope is taken by its header and
+        // first piece alone, and a view of the index before this one may
+        // still map the file the name has.
+        let own = self.one().is_none();
+        let tmp = odisk.tmp_name();
+        mem.with(|f| self.write_envelope_at(f, &tmp, &odisk, key, own))?;
         Ok(Some((mem, odisk, keep)))
     }
 
-    /// `ord`, whose envelope `ord_envelope` wrote, named by it and handed
-    /// to the cache (`settled`), where the store still holds the memory
-    /// file under that name.
+    /// `ord`, whose envelope `ord_envelope` wrote, the envelope given its
+    /// name and `ord` named by it and handed to the cache (`settled`), where
+    /// the store still holds the memory file under that name; else the
+    /// envelope is nobody's and goes. The rename and the naming are under
+    /// one lock, as `remove`'s look for another holder of an envelope and
+    /// its unlink are.
     fn ord_settled(
         &self,
         ord: &str,
@@ -3899,20 +3950,39 @@ impl Vault {
         keep: bool,
     ) -> Result<()> {
         let mut files = self.files();
-        let mut held = false;
-        if let Some(e) = files.get_mut(ord) {
-            if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)) {
-                e.disk = Some(odisk.clone());
-                held = true;
-            }
-        }
-        if held {
+        if self.env_named(&mut files, ord, mem, odisk)? {
             self.settled(&mut files, ord, mem, odisk, keep)?;
-        } else {
-            // Removed while its envelope was written: nobody's.
-            let _ = self.env_remove(&odisk.name());
         }
         Ok(())
+    }
+
+    /// The envelope written under `disk`'s temp name renamed to its name and
+    /// `name` said to have it, where `files` still holds `mem` under `name`;
+    /// else the envelope removed. Whether it was named. Under the table's
+    /// lock, `files`, so that an unlink of a file that had the envelope's
+    /// name before (`remove`) comes before both or after both, and takes
+    /// the envelope before this one or none.
+    fn env_named(
+        &self,
+        files: &mut HashMap<String, Entry>,
+        name: &str,
+        mem: &Arc<Descriptor>,
+        disk: &Disk,
+    ) -> Result<bool> {
+        let tmp = disk.tmp_name();
+        match files.get_mut(name) {
+            Some(e) if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)) => {
+                self.env_rename(&tmp, &disk.name())
+                    .inspect_err(|_| drop(self.env_remove(&tmp)))?;
+                e.disk = Some(disk.clone());
+                Ok(true)
+            }
+            _ => {
+                // Removed while its envelope was written: nobody's.
+                let _ = self.env_remove(&tmp);
+                Ok(false)
+            }
+        }
     }
 
     /// `seg`'s compact form, the file the store holds as `form`, written to
@@ -3931,8 +4001,8 @@ impl Vault {
     /// the first, whose file a write in place would cut to nothing under
     /// it. No manifest names a form file: it is a function of its
     /// segment, found beside it at the next open (`companion`) and built
-    /// again where it is missing or fails its checks, so it is synced only
-    /// where the caller says and the directory never is. A second
+    /// again where it is missing or fails its checks, so the directory is
+    /// never synced for it; the file is, before it has its name. A second
     /// envelope under one file's key meets no nonce of the first, each
     /// envelope's nonces being behind an id drawn for it (`crypt`).
     ///
@@ -3975,8 +4045,7 @@ impl Vault {
             ..sdisk
         };
         let keep = cold.is_none() && self.keeps(&mem);
-        let name = zdisk.name();
-        let tmp = format!("{name}{ENVELOPE_TMP}");
+        let tmp = zdisk.tmp_name();
         mem.with(|f| self.write_envelope_at(f, &tmp, &zdisk, &key, true))?;
         let mut dropped = Dropped::default();
         if let Some(skip) = cold {
@@ -3991,23 +4060,11 @@ impl Vault {
                 })?;
             }
         }
-        self.env_rename(&tmp, &name).inspect_err(|_| {
-            let _ = self.env_remove(&tmp);
-        })?;
         let mut files = self.files();
-        let held = match files.get_mut(form) {
-            Some(e) if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mem)) => {
-                e.disk = Some(zdisk.clone());
-                true
-            }
-            _ => false,
-        };
+        let held = self.env_named(&mut files, form, &mem, &zdisk)?;
         if held {
             // Under the one lock with the naming above, as a segment's is.
             self.settled(&mut files, form, &mem, &zdisk, keep)?;
-        } else {
-            // Removed while its envelope was written: nobody's.
-            let _ = self.env_remove(&name);
         }
         Ok((held, dropped))
     }
@@ -4177,7 +4234,7 @@ impl Vault {
             .is_some_and(|d| match self.one() {
                 // Its place holding what the slot listed there
                 // (`One::on_device`).
-                Some(one) => one.on_device(&d.name()).unwrap_or(false),
+                Some(one) => matches!(one.on_device(&d.name()), Some(Ok(true))),
                 None => self.real.join(d.name()).exists(),
             })
     }
@@ -4296,9 +4353,11 @@ impl Vault {
         let mut swept = 0;
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.starts_with("x-") && name.ends_with(ENVELOPE_TMP) {
+            let temp = name.strip_suffix(ENVELOPE_TMP);
+            if name == HELD_ENVELOPE || temp.is_some_and(|n| disk_parse(n).is_some()) {
                 // An envelope a crash came while it was written under its
-                // temp name (`persist_form`): nobody's.
+                // temp name (`persist_form`), or copied under another
+                // (`copy_held`): nobody's.
                 if gone(&self.real.join(&name)) {
                     swept += 1;
                 }
@@ -4344,8 +4403,9 @@ impl Vault {
         manifest: &[u8],
         files: &[FileKey],
         covered: u64,
+        needs_log: u64,
     ) -> Result<Vec<u8>> {
-        let place = lock(&self.places).of_slot(covered);
+        let place = lock(&self.places).of_slot(covered, needs_log);
         let mut body = crypt::Wiped(Vec::with_capacity(
             4 + manifest.len() + PLACE_BYTES + files.len() * (17 + WRAPPED),
         ));
@@ -4441,6 +4501,28 @@ impl Vault {
     /// before `place` holds sequences below `seq` alone.
     pub(crate) fn note_place(&self, seq: u64, place: Place) {
         lock(&self.places).at.insert(seq, place);
+    }
+
+    /// The place before the first record of a log file noted: what a slot
+    /// that needs that file and none before it says, where the place it
+    /// covers to is in one it lets go (`Places::of_slot`).
+    pub(crate) fn note_head(&self, head: Place) {
+        lock(&self.places).heads.insert(head.id, head);
+    }
+
+    /// The log file `id` synced by this process, for every place in it and
+    /// its head, noted before or after: a slot written from here says so
+    /// (`Place::synced`).
+    pub(crate) fn note_log_synced(&self, id: u64) {
+        lock(&self.places).synced.insert(id);
+    }
+
+    /// A test's: the place a slot that covers up to `covered` and needs the
+    /// log from the file `needs_log` on would say. Its one caller is a Linux
+    /// test's.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn place_of_slot(&self, covered: u64, needs_log: u64) -> Option<Place> {
+        lock(&self.places).of_slot(covered, needs_log)
     }
 
     /// The nearest place noted at `seq` or below it: where a walk of the
@@ -4669,8 +4751,9 @@ pub(crate) struct Place {
     /// was taken for or one above it. A log that held commits below it in
     /// the process then (`Wal::spill`) may write them behind the place.
     pub(crate) exact: bool,
-    /// Whether a sync of the file had returned when the place was taken: a
-    /// power cut after that does not take the file's header.
+    /// Whether a sync of the file had returned when the slot was written, of
+    /// a place a slot says, or when the place was taken: a power cut after
+    /// that does not take the file's header.
     pub(crate) synced: bool,
 }
 
@@ -4742,6 +4825,12 @@ struct Places {
     /// The sequence of the place the last slot said: those below it are
     /// nobody's, since no slot written later covers less.
     said: u64,
+    /// The head of each log file a slot may come to need, by its id
+    /// (`Vault::note_head`).
+    heads: std::collections::BTreeMap<u64, Place>,
+    /// The log files a sync of this process's has covered
+    /// (`Vault::note_log_synced`), of those a slot may come to need.
+    synced: std::collections::BTreeSet<u64>,
 }
 
 #[cfg(feature = "cipher")]
@@ -4753,14 +4842,54 @@ impl Places {
         })
     }
 
-    /// The place a slot that covers up to `covered` says.
-    fn of_slot(&mut self, covered: u64) -> Option<Place> {
+    /// The place a slot that covers up to `covered`, and needs the log file
+    /// `needs_log` and those after it, says. Where the place noted is in a
+    /// file before that one, no file between them holds a record past it,
+    /// and the slot says the head of the file it needs: a place in a file
+    /// that goes would leave the open to tell files of no record, retired,
+    /// from files of the history lost (`Wal::walk_of`). A file a power loss
+    /// left with nothing in it has no head (`Wal::note_heads`), and the slot
+    /// says the next one's, which follows the same record: that no record
+    /// stands between them is what its tag says.
+    ///
+    /// Said here and not noted where the file is begun, whose name may not
+    /// be on the device yet: a slot that said its head while the file before
+    /// it stands would refuse, after a power cut that took the name, a store
+    /// that lost nothing. A slot that needs the file refuses without it
+    /// whatever place it says.
+    fn of_slot(&mut self, covered: u64, needs_log: u64) -> Option<Place> {
         let said = self.said;
         self.at.retain(|&s, _| s >= said);
         if let Some((&s, _)) = self.at.range(..=covered).next_back() {
             self.said = s;
         }
-        self.of(covered)
+        self.heads.retain(|&id, _| id >= needs_log);
+        self.synced.retain(|&id| id >= needs_log);
+        let place = self.of(covered)?;
+        if place.id >= needs_log {
+            return Some(self.with_sync(place));
+        }
+        let head = self.heads.range(needs_log..).next().map(|(_, h)| h);
+        debug_assert!(
+            head.is_some_and(|h| h.tag == place.tag),
+            "{head:?} is the first head noted from file {needs_log} on, and does not follow \
+             {place:?}, which a slot covers to {covered}"
+        );
+        Some(head.filter(|h| h.tag == place.tag).map_or(place, |&head| {
+            self.with_sync(Place {
+                exact: place.exact,
+                ..head
+            })
+        }))
+    }
+
+    /// `p`, on the device where a sync of its file since it was noted says
+    /// so.
+    fn with_sync(&self, p: Place) -> Place {
+        Place {
+            synced: p.synced || self.synced.contains(&p.id),
+            ..p
+        }
     }
 }
 
@@ -4972,6 +5101,19 @@ impl LogCipher {
         self.link
     }
 
+    /// The place before the file's first record, which stands at `at` of its
+    /// stream; none for a file whose header holds no link.
+    pub(crate) fn head(&self, at: u64, synced: bool) -> Option<Place> {
+        self.link.map(|link| Place {
+            id: self.id,
+            own: Some(link),
+            at,
+            tag: link,
+            exact: false,
+            synced,
+        })
+    }
+
     /// The link of the file begun after this one: the tag of the last
     /// record sealed into this one, or its own link where it held none.
     pub(crate) fn next_link(&self) -> Link {
@@ -5038,9 +5180,11 @@ impl LogCipher {
         out.extend_from_slice(&nonce);
         out.extend_from_slice(plain);
         let (aad, n) = self.aad(at, len, &self.last);
-        let tag = self
-            .aead
-            .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]);
+        let tag = caught(|| {
+            Ok(self
+                .aead
+                .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]))
+        })?;
         out.extend_from_slice(&tag);
         self.last = tag;
         Ok(())
@@ -5684,12 +5828,20 @@ impl File {
     /// its name and checks; a file of a store's data file is found only
     /// through a manifest, which names what a sync has covered, so it asks
     /// to be covered by the next sync of any file of the store
-    /// (`ExtFile::ride`).
+    /// (`ExtFile::ride`). Whether it is one (`rides`).
     #[inline]
-    pub(crate) fn ride(&self) {
+    pub(crate) fn ride(&self) -> bool {
         if let Kept::Ext(x) = self.kept() {
             x.ride();
         }
+        self.rides()
+    }
+
+    /// Whether this is a file of a store's data file, which a sync of any
+    /// other of the store's covers once it is all written (`ride`).
+    #[inline]
+    pub(crate) fn rides(&self) -> bool {
+        matches!(self.kept(), Kept::Ext(_))
     }
 
     /// `File::set_len`.
@@ -5699,6 +5851,16 @@ impl File {
         match self.kept() {
             Kept::Os(f) => f.set_len(len),
             Kept::Ext(x) => x.set_len(len),
+        }
+    }
+
+    /// The names the file has in its filesystem; none for a file of a
+    /// store's data file, whose table holds it.
+    pub(crate) fn links(&self) -> Result<Option<u64>> {
+        use std::os::unix::fs::MetadataExt;
+        match self.kept() {
+            Kept::Os(f) => Ok(Some(f.metadata()?.nlink())),
+            Kept::Ext(_) => Ok(None),
         }
     }
 
@@ -5876,12 +6038,42 @@ impl File {
         Ok(d)
     }
 
+    /// `drop_held` for a range whose bytes no one is to read, clean pages of
+    /// it asked for first and the rest written back. The writeback's error
+    /// is of those bytes, and leaves their pages clean; or, where the
+    /// filesystem writes back no range and the whole file is synced, it may
+    /// be of a file whose writer opened the data file before it wrote, as
+    /// each does (`ExtFile::over`), and is told it by its own sync, since
+    /// this one was made through another description. The pages the
+    /// cache holds after, a byte a page as `pages_cached` has them, and none
+    /// where the filesystem has no device behind its cache (`in_memory`);
+    /// `None` where they could not be counted.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn let_go(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+        let mut pages = None;
+        for ask in 0..=DROP_ASKS {
+            if ask > 0 {
+                let _ = self.written_back(at, len);
+            }
+            self.drop_range(at, len);
+            pages = self.pages_cached(at, len);
+            if pages.as_ref().is_some_and(|p| p.iter().all(|b| b & 1 == 0)) {
+                break;
+            }
+            if self.in_memory() {
+                return Some(Vec::new());
+            }
+        }
+        pages
+    }
+
     /// The pages of `[at, at + len)` the page cache holds, a length of
     /// nothing reaching the file's end: `mincore` over a read-only shared
     /// mapping of the range's pages, which faults nothing in and is unmapped
     /// before the count returns, so the kernel's answer and not the store's
     /// record of what it asked. `None` where the count cannot be made, and
     /// off Linux.
+    #[inline(never)]
     pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
         let pages = self.pages_cached(at, len)?;
         Some(pages.iter().filter(|b| **b & 1 != 0).count() as u64)
@@ -5889,6 +6081,7 @@ impl File {
 
     /// `mincore`'s answer for each page of the range `cached_pages` counts:
     /// the low bit set where the page cache holds it.
+    #[inline(always)]
     fn pages_cached(&self, at: u64, len: u64) -> Option<Vec<u8>> {
         #[cfg(target_os = "linux")]
         {
@@ -6002,15 +6195,18 @@ impl File {
     }
 
     /// `[at, at + len)` written back and waited for, a length of nothing
-    /// reaching the file's end, and the writeback's error read:
+    /// reaching the file's end, and the writeback's error read: by
     /// `sync_file_range` with both waits, which reports a writeback error
     /// the descriptor has not yet seen as an fsync does, once, and asks
     /// the filesystem for no journal commit and the device for no flush,
-    /// as an fsync would. Off Linux, where nothing waits for a range, and
-    /// where the call is refused for good, the file's sync.
-    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<()> {
+    /// as an fsync would. By the file's sync where that call's answer says
+    /// nothing of the bytes: off Linux, on a filesystem not known to write
+    /// the range (`ranges_reach_the_device`), and where the system has no
+    /// such call or refuses it. The answer is whether it was the range
+    /// alone, and not all of the file by its sync.
+    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<bool> {
         #[cfg(target_os = "linux")]
-        {
+        if self.ranges_reach_the_device() {
             let rc = self.sync_range(
                 at,
                 len,
@@ -6019,19 +6215,37 @@ impl File {
                     | libc::SYNC_FILE_RANGE_WAIT_AFTER,
             );
             if rc == 0 {
-                return Ok(());
+                return Ok(true);
             }
             let e = Error::last_os_error();
-            if not_here(&e) {
-                return self.sync_data();
+            if !not_here(&e) {
+                return Err(sync_failed(e));
             }
-            Err(sync_failed(e))
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (at, len);
-            self.sync_data()
+        let _ = (at, len);
+        self.sync_data().map(|()| false)
+    }
+
+    /// Whether a waited `sync_file_range` of this file writes its pages:
+    /// on ext2, ext3, ext4, xfs and tmpfs. On overlayfs it answers `0` and
+    /// writes nothing, the pages being another inode's, so a filesystem is
+    /// named here once it is known to, and any other's files are synced.
+    #[cfg(target_os = "linux")]
+    fn ranges_reach_the_device(&self) -> bool {
+        let Some((fd, ..)) = self.fd_range(0, 0) else {
+            return false;
+        };
+        // SAFETY: plain integers, for which zeroes are a value.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: an open file, and a struct of the call's own to fill.
+        if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+            return false;
         }
+        const EXT: u32 = 0xef53;
+        const XFS: u32 = 0x5846_5342;
+        const TMPFS: u32 = 0x0102_1994;
+        matches!(st.f_type as u32, EXT | XFS | TMPFS)
     }
 
     /// Another open file description of the same file, for a thread that
@@ -6062,17 +6276,23 @@ impl File {
             for i in 0..n {
                 path[14 + i] = digits[n - 1 - i];
             }
-            // SAFETY: `path` is a NUL-terminated string on the stack; the
-            // descriptor returned is ours alone.
-            let fd = unsafe {
-                libc::open(
-                    path.as_ptr() as *const libc::c_char,
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
+            let fd = loop {
+                // SAFETY: `path` is a NUL-terminated string on the stack; the
+                // descriptor returned is ours alone.
+                let fd = unsafe {
+                    libc::open(
+                        path.as_ptr() as *const libc::c_char,
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    break fd;
+                }
+                let e = Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
             };
-            if fd < 0 {
-                return Err(Error::last_os_error());
-            }
             // SAFETY: a descriptor just opened, owned by nothing else.
             Ok(File::os(unsafe { OsFile::from_raw_fd(fd) }))
         }
@@ -6124,12 +6344,20 @@ impl File {
 
     /// Whether the file is on a filesystem that keeps it in memory and
     /// writes it to no device: Linux's tmpfs and ramfs.
+    fn in_memory(&self) -> bool {
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        self.filesystem()
+            .is_some_and(|k| [TMPFS_MAGIC, RAMFS_MAGIC].contains(&k))
+    }
+
+    /// The kind of filesystem the file is on, by the kernel's number for it
+    /// (`fstatfs`). None off Linux.
     #[cold]
     #[inline(never)]
-    fn in_memory(&self) -> bool {
+    fn filesystem(&self) -> Option<i64> {
         #[cfg(target_os = "linux")]
         if let Some((fd, ..)) = self.fd_range(0, 0) {
-            const RAMFS_MAGIC: i64 = 0x8584_58f6;
             // SAFETY: the call writes `st`, plain old data of the kernel's
             // layout, over an open descriptor.
             let st = unsafe {
@@ -6137,11 +6365,56 @@ impl File {
                 (libc::fstatfs(fd, &raw mut st) == 0).then_some(st)
             };
             #[allow(clippy::unnecessary_cast)] // its width is the architecture's
-            return st.is_some_and(|s| {
-                [libc::TMPFS_MAGIC as i64, RAMFS_MAGIC].contains(&(s.f_type as i64))
-            });
+            return st.map(|s| s.f_type as i64);
         }
-        false
+        None
+    }
+
+    /// Whether the file is on an overlay whose own layer is memory, as a
+    /// container's may be, which says neither: a file with no name is made
+    /// in `dir`, the file's directory, a page of it written and synced, and
+    /// its pages asked back. Nothing else holds that file, so a page of it
+    /// that stays, the ask having been taken, is memory's.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn over_memory(&self, dir: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            const OVERLAYFS_MAGIC: i64 = 0x794c_7630;
+            if self.filesystem() != Some(OVERLAYFS_MAGIC) {
+                return false;
+            }
+            let asked = || -> Result<Option<u64>> {
+                // Not `store_open`, which gives each open flags of its own.
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_TMPFILE)
+                    .open(dir)
+                    .map(File::os)?;
+                f.write_all_at(&[1; 4096], 0)?;
+                f.sync_all()?;
+                let taken = f.advise(0, 0, libc::POSIX_FADV_DONTNEED) == 0;
+                Ok(f.cached_pages(0, 0).filter(|_| taken))
+            };
+            matches!(asked(), Ok(Some(n)) if n > 0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            false
+        }
+    }
+
+    /// The filesystem's block, the least of a file it writes at once; a
+    /// page where it does not say.
+    fn block(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        match self.kept() {
+            Kept::Os(f) => f.metadata().map_or(4096, |m| m.blksize()),
+            _ => 4096,
+        }
     }
 
     /// The file's inode number, for a test's seam that names which file a
@@ -6632,6 +6905,48 @@ pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
     .map(File::os)
 }
 
+/// The store's directory `dir` open, and whether an exclusive `flock` on it
+/// is held; or none where its filesystem locks no directory. Not held where
+/// another program holds it shared, as no store does: the store's `LOCK`,
+/// which its taker holds, then excludes alone until the lock is had
+/// (`StoreLock::ask_dir`). One another holds exclusive is the refusal: a
+/// store's whose `LOCK` was removed, or a program's, which nothing here
+/// tells apart.
+pub(crate) fn lock_dir(dir: &Path) -> Result<Option<(File, bool)>> {
+    door("opens a directory");
+    // A directory this process may write and not read is one it cannot open.
+    let Ok(d) = OsFile::open(dir) else {
+        return Ok(None);
+    };
+    match d.try_lock() {
+        Ok(()) => Ok(Some((File::os(d), true))),
+        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+        // Given up at once: a store that kept it shared would keep a second
+        // one from being told from a program.
+        Err(std::fs::TryLockError::WouldBlock) => match d.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
+                ErrorKind::WouldBlock,
+                format!(
+                    "the directory of the store at {} is locked (flock): by another open of \
+                     the store, whose `LOCK` file was removed, or by another program",
+                    dir.display()
+                ),
+            )),
+            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+            // Asked once more, for an exclusive one given up in between.
+            // Linux gives the shared one up where that is refused, and no
+            // other system says so.
+            Ok(()) => {
+                let held = d.try_lock().is_ok();
+                if !held {
+                    let _ = d.unlock();
+                }
+                Ok(Some((File::os(d), held)))
+            }
+        },
+    }
+}
+
 /// A file opened to be written in place, made if it is not there and cut
 /// nowhere if it is: a manifest slot.
 pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
@@ -6664,8 +6979,10 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
     f.map(File::os)
 }
 
-/// The file at `path` as the device holds it, for an open that is about to
-/// trust what it reads there; none for a file that is not there.
+/// The page cache's pages of the file at `path` given back, for an open that
+/// is about to trust what it reads there, which is then what the device
+/// holds; whether any stayed, whose file `copy_held` then copies. It changes
+/// nothing in the directory. `false` for a file that is not there.
 ///
 /// A writeback that failed left its pages in the page cache clean: a read
 /// finds them, and an fsync finds nothing to write and answers `Ok`, over
@@ -6677,22 +6994,13 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// and go with the rest.
 ///
 /// A filesystem that is memory holds every page and has no writeback to fail:
-/// a file there is taken as it is.
+/// a file there is taken as it is, under an overlay too (`over_memory`).
 ///
-/// Pages still held, mapped by another process, are copied (`copied_anew`),
-/// never written again where they lie: ext4 leaves a block whose first write
-/// failed marked unwritten while its page counts as mapped, and the same
-/// bytes written there and fsynced with an `Ok` read as zeroes once the cache
-/// is dropped. Where `synced` the copy is synced whatever the policy: a file
-/// made anew is no file of the store's until its bytes are on the device. A
-/// file that can be made again from others, and is held to a checksum of its
-/// own at each open, needs none. Off Linux, where there is neither the
-/// advice nor the count, every page is written again where it lies, for the
-/// store's next sync of the file to cover, and the answer says so: `true`
-/// where the file was written and not synced.
+/// Off Linux, where there is neither the advice nor the count, every page is
+/// held.
 ///
-/// A page the device took may still be in the device's own cache, so the
-/// policy's sync is owed as before.
+/// A page the device took may still be in the device's own cache, so a
+/// sync is owed as before: the open's own, of a log it replays.
 ///
 /// The length is the kernel's, which a failed append may leave past what the
 /// device holds: the pages there, given back, read as zeroes, which end a
@@ -6701,67 +7009,150 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// does not find is out of the cache or not filled, and is read again.
 ///
 /// Under a cipher a segment is its envelope, the file on the device.
-pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
+pub(crate) fn drop_pages(path: impl AsRef<Path>) -> Result<bool> {
+    drop_pages_but(path, 0, 0)
+}
+
+/// `drop_pages` of a file whose own words say that a sync covered what
+/// stands between its first `head` bytes and the place `from`: its pages
+/// there are left, and the rest given back, from the start of the
+/// filesystem's block that holds `from`, which is the least it writes.
+pub(crate) fn drop_pages_but(path: impl AsRef<Path>, head: u64, from: u64) -> Result<bool> {
+    let Some((path, _)) = kept_as(path.as_ref()) else {
+        return Ok(false);
+    };
+    let f = match open(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        f => f?,
+    };
+    if cfg!(not(target_os = "linux")) {
+        return Ok(f.len()? > 0);
+    }
+    let len = f.len()?;
+    // A range that ends or begins inside a folio, the run of pages the
+    // cache holds as one, leaves the folio whole, and a folio is aligned to
+    // its own size: where the count finds pages held once they are written
+    // back, the range is taken to wider boundaries, and the file whole at
+    // the last.
+    let steps = [f.block(), 128 << 10, 2 << 20, u64::MAX];
+    let parts = |step: u64| {
+        let (upto, from) = match head {
+            0 => (0, 0),
+            _ => (head.div_ceil(step).saturating_mul(step), from - from % step),
+        };
+        match from <= upto || from == 0 {
+            // A length of nothing reaches the file's end, however it grew.
+            true => [None, Some((0, 0))],
+            false => [Some((0, upto.min(len))), (from < len).then_some((from, 0))],
+        }
+    };
+    let twice = steps.into_iter().flat_map(|s| [s, s]);
+    let whole = std::iter::repeat_n(u64::MAX, DROP_ASKS as usize);
+    for step in twice.chain(whole) {
+        let mut out = true;
+        for (at, n) in parts(step).into_iter().flatten() {
+            f.drop_range(at, n);
+            if f.cached_pages(at, n) != Some(0) {
+                out = false;
+                let _ = f.written_back(at, n);
+            }
+        }
+        if out || f.in_memory() {
+            return Ok(false);
+        }
+    }
+    Ok(!f.over_memory(path.parent().unwrap_or(&path)))
+}
+
+/// The file at `path`, whose pages the page cache keeps (`drop_pages`), made
+/// the device's: copied to a new file (`copied_anew`), never written again
+/// where it lies, since ext4 leaves a block whose first write failed marked
+/// unwritten while its page counts as mapped, and the same bytes written
+/// there and fsynced with an `Ok` read as zeroes once the cache is dropped.
+/// Where `synced` the copy is synced whatever the policy: a file made anew is
+/// no file of the store's until its bytes are on the device. A file that can
+/// be made again from others, and is held to a checksum of its own at each
+/// open, needs none. The file's guard, a name of the file it was, goes once
+/// its own is durable.
+///
+/// Whether another file stands at `path`: off Linux every page is written
+/// again where it lies (`written_again`).
+#[cold]
+#[inline(never)]
+pub(crate) fn copy_held(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
     let path = path.as_ref();
+    let Some((at, tmp)) = kept_as(path) else {
+        return Ok(false);
+    };
+    let f = open(&at)?;
+    if cfg!(not(target_os = "linux")) {
+        return written_again(&f, &at, synced).map(|()| false);
+    }
+    let tmp = at.with_file_name(tmp);
+    copied_anew(&f, &at, &tmp, synced).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    unguard(path)?;
+    Ok(true)
+}
+
+/// `f`, the file at `at`, written again where it lies, and `synced` through
+/// the handle that wrote it: the open's own sync of a slot came before, and
+/// it removes files on the slot's word.
+fn written_again(f: &File, at: &Path, synced: bool) -> Result<()> {
+    let to = open_write(at)?;
+    copy_bytes(f, &to)?;
+    match synced {
+        true => to.sync_data_at(at),
+        false => Ok(()),
+    }
+}
+
+/// The file the device holds for `path`, its envelope under a cipher, and the
+/// temp name it is copied under; none where a name has no envelope.
+fn kept_as(path: &Path) -> Option<(PathBuf, &'static str)> {
     #[cfg(feature = "cipher")]
     if let Behind::Vault(v, name) = behind(path) {
         let at = match passes(&name) {
             true => Some(v.real().join(&name)),
             false => v.envelope(&name),
         };
-        return at.map_or(Ok(false), |p| taken(&p, HELD_ENVELOPE, synced));
+        return at.map(|p| (p, HELD_ENVELOPE));
     }
-    taken(path, HELD, synced)
+    Some((own(path).into_owned(), HELD))
+}
+
+/// A store's one data file at `path`, whole, opened for the look its open
+/// takes at its free room (`onefile::One::still_held`).
+#[cfg(target_os = "linux")]
+pub(crate) fn data_file(path: &Path) -> Result<File> {
+    Ok(File::os(
+        OsFile::options().read(true).write(true).open(path)?,
+    ))
 }
 
 /// The temp names a held file is copied under (`copied_anew`): of a seal's
 /// form, and of an envelope's under a cipher, which an open sweeps.
-const HELD: &str = "seal-held.tmp";
+pub(crate) const HELD: &str = "seal-held.tmp";
 #[cfg(feature = "cipher")]
 const HELD_ENVELOPE: &str = "x-held.tmp";
-
-/// `from_device` of a file of the directory's own, a copy of it made under
-/// the name `tmp` beside it.
-fn taken(path: &Path, tmp: &str, synced: bool) -> Result<bool> {
-    let f = match open(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        f => f?,
-    };
-    if cfg!(target_os = "linux") {
-        for ask in 0..=DROP_ASKS {
-            if ask > 0 {
-                let _ = f.written_back(0, 0);
-            }
-            f.drop_all();
-            if f.cached_pages(0, 0) == Some(0) || f.in_memory() {
-                return Ok(false);
-            }
-        }
-        let tmp = path.with_file_name(tmp);
-        return copied_anew(&f, path, &tmp, synced)
-            .map(|()| false)
-            .inspect_err(|_| {
-                let _ = remove_file(&tmp);
-            });
-    }
-    copy_bytes(&f, &open_write(path)?)?;
-    Ok(f.len()? > 0)
-}
 
 /// `f`, the file at `path`, made anew: its bytes copied to `tmp`, that file
 /// synced and renamed over `path`, and the directory synced, so that a crash
 /// at any step leaves `path` naming one of the two whole. Not `synced`, it is
-/// renamed alone, and a crash may leave `path` torn.
+/// renamed alone, and a crash may leave `path` torn. By the system's own
+/// calls: the copy is the directory's, as the file is, where a store kept in
+/// one file would take the temp name into its table.
 #[cold]
 #[inline(never)]
 fn copied_anew(f: &File, path: &Path, tmp: &Path, synced: bool) -> Result<()> {
-    let to = create(tmp)?;
+    let to = create_plain(tmp).map(File::os)?;
     copy_bytes(f, &to)?;
     if !synced {
-        return rename(tmp, path);
+        return std::fs::rename(tmp, path);
     }
     to.sync_all().map_err(sync_failed)?;
-    rename(tmp, path)?;
+    std::fs::rename(tmp, path)?;
     sync_dir(path.parent().unwrap_or(path))
 }
 
@@ -6933,6 +7324,13 @@ pub(crate) fn guard_path(path: &Path) -> PathBuf {
 /// The suffix a guard's name carries.
 pub(crate) const GUARD_SUFFIX: &str = ".guard";
 
+/// The empty file a store leaves where it kept a directory failure it could
+/// not guard (`Db::guard_names`), or where an open's own sync of the directory
+/// failed (`Db::sync_names`): the next open makes an entry anew for every log
+/// file, run temp name and range's note it lists, syncs the directory and
+/// removes it.
+pub(crate) const DIR_LOST_MARK: &str = "dir-lost";
+
 /// A second directory entry made for the file at `path`, a hard link
 /// under its guard's name, after a directory fsync that was to make
 /// `path`'s own entry durable failed (`Db::dir_barrier`): Linux may drop
@@ -6986,7 +7384,10 @@ fn list_guard(gs: &mut Vec<PathBuf>, path: &Path) -> bool {
 /// two operations on the directory that the caller's next fsync of it
 /// covers, as it covers a guard's link. The file has one of the two names
 /// at every instant, and a crash between them leaves the guard's, which an
-/// open gives the file its own back from. For an open alone, which nothing
+/// open gives the file its own back from. And of a guard itself
+/// (`guard_path`), which a link does not make anew where it stands: a crash
+/// between the two leaves it with the suffix twice, which an open reads as
+/// the guard it is. For an open alone, which nothing
 /// else of the store runs beside: in the store's life another thread
 /// removes or opens the file by its name.
 #[cold]
@@ -7054,6 +7455,24 @@ fn unguard(path: &Path) -> Result<()> {
     gs.swap_remove(i);
     GUARDED.store(gs.len(), Ordering::SeqCst);
     Ok(())
+}
+
+/// The file at `path`, which holds what the store's history does not,
+/// emptied and synced and then removed: its name may come back at a power
+/// cut that loses the removal, and holds nothing then. One that has another
+/// name than its guard is removed as it stands, since its bytes are that
+/// name's too: a copy of the store made by links.
+#[cold]
+#[inline(never)]
+pub(crate) fn remove_emptied(path: &Path) -> Result<()> {
+    unguard(path)?;
+    let f = open_write(path)?;
+    if f.links()? == Some(1) {
+        f.set_len(0)?;
+        f.sync_data()?;
+    }
+    drop(f);
+    remove_file(path)
 }
 
 /// `std::fs::rename`. The file's guard goes before its old name does, and
@@ -7369,7 +7788,9 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
         Behind::Vault(v, name) if passes(&name) => v.real().join(name).exists(),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.on_device(&name),
-        Behind::One(o, name) => o.on_device(&name).unwrap_or_else(|| path.exists()),
+        Behind::One(o, name) => o
+            .on_device(&name)
+            .map_or_else(|| path.exists(), |r| r.unwrap_or(false)),
     }
 }
 
@@ -7453,18 +7874,20 @@ pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
 /// checkpoint's link, `Db::checkpoint`), is copied at `by`, a temporary name an
 /// open sweeps, and the copy renamed over this one. Nothing under a cipher or
 /// in the store's data file, where a checkpoint is refused or copies out.
-pub(crate) fn unshared(path: &Path, by: &Path) -> Result<()> {
+/// Whether it was copied: an open made before is then of the other file.
+pub(crate) fn unshared(path: &Path, by: &Path) -> Result<bool> {
     match behind(path) {
         Behind::Fitted(p) => return unshared(&p, by),
         Behind::Plain => {}
-        _ => return Ok(()),
+        _ => return Ok(false),
     }
     if std::os::unix::fs::MetadataExt::nlink(&std::fs::symlink_metadata(path)?) == 1 {
-        return Ok(());
+        return Ok(false);
     }
     let _ = remove_file(by);
     copy_synced(path, by)?;
-    rename(by, path)
+    rename(by, path)?;
+    Ok(true)
 }
 
 /// The length of a file of the directory's own. What is no regular file --
@@ -7544,13 +7967,17 @@ pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
     }
 }
 
-/// A file's bytes made durable: an fsync of the file, opened for it. The
-/// open's, for a pending segment it adopts and that segment's ordered
+/// A file's bytes made durable: an fsync of the file through `held`, a
+/// description its caller had of it, or opened for it. The open's, for a pending segment it adopts and that segment's ordered
 /// index, before the slot that names them durable.
-pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
+pub(crate) fn sync_file(path: impl AsRef<Path>, held: Option<&File>) -> Result<()> {
     door("syncs a file");
     let path = path.as_ref();
-    open(path)?.sync_all().map_err(sync_failed)?;
+    match held {
+        Some(f) => f.sync_all(),
+        None => open(path)?.sync_all(),
+    }
+    .map_err(sync_failed)?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_file", path);
     }
@@ -7820,18 +8247,22 @@ const DIR_SYNCS: &str = "a sync of its directory (fsync)";
 /// what a store reads its files through (`wanted`).
 #[inline]
 pub(crate) fn mapped<T>(made: Result<T>) -> Result<T> {
-    made.map_err(|e| wanted(e, "shared mappings of its files (mmap)"))
+    made.map_err(|e| wanted(e, MAPS))
 }
 
-/// `mapped` of the file at `path`: a directory standing where a file was is
-/// refused in the system's own words, since it says nothing of what is
-/// served here.
-#[inline]
-fn mapped_at<T>(path: &Path, made: Result<T>) -> Result<T> {
-    match made {
-        Err(e) if path.is_dir() => Err(e),
-        made => mapped(made),
+/// What a store reads its files through, in the words of `wanted`.
+const MAPS: &str = "shared mappings of its files (mmap)";
+
+/// The refusal `e` of a mapping of `file` in the words of `mapped`: a
+/// directory standing where a file was is refused in the system's own,
+/// since it says nothing of what is served here.
+#[cold]
+#[inline(never)]
+pub(crate) fn unmapped(file: &OsFile, e: Error) -> Error {
+    if file.metadata().is_ok_and(|m| m.is_dir()) {
+        return e;
     }
+    wanted(e, MAPS)
 }
 
 /// Whether `e` is a failed sync or barrier (`SyncFailed`).
@@ -8229,17 +8660,17 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => mapped_at(path, MmapBytes::open_store(path)),
+        Behind::Plain => MmapBytes::open_store(path),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => {
             let path = v.real().join(name);
-            mapped_at(&path, MmapBytes::open_store(&path))
+            MmapBytes::open_store(&path)
         }
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => mapped_at(path, MmapBytes::open_store(path)),
+            None => MmapBytes::open_store(path),
         },
     }
 }
@@ -8285,6 +8716,52 @@ pub(crate) fn hold(dir: impl AsRef<Path>) -> Option<pager::Hold> {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
+
+    /// A file that may not be opened is refused in the system's own words:
+    /// the words for a mapping (`unmapped`) are for the mapping's refusal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_may_not_be_opened_is_not_told_as_a_mapping_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("supdb-next-unread-{}", std::process::id()));
+        std::fs::write(&p, b"bytes").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // On a thread of its own, which the call is of: root reads any file
+        // until its file calls are made as another user.
+        let (at, q) = (p.clone(), p.clone());
+        let e = std::thread::spawn(move || {
+            // SAFETY: a call that takes a number and touches no memory.
+            unsafe { libc::setfsuid(65_534) };
+            assert!(std::fs::read(&at).is_err(), "premise: it may not be read");
+            map(&q).err()
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let e = e.expect("mapped a file that may not be read");
+        assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
+        assert!(!e.to_string().contains(MAPS), "{e}");
+    }
+
+    /// `remove_emptied` takes the bytes of a file with one name, which a
+    /// handle still open on it reads as gone, and leaves those of a file
+    /// something else names too: a copy of the store made by links.
+    #[test]
+    fn a_file_removed_emptied_keeps_the_bytes_another_name_holds() {
+        let p = std::env::temp_dir().join(format!("supdb-next-emptied-{}", std::process::id()));
+        let kept = p.with_extension("kept");
+        std::fs::write(&p, b"bytes").unwrap();
+        let held = std::fs::File::open(&p).unwrap();
+        remove_emptied(&p).unwrap();
+        assert!(!p.exists());
+        assert_eq!(held.metadata().unwrap().len(), 0, "one name: emptied");
+        std::fs::write(&p, b"bytes").unwrap();
+        std::fs::hard_link(&p, &kept).unwrap();
+        remove_emptied(&p).unwrap();
+        assert!(!p.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"bytes", "another's");
+        std::fs::remove_file(&kept).unwrap();
+    }
 
     /// A name past what a directory takes stands there under its kind,
     /// id and sequence and a hash of the whole; a name within it stands
@@ -8770,6 +9247,64 @@ pub(crate) mod tests {
         create(path).unwrap().write_all(bytes).unwrap();
     }
 
+    /// A range given back of a file whose rest a sync covered leaves the
+    /// rest, dirty as it was, and none of its own: at a place inside a folio
+    /// too, which the kernel keeps whole for an ask that ends in it (on a
+    /// filesystem that makes any: the count of a bare ask says).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_range_is_given_back_whole_and_the_rest_left_where_it_can_be() {
+        let d = dir("range-back");
+        let p = d.join("f");
+        const LEN: u64 = 6 << 20;
+        // Written a page at a time, each its own folio, and dirty.
+        let mut f = std::fs::File::create(&p).unwrap();
+        for i in 0..(LEN / 4096) {
+            use std::io::Write as _;
+            f.write_all(&[i as u8; 4096]).unwrap();
+        }
+        let at = LEN - 3 * 4096;
+        assert!(!drop_pages_but(&p, 4096, at + 5).unwrap(), "given back");
+        let g = open(&p).unwrap();
+        assert_eq!(g.cached_pages(at, 0), Some(0), "the range");
+        assert_eq!(g.cached_pages(0, 4096), Some(0), "the head");
+        let left = g.cached_pages(4096, at - 4096).unwrap();
+        assert!(left * 4096 > LEN / 2, "the rest is left: {left} pages");
+        // Written at once, in what folios the filesystem makes.
+        for from in [LEN - 5 * 4096 + 9, LEN / 2 + 4096 * 3, 4096 * 2] {
+            std::fs::write(&p, vec![7; LEN as usize]).unwrap();
+            f = std::fs::File::open(&p).unwrap();
+            f.sync_all().unwrap();
+            assert!(
+                !drop_pages_but(&p, 4096, from).unwrap(),
+                "{from}: given back"
+            );
+            let g = open(&p).unwrap();
+            assert_eq!(g.cached_pages(from - from % 4096, 0), Some(0), "{from}");
+            assert_eq!(g.cached_pages(0, 4096), Some(0), "{from}: the head");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A file written again where it lies, as an open does off Linux, is
+    /// synced behind that write where it is to be durable, and only there.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_file_written_again_where_it_lies_is_synced_behind_it() {
+        let d = dir("written-again");
+        let p = d.join("kept");
+        std::fs::write(&p, b"a slot").unwrap();
+        for synced in [false, true] {
+            let _ = trace_io(&d, true);
+            written_again(&open(&p).unwrap(), &p, synced).unwrap();
+            let did = trace_io(&d, false);
+            let syncs = did.iter().filter(|(w, q)| *w == "fdatasync" && *q == p);
+            assert_eq!(syncs.count(), usize::from(synced), "{did:?}");
+            assert_eq!(std::fs::read(&p).unwrap(), b"a slot");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A file whose pages something maps is copied to a new one for an open
     /// to trust, its bytes the same and nothing left beside it; and one on a
     /// filesystem that is memory, whose every page is held, is left as it is.
@@ -8793,7 +9328,11 @@ pub(crate) mod tests {
             // it is mapped.
             let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
             assert_eq!(m[..], bytes[..], "premise: every page mapped");
-            assert!(!from_device(&p, true).unwrap());
+            assert_eq!(drop_pages(&p).unwrap(), device, "{}", d.display());
+            assert_eq!(std::fs::metadata(&p).unwrap().ino(), before);
+            if device {
+                assert!(copy_held(&p, true).unwrap());
+            }
             let made = std::fs::metadata(&p).unwrap().ino() != before;
             assert_eq!(made, device, "{}", d.display());
             assert_eq!(std::fs::read(&p).unwrap(), bytes);
@@ -8850,7 +9389,7 @@ pub(crate) mod tests {
             return;
         };
         assert!(c.cached >= 1 && c.busy() >= 1, "written, unsynced: {c:?}");
-        f.written_back(0, 0).unwrap();
+        _ = f.written_back(0, 0).unwrap();
         let c = f.cache_held(0, 0).unwrap();
         assert!(c.cached >= 1 && c.busy() == 0, "written back: {c:?}");
         // SAFETY: a name the call copies, and flags of none.
@@ -9183,10 +9722,10 @@ pub(crate) mod tests {
         }
         let hooks: [(&str, EnvelopeHook); 5] = [
             ("segment", |_, n| full(n, "")),
-            ("index", |_, n| full(n, ".o")),
+            ("index", |_, n| full(n, ".o.tmp")),
             ("form", |_, n| full(n, ".z.tmp")),
             ("gone", |v, n| {
-                if n.ends_with(".o") {
+                if n.ends_with(".o.tmp") {
                     v.files().remove("ord-1.oidx").expect("premise: the index");
                 }
                 Ok(())
@@ -9321,6 +9860,47 @@ pub(crate) mod tests {
         assert_eq!(forms(&real), 0);
     }
 
+    /// An ordered index composed again for a segment that has its envelope,
+    /// as an open under `KeyCheck::AtFirstRead` does, leaves the view the
+    /// segment keeps of the one before reading what it read: the second
+    /// envelope is a file of its own, as a form's is.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn an_index_composed_again_leaves_the_view_over_the_first_reading_the_first() {
+        for in_one in [false, true] {
+            let real = dir(&format!("again-{in_one}"));
+            let held = Vault::create(&real, &cipher(4).cache_bytes(4096)).unwrap();
+            if in_one {
+                held.vault().keep_in(One::create(&real).unwrap());
+            }
+            let (d, v) = (held.dir(), held.vault());
+            let (whole, index) = ("par-1.sup", "ord-1.oidx");
+            let made = d.join(format!("{index}.tmp"));
+            let first = b"the index as it was, ".repeat(2000);
+            let second = b"the index composed again, ".repeat(3000);
+            put(&d.join(whole), &b"a segment ".repeat(100));
+            put(&d.join(index), &first);
+            let pairs = pair(whole, Some(index));
+            v.persist(&pairs, false).unwrap();
+            // A view with nothing of it read yet.
+            let old = map(d.join(index)).unwrap();
+            put(&made, &second);
+            rename(made, d.join(index)).unwrap();
+            v.persist(&pairs, true).unwrap();
+            {
+                let _held = v.pager().hold();
+                let mut got = vec![0u8; first.len()];
+                old.read_at(0, &mut got).unwrap();
+                assert!(got == first, "in one file {in_one}: other bytes");
+            }
+            v.pager().check().unwrap();
+            assert!(read(d.join(index)).unwrap() == second);
+            drop(old);
+            drop(held);
+            let _ = std::fs::remove_dir_all(&real);
+        }
+    }
+
     /// A room gives way at once to what its store announces: the bytes
     /// said, every one ever, are what the cache's budget is lowered by
     /// between two readings (`Room::claimed`), a test's room carrying its
@@ -9353,6 +9933,13 @@ pub(crate) mod tests {
             }
         };
         assert_eq!(over, 5 << 20);
+        // Announced with no reading between, as under a cache of a stated
+        // size: the list is of the files a writer still holds.
+        for _ in 0..100 {
+            let mem = Arc::new(Descriptor::new(memfile().unwrap()));
+            coming.expect(&mem, 0);
+        }
+        assert_eq!(lock(&coming.files).len(), 2, "one held, and the last");
         // The file gone, nothing is coming, and what was said was said.
         drop(mem);
         assert_eq!(coming.bytes(), 0);
@@ -9941,7 +10528,7 @@ pub(crate) mod tests {
             ([5u8; 16], Wrapped::read(&[6u8; WRAPPED_V2]).unwrap()),
         ];
         let slot = v
-            .seal_manifest(9, b"the manifest's own bytes", &files, 3)
+            .seal_manifest(9, b"the manifest's own bytes", &files, 3, 0)
             .unwrap();
         assert!(!holds(&slot, b"manifest's own"));
         let (m, f, _) = v.open_manifest(&slot).unwrap();
@@ -9960,7 +10547,7 @@ pub(crate) mod tests {
         }
         assert!(v.open_manifest(&slot[..slot.len() - 1]).is_err());
         assert!(v.open_manifest(&[]).is_err());
-        let empty = v.seal_manifest(0, b"", &[], 0).unwrap();
+        let empty = v.seal_manifest(0, b"", &[], 0, 0).unwrap();
         assert_eq!(
             v.open_manifest(&empty).unwrap(),
             (Vec::new(), Vec::new(), None)
@@ -9991,7 +10578,7 @@ pub(crate) mod tests {
         assert_eq!(names(held.dir()).unwrap(), vec!["seg-1.sup"]);
         // Two seals of the same bytes are not the same bytes.
         assert_ne!(
-            v.seal_manifest(9, b"the manifest's own bytes", &files, 3)
+            v.seal_manifest(9, b"the manifest's own bytes", &files, 3, 0)
                 .unwrap(),
             slot
         );
@@ -10620,12 +11207,31 @@ pub(crate) mod tests {
         ] {
             assert_eq!(p.of(seq), Some(place(at, exact)), "{seq}");
         }
-        assert_eq!(p.of_slot(9), Some(place(900, false)));
-        assert_eq!(p.of_slot(9), Some(place(900, false)), "the same slot again");
+        assert_eq!(p.of_slot(9, 0), Some(place(900, false)));
+        assert_eq!(
+            p.of_slot(9, 0),
+            Some(place(900, false)),
+            "the same slot again"
+        );
         assert_eq!(p.of(5), None, "below what the last slot covers");
-        assert_eq!(p.of_slot(12), Some(place(1200, true)));
-        assert_eq!(p.of_slot(12).map(|p| p.at), Some(1200));
+        assert_eq!(p.of_slot(12, 0), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12, 0).map(|p| p.at), Some(1200));
         assert_eq!(p.of(9), None);
+        // A slot that needs a later file than the place's says the head of
+        // that one, as exact as the place it stands for.
+        let id = place(0, true).id;
+        let head = |id| Place {
+            id,
+            ..place(48, false)
+        };
+        for later in 1..=3 {
+            p.heads.insert(id + later, head(id + later));
+        }
+        let at = |id, exact| Place { exact, ..head(id) };
+        assert_eq!(p.of_slot(12, id), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12, id + 2), Some(at(id + 2, true)));
+        assert_eq!(p.of_slot(13, id + 2), Some(at(id + 2, false)));
+        assert!(!p.heads.contains_key(&(id + 1)), "a file let go");
     }
 
     /// A record of a log file opens only behind the record it was sealed
@@ -10911,7 +11517,7 @@ mod sync_marks {
         marked(f.plain().sync_data(), "Plain::sync_data");
         marked(f.plain().sync_data_at(none, 0), "Plain::sync_data_at");
         marked(sync_slot(&f, none, None), "sync_slot");
-        marked(sync_file(none), "sync_file");
+        marked(sync_file(none, None), "sync_file");
         marked(sync_dir(none), "sync_dir");
         marked(watch(none).unwrap().sync_data(), "Watch::sync_data");
         marked(hold_dir(none).unwrap().sync(), "HeldDir::sync");

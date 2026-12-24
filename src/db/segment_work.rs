@@ -1253,12 +1253,21 @@ pub(super) enum Promotion {
 /// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
 /// failure that meets one of them (`Maint::merge_failed`). A flush, which
-/// is asked for the merge, waits for none.
+/// is asked for the merge, waits for none, nor does a settle.
 pub(super) struct FailedMerge {
     pub(super) inputs: Vec<String>,
+    /// A join of small partitions, or a fold of empty ones: optional work,
+    /// which no settle makes again (`Maint::settle_failed`).
+    pub(super) join: bool,
     pub(super) until: std::time::Instant,
     pub(super) span: std::time::Duration,
 }
+
+/// How long a store has been open before the merges it was opened with are
+/// begun (`Maint::plan_at_open`). A store dropped with no `close` throws its
+/// merges in flight away, so one that is opened for a moment, again and
+/// again, wrote the same merges at each of its lives and landed none.
+pub(super) const OPEN_PLAN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A retired file whose unlink failed (`Maint::unlink_retired`): when it is
 /// tried again, and the wait before that, doubled at each failure from the
@@ -1527,6 +1536,26 @@ pub(super) struct Maint {
     /// was due at and whether a landing's chain asked; each merge in flight
     /// keeps its own (`Merging::why`).
     pub(super) merge_why: (usize, bool),
+    /// The merges started now are the open's (`Maint::plan_at_open`) or
+    /// chained from one of them (`Maint::collect`): nobody asked for them,
+    /// so their failure is posted for no commit, which would refuse it for
+    /// a range it has nothing to do with. The settle or the flush that
+    /// meets the range answers.
+    pub(super) unasked: bool,
+    /// A flush or a settle waits for the merges joined now: one that fails
+    /// for want of room is its answer. Joined by anything else, such a merge
+    /// is made again after a while (`failing`) and nobody is told: the commit
+    /// that would hear of it has lost nothing and can do nothing about it.
+    pub(super) waited_for: bool,
+    /// Whether every merge joined in this turn of `collect` was one of
+    /// those: what is chained from another may hold ranges that writes made
+    /// due, and is asked for.
+    pub(super) landed_unasked: bool,
+    /// Whether a seal has landed since the open. From then on every chained
+    /// merge is asked for: its ranges may hold that seal's pieces, whose own
+    /// plan begins one merge and leaves the rest to the chain, in this turn
+    /// or a later one.
+    pub(super) seal_landed: bool,
     /// A plan that gave up owes another (`Maint::start_compact`): it read
     /// its due ranges before a landing it then collected, so what it would
     /// have started was planned against a store that landing rewrote. Paid
@@ -1536,6 +1565,9 @@ pub(super) struct Maint {
     /// When the store's shortness of memory was last looked at
     /// (`Maint::short_look`).
     pub(super) short_last: Option<std::time::Instant>,
+    /// When the merges the store was opened with are begun, until they are
+    /// (`Maint::plan_at_open`).
+    pub(super) open_plan: Option<std::time::Instant>,
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
@@ -1961,6 +1993,30 @@ pub(super) fn sweep_quiet_lists(
         l.sweep_past(rd);
     }
     QuietEnd::Sleep
+}
+
+/// A run cut as the writer leaves it (`Db::close_direct_under`): the word
+/// that says so set (`MemTable::leaving`), and then `cut`, which stores the
+/// shorter length. A read that loads the length and then the word
+/// (`unless_leaving`) so meets a length that is cut with the word set: the
+/// length's store is a release and its load an acquire, and the word's store
+/// is before the one (`loom_models::a_read_beside_a_runs_cut_is_not_short`,
+/// `scripts/loom.sh`'s red inputs `leaving` and `leaving-read`).
+#[inline]
+pub(super) fn cut_leaving(leaving: &crate::sync::AtomicBool, cut: impl FnOnce()) {
+    leaving.store(true, AtomicOrdering::Release);
+    cut();
+}
+
+/// What `read` finds of a run, unless the writer is leaving it: the other
+/// half of `cut_leaving`'s pair, the length read before the word.
+#[inline]
+pub(super) fn unless_leaving<T>(
+    leaving: &crate::sync::AtomicBool,
+    read: impl FnOnce() -> T,
+) -> Option<T> {
+    let at = read();
+    (!leaving.load(AtomicOrdering::Acquire)).then_some(at)
 }
 
 /// The writer's upkeep's look stands at `lives` (`Reader::note_over`): the

@@ -886,9 +886,9 @@ pub(super) struct Shared {
     /// or a rename is durable, with the sequence that manifest carries,
     /// and never with the one a readable landing has only published
     /// (`Maint::note_covered`). The writer drops the frames its log
-    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). Zero
-    /// until this process has made a manifest durable: the one the open
-    /// read may have been in the page cache alone.
+    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). An
+    /// open begins it at what the slot it took covers, which it synced; a
+    /// creation at zero.
     pub(super) log_covered: AtomicU64,
     /// Patches that found the form shared with a published copy and had
     /// to copy it before writing (`Arc::make_mut` on a shared form).
@@ -946,6 +946,11 @@ pub(super) struct Shared {
     pub(super) merge_ahead_bytes: AtomicU64,
     /// The syncs merge writers made behind them (`SegmentOptions::sync_ahead`).
     pub(super) merge_syncs: AtomicU64,
+    /// The most bytes of blocks or records one seal's or merge's writer
+    /// held in memory at once (`SegmentWriter::held_most`), and the times
+    /// they went from holding the one to the other.
+    pub(super) writer_held: AtomicU64,
+    pub(super) writer_turns: AtomicU64,
     /// The outputs a merge ended ahead of a key whose record could take
     /// them past the key section's limit (`Emitter::cut`).
     pub(super) merge_cap_cuts: AtomicU64,
@@ -1127,6 +1132,10 @@ pub(super) struct Shared {
     /// still to be merged, read beside `in_merge`
     /// (`Db::merge_in_flight_bytes`).
     pub(super) in_merge_bytes: AtomicU64,
+    /// The merges put off for want of room, and the last one's code, zero
+    /// once a merge has landed since (`Stats::merges_put_off`).
+    pub(super) merges_put_off: AtomicU64,
+    pub(super) merge_put_off_for: std::sync::atomic::AtomicI32,
     /// Whether the store is short of memory: its partitions' raw bytes
     /// over the budget, as the segment work last looked
     /// (`Options::forms_fit_when_short`).
@@ -1265,8 +1274,8 @@ pub(super) struct Shared {
     /// has retired (`Maint::retire_covered`), each noted before the file
     /// is unlinked or renamed, since a durable manifest covers it: the
     /// writer reads the absence of one it tracks as no name owed
-    /// (`Db::guard_names`), and any other absence as a name lost. Pruned
-    /// by the writer to the names it tracks (`Db::prune_retired`). A lock
+    /// (`Db::guard_names`), and any other absence as a name lost. Taken
+    /// by the writer as it forgets those files (`Db::forget_retired`). A lock
     /// the two take for a push or a look and nothing else, as `spare_run`.
     pub(super) retired_names: std::sync::Mutex<Vec<std::ffi::OsString>>,
     /// A test's: the segment work's next sync of the directory for a run's
@@ -2575,6 +2584,14 @@ impl Shared {
         }
         // The writer's wait for room reads an error as its answer.
         self.room_wakers.wake();
+    }
+
+    /// A merge put off for want of room, `code` why (`no_room`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn put_off(&self, code: i32) {
+        self.merges_put_off.fetch_add(1, AtomicOrdering::Relaxed);
+        self.merge_put_off_for.store(code, AtomicOrdering::Relaxed);
     }
 
     /// The segment work's error, if one is waiting.

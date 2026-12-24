@@ -1431,6 +1431,11 @@ impl Reader {
                 s.census(&mut seen, &mut snaps[0]);
             }
         }
+        if let Some((_, s)) = fs.nested_keys.borrow().as_ref() {
+            if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
+                s.census(&mut seen, &mut snaps[0]);
+            }
+        }
         let sp = st.snap.load(AtomicOrdering::Acquire);
         if !sp.is_null() && seen.snaps.insert(sp as usize) {
             // SAFETY: published into the state, which this read holds,
@@ -2196,7 +2201,7 @@ impl Reader {
         self.zcensus_begin(false);
         let st = self.state();
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = mem.is_empty();
+        let mem_empty = mem.holds_none();
         // One hash for every source and their first lines asked for
         // together, as the read takes them.
         let kw = Reader::table_word(st, mem_empty, key);
@@ -2380,6 +2385,15 @@ impl Reader {
     #[doc(hidden)]
     pub fn seal_queue_stopped(&self) -> bool {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+    }
+
+    /// A test's: whether a fault set by `Db::fail_next_seal_sync` or
+    /// `Db::fail_next_seal_dir_sync` is still waiting for the sync it fails.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_sync_fault_pending(&self) -> bool {
+        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
+            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: whether the presync's hold is armed (`hold_presync`),

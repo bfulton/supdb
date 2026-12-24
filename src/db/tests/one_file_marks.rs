@@ -30,8 +30,10 @@ impl Drop for Parked {
 
 /// A store kept in one file of one partition over 400,000 keys and two
 /// pieces over keys it holds, whose merge is parked in the first sync of
-/// its output; `before` runs with the merge held at its start, and
-/// nothing else syncing a file of the store's own until it returns.
+/// its output; `before` runs with the merge held at its start. Nothing
+/// else syncs a file of the store's own until it returns: no form is
+/// built, whose file's sync would hear a failure of the data file's before
+/// the merge's does, and no seal is made for want of memory.
 fn merge_parked(
     tag: &str,
     before: impl FnOnce(&mut Db),
@@ -44,6 +46,8 @@ fn merge_parked(
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
+        zpages: ZPages::Off,
+        memory_budget: Some(table_ends::ROOM),
         ..Options::default()
     };
     let mut model = BTreeMap::new();

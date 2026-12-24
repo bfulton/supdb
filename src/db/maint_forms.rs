@@ -235,7 +235,7 @@ impl Maint {
                     b,
                     Tombs {
                         any: old.tombs,
-                        bare: old.bare,
+                        dels: old.dels,
                     },
                 )
             });
@@ -248,7 +248,7 @@ impl Maint {
                 facts,
             ) {
                 Ok(mut seg) => {
-                    seg.bare = old.bare;
+                    seg.learned_from(old);
                     seg.ord_rebuilt = old.ord_rebuilt;
                     // The fences the open gave it and not its name's again:
                     // a piece laid below its name's low fence was widened
@@ -2036,14 +2036,6 @@ impl Maint {
         zfile::ZEvents::add(&self.shared.z.raw_map_ms, ms);
         if self.z_trace {
             eprintln!("zrawmap segments {n} ms {ms}");
-        }
-    }
-
-    /// The rewarm's thread joined, where a settle
-    /// asks that nothing the segment work started is still running.
-    pub(super) fn z_rewarm_join(&mut self) {
-        if let Some(h) = self.z_rewarm.take() {
-            let _ = h.join();
         }
     }
 

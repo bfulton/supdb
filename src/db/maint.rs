@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// A spare log file held to about what a log grows to before it is rotated
+/// (`Db::rotate_wal_by_size`): one more than twice as long, which a batch
+/// far past that size left, is cut to `seal` bytes in whole pages. A
+/// recycled file keeps its length and is recycled again, so without the cut
+/// the longest log ever written was the store's for the life of the process.
+/// A file a small batch carried past the size keeps its length, so that a
+/// store of ordinary batches cuts none.
+pub(super) fn hold_spare(spare: &Path, seal: u64) -> Result<()> {
+    if vault::len(spare)? > seal.saturating_mul(2) {
+        vault::open_write(spare)?.set_len(seal.next_multiple_of(zselect::PAGE))?;
+    }
+    Ok(())
+}
+
 impl Maint {
     /// What a dead process holds no longer, given up at a crash
     /// (`Db::crash`) with no owner's drop run: this work's description of
@@ -29,8 +43,10 @@ impl Maint {
     pub(super) fn run(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) -> bool {
         self.wake = Some(std::thread::current());
         let _ = self.shared.maint_thread.set(std::thread::current());
-        // A store opened with pieces and no partition is shaped now.
+        // A store opened with pieces and no partition is shaped now, and
+        // what is due by its deletes once it has been open for a while.
         self.shape_if_read(true);
+        self.open_plan = Some(std::time::Instant::now() + OPEN_PLAN_AFTER);
         loop {
             self.shared
                 .maint_cpu_ns
@@ -179,6 +195,20 @@ impl Maint {
         }
     }
 
+    /// The builds at the merges' finishes and the crossing's rewarm waited
+    /// out, holding nothing the cache may be asked for (`Reader::unlent`):
+    /// a build reads its segment through the cache and rests for it to be
+    /// given back, which is a wait for this thread's pin.
+    fn join_z_finishes(&mut self) {
+        let rewarm = self.z_rewarm.take();
+        self.r.unlent(|| {
+            z_finish_wait(&self.shared);
+            if let Some(h) = rewarm {
+                let _ = h.join();
+            }
+        });
+    }
+
     /// What the writer waits for; see `MaintAsk`.
     pub(super) fn answer(&mut self, ask: MaintAsk) -> Result<()> {
         match ask {
@@ -189,13 +219,18 @@ impl Maint {
                     return Ok(());
                 }
                 self.join_seal(true)?;
+                self.waited_for = self.opts.compact() && self.opts.partition_on_flush;
                 let out = self.drain();
+                self.waited_for = false;
                 self.shared.drain_steps.stamp(12);
                 out
             }
             MaintAsk::Settle => {
                 self.join_seal(false)?;
-                self.join_compact()?;
+                self.waited_for = true;
+                let merged = self.settle_merges();
+                self.waited_for = false;
+                merged?;
                 // Every piece the open left to the reads verified, and the
                 // segments returned to the plain mapping
                 // (`KeyCheck::AtFirstRead`), while a turn makes progress.
@@ -204,8 +239,7 @@ impl Maint {
                         break;
                     }
                 }
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
                 self.sync_owed_slot(true)
@@ -229,8 +263,7 @@ impl Maint {
             MaintAsk::ZSettle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 // Every partition given its form file or its reason, one
                 // build at a time, with whatever lands meanwhile landed:
@@ -303,6 +336,7 @@ impl Maint {
         }
         let op = self.op();
         self.collecting = true;
+        self.landed_unasked = true;
         let mut done = self.collect_seal();
         if done.is_err() {
             seal_hold_wait(&self.shared, SEAL_HOLD_FAILED);
@@ -329,8 +363,12 @@ impl Maint {
         // 336 of them, seventeen a range, with one merge in flight and
         // nothing to start the next. A write-only stretch keeps its seals'
         // plans, since merges chained through a burst ran beside its
-        // writes; a settle joins the merge in flight itself and plans
-        // nothing, as before.
+        // writes -- until a range is behind (`Reader::range_behind`): each
+        // seal leaves a piece in every range and its plan starts one merge,
+        // of a range or two, so that with nothing chained the ranges of a
+        // store of many hold about as many pieces each as there are ranges. A
+        // settle joins the merge in flight itself and goes on with the
+        // ranges due by their deletes (`settle_merges`).
         if merged && done.is_ok() && !between {
             let life = self.scan_life();
             let reads = life != self.chain_life;
@@ -341,13 +379,22 @@ impl Maint {
             let writes = self.opts.merge_chains_writes()
                 && !self.shared.zgate.is_raw()
                 && self.forms_uncovered();
-            if (reads || writes) && self.opts.merge_chains() && self.opts.compact() {
-                let base = self.opts.l0_trigger.max(1);
+            let base = self.opts.l0_trigger.max(1);
+            let plans = self.opts.merge_chains()
+                && self.opts.compact()
+                && (reads || writes || self.range_behind(base.saturating_mul(2)));
+            if plans {
                 self.merge_why.1 = true;
+                self.unasked = self.landed_unasked && !self.seal_landed;
                 done = self.plan_merges(base);
+                self.unasked = false;
                 self.merge_why.1 = false;
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
                 self.plan_made();
+            }
+            // Behind every merge that is due.
+            if done.is_ok() && (plans || !self.range_behind(base)) {
+                done = self.join_ranges(false).map(|_| ());
             }
         }
         // A merge landed with no plan after it, or one that failed: the
@@ -433,6 +480,7 @@ impl Maint {
             IdleCounts::add(&self.shared.idle.held);
             seal_hold_wait(&self.shared, SEAL_HOLD_IDLE);
         }
+        self.open_look(now);
         if !self.idle_now() {
             self.quiet_looks = 0;
             return;
@@ -542,7 +590,8 @@ impl Maint {
             && self.z_sampling.is_none()
             && self.z_rewarm.is_none()
             && self.spares.is_empty()
-            && self.retiring_tmps.is_empty())
+            && self.retiring_tmps.is_empty()
+            && (stopped || self.open_plan.is_none()))
         {
             return false;
         }
@@ -828,7 +877,7 @@ impl Maint {
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            segs.push(std::sync::Arc::new(Seg::open_landed(
+            segs.push(std::sync::Arc::new(Seg::open_landing(
                 &self.dir,
                 name,
                 self.advice_random(),
@@ -1034,7 +1083,7 @@ impl Maint {
             Ok(false) if read != self.shaped_at => {
                 self.shaped_at = read;
                 match self.whole_refused() {
-                    false => self.start_compact(None),
+                    false => self.start_compact(None, false),
                     true => Ok(()),
                 }
             }
@@ -1087,7 +1136,7 @@ impl Maint {
                 Ok(Err(e)) => e,
                 Err(_) => std::io::Error::other("compaction thread panicked"),
             };
-            let e = self.merge_failed(m.inputs, &m.taken, e);
+            let e = self.merge_failed(m.inputs, &m.taken, m.join, e);
             self.post(e);
         }
         self.join_finishes();
@@ -1180,7 +1229,10 @@ impl Maint {
     /// at once where `now` says so (the close), the data file is
     /// synced here. Only with no seal and no merge in flight, whose
     /// landing's manifest lists everything covered by then and whose
-    /// bytes a sync here would wait for; and never once a seal failed.
+    /// bytes a sync here would wait for; and never once a seal failed. A
+    /// sync that fails here is kept as a seal's is: it took the device's
+    /// only report of the writes it lost, and a segment laid over their
+    /// room would sync with an `Ok`.
     /// Nothing of a store of files but the first test.
     ///
     /// A look that found nothing left to do is not made again until what
@@ -1234,7 +1286,11 @@ impl Maint {
             let since = *self.one_wait.get_or_insert_with(std::time::Instant::now);
             if now || since.elapsed() >= ONE_RIDE_WAIT {
                 self.one_wait = None;
-                list |= one.sync().is_ok();
+                if let Err(e) = one.sync() {
+                    self.post(e);
+                    return;
+                }
+                list = true;
             }
         } else {
             self.one_wait = None;
@@ -1341,8 +1397,13 @@ impl Maint {
             merge_trace: switch!("SUPDB_MERGE_TRACE"),
             plan_marks: [0.0; 4],
             merge_why: (0, false),
+            unasked: false,
+            landed_unasked: false,
+            seal_landed: false,
+            waited_for: false,
             replan_owed: false,
             short_last: None,
+            open_plan: None,
             quiet_looks: 0,
             floor_look: false,
             z_last_collect: None,
@@ -1878,6 +1939,7 @@ impl Maint {
         } else {
             None
         };
+        self.seal_landed = true;
         self.publish_segs_with(segs, Some(table), fresh);
         self.shared.drain_steps.stamp(17);
         if self.shared.landing_owed.load(AtomicOrdering::Relaxed) {
@@ -2165,7 +2227,11 @@ impl Maint {
                 let id = Db::wal_id_of(&old).unwrap_or(0);
                 let spare = Db::spare_path(&self.dir, id);
                 if vault::rename(&old, &spare).is_ok() {
-                    self.shared.offer_spare(spare);
+                    if hold_spare(&spare, self.opts.seal_bytes as u64).is_ok() {
+                        self.shared.offer_spare(spare);
+                    } else {
+                        let _ = vault::remove_file(spare);
+                    }
                     continue;
                 }
             }
@@ -2188,6 +2254,7 @@ impl Maint {
         self.refused_due = None;
         if self.opts.compact() {
             self.maybe_compact()?;
+            self.join_ranges(false)?;
         }
         self.chain_life = self.scan_life();
         SealCounts::add(&self.shared.seal_counts.plans, 1);
@@ -2316,6 +2383,8 @@ impl Maint {
             // the loads. What the drain would schedule is owed to that
             // merge's landing instead (`flush_owed`).
             self.join_finished()?;
+            // One that failed is scheduled again below, at once.
+            self.end_the_wait();
             if !self.compacting.is_empty() {
                 // What is owed is what `flush_schedule` decides at the
                 // landing, nothing where the flush schedules nothing.
@@ -2329,6 +2398,9 @@ impl Maint {
             return self.flush_schedule();
         }
         self.join_compact()?;
+        // One nobody asked for failed in silence there (`join_merge`): its
+        // ranges are the flush's to merge.
+        self.end_the_wait();
         // Leave the store routed. A flush is a caller saying it has
         // stopped writing, and what it leaves behind otherwise is a set of
         // OVERLAPPING full-range segments -- each one costing every
@@ -2336,7 +2408,180 @@ impl Maint {
         // Partitioning them costs one merge now and makes every later read
         // touch exactly one segment, which is the arrangement the read
         // lead was measured in.
-        self.drain_rounds(&mut Maint::drain_round)
+        self.drain_rounds(&mut Maint::drain_round)?;
+        // And its small neighbours joined, a step at a time while each
+        // leaves fewer partitions than it found.
+        let mut parts = usize::MAX;
+        while self.join_ranges(true)? {
+            self.join_compact()?;
+            let now = self.segs().iter().filter(|s| s.level > 0).count();
+            if now >= parts {
+                break;
+            }
+            parts = now;
+        }
+        match self.promotion_due.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// The merges in flight joined, those that failed and may be made yet
+    /// made again (`settle_failed`), and then every range due by its deletes
+    /// merged (`dead_due`): a settle that joined alone ended the chain the
+    /// landings keep (`collect`), and the ranges behind the one in flight
+    /// kept their dead values until the next seal, which a store that
+    /// stands still never makes. A range due by its count of pieces is left
+    /// as it was. `Options::merge_chains` off leaves what it left.
+    pub(super) fn settle_merges(&mut self) -> Result<()> {
+        self.join_compact()?;
+        if !self.failing.is_empty() && self.opts.compact() {
+            self.settle_failed()?;
+        }
+        if !(self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX)) {
+            return Ok(());
+        }
+        self.settle_dead()
+    }
+
+    /// Every merge and promotion that failed for what may pass, made again
+    /// at once and waited for, a join of small partitions excepted, which is
+    /// nobody's to ask for. What stands in the way of one is the answer: it
+    /// was put off, and a settle's `Ok` says that nothing is.
+    #[cold]
+    #[inline(never)]
+    fn settle_failed(&mut self) -> Result<()> {
+        self.retry_failing();
+        self.merge_unstarted = None;
+        let sets: Vec<Vec<String>> = self
+            .failing
+            .iter()
+            .filter(|f| !f.join)
+            .map(|f| f.inputs.clone())
+            .collect();
+        for set in sets {
+            // One an input of which is gone was made meanwhile, or is
+            // another merge now.
+            if !self.all_live(&set) {
+                continue;
+            }
+            self.make_again(&set)?;
+            if self.all_live(&set) {
+                let why = self.merge_unstarted.take();
+                return Err(why
+                    .or_else(|| self.promotion_due.take())
+                    .unwrap_or_else(|| {
+                        err("a merge that was put off holds a segment no merge may take")
+                    }));
+            }
+        }
+        Ok(())
+    }
+
+    fn all_live(&self, names: &[String]) -> bool {
+        let segs = self.segs();
+        names.iter().all(|n| segs.iter().any(|s| s.name == *n))
+    }
+
+    /// The ranges of `set`'s segments promoted or merged, whatever they
+    /// hold, and the merge landed.
+    fn make_again(&mut self, set: &[String]) -> Result<()> {
+        let of = |s: &&std::sync::Arc<Seg>| set.contains(&s.name);
+        let fences = (self.segs().iter().filter(of))
+            .map(|s| (s.lo.clone(), s.hi.clone()))
+            .collect();
+        let promote = self.opts.promote();
+        if self.segs().iter().all(|s| s.level == 0) {
+            if !(promote && self.promote_unpartitioned()?) {
+                self.start_compact(None, false)?;
+            }
+        } else {
+            let mut due = self.cover_inputs(fences);
+            if promote {
+                due = self.promote_ranges(due)?;
+            }
+            if !due.is_empty() {
+                self.start_compact(Some(due), false)?;
+            }
+        }
+        self.join_compact()
+    }
+
+    /// The rounds of `settle_merges`. No seal lands under a settle, so each
+    /// round takes pieces from level 0 and adds none, and they end. A merge
+    /// that failed for what may pass is tried again at once: held off, its
+    /// range would be left due behind an `Ok`.
+    #[cold]
+    #[inline(never)]
+    fn settle_dead(&mut self) -> Result<()> {
+        self.end_the_wait();
+        self.merge_unstarted = None;
+        self.refused_due = None;
+        while self.range_behind(usize::MAX) {
+            let held = self.l0_len();
+            self.plan_merges(usize::MAX)?;
+            self.join_compact()?;
+            let left = self.l0_len();
+            debug_assert!(left <= held, "a settle's merge left more pieces");
+            // None taken: no merge of what is due was started, or none may
+            // be (`past_kept_out`, `merges_refused`).
+            if left >= held {
+                let why = self.merge_unstarted.take();
+                return Err(why.or_else(|| self.refused_due.take()).unwrap_or_else(|| {
+                    err("a range due by its deletes holds a segment no merge may take")
+                }));
+            }
+        }
+        // What the deletes emptied, as a landing joins it.
+        let mut parts = usize::MAX;
+        while self.join_ranges(false)? {
+            self.join_compact()?;
+            let now = self.segs().iter().filter(|s| s.level > 0).count();
+            if now >= parts {
+                break;
+            }
+            parts = now;
+        }
+        Ok(())
+    }
+
+    /// The merges the store was opened with begun, where that is due
+    /// (`open_plan`). As the idle plan (`idle_plan`), not while a seal is
+    /// between its phases, since a promotion the plan makes writes a
+    /// manifest, which would name the seal's segments before they are
+    /// durable; a later look asks again.
+    pub(super) fn open_look(&mut self, now: std::time::Instant) {
+        if !self.open_plan.is_some_and(|t| now >= t)
+            || self.shared.maint_stop.load(AtomicOrdering::Acquire)
+            || self.compacting.len() >= self.merges_room()
+            || self.seal_between_phases()
+        {
+            return;
+        }
+        self.open_plan = None;
+        self.plan_at_open();
+    }
+
+    /// The ranges a store was opened with that are due by their deletes:
+    /// the first planned here, a while after the open (`OPEN_PLAN_AFTER`),
+    /// and the rest by its landing (`collect`).
+    /// Of the segment work's thread, as `shape_if_read`: with
+    /// `Options::publish_in_background` off they wait for the next seal or
+    /// settle. Nobody asked for these merges, so that a failure of one is
+    /// posted for no commit (`unasked`), a failed sync excepted, which is
+    /// kept as ever.
+    pub(super) fn plan_at_open(&mut self) {
+        let op = self.op();
+        if self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX) {
+            self.unasked = !self.seal_landed;
+            let done = self.plan_merges(usize::MAX);
+            self.unasked = false;
+            if let Some(e) = done.err().filter(vault::is_sync_failure) {
+                self.post(e);
+            }
+            self.plan_made();
+        }
+        drop(op);
     }
 
     /// One round of a flush's drain: the ranges that hold pieces merged,
@@ -2359,7 +2604,7 @@ impl Maint {
                 // merges the rest, and the round after it answers.
                 let (fences, refused) = self.past_kept_out(fences, 1, true);
                 if !fences.is_empty() {
-                    self.start_compact(Some(fences))?;
+                    self.start_compact(Some(fences), false)?;
                 } else if let Some(e) = refused.or_else(|| self.promotion_due.take()) {
                     return Err(e);
                 }
@@ -2370,7 +2615,7 @@ impl Maint {
                     if let Some(e) = self.promotion_due.take() {
                         return Err(e);
                     }
-                    self.start_compact(None)?;
+                    self.start_compact(None, false)?;
                 }
             }
         }
@@ -2452,7 +2697,7 @@ impl Maint {
             // itself (`bare_due`).
             if self.segs().iter().any(|s| s.level == 0) || self.bare_due() {
                 match self.merge_due(1, false) {
-                    None => self.start_compact(None)?,
+                    None => self.start_compact(None, false)?,
                     Some(due) if !due.is_empty() => {
                         let due = if self.opts.promote() {
                             self.promote_ranges(due)?
@@ -2461,7 +2706,7 @@ impl Maint {
                         };
                         let (due, refused) = self.past_kept_out(due, 1, false);
                         if !due.is_empty() {
-                            self.start_compact(Some(due))?;
+                            self.start_compact(Some(due), false)?;
                         }
                         if let Some(e) = refused {
                             self.flush_merge = !self.compacting.is_empty();
@@ -2934,14 +3179,14 @@ impl Maint {
         }
         match due_all {
             None => {
-                if self.l0_len() >= trigger {
+                if self.l0_len() >= trigger || self.whole_dead() {
                     if self.opts.promote() && self.promote_unpartitioned()? {
                         return Ok(());
                     }
                     if self.whole_refused() {
                         return Ok(());
                     }
-                    return self.start_compact(None);
+                    return self.start_compact(None, false);
                 }
                 Ok(())
             }
@@ -3043,7 +3288,7 @@ impl Maint {
                         by.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
                     );
                 }
-                self.start_compact(Some(due))
+                self.start_compact(Some(due), false)
             }
             Some(_) => Ok(()),
         }
@@ -3274,7 +3519,7 @@ impl Maint {
                         };
                         renames.push((si, (bounds[j].clone(), hi)));
                     }
-                    match self.promote(renames, (pieces.len() as u64, open_cut))? {
+                    match self.promote(renames, &[], (pieces.len() as u64, open_cut))? {
                         Promotion::Made => {}
                         Promotion::Left => rest.push(f),
                         Promotion::NoLinks => {
@@ -3395,25 +3640,30 @@ impl Maint {
             };
             renames.push((si, (lo, hi)));
         }
-        Ok(self.promote(renames, (0, 0))? == Promotion::Made)
+        Ok(self.promote(renames, &[], (0, 0))? == Promotion::Made)
     }
 
     /// The promotion that gives each of `renames`' segments its new fence,
     /// and what came of it: left where a name refuses it
     /// (`promotion_names`), and where it failed and was put back
     /// (`promotion_failed`). An error is one that is kept. `counted` is
-    /// the pieces to count promoted, and those of them cut open-ended.
+    /// the pieces to count promoted, and those of them cut open-ended;
+    /// `gone` are partitions that hold no key, whose ranges the renames
+    /// give to a neighbour, retired with the old names.
     pub(super) fn promote(
         &mut self,
         renames: Vec<(usize, Fence)>,
+        gone: &[usize],
         counted: (u64, u64),
     ) -> Result<Promotion> {
         let inputs: Vec<String> = renames
             .iter()
-            .map(|&(si, _)| self.segs()[si].name.clone())
+            .map(|r| &r.0)
+            .chain(gone)
+            .map(|&si| self.segs()[si].name.clone())
             .collect();
         match self.promotion_names(renames) {
-            Ok(Some(named)) => self.apply_promotion(inputs, named, counted),
+            Ok(Some(named)) => self.apply_promotion(inputs, named, gone, counted),
             Ok(None) => Ok(Promotion::Left),
             Err(e) => self.promotion_failed(inputs, e).map(|()| Promotion::Left),
         }
@@ -3440,10 +3690,11 @@ impl Maint {
         &mut self,
         inputs: Vec<String>,
         named: Vec<(usize, String, String)>,
+        gone: &[usize],
         counted: (u64, u64),
     ) -> Result<Promotion> {
         let (mut linked, mut no_links) = (0, false);
-        let segs = match self.link_promoted(&named, &mut linked, &mut no_links) {
+        let segs = match self.link_promoted(&named, gone, &mut linked, &mut no_links) {
             Ok(segs) => segs,
             Err(e) => {
                 self.unlink_promoted(&named[..linked]);
@@ -3458,10 +3709,15 @@ impl Maint {
         let counts = &self.shared.seal_counts;
         SealCounts::add(&counts.promoted, counted.0);
         SealCounts::add(&counts.promoted_open, counted.1);
+        SealCounts::add(&counts.ranges_given, gone.len() as u64);
+        let empty: Vec<String> = gone.iter().map(|&i| self.segs()[i].name.clone()).collect();
         self.publish_segs(segs);
         self.publish()?;
-        let old_names: Vec<String> = named.into_iter().map(|(_, old, _)| old).collect();
-        self.retire_segs(&old_names);
+        self.shared
+            .merge_put_off_for
+            .store(0, AtomicOrdering::Relaxed);
+        let retired = named.into_iter().map(|(_, old, _)| old).chain(empty);
+        self.retire_segs(&retired.collect::<Vec<String>>());
         Ok(Promotion::Made)
     }
 
@@ -3481,7 +3737,7 @@ impl Maint {
     }
 
     /// `old` linked under `new` in the store's directory.
-    fn link_name(&self, old: &str, new: &str) -> Result<vault::Linked> {
+    pub(super) fn link_name(&self, old: &str, new: &str) -> Result<vault::Linked> {
         #[cfg(test)]
         {
             let (refused, asked) = &self.shared.refuse_links;
@@ -3496,6 +3752,28 @@ impl Maint {
                 };
             }
         }
+        match vault::hard_link(self.dir.join(old), self.dir.join(new)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.link_over_former(old, new, e)
+            }
+            r => r,
+        }
+    }
+
+    /// `link_name` where a file stands at `new`: a name no live segment
+    /// has is one `old`'s segment had before and whose unlink failed, since
+    /// a name says its segment's id (`Maint::fold_ranges` gives a partition
+    /// back a range it had). That name is removed and the link made. Left
+    /// standing it refused the same step at every flush.
+    #[cold]
+    #[inline(never)]
+    fn link_over_former(&self, old: &str, new: &str, e: std::io::Error) -> Result<vault::Linked> {
+        let live =
+            |s: &std::sync::Arc<Seg>| s.name == new || vault::one_name(&self.dir, &s.name, new);
+        if self.segs().iter().any(live) {
+            return Err(e);
+        }
+        vault::remove_file(self.dir.join(new))?;
         vault::hard_link(self.dir.join(old), self.dir.join(new))
     }
 
@@ -3506,6 +3784,7 @@ impl Maint {
     pub(super) fn link_promoted(
         &mut self,
         named: &[(usize, String, String)],
+        gone: &[usize],
         linked: &mut usize,
         no_links: &mut bool,
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
@@ -3556,7 +3835,7 @@ impl Maint {
             // file: a partition the open found holding a record with no
             // value, its fence closed by the pieces promoted above it,
             // holds it still (`Seg::bare`).
-            seg.bare = segs[si].bare;
+            seg.learned_from(&segs[si]);
             // A file nothing verified is not verified by a new name, and a
             // file verified is not unverified by one: the plain open above
             // is `Never`'s for a segment whose checks were done or that
@@ -3572,6 +3851,10 @@ impl Maint {
                 _ => {}
             }
             segs[si] = std::sync::Arc::new(seg);
+        }
+        for &i in gone.iter().rev() {
+            debug_assert!(segs[i].level > 0 && segs[i].blob.keys() == 0);
+            segs.remove(i);
         }
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;
@@ -3667,7 +3950,12 @@ impl Maint {
     /// answered ahead of its slot only where the log held nothing as its
     /// seal was handed (`SealJob::wal_unsynced`), so nothing the log holds
     /// ends below what that slot covers, and the next publish tells it.
+    ///
+    /// The log's pages name it (`Wal::name_covered`), and an open whose
+    /// history ends before what a page names refuses the store: so never of
+    /// a slot whose sync has not returned `Ok`, or failed.
     pub(super) fn note_covered(&self, covered: u64) {
+        debug_assert!(!self.slot_unsynced, "a slot no sync has answered for");
         self.shared
             .log_covered
             .fetch_max(covered, AtomicOrdering::AcqRel);
@@ -3782,9 +4070,10 @@ impl Maint {
         let needs_log = self.slot_needs_log(&[], covered);
         // The slot says a log stands (`MANIFEST_HAS_LOG`). Where the slot
         // this life took did not, the live file's name may be behind no
-        // barrier yet, so one comes first, once.
+        // barrier yet, so one comes first, once: through this party's own
+        // description, which hears of a failure another's fsync reported.
         if !self.has_log {
-            vault::sync_dir(&self.dir).map_err(|e| self.slot_failed(e))?;
+            self.dir_sync().map_err(|e| self.slot_failed(e))?;
             self.has_log = true;
         }
         let says = self.parts_say() | MANIFEST_HAS_LOG;
@@ -3923,9 +4212,9 @@ impl Maint {
     /// (`Db::checkpoint`): built under a temp name beside `dest` and
     /// renamed, so `dest` is either absent or a whole store, and a
     /// directory a crash left under the temp name is removed by the next
-    /// checkpoint to the same place. An open of a directory with segments
-    /// and no manifest takes every segment it finds for the store, which a
-    /// half-made checkpoint under its final name would be.
+    /// checkpoint to the same place. A half-made checkpoint under its final
+    /// name would be a directory with segments and no manifest, which an open
+    /// refuses as damage and a creation as a store.
     // The door (tests/data/door.txt): the caller's destination; refused under a cipher in
     // Db::checkpoint.
     #[allow(clippy::disallowed_methods)]
