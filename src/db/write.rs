@@ -2782,17 +2782,23 @@ impl Db {
         let mem = self.r.mem().clone();
         let n = mem.committed_len();
         if n > 0 {
-            // Room for the run's table before anything of it is taken.
+            // Room for the run's table before anything of it is taken. The
+            // first error the wait met is owed once it is over: put back
+            // before, it would be what the wait meets next, without a park.
+            let mut met = None;
             while let Err(e) = self.land_seal() {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
                 if !room && self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                     return Err(e);
                 }
-                self.owe(e);
+                met.get_or_insert(e);
                 if room {
                     break;
                 }
+            }
+            if let Some(e) = met {
+                self.owe(e);
             }
         }
         let mut d = self
@@ -3178,6 +3184,8 @@ impl Db {
                 self.forget_cut_entries();
                 return Ok(());
             }
+            // As `unwrite_run_batch`'s wait.
+            let mut met = None;
             while let Err(e) = self.land_seal() {
                 self.rehold();
                 let room = self.state().frozen.len() < FROZEN_CAP;
@@ -3185,10 +3193,13 @@ impl Db {
                     Db::drop_kept(e);
                     return Err(self.answer_kept());
                 }
-                self.owe(e);
+                met.get_or_insert(e);
                 if room {
                     break;
                 }
+            }
+            if let Some(e) = met {
+                self.owe(e);
             }
             self.r
                 .mem()

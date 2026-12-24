@@ -29222,6 +29222,87 @@ fn a_writers_wait_for_room_is_woken_by_the_segment_works_error() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A run that drops its staged batch waits for room for its table with an
+/// error of the segment work's posted while it waits: the error is the next
+/// commit's, once, and the wait parks again, until a landing wakes it. Put
+/// back where the wait takes it, the error answered every turn, no turn
+/// parked, and the writer spun beside the thread that lands the seal.
+fn a_runs_drop_waits_for_room(refused: bool) {
+    let d = scratch(&format!("room-drop-{refused}"));
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: true,
+            direct_ingest: true,
+            frozen_bytes: 1 << 30,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let fill = |db: &mut Db, from: u32| {
+        for k in from..from + 200 {
+            db.append(format!("key-{k:05}").as_bytes(), b"value");
+        }
+    };
+    db.hold_seal_landing(true);
+    // The frozen list full: three runs sealed, none landed.
+    for run in 0..3 {
+        fill(&mut db, run * 200);
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    fill(&mut db, 600);
+    db.commit().unwrap();
+    fill(&mut db, 800);
+    db.set_wait_floor(WAKE_FLOOR);
+    let before = db.wake_counts().room.0;
+    let h = db.reader().unwrap();
+    let go = std::thread::spawn(move || {
+        let parked = |from: u64| {
+            wait_then_go_on(|| {
+                wait_past("the wait's park", from, || h.wake_counts().room.0);
+            })
+        };
+        let first = parked(before);
+        h.put_segment_work_err("a merge failed (posted by the test)");
+        let again = parked(before + 1);
+        h.lift_landing_holds_from_handle();
+        (first, again)
+    });
+    if refused {
+        db.fail_next_run_write();
+        let e = db.commit().expect_err("the run's write fails");
+        assert!(!e.to_string().contains("a merge failed"), "{e}");
+    } else {
+        db.rollback().unwrap();
+    }
+    let (first, again) = go.join().unwrap();
+    assert!(
+        first,
+        "refused {refused}: premise: the drop waited for room"
+    );
+    assert!(again, "refused {refused}: past the error it parked no more");
+    let e = db
+        .commit()
+        .expect_err("the posted error is the next commit's");
+    assert!(e.to_string().contains("a merge failed"), "{e}");
+    db.commit().expect("once");
+    assert_eq!(db.count(b"key-00799").unwrap(), 1);
+    assert_eq!(db.count(b"key-00800").unwrap(), 0, "the batch dropped");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_rolled_back_runs_wait_for_room_owes_the_segment_works_error_once() {
+    a_runs_drop_waits_for_room(false);
+}
+
+#[test]
+fn a_refused_runs_wait_for_room_owes_the_segment_works_error_once() {
+    a_runs_drop_waits_for_room(true);
+}
+
 /// The writer's wait for room ends at a stop that posts no error -- the
 /// segment work's thread panicking -- and the stop is what wakes it
 /// (`Shared::wedge`): the thread paused with the panic queued behind the
