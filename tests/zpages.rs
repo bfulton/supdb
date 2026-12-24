@@ -11711,6 +11711,51 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
     }
 }
 
+/// The settle's wait for the form files the store asked for, under a cipher:
+/// every look of it finds nothing resident, so it naps between them as often
+/// as it may, and holds nothing of the cache at any, which a checked build
+/// asks of each nap (`Db::waits_asked`). The store reads as it did.
+#[cfg(all(target_os = "linux", feature = "cipher", feature = "testing"))]
+#[test]
+fn a_settles_wait_for_the_form_files_holds_nothing_of_the_cache() {
+    let (dir, mut db, model, inject, raw) = land_store_with("auto-join-asks-sealed", 50, |o| {
+        o.zpages_cover_resident = false;
+        o.zpages_suspect_at_crossing = false;
+        o.zpages_attach_eager = false;
+        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+            common::Gcm::new(&[0x5d; 32]),
+            common::Gcm::new,
+        ));
+    });
+    inject.set_budget(raw * 3 / 2);
+    assert!(
+        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
+        "built ahead: {:?}",
+        db.zpage_counts()
+    );
+    db.settle().unwrap();
+    inject.set_budget(raw * 2 / 3);
+    assert!(
+        tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
+        "swapped: {:?}",
+        db.zpage_counts()
+    );
+    inject.hold_asked(100);
+    db.settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!((c.ask_joins, c.ask_join_polls > 9), (1, true), "{c:?}");
+    #[cfg(debug_assertions)]
+    assert!(
+        Db::waits_asked().contains(&"waits for the pages it asked for"),
+        "{:?}",
+        Db::waits_asked()
+    );
+    let some: Vec<Vec<u8>> = model.keys().step_by(97).cloned().collect();
+    check(&db.reader().unwrap(), &model, &some, "waited");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A form file built ahead below the selector's line, written back as it
 /// was built, is synced before it has its name, on its build's thread, so
 /// that the device's flush of it is the build's and not the writer's next
