@@ -883,7 +883,7 @@ impl Drop for Slab {
 fn a_slab_is_given_up_or_taken_of_never_both() {
     model(2, || {
         let slab = Slab::new(SLAB_BYTES);
-        let parts = Arc::new(Parts::new());
+        let parts = Arc::new(Parts::new(SLAB_BYTES));
         let had = parts.take_of(slab.0, 1024) as usize;
         let p = parts.clone();
         let taker = loom::thread::spawn(move || p.take(1024).map(|p| p as usize));

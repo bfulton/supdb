@@ -19,8 +19,8 @@
 //! a time, and `release` gives back all of it.
 //!
 //! A buffer too small for a block has a part of one: a slab is a block of
-//! class `SLAB` cut into parts of one of `PARTS`, and a block nobody has again
-//! once the last part of it comes back.
+//! one of `SLABS` cut into parts of one of `PARTS`, and a block nobody has
+//! again once the last part of it comes back.
 //!
 //! One short lock a class: under it a stack is pushed, popped or cut, and
 //! nothing is mapped, advised or allocated.
@@ -56,10 +56,22 @@ const PARTS: [usize; 30] = [
     1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144,
 ];
 
-/// The class of the blocks parts are cut from, and their length, which such
-/// a block starts at a multiple of.
-const SLAB: usize = 6;
-pub(super) const SLAB_BYTES: usize = SIZES[SLAB];
+/// The classes of the blocks parts are cut from, each of a length that is a
+/// power of two, which such a block starts at a multiple of; and the
+/// greatest's length.
+const SLABS: [usize; 3] = [0, 2, 6];
+pub(super) const SLAB_BYTES: usize = SIZES[SLABS[2]];
+
+/// The class of the blocks parts of `size` bytes are cut from on a machine
+/// of `page` bytes a page: the shortest that parts fill but for a sixteenth.
+/// What a form's parts leave when it goes is a slab's as long as another
+/// form has one part of it, and the fewer parts it has the sooner none does.
+fn slab_of(size: usize, page: usize) -> usize {
+    let fills = |c: usize| (SIZES[c] - PARTS_AT) / size * size >= SIZES[c] / 16 * 15;
+    let whole = |c: &usize| SIZES[*c].is_multiple_of(page);
+    let mut of = SLABS.into_iter().filter(whole);
+    of.find(|&c| fills(c)).unwrap_or(SLABS[2])
+}
 
 /// Where a slab's first part starts: past its `Head`, on a line of its own.
 const PARTS_AT: usize = 64;
@@ -203,8 +215,8 @@ impl Class {
     }
 }
 
-/// What a slab says of itself, at its start: a block of class `SLAB` cut into
-/// parts of one length. Its class's lock covers it.
+/// What a slab says of itself, at its start: a block cut into parts of
+/// one length. Its class's lock covers it.
 struct Head {
     /// The slabs with a part to give, a list both ways; null at its ends.
     next: *mut Head,
@@ -220,6 +232,8 @@ struct Head {
 #[repr(align(128))]
 pub(super) struct Parts {
     open: Mutex<Open>,
+    /// A slab's length.
+    slab: usize,
     /// The bytes of the slabs, and of the parts of them that are out.
     slabs: AtomicUsize,
     out: AtomicUsize,
@@ -261,12 +275,12 @@ impl Open {
         }
     }
 
-    /// A part of `size` bytes of slab `h`, which has one and is on this list
+    /// A part of `size` bytes of `h`, a slab of `slab` bytes, which has one and is on this list
     /// unless it was its last.
     ///
     /// # Safety
     /// `h` is on this list, of parts of `size` bytes.
-    unsafe fn part(&mut self, h: *mut Head, size: usize) -> *mut u8 {
+    unsafe fn part(&mut self, h: *mut Head, size: usize, slab: usize) -> *mut u8 {
         // SAFETY: a slab on the list has a part free, given back or never
         // given out, and nobody else has it.
         unsafe {
@@ -280,7 +294,7 @@ impl Open {
                 at
             };
             (*h).used += 1;
-            if (*h).free == 0 && (*h).fresh as usize + size > SLAB_BYTES {
+            if (*h).free == 0 && (*h).fresh as usize + size > slab {
                 self.unlink(h);
             }
             h.byte_add(at as usize).cast()
@@ -289,8 +303,9 @@ impl Open {
 }
 
 impl Parts {
-    pub(super) fn new() -> Parts {
+    pub(super) fn new(slab: usize) -> Parts {
         Parts {
+            slab,
             open: Mutex::new(Open(std::ptr::null_mut())),
             slabs: AtomicUsize::new(0),
             out: AtomicUsize::new(0),
@@ -306,7 +321,7 @@ impl Parts {
         let mut open = self.lock();
         let h = open.0;
         // SAFETY: the first of the list, by its lock.
-        let p = (!h.is_null()).then(|| unsafe { open.part(h, size) })?;
+        let p = (!h.is_null()).then(|| unsafe { open.part(h, size, self.slab) })?;
         self.out.fetch_add(size, AtomicOrdering::Relaxed);
         Some(p)
     }
@@ -315,7 +330,7 @@ impl Parts {
     /// first part.
     pub(super) fn take_of(&self, slab: NonNull<u8>, size: usize) -> *mut u8 {
         let h = slab.cast::<Head>().as_ptr();
-        self.slabs.fetch_add(SLAB_BYTES, AtomicOrdering::Relaxed);
+        self.slabs.fetch_add(self.slab, AtomicOrdering::Relaxed);
         self.out.fetch_add(size, AtomicOrdering::Relaxed);
         // SAFETY: a whole block, the caller's alone until it is listed.
         unsafe {
@@ -328,7 +343,7 @@ impl Parts {
             });
             let mut open = self.lock();
             open.link(h);
-            open.part(h, size)
+            open.part(h, size, self.slab)
         }
     }
 
@@ -338,14 +353,14 @@ impl Parts {
     /// # Safety
     /// `p` is a part of `size` bytes of this length's that nobody has.
     pub(super) unsafe fn put(&self, p: *mut u8, size: usize) -> Option<NonNull<u8>> {
-        let at = p as usize % SLAB_BYTES;
+        let at = p as usize % self.slab;
         let mut open = self.lock();
         self.out.fetch_sub(size, AtomicOrdering::Relaxed);
         // SAFETY: a slab starts at a multiple of its length, with its head,
         // which the lock covers; the part is the caller's to give.
         unsafe {
             let h = p.byte_sub(at).cast::<Head>();
-            let full = (*h).free == 0 && (*h).fresh as usize + size > SLAB_BYTES;
+            let full = (*h).free == 0 && (*h).fresh as usize + size > self.slab;
             p.cast::<u32>().write((*h).free);
             (*h).free = at as u32;
             (*h).used -= 1;
@@ -358,7 +373,7 @@ impl Parts {
             if !full {
                 open.unlink(h);
             }
-            self.slabs.fetch_sub(SLAB_BYTES, AtomicOrdering::Relaxed);
+            self.slabs.fetch_sub(self.slab, AtomicOrdering::Relaxed);
             Some(NonNull::new_unchecked(h.cast()))
         }
     }
@@ -376,6 +391,8 @@ pub(super) struct PoolBytes {
 pub(super) struct FormPool {
     classes: [Class; SIZES.len()],
     parts: [Parts; PARTS.len()],
+    /// The class of each length's slabs (`slab_of`).
+    slabs: [usize; PARTS.len()],
     /// Every mapping, and how many of them each class was cut from.
     chunks: std::sync::Mutex<Vec<usize>>,
     /// The blocks each class was cut into.
@@ -398,12 +415,15 @@ struct Heap(AtomicUsize);
 
 impl FormPool {
     pub(super) fn new() -> Arc<FormPool> {
+        let page = blocks::page_size();
+        let slabs = PARTS.map(|size| slab_of(size, page));
         Arc::new(FormPool {
             classes: std::array::from_fn(|_| Class::new()),
-            parts: std::array::from_fn(|_| Parts::new()),
+            parts: slabs.map(|c| Parts::new(SIZES[c])),
+            slabs,
             chunks: std::sync::Mutex::new(Vec::new()),
             cut: std::array::from_fn(|_| AtomicUsize::new(0)),
-            page: blocks::page_size(),
+            page,
             forks: forked::forks_now(),
             given: AtomicU64::new(0),
             long: AtomicUsize::new(0),
@@ -436,7 +456,7 @@ impl FormPool {
         }
         let p = match self.parts[k].take(PARTS[k]) {
             Some(p) => p,
-            None => self.parts[k].take_of(self.take(SLAB)?, PARTS[k]),
+            None => self.parts[k].take_of(self.take(self.slabs[k])?, PARTS[k]),
         };
         NonNull::new(p)
     }
@@ -454,7 +474,7 @@ impl FormPool {
         };
         // SAFETY: a part of this length's by its buffer's bytes.
         if let Some(slab) = unsafe { self.parts[k].put(p.as_ptr(), PARTS[k]) } {
-            self.put(SLAB, slab);
+            self.put(self.slabs[k], slab);
         }
     }
 
@@ -482,7 +502,7 @@ impl FormPool {
         let size = SIZES[c];
         let chunk = at;
         // A slab is found from its parts by where it starts.
-        let at = if c == SLAB {
+        let at = if SLABS.contains(&c) {
             at.next_multiple_of(size)
         } else {
             at
@@ -1132,11 +1152,12 @@ mod tests {
                 .iter()
                 .map(|(b, _)| (b.as_ptr() as usize, b.len()))
                 .collect();
+            for &(at, n) in &at {
+                let slab = SIZES[p.slabs[p.part(n).unwrap()]];
+                assert!(at % slab >= PARTS_AT && at % slab + n <= slab, "{n} bytes");
+            }
             at.sort_unstable();
             assert!(at.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
-            assert!(at
-                .iter()
-                .all(|&(p, n)| p % SLAB_BYTES >= PARTS_AT && p % SLAB_BYTES + n <= SLAB_BYTES));
             assert!(all.iter().all(|(b, i)| b.iter().all(|x| x == i)));
             let held: usize = at.iter().map(|&(_, n)| n).sum();
             let stand: usize = slabs().sum();
