@@ -3267,6 +3267,55 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// Over records of which any may be lost, a key is placed at its own rank
+    /// wherever that is said, and is among the ranks said where it is not: the
+    /// lost ones alone, no fewer than hold it, and none where a record that
+    /// reads tells.
+    #[test]
+    fn a_key_is_placed_by_the_records_that_read() {
+        let owned: Vec<Vec<u8>> = (0u32..4)
+            .flat_map(|i| {
+                let n = [1u32, 6, 2, 3][i as usize];
+                (0..n).map(move |j| format!("pre{i:02}000000{j:02}").into_bytes())
+            })
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
+        let p = write(&build(&keys), "placed");
+        let mut idx = OrdIndex::open(&p, keys.len()).expect("opens");
+        idx.learn_prefix(keys[0]);
+        let mut probes: Vec<Vec<u8>> = vec![b"".to_vec(), b"pre".to_vec(), b"z".to_vec()];
+        for k in &owned {
+            let mut over = k.clone();
+            over.push(0);
+            probes.extend([k.clone(), over, k[..11].to_vec()]);
+        }
+        let (mut placed, mut among) = (0, 0);
+        for lost in 0u32..1 << keys.len() {
+            let reads = |r: usize| lost >> r & 1 == 0;
+            let key_at = |r: usize| keys.get(r).filter(|_| reads(r)).copied();
+            for q in &probes {
+                let (rank, what) = (lower_bound(&keys, q), format!("{q:02x?} lost {lost:b}"));
+                match idx.place_past_lost(q, key_at) {
+                    Stands::At(at, same) => {
+                        assert_eq!(at, rank, "{what}");
+                        assert_eq!(same, keys.get(at) == Some(&q.as_slice()), "{what}");
+                        placed += 1;
+                    }
+                    Stands::Among(r) => {
+                        assert!((r.start..=r.end).contains(&rank), "{what}: {r:?}");
+                        assert!(!r.is_empty() && !r.clone().any(reads), "{what}: {r:?}");
+                        among += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            placed > 1000 && among > 1000,
+            "{placed} placed, {among} not"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// The flag `seek_exact` returns is believed: a point read
     /// (`Options::point_via_ord`) answers a key absent from `Some(false)`
     /// with no record read. So it is held to the keys and not only to the

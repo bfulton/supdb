@@ -27036,14 +27036,21 @@ fn a_lost_record_of_a_piece_hides_no_key_past_it() {
         db.settle().unwrap();
         assert_eq!(db.levels(), (1, 1), "premise");
         let held: Vec<Vec<u8>> = keys.iter().step_by(2).cloned().collect();
+        // One handle lays the piece against the partition before the loss, so
+        // that it answers past it; one after, which may be refused whole.
+        let before = db.reader().unwrap();
+        assert!(scan_or_damage(&before, &keys[0], 1).is_some(), "premise");
         lose_record(&segment_with(&dir, false, &keys[LOST]), &held, LOST / 2);
         let r = db.reader().unwrap();
-        for turn in 0..3 {
+        let mut answered = [0, 0];
+        for (turn, who) in (0..6).map(|t| (t / 2, t % 2)) {
+            let r = [&before, &r][who];
             for from in [LOST - 2, LOST + 48, 5000, 7990] {
-                let Some(got) = scan_or_damage(&r, &keys[from], 4) else {
+                let Some(got) = scan_or_damage(r, &keys[from], 4) else {
                     continue;
                 };
                 assert!(from != LOST - 2, "{zpages:?}: over the lost record");
+                answered[who] += 1;
                 for (i, (k, v)) in got.iter().enumerate() {
                     let want: &[u8] = if (from + i) % 2 == 0 { b"new" } else { b"old" };
                     assert!(
@@ -27055,6 +27062,7 @@ fn a_lost_record_of_a_piece_hides_no_key_past_it() {
                 }
             }
         }
+        assert_eq!(answered[0], 9, "{zpages:?}: {answered:?} scans answered");
         // A seal that lands beside the damaged piece is not refused by it.
         db.append(b"c", b"new");
         db.commit().unwrap();
@@ -27062,8 +27070,11 @@ fn a_lost_record_of_a_piece_hides_no_key_past_it() {
         db.settle().unwrap();
         db.commit().unwrap();
         assert_eq!(db.levels(), (1, 2), "premise");
-        assert_eq!(scan_or_damage(&r, b"c", 4).map(|g| g.len()), None);
-        drop(r);
+        for r in [&before, &r] {
+            let got = scan_or_damage(r, b"c", 4);
+            assert!(got.is_none_or(|g| g == [(b"c".to_vec(), b"new".to_vec())]));
+        }
+        drop((before, r));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -27167,8 +27178,8 @@ fn a_scan_that_ends_before_a_lost_record_is_whole() {
 /// itself.
 #[test]
 fn a_key_filed_past_a_lost_record_stands_in_its_own_block() {
-    // The search for the far key asks for the lost record, and the search for
-    // the scan's start does not.
+    // The search for the far key and the searches for the starts all ask for
+    // the lost record, and one start is past it.
     const LOST: usize = 2500;
     const FROM: usize = 2400;
     let mut keys = keys_round("a/", 4000, LOST);
@@ -27203,6 +27214,9 @@ fn a_key_filed_past_a_lost_record_stands_in_its_own_block() {
             if let Some(got) = got {
                 assert!(held.starts_with(&got), "turn {turn}: not the store's");
             }
+            let past = held.partition_point(|(k, _)| *k < keys[2600]);
+            let got = scan_or_damage(&r, &keys[2600], 200).unwrap();
+            assert!(held[past..].starts_with(&got), "turn {turn}: past it");
         }
         drop(r);
         drop(db);

@@ -110,11 +110,12 @@ pub enum KeyCheck {
     /// Never: what the section holds is read unchecked by the open and by
     /// every read after it -- its keys, each record's extents and every
     /// value held inline in a record -- so damage there is answered as the
-    /// store's, a value that was not written or a key not found, or refused
-    /// where a read's bounds check meets it. A scan that comes to a record it
-    /// cannot read is refused, and never ends there as if the keys had; so
-    /// may one be that ends short of it, since a cached block is made whole,
-    /// and a level-0 piece laid whole against the partition under it. The
+    /// store's, a key or a value that was not written or a key not found, or
+    /// refused where a read's bounds check meets it. A scan that comes to a
+    /// record it cannot read is refused, and never ends there as if the keys
+    /// had; so may one be that ends short of it or begins past it, since a
+    /// cached block is made whole, and a level-0 piece laid whole against the
+    /// partition under it. The
     /// open still reads each segment's first and last key, and refuses the
     /// store where the last one's record does not parse.
     Never,
