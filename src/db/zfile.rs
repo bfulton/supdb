@@ -6731,7 +6731,7 @@ pub(super) struct ZEvents {
     /// Looks at whether a partition's records stand in for its form file
     /// (`ZCounts::cover_looks`).
     pub cover_looks: AtomicU64,
-    /// Form files synced once named (`ZCounts::build_synced`).
+    /// Form files synced by their build (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
     /// Drops of a build's own output asked again, and held drops that met
     /// their bound with pages left (`ZCounts::drops_again`,
@@ -7098,8 +7098,7 @@ pub(super) struct Built {
     pub wall_us: u64,
     pub cpu_us: u64,
     pub majflt: u64,
-    /// The file's sync once named, microseconds (`BuildPlan::sync`); zero
-    /// where it was not asked for.
+    /// The file's sync, before its name, microseconds.
     pub sync_us: u64,
     /// The body and coding the file holds.
     pub coding: FileCoding,
@@ -7750,24 +7749,6 @@ pub(super) struct BuildPlan {
     /// controller has not bought, beside a raw form that fits its budget,
     /// whose reads want the cache the file would take.
     pub drop_output: bool,
-    /// The store is kept in one file, whose manifest lists a file only
-    /// once a sync of the data file has covered it: the build's file rides
-    /// that sync (`vault::ride`) and syncs nothing of its own before its
-    /// name, which a store of files makes durable at the directory's next
-    /// sync (`name_built`).
-    pub rides: bool,
-    /// Where the file rides (`rides`), it is synced (`fdatasync`) once it
-    /// has its name all the same, on the build's own thread: its pages
-    /// reach the device by `sync_file_range`, which asks for no flush of
-    /// the device's write-back cache, and the next fsync anyone issues pays
-    /// that flush. The sync asks for that flush alone, and its error is the
-    /// file's: a build that drops its output read every writeback error as
-    /// it dropped each piece (`drop_written_range`), so a flush that fails
-    /// is one a crash may tear the file over, and a file a crash tore is a
-    /// file found on disk, checked page by page as its reads first touch it
-    /// and built again where a page is refused. A file that does not ride
-    /// is synced before its name whatever this says.
-    pub sync: bool,
     /// The store's test seams (`Options::zpages_inject`), of which a build
     /// reads the drops it is not to ask (`ZInject::skip_drops`).
     pub inject: Option<std::sync::Arc<ZInject>>,
@@ -7841,8 +7822,6 @@ impl BuildPlan {
             hold: None,
             life: None,
             drop_output: false,
-            rides: false,
-            sync: false,
             inject: None,
             stride: StrideAsk::No,
             stride_spans: None,
@@ -7907,8 +7886,8 @@ impl BuildPlan {
 /// build and loop the rebuild.
 ///
 /// The file is written to `out` with `.tmp` appended, in pieces, the
-/// resident part and the trailer last, and renamed into place, unsynced: a
-/// derived file the store regenerates. The raw records are dropped from the
+/// resident part and the trailer last, synced and renamed into place
+/// (`name_built`). The raw records are dropped from the
 /// page cache behind the walk, a window at a time, where the plan says so.
 ///
 /// A partition is declined, with no file written, for a record region
@@ -8257,15 +8236,6 @@ fn name_built(
     mut b: Built,
     written: Option<super::vault::File>,
 ) -> Result<Outcome> {
-    // Every sync of the file through the handle its writer wrote it by,
-    // its result the build's: an open made after the writes is a
-    // description the kernel owes no error of theirs to.
-    let sync_written = || {
-        written
-            .as_ref()
-            .ok_or_else(|| super::err("z build: the writer's file is not kept"))
-            .and_then(|f| f.sync_data())
-    };
     // The cancel's last look, before the file gets its name; a build past
     // it renames whatever landed meanwhile, and the collect finds the
     // target gone and the file an orphan.
@@ -8280,17 +8250,21 @@ fn name_built(
     }
     // The bytes before the name, the sync's result checked here: a build
     // whose sync failed is a build that failed, its file removed, and no
-    // name of it is made. A store kept in one file names a file only once
-    // a sync of its data file has covered it, and the file rides that
-    // sync (`vault::ride`), as an ordered index does.
-    let rides = plan.rides;
-    if !rides {
-        let t = std::time::Instant::now();
-        sync_written().inspect_err(|_| {
+    // name of it is made, in a store kept in one file too: a form serves
+    // reads from its attach on, and one left to the store's next sync
+    // served from pages whose writeback could still fail, by a sync that
+    // told nobody who read them. Through the handle its writer wrote it
+    // by: an open made after the writes is a description the kernel owes
+    // no error of theirs to.
+    let t = std::time::Instant::now();
+    written
+        .as_ref()
+        .ok_or_else(|| super::err("z build: the writer's file is not kept"))
+        .and_then(|f| f.sync_data())
+        .inspect_err(|_| {
             let _ = super::vault::remove_file(tmp);
         })?;
-        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
-    }
+    b.sync_us = (t.elapsed().as_micros() as u64).max(1);
     super::vault::rename(tmp, out).inspect_err(|_| {
         let _ = super::vault::remove_file(tmp);
     })?;
@@ -8305,24 +8279,10 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, form, !rides || plan.sync, cold).inspect_err(
-            |_| {
-                let _ = super::vault::remove_file(out);
-            },
-        )?;
-        b.drops.add(d.asks, d.left);
-    }
-    // In a store kept in one file a manifest lists the form file only once
-    // a sync has covered it: the build's own, where the plan asks for one,
-    // and otherwise the store's next (`vault::ride`).
-    if rides && plan.sync {
-        let t = std::time::Instant::now();
-        sync_written().inspect_err(|_| {
+        let d = super::vault::persist_form(dir, seg, form, cold).inspect_err(|_| {
             let _ = super::vault::remove_file(out);
         })?;
-        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
-    } else {
-        super::vault::ride(out);
+        b.drops.add(d.asks, d.left);
     }
     Ok(Outcome::Built(b))
 }

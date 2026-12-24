@@ -1744,7 +1744,7 @@ impl KeyWord {
 /// blob has, and the segment refuses another's (`Seg::bits`).
 #[derive(Clone, Copy)]
 pub(super) struct SegWord {
-    pub(super) w: u64,
+    pub(super) w: crate::flatindex::IndexHash,
     #[cfg(debug_assertions)]
     pub(super) of: u64,
 }

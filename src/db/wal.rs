@@ -990,8 +990,10 @@ pub(super) const FAIL_SYNC_DIR: u8 = 4;
 pub(super) const WATCH_SYNC_LIVE: u8 = 8;
 /// The handle a loose rotation keeps of the file it closes is refused.
 pub(super) const FAIL_KEEP_LOOSE: u8 = 16;
+/// The write that chains a loose file's header is refused (`Wal::chain`).
+pub(super) const FAIL_CHAIN: u8 = 32;
 /// The watch is told at a rotation's barrier (`Db::rotation_barrier`).
-pub(super) const WATCH_ROTATION: u8 = 32;
+pub(super) const WATCH_ROTATION: u8 = 64;
 
 /// The most plaintext one sealed log record holds: its length's word.
 #[cfg(feature = "cipher")]
@@ -1013,12 +1015,15 @@ pub(super) const KEPT_PREFIX: &str =
     "the store refuses every commit, sync, flush and settle until it is reopened";
 
 /// What failed, as a kept failure names it: the log's sync or a write of
-/// it that could not be put back (`Db::keep_lost`); a seal's step
+/// it that could not be put back (`Db::keep_lost`); a write of a run of
+/// ordered ingest that could not be (`Db::run_commit_failed`); a seal's step
 /// (`Maint::stop_seals`); a manifest slot's write or fdatasync; any other
 /// sync or barrier, which `vault` marks (`vault::SyncFailed`); and the
 /// segment work's thread, gone (`Db::go_away`).
 pub(super) const KEPT_LOG: &str =
     "the log may not hold what the store acknowledged after a device error";
+pub(super) const KEPT_RUN: &str =
+    "a batch whose write failed could not be taken back out of its run of ordered ingest";
 pub(super) const KEPT_SEAL: &str = "a seal failed to make its segments durable";
 pub(super) const KEPT_SLOT: &str = "a manifest slot failed to be written and synced";
 pub(super) const KEPT_SYNC: &str = "a sync of the store's files failed";
@@ -2812,13 +2817,18 @@ impl Wal {
     /// descriptor to spare can sync. The byte reaches the device with the
     /// file's next sync, which is what follows it (`Db::sync_wal`).
     ///
-    /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite.
+    /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite, and
+    /// so is `fail` (`Db::fail_next_wal_header`).
     ///
     /// Under a cipher the key is wrapped as of the kind, and the header is
     /// written whole from the kind on, in one write inside its first
     /// sector: a power loss before the sync leaves the loose header or the
     /// chained one, each opening as itself (`Wal::sealed`).
-    pub(super) fn chain(&mut self, trace: &mut Option<Vec<(PathBuf, Option<u64>)>>) -> Result<()> {
+    pub(super) fn chain(
+        &mut self,
+        trace: &mut Option<Vec<(PathBuf, Option<u64>)>>,
+        fail: &mut u8,
+    ) -> Result<()> {
         if !self.loose {
             return Ok(());
         }
@@ -2850,11 +2860,13 @@ impl Wal {
                 at + w.len()
             }
         };
-        let at = WAL_HEAD.len() as u64;
-        if self.fail_next.is_some() {
-            return Err(self.fail_injected(at, &[], 0));
+        if *fail & FAIL_CHAIN != 0 {
+            *fail &= !FAIL_CHAIN;
+            return Err(std::io::Error::other(
+                "injected: the log's header was not written",
+            ));
         }
-        self.file.write_all_at(&head[..n], at)?;
+        self.file.write_all_at(&head[..n], WAL_HEAD.len() as u64)?;
         // The next write into page 0 names no less (`ride`).
         if self.enc.is_none() && self.run_end > 0 && self.paged {
             self.durable = known;

@@ -3,16 +3,17 @@
 //! open reads again from the device, since a sync may have failed over it
 //! before the kill, by the policy and the order the store was written under.
 //!
-//!   open_killed make DIR KEYS ordered|shuffled always|buffered
-//!   open_killed open DIR always|buffered
+//!   open_killed make DIR KEYS ordered|shuffled POLICY
+//!   open_killed open DIR POLICY
 //!
-//! Under `always` every commit of a thousand keys is synced; under
-//! `buffered` none is, and the open finds the pages dirty, as a kill leaves
+//! POLICY is `always`, `buffered` or `explicit`. Under `always` every commit
+//! of a thousand keys is synced; under the others none is, and the open finds the pages dirty, as a kill leaves
 //! them. A store is made for each open: an open recovers it, and a copy's
 //! files are in the page cache in larger pieces than a writer leaves, which
 //! the kernel gives back whole. Two builds are compared with their opens
-//! alternated. The line is the open's wall in milliseconds and the megabytes
-//! read.
+//! alternated. The line is the open's wall in milliseconds, the megabytes
+//! read and the megabytes of log the open found, which `explicit`, holding its
+//! frames in memory, may leave short of what was committed.
 use std::path::Path;
 use std::time::Instant;
 use supdb::{Db, Options, SyncPolicy};
@@ -31,6 +32,16 @@ fn read_bytes() -> u64 {
         .find_map(|l| l.strip_prefix("read_bytes: "))
         .and_then(|v| v.parse().ok())
         .expect("a count of bytes read")
+}
+
+/// The bytes of the log's files in the store.
+fn log_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .expect("the store's directory")
+        .map(|e| e.expect("an entry"))
+        .filter(|e| e.file_name().to_string_lossy().starts_with("wal-"))
+        .map(|e| e.metadata().expect("a file's length").len())
+        .sum()
 }
 
 fn make(dir: &Path, keys: u64, shuffled: bool, opts: Options) {
@@ -65,28 +76,31 @@ fn main() {
     let opts = |policy: &str| Options {
         sync: match policy {
             "always" => SyncPolicy::Always,
+            "explicit" => SyncPolicy::Explicit,
             _ => SyncPolicy::EveryN(1 << 30),
         },
         ..Options::default()
     };
     match args[..] {
-        ["make", dir, keys, order @ ("ordered" | "shuffled"), policy @ ("always" | "buffered")] => {
+        ["make", dir, keys, order @ ("ordered" | "shuffled"), policy @ ("always" | "buffered" | "explicit")] =>
+        {
             let keys = keys.parse().expect("a count of keys");
             make(Path::new(dir), keys, order == "shuffled", opts(policy));
         }
-        ["open", dir, policy @ ("always" | "buffered")] => {
+        ["open", dir, policy @ ("always" | "buffered" | "explicit")] => {
+            let log = log_bytes(Path::new(dir)) as f64 / 1e6;
             let before = read_bytes();
             let t = Instant::now();
             let db = Db::open(Path::new(dir), opts(policy)).expect("open");
             let ms = t.elapsed().as_secs_f64() * 1e3;
             let read = (read_bytes() - before) as f64 / 1e6;
-            println!("open_ms {ms:.1} read_mb {read:.1}");
+            println!("open_ms {ms:.1} read_mb {read:.1} log_mb {log:.1}");
             std::mem::forget(db);
             killed()
         }
         _ => {
-            eprintln!("open_killed make DIR KEYS ordered|shuffled always|buffered");
-            eprintln!("open_killed open DIR always|buffered");
+            eprintln!("open_killed make DIR KEYS ordered|shuffled always|buffered|explicit");
+            eprintln!("open_killed open DIR always|buffered|explicit");
             std::process::exit(2);
         }
     }

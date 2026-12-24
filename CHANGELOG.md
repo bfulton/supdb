@@ -64,8 +64,7 @@ the open, and refuses a newer one by its version.
   off, so it may take longer, and it answers `Err` where one of them cannot be
   done. `commit` no longer answers a merge or a promotion that only wanted room:
   `Stats::merges_put_off` and `Stats::merge_put_off_for` say so. An open begins
-  what is due by deletes a second after it, and with
-  `Options::publish_in_background` off leaves it to the next seal or `settle`.
+  what is due by deletes a second after it.
 - An `open` of a large store checks its segments on several cores.
 - A `Db` lends its `Reader` to read through and not to change: it no longer
   implements `DerefMut`.
@@ -116,6 +115,21 @@ the open, and refuses a newer one by its version.
   worker, and arguments out of range are refused.
 - `lz4_flex` is asked for without its `frame` feature, so a dependent builds
   one crate fewer.
+- An open makes the commits it replays durable before it returns, under every
+  sync policy. An open after a killed buffered store takes longer by that write.
+- The first open of a store 0.1.0 wrote makes each segment's ordered index again:
+  it walks every key and needs room on the disk for the new files.
+- A store in the clear holds a `flock` on its directory beside its `LOCK`. While
+  another program holds an exclusive one there, as `flock DIR program` does, the
+  store does not open; beside a shared one it does.
+- The engine no longer compiles for a target that is 32-bit or big-endian. The
+  browser's module is not touched by this.
+- `Blob::read_all_hashed`, `read_all_fixed_hashed` and `count_hashed`, and
+  `FlatIndex::with_lookup_hashed`, `read_fixed_hashed` and `lookup_full_hashed`,
+  take the key's hash as a `flatindex::IndexHash`, which `blob.key_hash()` gives:
+  `blob.key_hash().map(|h| h.hash(key))`. A segment written now is hashed under a
+  seed of its own, so the number `flatindex::key_hash` gives finds none of its
+  keys; passing one no longer compiles.
 
 ### Removed or renamed
 
@@ -128,6 +142,16 @@ the open, and refuses a newer one by its version.
   `Reader::form_choices` are gone.
 - `ordindex::OrdIndex::open` is no longer public: open a store, or map a file with
   `MmapBytes::open`.
+- `Blob::lookup_hashed` is gone: call `Blob::lookup` or `Blob::with_lookup`.
+- `ordindex::Builder::finish_from`, `OrdIndex::seek_in`, `OrdIndex::top_key_at`
+  and `OrdIndex::heads_all_resident` are no longer public: call
+  `Builder::finish` and `OrdIndex::seek`. `Composer::new` and `Composer::finish`
+  are the crate's own too: build an index with `Builder`.
+- `FlatIndex::decode_record`, `rank_for`, `dir_entries`, `dir_slot_of`,
+  `spare_dir`, `slot_for_insert`, `slot_value` and `set_bump`,
+  `FenceView::region_len`, `flatindex::is_block_section` and
+  `flatindex::decode_blocks` are no longer public: read a key section through
+  `Blob`, or by `FlatIndex::lookup` and `FlatIndex::with_lookup`.
 
 ### Fixed
 
@@ -159,9 +183,10 @@ the open, and refuses a newer one by its version.
 - A scan made inside another scan's callback, through the same handle, no longer
   panics in a store larger than memory.
 - A write the device refused while an ordered index was being written was
-  told to nobody, and most range scans then left keys out, with no error,
-  until the store was opened again; point reads were right. The store now
-  answers the failure and takes no further commit until it is reopened.
+  told to nobody, and most range scans then left keys out, with no error, also
+  after a reopen while the system kept the file's pages in memory; point reads
+  were right. The store now answers the failure and takes no further commit until
+  it is reopened, and the first open by this release makes every such index again.
 
 ## 0.1.0 (2026-12-03)
 

@@ -358,6 +358,7 @@ impl Db {
     /// header says so (`WAL_LOOSE_RUN`), so that a replay which finds the
     /// run short ends the log at that file's start and nowhere inside one.
     pub(super) fn rotate_wal_as(&mut self, after_run: bool) -> Result<()> {
+        self.lock.ask_dir();
         // The store's first log file is named durably before there is a
         // second: a slot that names none needed reads the second with the
         // first gone as the first retired (`Db::log_refusal`). A creation
@@ -539,7 +540,8 @@ impl Db {
         if !self.loose_wals.is_empty() || !self.loose_runs.is_empty() {
             self.sync_loose()?;
         }
-        self.wal.chain(&mut self.wal_trace)?;
+        self.wal
+            .chain(&mut self.wal_trace, &mut self.fail_log_sync)?;
         // What the log holds written first (`SyncPolicy::Explicit`), less
         // what a durable segment covers, which the commit every caller has
         // just made dropped (`log_commit`): a write that fails is put back,

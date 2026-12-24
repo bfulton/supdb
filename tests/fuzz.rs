@@ -2338,6 +2338,20 @@ fn handle_rmw(d: &mut Db, h: &Reader, k: &[u8], v: &[u8]) -> supdb::Result<Vec<V
     Err(std::io::Error::other("a handle's read-modify-write refused past every commit").into())
 }
 
+/// A write of the log that failed behind a commit is answered by the next,
+/// which commits nothing of its own: `staged` made again, and dropped.
+fn answered_once(d: &mut Db, staged: &[Op]) -> Result<(), String> {
+    for op in staged {
+        make(op, d);
+    }
+    match d.commit() {
+        Err(e) if e.to_string().contains("injected") => Ok(()),
+        other => Err(format!(
+            "a log write that failed behind a commit was answered by the next as {other:?}"
+        )),
+    }
+}
+
 /// `ZFUZZ_ROLLBACK`: what is staged dropped on both stores, one of three
 /// ways, and counted in `rolled` (`Stats::rolled`). The model takes
 /// nothing, except where a commit made to fail answered `Ok` on a store
@@ -2402,20 +2416,18 @@ fn drop_batch(
                         // again, which the model does not take a second
                         // time.
                         if !armed {
-                            for op in staged.iter() {
-                                make(op, d);
-                            }
-                            match d.commit() {
-                                Err(e) if e.to_string().contains("injected") => {}
-                                other => {
-                                    return Err(format!(
-                                        "a log write that failed behind a commit was answered by the next as {other:?}"
-                                    ))
-                                }
-                            }
+                            answered_once(d, staged)?;
                         }
                     }
-                    Err(e) if e.to_string().contains("injected") => {}
+                    Err(e) if e.to_string().contains("injected") => {
+                        // The run's write was the commit's, and the run
+                        // closed behind it: the header that says what the
+                        // log stands past took the log's failure, which
+                        // the next commit answers as above.
+                        if run_took && !armed {
+                            answered_once(d, staged)?;
+                        }
+                    }
                     Err(e) => return Err(format!("a commit under a failed log write: {e}")),
                 }
             }
@@ -5670,6 +5682,9 @@ fn run_range() {
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
+    // Of those, the ones that own their tables: a seed that shares drops
+    // no batch and fails no step, since a shared table stages nothing.
+    let mut frameless_asked = 0u64;
     let mut held_due = 0u64;
     let (mut unpartitioned, mut owed, mut given) = (0u64, 0u64, 0u64);
     let mut in_place = [0u64; 2];
@@ -5700,6 +5715,7 @@ fn run_range() {
         let drawn = seed_draws(seed, want_cache).0;
         if !drawn.held_frames {
             frameless += 1;
+            frameless_asked += u64::from(!shares(&drawn));
         }
         if !drawn.flush_partitions {
             unpartitioned += 1;
@@ -5933,15 +5949,16 @@ fn run_range() {
             .map(|(k, (n, u))| format!("{} {n} (unreached {u})", k.step))
             .collect();
         eprintln!(
-            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
+            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}, asked of {frameless_asked} seeds; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
             steps.join(", ")
         );
         // Each kind failed and answered, in a range of the gate's length.
-        // And a seal's, in every seed whose held log builds no frames.
-        let frameless_due = frameless_steps < frameless;
+        // And a seal's, in every seed whose held log builds no frames and
+        // that shares no table.
+        let frameless_due = frameless_steps < frameless_asked;
         if bad.is_empty() && ran >= GATE_SEEDS && (seal_steps.contains(&0) || frameless_due) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of {frameless} seeds with no frames ({frameless_steps}): {}",
+                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of the {frameless_asked} seeds with no frames asked for one ({frameless_steps}): {}",
                 steps.join(", ")
             ));
         }

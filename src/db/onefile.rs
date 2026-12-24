@@ -1471,14 +1471,6 @@ impl One {
         Ok(())
     }
 
-    /// `ExtFile::ride` for the file under `name`, by a caller that has
-    /// closed it.
-    pub(crate) fn ride(&self, name: &str) {
-        if let Some(e) = self.s().names.get(name) {
-            self.rides(e);
-        }
-    }
-
     /// `b` made a name of the file `a` names, which loses that name: a
     /// rename. A file that had `b` loses it. `None` where `a` is no file
     /// of the table.
@@ -3474,8 +3466,9 @@ mod tests {
         // A segment no sync has covered is refused.
         let e = one.image(1, &names, &with).unwrap_err();
         assert!(e.to_string().contains("no sync has covered"), "{e}");
-        // Its index rides the segment's sync; a form file written after
-        // it rides nothing yet.
+        // Its index rides the segment's sync; one written after it rides
+        // nothing yet, a form file's name standing for any file beside
+        // a segment.
         let ord = one.make("ord-1.oidx").unwrap();
         ord.write_all_at(&bytes(5000, 10), 0).unwrap();
         ord.ride();
@@ -3491,7 +3484,7 @@ mod tests {
         assert!(one.image(2, &names, &with).is_err());
         seg.sync().unwrap();
         let rows = One::parse(2, &one.image(2, &names, &with).unwrap()).unwrap();
-        assert_eq!(rows.len(), 3, "the form file rode the second sync");
+        assert_eq!(rows.len(), 3, "the third file rode the second sync");
         // A name that is no file of the table is the directory's: left out.
         let rows = One::parse(3, &one.image(3, &["pcs-7.sup".to_string()], &[]).unwrap()).unwrap();
         assert!(rows.is_empty());

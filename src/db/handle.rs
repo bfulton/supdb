@@ -748,8 +748,12 @@ pub(super) struct FormsState {
     /// step stops where it is, every caller up to the pass returns, and
     /// the forms are given up where nothing is borrowed
     /// (`Reader::abandon_forms`), the pass's end at the latest, so that
-    /// tables a step left half-settled never go back to the writer.
+    /// tables a step left half-settled never go back to the writer. The
+    /// writer's own word where its fill gives up (`Reader::writer_rest`).
     pub(super) abandoned: std::cell::Cell<u64>,
+    /// What the writer's own looks have rested and worked at one end of its
+    /// log (`Reader::writer_rest`).
+    pub(super) rests: std::cell::Cell<WriterRests>,
     /// `Options::scan_forms_off_unreused`: the start blocks of recent
     /// scans, direct-mapped; the window's scans and the ones whose start
     /// a recent scan's was; and whether this handle keeps no forms.
@@ -990,6 +994,7 @@ impl FormsState {
             dirty_any: std::cell::Cell::new(false),
             tables_complete: std::cell::Cell::new(false),
             abandoned: std::cell::Cell::new(u64::MAX),
+            rests: std::cell::Cell::new(WriterRests::NONE),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),
             reuse: std::cell::Cell::new((0, 0)),
             forms_off: std::cell::Cell::new(false),
@@ -1426,6 +1431,9 @@ pub(super) struct StoreLock {
     /// name `LOCK` was removed under the first and made again. Given up
     /// before `LOCK`, so whoever holds `LOCK` finds it free.
     pub(super) dir: Option<vault::File>,
+    /// Whether that `flock` is still to be had, another program holding the
+    /// directory locked shared when it was asked for (`ask_dir`).
+    pub(super) dir_owed: bool,
     /// The process that took the lock.
     pub(super) pid: u32,
 }
@@ -1455,6 +1463,7 @@ impl StoreLock {
                 Ok(()) => {
                     return Ok(StoreLock {
                         dir: None,
+                        dir_owed: false,
                         file: f,
                         pid: std::process::id(),
                     })
@@ -1468,8 +1477,26 @@ impl StoreLock {
     /// clear. Not under a cipher, where a `flock` on the directory is what
     /// the writers of its marker take turns by (`vault::marker_excl`).
     pub(super) fn hold_dir(&mut self, dir: &Path) -> Result<()> {
-        self.dir = vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?;
+        if let Some((f, held)) = vault::lock_dir(dir)? {
+            self.dir_owed = !held;
+            self.dir = Some(f);
+        }
         Ok(())
+    }
+
+    /// The directory's lock asked for again where another program had it
+    /// shared: at each log file and each run closed, and each flush.
+    #[inline]
+    pub(super) fn ask_dir(&mut self) {
+        if self.dir_owed {
+            self.ask_owed_dir();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_owed_dir(&mut self) {
+        self.dir_owed = self.dir.as_ref().is_some_and(|d| d.try_lock().is_err());
     }
 
     pub(super) fn refusal(dir: &Path, e: std::fs::TryLockError) -> std::io::Error {
@@ -1496,6 +1523,7 @@ impl StoreLock {
         Ok(StoreLock {
             file: self.file.try_clone()?,
             dir: None,
+            dir_owed: false,
             pid: 0,
         })
     }
@@ -2121,6 +2149,92 @@ impl<'a> Entered<'a> {
 /// and as far under the marks (`MARKS`) as thirty-one of them nested, a
 /// carry into a mark being read as one: a commit that seals is two deep.
 pub(super) const WRITER_OP: u32 = 1 << 24;
+
+/// What the writer's own fills have rested for the cache of a store under a
+/// cipher and not yet worked off (`Reader::writer_rest`): over all its
+/// commits, since a bound of each commit's own left a load of small ones to
+/// rest as often as it committed.
+#[derive(Clone, Copy)]
+pub(super) struct WriterRests {
+    /// The end of the last rest, or the last look.
+    last: Option<std::time::Instant>,
+    pub(super) owed: std::time::Duration,
+}
+
+/// A test's word for how long this thread's looks have worked and rested, in
+/// place of the clock's, and the rests they made.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct SaidRests {
+    /// The work ahead of the second look, and ahead of each after it.
+    pub(super) work: [std::time::Duration; 2],
+    pub(super) rest: std::time::Duration,
+    pub(super) made: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SAID_RESTS: std::cell::Cell<Option<SaidRests>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl WriterRests {
+    pub(super) const NONE: WriterRests = WriterRests {
+        last: None,
+        owed: std::time::Duration::ZERO,
+    };
+
+    /// The most that may be owed: one of the waits a look makes, whole
+    /// (`pager::Pager::breathe_unless`), so that a cache that comes back at
+    /// once, again and again, ends no fill.
+    pub(super) const MOST: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// The time that works off a rest, in rests: over any stretch the
+    /// writer rests one wait and a fifth of the stretch at the most.
+    pub(super) const SHARE: u32 = 4;
+
+    /// A look: a share of the time since the last rest taken off.
+    pub(super) fn look(self) -> WriterRests {
+        let (last, worked) = self.stretch(false);
+        WriterRests {
+            last,
+            owed: self.owed.saturating_sub(worked / Self::SHARE),
+        }
+    }
+
+    /// The rest just made, owed.
+    pub(super) fn rest(&mut self) {
+        let (last, rested) = self.stretch(true);
+        self.last = last;
+        self.owed += rested;
+    }
+
+    /// Now, and the time since the last look or rest ended, which was a
+    /// `rest` or work.
+    #[cfg_attr(not(test), allow(unused_variables))] // read by a test's word
+    fn stretch(&self, rest: bool) -> (Option<std::time::Instant>, std::time::Duration) {
+        let now = std::time::Instant::now();
+        #[cfg(test)]
+        if let Some(mut said) = SAID_RESTS.get() {
+            let long = match rest {
+                true => said.rest,
+                false => said.work[usize::from(said.made > 1)],
+            };
+            said.made += u32::from(rest);
+            SAID_RESTS.set(Some(said));
+            return (Some(now), long);
+        }
+        (
+            Some(now),
+            self.last.map_or_else(Default::default, |t| now - t),
+        )
+    }
+
+    /// Whether no rest is left to take.
+    pub(super) fn spent(&self) -> bool {
+        self.owed >= Self::MOST
+    }
+}
 
 /// The depth past which a handle is given no further cursor: cursors take
 /// no stack, and one forgotten takes nothing at all, so their number has no
