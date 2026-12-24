@@ -206,10 +206,8 @@ impl Reader {
         let complete = canonical && st.forms_complete.load(AtomicOrdering::Acquire);
         // One context for the scan: its tombstone flag is a walk over every
         // segment, which a context per block paid on every sparse walk.
-        let ctx = BuildCtx {
-            asked: true,
-            ..self.build_ctx()
-        };
+        let mut ctx = self.build_ctx();
+        ctx.asked = true;
         // The per-block bookkeeping is dead under the default
         // options -- the shed that reads `touched` returns at once with
         // no budget, and `dense` is written only by a promotion -- and

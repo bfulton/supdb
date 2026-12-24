@@ -5245,13 +5245,16 @@ impl ZFile {
                     };
                     off = next;
                 }
-                for _ in 0..want {
-                    // The common record in place, as the raw walk reads it;
-                    // any other shape through the parse.
-                    match compact_fixed_at(group, off) {
-                        Some((k, run, records, next)) => {
-                            emit_fixed(k, run, records, f);
-                            off = next;
+                let mut left = want;
+                while left > 0 {
+                    // The common records in place, as the raw walk reads
+                    // them, a run of them at a time and out of line
+                    // (`walk_fixed`); any other shape through the parse.
+                    let took = match compact_fixed_at(group, off) {
+                        Some(first) => {
+                            let (at, took, _) = walk_fixed(group, off, first, left, None, f);
+                            off = at;
+                            took
                         }
                         None => {
                             let Some((k, exts, tail, len)) = parse_record(group, off) else {
@@ -5261,10 +5264,12 @@ impl ZFile {
                             };
                             raw.read_exts_inline(&exts, tail, &mut |v: &[u8]| f(k, v))?;
                             off += len;
+                            1
                         }
-                    }
-                    out.seen += 1;
-                    rank += 1;
+                    };
+                    left -= took;
+                    out.seen += took;
+                    rank += took;
                 }
                 j += 1;
             }
