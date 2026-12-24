@@ -527,3 +527,65 @@ fn what_handles_free_beside_a_sleep_goes_back() {
     drop((r, db));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Handles whose forms are of the store's own pool leave the allocator
+/// nothing to give back, round after round, and the store asks for no trim:
+/// what they let go is given back by the segment work's looks alone.
+#[test]
+fn forms_of_the_stores_pool_go_back_with_no_trim() {
+    if !Db::trim_supported() {
+        return;
+    }
+    if !in_a_process_of_its_own("forms_of_the_stores_pool_go_back_with_no_trim") {
+        return;
+    }
+    let dir = scratch("trims-pool");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            forms_trim_bytes: 4 * MB,
+            zpages: supdb::ZPages::Off,
+            seal_bytes: 256 << 20,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let keys = 40_000;
+    written_twice(&mut db, keys);
+    drop(dead_arena(MB));
+    Db::trim_now();
+    let base = beyond();
+    let of_pool = |db: &Db, name: &str| {
+        let census = db.memory_census();
+        census.iter().find(|(k, _)| *k == name).map_or(0, |x| x.1) as usize
+    };
+    for round in 0..3 {
+        let (handles, keepers): (Vec<_>, Vec<_>) = built(&db, keys).into_iter().unzip();
+        let mapped = of_pool(&db, "form_pool_mapped_n");
+        assert!(mapped > 24 * MB, "premise: {mapped} of the pool's blocks");
+        drop(handles);
+        let left = beyond();
+        assert!(
+            left < base + 4 * MB,
+            "round {round}: {left} beyond use, {base} before"
+        );
+        wait_for_with(
+            || of_pool(&db, "form_pool") == 0,
+            || {
+                let idle = of_pool(&db, "form_pool");
+                format!("round {round}: {idle} idle bytes of the pool given back")
+            },
+        );
+        // Two looks past the one that gave the last of them.
+        let r = db.reader().unwrap();
+        let looks = || r.idle_counts().trim_asks;
+        let at = looks();
+        db.put(&0u32.to_be_bytes(), &[2; 100]);
+        db.commit().unwrap();
+        common::wait_past("a look after the last", at, looks);
+        assert_eq!(db.forms_trims_begun(), 0, "round {round}: a trim asked for");
+        stays(keepers);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

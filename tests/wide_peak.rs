@@ -89,6 +89,8 @@ fn store(name: &str, budget: usize) -> (std::path::PathBuf, Db) {
         seal_max_pct: 0,
         seal_room: false,
         forms_settle_backlog_pct: 0,
+        // The allocator's, which is what is counted here.
+        form_pool: false,
         upkeep: supdb::Upkeep::Inline,
         ..common::options()
     };
