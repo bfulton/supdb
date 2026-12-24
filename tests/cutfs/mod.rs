@@ -99,6 +99,7 @@ use std::os::unix::fs::DirEntryExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
 /// A file by identity: its inode number and its birth time, so that a
 /// number freed and given to a new file is a new file.
@@ -272,6 +273,10 @@ struct Sess {
     lossy: HashMap<Id, (Vec<u8>, Vec<u8>)>,
     /// Whether an ask for a file's pages gives back none.
     keeps: bool,
+    /// The files whose first ask gives back none and every one after it all,
+    /// by the start of a name, and whether the first has come
+    /// (`Session::keep_pages_once`).
+    keeps_once: Option<(&'static str, bool)>,
     /// The answer to every `flock` of a file whose path ends so
     /// (`Session::refuse_lock`).
     no_lock: Option<(&'static str, i32)>,
@@ -1855,14 +1860,22 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
     if advice != libc::POSIX_FADV_DONTNEED || ACTIVE.load(Ordering::Acquire) == 0 {
         return real();
     }
-    let kept = enter(|| {
+    let asked = enter(|| {
         let (p, id) = (fd_path(fd)?, id_of_fd(fd)?);
         let sid = find(&p)?;
         step(sid, &format!("dropped({at},{len})"), &p);
         let mut st = state();
         let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
         if s.keeps {
-            return Some(true);
+            return Some(Asked::Kept);
+        }
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let mut asked = Asked::Kernel;
+        if let Some((_, came)) = s.keeps_once.as_mut().filter(|(n, _)| name.starts_with(n)) {
+            if !std::mem::replace(came, true) {
+                return Some(Asked::Kept);
+            }
+            asked = Asked::All;
         }
         if let Some((synced, lost)) = s.lossy.get_mut(&id) {
             let now = own_read_fd("an ask for its pages", fd);
@@ -1888,13 +1901,71 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
                 }
             }
         }
-        Some(false)
-    })
-    .flatten();
-    if kept == Some(true) {
-        return 0;
+        Some(asked)
+    });
+    match asked.flatten() {
+        Some(Asked::Kept) => 0,
+        Some(Asked::All) => {
+            let asked = Instant::now();
+            loop {
+                let rc = real();
+                if rc != 0 || !cached(fd, at, len) {
+                    return rc;
+                }
+                assert!(
+                    asked.elapsed() < Duration::from_secs(20),
+                    "the pages of a file stay"
+                );
+                std::thread::yield_now();
+            }
+        }
+        _ => real(),
     }
-    real()
+}
+
+/// What an ask for a file's pages gives back: none, what the kernel does, or
+/// all, the ask made until they are gone.
+enum Asked {
+    Kept,
+    Kernel,
+    All,
+}
+
+/// Whether a page the kernel gives back for `[at, at + len)` of `fd` is in the
+/// cache: the whole ones of the range and the file's last, a length of nothing
+/// reaching its end. By `mincore` over a mapping nothing reads.
+fn cached(fd: c_int, at: i64, len: i64) -> bool {
+    // SAFETY: plain integers, for which zeroes are a value; `fd` is open for
+    // the length of the call that asks, and the mapping is this function's.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        assert_eq!(libc::fstat(fd, &mut st), 0);
+        let page = libc::sysconf(libc::_SC_PAGESIZE);
+        let to = match at + len {
+            _ if len == 0 => st.st_size,
+            end if end == st.st_size => end,
+            end => st.st_size.min(end / page * page),
+        };
+        let from = (at + page - 1) / page * page;
+        if to <= from {
+            return false;
+        }
+        let n = (to - from) as usize;
+        let m = libc::mmap(
+            std::ptr::null_mut(),
+            n,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            from,
+        );
+        assert_ne!(m, libc::MAP_FAILED);
+        let mut v = vec![0u8; n.div_ceil(page as usize)];
+        let rc = libc::mincore(m, n, v.as_mut_ptr().cast());
+        libc::munmap(m, n);
+        assert_eq!(rc, 0);
+        v.iter().any(|b| b & 1 != 0)
+    }
 }
 
 /// # Safety
@@ -2237,6 +2308,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             torn: Vec::new(),
             lossy: HashMap::new(),
             keeps: false,
+            keeps_once: None,
             no_lock: None,
             inflight: HashMap::new(),
             owed: Vec::new(),
@@ -2407,6 +2479,14 @@ impl Session {
     /// From here an ask for a file's pages gives back none.
     pub fn keep_pages(&self) {
         self.with(|s| s.keeps = true);
+    }
+
+    /// The next ask for the pages of a file whose name starts so gives back
+    /// none, as one does that finds them dirty, and every ask after it all, as
+    /// once they are written: the kernel's flusher may have come before the
+    /// first, and may hold a page over the others.
+    pub fn keep_pages_once(&self, named: &'static str) {
+        self.with(|s| s.keeps_once = Some((named, false)));
     }
 
     /// From here a `flock` of a file whose path ends in `end` is refused

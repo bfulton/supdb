@@ -25,6 +25,14 @@
 use std::path::PathBuf;
 use supdb::{Db, Options, Upkeep, ZPages};
 
+/// The probe's own heap, in glibc's place.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "probe_heap/mod.rs"]
+mod heap;
+/// Blocks of every power of two: `land_many` keeps too many for a page each.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const HEAP_LEAST: usize = 1;
+
 fn key(i: u64) -> [u8; 16] {
     let mut k = [0u8; 16];
     supdb_bench::workload::db_key_into(i, &mut k);
@@ -128,6 +136,8 @@ fn idle_said() {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    heap::placed(16);
     let args: Vec<String> = std::env::args().collect();
     let keys: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(50_000);
     let rounds_n: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(8);

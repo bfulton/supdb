@@ -200,7 +200,7 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     load_durable) echo "100000||load_only|supdb 100000 1" ;;
     # A run whose commits are not synced is synced by the writer's helper
     # thread, which starts once so much of its file is written: 8 MiB
-    # (`SegmentOptions::sync_ahead`), or two of the run's table's 1 MiB blocks
+    # (`SegmentOptions::sync_ahead`), or two of the run's table's 2 MiB blocks
     # where the table gives each up behind its writeback. A block leaves
     # memory once the device has it, so past that the device says at which
     # commit each goes, which block the next takes and which records are read
@@ -364,6 +364,8 @@ for e in $EX; do
     cp "$HEAD_TREE/bench/examples/$e.rs" "$SRC/bench/examples/$e.rs" ||
         { echo "cost: the head's probe $e could not be copied into the base"; exit 2; }
 done
+mkdir -p "$SRC/bench/examples/probe_heap" && cp "$HEAD_TREE/bench/examples/probe_heap/mod.rs" "$SRC/bench/examples/probe_heap/mod.rs" ||
+    { echo "cost: the probes' heap could not be copied into the base"; exit 2; }
 # Where the base's suite has no way to state the memory, the head's lines of it
 # (`memory_budget_env`) are written into the base's suite, so that both sides'
 # stores are sized alike.
@@ -596,6 +598,19 @@ if grep -q '^cipher = \[\]' "$HEAD_TREE/Cargo.toml"; then
 fi
 status=0
 : >"$W/out/seen"
+# The list's lines that bound a function or take it out, each of a function its
+# probes' binaries have. One with no probe's name is of the probes counted
+# whole together, and is asked for in a run of them all.
+set --
+for p in $PROBES; do
+    spec=$(probe "$p")
+    b=$(echo "$spec" | cut -d'|' -f3)
+    [ -s "$W/out/syms.$b" ] || nm -C "$BIN/head/$b" >"$W/out/syms.$b" || exit 2
+    mode=whole
+    [ -z "$(echo "$spec" | cut -d'|' -f2)" ] && [ "$WHOLE" = 1 ] || mode=toggle
+    set -- "$@" "$p=$mode=$W/out/syms.$b"
+done
+python3 "$ROOT/scripts/cost-diff.py" gone "$ROOT/scripts/cost-hot.txt" "$@" || status=1
 # The list as the base has it, whose declared gains are in its count
 # (scripts/cost-diff.py); empty where it had none.
 : >"$W/out/base.hot"

@@ -34,7 +34,7 @@ fi
 
 if [ "$(cat "$bench/vendor/v0-engine/COMMIT" 2>/dev/null || true)" != "$pin" ] || [ ! -f "$bench/vendor/v0-engine/src/lib.rs" ]; then
   if ! git -C "$bench" cat-file -e "$pin^{commit}" 2>/dev/null; then
-    git -C "$bench" fetch -q --depth 1 origin "$pin"
+    sh "$bench/scripts/fetch.sh" "$bench" origin "$pin"
   fi
   got=$(git -C "$bench" rev-parse "$pin^{commit}")
   if [ "$got" != "$pin" ]; then

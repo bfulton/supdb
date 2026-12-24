@@ -1440,6 +1440,13 @@ fn engine_text() -> String {
 /// that is not UTF-8 read lossily (only a `.rs` file may be there), the
 /// engine's parts read as the one module they are (`one_engine`).
 fn sources(root: &Path) -> BTreeMap<String, String> {
+    let mut out = source_files(root);
+    one_engine(&mut out);
+    out
+}
+
+/// The files `sources` reads, each part of the engine its own.
+fn source_files(root: &Path) -> BTreeMap<String, String> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
             .expect("src/ lists")
@@ -1462,7 +1469,6 @@ fn sources(root: &Path) -> BTreeMap<String, String> {
     }
     let mut out = BTreeMap::new();
     walk(&root.join("src"), root, &mut out);
-    one_engine(&mut out);
     out
 }
 
@@ -7272,8 +7278,23 @@ fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
 /// the pair's store and load hide it: the lines of `text` that ask where no
 /// attribute, the assertion's or its function's, says both.
 fn asked_under_cover(text: &str) -> Vec<usize> {
+    asked_but_under(text, "not(any(supdb_emulated, supdb_cover")
+}
+
+/// The lines of `text` that ask the processors for a reordering where no
+/// attribute, the assertion's or its function's, holds `kept`.
+fn asked_but_under(text: &str, kept: &str) -> Vec<usize> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let both = |attr: String| attr.contains("not(any(supdb_emulated, supdb_cover");
+    (0..lines.len())
+        .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
+        .filter(|&i| !stands_under(&lines, i, kept))
+        .map(|i| i + 1)
+        .collect()
+}
+
+/// Whether an attribute of the statement at `i` of `lines`, each trimmed, or
+/// of the function it stands in holds `kept`.
+fn stands_under(lines: &[&str], i: usize, kept: &str) -> bool {
     // The attributes of the item or the statement that ends at line `to`:
     // up to the end of what stands before it, less the comments.
     let above = |to: usize| {
@@ -7283,14 +7304,16 @@ fn asked_under_cover(text: &str) -> Vec<usize> {
         let own = lines[from..to].iter().filter(|l| !l.starts_with("//"));
         own.copied().collect::<String>()
     };
-    (0..lines.len())
-        .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
-        .filter(|&i| {
-            let item = lines[..i].iter().rposition(|l| l.starts_with("fn "));
-            !both(above(i)) && !item.is_some_and(|f| both(above(f)))
-        })
-        .map(|i| i + 1)
-        .collect()
+    let before = |w: &str| {
+        w.starts_with("pub")
+            || w.ends_with(')')
+            || ["unsafe", "const", "async", "extern", "\"C\""].contains(&w)
+    };
+    let is_fn = |l: &&str| {
+        (l.split_once("fn ")).is_some_and(|(head, _)| head.split_whitespace().all(before))
+    };
+    let item = lines[..i].iter().rposition(is_fn);
+    above(i).contains(kept) || item.is_some_and(|f| above(f).contains(kept))
 }
 
 #[test]
@@ -7319,12 +7342,111 @@ fn no_reordering_is_asked_for_in_the_cover_groups_build() {
         format!("#[cfg(not(supdb_emulated))]\n{ask}"),
         format!("{kept}let a = 1;\n{ask}"),
         within(""),
+        format!(
+            "{}\n{}",
+            within(whole),
+            within("").replace("fn a", "unsafe fn b")
+        ),
         within("#[cfg(not(supdb_emulated))]\n#[test]\n"),
         within(&format!("// {kept}#[test]\n")),
         within(&format!("{whole}fn b() {{}}\n\n#[test]\n")),
     ] {
         assert_eq!(asked_under_cover(&bad).len(), 1, "{bad}");
     }
+}
+
+/// The names that scripts/tsan.sh, `sh`, leaves the library's litmus tests
+/// out by, a `*` in one standing for anything.
+fn litmus_left_out(sh: &str) -> Vec<&str> {
+    (sh.lines())
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("\"lib::")?
+                .split_once("=$litmus\"")
+                .map(|(name, _)| name)
+        })
+        .collect()
+}
+
+/// Whether `name` is one that `glob` stands for.
+fn stands_for(glob: &str, name: &str) -> bool {
+    match glob.split_once('*') {
+        None => glob == name,
+        Some((head, rest)) => name.strip_prefix(head).is_some_and(|tail| {
+            (0..=tail.len()).any(|at| tail.is_char_boundary(at) && stands_for(rest, &tail[at..]))
+        }),
+    }
+}
+
+/// The name the test harness gives the function that line `at` of `file`
+/// stands in: the file's module, those of the file it is within, its own.
+fn test_name(file: &str, text: &str, at: usize) -> String {
+    let path = file.trim_start_matches("src/").trim_end_matches(".rs");
+    let mut name: Vec<String> = (path.split('/'))
+        .enumerate()
+        .filter(|&(i, part)| !(i == 1 && part == "tests"))
+        .map(|(_, part)| part.to_string())
+        .collect();
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let word = |l: &str, kind: &str| {
+        let rest = l.trim_start().strip_prefix(kind)?;
+        let end = rest.find(|c: char| c != '_' && !c.is_alphanumeric());
+        Some(rest[..end.unwrap_or(rest.len())].to_string())
+    };
+    let (mut within, mut inner) = (indent(lines[at - 1]), Vec::new());
+    for l in lines[..at - 1].iter().rev() {
+        if l.trim().is_empty() || indent(l) >= within {
+            continue;
+        }
+        let named = if inner.is_empty() { "fn " } else { "mod " };
+        if let Some(n) = word(l, named) {
+            inner.push(n);
+            within = indent(l);
+        }
+    }
+    name.extend(inner.into_iter().rev());
+    name.join("::")
+}
+
+/// The sanitizer's work between a pair's store and its load hides most
+/// reorderings, and `litmus::missed_of` cuts the rounds under it, so a test
+/// that asks for one there passes by luck: it says `supdb_tsan` with the
+/// other two, or scripts/tsan.sh leaves it out by name.
+#[test]
+fn no_reordering_is_asked_for_under_the_thread_sanitizer() {
+    const KEPT: &str = "not(any(supdb_emulated, supdb_cover, supdb_tsan))";
+    let sh = std::fs::read_to_string(root().join("scripts/tsan.sh")).expect("tsan.sh reads");
+    let out = litmus_left_out(&sh);
+    assert!(out.len() >= 3, "{out:?}");
+    let asked = |file: &str, text: &str| -> Vec<String> {
+        (asked_but_under(text, KEPT).iter())
+            .map(|&l| test_name(file, text, l))
+            .filter(|name| !out.iter().any(|glob| stands_for(glob, name)))
+            .collect()
+    };
+    let src = source_files(&root());
+    let errs: Vec<String> = src.iter().flat_map(|(f, t)| asked(f, t)).collect();
+    assert!(errs.is_empty(), "asked for under tsan: {errs:?}");
+
+    // Each of the two that stand under no such name, as it was.
+    for (file, name) in [
+        (
+            "src/db/tests/wakes.rs",
+            "db::wakes::a_wake_and_a_waiter_without_the_fences_can_miss_each_other",
+        ),
+        (
+            "src/db/blocks.rs",
+            "db::blocks::tests::a_block_and_a_top_set_relaxed_can_miss_each_other",
+        ),
+    ] {
+        let was = src[file].replace("supdb_cover, supdb_tsan", "supdb_cover");
+        assert_eq!(asked(file, &was), [name]);
+    }
+    // And one that a name covers, moved to where none does.
+    let quiet = &src["src/db/tests/quiet_litmus.rs"];
+    assert!(asked("src/db/tests/quiet_litmus.rs", quiet).is_empty());
+    assert!(!asked("src/db/tests/quiet.rs", quiet).is_empty());
 }
 
 /// Every cargo line of the coverage run takes the cipher, without which the
@@ -8697,18 +8819,19 @@ fn a_seals_token_spelled_another_way_fails() {
 }
 
 // The cross-arm group (scripts/check.sh) runs the library's unit tests under
-// qemu-user 8.2, which fakes /proc/self/maps from its own record of the
-// guest's mappings and dies reading it ("QEMU internal SIGSEGV") while
-// another thread maps or unmaps: one read in a run beside the tests that map
-// killed it at a rate. A panic's backtrace is symbolized by reading that
-// file, and the group runs with RUST_BACKTRACE=0 for it; what the variable
+// qemu-user 8.2, which fakes /proc/self/maps and /proc/self/smaps from its own
+// record of the guest's mappings and dies reading it ("QEMU internal SIGSEGV")
+// while another thread maps or unmaps: one read in a run beside the tests that
+// map killed it at a rate. A panic's backtrace is symbolized by reading the
+// first, and the group runs with RUST_BACKTRACE=0 for it; what the variable
 // cannot reach is the library's own code, a unit test's included, reading
-// the file, making a backtrace of its own (`std::backtrace`) or setting the
+// either file, making a backtrace of its own (`std::backtrace`) or setting the
 // variable back, and that is held here, so the crash comes back as a red
 // that names the line and not as a run that dies one time in three.
 
 /// Each line of the library's code, unit tests included, that reads
-/// `/proc/self/maps`, names `std::backtrace`'s `Backtrace` (a capture is
+/// `/proc/self/maps`, or `/proc/self/smaps` in a function that qemu-user's
+/// build has (`supdb_emulated`), names `std::backtrace`'s `Backtrace` (a capture is
 /// made by naming it, an alias's `use` included) or writes `RUST_BACKTRACE`
 /// (`RUST_LIB_BACKTRACE` with it): `file:line: what`. Comments are not
 /// code; a path put together by `concat!` is refused by the door outside
@@ -8716,9 +8839,15 @@ fn a_seals_token_spelled_another_way_fails() {
 fn maps_readers(src: &BTreeMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
     for (f, text) in src {
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
         for (i, l) in lex::regions(text).iter().enumerate() {
             if l.code.contains("/proc/self/maps") {
                 out.push(format!("{f}:{}: reads /proc/self/maps", i + 1));
+            }
+            if l.code.contains("/proc/self/smaps")
+                && !stands_under(&lines, i, "not(supdb_emulated)")
+            {
+                out.push(format!("{f}:{}: reads /proc/self/smaps", i + 1));
             }
             if l.code.contains("RUST_BACKTRACE") || l.code.contains("RUST_LIB_BACKTRACE") {
                 out.push(format!("{f}:{}: names RUST_BACKTRACE", i + 1));
@@ -8737,8 +8866,9 @@ fn the_library_reads_no_maps_and_makes_no_backtrace() {
     let hits = maps_readers(&sources(&root()));
     assert!(
         hits.is_empty(),
-        "under qemu-user a read of /proc/self/maps beside a thread that maps kills the \
-         cross-arm run (scripts/check.sh), and a backtrace is symbolized by reading it:\n{}",
+        "under qemu-user a read of /proc/self/maps or smaps beside a thread that maps kills \
+         the cross-arm run (scripts/check.sh), and a backtrace is symbolized by reading the \
+         first:\n{}",
         hits.join("\n")
     );
 }
@@ -8746,11 +8876,13 @@ fn the_library_reads_no_maps_and_makes_no_backtrace() {
 #[test]
 fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
     let file = "src/crypt.rs";
+    let with = |attr: &str, line: &str| {
+        maps_readers(&edited(file, |t| {
+            format!("{t}\n#[cfg(test)]\nmod maps_probe {{\n    {attr}\n    #[test]\n    pub(crate) fn p() {{\n        {line}\n    }}\n}}\n")
+        }))
+    };
     let red = |line: &str, want: &str| {
-        let src = edited(file, |t| {
-            format!("{t}\n#[cfg(test)]\nmod maps_probe {{\n    #[test]\n    fn p() {{\n        {line}\n    }}\n}}\n")
-        });
-        let hits = maps_readers(&src);
+        let hits = with("", line);
         assert!(
             hits.iter()
                 .any(|h| h.starts_with(&format!("{file}:")) && h.ends_with(want)),
@@ -8761,6 +8893,11 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
         "let _ = std::fs::read_to_string(\"/proc/self/maps\");",
         "reads /proc/self/maps",
     );
+    let smaps = "let _ = std::fs::read_to_string(\"/proc/self/smaps\");";
+    red(smaps, "reads /proc/self/smaps");
+    let native = "#[cfg(all(target_os = \"linux\", not(supdb_emulated)))]";
+    assert_eq!(with(native, smaps), Vec::<String>::new());
+    assert_eq!(with(&format!("// {native}"), smaps).len(), 1);
     red(
         "let _ = std::backtrace::Backtrace::force_capture().to_string();",
         "names std::backtrace",

@@ -182,6 +182,8 @@ pub fn meet() {
 /// than a turn waits out a whole one of the other's, and one part in twenty
 /// more of work can read as twice the time. A wait for the device or for
 /// another thread is no wait for the CPU, and stays.
+/// Linux alone keeps the count, and `perf` runs there alone: elsewhere the
+/// clock is the wall's.
 #[derive(Clone, Copy)]
 pub struct Clock {
     at: Instant,
@@ -193,7 +195,7 @@ impl Clock {
     // between the two is left in the time and never taken out of the work.
     pub fn start() -> Clock {
         let at = Instant::now();
-        let waited = on().then(waited);
+        let waited = (cfg!(target_os = "linux") && on()).then(waited);
         Clock { at, waited }
     }
 
