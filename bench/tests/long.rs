@@ -185,6 +185,8 @@ fn a_flag_that_is_no_number_is_refused() {
     refused(&["--bound"], "--bound takes a number of bytes");
     refused(&["--bound", "1000000"], "is below the");
     refused(&["--bound", "289406977"], "whole number of mebibytes");
+    refused(&["--workloads", "moves"], "outgrows its limit");
+    refused(&["--workloads", "moves", "--no-limit"], "--secs 0");
     for flag in ["--size", "--value-size", "--runs", "--every"] {
         for flags in [&[flag, "1e6"][..], &[flag, "-1"], &[flag]] {
             refused(flags, &format!("{flag} takes a whole number"));
@@ -222,6 +224,7 @@ fn the_moving_store_is_the_same_for_every_layout() {
         &[
             "--workloads",
             "moves",
+            "--no-limit",
             "--size",
             "600000",
             "--secs",
@@ -268,7 +271,7 @@ fn the_moving_store_is_the_same_for_every_layout() {
 #[test]
 fn a_held_layout_no_partition_takes_is_refused() {
     let dir = Dir::new("declined");
-    let args = "--workloads moves --arms supdb-zstrideforced --value-size 1024 \
+    let args = "--workloads moves --no-limit --arms supdb-zstrideforced --value-size 1024 \
                 --size 60000 --secs 1 --runs 1 --out";
     let args: Vec<&str> = args.split_whitespace().chain(dir.0.to_str()).collect();
     let (code, _, err) = bench(&args, &dir.0);

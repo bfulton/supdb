@@ -107,7 +107,8 @@ def rows():
     for w in ("mix100s-A", "mix100s-E", "updates-uniform", "ycsb1-A"):
         all_[f"long-{w}"] = Long(w)
         all_[f"long-{w}-quarter"] = Long(w, quarter=True)
-    all_["long-moves"] = Long("moves")
+    # Past its limit alone does the store have a layout to choose.
+    all_["long-moves"] = Long("moves", quarter=True)
     return all_
 
 
@@ -425,7 +426,7 @@ def self_test():
     # run of every arm, or its word on why an arm has none.
     w = all_["long-mix100s-E-quarter"]
     assert command(w, [], "bench", "out", None) == ["bench", "long", "--workloads", "mix100s-E", "--quarter", "--out", "out"]
-    assert command(all_["long-moves"], [], "bench", "out", "r")[-2:] == ["--row", "r"]
+    assert command(all_["long-moves"], [], "bench", "out", "r")[-3:] == ["--quarter", "--row", "r"]
     long_ = lambda n, limit=1, of="mix100s-E": {
         "machine": {"mem_limit_bytes": limit}, "left_out": [["faster", of, "no scan"]],
         "runs": [{"workload": of, "arm": a, "run": i} for a in "abcd" for i in range(3)][:n]}

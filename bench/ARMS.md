@@ -720,5 +720,5 @@ second form from the start, the compact form under each of its codings and the
 stride form where a partition qualifies, which it does at any width it is
 given. `supdb-nozpages`, of the rosters, holds none. Each is the default in
 everything else, its block cache, its budget and its filters, and
-`bench long --workloads moves` reads the default's choice of layout against
-the four.
+`bench long --workloads moves --quarter` reads the default's choice of layout
+against the four.

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#1b1b1b">
 <rect width="760" height="420" fill="white"/>
-<text x="72" y="28" font-size="15" font-weight="600">At 1.1× its bound supdb reads 4.5× ahead of LMDB (no readahead), 8.7× ahead of RocksDB</text>
+<text x="72" y="28" font-size="13" font-weight="600">At 1.1× its bound supdb reads 4.5× ahead of LMDB (no readahead), 8.7× of RocksDB, 3.7× of RocksDB (LZ4)</text>
 <text x="72" y="47" font-size="12">Point reads under a memory bound, throughput against the store's records over the bound, durable per batch</text>
 <text x="10" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.80ghz/4c/16g/hypervisor · 2 rows · bounds 1024, 1280 MiB · counts divided by 10, 11 · 31ad7f1 · 2026-12-19</text>
 <text x="72" y="80" font-size="11" fill="#6b6b6b">A line joins the sizes of one row; two rows may be of two machines of the class.</text>

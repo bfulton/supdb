@@ -270,17 +270,17 @@ bound.
 
 ### Absent keys
 
-`read-absent` reads keys the store does not hold (`absent.rs`). The store has
-gaps: it holds every other key of the middle of a range. Half the draws fall
-in a gap, a quarter below the first key and a quarter above the last. The
-second half can be answered from an engine's bounds, and the first only by
-what the engine keeps for the purpose or by a search.
+`read-absent` reads keys the store does not hold (`absent.rs`). The store
+holds every other key of a range, and every draw is of the gap after one of
+them, so a read is answered by what the engine keeps for the purpose or by a
+search. A key past either end of the store, which an engine can refuse from
+its bounds, is another read and is not timed.
 
 Each engine has what it ships for it, as its arm has in every pass: RocksDB a
 Bloom filter of ten bits a key in each table; supdb the same on each level-0
-piece, and in its partitions, which have none, the eight bits of a key's hash
-in each slot of their index; FASTER the hash bits its index keeps. LMDB ships nothing and searches its
-tree. The one-thread cell reads through a handle as the threaded ones do. A
+piece, and in its partitions, which have none, seven bits of a key's hash in
+each slot of their index; FASTER the hash bits its index keeps. LMDB ships
+nothing and searches its tree. The one-thread cell reads through a handle as the threaded ones do. A
 read that finds a value fails the pass.
 
 ### Memory
@@ -541,15 +541,20 @@ engine counts a commit's with a scan's.
 
 Each run is a process of its own, in a group of its own where it is under a
 limit. The runs are drawn apart and never averaged, each with its own marks,
-and the figure says how many a line stands on. The limited sitting is at a quarter of the store's
-records. FASTER is in none at ten million keys: with no index at all, its two
+and the figure says how many a line stands on. In memory the arms are `supdb`,
+`lmdb`, `rocksdb-tuned`, `supdb-heldnoframes` and `faster` (`long::ARMS`). The
+limited sitting is at a quarter of the store's records, and its arms are those
+the bounded roster draws: `supdb`, `lmdb-nordahead`, `rocksdb-tuned-lz4`,
+`supdb-heldpart` and `faster` (`long::LIMITED_ARMS`). FASTER is in none at ten million keys: with no index at all, its two
 overflow pages and its smallest log take more than the limit. An arm
 that cannot run a workload is named in the row and has an empty panel in the
 figure, each with why. That is FASTER's alone: where a workload scans, where
 the values are not of a hundred bytes, where the limit has no room for it, and
 where the build is without it (`long::cannot`).
 
-`moves` prices the choice of layout. One store grows past the limit, turns from
+`moves` prices the choice of layout, and is run under a limit: in memory the
+default serves the raw form and has nothing to choose, so `bench long` takes a
+run without one only by `--no-limit`. One store grows past the limit, turns from
 point reads to scans and back, and shrinks by deletes, in phases kept to the
 clock, so that every arm's store holds the same keys at the same second. The
 first store is a twelfth of the keys, whose records are a third of the limited

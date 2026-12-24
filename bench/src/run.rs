@@ -6338,7 +6338,7 @@ fn one_pass(
                 absent::draws(size),
                 &km,
                 READ_ABSENT_SEED,
-                Op::Absent(size),
+                Op::Absent,
                 c0.is_some(),
                 plan.min_pass_secs,
             )?;
@@ -8248,9 +8248,8 @@ fn sign_p(up: usize, n: usize) -> f64 {
 enum Op {
     Get,
     Range(usize),
-    /// A get of a key that a store of so many (`absent::load`) does not
-    /// hold.
-    Absent(u64),
+    /// A get of a key that a store of `absent::load` does not hold.
+    Absent,
 }
 
 /// The thread counts of the reads of absent keys: one, and the plan's; one
@@ -8382,8 +8381,8 @@ fn threaded_w<const N: usize>(
                                     km.key_into(n, &mut kb);
                                     r.range(&kb, entries)?
                                 }
-                                Op::Absent(size) => {
-                                    km.key_into(absent::gone(size, n), &mut kb);
+                                Op::Absent => {
+                                    km.key_into(absent::gone(n), &mut kb);
                                     r.get(&kb)?
                                 }
                             } as u64;

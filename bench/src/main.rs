@@ -30,7 +30,7 @@ usage:
   bench db-bench-flags ARM KEYS
   bench db-bench-apart ARM KEYS DB_BENCH_STORE
   bench long [--workloads a,b,...] [--arms a,b,...] [--size KEYS] [--secs SECS] [--runs N] [--every N]
-             [--bound BYTES|--quarter] [--keys numbered|ids] [--value-size BYTES] [--out DIR|--row ROW.json]
+             [--bound BYTES|--quarter|--no-limit] [--keys numbered|ids] [--value-size BYTES] [--out DIR|--row ROW.json]
   bench long --show ROW.json [--figures DIR]
   bench gate ROW.json [--runs DIR] [--cut]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
@@ -143,7 +143,8 @@ long   passes of minutes, read by the second (DESIGN.md, Long passes), each a pr
        --secs  of a pass (default 600), or of each of the seven phases of moves (default 180)
        --size  keys (default 10000000)   --runs  of each arm and workload, drawn apart (default 3)
        --every reads for each one timed (default 16)
-       --bound as for run, --quarter a quarter of the store's records
+       --bound as for run, --quarter a quarter of the store's records; moves wants one of them,
+               or --no-limit for a run in memory that is no row
        --show  print a row's tables, and with --figures draw its figures into DIR
        --row   run what this row lacks of --runs, which the same binary wrote on a machine
                of the same class
@@ -841,6 +842,13 @@ fn cmd_long(a: &Args) -> Result<i32, String> {
         (false, true) => Some((size * record / 4) >> 20 << 20),
         _ => bound_arg(a)?,
     };
+    if moving && limit.is_none() && !a.has("--no-limit") {
+        return Err(
+            "moves is of a store that outgrows its limit, and in memory the default has no layout \
+             to choose: --quarter, --bound BYTES, or --no-limit for a run that is no row"
+                .into(),
+        );
+    }
     let arms = list(
         "--arms",
         match (moving, limit) {

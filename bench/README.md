@@ -142,7 +142,7 @@ RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and
 
 <!-- printed: what the rows leave out -->
 
-Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it.
+Several threads that write one store are measured against FASTER alone. A read of FASTER's that has to wait for the device is completed before its thread begins the next, where FASTER can have many under way. The suite has a held-out workload, of random ids with one to sixteen values a key, which no default was chosen on, and no row here holds it. Beside a writer, these rows let each engine write as fast as it can, so those cells compare engines that made different numbers of updates; the suite now offers every engine the same rates of updates, and no row here holds them.
 
 <!-- /printed -->
 
