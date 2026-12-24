@@ -661,6 +661,47 @@ fn hashed(name: &str, held: usize, bytes: usize) -> (std::path::PathBuf, Db) {
     (dir, db)
 }
 
+/// The words that take a batch out are logged past the end of a block of the
+/// table's log as a write's are, and the table's records are held to their
+/// bound there too: the write after finds the block made and does not look.
+#[test]
+fn a_drop_that_begins_a_block_of_the_log_holds_the_records_to_their_bound() {
+    // SAFETY: the table is this test's own, written on its thread, a proof
+    // at a time.
+    let writing = || unsafe { Writing::for_test() };
+    let rd = Readers::new(false);
+    let m = MemTable::new(BlockShape {
+        index_populated: false,
+        seed: crate::db::test_seed(),
+        pool: None,
+        tables: None,
+    })
+    .unwrap();
+    let write = |k: &[u8]| {
+        m.room(writing(), k.len(), MemTable::append_bytes(b"v"), &rd)
+            .unwrap();
+        m.append(writing(), m.head.seed.hash(k), k, b"v", &rd)
+    };
+    let block = 1usize << SLAB_SHIFT;
+    while m.log_len() < block - 4 {
+        write(b"live");
+    }
+    m.commit(writing());
+    m.recs_bound.store(1, AtomicOrdering::Relaxed);
+    for k in [b"a", b"b", b"c"] {
+        write(k);
+    }
+    let full = || m.full.load(AtomicOrdering::Relaxed);
+    assert!(
+        m.log_len() < block && !full(),
+        "premise: short of the block"
+    );
+    m.unlink_staged(writing()).unwrap();
+    assert!(m.log_len() > block, "premise: past it");
+    write(b"live");
+    assert!(full());
+}
+
 /// The keys dropped batches brought are held to the ones the table holds by
 /// number too: a scan walks every entry in its range, and a few large values
 /// outweigh many keys. A batch at once, and as many keys by small ones.
@@ -789,7 +830,8 @@ fn a_dropped_batchs_keys_are_counted_among_no_unsealed_keys() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A table a refused block kept from being made again is counted as none.
+/// A table a refused block kept from being made again is counted as none, and
+/// its batch as one dropped.
 #[test]
 fn a_table_refused_is_not_counted_as_made_again() {
     let (dir, mut db) = hashed("refused", 1, 1);
@@ -797,10 +839,11 @@ fn a_table_refused_is_not_counted_as_made_again() {
         db.append(format!("new-{i}").as_bytes(), &[b'x'; 100]);
     }
     db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
-    assert!(db.rollback().is_err(), "premise: the block refused");
+    db.rollback().unwrap();
+    assert_eq!(db.blocks_refused(), 1, "premise");
     db.refuse_blocks(BlockSite::Any, 0, 0);
     let w = db.seal_waits();
-    assert_eq!((w.tables_remade, w.batches_dropped), (0, 0));
+    assert_eq!((w.tables_remade, w.batches_dropped), (0, 1));
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -881,10 +881,16 @@ impl Db {
             // its order on it (`FrozenSnaps`), and the seal takes that once
             // it holds every entry: an entry it lacked would be a key the
             // segment never wrote, so a short one is sorted past.
-            let have = mem.snaps.best().filter(|h| {
-                let whole = h.side.is_empty()
+            // The one test of every list taken for the table's own: the
+            // records are written by a position in it up to the length of
+            // the order.
+            let is_the_tables = |h: &Snapshot| {
+                h.side.is_empty()
                     && h.fresh.is_empty()
-                    && mem.all_held(h.ents.iter().map(|e| e.frozen));
+                    && mem.all_held(h.ents.iter().map(|e| e.frozen))
+            };
+            let have = mem.snaps.best().filter(|h| {
+                let whole = is_the_tables(h);
                 debug_assert!(
                     whole || mem.entries_held() < mem.len(),
                     "a frozen table's snapshot holds every entry of it once"
@@ -955,7 +961,15 @@ impl Db {
                             shared.snap_on_table.fetch_add(1, AtomicOrdering::Release);
                             built
                         } else {
-                            mem.snaps.copied.get().expect("set by whoever won")
+                            // The writer's carry may have won with a list
+                            // that names a key a dropped batch brought,
+                            // longer than the order.
+                            let won = mem.snaps.copied.get().expect("set by whoever won");
+                            if is_the_tables(&won) {
+                                won
+                            } else {
+                                built
+                            }
                         }
                     }
                 };

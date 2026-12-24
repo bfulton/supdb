@@ -1216,8 +1216,9 @@ pub struct Db {
     pub(super) read_mode: (u64, u64, bool),
     /// The store's greatest key, or empty for none: what a key has to be
     /// above to go direct. Raised by every write, a delete's included, and
-    /// never lowered, so it is at or above every key a frame in the log
-    /// names.
+    /// lowered only where a dropped batch or run had raised it
+    /// (`recount_max_key`, `drop_staged_run`): at or above every key a
+    /// source or a frame of the log names.
     pub(super) max_key: Vec<u8>,
     /// The longest run a write into a direct run may hold inline: the
     /// store's `inline_bytes`, held to what the run's table names a value's

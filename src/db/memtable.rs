@@ -1939,6 +1939,12 @@ const LOGGED: usize = 4;
 /// once for so many keys.
 pub(super) const HOLLOW_FREE: usize = 64;
 
+/// The holes of dropped batches that stand over a store's partitions
+/// (`Db::hole_stands`): entries that hold nothing for one in so many of the
+/// partitions' keys, and bytes for one in so many of the seal's threshold.
+pub(super) const HOLLOW_SHARE: usize = 100;
+pub(super) const HOLE_SHARE: usize = 16;
+
 pub(super) struct MemEntry {
     /// The high half of the key's hash: what the index derives a slot
     /// and its tag from, and what a rebuild reinserts by. The low half
@@ -6279,6 +6285,9 @@ impl MemTable {
         }
         hole += LOGGED * (self.log_len() - log);
         self.hole_bytes.fetch_add(hole, AtomicOrdering::Relaxed);
+        // The words above may have begun a block of the log, which the next
+        // write then finds made (`log_block`).
+        self.note_records();
         self.commit(w);
         // The deletes it is sure of, and the rest from the puts while there
         // are any: a delete an append of its key followed at once lies as a
@@ -6314,7 +6323,8 @@ impl MemTable {
     ///
     /// And by number: a scan walks every entry in its range, so the entries
     /// that hold nothing stay as many as the ones that do, and
-    /// `HOLLOW_FREE` more.
+    /// `HOLLOW_FREE` more. Over partitions a hole that is small beside what
+    /// stands under the table is left all the same (`Db::hole_stands`).
     pub(super) fn outweighed(&self, w: Writing<'_>) -> bool {
         let laid = |log: usize, len: usize, vals: usize| LOGGED * log + ENTRY_LAID * len + vals;
         let (log, len, wm) = self.committed_at();
@@ -6324,6 +6334,20 @@ impl MemTable {
         let gone = self.unwritten.load(AtomicOrdering::Relaxed);
         hole + holes > left.saturating_sub(holes)
             || gone + self.len() - len > len.saturating_sub(gone) + HOLLOW_FREE
+    }
+
+    /// What the holes in the table would come to with what is staged now
+    /// left as one more (`outweighed`): their bytes, and the entries that
+    /// hold nothing.
+    pub(super) fn holes_with_staged(&self, w: Writing<'_>) -> (usize, usize) {
+        let (log, len, wm) = self.committed_at();
+        let new = self.len() - len;
+        let hole =
+            LOGGED * (self.log_len() - log) + ENTRY_LAID * new + self.vals.tail(w) - wm as usize;
+        (
+            hole + self.hole_bytes.load(AtomicOrdering::Relaxed),
+            new + self.unwritten.load(AtomicOrdering::Relaxed),
+        )
     }
 
     /// The entries that hold a chunk, which are all of them but where a

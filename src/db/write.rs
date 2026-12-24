@@ -2573,10 +2573,12 @@ impl Db {
     ///
     /// `Err` is a failure the store had kept for its next call, which
     /// this call answers as a commit would have; the batch is dropped all
-    /// the same. One batch cannot be dropped, and the store keeps the
+    /// the same. Two batches cannot be dropped, and the store keeps the
     /// failure and answers no commit after it (`SyncPolicy`): one of an
     /// ordered run that cannot close for want of room behind a seal queue
-    /// that stopped.
+    /// that stopped; and one whose drop has to have memory, which few do,
+    /// and is refused it. No commit makes such a batch durable, and no read
+    /// but one under `Isolation::Dirty` sees it.
     ///
     /// A store whose handles write its live table
     /// (`Options::shared_writers`, or a table shared on demand) stages
@@ -2621,10 +2623,13 @@ impl Db {
     /// place, the writer's forms dropped with the table they were of: for a
     /// batch that wrote over committed values where they lay, and where
     /// what dropped batches have left outweighs what the table holds
-    /// (`MemTable::outweighed`) and no reader keeps the table the last such
-    /// copy replaced. An ordered run's table is cut to its last
-    /// commit and closed, as a write the run cannot take closes it
-    /// (`leave_direct`). Nothing where nothing is staged in the table.
+    /// (`MemTable::outweighed`) by more than may stand over the store's
+    /// partitions (`hole_stands`) and no reader keeps the table the last
+    /// such copy replaced; there the batch is taken out where it lies after
+    /// all where the copy is refused its blocks. An ordered run's table is
+    /// cut to its last commit and closed, as a write the run cannot take
+    /// closes it (`leave_direct`). Nothing where nothing is staged in the
+    /// table.
     ///
     /// `Err` where the batch cannot be dropped, with the failure kept
     /// (`Db::lost`): see `rollback`.
@@ -2669,26 +2674,25 @@ impl Db {
             return Ok(());
         }
         let over = self.in_place_at == (self.state().lives, mem.marks.count());
-        if !over && !(mem.outweighed(self.wkey.writing()) && self.remade_is_gone()) {
-            // A log that cannot be given room leaves the table as it was,
-            // for the copy, whose refusal is the answer.
-            if let Ok(greatest) = mem.unlink_staged(self.wkey.writing()) {
-                if greatest.is_some_and(|k| k == self.max_key.as_slice()) {
-                    self.max_key_stale = true;
-                    self.max_key_high = true;
-                }
-                self.note_dropped();
-                return Ok(());
-            }
+        let again = over
+            || mem.outweighed(self.wkey.writing())
+                && !self.hole_stands(&mem)
+                && self.remade_is_gone();
+        // A log that cannot be given room leaves the table as it was, for
+        // the copy, whose refusal is the answer.
+        if !again && self.drop_where_it_lies(&mem) {
+            return Ok(());
         }
         // Every other batch leaves the greatest key what it was.
         let raised = (mem.committed_log()..mem.log_len())
             .any(|i| mem.key_of(mem.entry(mem.log_at(i).0)) == self.max_key.as_slice());
-        // The fresh table and its copy need blocks: one the kernel or the
-        // allocator will not give leaves the batch where it is, and is
-        // kept as any batch that cannot be dropped is (`rollback`).
+        // The fresh table and its copy need blocks. Where the kernel or the
+        // allocator will not give one, the batch is taken out where it lies
+        // where it can be, and kept otherwise as any batch that cannot be
+        // dropped is (`rollback`).
         let mut fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
             Ok(f) => f,
+            Err(_) if !over && self.drop_where_it_lies(&mem) => return Ok(()),
             Err(e) => return Err(self.keep_lost(e)),
         };
         // The batch's table holds what the old one held: the top it was
@@ -2719,6 +2723,7 @@ impl Db {
         };
         let bytes = match bytes {
             Ok(bytes) => bytes,
+            Err(_) if !over && self.drop_where_it_lies(&mem) => return Ok(()),
             Err(e) => return Err(self.keep_lost(e)),
         };
         // The writer's own tables and snapshot name the table that goes,
@@ -2742,6 +2747,42 @@ impl Db {
         SealCounts::add(&self.shared.seal_counts.tables_remade, 1);
         self.note_dropped();
         Ok(())
+    }
+
+    /// The staged batch taken out of `mem`, the live table, where it lies
+    /// (`MemTable::unlink_staged`): false, and nothing changed, where the
+    /// table's log cannot be given the room.
+    fn drop_where_it_lies(&mut self, mem: &MemTable) -> bool {
+        let Ok(greatest) = mem.unlink_staged(self.wkey.writing()) else {
+            return false;
+        };
+        if greatest.is_some_and(|k| k == self.max_key.as_slice()) {
+            self.max_key_stale = true;
+            self.max_key_high = true;
+        }
+        self.note_dropped();
+        true
+    }
+
+    /// Whether the holes of the dropped batches in `mem`, with what is
+    /// staged as one more, may stand though they outweigh what the table
+    /// holds: a table made again drops the forms of every block of every
+    /// partition, which are built once more after it, whatever little the
+    /// table holds. While the entries that hold nothing are no more than
+    /// a hundredth of the partitions' keys, and the holes' bytes no more
+    /// than a sixteenth of the seal's threshold. Counted over every hole of
+    /// the table's, so that what stands is bounded however many batches are
+    /// dropped.
+    fn hole_stands(&mut self, mem: &MemTable) -> bool {
+        let (bytes, hollow) = mem.holes_with_staged(self.wkey.writing());
+        let keys: usize = self
+            .state()
+            .segs
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| s.blob.keys())
+            .sum();
+        keys > 0 && hollow <= keys / HOLLOW_SHARE && bytes <= self.opts.seal_bytes / HOLE_SHARE
     }
 
     /// Whether no reader keeps the live table the last dropped batch had
