@@ -3753,7 +3753,8 @@ impl Vault {
     ///
     /// `dir_sync` is the directory's own fsync after an envelope was
     /// made: off for a merge's piece written as it is finished
-    /// (`persist_one`), whose merge syncs the directory once at its end.
+    /// (`persist_one`), whose merge syncs the directory once at its end
+    /// (`merge_dir_sync`).
     pub(crate) fn persist(
         &self,
         pairs: &[(String, Option<String>)],
@@ -8226,9 +8227,9 @@ pub(crate) fn persist(
 }
 
 /// `persist` for one segment a merge has just finished, by its name, with
-/// its ordered index beside it; the directory's sync is left to the
-/// merge's own `persist` of all its outputs at its end, which finds the
-/// envelopes made and syncs the directory once.
+/// its ordered index beside it; the directory's sync is left to the merge,
+/// which makes it once at its end (`merge_dir_sync`): its own `persist` of
+/// all its outputs finds the envelopes made and syncs nothing.
 pub(crate) fn persist_one(dir: impl AsRef<Path>, seg: &str) -> Result<()> {
     match under(dir.as_ref()) {
         Some(v) => {
