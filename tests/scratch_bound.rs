@@ -138,8 +138,8 @@ fn a_short_run_of_a_long_block_leaves_nothing_past_its_reader() {
         w.finish(1).expect("finish");
         std::fs::read(&path).unwrap()
     };
-    // A copying source's block is held as fetched, and a compressed one as
-    // decoded, whichever the source.
+    // A copying source's block is held as fetched, and of a compressed one the
+    // chunk decoded as well.
     for (compress, lends) in [(true, false), (true, true), (false, false)] {
         let counted = |b: &[u8]| Counted(Copying(b.to_vec()), Default::default(), lends);
         let long = write("long", compress, 4000, 8 << 20);
@@ -160,7 +160,8 @@ fn a_short_run_of_a_long_block_leaves_nothing_past_its_reader() {
             let opened = LIVE.load(Ordering::Relaxed);
             read(&blob, 7);
             let held = LIVE.load(Ordering::Relaxed) - opened;
-            assert!(held > 1 << 20, "premise: a long block held: {held}");
+            // Lent, only what is decoded is held: a chunk, whatever the block's.
+            assert_eq!(held > 1 << 20, !lends, "a long block held: {held}");
             let asked = blob.source().1.load(Ordering::Relaxed);
             read(&blob, 8);
             assert_eq!(

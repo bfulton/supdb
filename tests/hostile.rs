@@ -691,6 +691,56 @@ fn a_run_of_no_bytes_asks_nothing_of_a_damaged_block() {
     assert!(read(b"c").is_err(), "served from what was read for `b`");
 }
 
+/// A read of a short run of a compressed block asks memory for the chunks it
+/// spans and not for the length the block's row claims, which is its word
+/// and no checksum's: a few bytes of a file had a read ask for that length.
+#[test]
+fn a_read_of_a_long_block_asks_for_the_chunks_it_spans() {
+    const LONG: usize = 24 << 20;
+    let m: Model = [(b"k".to_vec(), vec![vec![b'x'; LONG]])].into();
+    let good = written("hostile-spans", &m, 64, |w| w.set_compress(true));
+    assert!(good.len() < LONG / 100, "premise: it compresses");
+    let mut b = good.clone();
+    let (_, e_at) = record_at(&b, 0);
+    let len = |b: &[u8]| u32::from_le_bytes(b[e_at + 8..e_at + 12].try_into().unwrap());
+    assert_eq!(len(&b) as usize, LONG, "premise: one run of one block");
+    for (off, n) in [(0u32, 10u32), (4_090, 12), (LONG as u32 - 10, 10)] {
+        b[e_at + 4..e_at + 8].copy_from_slice(&off.to_le_bytes());
+        b[e_at + 8..e_at + 12].copy_from_slice(&n.to_le_bytes());
+        forge_row(&mut b);
+        fn read<B: Bytes>(what: &str, blob: &Blob<B>, n: u32) {
+            PEAK.with(|p| p.set(0));
+            for _ in 0..2 {
+                let mut got = Vec::new();
+                blob.read_all(b"k", vf(&mut |v| got.push(v.to_vec())))
+                    .unwrap();
+                assert_eq!(got, [vec![b'x'; n as usize]], "{what}");
+            }
+            let peak = PEAK.with(Cell::get);
+            assert!(peak <= 1 << 20, "{what}: one allocation of {peak} bytes");
+            assert_eq!(blob.decodes(), 1, "{what}: the second from the first's");
+        }
+        // The two threads' scratch is their own: nothing decoded before.
+        std::thread::scope(|s| {
+            let b = &b;
+            s.spawn(move || {
+                read(
+                    &format!("lent at {off}"),
+                    &Blob::open(SliceBytes(b)).unwrap(),
+                    n,
+                )
+            });
+            s.spawn(move || {
+                read(
+                    &format!("copied at {off}"),
+                    &Blob::open(Copying(b.clone())).unwrap(),
+                    n,
+                )
+            });
+        });
+    }
+}
+
 /// A block of one LZ4 stream longer than a chunk, which no writer makes, is
 /// refused by every read of it: a stream is decoded whole for each key that
 /// names a part of it, so a long one of many keys was decoded for all of

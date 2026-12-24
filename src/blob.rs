@@ -3000,9 +3000,8 @@ impl<B: Bytes> Blob<B> {
                 // directory's and not this reader's; or the block whole. A
                 // read inside another's callback has a buffer of its own,
                 // which is shorter than the block until it has decoded one.
-                let hit = dec.len() >= un
-                    && matches!(self.dec_at(), Some((blk, l, h))
-                        if blk == e.block && l <= a && b <= h);
+                let hit = matches!(self.dec_at(), Some((blk, l, h))
+                    if blk == e.block && l <= a && b <= h && dec.len() >= h - l);
                 if !hit {
                     // One stream is decoded whole for whatever part of it a
                     // read wants, so a writer makes one of no block longer
@@ -3012,8 +3011,17 @@ impl<B: Bytes> Blob<B> {
                     }
                     self.trim_for(&mut dec);
                     self.entry_holds(e.block, loc)?;
-                    if dec.len() < un {
-                        crate::bytes::fill(&mut dec, un)?;
+                    // The chunks the run spans, and not the block: its length
+                    // is its row's word, and up to 255 times what is stored.
+                    let n = if loc.chunked {
+                        let from = a / self.chunk * self.chunk;
+                        un.min(b.max(1).next_multiple_of(self.chunk))
+                            .saturating_sub(from)
+                    } else {
+                        un
+                    };
+                    if dec.len() < n {
+                        crate::bytes::fill(&mut dec, n)?;
                     }
                     self.set_dec_at(None);
                     if loc.chunked {
@@ -3024,7 +3032,7 @@ impl<B: Bytes> Blob<B> {
                             un,
                             a,
                             b,
-                            &mut dec[..un],
+                            &mut dec[..n],
                             self.opts.verify_checksums,
                         )?;
                         self.set_dec_at(Some((e.block, lo, hi)));
@@ -3036,7 +3044,8 @@ impl<B: Bytes> Blob<B> {
                     }
                 }
                 held = self.dec_at();
-                f(&dec[a..b])
+                let from = held.map_or(0, |(_, from, _)| from);
+                f(&dec[a - from..b - from])
             })();
             if b - a > SCRATCH_KEEPS {
                 (dec, held) = (Vec::new(), None);

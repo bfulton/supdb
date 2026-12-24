@@ -592,9 +592,9 @@ pub fn chunk_header_len(n: usize) -> usize {
 }
 
 /// Decode the chunks of a chunked block that `a..b` of its uncompressed
-/// bytes lie in, each into its place in `dst`, and answer the span decoded:
-/// from the first of those chunks' start to the last one's end. Nothing
-/// else of `dst` is written.
+/// bytes lie in into `dst`, end to end from its start, and answer the span
+/// decoded: from the first of those chunks' start to the last one's end.
+/// Nothing else of `dst` is written.
 ///
 /// The directory is held to the file and to the block before any of it is
 /// believed: `chunk` is the chunk size the file's superblock names. Its
@@ -647,7 +647,10 @@ pub fn read_chunked_range(
     if n != uncompressed.div_ceil(cs) {
         return Err(bad("the chunk count is not the block's length in chunks"));
     }
-    if a > b || b > uncompressed || uncompressed > dst.len() {
+    let first = a / cs;
+    let last = (b.saturating_sub(1)) / cs;
+    let end = ((last + 1) * cs).min(uncompressed);
+    if a > b || b > uncompressed || end.saturating_sub(first * cs) > dst.len() {
         return Err(bad("a range outside the block"));
     }
     let start = |i: usize| -> usize {
@@ -661,8 +664,6 @@ pub fn read_chunked_range(
                 .unwrap(),
         )
     };
-    let first = a / cs;
-    let last = (b.saturating_sub(1)) / cs;
     for i in first..=last {
         let (s0, s1) = (start(i), start(i + 1));
         // The end checked without a wrap: a start is any 32 bits, and on a
@@ -678,8 +679,8 @@ pub fn read_chunked_range(
         if verify && crc32(raw) != stored_crc(i) {
             return Err(bad("chunk checksum mismatch"));
         }
-        let lo = i * cs;
-        let hi = ((i + 1) * cs).min(uncompressed);
+        let lo = (i - first) * cs;
+        let hi = ((i + 1) * cs).min(uncompressed) - first * cs;
         if raw.len() == hi - lo {
             dst[lo..hi].copy_from_slice(raw);
         } else {
@@ -692,7 +693,7 @@ pub fn read_chunked_range(
             }
         }
     }
-    Ok((first * cs, ((last + 1) * cs).min(uncompressed)))
+    Ok((first * cs, end))
 }
 
 #[cfg(test)]
@@ -940,7 +941,7 @@ mod checksum_tests {
                     Ok((lo, hi)) => {
                         assert!(lo <= a && b <= hi, "{a}..{b} answered as {lo}..{hi}");
                         assert!(
-                            out[lo..hi] == src[lo..hi],
+                            out[..hi - lo] == src[lo..hi],
                             "{a}..{b} decoded wrongly with Ok"
                         );
                         right += 1;
@@ -1012,7 +1013,7 @@ mod checksum_tests {
                     let mut out = vec![0xa5u8; src.len()];
                     match read_chunked_range(damaged, file, src.len(), a, b, &mut out, true) {
                         Err(_) => refused += 1,
-                        Ok((lo, hi)) if lo <= a && b <= hi && out[lo..hi] == src[lo..hi] => {}
+                        Ok((lo, hi)) if lo <= a && b <= hi && out[..hi - lo] == src[lo..hi] => {}
                         Ok(_) => return None,
                     }
                 }
@@ -1102,14 +1103,19 @@ mod checksum_tests {
                     ((last + 1) * chunk).min(src.len()),
                     "chunks of {chunk}, {a}..{b}"
                 );
-                assert!(out[lo..hi] == src[lo..hi]);
-                assert!(out[..lo].iter().chain(&out[hi..]).all(|&x| x == 0xa5));
+                assert!(out[..hi - lo] == src[lo..hi]);
+                assert!(out[hi - lo..].iter().all(|&x| x == 0xa5));
+                let mut short = vec![0u8; (hi - lo).saturating_sub(1)];
+                let short = read_chunked_range(&blk, chunk, src.len(), a, b, &mut short, true);
+                assert_eq!(short.is_err(), hi > lo, "a buffer a byte short");
             }
             let mut out = vec![0u8; src.len()];
             assert!(
                 read_chunked_range(&blk, chunk, src.len(), 8000, 8193, &mut out, true).is_err()
             );
-            assert!(read_chunked_range(&blk, chunk, src.len() + 1, 0, 1, &mut out, true).is_err());
+            assert!(
+                read_chunked_range(&blk, chunk, src.len() + 1, 8191, 8192, &mut out, true).is_err()
+            );
         }
     }
 
