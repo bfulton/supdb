@@ -81,6 +81,48 @@ impl Duet {
     }
 }
 
+/// How many heaps `scatter` moves beside the first: as many as threads may
+/// allocate at once in an engine of one store.
+const HEAPS: usize = 8;
+
+/// Moves every block this process allocates from here on, by none to some
+/// four thousand bytes, as the number of the run says (`BENCH_DUET_RUN`),
+/// which both sides are given alike. Where a block lies in its lines and its
+/// page is otherwise what the blocks before it made it, the same in every run
+/// of one build and another in the next build's, whose path is longer or which
+/// keeps a field more: one engine's point reads were seven in a hundred apart
+/// on one CPU model for that alone. The multiples of the golden ratio's
+/// fraction fill a page evenly after any count of runs.
+pub fn scatter() {
+    let Ok(run) = std::env::var("BENCH_DUET_RUN") else {
+        return;
+    };
+    let run: u32 = run.parse().expect("BENCH_DUET_RUN is a run's number");
+    let place = (f64::from(run) * 0.618_033_988_749_895).fract() * 256.0;
+    // Past a page, since a smaller block may be one that was given back, which
+    // moves nothing.
+    let bytes = 4096 + place as usize * 16;
+    // The compiler leaves out a block that nothing is done with.
+    let give_up = || std::mem::forget(std::hint::black_box(Vec::<u8>::with_capacity(bytes)));
+    // A thread allocates in a heap of its own, and one that ends leaves its
+    // heap to the next: these are at one moment all alive, so each has one.
+    let all = std::sync::Barrier::new(HEAPS);
+    std::thread::scope(|s| {
+        let threads = [(); HEAPS].map(|()| {
+            s.spawn(|| {
+                give_up();
+                all.wait();
+            })
+        });
+        // To their ends, by when they have given back what they had of the
+        // first heap.
+        for t in threads {
+            t.join().expect("a thread that takes a block");
+        }
+    });
+    give_up();
+}
+
 /// Whether this process is one side of a duet.
 pub fn on() -> bool {
     duet().is_some()
@@ -131,6 +173,59 @@ pub fn meet() {
         std::thread::sleep(Duration::from_nanos(left));
     }
     SPUN_US.fetch_add(crate::run::thread_cpu_us() - cpu, SeqCst);
+}
+
+/// The clock of what lasts a few turns on the CPU, a load, one of its
+/// commits and an open: the time since it was started and, in a duet, less
+/// what this thread waited for the CPU since. The sides take turns of about
+/// four milliseconds, so by the clock on the wall what lasts a little longer
+/// than a turn waits out a whole one of the other's, and one part in twenty
+/// more of work can read as twice the time. A wait for the device or for
+/// another thread is no wait for the CPU, and stays.
+#[derive(Clone, Copy)]
+pub struct Clock {
+    at: Instant,
+    waited: Option<Duration>,
+}
+
+impl Clock {
+    // The count is read inside the clock at both ends, so that a turn lost
+    // between the two is left in the time and never taken out of the work.
+    pub fn start() -> Clock {
+        let at = Instant::now();
+        let waited = on().then(waited);
+        Clock { at, waited }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        let waits = self.waited.map_or(Duration::ZERO, |w| waited() - w);
+        self.at.elapsed().saturating_sub(waits)
+    }
+}
+
+/// How long this thread has been able to run and had no CPU, by the kernel's
+/// count.
+fn waited() -> Duration {
+    use std::os::unix::fs::FileExt as _;
+    thread_local! {
+        static COUNT: std::fs::File = std::fs::File::open("/proc/thread-self/schedstat")
+            .expect("the kernel's count of a thread's waits for the CPU");
+    }
+    let mut line = [0u8; 96];
+    let n = COUNT
+        .with(|f| f.read_at(&mut line, 0))
+        .expect("the kernel's count of a thread's waits for the CPU");
+    let line = String::from_utf8_lossy(&line[..n]);
+    waited_in(&line).unwrap_or_else(|| panic!("the kernel counts no waits: {line:?}"))
+}
+
+/// The second of `schedstat`'s three: the nanoseconds a thread was on the CPU,
+/// those it waited for it, and its turns. A thread that reads its own is in
+/// one, so none is a kernel that does not count.
+fn waited_in(line: &str) -> Option<Duration> {
+    let mut of = line.split_ascii_whitespace().map(|w| w.parse::<u64>().ok());
+    let (_ran, waited, turns) = (of.next()??, of.next()??, of.next()??);
+    (turns > 0).then(|| Duration::from_nanos(waited))
 }
 
 /// This side has made the pass it is in; whether the other has too.
@@ -188,6 +283,67 @@ mod tests {
         options.unwrap()
     }
 
+    /// Two processes of one run have a block at one place of its page, on the
+    /// thread that asked for it and on every one that comes later, as many at
+    /// once as `HEAPS`; another run's have it elsewhere.
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn a_run_says_where_a_block_lies_on_every_thread() {
+        let name = "duet::tests::a_run_says_where_a_block_lies_on_every_thread";
+        if std::env::var_os("BENCH_DUET_RUN").is_some() {
+            let block = |bytes| std::hint::black_box(Vec::<u8>::with_capacity(bytes));
+            // Room given back before, a piece of every size up to a page, each
+            // between two blocks that stand: what fits one moves nothing.
+            let blocks: Vec<_> = (0..512)
+                .map(|i| block(if i % 2 == 0 { i * 8 } else { 16 }))
+                .collect();
+            let odd = |(i, b)| (i % 2 == 1).then_some(b);
+            let _stand: Vec<_> = blocks.into_iter().enumerate().filter_map(odd).collect();
+            scatter();
+            let place = || {
+                let block = block(5000);
+                block.as_ptr() as usize % 4096
+            };
+            let here = place();
+            let all = std::sync::Barrier::new(HEAPS);
+            let later = std::thread::scope(|s| {
+                let threads = [(); HEAPS].map(|()| {
+                    s.spawn(|| {
+                        let place = place();
+                        all.wait();
+                        place
+                    })
+                });
+                threads.map(|t| t.join().unwrap())
+            });
+            println!("\nplaces {here} {later:?}");
+            return;
+        }
+        let of = |run: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("BENCH_DUET_RUN", run)
+                .output()
+                .unwrap();
+            let said = String::from_utf8(out.stdout).unwrap();
+            let line = said.lines().find_map(|l| l.strip_prefix("places "));
+            line.unwrap_or_else(|| panic!("{said}"))
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect::<Vec<usize>>()
+        };
+        // The first run's place, and two others': 48 bytes past it and 2,528.
+        let [first, again, near, far] = ["00", "00", "34", "01"].map(of);
+        assert_eq!(first.len(), 1 + HEAPS);
+        assert_eq!(first, again);
+        for other in [near, far] {
+            assert!(
+                first.iter().zip(&other).all(|(a, b)| a != b),
+                "{first:?} {other:?}"
+            );
+        }
+    }
+
     /// Whichever side comes last, both leave a round once both have slept,
     /// and by turns: the side whose turn it is not leaves that much later.
     /// The bounds are the least a sleep lasts, so no load makes them false.
@@ -242,5 +398,67 @@ mod tests {
         let t = Instant::now();
         meet();
         assert!(t.elapsed().as_secs() < 5, "slept to the next round's time");
+    }
+
+    /// Two sides that each work for forty milliseconds on one CPU: by the
+    /// wall each has the other's turns too, by the clock its own work.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_clock_of_a_side_is_less_the_others_turns() {
+        const WORK_US: u64 = 40_000;
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: a set of CPUs is bits, none of them set.
+        let mut may: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: this thread's own set, read into one of the size it is told.
+        assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut may) }, 0);
+        let cpu = (0..libc::CPU_SETSIZE as usize)
+            // SAFETY: a CPU a set has a bit for.
+            .find(|c| unsafe { libc::CPU_ISSET(*c, &may) })
+            .expect("a CPU this thread may have");
+        let page = page("clock");
+        let side = |side: usize| {
+            thread_is(&page, side);
+            // SAFETY: as above.
+            let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: a CPU a set has a bit for.
+            unsafe { libc::CPU_SET(cpu, &mut one) };
+            // SAFETY: a set on the stack, of the size it is told.
+            assert_eq!(unsafe { libc::sched_setaffinity(0, size, &one) }, 0);
+            meet();
+            let (clock, wall) = (Clock::start(), Instant::now());
+            let had = crate::run::thread_cpu_us();
+            while crate::run::thread_cpu_us() - had < WORK_US {
+                std::hint::spin_loop();
+            }
+            (clock.elapsed(), wall.elapsed())
+        };
+        let of = std::thread::scope(|s| {
+            let a = s.spawn(|| side(0));
+            let b = s.spawn(|| side(1));
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        let work = Duration::from_micros(WORK_US);
+        for (clock, wall) in of {
+            assert!(wall > work.mul_f64(1.3), "no turn was the other's: {of:?}");
+            assert!(clock >= work, "less than its work: {of:?}");
+            assert!(clock < wall.mul_f64(0.8), "with the other's turns: {of:?}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_that_counts_no_waits_is_told_from_a_thread_that_had_none() {
+        let ns = |n| Some(Duration::from_nanos(n));
+        assert_eq!(waited_in("5003 4202 7\n"), ns(4202));
+        assert_eq!(waited_in("5003 0 1\n"), ns(0));
+        for none in ["0 0 0\n", "5003 4202\n", "5003 - 7\n", ""] {
+            assert_eq!(waited_in(none), None, "{none:?}");
+        }
+    }
+
+    /// Outside a duet the clock is the wall's.
+    #[test]
+    fn a_clock_outside_a_duet_takes_nothing_out() {
+        assert!(!on());
+        assert!(Clock::start().waited.is_none());
     }
 }
