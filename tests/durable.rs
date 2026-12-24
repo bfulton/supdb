@@ -22095,9 +22095,12 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     };
     drops(&mut db);
     assert_eq!(whole(&db).len(), 1);
+    // Settled at both ends: a flush need not wait for its last manifest.
+    db.settle().unwrap();
     let publishes = db.seal_waits().publishes;
     db.seal().unwrap();
     db.flush().unwrap();
+    db.settle().unwrap();
     assert_eq!(db.seal_waits().publishes, publishes, "nothing frozen");
     assert_eq!(db.segments(), 1, "no segment of no key");
     assert_eq!(whole(&db).len(), 1);

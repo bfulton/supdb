@@ -2741,22 +2741,47 @@ fn a_settle_and_a_close_end_with_builds_left_beside_a_merge() {
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts()).unwrap();
-        let load = |db: &mut Db| {
+        let load = |db: &mut Db, but: Option<&Seg>| {
             for i in 0..60_000u32 {
-                let k = (i * 7919) % 60_000;
-                db.put(format!("k{k:06}").as_bytes(), &[b'v'; 100]);
+                let k = format!("k{:06}", (i * 7919) % 60_000).into_bytes();
+                if but.is_none_or(|s| k < s.lo || s.hi.as_ref().is_some_and(|hi| k >= *hi)) {
+                    db.put(&k, &[b'v'; 100]);
+                }
                 if i % 500 == 499 {
                     db.commit().unwrap();
                 }
             }
         };
-        // One partition's build failed, its next try far off.
-        db.shared.fail_zbuild.store(true, AtomicOrdering::Release);
-        load(&mut db);
-        db.flush().unwrap();
+        load(&mut db, None);
+        db.settle().unwrap();
         db.zpages_settle().unwrap();
+        // One partition's build failed, its next try far off: that of the
+        // one a key's pieces are merged into, with no merge due after it,
+        // which would take the partition away and the failure with it.
+        db.shared.fail_zbuild.store(true, AtomicOrdering::Release);
+        for _ in 0..64 {
+            db.put(b"k000000", b"again");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            db.zpages_settle().unwrap();
+            if db.zpage_counts().build_failed > 0 {
+                break;
+            }
+        }
+        let failed = |s: &&std::sync::Arc<Seg>| {
+            s.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_FAILED
+        };
+        let formless = {
+            let _op = db.op();
+            let mut all = db.segs().iter().filter(failed);
+            let one = all.next().expect("the premise: a build failed").clone();
+            assert!(all.next().is_none(), "the premise: one with no form");
+            one
+        };
+        // The merge held takes in none of that partition.
         db.hold_merge_start(true);
-        load(&mut db);
+        load(&mut db, Some(&formless));
         db.seal().unwrap();
         crate::bytes::wait_for("a merge in flight, held", || {
             db.shared.in_merge.load(AtomicOrdering::Acquire) > 0
@@ -2764,15 +2789,9 @@ fn a_settle_and_a_close_end_with_builds_left_beside_a_merge() {
         let c = db.zpage_counts();
         assert_eq!(c.build_failed, 1, "the premise: one with no form");
         assert_eq!(c.build_starts, c.build_collected, "the premise: none runs");
-        {
-            let _op = db.op();
-            let failed = |s: &&std::sync::Arc<Seg>| {
-                s.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_FAILED
-            };
-            let seg = db.segs().iter().find(failed).unwrap();
-            // As one never tried, which the turns build.
-            seg.z_declined.store(0, AtomicOrdering::Relaxed);
-        }
+        // As one never tried, which the turns build.
+        formless.z_declined.store(0, AtomicOrdering::Relaxed);
+        drop(formless);
         // Several turns of the segment work, each of which finds it due: a
         // seal's landing is one, and no join of the merge.
         for _ in 0..3 {
