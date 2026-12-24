@@ -4710,7 +4710,9 @@ impl ZFile {
     /// says nothing of the page, and `first` is the answer. `again` makes the
     /// read once more over the same bytes, for the values `f` was handed
     /// before the refusal; where it does not end in the same refusal, those
-    /// are not known, and `first` is the answer again.
+    /// are not known, and `first` is the answer again. A page that changes a
+    /// second time, between the read and `again`, and still ends in that refusal
+    /// is not told apart: the read counts nothing.
     ///
     /// The segment's own record says which of the two is damaged. Where it
     /// does not read, its error is the answer, the one a store with no form

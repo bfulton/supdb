@@ -919,3 +919,14 @@ scan_at_probe::scans
 # the stack in `emit_unsealed` and one call's arguments pushed in `scan`.
 +work: supdb::db::Reader::emit_unsealed 1.69
 +work: supdb::db::Reader::scan 0.669
+# A page of a compact form that changed after its check gives its records no
+# rank but their own: the bytes a group's records end at are held to its
+# length where a cursor leaves it, once a group, and the first group's place
+# and first rank where a page's view is taken, once a page.
++scan_z: supdb::db::zfile::ZCursor::next_group 94
++scan_z: supdb::db::zpages::view_with 15.9
++scan_long_z: supdb::db::zfile::ZCursor::next_group 1549
+# Registers: the scan's own code did not change, and the walk it calls is
+# shorter by more in the forms' scans.
++scan,scan_long: supdb::db::Reader::scan 1.01
++work: supdb::db::Reader::scan 0.174
