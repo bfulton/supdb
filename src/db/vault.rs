@@ -9214,7 +9214,8 @@ pub(crate) mod tests {
                 put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
                 put(&d.join("ord-1.oidx"), &b"an index ".repeat(100));
                 let pairs = pair("par-1.sup", Some("ord-1.oidx"));
-                let form = what == "form";
+                let form = what.starts_with("form");
+                let gone = what.ends_with("gone");
                 if form {
                     v.persist(&pairs, false).unwrap();
                     put(&d.join("zpg-1.zpg"), &b"a form file ".repeat(100));
