@@ -3166,9 +3166,8 @@ impl Maint {
             self.z_coding_pick = Some(c);
             self.z_pick_size = Some((raw.recs_len, raw.w_z, raw.resident, budget));
         }
-        // The files on disk, asked once the pick is made: one in the coding it
-        // refuses is given back at its attach, so it is a build to price
-        // (`z_file_refused`).
+        // The files on disk, asked once the pick is made: one its attach gives
+        // back is a build to price (`z_gives_back`).
         self.z_take_finish_codings();
         let mut on_disk = 0usize;
         // The keys of the sampled partitions with no form file on disk,
@@ -3186,9 +3185,7 @@ impl Maint {
         let mut on_disk_keys = 0u64;
         let mut missing: Vec<(&std::sync::Arc<Seg>, u64)> = Vec::new();
         for seg in &sampled {
-            let gives_back = seg.z.get().is_none()
-                && zfile::zpg_name_for(&seg.name).is_some_and(|n| self.z_file_refused(&n));
-            let on = Db::z_on_disk(&self.dir, &seg.name) && !gives_back;
+            let on = !self.z_gives_back(seg) && Db::z_on_disk(&self.dir, &seg.name);
             on_disk += usize::from(on);
             let keys = seg.blob.keys() as u64;
             if !on {
@@ -3421,7 +3418,7 @@ impl Maint {
             sums.recs_len = sums.recs_len.saturating_add(facts.recs_len);
             let on = Db::name_id(&seg.name)
                 .zip(Db::name_end_seq(&seg.name))
-                .filter(|&(id, end)| !self.z_file_refused(&zfile::zpg_name(id, end)))
+                .filter(|_| !self.z_gives_back(seg))
                 .and_then(|(id, end)| {
                     let path = self.dir.join(zfile::zpg_name(id, end));
                     zfile::file_facts(&path, blob, id, end, advise, &stride)
@@ -3615,14 +3612,14 @@ impl Maint {
             c.counted += 1;
             let keys = seg.blob.keys() as u64;
             c.nkeys = c.nkeys.saturating_add(keys);
-            // A file on record in the coding the pick refuses covers
-            // nothing: its attach gives it back (`Maint::z_file_refused`).
+            // A file its attach gives back covers nothing
+            // (`Maint::z_gives_back`).
             let on = seg.z.get().is_some()
                 || Db::name_id(&seg.name)
                     .zip(Db::name_end_seq(&seg.name))
                     .is_some_and(|(id, end)| {
                         let name = zfile::zpg_name(id, end);
-                        !self.z_file_refused(&name) && vault::clear_file(self.dir.join(&name))
+                        !self.z_gives_back(seg) && vault::clear_file(self.dir.join(&name))
                     });
             if on {
                 c.on_disk += 1;
@@ -4121,6 +4118,15 @@ impl Maint {
     pub(super) fn z_file_refused(&self, name: &str) -> bool {
         let want = self.z_coding_pick.map(|c| c == zselect::Coding::RawTails);
         matches!((want, self.z_ahead_coding.get(name)), (Some(w), Some(&b)) if b != w)
+    }
+
+    /// Whether the form file under `seg`'s name, if there is one, serves no
+    /// attach, and the partition is built again: its last attach refused it
+    /// (`zfile::DECLINED_REFUSED`), or the pick refuses its coding.
+    pub(super) fn z_gives_back(&self, seg: &Seg) -> bool {
+        seg.z.get().is_none()
+            && (seg.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_REFUSED
+                || zfile::zpg_name_for(&seg.name).is_some_and(|n| self.z_file_refused(&n)))
     }
 
     /// Whether a reading may pick the raw tails: a reader has come -- a scan

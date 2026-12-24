@@ -162,3 +162,78 @@ fn a_reading_prices_no_attach_of_files_its_own_pick_refuses() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A file its own attach refused is no file on disk to a purchase, which
+/// builds that partition again: the cover leaves it out, and a reading and a
+/// sample price a build beside the attach of the others.
+#[test]
+fn a_file_its_attach_refused_is_priced_as_a_build() {
+    let d = scratch("refused-priced");
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_budget(1 << 30);
+    // Its partition covered by its records, so that a reading stands.
+    inject.set_records_resident(1.0);
+    let mut db = store(&d, |o| {
+        o.zpages = ZPages::Auto;
+        o.zpages_land_pct = 0;
+        o.zpages_cover_resident = true;
+        o.zpages_inject = Some(inject.clone());
+    });
+    let segs = partitions(&db);
+    db.with_maint(|m| {
+        for seg in &segs {
+            m.z_start(seg.clone(), ZKind::Build, true);
+            let b = m.zbuild.take().expect("premise: a build");
+            m.z_collect(b);
+        }
+        Ok(())
+    })
+    .unwrap();
+    // What a reading of each kind takes for on disk: the price is the
+    // attach's alone where that is every file.
+    let attach_alone = |m: &Maint| {
+        let r = m.z_sample_ready.as_ref().expect("premise: a reading");
+        let whole = m.z_sample_last.as_ref().unwrap().attach_per_file * segs.len() as f64;
+        (r.c_build - whole).abs() <= 1e-9 * whole
+    };
+    let look = |m: &mut Maint| {
+        assert!(m.z_reading_from_files(), "premise: a reading stands");
+        let files = attach_alone(m);
+        m.z_sample_ready = None;
+        m.z_sample_start();
+        crate::bytes::wait_for("the sample ends", || {
+            m.z_sampling
+                .as_ref()
+                .is_some_and(|s| s.handle.is_finished())
+        });
+        m.z_sample_collect();
+        let sample = attach_alone(m);
+        m.z_sample_ready = None;
+        (m.z_files_cover().on_disk, files, sample)
+    };
+    db.with_maint(|m| {
+        assert_eq!(look(m), (segs.len(), true, true), "premise: all on disk");
+        // A page of one file damaged, its trailer whole: the facts read as
+        // before, and the attach refuses it.
+        let (bad, path) = (&segs[0], d.join(form(&segs[0])));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..256].fill(0x5a);
+        std::fs::write(&path, bytes).unwrap();
+        let ids = (Db::name_id(&bad.name), Db::name_end_seq(&bad.name));
+        let (Some(id), Some(end)) = ids else {
+            unreachable!("a partition's name")
+        };
+        assert!(!m.z_attach_on_disk(bad, id, end, true, false));
+        assert_eq!(
+            bad.z_declined.load(AtomicOrdering::Relaxed),
+            zfile::DECLINED_REFUSED,
+            "premise: refused"
+        );
+        assert!(path.exists(), "premise: under its name still");
+        assert_eq!(look(m), (segs.len() - 1, false, false));
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
