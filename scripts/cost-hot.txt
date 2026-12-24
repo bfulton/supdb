@@ -589,8 +589,14 @@ scan_at_probe::scans
 +load_durable,commit_durable: supdb::db::ByteArena::contig_past 0.027
 +load_buffered,commit_buffered: supdb::db::ByteArena::contig_past 0.12
 +merge: supdb::db::ByteArena::contig_past 0.06
-+commit_durable: supdb::db::ByteArena::pages_to 0.004
-+commit_buffered: supdb::db::ByteArena::pages_to 0.01
+# What a step does asks whether the block is one page and where the next is made
+# ahead of its end, and the touch of the pages is one function for both.
++load_durable,commit_durable: supdb::db::ByteArena::pages_to 0.0504
++load_buffered,commit_buffered: supdb::db::ByteArena::pages_to 0.1406
++merge: supdb::db::ByteArena::pages_to 0.0721
++load_durable,commit_durable: supdb::db::ByteArena::make 0.0241
++load_buffered,commit_buffered: supdb::db::ByteArena::make 0.0684
++merge: supdb::db::ByteArena::make 0.0363
 +commit_durable: supdb::db::ByteArena::contig_blocks 0.0031
 +commit_buffered: supdb::db::ByteArena::contig_blocks 0.0072
 +land: supdb::db::ByteArena::with_shift 0.0008
@@ -600,3 +606,16 @@ scan_at_probe::scans
 +scan,scan_long: supdb::db::Reader::scan_blocks 7.4
 +land: supdb::db::CachedBlock::walk 0.0491
 +land_many: supdb::db::CachedBlock::walk 0.0824
+# A block is asked of the pool, put among what the pool keeps, and a huge one
+# mapped, from two places each and no longer from one, so that each is a
+# function of its own where it was compiled into its caller.
++load_buffered,commit_buffered: supdb::db::blocks::BlockPool::take 0.0123
++commit_durable: supdb::db::blocks::BlockPool::take 0.0043
++merge: supdb::db::blocks::BlockPool::take 0.0131
++land: supdb::db::blocks::BlockPool::take 0.03
++land_many: supdb::db::blocks::BlockPool::take 0.0503
++load_buffered: supdb::db::blocks::Held::give 0.0125
++merge: supdb::db::blocks::Held::give 0.0112
++land: supdb::db::blocks::Held::give 0.0173
++land_many: supdb::db::blocks::Held::give 0.0294
++shared_rmw_resized: supdb::db::blocks::alloc_huge 0.0038
