@@ -3030,6 +3030,9 @@ impl Maint {
     #[cold]
     #[inline(never)]
     fn outputs_room_read(&self) -> usize {
+        if let Some(n) = self.opts.inject().and_then(|i| i.outputs_room()) {
+            return n;
+        }
         let part = self.opts.partition_limit() as u64;
         self.shared
             .budget(&self.opts)

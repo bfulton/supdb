@@ -10543,6 +10543,10 @@ pub struct ZInject {
     /// in place of `mincore`'s; `u64::MAX` for the kernel's. A test's
     /// files are small and fresh, and resident.
     pub records_resident: AtomicU64,
+    /// The files the merges and the form files' builds write at once, in
+    /// place of what the memory holds of them (`Maint::outputs_room`); 0
+    /// for that.
+    pub outputs_room: AtomicU64,
     /// The group's unused memory less the margin, as `Budget::slack` reads
     /// it, for the hot-raw policy's room (`Options::zpages_hot_raw_slack`);
     /// `u64::MAX` for none, which leaves the policy its fill line.
@@ -10620,6 +10624,7 @@ impl Default for ZInject {
             op_cpu_ns: AtomicU64::new(0),
             decode_cost_ns: AtomicU64::new(0),
             records_resident: AtomicU64::new(u64::MAX),
+            outputs_room: AtomicU64::new(0),
             slack: AtomicU64::new(u64::MAX),
             asked_holds: AtomicU64::new(0),
             late_ask_ms: AtomicU64::new(0),
@@ -10948,6 +10953,16 @@ impl ZInject {
             bits => Some(f64::from_bits(bits)),
         }
     }
+
+    /// The files written at once, in place of the memory's.
+    pub fn set_outputs_room(&self, files: usize) {
+        self.outputs_room.store(files as u64, Ordering::Release);
+    }
+
+    /// The injected files at once, if any are set.
+    pub fn outputs_room(&self) -> Option<usize> {
+        Some(self.outputs_room.load(Ordering::Acquire) as usize).filter(|n| *n > 0)
+    }
 }
 
 /// No build but the tests' has the seam: a store reads the platform. The
@@ -11017,6 +11032,9 @@ impl ZInject {
         match *self {}
     }
     pub(crate) fn records_resident(&self) -> Option<f64> {
+        match *self {}
+    }
+    pub(crate) fn outputs_room(&self) -> Option<usize> {
         match *self {}
     }
 }

@@ -4534,11 +4534,13 @@ fn a_load_seals_no_smaller_for_the_caches_nothing_fills() {
 fn a_settle_leaves_the_cache_to_the_builds_it_waits_for() {
     let _quiet = one_at_a_time();
     let dir = common::scratch_name("settle-builds");
+    // Outputs past what the memory holds two of, so that a build has more to
+    // read than the cache holds.
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_outputs_room(2);
     let o = Options {
         memory_budget: Some(16 << 20),
-        // Two files' room in an eighth of it: an output's form file is built
-        // beside the next output.
-        partition_bytes: Some(1 << 20),
+        zpages_inject: Some(inject),
         encryption: Encryption::Cipher(cipher(56)),
         ..base()
     };
