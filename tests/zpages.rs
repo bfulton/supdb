@@ -6676,8 +6676,8 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     }
     // Files the page cache cannot hold are not read: at a budget a byte
     // under the file the warm runs and reads nothing, counted.
-    evict(&file);
-    {
+    for background in [true, false] {
+        evict(&file);
         let len = std::fs::metadata(&file).unwrap().len();
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_budget(len - 1);
@@ -6685,6 +6685,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
             &dir,
             forced_files(|o| {
                 wide(o);
+                o.publish_in_background = background;
                 o.zpages_eager = false;
                 o.zpages_inject = Some(inject);
             }),
@@ -6697,7 +6698,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         assert_eq!(
             (c.warms, c.warms_unfit, c.warm_bytes, c.warm_skipped),
             (1, 1, 0, len),
-            "{c:?}"
+            "background {background}: {c:?}"
         );
         let after = resident(&file);
         witness.holds("the file the warm left");

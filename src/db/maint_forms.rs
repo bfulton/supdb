@@ -5544,16 +5544,9 @@ impl Maint {
         }
     }
 
-    /// `seg`'s form file read into the page cache on a thread of its
-    /// own at idle priority (`Options::zpages_warm`, `zfile::warm_file`),
-    /// once per process: the segment is marked before the thread starts,
-    /// so the next turn does not pick it again, and a merge that retires
-    /// the partition cancels the job as it cancels a build. Where the form
-    /// files cannot all stand in the page cache at once (`z_cache_holds`)
-    /// none is read: each would push out one read before it, and the reads
-    /// running beside the warm would wait behind the whole of it.
-    pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {
-        seg.z_warmed.store(true, AtomicOrdering::Relaxed);
+    /// Whether a warm reads what is cold of a form file: the live files all
+    /// together within the page cache (`z_cache_holds`), counted where not.
+    pub(super) fn z_warm_fits(&self) -> bool {
         let all = {
             let _op = self.op();
             self.segs()
@@ -5566,6 +5559,20 @@ impl Maint {
         if !fits {
             zfile::ZEvents::add(&self.shared.z.warms_unfit, 1);
         }
+        fits
+    }
+
+    /// `seg`'s form file read into the page cache on a thread of its
+    /// own at idle priority (`Options::zpages_warm`, `zfile::warm_file`),
+    /// once per process: the segment is marked before the thread starts,
+    /// so the next turn does not pick it again, and a merge that retires
+    /// the partition cancels the job as it cancels a build. Where the form
+    /// files cannot all stand in the page cache at once (`z_cache_holds`)
+    /// none is read: each would push out one read before it, and the reads
+    /// running beside the warm would wait behind the whole of it.
+    pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {
+        seg.z_warmed.store(true, AtomicOrdering::Relaxed);
+        let fits = self.z_warm_fits();
         let path = self.dir.join(zfile::zpg_name(id, end));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = cancel.clone();

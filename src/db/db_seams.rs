@@ -3270,7 +3270,11 @@ impl Db {
                         (Db::name_id(&seg.name), Db::name_end_seq(&seg.name))
                     {
                         let path = self.dir.join(zfile::zpg_name(id, end));
-                        if let Ok(w) = zfile::warm_file(&path, None, true) {
+                        let fits = match &self.maint {
+                            MaintHome::Here(m) => m.z_warm_fits(),
+                            MaintHome::Away(_) => true,
+                        };
+                        if let Ok(w) = zfile::warm_file(&path, None, fits) {
                             ev.warmed(&w);
                         }
                     }
