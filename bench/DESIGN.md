@@ -1227,7 +1227,7 @@ for their engine (`cells::stands_for_engine`). An arm that prices one setting of
 a comparator, as `rocksdb-tuned-smallbuffers` does, has a line of its own there
 and is in no count. RocksDB is stood for in memory by the arm that keeps its
 memtable after a load, since nothing asks RocksDB to flush it, and by
-`rocksdb-tuned`, which flushes it from `51cbf0b17` on, under a memory limit and
+`rocksdb-tuned`, which flushes it from `7e479bd4b` on, under a memory limit and
 in the rows of a build without the first, as a row says of its own
 (`cells::rocksdb_in`). The other of the two is run beside it, and `bench readme`
 prints how many cells more would be lost if the better of them
