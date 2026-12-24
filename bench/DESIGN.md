@@ -357,15 +357,17 @@ second, a batch of a thousand at a time, each due at its own moment. A
 commit is timed from when it was due, so a stall is in the time of every
 commit it kept waiting. Each begins once the store owes no merges, and lasts
 half a second, the last a whole one, on a store read through since the
-merges ended. The reader stays a closed loop: a stall is one slow read of it,
-so its tails are of the reads it made and not of reads arriving at a rate. At
-these rates the tuned RocksDB fills no write buffer, so its reads are beside
-commits alone; Supdb and the RocksDB arms of small buffers seal, flush and
-merge beside the reads, and the row's `rewrites` says how often. An arm that takes under 95%
-of the rate in any rep has not held it, and is named in the row with what it
-took (`left_out`), with no read, tail or byte read of that rate in the row. The
-cell goes to the arm that held the rate where the
-other did not, and where neither did there is none.
+merges ended. The reader stays a closed loop: a stall is one slow read of
+it, so its tails are of the reads it made and not of reads arriving at a
+rate. At these rates the tuned RocksDB fills no write buffer, so its reads
+are beside commits alone; Supdb and the RocksDB arms of small buffers seal,
+flush and merge beside the reads, and the row's `rewrites` says how often.
+An arm that takes under 95% of the rate in any rep has not held it, and is
+named in the row with what it took (`left_out`), with no read, tail or byte
+read of the reps it missed in the row. The cell goes to the arm that held
+the rate where the other did not, so one missed rep of three, five or seven
+decides it, whatever the reads of the others; where neither held it there is
+none.
 
 A tail is drawn only over enough samples in every rep, a hundred for a p99
 and a thousand for a p99.9: of the offered rates only `beside-100k` makes a
@@ -1118,8 +1120,9 @@ comparator's in the direction the quantity is good.
 - **Unpaired**: the two arms' samples are not of the same rounds, as after a
   refused cold cell. It has no verdict.
 
-A cell of a rate offered that one arm alone held is that arm's, its factor the
-updates the two made.
+A cell of a rate offered that one arm alone held in every round is that arm's,
+its factor the updates the two made. That ratio is none of a read's: the README
+counts the cell and gives no factor for it.
 
 `bench cells` lists and counts them, and the figures' titles are worded by them,
 from one function (`cells::standing`). The rule takes no account of chance:
@@ -1197,8 +1200,8 @@ into `latest-ids/`. A picture is of its row's commit, and the two are of
 different ones: the ids row's RocksDB had four write buffers of 128 MiB and
 no flush after a load, so up to a million keys its reads are of its memtable
 and its open after a crash replays the whole load, where the numbered row's
-had buffers sized to the store and flushed. What differs between the
-pictures' RocksDB panels is that before it is the keys:
+had buffers sized to the store and flushed. So the two pictures' RocksDB
+panels differ by how RocksDB was configured as well as by the keys:
 
 ![Supdb, LMDB and RocksDB over the ladder of random ids, every commit durable](../docs/figures/full/latest-ids/full-overview.svg)
 

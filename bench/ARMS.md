@@ -59,9 +59,11 @@ lower in every round, and mix E at a million is 0.93x and 0.78x, lower in
 every round (`bench/scripts/lmdb-release.sh 1.0.2`, then `python3
 scripts/pair_builds.py target/release/bench target-lmdb-1.0.2/release/bench
 SIZE --passes load,read,read-threaded,scan,mixes --arms lmdb,lmdb-nosync`,
-`ROUNDS=6` at the first and `4` at the second, the two scripts as they are at
-`c74aa2b58`, over the suite of `90c9c0a5c`). So the arms run what the crate
-carries.
+`ROUNDS=6` at the first and `4` at the second, the two scripts as they are
+at `c74aa2b58`, over the suite of `90c9c0a5c`). So the arms run what the
+crate carries. The pairing was of `lmdb` and `lmdb-nosync`: neither
+`lmdb-nosync-writemap`, whose commits write through the map, nor
+`lmdb-nordahead` was in it.
 
 ## LMDB and RocksDB
 
@@ -353,13 +355,13 @@ of the device an operation in every read and mix, `faster` loads in order at
 1073741824 --ops-div 10 --passes load,read,read-threaded,mixes --reps 1`,
 and `--bound 1342177280`). Everywhere else FASTER's log grows inside the
 clock of the load that fills it, as supdb's table does. `supdb-heldnoshare`
-is that arm with the table the one writer's whoever writes, its threads
-taking the writer in turn; and `supdb-heldsharedbig` is the arm whose every
-table is shared, with what a shared table refuses turned off for the store's
-life. `supdb-heldhandle` makes the arm's own updates a write at a time
-through such a handle, with no batch behind a commit, which is the one
-isolation level FASTER has, and never leaves the shared table. All three are
-for pricing.
+is `supdb-heldnoframes` with the table the one writer's whoever writes, its
+threads taking the writer in turn; and `supdb-heldsharedbig` is the arm
+whose every table is shared, with what a shared table refuses turned off for
+the store's life. `supdb-heldhandle` makes the arm's own updates a write at
+a time through such a handle, with no batch behind a commit, which is the
+one isolation level FASTER has, and never leaves the shared table. All three
+are for pricing.
 
 A burst of its own writer's -- the lag sweep's -- is lent to the upkeep
 thread and never filed by a commit or waited for
@@ -431,16 +433,13 @@ scan snapshot of its own instead of the one the state publishes
 (`Options::share_snapshot` off). The pair prices the trade directly -- what
 the writer pays at its commits against what a scan past unsealed writes
 costs -- and `scan-mixed`, the threaded scans on the store the mixes leave,
-is the workload that reads it. Supdb reads through the kernel's page cache,
-as LMDB does. Its [block cache](../docs/glossary.md) holds merged results of
-scans and no disk blocks, starts at an eighth of the machine's memory, more
-than any store of the quick ladder, and grows into what the store's files
-leave free. RocksDB reads through its block cache, a third of the machine's
-memory in core. `supdb-cache256` holds Supdb's to 256 MB, what
-`rocksdb-tuned-cache256` gives RocksDB's. Under a bound RocksDB's cache is a
-third of it (`engines::rocks_block_cache`), as supdb sizes its own from the
-group it runs in. An option that is never better than the default on any
-machine class is a question the series answers.
+is the workload that reads it. What each engine's cache is and how the
+caches are matched is in [`DESIGN.md`](DESIGN.md#arms);
+`rocksdb-tuned-cache256` gives RocksDB's block cache the 256 MB
+`supdb-cache256` holds Supdb's to. Under a bound RocksDB's cache is a third
+of it (`engines::rocks_block_cache`), as supdb sizes its own from the group
+it runs in. An option that is never better than the default on any machine
+class is a question the series answers.
 
 ## Buffers, seals and what a load ends with
 
@@ -620,70 +619,67 @@ stored bytes as the store grows past the MANIFEST's allocation.
 
 ## The first version
 
-`supdb-v0` and `supdb-v0held` are the engine at
-`19131fa` (2026-08-22), the first that reads back what it wrote, in no
-roster: what today's engine is read against in the same cells (`bench
-cells`, below). It is built as it was, its own sources, its own release
-profile and the compiler the earliest banked row records (rustc 1.94.1,
-`vendor/v0/rust-toolchain.toml`; the commit names none), into a library
-with a C interface that the suite opens (`vendor/v0`, `scripts/v0.sh`,
-`v0`), at the suite's one machine level. The commit has no lockfile, and
-its dependencies are those of the first lockfile the repository committed,
-seven days on. Its store has no read: a read goes through a reader of the
-last checkpoint, so every read after a write takes a checkpoint of the
-whole key set and a reader of it, and a checkpoint is its one way to put a
-batch on the device. `supdb-v0` takes one at every batch, the durable
-group's promise; `supdb-v0held` takes one at `sync` and wherever a read
-asks for one, and sits in the memory group, its commit in the process
-until then. It has no arm in the buffered group, whose promise it cannot
-keep: a batch it has handed the kernel is unreachable without the index a
-checkpoint writes. It cannot reopen a store for writing, so it runs no
-recovery workload (`engines::ALLOWED_GAPS`), and its block checksums are
-off, as the axis is matched. Its threads write through the one store at
-once, which takes writes from several threads under its shards' locks,
-and take their checkpoints one at a time. A reader it holds past thirty
-seconds it counts abandoned and reuses what it pinned, which the snapshot
-cell would read as kept nothing.
+`supdb-v0` and `supdb-v0held` are the engine at `19131fa` (2026-08-22), the
+first that reads back what it wrote, in no roster: what today's engine is
+read against in the same cells ([`bench cells`](DESIGN.md#cells)). It is
+built as it was, its own sources, its own release profile and the compiler
+the earliest banked row records (rustc 1.94.1,
+`vendor/v0/rust-toolchain.toml`; the commit names none), into a library with
+a C interface that the suite opens (`vendor/v0`, `scripts/v0.sh`, `v0`), at
+the suite's one machine level. The commit has no lockfile, and its
+dependencies are those of the first lockfile the repository committed, seven
+days on. Its store has no read: a read goes through a reader of the last
+checkpoint, so every read after a write takes a checkpoint of the whole key
+set and a reader of it, and a checkpoint is its one way to put a batch on
+the device. `supdb-v0` takes one at every batch, the durable group's
+promise; `supdb-v0held` takes one at `sync` and wherever a read asks for
+one, and sits in the memory group, its commit in the process until then. It
+has no arm in the buffered group, whose promise it cannot keep: a batch it
+has handed the kernel is unreachable without the index a checkpoint writes.
+It cannot reopen a store for writing, so it runs no recovery workload
+(`engines::ALLOWED_GAPS`), and its block checksums are off, as the axis is
+matched. Its threads write through the one store at once, which takes writes
+from several threads under its shards' locks, and take their checkpoints one
+at a time. A reader it holds past thirty seconds it counts abandoned and
+reuses what it pinned, which the snapshot cell would read as kept nothing.
 
 ## The encrypted comparators
 
-And the comparators encrypted, which is what `supdb-cipher` is for being
-read against: a user who needs a store encrypted at rest would otherwise
-pick one of these, each the comparator's own mechanism under a cipher the
-application supplies, as the engine's is (`src/enc.rs`). LMDB encrypts on
-its 1.0 line alone, a page through a hook: `lmdb3-enc` is that under
-AES-256-GCM, and `lmdb3` the same library with no hook, so the pair prices
-the encryption on LMDB's own side. RocksDB encrypts through an Env that
-wraps every file in a cipher stream: `rocksdb-tuned-enc` is `rocksdb-tuned`
-on that Env under AES-256-CTR, which authenticates nothing where the
-other two stores authenticate every byte, and the arm says so rather than
-being given a tag RocksDB's mechanism does not have. Both ciphers are
-OpenSSL's, a context a thread keyed once, the shape their deployments run;
-each has a buffered twin (`-nosync`). They are a build of their own,
-`--no-default-features --features enc,cipher`, since LMDB's two lines define
-the same C symbols and one binary links one of them: in that build the `lmdb`
-arms are refused by name and every other arm is as it is in the default
-one, so a pairing against `supdb-cipher` or the plain arms is one process.
-The engine's cipher (`cipher`) is in that build and in no default one: the
-default binary links the engine as it ships, and refuses a cipher arm by
-name (`engines::CIPHER_REFUSED`).
-`bench run --arms enc` is the encrypted roster, both guarantee groups, each
-encrypted store beside its plain twin; its rows are no part of the
-standing series, whose class they would otherwise share, so they are
-written with `--out` somewhere of their own, and `bench cells --encrypted
-ROW.json` reads one cell by cell: the store under a cipher against each
-encrypted comparator and against its plain twin, by the rule every cell is
-read by. A pairing
-against one is `bench/scripts/pair.sh` with `BIN` naming that build's binary
-(`BIN=$PWD/target-enc/release/bench`). LMDB released its encryption in
-1.0.0 (June 2026), and the arm runs the branch before it, 0.9.90: its
-sample hook's shape is load-bearing under reader threads
-(`shim/lmdb_enc.c`), and an encrypted environment fails a write
-transaction that reaches across some two thousand of its sixteen-page
-chunks, which the suite's shuffled load does between three hundred
-thousand keys and a million (`src/enc.rs`, with the test that reproduces
-it on LMDB's C API alone). So the encrypted roster runs to the quick
-scale's top, and past it the encrypted comparator is RocksDB's.
+`supdb-cipher`, the store encrypted at rest, is read against the comparators
+encrypted, which a user who needs that would otherwise pick: each is the
+comparator's own mechanism under a cipher the application supplies, as the
+engine's is (`src/enc.rs`). LMDB encrypts on its 1.0 line alone, a page
+through a hook: `lmdb3-enc` is that under AES-256-GCM, and `lmdb3` the same
+library with no hook, so the pair prices the encryption on LMDB's own side.
+RocksDB encrypts through an Env that wraps every file in a cipher stream:
+`rocksdb-tuned-enc` is `rocksdb-tuned` on that Env under AES-256-CTR, which
+authenticates nothing where the other two stores authenticate every byte,
+and the arm says so rather than being given a tag RocksDB's mechanism does
+not have. Both ciphers are OpenSSL's, a context a thread keyed once, the
+shape their deployments run; each has a buffered twin (`-nosync`). They are
+a build of their own, `--no-default-features --features enc,cipher`, since
+LMDB's two lines define the same C symbols and one binary links one of them:
+in that build the `lmdb` arms are refused by name and every other arm is as
+it is in the default one, so a pairing against `supdb-cipher` or the plain
+arms is one process. The engine's cipher (`cipher`) is in that build and in
+no default one: the default binary links the engine as it ships, and refuses
+a cipher arm by name (`engines::CIPHER_REFUSED`). `bench run --arms enc` is
+the encrypted roster, both guarantee groups, each encrypted store beside its
+plain twin; its rows are no part of the standing series, whose class they
+would otherwise share, so they are written with `--out` somewhere of their
+own, and `bench cells --encrypted ROW.json` reads one cell by cell: the
+store under a cipher against each encrypted comparator and against its plain
+twin, by the rule every cell is read by. A pairing against one is
+`bench/scripts/pair.sh` with `BIN` naming that build's binary
+(`BIN=$PWD/target-enc/release/bench`). LMDB released its encryption in 1.0.0
+(June 2026), and the arm runs the branch before it, 0.9.90: its sample
+hook's shape is load-bearing under reader threads (`shim/lmdb_enc.c`), and
+an encrypted environment fails a write transaction that reaches across some
+two thousand of its sixteen-page chunks, which the suite's shuffled load
+does between three hundred thousand keys and a million (`src/enc.rs`, with
+the test that reproduces it on LMDB's C API alone). So the encrypted roster
+runs to the quick scale's top, and past it the encrypted comparator is
+RocksDB's.
 
 ## Arms in no roster
 
