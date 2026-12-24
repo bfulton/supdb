@@ -1461,7 +1461,7 @@ pub(super) struct Maint {
     /// answers it, once. The first, where several failed since.
     pub(super) promotion_due: Option<std::io::Error>,
     /// The inputs a merge refused as damaged, at its open or as it read
-    /// their values, or a promotion at its open, with the
+    /// their records or values, or a promotion at its open, with the
     /// refusal's words (`InputDamage`): the failure is kept, the store's
     /// damage (`StoreChecks::keep`), and a merge planned over one of them
     /// answers it without reading the input again (`start_compact`).

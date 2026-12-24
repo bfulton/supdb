@@ -2600,11 +2600,37 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
+    /// The values of a record `exts_at_full` answered, as `values_at` hands
+    /// them out.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn values_of<F: FnMut(&[u8])>(
+        &self,
+        exts: &[Ext],
+        tail: &[u8],
+        mut f: F,
+    ) -> Result<()> {
+        for e in exts {
+            self.with_run(*e, tail, |run| {
+                crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
+            })?;
+        }
+        Ok(())
+    }
+
     /// `no_record` for a read, in its own error.
     #[cold]
     #[inline(never)]
     fn no_values(&self, rank: usize) -> crate::Result<u64> {
         self.no_record(rank).map_err(crate::Error::from)
+    }
+
+    /// `no_record` for a walk of the keys there are, which found none.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn unread_record(&self, rank: usize) -> std::io::Error {
+        match self.no_record(rank) {
+            Err(e) => e,
+            Ok(_) => corrupt("a walk went past the last key"),
+        }
     }
 
     /// What a read of `rank` answers where no record was read there: no

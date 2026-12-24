@@ -3449,16 +3449,14 @@ impl FlatIndex {
     /// Byte offset of the publish word within the section.
     pub const DIR_STATE_AT: usize = 152;
 
-    /// The record at `rank` in key order, not held to the next one's place
-    /// (`at_full_in`): for a caller that asks the extents alone, or reads the
-    /// values by `with_record_at`.
+    /// The record at `rank` in key order, for a caller that asks the extents
+    /// alone.
     pub fn at<'a, S: Sect<'a>>(&self, sec: S, rank: usize) -> Option<(&'a [u8], Exts<'a>)> {
         if rank >= self.nkeys {
             return None;
         }
         let (recs, dir) = self.regions(sec)?;
-        let off = dir.u32_at(rank * 4)? as usize;
-        recs.record(off).map(|(k, e, _, _)| (k, e))
+        self.at_full_in(recs, dir, rank).map(|(k, e, _)| (k, e))
     }
 
     /// The extents and tail of the record at `rank`, handed to `f` rather

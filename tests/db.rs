@@ -8300,6 +8300,89 @@ fn a_store_scans_no_record_that_runs_on_into_the_next() {
     }
 }
 
+/// A merge of such a segment is refused at its record, as the damage of the
+/// input it names: the store keeps the input and the damage, and the input
+/// is not merged again.
+/// So is one whose key does not read, in the walk of the keys alone, which
+/// takes them off the ordered index where their lengths let it, and in the
+/// walk that writes.
+#[test]
+fn a_merge_refuses_a_segment_whose_records_do_not_read() {
+    // A record's key said to go on past the region.
+    fn no_key(sec: &mut [u8], h: &supdb::flatindex::Header) {
+        let word: [u8; 4] = sec[h.dir_off + (h.nkeys - 9) * 4..][..4]
+            .try_into()
+            .unwrap();
+        let at = h.recs_off + u32::from_le_bytes(word) as usize;
+        sec[at..at + 2].copy_from_slice(&[0xff; 2]);
+    }
+    type Forge = fn(&mut [u8], &supdb::flatindex::Header);
+    for (what, forge, uniform) in [
+        ("runs on", runs_on as Forge, true),
+        ("no key, by the heads", no_key, true),
+        ("no key, by the records", no_key, false),
+    ] {
+        refused_merge(what, forge, uniform);
+    }
+}
+
+fn refused_merge(what: &str, forge: fn(&mut [u8], &supdb::flatindex::Header), uniform: bool) {
+    let d = scratch("merge-unread");
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        compact: false,
+        zpages: supdb::ZPages::Off,
+        publish_in_background: false,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..3_000u32 {
+        db.append(format!("key-{k:05}").as_bytes(), b"value");
+    }
+    if !uniform {
+        db.append(b"key-00000-and-a-longer-one", b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.put(b"key-00002", b"after");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let seg = common::seg_names(&d).remove(0);
+    forge_segment(&d, forge);
+    let o = Options {
+        compact: true,
+        l0_trigger: 1,
+        ..o
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    let mut said = vec![db.settle()];
+    db.put(b"key-00003", b"after");
+    said.push(db.commit().map(|_| ()));
+    said.push(db.flush().map(|_| ()));
+    said.push(db.settle());
+    let said: Vec<String> = (said.into_iter().filter_map(|r| r.err()))
+        .map(|e| e.to_string())
+        .collect();
+    let of = |e: &String| {
+        e.contains(&format!("compact input {seg}: ")) && e.contains("a key's record does not read")
+    };
+    assert!(said.iter().any(of), "{what}: {said:?}");
+    // Kept, as a merge's other damage is: a read past it says so.
+    let kept = db.scan(b"key-00000", 1, kv(&mut |_, _| ()));
+    assert!(kept.is_err(), "{what}: the damage is not kept");
+    let merges = db.merge_key_sources();
+    for k in 0..3u32 {
+        db.put(format!("key-{k:05}").as_bytes(), b"again");
+        let _ = db.commit();
+        let _ = db.flush();
+        let _ = db.settle();
+    }
+    assert_eq!(db.merge_key_sources(), merges, "{what}: merged again");
+    assert!(common::seg_names(&d).contains(&seg), "{what}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The route a store checked at first read keeps while it keeps damage,
 /// whatever became of the segments: damage kept with no piece failed
 /// (`Db::keep_damage`, a liar, since a real failure keeps its segment on

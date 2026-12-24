@@ -1039,9 +1039,7 @@ impl Seg {
         // Keyed by the words the key index takes, so a read's word asks both.
         let kh = blob.key_hash().unwrap_or(flatindex::KeyHash::Fnv);
         for rank in 0..blob.keys() {
-            let (k, exts) = blob
-                .exts_at(rank)
-                .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
+            let (k, exts) = blob.exts_at(rank).ok_or_else(|| blob.unread_record(rank))?;
             bloom.add_word(kh.hash(k).bits());
             // A record with no value is a delete's, which carries the flag:
             // only a flagged record is asked whether it holds one.
