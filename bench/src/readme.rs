@@ -294,7 +294,7 @@ fn at_median(cells: &[&Cell], verdict: Verdict) -> String {
     let by: Vec<f64> = cells
         .iter()
         .filter(|c| c.standing.verdict == verdict)
-        .map(|c| rounds_mean(c))
+        .filter_map(|c| rounds_mean(c))
         .map(|f| f.max(1.0 / f))
         .collect();
     if by.is_empty() {
@@ -305,9 +305,11 @@ fn at_median(cells: &[&Cell], verdict: Verdict) -> String {
 }
 
 /// A cell's factor: the mean of its rounds' (`Standing::mean`), or the ratio
-/// of the medians where the arms have no rounds.
-fn rounds_mean(c: &Cell) -> f64 {
-    c.standing.mean.unwrap_or(c.standing.factor)
+/// of the medians where the arms have no rounds. None for a cell of a rate
+/// offered that one arm alone held, whose factor is the updates' and not its
+/// own quantity's.
+fn rounds_mean(c: &Cell) -> Option<f64> {
+    (!c.standing.by_rate).then(|| c.standing.mean.unwrap_or(c.standing.factor))
 }
 
 /// The table of the cells by comparator, by what a commit of both stores
@@ -391,7 +393,7 @@ fn tallies(cells: &[Cell]) -> Result<BTreeMap<&'static str, BTreeMap<Kind, Tally
         n.mixed += usize::from(c.standing.verdict == Verdict::MixedLoss);
         let behind = matches!(c.standing.verdict, Verdict::Lost | Verdict::MixedLoss);
         if behind && cells::is_time(&c.quantity) {
-            n.far = n.far.max(1.0 / rounds_mean(c));
+            n.far = n.far.max(rounds_mean(c).map_or(0.0, |f| 1.0 / f));
         }
     }
     Ok(by)
@@ -575,7 +577,8 @@ fn rungs(rows: &[&Row]) -> Result<(u64, u64), String> {
 
 /// The rates and latencies of one kind to one engine: how many are lost, how
 /// many on mixed rounds, how many there are, and the farthest behind one of
-/// those lost either way is, with its rung.
+/// those lost either way is, with its rung: infinite where each of them is
+/// lost by a rate offered and not held, which has no factor (`rounds_mean`).
 #[derive(Clone, Copy)]
 struct Behind {
     lost: usize,
@@ -586,6 +589,15 @@ struct Behind {
 }
 
 impl Behind {
+    /// How far behind, in words.
+    fn words(&self, by: impl Fn(&Behind) -> String) -> String {
+        if self.far.is_finite() {
+            by(self)
+        } else {
+            "rate not held".into()
+        }
+    }
+
     const NONE: Behind = Behind {
         lost: 0,
         mixed: 0,
@@ -673,7 +685,7 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
             Verdict::MixedLoss => (0, 1),
             _ => (0, 0),
         };
-        let far = c.standing.mean.unwrap_or(c.standing.factor);
+        let far = rounds_mean(c).unwrap_or(f64::INFINITY);
         let one = Behind {
             lost,
             mixed,
@@ -759,7 +771,7 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
         |p: &BTreeMap<&str, Behind>| p.values().map(|b| b.far).fold(f64::INFINITY, f64::min);
     let mut places: Vec<_> = places
         .into_iter()
-        .filter(|(_, p)| least(p).is_finite())
+        .filter(|(_, p)| p.values().any(|b| b.lost + b.mixed > 0))
         .collect();
     places.sort_by(|a, b| least(&a.1).total_cmp(&least(&b.1)));
     for (place, p) in &places {
@@ -777,10 +789,10 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
                     };
                     let _ = write!(
                         short,
-                        " {} of {}{mixed}, by {} |",
+                        " {} of {}{mixed}, {} |",
                         b.lost,
                         b.of,
-                        behind(b.far)
+                        b.words(|b| format!("by {}", behind(b.far)))
                     );
                 }
             }
@@ -803,7 +815,7 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
             b.lost,
             b.mixed,
             b.of,
-            far(b)
+            b.words(far)
         );
     }
     Ok((short, whole))
@@ -1690,11 +1702,24 @@ fn rule(cells: &[Cell]) -> String {
          ran under, so the {} cells are {} different ones. Another {} have no verdict, a round of \
          theirs being missing. Supdb wins a cell when it is more than {over}% ahead on average \
          and more than {under}% behind in no round, and a mixed win is ahead on average with a \
-         round more than {under}% behind. Losses mirror these, and the rest are level.",
+         round more than {under}% behind. {}Losses mirror these, and the rest are level.",
         count(counted(cells).count()),
         count(distinct(cells)),
-        count(unpaired)
+        count(unpaired),
+        offered(cells)
     )
+}
+
+/// What wins a cell of a rate offered, where a counted cell went by it: the
+/// other rule is of rates and times, which an arm that missed the rate has
+/// none of.
+fn offered(cells: &[Cell]) -> &'static str {
+    if counted(cells).any(|(_, c)| c.standing.by_rate) {
+        "Where updates are offered at a rate, a cell is won by the store that held the rate in \
+         every round where the other did not, whatever its reads. "
+    } else {
+        ""
+    }
 }
 
 /// What a reader of the counts is misled without, under them: what a cell
@@ -1706,7 +1731,7 @@ fn brief(rows: &[Row], cells: &[Cell]) -> Result<String, String> {
     let end = |n: Option<&usize>| n.map(usize::to_string).ok_or("no round");
     Ok(format!(
         "A cell is one measure of one workload at one size against one competitor. It is won when \
-         Supdb is more than {}% ahead on average and more than {}% behind in no round. The {} \
+         Supdb is more than {}% ahead on average and more than {}% behind in no round. {}The {} \
          cells are {} different measurements, counted again for each durability, configuration of \
          the competitor and memory limit. Each is over {} rounds, on {} of {} CPUs and {} GB of \
          memory, and rests on those rounds: the cells of one round move together. {}. A pass \
@@ -1714,6 +1739,7 @@ fn brief(rows: &[Row], cells: &[Cell]) -> Result<String, String> {
          of its own.",
         over(),
         under(),
+        offered(cells),
         count(counted(cells).count()),
         count(distinct(cells)),
         span(end(reps.first())?, end(reps.last())?),
@@ -4724,6 +4750,70 @@ mod tests {
              | In reads beside updates offered at a fixed rate, read rate | LMDB | 1 | 0 | 1 | 50x at 3M |\n\
              | In mix A, rate | LMDB | 1 | 0 | 1 | 2.0x at 10M |\n\
              | In YCSB B, rate | LMDB | 0 | 1 | 1 | 1.12x at 10M |"
+        );
+    }
+
+    /// A cell of an offered rate that one engine alone held is won and lost
+    /// by that, and both rules say so where a counted cell is one; a loss of
+    /// one is counted under a limit with no factor, the updates' ratio being
+    /// none of a read's.
+    #[test]
+    fn a_rate_offered_and_not_held_is_said_and_given_no_factor() {
+        let of = |missed: &str, reads: f64| {
+            let mut r = row(&[
+                (
+                    "supdb",
+                    Durable,
+                    "beside-100k",
+                    "updates_per_s",
+                    10_000,
+                    1e5,
+                ),
+                ("lmdb", Durable, "beside-100k", "updates_per_s", 10_000, 1e5),
+                ("supdb", Durable, "beside-100k", "reads_per_s", 10_000, 9.0),
+                ("lmdb", Durable, "beside-100k", "reads_per_s", 10_000, reads),
+                ("supdb", Durable, "beside-100k", "secs", 10_000, 1.0),
+            ]);
+            for m in &mut r.measurements {
+                if m.arm == missed && m.quantity == "updates_per_s" {
+                    m.samples[1] = 5_000.0;
+                }
+            }
+            r
+        };
+        let says = "that held the rate in every round where the other did not";
+        for (missed, said) in [("lmdb", true), ("", false)] {
+            let r = of(missed, 1.0);
+            let cells = cells_of(std::slice::from_ref(&r));
+            assert_eq!(rule(&cells).contains(says), said, "{missed}");
+            assert_eq!(brief(&[r], &cells).unwrap().contains(says), said);
+        }
+        let won = table(&cells_of(&[of("lmdb", 1.0)]));
+        assert!(won.contains("| 1 | 0 | 0 | 0 | 0 | - | - |"), "{won}");
+        let lost = |rows: Vec<Row>| {
+            let mut rows = rows;
+            for r in &mut rows {
+                r.machine.mem_limit_bytes = Some(1 << 30);
+            }
+            let held = loses(&cells_of(&rows)).unwrap();
+            let (short, whole) = limited(&rows).unwrap();
+            let last = |s: &str| s.lines().last().unwrap().to_string();
+            (last(&short), last(&whole), held)
+        };
+        let at = "In reads beside updates offered at a fixed rate";
+        let (short, whole, held) = lost(vec![of("supdb", 9.0)]);
+        assert_eq!(short, format!("| {at} | 1 of 1, rate not held |"));
+        assert_eq!(
+            whole,
+            format!("| {at}, read rate | LMDB | 1 | 0 | 1 | rate not held |")
+        );
+        assert!(!held.contains("20x"), "{held}");
+        // Beside a loss both held, that one's factor is the kind's.
+        let (short, whole, _) = lost(vec![of("supdb", 9.0), of("", 18.0)]);
+        assert_eq!(short, format!("| {at} | 2 of 2, by 2.0x |"));
+        assert_eq!(
+            whole,
+            format!("| {at}, read rate | LMDB | 2 | 0 | 2 | 2.0x at 10K |")
         );
     }
 
