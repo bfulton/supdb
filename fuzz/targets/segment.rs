@@ -80,11 +80,16 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
         let _ = b.values_at(r, |_: &[u8]| ());
     }
     let mut p: Pairs = Vec::new();
-    let mut total = 0usize;
+    // A key's bytes are stored once, whatever it has of values.
+    let (mut total, mut last) = (0usize, None);
     let mut each: Counts = Vec::new();
     let scan = b
         .scan(b"", n, |k: &[u8], v: &[u8]| {
-            total += k.len() + v.len();
+            if last.as_deref() != Some(k) {
+                total += k.len();
+                last = Some(k.to_vec());
+            }
+            total += v.len();
             let full = each.len() >= 4096;
             match each.last_mut().filter(|e| e.0 == k) {
                 Some(e) => e.1 += 1,
@@ -105,11 +110,12 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
         })
         .ok()
         .map(|_| c);
-    // What a stored byte comes to at the most, and no byte twice.
+    // The file's bytes, and what its blocks decode to, once each.
     let size = b.source().len() as usize;
+    let most = size + decoded_most(b.source());
     assert!(
-        total <= 256 * size,
-        "a scan hands out {total} bytes of {size}"
+        total <= most,
+        "a scan hands out {total} bytes of {size}, which hold {most} at the most"
     );
     // One reader's walks against each other: what one reads whole the other
     // counts, the keys of no value aside.
@@ -148,6 +154,37 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
         scan,
         scan_counts,
     }
+}
+
+/// What the blocks of a file decode to at the most, by the rows of its table
+/// (docs/layout.md, 6.12): each row's length, held to 255 times those of its
+/// stored bytes that no row before it, by place, names.
+fn decoded_most(src: &impl Bytes) -> usize {
+    let mut b = vec![0; src.len() as usize];
+    src.read_at(0, &mut b).unwrap();
+    let word = |at: usize, n: usize| {
+        let mut w = [0u8; 8];
+        w[..n].copy_from_slice(b.get(at..at.checked_add(n)?)?);
+        usize::try_from(u64::from_le_bytes(w)).ok()
+    };
+    let of = |slot: usize| {
+        let table = word(slot + 48, 8)?;
+        let mut rows = Vec::new();
+        for i in 0..word(table.checked_add(8)?, 8)?.min(b.len() / 32) {
+            let at = table.checked_add(16 + i * 32)?;
+            rows.push((word(at, 8)?, word(at + 8, 4)?, word(at + 12, 4)?));
+        }
+        rows.sort_unstable();
+        let (mut past, mut most) = (0, 0usize);
+        for (off, stored, un) in rows {
+            let end = off.saturating_add(stored);
+            let fresh = end.saturating_sub(past.max(off));
+            most = most.saturating_add(un.min(fresh.saturating_mul(255)));
+            past = past.max(end);
+        }
+        Some(most)
+    };
+    [0, 512].into_iter().filter_map(of).max().unwrap_or(0)
 }
 
 /// What docs/layout.md has a reader by ranges refuse where one that holds the

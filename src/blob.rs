@@ -1292,14 +1292,16 @@ impl Walked {
     };
 }
 
-/// How many readers a thread remembers so beside the one it read last.
-const WALKED_KEEPS: usize = 1024;
+/// The places a thread keeps for the readers it read before the last, each
+/// at its id's (`Blob::walked_before`): a merge's or a scan's segments are
+/// opened one after another, or few.
+const WALKED_KEEPS: usize = 256;
 
 thread_local! {
     /// The reader this thread read last by rank (`Blob::walked`).
     static WALKED: Cell<Walked> = const { Cell::new(Walked::NONE) };
-    /// The ones it read before that, the last of them at the end: a walk
-    /// over several segments goes from one to the next at every key.
+    /// The ones it read before that: a walk over several segments goes from
+    /// one to the next at every key.
     static WALKED_BEFORE: std::cell::RefCell<Vec<Walked>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1440,7 +1442,9 @@ macro_rules! walk_fixed {
             let klen = u16::from_le_bytes([h[0], h[1]]) as usize;
             let n = u16::from_le_bytes([h[2], h[3]]);
             let key_at = $off + 4;
-            let e_at = (key_at + klen + 3) & !3;
+            // The key's length rounded and not the place, as `parse_record`
+            // has it: a record at no multiple of four is read alike.
+            let e_at = $off + ((4 + klen + 3) & !3);
             // The compact record: a four-byte header where the full
             // record has its extent, and the run straight after it.
             let (a, elen, records) = if n == flatindex::COMPACT {
@@ -1470,7 +1474,9 @@ macro_rules! walk_fixed {
                 let word = |i: usize| u32::from_le_bytes([eb[i], eb[i + 1], eb[i + 2], eb[i + 3]]);
                 let block = word(0);
                 let count = word(16);
-                if block != Ext::INLINE || count & Ext::FIXED == 0 {
+                // Extents at no multiple of four are the general walk's to
+                // refuse (`full_exts`).
+                if block != Ext::INLINE || count & Ext::FIXED == 0 || e_at & 3 != 0 {
                     break;
                 }
                 (
@@ -1808,12 +1814,18 @@ impl<B: Bytes> Blob<B> {
     /// another in the table's order, which one pass finds; a table in no
     /// such order, a damaged one's, is asked in the order of the places, and
     /// a row over the key section, whose reads are refused for that, costs no
-    /// other row its own. A source by the piece is not asked, as it is not for
-    /// the directory: its table is its envelope's to vouch for.
+    /// other row its own. A table by the piece is walked by the piece, but for
+    /// one under a cipher, which its envelope vouches for.
     fn shared_blocks(&self) -> Vec<u64> {
-        let Ok(sec) = self.blk_sec() else {
-            return Vec::new();
-        };
+        match (self.blk_sec(), self.blk_pieces()) {
+            (Ok(sec), _) => self.shared_in(sec),
+            (_, Some(sec)) if !self.src.authenticated() => self.shared_in(sec),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `shared_blocks` over the table however this reader holds it.
+    fn shared_in<'a, S: Sect<'a>>(&self, sec: S) -> Vec<u64> {
         let rows = || (0..self.blocks.len()).filter_map(|i| Some((i, self.blocks.get(sec, i)?)));
         let end = |loc: &BlockLoc| loc.off.saturating_add(loc.stored.into());
         let mut past = 0;
@@ -1840,10 +1852,11 @@ impl<B: Bytes> Blob<B> {
         shared
     }
 
-    /// `apart` of every row of a file with no block checksums, whose blocks no
-    /// read verifies: at its open, from the table alone.
+    /// `apart` of every row where no read verifies a block, for a file with no
+    /// block checksums or a reader told to ask none: at its open, from the
+    /// table alone.
     fn blocks_apart(&self) -> Result<()> {
-        if self.block_sums {
+        if self.block_sums && self.opts.verify_checksums {
             return Ok(());
         }
         for i in 0..self.blocks.len() {
@@ -2658,26 +2671,26 @@ impl<B: Bytes> Blob<B> {
     }
 
     /// `last_walked` where the thread read another reader last, `last`,
-    /// which is kept for when it comes back to it.
+    /// which is kept for when it comes back to it. The place is the id's and
+    /// is searched for nowhere, since a thread that reads or scans at random
+    /// keys comes to another segment at almost every one. Two readers of one
+    /// place forget each other, whose walks then begin anew.
     #[cold]
     #[inline(never)]
     fn walked_before(&self, last: Walked) -> Walked {
         let id = self.id.0;
         let none = Walked { id, ..Walked::NONE };
+        let place = |id: u64| id as usize % WALKED_KEEPS;
         // A thread at its end keeps none.
         let kept = WALKED_BEFORE.try_with(|w| {
             let mut w = w.borrow_mut();
-            let at = w.iter().rposition(|w| w.id == id);
-            let was = at.map_or(none, |at| w.remove(at));
-            if last.id != Walked::NONE.id {
-                if w.len() == WALKED_KEEPS {
-                    w.remove(0);
-                }
-                w.push(last);
+            if w.is_empty() {
+                w.resize(WALKED_KEEPS, Walked::NONE);
             }
-            was
+            w[place(last.id)] = last;
+            w[place(id)]
         });
-        kept.unwrap_or(none)
+        kept.ok().filter(|was| was.id == id).unwrap_or(none)
     }
 
     /// The values of a record `exts_at_full` answered, as `values_at` hands
@@ -3124,7 +3137,10 @@ impl<B: Bytes> Blob<B> {
                     // is its row's word, and up to 255 times what is stored.
                     let n = if loc.chunked {
                         let from = a / self.chunk * self.chunk;
-                        un.min(b.max(1).next_multiple_of(self.chunk))
+                        // A block may end within a chunk of the most a
+                        // 32-bit host counts.
+                        (b.max(1).checked_next_multiple_of(self.chunk))
+                            .map_or(un, |to| to.min(un))
                             .saturating_sub(from)
                     } else {
                         un

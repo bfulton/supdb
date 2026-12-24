@@ -622,7 +622,7 @@ Gaps between regions are zero and are covered by the checksum row. The section's
 
 ### 6.6 Records
 
-A key has exactly one record. Records are 4-aligned, each a multiple of 4 bytes long, and appear in key order. The directory and the hash table give their offsets. Each record ends at or before the next one's offset. A reader that verifies a section it holds whole refuses one whose directory does not ascend, and any reader refuses a read that meets a record running over the next, or two keys naming the same bytes of a block.
+A key has exactly one record. Records are 4-aligned, each a multiple of 4 bytes long, and appear in key order. The directory and the hash table give their offsets. Each record ends at or before the next one's offset. A reader that verifies a section it holds whole refuses one whose directory does not ascend. Every walk of the records, and every read by rank, refuses a record running over the next, or two keys naming the same bytes of a block; a read by key reads its own record alone. No reader asks a record's offset to be a multiple of 4: a compact record elsewhere reads as one at a multiple would, and one of the other shape is refused.
 
 The order of the keys is the writer's word. A reader holds the section to its checksum and not to its order, so a file whose keys are out of order under checksums made to match opens; a reader that holds the section whole, the native one or the browser's, reads it without an error and finds only some of its keys, and one that reads the dictionary by range refuses a range where it meets keys out of order. No reader leaves the file for it.
 
@@ -788,7 +788,7 @@ Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of 
 
 No block takes bytes of the key section. Where a block's row names such bytes, the reads of that block fail, whatever checksums hold there. Where superblock flag bit 0 is set, no read verifies a block, and the open refuses the file.
 
-Nor do two blocks take the same bytes. The reads of a block fail where another block's row names any of its bytes, and the open refuses the file where superblock flag bit 0 is set.
+Nor do two blocks take the same bytes. The reads of a block fail where another block's row names any of its bytes, and the open refuses the file where superblock flag bit 0 is set or the reader was told to verify no block.
 
 The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. Where superblock flag bit 0 is clear, an entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
 

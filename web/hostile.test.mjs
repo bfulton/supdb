@@ -54,6 +54,7 @@ function memCache(bytes) {
 const fails = [];
 let opened = 0;
 let refused = 0;
+let read = 0;
 // The refusals' kinds, by name, and how many of each.
 const kinds = new Map();
 
@@ -110,6 +111,16 @@ for (const [file, shape, verdict, name] of cases) {
         if (rd.cache) await rd.ensure([k]);
         const got = await attempt(name, `${how} count`, () => rd.count(k));
         if (got.trap) return;
+        // A case read as well as counted: ten bytes.
+        if (name.startsWith("read whole")) {
+          const v = await attempt(name, `${how} read`, () => rd.readConcat(k));
+          if (v.trap) return;
+          if (v.error) fails.push(`REFUSED ${name} ${how}: ${v.error.message}`);
+          if (v.ok !== undefined && Buffer.from(v.ok.bytes).toString() !== "y".repeat(10)) {
+            fails.push(`MISREAD ${name} ${how}: ${v.ok.bytes.length} bytes`);
+          }
+          read++;
+        }
         if (got.ok !== undefined && Number(got.ok) !== want) {
           fails.push(
             `MISREAD ${name} ${how}: count(${Buffer.from(k).toString("hex")}) = ${got.ok}, want ${want}`,
@@ -150,6 +161,7 @@ for (const [file, , , name] of cases.filter((c) => c[3].startsWith("pristine")))
     }
   }
 }
+if (read !== 2) fails.push(`READ: ${read} of the two whole readers read the longest block`);
 if (large === 0) fails.push("LARGE: no pristine case was opened past the limit");
 
 // The host's read takes the module's u32 offset, pointer and length,

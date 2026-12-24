@@ -894,7 +894,7 @@ pub(crate) fn compact_fixed_tomb_at(buf: &[u8], off: usize) -> Option<CompactFix
     }
     let klen = u16::from_le_bytes([h[0], h[1]]) as usize;
     let key_at = off + 4;
-    let e_at = align_up(key_at + klen, REC_ALIGN);
+    let e_at = off + align_up(4 + klen, REC_ALIGN);
     let cb: &[u8; 4] = buf.get(e_at..e_at + 4)?.try_into().ok()?;
     let c = u16::from_le_bytes([cb[2], cb[3]]);
     if c & C_FIXED == 0 {
@@ -3107,6 +3107,16 @@ impl FlatIndex {
             return None;
         }
 
+        // A fence said to end past the row and in the section is refused
+        // before it is dropped for what it overlaps, as a reader by ranges
+        // refuses it, which drops none.
+        let past_row = |row: usize| {
+            let last = fence_n.checked_mul(4).filter(|&n| n > 0)?;
+            let at = fence_offs_off.checked_add(last)?;
+            let end = at.checked_add(4)?.checked_add(word(at)? as usize)?;
+            Some(end > row && end <= len)
+        };
+
         // The fence is an optimisation, so a fence that does not check out is
         // dropped rather than failing the open: the records are still the
         // authority and searching them is still correct, just slower. What is
@@ -3151,7 +3161,7 @@ impl FlatIndex {
         let (crc_off, piece_shift) = match checksum_words(sec).ok()? {
             Some((off, shift)) => {
                 // The fence's keys too are bytes the row covers.
-                if off < HEADER || off > len || fence_blob.1 > off {
+                if off < HEADER || off > len || past_row(off) == Some(true) {
                     return None;
                 }
                 (off, shift)
@@ -4342,6 +4352,28 @@ mod compact_tests {
 mod tests {
     use super::*;
     use crate::index::Extents;
+
+    /// The walk of the common record reads one at any place as `parse_record`
+    /// does, a multiple of four or not.
+    #[test]
+    fn a_compact_record_reads_alike_wherever_it_lies() {
+        // Rounded from the region's start its header would be a byte earlier
+        // or later, and says another run there.
+        let mut rec = vec![0u8; 400];
+        rec[..12].copy_from_slice(&[2, 0, 0, 0x80, b'k', b'k', 0, 1, 0, 1, 64, 0x40]);
+        for at in 0..8 {
+            let mut buf = vec![0u8; at];
+            buf.extend_from_slice(&rec);
+            let f = compact_fixed_tomb_at(&buf, at).unwrap();
+            let (key, exts, tail, len) = parse_record(&buf, at).unwrap();
+            assert_eq!((f.key, f.run, f.next), (key, &tail[..256], at + len));
+            assert_eq!(
+                (f.records as u32, 1),
+                (exts[0].records(), exts.len()),
+                "{at}"
+            );
+        }
+    }
 
     /// The encoder borrows keys out of the shard arenas rather than copying
     /// them; a test that owns its corpus lends it the same way.

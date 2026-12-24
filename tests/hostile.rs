@@ -377,6 +377,36 @@ fn reads_by_rank_hand_out_no_run_of_a_block_for_two_keys() {
     }
 }
 
+/// What a thread remembers of one reader's runs is not taken for another's:
+/// sound files read in turn, by as many readers as there are places to
+/// remember them in and more, are read.
+#[test]
+fn readers_that_share_a_place_are_told_apart() {
+    let of = |len: usize| -> Vec<u8> {
+        let m: Model = [
+            (b"a".to_vec(), vec![vec![1u8; len]]),
+            (b"b".to_vec(), vec![vec![2u8; 10]]),
+        ]
+        .into();
+        written("hostile-places", &m, 0, |_| ())
+    };
+    let (long, short) = (of(2_000), of(10));
+    let first = Blob::open(SliceBytes(&long)).unwrap();
+    let e = |b: &Blob<SliceBytes<'_>>, rank: usize| b.exts_at(rank).unwrap().1[0];
+    let others: Vec<_> = (0..2_000)
+        .map(|_| Blob::open(SliceBytes(&short)).unwrap())
+        .collect();
+    let (past, next) = (e(&first, 0), e(&others[0], 1));
+    assert!(
+        !next.is_inline() && past.block == next.block && past.len > next.off,
+        "premise: the other's run lies below the end of the first's"
+    );
+    for b in &others {
+        assert_eq!(first.values_at(0, vf(&mut |_| ())).unwrap(), 1);
+        assert_eq!(b.values_at(1, vf(&mut |_| ())).unwrap(), 1);
+    }
+}
+
 /// Two keys that name the same bytes: a walk over both is refused, whether
 /// the bytes are a block's, the record's own or its neighbour's, so that no
 /// scan hands out more than its file holds.
@@ -656,12 +686,28 @@ fn two_blocks_of_the_same_bytes_are_refused_and_the_others_read() {
                     verify_checksums,
                     ..Default::default()
                 };
-                // Unverified, a plain block is lent with nothing asked of it.
-                assert!(good.len() < 50_000, "premise: compressed blocks");
+                if !verify_checksums {
+                    let e = [
+                        Blob::open_with(SliceBytes(&b), opts).map(|_| ()),
+                        Blob::open_with(Copying(b.clone()), opts).map(|_| ()),
+                    ];
+                    for e in e.map(|e| e.expect_err(what).to_string()) {
+                        assert!(e.contains(words), "{what}: {e}");
+                    }
+                    Blob::open_with(SliceBytes(&good), opts).unwrap();
+                    continue;
+                }
                 let lent = Blob::open_with(SliceBytes(&b), opts).unwrap();
                 hold(&format!("{what}, lent"), &lent, &m, shared);
                 let copied = Blob::open_with(Copying(b.clone()), opts).unwrap();
                 hold(&format!("{what}, copied"), &copied, &m, shared);
+                let path = common::scratch_name("hostile-two-rows-lazy");
+                std::fs::write(&path, &b).unwrap();
+                let src = unsafe { MmapBytes::open(&path) }.unwrap();
+                let _ = std::fs::remove_file(&path);
+                let (lazy, checks) = Blob::open_checked_as_read(src, opts).unwrap();
+                assert!(checks.is_some(), "premise: checked as it is read");
+                hold(&format!("{what}, checked as read"), &lazy, &m, shared);
             }
             let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
             let mut plans = Vec::new();
@@ -783,6 +829,138 @@ fn a_read_of_a_long_block_asks_for_the_chunks_it_spans() {
             });
         });
     }
+}
+
+/// A record at a place that is no multiple of four, which no writer makes:
+/// a compact one is the same values to every reader, and one with its extents
+/// is refused by all.
+#[test]
+fn a_record_at_an_odd_place_is_one_thing_to_every_reader() {
+    let m: Model = [
+        (b"kk".to_vec(), vec![vec![7u8; 300]]),
+        (b"z".to_vec(), vec![vec![1u8; 8]]),
+    ]
+    .into();
+    let good = written("hostile-odd", &m, 1_000, |_| ());
+    let (ko, _) = key_section(&good);
+    let h = flatindex::Header::parse(&good[ko..]).unwrap();
+    let compact = [2u8, 0, 0, 0x80, b'k', b'k', 0, 1, 0, 1, 64, 0x40];
+    let mut full = vec![2u8, 0, 1, 0, b'k', b'k', 0, 0];
+    for w in [
+        supdb::index::Ext::INLINE,
+        0,
+        64,
+        0,
+        8 | supdb::index::Ext::FIXED,
+    ] {
+        full.extend_from_slice(&w.to_le_bytes());
+    }
+    for (rec, says) in [(&compact[..], Some(64)), (&full[..], None)] {
+        let mut b = good.clone();
+        let (at, _) = record_at(&b, 0);
+        assert_eq!(at, ko + h.recs_off, "premise: the region's first");
+        b[at..at + 300].fill(0);
+        b[at + 1..at + 1 + rec.len()].copy_from_slice(rec);
+        b[ko + h.dir_off..][..4].copy_from_slice(&1u32.to_le_bytes());
+        let slot = (0..h.hash_cap)
+            .map(|s| ko + h.hash_off + s * 8)
+            .find(|&s| b[s..s + 7] == [0; 7] && b[s + 7] != 0)
+            .unwrap();
+        b[slot] = 1;
+        forge_row(&mut b);
+        fn hold<B: Bytes>(what: &str, blob: &Blob<B>, says: Option<u64>) {
+            let mut n = 0;
+            let r = blob.scan_at(0, 1, kv(&mut |_, _| n += 1));
+            assert_eq!(r.ok().map(|_| n), says, "{what}: a scan");
+            let mut n = 0;
+            let r = blob.read_all(b"kk", vf(&mut |_| n += 1));
+            assert_eq!(r.ok().filter(|&n| n > 0), says, "{what}: a read, {n}");
+            let r = blob.values_at(0, vf(&mut |_| ()));
+            assert_eq!(r.ok(), says, "{what}: a read by rank");
+            assert_eq!(blob.count(b"kk").ok().filter(|&n| n > 0), says, "{what}");
+        }
+        hold("lent", &Blob::open(SliceBytes(&b)).unwrap(), says);
+        hold("copied", &Blob::open(Copying(b.clone())).unwrap(), says);
+    }
+}
+
+/// A fence said to end past the checksum row and inside the section, over
+/// whatever else lies there, is refused by the reader that holds the section
+/// and by the one that reads it by ranges.
+#[test]
+fn a_fence_past_the_row_is_refused_by_both_readers() {
+    let m: Model = [(b"k".to_vec(), vec![vec![1u8; 8]])].into();
+    let good = written("hostile-fence-row", &m, 64, |_| ());
+    let (ko, _) = key_section(&good);
+    let h = flatindex::Header::parse(&good[ko..]).unwrap();
+    let sec_len = u64::from_le_bytes(good[32..40].try_into().unwrap()) as usize;
+    let blob = h.fence_offs_off + (h.fence_n + 1) * 4;
+    assert!(
+        h.fence_n > 0 && h.hash_off > blob,
+        "premise: a region past it"
+    );
+    for end in h.crc_off + 1..=sec_len {
+        let mut b = good.clone();
+        b[ko + blob - 4..ko + blob].copy_from_slice(&((end - blob) as u32).to_le_bytes());
+        forge_row(&mut b);
+        assert!(Blob::open(SliceBytes(&b)).is_err(), "whole: {end}");
+        assert!(Blob::open(Copying(b.clone())).is_err(), "copied: {end}");
+        assert!(
+            SparseBlob::open(SliceBytes(&b)).is_err(),
+            "by ranges: {end}"
+        );
+    }
+}
+
+/// A run at the end of a block that says it is as long as a 32-bit word
+/// counts, which 255 times its stored bytes allow: read, by a
+/// host of 32-bit words too (`web/hostile.test.mjs`).
+#[test]
+fn a_run_at_the_end_of_the_longest_block_is_read() {
+    const UN: usize = u32::MAX as usize;
+    let m: Model = [(b"k".to_vec(), vec![vec![b'x'; 200_000]])].into();
+    let mut b = written("hostile-longest", &m, 64, |w| w.set_compress(true));
+    let (at, off) = (block_row(&b, 0), b.len().next_multiple_of(4096));
+    assert!(b[at + 24] & 2 != 0, "premise: a chunked block");
+    // Its last chunk alone holds bytes, stored as they are.
+    let (n, last) = (UN.div_ceil(4096), UN % 4096);
+    let head = 8 + 4 * (n + 1) + 4 * n;
+    let stored = UN.div_ceil(255);
+    assert!(head + last <= stored);
+    b.resize(off + stored, 0);
+    let word = |b: &mut [u8], at: usize, w: usize| {
+        b[at..at + 4].copy_from_slice(&(w as u32).to_le_bytes())
+    };
+    word(&mut b, off, 4096);
+    word(&mut b, off + 4, n);
+    word(&mut b, off + 8 + 4 * n, last);
+    b[off + head..off + head + last].fill(b'y');
+    let sum = common::crc32c_from(0, &b[off + head..off + head + last]);
+    word(&mut b, off + head - 4, sum as usize);
+    word(&mut b, at + 8, stored);
+    word(&mut b, at + 12, UN);
+    word(&mut b, at + 16, stored);
+    forge_block_at(&mut b, 0, off);
+    let end = b.len() as u64;
+    for slot in [0, 512] {
+        b[slot + 96..slot + 104].copy_from_slice(&end.to_le_bytes());
+    }
+    forge_super(&mut b);
+    let (_, e_at) = record_at(&b, 0);
+    word(&mut b, e_at + 4, UN - 10);
+    word(&mut b, e_at + 8, 10);
+    forge_row(&mut b);
+    fn read<B: Bytes>(what: &str, blob: &Blob<B>) {
+        let mut got = Vec::new();
+        blob.read_all(b"k", vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        assert_eq!(got, [[b'y'; 10]], "{what}");
+    }
+    read("lent", &Blob::open(SliceBytes(&b)).unwrap());
+    read("copied", &Blob::open(Copying(b.clone())).unwrap());
+    let m: Model = [(b"k".to_vec(), vec![vec![b'y'; 10]])].into();
+    dump_model(1_000, &m);
+    dump("read whole: the longest block", 1_000, &b, false);
 }
 
 /// A hash table whose every slot names one record of many extents, under the
