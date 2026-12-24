@@ -195,6 +195,12 @@ mod model {
                 }
             }
 
+            impl Default for $name {
+                fn default() -> $name {
+                    $name::new(0)
+                }
+            }
+
             impl std::fmt::Debug for $name {
                 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                     f.write_str(stringify!($name))
@@ -235,6 +241,12 @@ mod model {
     }
 
     pub(crate) struct AtomicPtr<T>(loom::sync::atomic::AtomicPtr<T>);
+
+    impl<T> Default for AtomicPtr<T> {
+        fn default() -> AtomicPtr<T> {
+            AtomicPtr::new(std::ptr::null_mut())
+        }
+    }
 
     #[allow(dead_code)]
     impl<T> AtomicPtr<T> {

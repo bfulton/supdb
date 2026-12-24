@@ -9874,11 +9874,6 @@ fn a_handles_grant_of_the_records_place_is_beside_the_others_forms() {
         inject.set_budget(raw + lack as u64);
         h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
         assert!(grants() > was, "handle {i} took the place");
-        eprintln!(
-            "DBG {i} {:?} own {} others {others}",
-            h.cache_place(raw),
-            h.block_cache_bytes()
-        );
         let (place, _, _, budget) = h.cache_place(raw);
         let own = h.block_cache_bytes();
         assert!(own > 256 << 10, "handle {i} built: {own}");
@@ -20913,6 +20908,9 @@ fn a_carried_order_that_names_a_dropped_key_is_not_the_seals() {
         m.append(&mut db, k, "kept");
     }
     db.commit().unwrap();
+    // The first seal's landing over: one that published inside the freeze
+    // would have it carry nothing.
+    db.settle().unwrap();
     db.append(b"a", b"dropped");
     db.rollback().unwrap();
     assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lay");

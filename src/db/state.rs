@@ -1531,8 +1531,9 @@ pub(super) struct Shared {
     /// A test's (`Db::hold_upkeep_pass`): bit 1 holds the upkeep thread
     /// before it begins a pass, bit 2 holds it inside one, pinned, and bit
     /// 4 inside a settle's apply (`Db::hold_upkeep_applying`), and bit 16
-    /// inside a settle, between the keys whose blocks it finds, until the
-    /// writer wants its upkeep; and whether it is waiting at any.
+    /// inside a settle, between the keys whose blocks it finds, and bit 32
+    /// before the fill, each until the writer wants its upkeep; and whether
+    /// it is waiting at any.
     pub(super) upkeep_hold_at: std::sync::atomic::AtomicU8,
     pub(super) upkeep_holding: std::sync::atomic::AtomicBool,
     /// A test's (`Db::hold_landing_swap`, `Db::look_after_a_landing`): bit
@@ -1973,9 +1974,9 @@ impl Trim {
     /// `look` for the trim thread, on a copy put back, so that the segment
     /// work's look, which tells the shared one what it saw (`saw`), waits
     /// for no trim; a peak it told meanwhile of what the last trim left is
-    /// kept, where this look has not judged it, and so are the floor a moved
-    /// limit set (`Db::limit_moved`) and what handles have freed, which is
-    /// the next look's.
+    /// kept, where this look has not judged it, and so are the least a moved
+    /// limit set (`Db::limit_moved`), with what it took off `rest`, and what
+    /// handles have freed, which is the next look's.
     pub(super) fn look_of(
         shared: &std::sync::Mutex<Trim>,
         stride: usize,
@@ -1990,6 +1991,9 @@ impl Trim {
         let mut now = lock();
         if let (None, Some((_, _, seen)), Some(_)) = (gave, now.gave, own.gave) {
             own.saw(seen);
+        }
+        if now.least < own.least {
+            own.rest = own.rest.min(now.rest);
         }
         (own.least, own.freed) = (now.least, now.freed);
         *now = own;

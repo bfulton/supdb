@@ -113,7 +113,7 @@ pub enum KeyCheck {
     /// store's, a key or a value that was not written, a scan that ends
     /// short of a piece's keys, or refused only where a read's bounds check
     /// meets it. The open still reads each segment's first and last key,
-    /// and refuses the store where the record of one does not parse.
+    /// and refuses the store where the last one's record does not parse.
     Never,
 }
 

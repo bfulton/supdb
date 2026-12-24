@@ -211,7 +211,8 @@ impl Db {
         // A shared table a refused block marked full is replaced too,
         // empty as the refusal left it: its writes answer the refusal for
         // as long as it stands (`SharedTable::refused`).
-        if self.mem().is_empty()
+        // Nor of one that holds nothing but dropped batches.
+        if (self.mem().is_empty() || self.mem().bare())
             && !force
             && !self.mem().closed.load(AtomicOrdering::Acquire)
             && !self.mem().full()
@@ -1417,6 +1418,7 @@ impl Db {
             && matches!(self.maint, MaintHome::Away(_))
             && self.mem_handed.is_none()
             && !self.mem().is_empty()
+            && !self.mem().bare()
         {
             self.hand_tail()?;
         }
@@ -2390,7 +2392,13 @@ impl Db {
         );
         let most = Db::trim_most_of(Some(limit));
         shared.trim_most.store(most, AtomicOrdering::Relaxed);
-        shared.trim.lock().unwrap_or_else(|e| e.into_inner()).least = most / 4;
+        {
+            // What trims let stand by now is held to the new most here, since
+            // no look is made until more than it is free (`Trim::worth`).
+            let mut trim = shared.trim.lock().unwrap_or_else(|e| e.into_inner());
+            trim.least = most / 4;
+            trim.rest = trim.rest.min(most.max(opts.forms_trim_bytes));
+        }
         for pool in [&shared.block_pool, &shared.piece_pool]
             .into_iter()
             .flatten()
