@@ -631,6 +631,9 @@ the bound, FASTER's log the whole of its own, with no read cache.
 
 **Every arm is one build** (`.cargo/config.toml`): one machine level and one
 code-generation policy for the engine's Rust and the comparators' C and C++.
+On x86-64 Linux RocksDB and FASTER are optimised across their files at the
+link, as the engine is, and LMDB is not, which is slower so
+([ARMS.md](ARMS.md#one-build)); on ARM and macOS the engine alone is.
 RocksDB is given every platform macro its own build would define. Each row
 records the flags, and a build the file did not reach refuses to run.
 

@@ -53,9 +53,11 @@ its end.
 
 Build from `bench/`. Its `.cargo/config.toml` compiles every engine, the
 Rust and the comparators' C and C++, to one machine level and one
-code-generation policy, and cargo reads that file from the directory it runs
-in; a build that did not get it refuses to finish, and `bench` refuses a host
-without the level. On x86-64 the level is x86-64-v3 with PCLMUL.
+code-generation policy, on x86-64 Linux with every engine but LMDB optimised
+across its files at the link, and cargo reads that file from the directory
+it runs in; a build that did not get it refuses to finish, and `bench`
+refuses a host without the level. On x86-64 the level is x86-64-v3 with
+PCLMUL.
 
 `sh ../scripts/deps.sh` readies a host for every arm. Two comparators need more
 than a Rust toolchain: RocksDB's build loads libclang
