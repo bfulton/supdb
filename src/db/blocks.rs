@@ -2331,15 +2331,15 @@ mod tests {
     /// read of the count a plain load, which x86-64 and aarch64 both let pass
     /// the store, so the processors show a table past its top that neither
     /// side marked full. Rounds until some show it (`litmus::missed_of`).
-    /// Under qemu-user and the cover group's instrumentation the outcome is
-    /// not asked for (`supdb_emulated`, `supdb_cover`), and the rounds still
-    /// run.
+    /// Under qemu-user and the cover and tsan groups' instrumentation the
+    /// outcome is not asked for (`supdb_emulated`, `supdb_cover`,
+    /// `supdb_tsan`), and the rounds still run.
     #[test]
     fn a_block_and_a_top_set_relaxed_can_miss_each_other() {
         let _alone = litmus::alone();
         let (ran, missed) = litmus::missed_of(20_000_000, charge_rounds::<false>);
         litmus::line(&format!("charge bare: {ran} rounds, {missed} missed"));
-        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        #[cfg(not(any(supdb_emulated, supdb_cover, supdb_tsan)))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
