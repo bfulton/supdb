@@ -837,11 +837,11 @@ pub struct Supdb {
     /// comparators in this suite once moved +20% to +43% between
     /// consecutive runs.
     advice: Option<supdb::ReadAdvice>,
-    /// The block cache's budget in bytes, 0 for the engine's default of no
-    /// bound. The default arm matches LMDB, whose cache is the page cache
-    /// with no bound but the machine's; `supdb-cache256` bounds
-    /// it at 256 MB, what a deployment with other uses for its memory would
-    /// give it, and `rocksdb-tuned-cache256` is RocksDB on the same.
+    /// The block cache's budget in bytes, 0 for the engine's own, which it
+    /// takes from the memory the process may use (`ARMS.md`, *Supdb's
+    /// durable arms*). `supdb-cache256` holds it at 256 MB, what a
+    /// deployment with other uses for its memory would give it, and
+    /// `rocksdb-tuned-cache256` is RocksDB on the same.
     budget: usize,
     /// Whether a commit reaches the device before it returns: the axis the
     /// arm's guarantee row is about, set here rather than inherited. Every
@@ -2256,6 +2256,8 @@ impl Supdb {
         )
     }
 
+    /// `supdb-ingestcipher` with ordered ingest off (`Policy::cipher_log`):
+    /// what the runs of an ordered load are priced against under a cipher.
     pub fn create_ingest_cipherlog(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -2304,6 +2306,8 @@ impl Supdb {
         )
     }
 
+    /// `supdb-ingestcipher` with the compact form's controller off
+    /// (`Policy::cipher_auto`): a store left in the raw form.
     pub fn create_ingest_ciphernoauto(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
             path,
@@ -7673,6 +7677,13 @@ enum Moved {
     /// A hash index in each data block beside its binary search ("Data
     /// Block Hash Index").
     DataHash,
+    /// What RocksDB's `OptimizeForPointLookup` sets that the tuned arm has
+    /// not: that hash index, and a Bloom filter over the memtable's whole
+    /// keys in a fiftieth of its buffer.
+    PointLookup,
+    /// Table files read through a mapping, as supdb and LMDB read theirs,
+    /// and not into the block cache (`allow_mmap_reads`).
+    MmapReads,
     /// Every log a new file, as RocksDB ships it, whose syncs then each
     /// move the file's size with the blocks.
     NoRecycleLog,
@@ -7701,7 +7712,7 @@ enum Tuned {
 /// The arms that price one setting of the tuned RocksDB: the arm, the one
 /// it differs from, and the setting it moves. The rosters hold
 /// `-smallbuffers` everywhere and `rocksdb-tuned-lz4-block4k` under a bound.
-const ROCKS_PRICED: [(&str, Tuned, Moved); 22] = [
+const ROCKS_PRICED: [(&str, Tuned, Moved); 26] = [
     (
         "rocksdb-tuned-smallbuffers",
         Tuned::Durable,
@@ -7751,6 +7762,22 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 22] = [
         "rocksdb-tuned-nosync-datahash",
         Tuned::Buffered,
         Moved::DataHash,
+    ),
+    (
+        "rocksdb-tuned-pointlookup",
+        Tuned::Durable,
+        Moved::PointLookup,
+    ),
+    (
+        "rocksdb-tuned-nosync-pointlookup",
+        Tuned::Buffered,
+        Moved::PointLookup,
+    ),
+    ("rocksdb-tuned-mmapreads", Tuned::Durable, Moved::MmapReads),
+    (
+        "rocksdb-tuned-nosync-mmapreads",
+        Tuned::Buffered,
+        Moved::MmapReads,
     ),
     ("rocksdb-tuned-nopin", Tuned::Durable, Moved::NoPin),
     ("rocksdb-tuned-nosync-nopin", Tuned::Buffered, Moved::NoPin),
@@ -7802,6 +7829,9 @@ struct RocksSettings {
     block: Option<usize>,
     bytes_per_sync: Option<u64>,
     data_hash: bool,
+    /// The share of a write buffer its filter over whole keys takes.
+    memtable_bloom: Option<f64>,
+    mmap_reads: bool,
     pin_l0: bool,
     recycle: Option<usize>,
 }
@@ -7843,7 +7873,9 @@ fn rocks_settings(s: &Sizing, sync: bool, moved: Option<Moved>) -> Res<RocksSett
         // `options.bytes_per_sync = 1048576;`.
         block: (!is(Moved::Block4k)).then_some(16 << 10),
         bytes_per_sync: (!is(Moved::NoBytesPerSync)).then_some(1 << 20),
-        data_hash: is(Moved::DataHash),
+        data_hash: is(Moved::DataHash) || is(Moved::PointLookup),
+        memtable_bloom: is(Moved::PointLookup).then_some(0.02),
+        mmap_reads: is(Moved::MmapReads),
         pin_l0: !is(Moved::NoPin),
         // Not on the page: RocksDB's own `options.h` has it "more efficient
         // because the blocks are already allocated and fdatasync does not
@@ -7922,6 +7954,13 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
     }
     if set.data_hash {
         flags.push("--use_data_block_hash_index=1".to_string());
+    }
+    if set.mmap_reads {
+        flags.push("--mmap_read=true".to_string());
+    }
+    if let Some(share) = set.memtable_bloom {
+        flags.push(format!("--memtable_bloom_size_ratio={share}"));
+        flags.push("--memtable_whole_key_filtering=true".to_string());
     }
     Ok(flags.join(" "))
 }
@@ -8200,6 +8239,11 @@ impl Rocks {
                 bbo.set_data_block_index_type(rocksdb::DataBlockIndexType::BinaryAndHash);
             }
             o.set_block_based_table_factory(&bbo);
+            o.set_allow_mmap_reads(set.mmap_reads);
+            if let Some(share) = set.memtable_bloom {
+                o.set_memtable_prefix_bloom_ratio(share);
+                o.set_memtable_whole_key_filtering(true);
+            }
             o.set_max_background_jobs(set.jobs);
             if let Some((bytes, n)) = set.buffers {
                 o.set_write_buffer_size(bytes as usize);
@@ -13683,6 +13727,13 @@ mod tests {
                 assert_eq!(flags.remove("bloom_bits"), Some("10"));
                 let hash = flags.remove("use_data_block_hash_index").is_some();
                 assert_eq!(set["data_block_index_type"].contains("AndHash"), hash);
+                // db_bench's name for it leaves out the prefix.
+                let bloom = "memtable_prefix_bloom_size_ratio";
+                let told = flags.remove("memtable_bloom_size_ratio").unwrap_or("0");
+                let share = |v: &str| v.parse::<f64>().unwrap();
+                assert_eq!(share(&set[bloom]), share(told), "{arm}");
+                let mapped = flags.remove("mmap_read").unwrap_or("false");
+                assert_eq!(set["allow_mmap_reads"], mapped, "{arm}");
                 for (name, v) in &flags {
                     let v = match *v {
                         "1" if set[*name] == "true" => "true",
@@ -13698,6 +13749,8 @@ mod tests {
                     "data_block_index_type",
                     "arena_block_size",
                     "recycle_log_file_num",
+                    "allow_mmap_reads",
+                    bloom,
                 ];
                 for (name, v) in &set {
                     if plain.get(name) != Some(v) && !said.contains(&&name[..]) {
@@ -13777,6 +13830,15 @@ mod tests {
                 Moved::DataHash,
                 &[("data_block_index_type", "kDataBlockBinaryAndHash")],
             ),
+            (
+                Moved::PointLookup,
+                &[
+                    ("data_block_index_type", "kDataBlockBinaryAndHash"),
+                    ("memtable_prefix_bloom_size_ratio", "0.020000"),
+                    ("memtable_whole_key_filtering", "true"),
+                ],
+            ),
+            (Moved::MmapReads, &[("allow_mmap_reads", "true")]),
             (Moved::NoRecycleLog, &[("recycle_log_file_num", "0")]),
             (Moved::RecycleOne, &[("recycle_log_file_num", "1")]),
             (Moved::RecycleFour, &[("recycle_log_file_num", "4")]),
