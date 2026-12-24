@@ -1443,7 +1443,11 @@ such citation to its commit.
   served faulted, the least CPU a raw read took carries it: MySup under a
   1 GiB limit read 17-19 us for a raw read that hit beside 1.9 us through
   the form (`bench/runs/m2-first` of that repository at `76d9bda`; the
-  thresholds sat at their floor either way). Done when the cost of a read
+  thresholds sat at their floor either way). The price a build and a
+  conversion weigh the stride form's room by has it added
+  (`zselect::FAULT_CPU`, 19 us), so once a store's faults are timed a
+  conversion counts each that much dearer than the selector does; no row of
+  the suite has been read for it. Done when the cost of a read
   that hit is taken from operations that took no fault, or the fault's CPU
   is priced with the fault, and a store under a limit is held to it.
 - [ ] **The stamps' readings of the faults, priced.** A stamped operation
