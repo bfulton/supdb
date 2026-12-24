@@ -427,15 +427,24 @@ fn a_record_longer_than_any_window_reads_whole_under_a_cipher() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A directory's files, each by name with its bytes.
+/// A directory's files, each by name with its bytes, as one moment had
+/// them: taken again where the names moved under the reads, as they do
+/// while a seal's thread gives an ordered index's envelope its name.
 fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    dir_names(dir)
-        .into_iter()
-        .map(|n| {
-            let bytes = std::fs::read(dir.join(&n)).unwrap();
-            (n, bytes)
-        })
-        .collect()
+    loop {
+        let names = dir_names(dir);
+        let mut files = Vec::with_capacity(names.len());
+        for n in &names {
+            match std::fs::read(dir.join(n)) {
+                Ok(bytes) => files.push((n.clone(), bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => panic!("{n}: {e}"),
+            }
+        }
+        if files.len() == names.len() && dir_names(dir) == names {
+            return files;
+        }
+    }
 }
 
 /// `snapshot` of a directory whose store goes on: its files as they stood
