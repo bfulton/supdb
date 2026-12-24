@@ -61,7 +61,7 @@ jobs:
         id: tools
         with:
           path: bench/comparators-tools
-          key: comparators-tools-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('bench/Cargo.lock', 'bench/scripts/comparators.sh') }}
+          key: comparators-tools-${{ matrix.runner }}-${{ runner.arch }}-${{ hashFiles('bench/Cargo.lock', 'bench/.cargo/config.toml', 'bench/scripts/comparators.sh') }}
       # Only where db_bench is to be built: a kept one has gflags linked
       # into it and needs neither. cmake is on the image, and is installed
       # only where it is not.

@@ -649,16 +649,17 @@ link, as the engine is, and LMDB is not, which is slower so
 RocksDB is given every platform macro its own build would define. Each row
 records the flags, and a build the file did not reach refuses to run.
 
-**The comparators' cells are held to their own tools** by a workflow run by
-hand (`comparators.yml`), where a change moves a comparator's version, its
-options or its build flags: db_bench, built from the source the suite links
-and run with the options the tuned arm's own code prints (`bench
+**LMDB's and RocksDB's cells are held to their own tools** by a workflow run
+by hand (`comparators.yml`), where a change moves a comparator's version,
+its options or its build flags: db_bench, built from the source the suite
+links and run with the options the tuned arm's own code prints (`bench
 db-bench-flags`) and told to flush after its load as the arm's `sync` does,
-and a C program against the same LMDB, over the quick
-ladder. The suite's cell must be at least 0.7 times the tool's on the load,
-the point reads and the scans at every rung, or the job fails. The two are
-run once, one after the other, so a quantity is believed under the margin
-where it is under in run after run.
+and a C program against the same LMDB, over the quick ladder. The suite's
+cell must be at least 0.7 times the tool's on the load, the point reads and
+the scans at every rung, or the job fails. The two are run once, one after
+the other, so a quantity is believed under the margin where it is under in
+run after run. The check does not pass reliably yet, and FASTER has none
+([ROADMAP.md](../ROADMAP.md#evidence)).
 
 **All arms run in one sitting, a rep at a time,** so a machine that drifts
 drifts across all of them: seven reps in one process in memory, and three under

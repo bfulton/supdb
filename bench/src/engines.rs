@@ -43,9 +43,9 @@ pub struct Features {
     /// Whether a read checks what it fetches against a checksum the engine
     /// could have been opened to leave unchecked. Matched downward, since
     /// LMDB has none, so false for every arm of the rosters.
-    /// What no setting takes back -- a log's CRC at a replay, a segment's
+    /// What is checked elsewhere -- a log's CRC at a replay, a segment's
     /// row at an open, a cipher's tag at a decryption -- is not this axis;
-    /// `bench/DESIGN.md` lists it per engine (what each engine verifies).
+    /// `bench/ARMS.md` lists it per engine (*What each engine verifies*).
     pub checksums: bool,
     pub reopen_for_write: bool,
     pub read_your_writes: bool,
@@ -7706,13 +7706,13 @@ const ROCKS_WB_COMMITS: u64 = 4;
 
 /// The buffers RocksDB is given where a buffer is small: enough that a
 /// load at the suite's rate never has a buffer to wait for while the ones
-/// before it flush (`bench/ARMS.md`, the stall count).
+/// before it flush (`bench/EVIDENCE.md`, the stall count).
 const ROCKS_BUFFERS: u64 = 32;
 
 /// The files level 0 holds before RocksDB compacts it, where its default is
 /// four, in the arm of the small write buffers: paired beside them at three
 /// million keys, both loads of both arms read faster or level at eight in
-/// two sittings (`bench/ARMS.md`).
+/// two sittings (`bench/EVIDENCE.md`).
 const ROCKS_L0_TRIGGER: i32 = 8;
 
 /// The files level 0 takes past its compaction trigger before RocksDB slows
@@ -8300,12 +8300,9 @@ impl Rocks {
     }
 
     /// The tuned configuration with commits that do not reach the device:
-    /// the buffered group's RocksDB. The buffered group ran RocksDB as it
-    /// ships (`rocksdb-nosync`: its 32 MB default block cache and no Bloom filter)
-    /// while the durable group ran it tuned, so every buffered cell
-    /// against RocksDB was read against a configuration no deployment
-    /// would choose; this is the one stated configuration in both groups,
-    /// differing from `rocksdb-tuned` in the sync alone.
+    /// the buffered group's RocksDB, in the durable group's configuration.
+    /// It differs from `rocksdb-tuned` in the sync and in what a sync
+    /// decides, the logs recycled in core.
     pub fn create_tuned_nosync(path: &Path) -> Res<Rocks> {
         Rocks::with(
             path,
@@ -8632,7 +8629,7 @@ pub fn opened_with(arms: &[String], bound: Option<u64>) -> Vec<(String, String)>
     said.extend(
         arms.iter()
             .filter(|a| a.starts_with("faster") && *a != "faster-smallpages")
-            .map(|a| (a.clone(), "pages of 2 MiB".to_string())),
+            .map(|a| (a.clone(), "asked for pages of 2 MiB".to_string())),
     );
     said
 }
@@ -8668,8 +8665,8 @@ fn rocksdb_settings(arms: &[String], bound: Option<u64>) -> Vec<(String, String)
 /// RocksDB's setting for it: a block a read fetches from a table file goes
 /// unchecked, where a block in the block cache is checked by no read and
 /// the memtable carries nothing to check. What it still checks, and what
-/// the option reaches in the suite's shape, is `bench/DESIGN.md`'s, what
-/// each engine verifies.
+/// the option reaches in the suite's shape, is in `bench/ARMS.md`, *What
+/// each engine verifies*.
 #[cfg(feature = "rocksdb")]
 fn rocks_read() -> rocksdb::ReadOptions {
     let mut read = rocksdb::ReadOptions::default();
@@ -8701,7 +8698,9 @@ fn rocks_range(db: &rocksdb::DB, from: &[u8], n: usize) -> Res<usize> {
     while it.valid() && seen < n {
         bytes += it.value().map(consume).unwrap_or(0);
         seen += 1;
-        it.next();
+        if seen < n {
+            it.next();
+        }
     }
     it.status().map_err(|e| e.to_string())?;
     Ok(bytes)
@@ -9133,15 +9132,9 @@ pub struct Lmdb {
     path: PathBuf,
     /// A read transaction held across operations, dropped when a write makes
     /// it stale.
-    ///
-    /// This adapter opened one per `get` and one per `range`. The comment
-    /// where it did called that "conservative against LMDB", which is exactly
-    /// backwards -- it is a cost LMDB pays and Supdb does not, since Supdb's
-    /// adapter caches its `Reader` across calls and rebuilds it only when
-    /// dirty. Worse, a transaction per lookup is the specific handicap the
-    /// architecture review criticised the design document's own LMDB adapter
-    /// for, and removing it there was worth 2.3x. Reproducing it here put the
-    /// same thumb on the same scale.
+    /// One for each `get` or `range` would be a cost LMDB pays and Supdb
+    /// does not, whose adapter keeps its `Reader` across calls and makes it
+    /// again only when dirty.
     txn: Option<heed::RoTxn<'static>>,
     /// MDB_NOSYNC: commit stops reaching the device.
     ///
@@ -9858,7 +9851,7 @@ mod faster_ffi {
 /// and it has no atomic batch: `write_batch` is its records upserted one
 /// by one.
 ///
-/// Sized as FASTER's own benchmark sizes it: a hash index of half the
+/// Sized with FASTER's own benchmark in view: its hash index, half the
 /// store's keys in buckets, rounded up to a power of two, and the hybrid
 /// log's memory at four times the store's records, so every rung the
 /// in-memory scales run stays in memory. A `sync` is a fold-over checkpoint,
@@ -10497,21 +10490,21 @@ macro_rules! roster {
         [
             "supdb",
             "supdb-nozpages",
-            "rocksdb-tuned-memtable",
             "supdb-settle",
             "supdb-nosnap",
             "supdb-noadvice",
             "supdb-nocache",
             "supdb-cache256",
             "lmdb",
-            "rocksdb-tuned-nosync-memtable",
             "rocksdb-tuned",
+            "rocksdb-tuned-memtable",
             "rocksdb-tuned-smallbuffers",
             "rocksdb-plain",
             "supdb-nosync",
             "supdb-ingest",
             "lmdb-nosync-writemap",
             "rocksdb-tuned-nosync",
+            "rocksdb-tuned-nosync-memtable",
             "rocksdb-tuned-nosync-smallbuffers",
             $($also),*
         ]
@@ -14068,6 +14061,9 @@ mod tests {
         assert_eq!(owed(&e), 0);
         assert_eq!(e.memtable_entries(), Some(1), "and nothing is flushed");
         drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// What a store's files are said to hold while it is open is what they
     /// hold once it is closed, but for a tenth: what it allocates ahead of its
     /// writes, or maps and has not filled, is no part of either.
@@ -14118,9 +14114,6 @@ mod tests {
                 "{arm}: {open}, {closed}"
             );
         }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -14186,8 +14179,11 @@ mod tests {
         assert_eq!(of("rocksdb-nosync", None), "block cache 33554432");
         assert!(of("rocksdb-none", None).starts_with("not read: "));
         // And FASTER's arms their pages, but the one on FASTER's own.
-        assert_eq!(of("faster", None), "pages of 2 MiB");
-        assert_eq!(of("faster-readcache", Some(1 << 30)), "pages of 2 MiB");
+        assert_eq!(of("faster", None), "asked for pages of 2 MiB");
+        assert_eq!(
+            of("faster-readcache", Some(1 << 30)),
+            "asked for pages of 2 MiB"
+        );
         assert_eq!(opened_with(&["faster-smallpages".to_string()], None), []);
     }
 
@@ -14453,13 +14449,11 @@ mod tests {
     }
 
     /// The buffered comparators are the durable ones with commits that do
-    /// not reach the device, and nothing else: `rocksdb-tuned-nosync` is
-    /// `rocksdb-tuned` in every option but the sync, and `lmdb-nosync` is
-    /// `lmdb` with `NO_SYNC` over its flags. The roster's LMDB writes through
-    /// its map as well, which only a commit with no sync gains by. The buffered RocksDB the
-    /// roster ran before was RocksDB as it ships beside a tuned durable
-    /// one: a difference that was not the one the group is for, and the
-    /// roster holds the tuned one now.
+    /// not reach the device, and what a sync decides: `rocksdb-tuned-nosync`
+    /// is `rocksdb-tuned` in every option but the sync and the logs recycled,
+    /// and `lmdb-nosync` is `lmdb` with `NO_SYNC` over its flags. The
+    /// roster's LMDB writes through its map as well, which only a commit with
+    /// no sync gains by.
     #[cfg(all(feature = "lmdb", feature = "rocksdb"))]
     #[test]
     fn the_buffered_comparators_differ_from_the_durable_ones_in_the_sync() {
