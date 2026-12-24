@@ -514,7 +514,7 @@ pub struct PagerCounts {
     /// `breaths`, begun while a commit waited for the store's pieces.
     pub behind: u64,
     /// Asks of several chunks, two or more of them not here, whose
-    /// ciphertext was asked of the kernel in one piece before the first
+    /// ciphertext was asked of the kernel as one span before the first
     /// was decrypted.
     pub together: u64,
     /// Readings of the room by a cache whose budget follows it, and the
@@ -2333,14 +2333,15 @@ impl Paged {
         back.open_chunk(c, stored, dst, &self.label)
     }
 
-    /// The ciphertext of chunks `c..=b` asked of the kernel in one piece,
+    /// The ciphertext of chunks `c..=b` asked of the kernel as one span,
     /// where two or more of them are not here: `c` is the first chunk of
     /// an ask of several that is not lent as it stands. The envelope is
     /// mapped for reads far apart, so each chunk's fill faults its own
     /// page of ciphertext and waits for the device by itself, and an ask
     /// that lies across two chunks, which is every page of a form file
     /// and one record in thirty, waited twice for two pages that lie side
-    /// by side on the device. Asked for first, they come in one read.
+    /// by side on the device. Asked for first, they come in one read, and a
+    /// longer span in as many as the kernel reads whole (`will_need`).
     /// Nothing for an ask with one chunk gone, whose fault is the whole of
     /// its read, and nothing where a test keeps the chunks apart
     /// (`Pager::keep_apart`). A hint, read with no claim on the
@@ -2359,10 +2360,8 @@ impl Paged {
             return;
         };
         let at = pages_of(back.stored_at(first, last, self.chunk_len(last)));
-        // SAFETY: an advice over pages of the envelope's mapping.
-        let rc =
-            unsafe { libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_WILLNEED) };
-        if rc == 0 {
+        // SAFETY: pages of the envelope's mapping.
+        if unsafe { will_need(at) } {
             self.pager.counts.together.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2936,16 +2935,10 @@ impl Paging for Paged {
         if (a..=b).all(|c| matches!(self.state[c].load(Ordering::Relaxed), HOT | COLD)) {
             return 0;
         }
-        let mut at = pages.start;
-        while at < pages.end {
-            let n = (pages.end - at).min(crate::bytes::WILLNEED_PIECE);
-            // SAFETY: an advice over pages of the envelope's mapping.
-            unsafe {
-                libc::madvise(at as *mut libc::c_void, n, libc::MADV_WILLNEED);
-            }
-            at += n;
-        }
-        pages.len()
+        let n = pages.len();
+        // SAFETY: pages of the envelope's mapping.
+        let _ = unsafe { will_need(pages) };
+        n
     }
 
     /// The envelope's pages for the chunks of the range that are not
@@ -3497,16 +3490,10 @@ impl Paging for Stream {
         let Some(pages) = self.stored_span(off, len) else {
             return 0;
         };
-        let mut at = pages.start;
-        while at < pages.end {
-            let n = (pages.end - at).min(crate::bytes::WILLNEED_PIECE);
-            // SAFETY: an advice over pages of the envelope's mapping.
-            unsafe {
-                libc::madvise(at as *mut libc::c_void, n, libc::MADV_WILLNEED);
-            }
-            at += n;
-        }
-        pages.len()
+        let n = pages.len();
+        // SAFETY: pages of the envelope's mapping.
+        let _ = unsafe { will_need(pages) };
+        n
     }
 
     fn populate(&self, _: u64, _: usize) -> bool {
@@ -3677,6 +3664,29 @@ unsafe fn give_back(at: *mut u8, len: usize) -> Result<()> {
         let _ = (at, len);
         Ok(())
     }
+}
+
+/// The pages at `at` asked of the kernel ahead of their reads, in the
+/// pieces it reads whole (`bytes::WILLNEED_PIECE`): of a longer ask it
+/// reads the start and answers as if it had taken the rest. True where it
+/// took every piece. Its count of the pages says nothing of the ask yet
+/// (`mincore`): a page being read counts as absent until it is there, so
+/// what a look at once would ask for again is the whole of the ask.
+///
+/// # Safety
+/// `at` is whole pages of a mapping of a file.
+#[cfg(feature = "cipher")]
+unsafe fn will_need(at: std::ops::Range<usize>) -> bool {
+    let mut took = true;
+    for from in at.clone().step_by(crate::bytes::WILLNEED_PIECE) {
+        let n = (at.end - from).min(crate::bytes::WILLNEED_PIECE);
+        // What a device of smaller requests reads of the ask.
+        #[cfg(test)]
+        let n = n.min(TAKES.get());
+        // SAFETY: the caller's.
+        took &= unsafe { libc::madvise(from as *mut libc::c_void, n, libc::MADV_WILLNEED) } == 0;
+    }
+    took
 }
 
 /// Whether the kernel takes back the memory of a memory file, asked of a
@@ -4437,6 +4447,9 @@ thread_local! {
     /// A test's: the kernel keeps the pages this thread gives back, with
     /// this answer (`give_back`).
     static KEPT: Cell<Option<i32>> = const { Cell::new(None) };
+    /// A test's: the most of one ask ahead the kernel reads, as a device of
+    /// small requests has it (`will_need`).
+    static TAKES: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 /// A test's: the thread that comes here while `seam` is asked for (1)
@@ -5234,14 +5247,17 @@ mod tests {
         crate::bytes::wait_for("the range back in the kernel's cache", || {
             p.resident(1_000_000, 1_000_000) == 1.0
         });
-        // A read of several chunks asks for them in one piece.
+        // A read of several chunks asks for them all, on a device that
+        // reads 256 KiB of an ask as on any.
         p.forget(1_000_000, 1_000_000);
         assert!(p.resident(1_100_000, 800_000) < 0.05, "the premise");
+        TAKES.set(256 << 10);
         p.ask_together(1_000_000 / CHUNK, 1_999_999 / CHUNK);
         assert_eq!(pager.counts().together, 1, "the kernel took the ask");
         crate::bytes::wait_for("what the read asked for", || {
             p.resident(1_000_000, 1_000_000) == 1.0
         });
+        TAKES.set(usize::MAX);
         // And as a merge reads it: what a stream maps and asks for.
         assert!(p.populate(1_000_000, 1_000_000));
         let hold = pager.hold();
