@@ -1600,10 +1600,17 @@ impl Maint {
     /// have not run: the thread joined, its segments published for readers
     /// if the poll has not done that (`land_readable`), then the durable
     /// landing (`land_durable`). `draining` books the waits as a flush's.
+    ///
+    /// A failure of a seal's own stops the queue and ends this. What a
+    /// landing decides, a merge or a promotion that failed, stops nothing:
+    /// the seals behind are landed all the same, and the first such failure
+    /// is the answer. A seal that lands at the writer's word alone
+    /// (`SealJob::awaits_writer`) may be among them, and this is the word.
     pub(super) fn join_seal(&mut self, draining: bool) -> Result<()> {
         if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
             return Err(self.shared.kept_err());
         }
+        let mut decided = None;
         while let Some(front) = self.sealing.front() {
             let draining = draining || front.draining;
             // Readable first, where the seal has not landed so yet: its
@@ -1631,9 +1638,16 @@ impl Maint {
                 }
                 self.step_front()?;
             }
-            self.land_front(draining)?;
+            self.land_front_whole(draining)?;
+            if let Err(e) = self.landed_decisions() {
+                // A failed sync is kept before anything more is written.
+                if self.keep_sync_failure(&e) {
+                    return Err(e);
+                }
+                decided.get_or_insert(e);
+            }
         }
-        Ok(())
+        decided.map_or(Ok(()), Err)
     }
 
     /// A drain answered once its seal's segments are in place
@@ -1694,15 +1708,15 @@ impl Maint {
     /// The oldest seal in flight landed whole: its thread joined first if
     /// it is still writing, its segments published for readers if the
     /// poll has not done that (`land_readable`), then the durable landing
-    /// (`land_durable`) and the decisions a landing makes. The seal is
-    /// counted out whether the landing succeeds or not, and a failure
+    /// (`land_durable`). The seal is counted out whether the landing
+    /// succeeds or not, and a failure
     /// stops the queue before it is: the writer waits for room in the
     /// frozen list or for the stop, and a count left up for a seal that
     /// will never land would read as a seal in flight to every decision
     /// made against the seals to come (`seals_first_partition`,
     /// `Db::in_flight`).
     /// `draining` books the wait as a flush's.
-    pub(super) fn land_front(&mut self, draining: bool) -> Result<()> {
+    fn land_front_whole(&mut self, draining: bool) -> Result<()> {
         let Some(job) = self.sealing.pop_front() else {
             return Ok(());
         };
@@ -1794,6 +1808,13 @@ impl Maint {
             room.plan_owed.store(true, AtomicOrdering::Release);
         }
         self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
+        Ok(())
+    }
+
+    /// The oldest seal in flight landed whole (`land_front_whole`), and the
+    /// decisions a landing makes.
+    pub(super) fn land_front(&mut self, draining: bool) -> Result<()> {
+        self.land_front_whole(draining)?;
         self.landed_decisions()
     }
 
