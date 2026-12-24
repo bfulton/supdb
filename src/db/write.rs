@@ -109,14 +109,20 @@ impl Db {
         self.append_pinned(key, value)
     }
 
-    /// The empty live table replaced by an ordered one at a direct run's
-    /// first key (`append_pinned`). Out of line and cold: the append runs
+    /// The live table that holds nothing replaced by an ordered one at a
+    /// direct run's first key (`append_pinned`): an empty one with its
+    /// forms carried here. Out of line and cold: the append runs
     /// for every key, and this once a run.
     #[cold]
     #[inline(never)]
     pub(super) fn open_direct_table(&mut self) {
         self.max_key_below.clone_from(&self.max_key);
         let old = self.mem().clone();
+        // One dropped batches left entries in is a table that was replaced
+        // and has landed, as nothing: the look at the log reads the rest of
+        // it from `State::replaced` and carries the tables across
+        // (`Reader::rebase_tables`).
+        let bare = old.bare();
         let mut table = MemTable::new_ordered(
             self.opts.block_shape(&self.shared.table_pool),
             self.opts.segment.compact_records,
@@ -132,8 +138,10 @@ impl Db {
         } else {
             table
         };
-        self.set_mem_with(std::sync::Arc::new(table), true);
-        self.carry_switch(&old);
+        self.set_mem_with(std::sync::Arc::new(table), !bare);
+        if !bare {
+            self.carry_switch(&old);
+        }
     }
 
     pub(super) fn append_pinned(&mut self, key: &[u8], value: &[u8]) {
@@ -205,10 +213,6 @@ impl Db {
         self.mem_bytes += key.len() + value.len();
     }
 
-    /// Whether the next key could start a direct run: ordered ingest on,
-    /// the memtable empty, nothing of this batch staged before it. A seal
-    /// in flight is no bar -- the run's keys lie above the frozen table's,
-    /// and the run's own close joins the seal first.
     /// The empty live table replaced by an ordered one at a direct run's
     /// start: the writer's own act, carried at once as a freeze is -- the
     /// published forms by the publish (`set_mem_with`), the writer's own
@@ -1411,9 +1415,10 @@ impl Db {
     /// from them did not tile, and a merge refused its own key.
     ///
     /// One a dropped batch raised (`max_key_high`) is counted again whole,
-    /// and only over an empty live table, where a run could open.
+    /// and only over a live table that holds nothing, where a run could
+    /// open.
     pub(super) fn refresh_max_key(&mut self) {
-        if self.max_key_high && self.mem().is_empty() {
+        if self.max_key_high && self.mem().shared.is_none() && self.mem().holds_nothing() {
             return self.recount_max_key();
         }
         self.max_key_stale = self.max_key_high;
@@ -1458,11 +1463,17 @@ impl Db {
         np == 0 || key >= segs[np - 1].lo.as_slice() || self.opts.run_opens_below_fence()
     }
 
+    /// Whether the next key could start a direct run: ordered ingest on,
+    /// the memtable empty or left with nothing but dropped batches
+    /// (`MemTable::holds_nothing`), nothing of this batch staged before it.
+    /// A seal in flight is no bar -- the run's keys lie above the frozen
+    /// table's, and the run's own close joins the seal first.
+    ///
     /// Never asked over a shared live table, whose writes go to it before
     /// this is reached (`append_pinned`): a run's ordered table takes the
     /// live one's place, and a handle may be writing the shared one.
     pub(super) fn direct_can_open(&self) -> bool {
-        self.opts.direct_ingest && self.mem().is_empty() && !self.wal.staged()
+        self.opts.direct_ingest && self.mem().holds_nothing() && !self.wal.staged()
     }
 
     /// `direct_inline` under `opts`.
