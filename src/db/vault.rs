@@ -4334,6 +4334,16 @@ impl Vault {
             })
     }
 
+    /// `place_reads_whole` of `name`'s envelope.
+    fn place_reads_whole(&self, name: &str) -> Result<()> {
+        if self.one().is_none() {
+            return Ok(());
+        }
+        let disk = self.files().get(name).and_then(|e| e.disk.clone());
+        let disk = disk.ok_or_else(|| Error::from(ErrorKind::NotFound))?;
+        self.back_of(&disk)?.whole()
+    }
+
     /// What the manifest of sequence `seq` that names `files` carries
     /// behind its own bytes where the store is kept in one file: the
     /// table's section, the place of each segment's envelope under the
@@ -7981,6 +7991,19 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
         Behind::One(o, name) => o
             .on_device(&name)
             .map_or_else(|| path.exists(), |r| r.unwrap_or(false)),
+    }
+}
+
+/// The envelope a slot read named for `path`, where it is a place in the
+/// data file, read through the tag of every chunk, beside the cache: the
+/// error of the first that fails. Nothing is asked of an envelope that is a
+/// file of the directory, whose name nothing else is written under, nor of a
+/// file in the clear, which its own checksums answer for.
+pub(crate) fn place_reads_whole(path: impl AsRef<Path>) -> Result<()> {
+    match behind(path.as_ref()) {
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) => v.place_reads_whole(&name),
+        _ => Ok(()),
     }
 }
 

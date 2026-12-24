@@ -467,7 +467,9 @@ impl Db {
         // and two files of one job, which may have one first page, by their
         // fences, so there the keys are asked too; and since a file written
         // there since may have taken a part of the place alone, behind the
-        // first page, the whole of it is read.
+        // first page, the whole of it is read: under a cipher through the
+        // tag of every chunk, which no other file's bytes have, and beside
+        // the cache, since this open's hold on it rests nowhere.
         for n in live {
             let shown = vault::shown(dir, n);
             let refused = |why: &str| {
@@ -475,10 +477,21 @@ impl Db {
                     "refused: the manifest slot {slot} names {shown}, {why}; nothing was removed"
                 )))
             };
+            let part_gone = |e: std::io::Error| {
+                refused(&format!(
+                    "past a damaged slot, and {} does not hold it whole ({e})",
+                    onefile::NAME
+                ))
+            };
             let here = one.and_then(|o| o.on_device(n));
             if cipher {
                 if !vault::on_device(dir.join(n)) {
                     return refused("which is missing from the directory");
+                }
+                if fell_back {
+                    if let Err(e) = vault::place_reads_whole(dir.join(n)) {
+                        return part_gone(e);
+                    }
                 }
             } else if let Some(there) = here {
                 let there = there.map_err(|e| {
@@ -493,10 +506,7 @@ impl Db {
                 }
                 if fell_back {
                     if let Some(Err(e)) = Db::reads_whole(dir, n)? {
-                        return refused(&format!(
-                            "past a damaged slot, and {} does not hold it whole ({e})",
-                            onefile::NAME
-                        ));
+                        return part_gone(e);
                     }
                 }
             } else if listed.binary_search(n).is_err() {

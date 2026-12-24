@@ -2005,6 +2005,22 @@ impl Back {
         self.hdr.plain_len()
     }
 
+    /// Every chunk held to its tag, beside the cache: decrypted one after
+    /// another into one buffer, which nobody reads.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn whole(&self) -> Result<()> {
+        let _ = self.map.advise(memmap2::Advice::Sequential);
+        let mut buf = crypt::Wiped(vec![0u8; self.hdr.chunk_len()]);
+        let mut left = self.hdr.plain_len();
+        let mut c = 0;
+        while left > 0 {
+            let n = left.min(buf.0.len() as u64) as usize;
+            self.open_chunk(c, self.stored(c, n, "")?, &mut buf.0[..n], "")?;
+            (c, left) = (c + 1, left - n as u64);
+        }
+        Ok(())
+    }
+
     /// The envelope named in what its failures say, in place of the label
     /// of the view it backs: a view made before its file had an envelope
     /// has a label that names none.
