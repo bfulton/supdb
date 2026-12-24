@@ -537,32 +537,39 @@ impl AlignedWriter {
     }
 
     /// The device started on `len` bytes just written at `at`, for the sync
-    /// that follows to be shorter. Not by the writer of a run whose commits
-    /// wait for no sync: a commit would wait there wherever the device has
+    /// that follows to be shorter. By the writer of a run whose commits wait
+    /// for no sync only ahead of its helper's start (`landed`), which starts
+    /// what it waits for: a commit would wait here wherever the device has
     /// much to write already, since the kernel holds up who asks for more
     /// (its queue's `wbt_lat_usec`), and on one of Intel's processors that
     /// was the longest commit of half the loads (`PERF_BASE=eee5b8bca sh
-    /// bench/scripts/duet.sh all supdb-ingest:load:60000` at d52071356). The
-    /// run's helper starts what it waits for, and a sync the rest.
+    /// bench/scripts/duet.sh all supdb-ingest:load:60000` at d52071356). A
+    /// run that ends before then leaves its closing sync all it did not
+    /// start: loads of thirty thousand keys were 3 to 9% slower for it on
+    /// two processors (`supdb-ingest:load:30000` at f73c2a215).
     fn begin_writeback(&self, at: u64, len: u64) {
-        if self.writeback && self.back == 0 {
+        if self.writeback && (self.back == 0 || at + len < self.helped_from()) {
             #[cfg(test)]
             self.begun.set(self.begun.get() + len);
             self.file.plain().start_writeback(at, len);
         }
     }
 
+    /// Where the helper starts: at an `ahead` of the file, its first sync, or
+    /// for a run that gives its blocks up (`set_gives_up`) at two `back`, its
+    /// first wait.
+    fn helped_from(&self) -> u64 {
+        match self.back {
+            0 => self.ahead,
+            back => (2 * back).min(self.ahead),
+        }
+    }
+
     /// A piece landed on the file: the helper, started where the first of
-    /// its work falls due, is told how far the file goes. That is a sync at
-    /// an `ahead` of the file, or for a run that gives its blocks up
-    /// (`set_gives_up`) a wait at two `back`.
+    /// its work falls due (`helped_from`), is told how far the file goes.
     pub(super) fn landed(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
-            let from = match self.back {
-                0 => self.ahead,
-                back => (2 * back).min(self.ahead),
-            };
-            if self.helper_done || self.written < from {
+            if self.helper_done || self.written < self.helped_from() {
                 return Ok(());
             }
             // The helper's own open file description of the file, so that a
