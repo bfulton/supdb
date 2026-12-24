@@ -27300,3 +27300,62 @@ fn a_write_beside_a_lost_record_is_in_the_block_that_holds_its_key() {
     }
     assert!(answered > 100, "premise: {answered} scans answered");
 }
+
+/// A scan begins at the key it is asked for though the search for it meets
+/// records that do not read, among keys no head tells apart: over copies made
+/// before the loss, one that begins at a lost key too, and a walk by pages
+/// comes to every key once and to its end; where a block has no copy it is the
+/// damage.
+#[test]
+fn a_scan_that_starts_past_a_lost_record_begins_at_its_key() {
+    for (lost, copies) in [(2500..2501, true), (2490..2600, true), (2490..2600, false)] {
+        let mut keys = keys_round("a/", 4000, 10);
+        keys.push(b"b".to_vec());
+        let (dir, mut db) = cached_store("lost-start", &keys, ZPages::Off, false);
+        if copies {
+            for k in &keys {
+                db.put(k, b"new");
+            }
+            db.commit().unwrap();
+        }
+        let r = db.reader().unwrap();
+        for _ in 0..3 {
+            assert_eq!(scan_or_damage(&r, b"", 5000).unwrap().len(), keys.len());
+        }
+        lose_records(&segment_with(&dir, true, &keys[2500]), &keys, lost.clone());
+        let v: &[u8] = if copies { b"new" } else { b"old" };
+        let starts = [2400, 2489, 2495, 2496, 2501, 2510, 2599, 2600, 2700, 3000];
+        for from in starts.into_iter().chain(lost.clone().step_by(7)) {
+            // Its key, and one that stands between it and the next.
+            for (start, at) in [
+                (keys[from].clone(), from),
+                ([keys[from].as_slice(), b"~"].concat(), from + 1),
+            ] {
+                let what = format!("{lost:?} copies {copies}, from {from} at {at}");
+                let got = scan_or_damage(&r, &start, 10);
+                // Past the lost ones by a key that reads, or short of them.
+                let past = start >= keys[lost.end];
+                let whole = past || at + 10 <= lost.start;
+                assert_eq!(got.is_some(), copies || whole, "{what}");
+                for (i, (k, val)) in got.into_iter().flatten().enumerate() {
+                    assert!(k == keys[at + i] && val == v, "{what}: pair {i}");
+                }
+            }
+        }
+        if copies {
+            let (mut start, mut at) = (keys[2470].clone(), 2470);
+            while at < keys.len() {
+                let mut got = Vec::new();
+                let page = r.scan_page(&start, 10, kv(&mut |k, _| got.push(k.to_vec())));
+                let next = page.unwrap().next;
+                assert!(!got.is_empty(), "{lost:?}: a page of none at {at}");
+                assert!(keys[at..].starts_with(&got), "{lost:?}: page at {at}");
+                at += got.len();
+                start = next.unwrap_or_default();
+            }
+        }
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

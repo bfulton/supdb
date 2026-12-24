@@ -1771,6 +1771,18 @@ impl Reader {
         self.fs().tables_complete.set(false);
     }
 
+    /// `scan_seek`'s answer for a cursor it stopped short of at a record that
+    /// does not read: the cursor's rank by the records that do, and `None`
+    /// beside the first of those it may be where they do not say.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn start_past_lost(&self, seg: &Seg, cursor: &[u8]) -> (usize, Option<bool>) {
+        match place_past_lost(seg, cursor) {
+            Stands::At(rank, same) => (rank, Some(same)),
+            Stands::Among(lost) => (lost.start, None),
+        }
+    }
+
     pub(super) fn cache_owner_of(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, u32) {
         let (rank, same) = self.cache_seek_exact(seg, key, floor);
         owner_at(seg, key, rank, same)
