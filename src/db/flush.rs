@@ -211,12 +211,20 @@ impl Db {
         // A shared table a refused block marked full is replaced too,
         // empty as the refusal left it: its writes answer the refusal for
         // as long as it stands (`SharedTable::refused`).
-        // Nor of one that holds nothing but dropped batches.
-        if (self.mem().is_empty() || self.mem().bare())
+        if self.mem().is_empty()
             && !force
             && !self.mem().closed.load(AtomicOrdering::Acquire)
             && !self.mem().full()
         {
+            return Ok(());
+        }
+        // One that holds nothing but dropped batches has nothing to seal,
+        // and is replaced all the same: what a drain leaves live is empty,
+        // as a checkpoint asks (`Db::checkpoint`), and a read passes it by.
+        if self.mem().bare() {
+            let fresh = std::sync::Arc::new(self.fresh_table()?);
+            self.set_mem(fresh);
+            self.mem_bytes = 0;
             return Ok(());
         }
         self.land_seal()?;

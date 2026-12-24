@@ -4183,6 +4183,9 @@ struct Stats {
     /// frames, from which the table is made again, and where it builds none,
     /// and the bytes kept of each value are put back.
     placed_drops: [u64; 2],
+    /// Under `ZFUZZ_ROLLBACK`: the checkpoints made of a store whose live
+    /// table held nothing but a batch dropped where it lay.
+    drops_copied: u64,
     /// Whether it came to the reopen that is a drop over commits held, in a
     /// seed that owes one (`Power::owes_drop`).
     held_due: u64,
@@ -4614,6 +4617,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_slots_back: [0; 3],
         aside: [0; 5],
         placed_drops: [0; 2],
+        drops_copied: 0,
         held_due: 0,
         power: [0; 5],
     };
@@ -4853,6 +4857,39 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         &mut fails,
                     );
                 }
+            }
+            // A checkpoint right after a drop, the last thing the live table
+            // took since its drain: what the drop left there is no key of the
+            // store's.
+            if !under_cipher() && roll_rng.chance(40) {
+                commit_both(&mut z, &mut r, &mut model, &mut staged)?;
+                z.flush()
+                    .map_err(|e| format!("flush z before a drop: {e}"))?;
+                let was = z.seal_waits();
+                z.append(&pool[roll_rng.below(pool.len())], b"dropped");
+                z.rollback().map_err(|e| format!("rollback z: {e}"))?;
+                let now = z.seal_waits();
+                if now.batches_dropped > was.batches_dropped
+                    && now.tables_remade == was.tables_remade
+                {
+                    st.drops_copied += 1;
+                }
+                let root = common::scratch(&format!("{tag}-dck"));
+                let ck = root.join("ck");
+                z.checkpoint(&ck)
+                    .map_err(|e| format!("a checkpoint of z after a drop: {e}"))?;
+                note_event("checkpoint z after a drop", &z, &r);
+                let c = Db::open(&ck, opts_z(&cfg))
+                    .map_err(|e| format!("open a checkpoint of z after a drop: {e}"))?;
+                check_keys(
+                    "z's checkpoint after a drop",
+                    &c,
+                    &model,
+                    &sample,
+                    &mut fails,
+                );
+                drop(c);
+                let _ = std::fs::remove_dir_all(&root);
             }
         }
         // A step of the segment work failed on both stores, answered as
@@ -5672,6 +5709,7 @@ fn run_range() {
     let mut power = [0u64; 5];
     let mut aside = [0u64; 5];
     let mut placed_drops = [0u64; 2];
+    let mut drops_copied = 0u64;
     let mut placed_due = [0u64; 2];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
@@ -5756,6 +5794,7 @@ fn run_range() {
                 for (a, b) in placed_drops.iter_mut().zip(s.placed_drops) {
                     *a += b;
                 }
+                drops_copied += s.drops_copied;
                 held_due += s.held_due;
                 for (a, b) in aside.iter_mut().zip(s.aside) {
                     *a += b;
@@ -5892,7 +5931,7 @@ fn run_range() {
     }
     if env_flag("ZFUZZ_ROLLBACK") {
         eprintln!(
-            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so",
+            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so; {drops_copied} checkpoints with nothing in the live table but such a batch",
             rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
         );
         // Asked to drop batches, a range that never dropped one out of a
@@ -5905,6 +5944,12 @@ fn run_range() {
         if bad.is_empty() && ran >= GATE_SEEDS && !(placed && !rolled.contains(&0)) {
             bad.push(format!(
                 "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops:?} of {placed_due:?}"
+            ));
+        }
+        // A cipher's store makes no checkpoint.
+        if bad.is_empty() && ran >= GATE_SEEDS && drops_copied == 0 && !under_cipher() {
+            bad.push(format!(
+                "no checkpoint was made over a batch dropped where it lay, in {ran} seeds"
             ));
         }
         let steps: Vec<String> = SEAL_STEPS
