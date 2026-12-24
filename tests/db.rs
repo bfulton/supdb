@@ -9685,7 +9685,7 @@ fn a_cache_bound_after_its_tables_were_complete_reads_no_shed_block_as_clean() {
 #[test]
 fn the_block_cache_is_budgeted_from_the_machines_memory() {
     let dir = scratch("machine-cache");
-    let db = Db::create(&dir, common::options()).unwrap();
+    let db = Db::create(&dir, common::machine_options()).unwrap();
     let budget = db.auto_cache_bytes() as u64;
     assert!(budget >= 1 << 20, "{budget}");
     db.close().unwrap();

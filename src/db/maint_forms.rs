@@ -2492,9 +2492,10 @@ impl Maint {
     /// looks with no page more after the last of them -- a device that has
     /// stopped, or a page cache giving the pages up as fast as they come
     /// -- or at `ASK_JOIN_CAP`. Files the page cache cannot hold together
-    /// are not asked for again (`z_cache_holds`), since what the kernel
-    /// left short it had no page for. Once an ask: a settle after it finds
-    /// nothing pending.
+    /// beside what else of the store stands in it are not asked for again
+    /// (`z_cache_holds`), since what the kernel left short it had no page
+    /// for: the ordered indexes, and the raw records no ask drops. Once an
+    /// ask: a settle after it finds nothing pending.
     pub(super) fn z_join_asks(&mut self) {
         if !std::mem::take(&mut self.z_ask_pending) {
             return;
@@ -2511,8 +2512,15 @@ impl Maint {
         // only a partition its form serves: one served raw on purpose
         // (`Options::zpages_hot_raw`) keeps its records.
         let installed = self.zsel.counts().installs > 0;
+        let mut beside = 0.0f64;
         let asked: Vec<Asked> = {
             let _op = self.op();
+            for s in self.segs().iter() {
+                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
+                if s.level == 0 || (installed && s.z.get().is_none()) {
+                    beside += s.records_resident() * s.foot().1 as f64;
+                }
+            }
             self.segs()
                 .iter()
                 .filter(|s| {
@@ -2562,7 +2570,7 @@ impl Maint {
                 }
             }
         };
-        let reask_most = if self.z_cache_holds(size) {
+        let reask_most = if self.z_cache_holds(size.saturating_add(beside as u64)) {
             ASK_JOIN_REASKS
         } else {
             0
@@ -4124,7 +4132,7 @@ impl Maint {
             self.segs()
                 .iter()
                 .filter(|s| s.level > 0)
-                .filter_map(|s| s.blob.for_zfile().z_records_len())
+                .map(|s| s.foot().1)
                 .sum()
         };
         if at_recs == 0 || recs <= at_recs {
@@ -6035,16 +6043,9 @@ impl Maint {
         }
     }
 
-    /// `seg`'s form file read into the page cache on a thread of its
-    /// own at idle priority (`Options::zpages_warm`, `zfile::warm_file`),
-    /// once per process: the segment is marked before the thread starts,
-    /// so the next turn does not pick it again, and a merge that retires
-    /// the partition cancels the job as it cancels a build. Where the form
-    /// files cannot all stand in the page cache at once (`z_cache_holds`)
-    /// none is read: each would push out one read before it, and the reads
-    /// running beside the warm would wait behind the whole of it.
-    pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {
-        seg.z_warmed.store(true, AtomicOrdering::Relaxed);
+    /// Whether a warm reads what is cold of a form file: the live files all
+    /// together within the page cache (`z_cache_holds`), counted where not.
+    pub(super) fn z_warm_fits(&self) -> bool {
         let all = {
             let _op = self.op();
             self.segs()
@@ -6057,6 +6058,20 @@ impl Maint {
         if !fits {
             zfile::ZEvents::add(&self.shared.z.warms_unfit, 1);
         }
+        fits
+    }
+
+    /// `seg`'s form file read into the page cache on a thread of its
+    /// own at idle priority (`Options::zpages_warm`, `zfile::warm_file`),
+    /// once per process: the segment is marked before the thread starts,
+    /// so the next turn does not pick it again, and a merge that retires
+    /// the partition cancels the job as it cancels a build. Where the form
+    /// files cannot all stand in the page cache at once (`z_cache_holds`)
+    /// none is read: each would push out one read before it, and the reads
+    /// running beside the warm would wait behind the whole of it.
+    pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {
+        seg.z_warmed.store(true, AtomicOrdering::Relaxed);
+        let fits = self.z_warm_fits();
         let path = self.dir.join(zfile::zpg_name(id, end));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = cancel.clone();

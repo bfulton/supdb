@@ -152,7 +152,6 @@ Blob::record_region_bytes	-	a fact a form file's build or the controller reads, 
 Blob::record_region_place	-	a fact a form file's build or the controller reads, once a build or a sample
 Blob::raw_read_span	-	a fact a form file's build or the controller reads, once a build or a sample
 Blob::hash_region_bytes	-	a fact a form file's build or the controller reads, once a build or a sample
-Blob::z_records_len	-	a fact a form file's build or the controller reads, once a build or a sample
 Blob::z_source_facts	-	a fact a form file's build or the controller reads, once a build or a sample
 Blob::key_at	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::exts_at	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
