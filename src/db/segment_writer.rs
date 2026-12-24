@@ -3065,7 +3065,7 @@ impl SegmentWriter {
     /// commit marker, in order: what a crash left acknowledged
     /// (`walk_run`), each copied out.
     pub fn recover_direct(path: &Path) -> crate::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let run = SegmentWriter::walk_run(path)?;
+        let run = SegmentWriter::walk_run_in(vault::open_given(path)?)?;
         Ok((0..run.len())
             .map(|i| {
                 let (k, v) = run.record(i);
@@ -3089,11 +3089,15 @@ impl SegmentWriter {
     /// own, two allocations a record, for a caller that wrote each back
     /// into a new file: a third of the instructions of the open of a
     /// killed store of three hundred thousand keys.
+    pub(crate) fn walk_run(path: &Path) -> Result<RunWalk> {
+        SegmentWriter::walk_run_in(vault::open(path)?)
+    }
+
+    /// `walk_run` of a run's file held open.
     // The door (tests/data/door.txt): a run's file mapped through a handle vault::open gave.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-    pub(crate) fn walk_run(path: &Path) -> Result<RunWalk> {
+    fn walk_run_in(file: vault::File) -> Result<RunWalk> {
         let base = RunWalk::BASE;
-        let file = vault::open(path)?;
         if file.len()? <= base as u64 {
             return Ok(RunWalk {
                 map: None,

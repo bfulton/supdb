@@ -584,7 +584,7 @@ src/db.rs	impl SegmentWriter::fn finished_len_bound	1	untested
 src/db.rs	impl SegmentWriter::fn resume_run	1	untested
 src/db.rs	impl SegmentWriter::fn set_deferred_keys	1	untested
 src/db.rs	impl SegmentWriter::fn set_merge_output	1	untested
-src/db.rs	impl SegmentWriter::fn walk_run	1	untested
+src/db.rs	impl SegmentWriter::fn walk_run_in	1	untested
 src/db.rs	impl SegmentWriter::fn write_out_with	1	untested
 src/db.rs	impl SegmentWriter::fn write_sorted	1	untested
 src/db.rs	impl SeqTo::fn load	1	untested
