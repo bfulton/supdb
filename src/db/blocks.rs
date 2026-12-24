@@ -2157,13 +2157,41 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
 pub(crate) fn map_of(bytes: &[u8]) -> std::io::Result<crate::bytes::MmapBytes> {
     let mut m = memmap2::MmapMut::map_anon(bytes.len())?;
     m.copy_from_slice(bytes);
-    Ok(crate::bytes::MmapBytes::from_map(m.make_read_only()?))
+    Ok(crate::bytes::MmapBytes::from_memory(m.make_read_only()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::litmus;
+
+    /// Memory with no file behind it keeps its bytes under both advices to
+    /// drop its pages, and a mapped file lets its pages go to the same ones.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn memory_with_no_file_keeps_its_bytes_under_an_advice_to_drop_them() {
+        use crate::bytes::{Bytes, MmapBytes};
+        let bytes = vec![7u8; 4 * crate::bytes::os_page_size()];
+        let path = std::env::temp_dir().join(format!("supdb-next-fileless-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        for whole in [false, true] {
+            let drop_in = |m: &MmapBytes| {
+                assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
+                assert_eq!(m.mapped_share(0, bytes.len()), Some(1.0));
+                match whole {
+                    true => m.advise_dontneed(),
+                    false => m.advise_dontneed_range(0, bytes.len()),
+                }
+                m.mapped_share(0, bytes.len())
+            };
+            let file = MmapBytes::open_store(&path).unwrap();
+            assert_eq!(drop_in(&file), Some(0.0), "premise: the advice is taken");
+            let m = map_of(&bytes).unwrap();
+            assert_eq!(drop_in(&m), Some(1.0));
+            assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// An index's block, whose length is a doubling the next table of that
     /// size asks for, keeps its place in a full pool.

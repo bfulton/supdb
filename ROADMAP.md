@@ -1503,6 +1503,10 @@ such citation to its commit.
   sampler samples for a purchase no read is near. Done when the burst takes
   the faults of its fast reps in every rep, with the pass after it no
   slower.
+- [ ] **An ordered index in memory counted against the budget.** An open
+  with no room to write an index keeps it in memory, about 8 bytes a key, for
+  as long as the segment lives, and no line of the store's memory counts it.
+  Done when the budget and the census have it by owner.
 - [ ] **A budget read where the load ends.** The selector's buy reads the
   budget with the process at its smallest. Done when it counts what the
   engine's structures are set to hold, as the stride choices do.
