@@ -1620,6 +1620,7 @@ impl Db {
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.
     fn flush_drain(&mut self, early: bool) -> Result<()> {
         let _op = self.op();
+        self.lock.ask_dir();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
         self.draining = true;

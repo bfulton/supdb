@@ -429,15 +429,28 @@ impl Seg {
         vault::reworded(&e, format!("segment {}: {e}", vault::shown(dir, name)))
     }
 
-    pub(super) fn open_full(
-        dir: &Path,
-        name: &str,
-        random: bool,
-        advise_ord: bool,
-        verify: bool,
-        row: KeyRow,
-        facts: Option<(BlockedBloom, Tombs)>,
-    ) -> Result<Seg> {
+    /// Whether segment `name`, which a slot names, reads as one: mapped, its
+    /// superblock and, unless `opts` checks none, its key section's checksum
+    /// row held, its first and last keys in the range its name gives, and
+    /// nothing written, its ordered index not asked for.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn check(dir: &Path, name: &str, opts: &Options) -> Result<()> {
+        let row = if opts.key_check == KeyCheck::Never {
+            KeyRow::Known
+        } else {
+            KeyRow::Verify
+        };
+        Seg::map(dir, name, opts.segment.checksums, row)?;
+        if !Db::holds_keys_of(dir, name, Db::name_fits) {
+            return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
+        }
+        Ok(())
+    }
+
+    /// Segment `name` mapped and its superblock read, `verify` and
+    /// `row` as `open` has them.
+    fn map(dir: &Path, name: &str, verify: bool, row: KeyRow) -> Result<Blob<MmapBytes>> {
         let src = vault::map(dir.join(name)).map_err(|e| {
             // A manifest naming a segment that is not on disk is a damaged
             // store, not a missing file, and saying so is the difference
@@ -453,8 +466,7 @@ impl Seg {
                 vault::context(e, &format!("segment {shown}"))
             }
         })?;
-        let file_len = crate::bytes::Bytes::len(&src);
-        let blob = Blob::open_with(
+        Blob::open_with(
             src,
             crate::blob::BlobOptions {
                 verify_checksums: verify,
@@ -462,7 +474,20 @@ impl Seg {
                 ..Default::default()
             },
         )
-        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
+        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))
+    }
+
+    pub(super) fn open_full(
+        dir: &Path,
+        name: &str,
+        random: bool,
+        advise_ord: bool,
+        verify: bool,
+        row: KeyRow,
+        facts: Option<(BlockedBloom, Tombs)>,
+    ) -> Result<Seg> {
+        let blob = Seg::map(dir, name, verify, row)?;
+        let file_len = crate::bytes::Bytes::len(blob.source());
         // A plain segment opened outside a phase of point reads keeps
         // the kernel's default advice, which reads around a fault; a
         // paged mapping's envelope is opened advised for reads far

@@ -1426,6 +1426,9 @@ pub(super) struct StoreLock {
     /// name `LOCK` was removed under the first and made again. Given up
     /// before `LOCK`, so whoever holds `LOCK` finds it free.
     pub(super) dir: Option<vault::File>,
+    /// Whether that `flock` is still to be had, another program holding the
+    /// directory locked shared when it was asked for (`ask_dir`).
+    pub(super) dir_owed: bool,
     /// The process that took the lock.
     pub(super) pid: u32,
 }
@@ -1455,6 +1458,7 @@ impl StoreLock {
                 Ok(()) => {
                     return Ok(StoreLock {
                         dir: None,
+                        dir_owed: false,
                         file: f,
                         pid: std::process::id(),
                     })
@@ -1468,8 +1472,26 @@ impl StoreLock {
     /// clear. Not under a cipher, where a `flock` on the directory is what
     /// the writers of its marker take turns by (`vault::marker_excl`).
     pub(super) fn hold_dir(&mut self, dir: &Path) -> Result<()> {
-        self.dir = vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?;
+        if let Some((f, held)) = vault::lock_dir(dir)? {
+            self.dir_owed = !held;
+            self.dir = Some(f);
+        }
         Ok(())
+    }
+
+    /// The directory's lock asked for again where another program had it
+    /// shared: at each log file and each run closed, and each flush.
+    #[inline]
+    pub(super) fn ask_dir(&mut self) {
+        if self.dir_owed {
+            self.ask_owed_dir();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_owed_dir(&mut self) {
+        self.dir_owed = self.dir.as_ref().is_some_and(|d| d.try_lock().is_err());
     }
 
     pub(super) fn refusal(dir: &Path, e: std::fs::TryLockError) -> std::io::Error {
@@ -1496,6 +1518,7 @@ impl StoreLock {
         Ok(StoreLock {
             file: self.file.try_clone()?,
             dir: None,
+            dir_owed: false,
             pid: 0,
         })
     }

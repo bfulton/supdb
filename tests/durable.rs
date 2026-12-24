@@ -2359,6 +2359,73 @@ fn a_failed_sync_of_the_log_directory_is_made_by_a_guard() {
     let _ = std::fs::remove_dir_all(&d2);
 }
 
+/// Several log files guarded, and a power cut that took the entries of some
+/// and not the live one's: the open lists each file once, beside however many
+/// names of other kinds, and the live log stands past the landing that covers
+/// it, with what is committed behind it.
+#[test]
+fn guards_of_some_log_files_alone_give_back_theirs_and_list_no_file_twice() {
+    let (d, mut db) = rotated_loose("some-guards");
+    let val = "x".repeat(100);
+    let logs = |d: &Path| -> Vec<PathBuf> {
+        let mut logs: Vec<PathBuf> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-"))
+            .collect();
+        logs.sort();
+        logs
+    };
+    db.hold_seal_landing(true);
+    let mut i = 0;
+    while logs(&d).len() < 4 {
+        put_commit(&mut db, &format!("c{i:07}"), &val).unwrap();
+        i += 1;
+        assert!(i < 10_000, "the log never rotated");
+    }
+    db.crash();
+    let ids = logs(&d);
+    for others in 0..9 {
+        for lost in 1..ids.len() {
+            let tag = format!("{others} other names, {lost} lost");
+            let e = scratch("dur-some-guards-of");
+            std::fs::create_dir_all(&e).unwrap();
+            for f in std::fs::read_dir(&d).unwrap() {
+                let f = f.unwrap().path();
+                std::fs::copy(&f, e.join(f.file_name().unwrap())).unwrap();
+            }
+            let at = |p: &PathBuf| e.join(p.file_name().unwrap());
+            for (n, p) in ids.iter().enumerate() {
+                std::fs::hard_link(at(p), guard_of(&at(p))).unwrap();
+                if n < lost {
+                    std::fs::remove_file(at(p)).unwrap();
+                }
+            }
+            // Of nobody's, passed over and counted in the listing.
+            for n in 0..others {
+                std::fs::write(e.join(format!("note-{n}")), b"").unwrap();
+            }
+            let mut db =
+                Db::open(&e, rotated_loose_opts()).unwrap_or_else(|x| panic!("{tag}: {x}"));
+            put_commit(&mut db, "z0", "Z").unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            let live = db.wal_durable().0;
+            assert!(live.exists(), "{tag}: the live log removed");
+            put_commit(&mut db, "z1", "Z").unwrap();
+            db.sync().unwrap();
+            db.crash();
+            let db = Db::open(&e, rotated_loose_opts()).unwrap_or_else(|x| panic!("{tag}: {x}"));
+            for k in [&b"z0"[..], b"z1"] {
+                assert_eq!(read_vec(&db, k), [b"Z"], "{tag}");
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&e);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The same under a cipher, whose log files pass to the store's directory
 /// under their own names, and their guards with them: a power cut that
 /// took the live log file's entry and kept its guard opens with every

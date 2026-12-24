@@ -6890,19 +6890,45 @@ pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
     .map(File::os)
 }
 
-/// An exclusive `flock` on the store's directory `dir`, or none where its
-/// filesystem locks no directory: the store's `LOCK` then excludes alone.
-/// Another's lock on it is the refusal.
-pub(crate) fn lock_dir(dir: &Path) -> std::result::Result<Option<File>, std::fs::TryLockError> {
+/// The store's directory `dir` open, and whether an exclusive `flock` on it
+/// is held; or none where its filesystem locks no directory. Not held where
+/// another program holds it shared, as no store does: the store's `LOCK`,
+/// which its taker holds, then excludes alone until the lock is had
+/// (`StoreLock::ask_dir`). One another holds exclusive is the refusal: a
+/// store's whose `LOCK` was removed, or a program's, which nothing here
+/// tells apart.
+pub(crate) fn lock_dir(dir: &Path) -> Result<Option<(File, bool)>> {
     door("opens a directory");
     // A directory this process may write and not read is one it cannot open.
     let Ok(d) = OsFile::open(dir) else {
         return Ok(None);
     };
     match d.try_lock() {
-        Ok(()) => Ok(Some(File::os(d))),
-        Err(std::fs::TryLockError::WouldBlock) => Err(std::fs::TryLockError::WouldBlock),
+        Ok(()) => Ok(Some((File::os(d), true))),
         Err(std::fs::TryLockError::Error(_)) => Ok(None),
+        // Given up at once: a store that kept it shared would keep a second
+        // one from being told from a program.
+        Err(std::fs::TryLockError::WouldBlock) => match d.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
+                ErrorKind::WouldBlock,
+                format!(
+                    "the directory of the store at {} is locked (flock): by another open of \
+                     the store, whose `LOCK` file was removed, or by another program",
+                    dir.display()
+                ),
+            )),
+            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+            // Asked once more, for an exclusive one given up in between.
+            // Linux gives the shared one up where that is refused, and no
+            // other system says so.
+            Ok(()) => {
+                let held = d.try_lock().is_ok();
+                if !held {
+                    let _ = d.unlock();
+                }
+                Ok(Some((File::os(d), held)))
+            }
+        },
     }
 }
 
@@ -7034,9 +7060,8 @@ pub(crate) fn drop_pages_but(path: impl AsRef<Path>, head: u64, from: u64) -> Re
 /// open, needs none. The file's guard, a name of the file it was, goes once
 /// its own is durable.
 ///
-/// Off Linux every page is written again where it lies, for the store's next
-/// sync of the file to cover, and the answer says so: `true` where the file
-/// was written and not synced.
+/// Whether another file stands at `path`: off Linux every page is written
+/// again where it lies (`written_again`).
 #[cold]
 #[inline(never)]
 pub(crate) fn copy_held(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
@@ -7046,15 +7071,26 @@ pub(crate) fn copy_held(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
     };
     let f = open(&at)?;
     if cfg!(not(target_os = "linux")) {
-        copy_bytes(&f, &open_write(&at)?)?;
-        return Ok(true);
+        return written_again(&f, &at, synced).map(|()| false);
     }
     let tmp = at.with_file_name(tmp);
     copied_anew(&f, &at, &tmp, synced).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
     unguard(path)?;
-    Ok(false)
+    Ok(true)
+}
+
+/// `f`, the file at `at`, written again where it lies, and `synced` through
+/// the handle that wrote it: the open's own sync of a slot came before, and
+/// it removes files on the slot's word.
+fn written_again(f: &File, at: &Path, synced: bool) -> Result<()> {
+    let to = open_write(at)?;
+    copy_bytes(f, &to)?;
+    match synced {
+        true => to.sync_data_at(at),
+        false => Ok(()),
+    }
 }
 
 /// The file the device holds for `path`, its envelope under a cipher, and the
@@ -8978,6 +9014,25 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A file written again where it lies, as an open does off Linux, is
+    /// synced behind that write where it is to be durable, and only there.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_file_written_again_where_it_lies_is_synced_behind_it() {
+        let d = dir("written-again");
+        let p = d.join("kept");
+        std::fs::write(&p, b"a slot").unwrap();
+        for synced in [false, true] {
+            let _ = trace_io(&d, true);
+            written_again(&open(&p).unwrap(), &p, synced).unwrap();
+            let did = trace_io(&d, false);
+            let syncs = did.iter().filter(|(w, q)| *w == "fdatasync" && *q == p);
+            assert_eq!(syncs.count(), usize::from(synced), "{did:?}");
+            assert_eq!(std::fs::read(&p).unwrap(), b"a slot");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A file whose pages something maps is copied to a new one for an open
     /// to trust, its bytes the same and nothing left beside it; and one on a
     /// filesystem that is memory, whose every page is held, is left as it is.
@@ -9004,7 +9059,7 @@ pub(crate) mod tests {
             assert_eq!(drop_pages(&p).unwrap(), device, "{}", d.display());
             assert_eq!(std::fs::metadata(&p).unwrap().ino(), before);
             if device {
-                assert!(!copy_held(&p, true).unwrap());
+                assert!(copy_held(&p, true).unwrap());
             }
             let made = std::fs::metadata(&p).unwrap().ino() != before;
             assert_eq!(made, device, "{}", d.display());

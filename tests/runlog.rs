@@ -4253,6 +4253,102 @@ fn a_bit_of_a_run_a_later_runs_marker_names_is_refused_or_harmless() {
     let _ = std::fs::remove_dir_all(&cut);
 }
 
+/// A sealed segment no slot names yet may be the one whole copy of commits
+/// whose log is damaged: an open refused for a run behind them, which says
+/// they were synced, leaves the directory byte for byte as it found it, in
+/// the clear and under a cipher, the log damaged in a byte, or in the clear
+/// cut to its first bytes: under a cipher the frames that say it was synced
+/// are in the same file. The log put back, every commit reads.
+#[test]
+fn an_open_refused_for_a_lost_record_removes_no_segment() {
+    let under = |clear: bool| {
+        #[allow(unused_mut)]
+        let mut o = Options {
+            sync: SyncPolicy::Always,
+            partition_bytes: Some(1 << 30),
+            ..common::options()
+        };
+        #[cfg(all(feature = "cipher", target_os = "linux"))]
+        if !clear {
+            use common::Gcm;
+            let key = supdb::StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7);
+            o.encryption = supdb::Encryption::Cipher(key);
+        }
+        let _ = clear;
+        o
+    };
+    let ciphers = cfg!(all(feature = "cipher", target_os = "linux"));
+    for clear in [true, false].into_iter().filter(|&c| c || ciphers) {
+        let opts = under(clear);
+        let d = scratch(&format!("refused-lost-{clear}"));
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        ordered_batch(&mut db, 1_000);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let before = names(&d, "");
+        logged_batch(&mut db, 100);
+        // The kill between the segment's name and the slot that says it: the
+        // slots as they stand before the seal, and the log file the seal
+        // retires, put back over a life that sealed and went on.
+        let kept: Vec<_> = files_of(&d)
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("wal-") || n.starts_with("manifest"))
+            .collect();
+        assert!(kept.len() >= 3, "premise: two slots and a log file");
+        db.seal().unwrap();
+        db.settle().unwrap();
+        ordered_batch(&mut db, 2_000);
+        // Under a cipher the log holds a run's commits until it closes, and
+        // its frames are what stands past the damage.
+        assert_eq!(db.runs_unsynced().0, Some(!clear), "premise: the run");
+        db.crash();
+        for (n, bytes) in &kept {
+            // A log file that still stands has gone on.
+            if n.starts_with("wal-") && d.join(n).exists() {
+                continue;
+            }
+            std::fs::write(d.join(n), bytes).unwrap();
+        }
+        let new = names(&d, "").iter().filter(|n| !before.contains(n)).count();
+        assert!(
+            new > usize::from(clear),
+            "premise: a segment no slot names, beside the run in the clear"
+        );
+        let log = names(&d, "wal-").remove(0);
+        let whole = std::fs::read(d.join(&log)).unwrap();
+        let mut flipped = whole.clone();
+        flipped[whole.len() / 2] ^= 1;
+        for bad in [&flipped[..], &whole[..24]]
+            .iter()
+            .take(1 + usize::from(clear))
+        {
+            std::fs::write(d.join(&log), bad).unwrap();
+            let found = files_of(&d);
+            let e = Db::open(&d, opts.clone())
+                .err()
+                .expect("a store with a record lost")
+                .to_string();
+            assert!(
+                e.contains(if clear {
+                    "a record is lost"
+                } else {
+                    "commit is missing"
+                }),
+                "{e}"
+            );
+            assert!(
+                files_of(&d) == found,
+                "{clear}: the refusal changed the directory"
+            );
+        }
+        std::fs::write(d.join(&log), &whole).unwrap();
+        let db = Db::open(&d, opts.clone()).unwrap();
+        assert!([900, 1_000, 2_000].iter().all(|&b| holds(&db, b)));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A run copied in from another store, where it does not fit: one that
 /// starts inside the log's frames, and one of more records than the frames
 /// behind it leave it numbers. Each is refused with the directory as

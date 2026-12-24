@@ -7627,6 +7627,9 @@ fn a_segment_that_holds_the_keys_of_another_range_is_refused_by_its_name() {
             })
             .collect()
     };
+    // A file no slot names, which an open that is refused keeps.
+    let stray = d.join("seg-00000000-0000000000000001.sup");
+    std::fs::write(&stray, b"what a merge a crash ended left").unwrap();
     let sound = files();
     for kind in ["par-", "pcs-"] {
         // In the order of their ranges: an empty high fence is the last's.
@@ -7686,7 +7689,9 @@ fn a_segment_that_holds_the_keys_of_another_range_is_refused_by_its_name() {
     let e = Db::open(&d, opts(checks[0])).err().expect("a wider file");
     assert!(e.to_string().contains("outside the range"), "{e}");
     std::fs::write(d.join(parts[1]), &sound[parts[1]]).unwrap();
+    assert!(stray.exists());
     let db = Db::open(&d, opts(checks[1])).unwrap();
+    assert!(!stray.exists(), "premise: a file the open removes");
     for k in 0..1200 {
         assert_eq!(read_vec(&db, &key(k)), [b"a".to_vec(), b"b".to_vec()]);
     }
