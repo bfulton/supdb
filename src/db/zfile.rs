@@ -798,6 +798,10 @@ impl<'a> ZCursor<'a> {
         if !c.open_at(&entry, j) {
             return Err(ZSeek::Fallback);
         }
+        if c.gstart >= c.end {
+            c.out_of_place();
+            return Err(ZSeek::Fallback);
+        }
         // A raw-tail coded group opened in place is sought over its heads
         // (`record_group_seek`), its position a record index; a decoded one
         // by the walk of its records, its position a byte offset. The first
@@ -872,6 +876,16 @@ impl<'a> ZCursor<'a> {
         self.end = self.zfile.nkeys;
         self.page_end = self.zfile.nkeys;
         self.off = 0;
+    }
+
+    /// A group whose place in its page is not one the page's first check let
+    /// through -- past its entry's records, or not where the walk stands: the
+    /// page changed after that check. It leaves service and the cursor falls.
+    #[cold]
+    #[inline(never)]
+    fn out_of_place(&mut self) {
+        self.zfile.fail(self.page);
+        self.fall();
     }
 
     /// Group `j` of entry `entry`'s page opened as the cursor's group, at
@@ -1201,6 +1215,10 @@ impl<'a> ZCursor<'a> {
         {
             if let Some(entry) = self.zfile.fence.entry(self.eidx, self.zfile.nkeys as u32) {
                 if self.open_at(&entry, self.gidx + 1) && !matches!(self.group, Group::Raw) {
+                    if self.rank != self.gstart || self.rank >= self.end {
+                        self.out_of_place();
+                        return;
+                    }
                     self.place();
                 }
                 return;
@@ -1336,13 +1354,20 @@ impl<'a> ZCursor<'a> {
         if !self.open_at(&entry, j) || matches!(self.group, Group::Raw) {
             return;
         }
+        // The group the directory names for the rank holds it, unless the page
+        // changed after its first check.
+        let Some(into) = (self.rank.checked_sub(self.gstart)).filter(|_| self.rank < self.end)
+        else {
+            self.out_of_place();
+            return;
+        };
         if matches!(self.group, Group::Coded(..)) {
             // The position in a group read in place is the record's index.
-            self.off = self.rank - self.gstart;
+            self.off = into;
             self.place();
             return;
         }
-        for _ in self.gstart..self.rank {
+        for _ in 0..into {
             // A group decoded in part is decoded on where the record to
             // step over does not lie whole in it yet.
             while self.part.is_some() && record_key_next(self.group(), self.off).is_none() {
@@ -1930,6 +1955,10 @@ impl<'a> ZCursor<'a> {
                 .is_some_and(|k| k.cmp(until) != KeyOrder::Greater);
         if !held {
             if !self.open_at(&entry, j) {
+                return None;
+            }
+            if self.gstart >= self.end {
+                self.out_of_place();
                 return None;
             }
             self.rank = self.gstart;
@@ -13842,9 +13871,10 @@ mod tests {
     /// (`walk_fixed`'s `left`). The end is the group's count, held under
     /// its page's entry and the partition's keys, and a group's bytes hold
     /// exactly its records, so no store's walk can tell the two bounds
-    /// from one. The test lowers the end by hand: a run bounded by the
-    /// limit alone hands over the group's next records, and the walk as
-    /// written moves on to the next group three records in.
+    /// from one. The test sets the rank by hand to three short of the end,
+    /// at the group's first record: a run bounded by the limit alone hands
+    /// over the group's next records, and the walk as written moves on to
+    /// the next group three records in.
     #[test]
     fn a_walk_hands_over_no_record_past_its_groups_end() {
         let fx = Fixture::new("walk-end", suite(1200, 43), 256);
@@ -13857,7 +13887,7 @@ mod tests {
         let memo = ZMemo::new();
         let mut cur = ZCursor::at(&memo, &zfile, &fx.blob, 0);
         assert_eq!((cur.rank, cur.end), (0, c0), "opened whole");
-        cur.end = 3;
+        cur.rank = c0 - 3;
         let mut keys: Vec<Vec<u8>> = Vec::new();
         let (got, _) = cur
             .walk_until(None, 5, &mut |k: &[u8], _: &[u8]| keys.push(k.to_vec()))
@@ -15878,6 +15908,100 @@ mod tests {
             view.payload(0).unwrap(),
             usize::from(view.group(0).unwrap().count),
         )
+    }
+
+    #[test]
+    fn a_group_that_is_not_where_its_page_said_is_damage_to_a_cursor() {
+        // The directory says which record a group begins at, and the header
+        // how many the page holds. A cursor's place is its rank less the one,
+        // under the other: changed after the page's check, the difference
+        // went below zero, or the position stood past its group's end.
+        for (name, coding, raw) in [
+            ("place-block", ZCODING_BLOCK, false),
+            ("place-raw", ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
+            let groups = page_view(&c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE])
+                .unwrap()
+                .groups();
+            // Every bit of the header and the directory; the ranks a cursor
+            // is put at, and the walk from there over the page's end.
+            let mut fell = 0;
+            for at in 0..crate::db::zpages::ZHDR + groups * 12 {
+                for bit in 0..8 {
+                    for start in [c.first, c.first + c.count / 2, c.first + c.count - 1] {
+                        c.fresh();
+                        c.set(at, c.good(at) ^ (1 << bit));
+                        let mut cur = ZCursor::at(&c.fx.memo, &c.zfile, &c.fx.blob, start);
+                        for rank in start..c.first + c.count + 2 {
+                            assert_eq!(cur.rank(), rank, "{name}: byte {at} bit {bit}");
+                            assert!(cur.key().is_some(), "{name}: byte {at} bit {bit}");
+                            cur.values(&mut |_: &[u8]| ()).unwrap();
+                            cur.advance();
+                        }
+                        fell += usize::from(cur.fell_back());
+                    }
+                }
+            }
+            assert!(fell > 0, "{name}: no change was met as damage");
+        }
+    }
+
+    #[test]
+    fn a_group_past_its_pages_records_is_damage_to_a_seek() {
+        // The header's count and the last group's first both changed: the
+        // group begins past what the fence gives the page.
+        for (name, coding, raw) in [
+            ("past-block", ZCODING_BLOCK, false),
+            ("past-raw", ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
+            let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
+            let last = page_view(page).unwrap().groups() - 1;
+            assert!(last > 0 && c.count + 2 < 256, "{name}");
+            let key = c.fx.recs[c.first + c.count - 1].0.clone();
+            for skip in [false, true] {
+                c.fresh();
+                // The low byte of each, both under 256: the header's count at
+                // its twelfth byte, the group's first at its entry's start.
+                c.set(12, c.count as u8 + 2);
+                let entry = crate::db::zpages::ZHDR + crate::db::zpages::ZDIR_ENTRY * last;
+                c.set(entry, c.count as u8 + 1);
+                let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
+                if skip {
+                    assert_eq!(ZCursor::unplaced(memo, zfile, raw).skip_to(&key), None);
+                } else {
+                    assert!(ZCursor::seek(memo, zfile, raw, &key).is_err());
+                }
+                assert!(zfile.damaged(), "{name}: skip {skip}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_that_moves_under_a_cursor_gives_no_record_another_rank() {
+        // The page changes while a cursor stands in its first group: the
+        // second is said to begin a record later or earlier than the first
+        // one ended. Its records are not the ranks the walk has come to.
+        for (name, coding, raw) in [
+            ("moved-block", ZCODING_BLOCK, false),
+            ("moved-raw", ZCODING_RECORD, true),
+        ] {
+            let mut c = Changed::new(Fixture::with_shape(name, odd_keys(1200), 256, coding, raw));
+            let (_, second, _) = c.group(1);
+            let at = crate::db::zpages::ZHDR + crate::db::zpages::ZDIR_ENTRY;
+            assert_eq!(usize::from(c.good(at)), second, "{name}: the entry's first");
+            for to in [second - 1, second + 1] {
+                c.fresh();
+                let mut cur = ZCursor::at(&c.fx.memo, &c.zfile, &c.fx.blob, c.first);
+                c.set(at, to as u8);
+                for (rank, rec) in c.fx.recs.iter().enumerate().skip(c.first).take(c.count) {
+                    assert_eq!(cur.key(), Some(&rec.0[..]), "{name}: {rank}");
+                    cur.advance();
+                }
+                assert!(cur.fell_back() && c.zfile.damaged(), "{name}: to {to}");
+            }
+        }
     }
 
     #[test]
