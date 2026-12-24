@@ -400,7 +400,11 @@ fn a_flag_that_is_no_number_is_refused() {
     refused(&["--bound", "1000000"], "is below the");
     refused(&["--bound", "289406977"], "whole number of mebibytes");
     refused(&["--workloads", "moves"], "outgrows its limit");
-    refused(&["--workload", "moves"], "bench long takes no --workload");
+    refused(&["--workload", "moves"], "bench long: takes no --workload");
+    let shown = ["--show", "row.json", "--bogus"];
+    let (code, _, err) = bench(&shown, &dir.0);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.starts_with("bench long: takes no --bogus"), "{err}");
     refused(&["--arms", "lmdb"], "--arms is given twice");
     refused(&["--workloads", "moves", "--no-limit"], "--secs 0");
     for flag in ["--size", "--value-size", "--runs", "--every"] {

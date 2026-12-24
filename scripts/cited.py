@@ -21,8 +21,9 @@ commit follow at once, and a command, which is spans in backticks with the
 commit it ran at after them in the same paragraph. The commit is held to the
 same, the path to its tree, every arm a command names to the suite's roster
 in that tree (`bench/src/engines.rs`), and every side of a pairing that stands
-for one (`A B`, `BASE,HEAD`, `supdb,ARM`) to an arm of its own named in backticks
-after the command, before the commit; and every script and every example it
+for one (`A B`, `BASE,HEAD`, `supdb,ARM`) to an arm named in backticks behind its
+own letter or word after the command, before the commit, or to a list the
+command is run "over"; and every script and every example it
 runs to a file of it. Every other commit in backticks, on its own, is held to
 being one that is reached.
 `pair.sh` is let off before the commit that brought it (`PAIR_SINCE`): the
@@ -90,6 +91,16 @@ def citations(name, text):
     return out
 
 
+def unnamed(sides, rest):
+    """The `sides` of a command that `rest`, what stands between it and its
+    commit, names no arm for."""
+    arm = r"`(?:%s)(?:-[a-z0-9]+)*`" % "|".join(BARE)
+    over = re.search(rf"\bover ({arm}(?:(?:, and |, | and ){arm})*)", rest)
+    if over and len(re.findall(arm, over.group(1))) >= max(2, len(sides)):
+        return []
+    return [s for s in sides if not re.search(rf"\b{s}\b[^`.;]{{0,30}}{arm}", rest)]
+
+
 def commands(name, text):
     """(file, thing, commit) for what a Markdown file's paragraphs cite at a
     commit: a path as `citations` gives it, an arm as `arm NAME`, a script as
@@ -103,17 +114,16 @@ def commands(name, text):
         flat = re.sub(r"\s+", " ", para)
         # A note of the two directories is `citations`' to read.
         out += [(name, *m.groups()) for m in PATH_AT.finditer(flat) if not m.group(1).startswith(DIRS)]
-        waiting = []
+        waiting, stands = [], []
         for m in SPAN.finditer(flat):
             span = m.group(1)
             if COMMIT.fullmatch(span) and flat[: m.start()].endswith((" at ", "(at ")):
                 # Each side a command leaves to the text has an arm of its own
                 # after it, or is an arm the suite never had.
-                for i, sides in [(i, w.split()[1:]) for i, w in enumerate(waiting) if w.startswith("stands ")]:
-                    named = {w for w in waiting[i:] if w.startswith("names ")}
-                    waiting += ["arm " + side for side in sides[len(named) :]]
-                out += [(name, w, span) for w in waiting if w and not w.startswith(("stands ", "names "))]
-                waiting = []
+                for sides, end in stands:
+                    waiting += ["arm " + side for side in unnamed(sides, flat[end : m.start()])]
+                out += [(name, w, span) for w in waiting if w]
+                waiting, stands = [], []
                 continue
             # An arm in a span of its own is a command's where a command
             # stands before it ("A each of `...`"), and a mention otherwise.
@@ -121,13 +131,9 @@ def commands(name, text):
                 waiting += ["script " + x for x in SCRIPT.findall(span)] + [""]
                 waiting += [f"script examples/{x}.rs" for x in EXAMPLE.findall(span)]
             if waiting:
-                arms = ARM.findall(span)
-                waiting += ["arm " + a for a in arms]
+                waiting += ["arm " + a for a in ARM.findall(span)]
                 if " " in span:
-                    sides = dict.fromkeys(STANDS.findall(span))
-                    waiting += ["stands " + " ".join(sides)] if sides else []
-                else:
-                    waiting += ["names " + a for a in (arms or [span] if span in BARE else arms)]
+                    stands.append((list(dict.fromkeys(STANDS.findall(span))), m.end()))
         out += [(name, w, "") for w in waiting if w.startswith("script ")]
     return out
 
@@ -257,6 +263,9 @@ def red():
         ("two arms that are named nowhere", f"`pair.sh A B 1`, at `{head}`", 3, 1, None),
         ("one arm of two that is named nowhere", f"`pair.sh A B 1`, B `{arm}`, at `{head}`", 3, 1, None),
         ("two arms named, one by a word", f"`pair.sh A B 1`, A `{arm}` and B `lmdb`, at `{head}`", 2, 0, None),
+        ("a side named, and an arm that is no side", f"`pair.sh A B 1`, A `{arm}`, against the reads of `lmdb`, at `{head}`", 3, 1, None),
+        ("two commands of a side each, one named", f"`pair.sh A lmdb 1` and `pair.sh B lmdb 2`, A `{arm}`, at `{head}`", 4, 1, None),
+        ("a list of arms, each a side in turn", f"`pair.sh A B 1`, over `{arm}`, `supdb` and `lmdb`, at `{head}`", 2, 0, None),
         ("a side by another name", f"`bench ab --arms BASE,HEAD --size 1`, at `{head}`", 2, 1, None),
         ("an arm that stands first", f"`bench ab --arms ARM,supdb --size 1`, at `{head}`", 1, 1, None),
         ("two commits that are no arms", f"`alternate.py run BASE HEAD OUT`, at `{head}`", 1, 0, None),

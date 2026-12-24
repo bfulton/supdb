@@ -553,7 +553,7 @@ and flushes nothing, so that a small store is read from memory and a larger
 one's newest records are. LMDB's `sync` has no such step, FASTER's is a
 checkpoint that leaves its log in memory, and supdb's seals. The flushing
 arms were chosen so that each engine is read from its files, and their
-`sync` flushes from `51cbf0b17`: a row of `rocksdb-tuned` at a commit before
+`sync` flushes from `7e479bd4b`: a row of `rocksdb-tuned` at a commit before
 it is of a `sync` that syncs the log alone. Over them the arms that keep the
 memtable are faster at ten thousand to three hundred thousand keys on loads,
 point reads, scans and most mixes, by the most at the smallest, and at a

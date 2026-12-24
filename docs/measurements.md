@@ -646,7 +646,7 @@ converts a partition once the saving would repay it
 - Neither load is told apart from the block form's there: the ordered 0.97x
   [0.93, 1.01] and the shuffled 0.97x [0.94, 1.00], at 95% over the pairs, each
   behind in 12 of 16 pairs. The processor time an operation is 0.64x in order,
-  and 0.99x and 0.90x shuffled. The bytes on disk, read after the ordered load
+  and 0.99x and 0.92x shuffled. The bytes on disk, read after the ordered load
   alone, are 1.12-1.13x, the difference all form files. `pair.sh supdb
   supdb-zloadend 10000000 --bound 1342177280 --passes load --ops-div 10 --reps 8
   --pairs load`, two sittings with the arms swapped in the second, at

@@ -24,7 +24,7 @@
 //! more (`Engine::rest`), and what the device wrote for that is the bytes
 //! owed.
 
-use crate::bound::{self, Bound};
+use crate::bound::{self, Bound, BoundStat};
 use crate::engines::{self, Batch, Engine};
 use crate::env::{self, DeviceWrites};
 use crate::line::{Line, Timed};
@@ -176,6 +176,16 @@ pub struct Held {
     pub own: u64,
     pub cache: u64,
     pub shared: u64,
+}
+
+impl Held {
+    fn of(s: BoundStat) -> Held {
+        Held {
+            own: s.rss,
+            cache: s.cache,
+            shared: s.shmem,
+        }
+    }
 }
 
 /// The end of a run: the device's count at the pass's start, once the
@@ -496,11 +506,7 @@ fn ended(
 ) -> std::io::Result<(std::process::ExitStatus, Option<Held>)> {
     let mut held = None;
     loop {
-        let now = group.and_then(|g| g.stat().ok()).map(|s| Held {
-            own: s.rss,
-            cache: s.cache,
-            shared: s.shmem,
-        });
+        let now = group.and_then(|g| g.stat().ok()).map(Held::of);
         let dying = group.and_then(Bound::memory_kills) != before;
         if let Some(status) = child.try_wait()? {
             return Ok((status, held));
@@ -1044,6 +1050,13 @@ pub(crate) mod tests {
             of(Some(READ_THROUGH), None),
             said("after its store was read through")
         );
+        let read = Held::of(BoundStat {
+            rss: 1,
+            cache: 2,
+            shmem: 3,
+            ..Default::default()
+        });
+        assert_eq!((read.own, read.cache, read.shared), (1, 2, 3));
         // What it held, and the shared memory where there was any.
         let mut r = run_of("supdb", MIX_A, 1, &[]);
         let mib = |own: u64, cache: u64, shared: u64| Held {
