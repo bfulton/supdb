@@ -1887,13 +1887,7 @@ impl Db {
         }
         // The one writer's: nothing else writes the store between this
         // read, which sees the staged writes, and the stage below.
-        let mut newest: Option<Vec<u8>> = None;
-        self.read_all(key, |v| {
-            let n = newest.get_or_insert_with(Vec::new);
-            n.clear();
-            n.extend_from_slice(v);
-        })?;
-        if newest.as_deref() != expect {
+        if !self.holds_newest(key, expect)? {
             return Ok(false);
         }
         match w {

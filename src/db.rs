@@ -591,6 +591,10 @@ mod put_index;
 mod count_kept;
 
 #[cfg(test)]
+#[path = "db/tests/newest.rs"]
+mod newest;
+
+#[cfg(test)]
 #[path = "db/tests/dirty.rs"]
 mod dirty;
 #[cfg(test)]

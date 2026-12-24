@@ -3149,6 +3149,44 @@ impl<B: Bytes> Blob<B> {
             .unwrap_or(Ok(0))
     }
 
+    /// The newest value of a key, into `out`, by its index hash: `Some(true)`
+    /// where the key has one, `Some(false)` where a tombstone is the newest
+    /// thing it has, `None` for a key that is not there. One value is read
+    /// and no other, whatever the key holds.
+    #[cfg(not(target_family = "wasm"))]
+    #[inline(never)]
+    pub(crate) fn newest_hashed(
+        &self,
+        key: &[u8],
+        h: u64,
+        out: &mut Vec<u8>,
+    ) -> crate::Result<Option<bool>> {
+        let newest = |exts: &[Ext], tail: &[u8]| -> crate::Result<Option<bool>> {
+            for e in exts.iter().rev() {
+                if let Some(one) = e.newest().map_err(corrupt)? {
+                    let n = self.read_exts(&[one], tail, |v| {
+                        out.clear();
+                        out.extend_from_slice(v);
+                    })?;
+                    if n != 1 {
+                        return Err(corrupt("a run's newest value is not where it says").into());
+                    }
+                    return Ok(Some(true));
+                }
+                if e.is_tombstone() {
+                    return Ok(Some(false));
+                }
+            }
+            Ok(None)
+        };
+        indexed!(
+            self,
+            |sec, idx| idx.with_lookup_or(sec, key, h, newest, || Some(unread_record())),
+            None
+        )
+        .unwrap_or(Ok(None))
+    }
+
     /// Stored bytes under a key: value payload *plus* the varint length
     /// prefix in front of each value of a prefixed run. A fixed run
     /// (format v6, every value one width) has no prefixes, so for it this is

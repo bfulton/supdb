@@ -2530,15 +2530,22 @@ impl Reader {
         }
         let hash = mem.hash(key);
         let rd = Some(&self.shared.readers);
-        let (mut vals, mut ends) = (Vec::new(), Vec::new());
+        let mut newest = Vec::new();
         loop {
             let i = match mem.write_shared_if(l, rd, hash, key, w, Expect::Newest(expect)) {
                 // Full may be for a block refused.
                 SharedIf::Done(done) => return mem.refused_or(done),
                 SharedIf::Vacant(i) => i,
             };
-            self.read_values(st, key, None, &mut vals, &mut ends)?;
-            if newest_of(&vals, &ends) != expect {
+            self.read_begin();
+            let n = self.newest_in::<true>(st, key, &mut newest);
+            // As `read_values` ends its read.
+            let n = if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
+                self.end_slow(n)?
+            } else {
+                n?
+            };
+            if (n > 0).then_some(newest.as_slice()) != expect {
                 return Ok(CondWrite::Refused);
             }
             if let Some(done) = self.cond_insert(l, mem, i, hash, key, w) {
@@ -2550,9 +2557,8 @@ impl Reader {
     /// `key`'s values in `st`, read in this pin into `vals`, the end of
     /// each in `ends`, oldest first as `read_all` gives them: those below
     /// the live table, with the slot its partition's read takes asked for
-    /// ahead where `pre` says (`read_below`). The
-    /// read a conditional write draws its condition from, through the one
-    /// closure, so that the read path is compiled once for every caller.
+    /// ahead where `pre` says (`read_below`). The read a put that answers
+    /// what it replaced is made over (`rmw_spread`).
     pub(super) fn read_values(
         &self,
         st: &State,

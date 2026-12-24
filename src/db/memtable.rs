@@ -1715,16 +1715,6 @@ pub(super) enum SharedIf {
     Vacant(usize),
 }
 
-/// The newest of the values `vals` holds, the end of each in `ends`
-/// (`Reader::read_values`): none where the key read no value.
-pub(super) fn newest_of<'v>(vals: &'v [u8], ends: &[usize]) -> Option<&'v [u8]> {
-    match *ends {
-        [] => None,
-        [end] => Some(&vals[..end]),
-        [.., start, end] => Some(&vals[start..end]),
-    }
-}
-
 /// The bits of `Shared::cond_hold`: the two hold points a test may set
 /// (`Reader::hold_cond_inserts`, `Reader::hold_rmw_reads`), and the one a
 /// write held at either sets while it waits; and the writer's own hold past
@@ -7347,6 +7337,19 @@ impl MemTable {
         }
         out.reverse();
         tomb
+    }
+
+    /// The newest of `e`'s chain under `wm`: `Some(None)` where it is a
+    /// tombstone, `None` where the chain has nothing there.
+    pub(super) fn chain_newest(&self, e: Entry<'_>, wm: u64) -> Option<Option<&[u8]>> {
+        let mut at = MemTable::head(e);
+        while at != NO_CHUNK && at >= wm {
+            at = self.chunk_prev(at);
+        }
+        if at == NO_CHUNK {
+            return None;
+        }
+        Some((!self.is_tomb(at)).then(|| self.value_at(at as usize)))
     }
 
     /// The live values of `e`'s chain and whether a tombstone ends it, as

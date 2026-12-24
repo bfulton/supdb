@@ -12,7 +12,7 @@ pub(super) fn stepped() {
     STEPS.with(|s| s.set(s.get() + 1));
 }
 
-fn steps_of<T>(f: impl FnOnce() -> T) -> (u64, T) {
+pub(super) fn steps_of<T>(f: impl FnOnce() -> T) -> (u64, T) {
     let was = STEPS.with(Cell::get);
     let r = f();
     (STEPS.with(Cell::get) - was, r)
