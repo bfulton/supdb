@@ -929,18 +929,9 @@ impl Maint {
             }
             return None;
         }
-        let t_fault = inject
-            .as_ref()
-            .and_then(|i| i.fault_cost())
-            .map(|c| c.as_secs_f64())
-            .or_else(|| {
-                let ns = self.shared.z.census_costs[0].load(AtomicOrdering::Relaxed);
-                (ns > 0).then_some(ns as f64 * 1e-9)
-            })
-            .unwrap_or(zselect::PRIOR_T_F);
         let costs = zselect::FormCosts {
             t_decode: per_decode,
-            t_fault,
+            t_fault: self.z_fault_price(),
         };
         let (capacity, fill) = zselect::conversion_room(budget, other);
         let moves = zselect::conversions_priced(capacity, fill, &parts, costs);
@@ -2516,6 +2507,16 @@ impl Maint {
             form: PathBuf,
             map: MmapBytes,
         }
+        impl Asked {
+            /// Whether asking for the file drops the records it stands for.
+            fn drops(&self) -> bool {
+                self.drop_records && self.records.is_some()
+            }
+            /// Whether the file is in already, and not asked for.
+            fn is_in(&self) -> bool {
+                map_resident_share(&self.map) >= HOT_RAW_RESIDENT
+            }
+        }
         // Before any install a partition past the line has its records
         // dropped for its form file, as the crossing left it; after one,
         // only a partition its form serves: one served raw on purpose
@@ -2524,13 +2525,7 @@ impl Maint {
         let mut beside = 0.0f64;
         let asked: Vec<Asked> = {
             let _op = self.op();
-            for s in self.segs().iter() {
-                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
-                if s.level == 0 || (installed && s.z.get().is_none()) {
-                    beside += s.records_resident() * s.foot().1 as f64;
-                }
-            }
-            self.segs()
+            let asked: Vec<Asked> = (self.segs())
                 .iter()
                 .filter(|s| {
                     s.level > 0
@@ -2548,7 +2543,20 @@ impl Maint {
                         map,
                     })
                 })
-                .collect()
+                .collect();
+            let dropped: std::collections::HashSet<&Path> = asked
+                .iter()
+                .filter(|a| a.drops() && !a.is_in())
+                .map(|a| a.seg.as_path())
+                .collect();
+            for s in self.segs().iter() {
+                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
+                if !dropped.contains(self.dir.join(&s.name).as_path()) {
+                    let (hash, records) = s.foot();
+                    beside += s.records_resident() * hash.saturating_add(records) as f64;
+                }
+            }
+            asked
         };
         let size: u64 = asked.iter().map(|a| map_len(&a.map) as u64).sum();
         if size == 0 {
@@ -2566,7 +2574,7 @@ impl Maint {
         };
         let ask_again = || {
             for a in &asked {
-                if map_resident_share(&a.map) >= HOT_RAW_RESIDENT {
+                if a.is_in() {
                     continue;
                 }
                 match (a.drop_records, a.records, vault::open(&a.seg)) {
@@ -4326,6 +4334,34 @@ impl Maint {
         }
     }
 
+    /// What a fault costs, seconds: a test's, the census's with the fault's
+    /// own CPU, or the prior.
+    fn z_fault_price(&self) -> f64 {
+        let set = self.opts.inject().and_then(|i| i.fault_cost());
+        set.map(|c| c.as_secs_f64())
+            .or_else(|| {
+                let ns = self.shared.z.census_costs[0].load(AtomicOrdering::Relaxed);
+                (ns > 0).then_some(ns as f64 * 1e-9 + zselect::FAULT_CPU)
+            })
+            .unwrap_or(zselect::PRIOR_T_F)
+    }
+
+    /// What `zselect::stride_fits` weighs: a decode as the conversion has
+    /// timed it, and before it has timed one, a read through the block form
+    /// over one that hits as the selector prices it. A fault nobody has
+    /// timed is the prior's: on a device several times as slow, the store
+    /// kept a tenth past its room pays that many times the decodes it saves
+    /// until the census has a price.
+    pub(super) fn z_stride_price(&self) -> zselect::FormCosts {
+        let set = self.opts.inject().and_then(|i| i.decode_cost());
+        zselect::FormCosts {
+            t_decode: (set.map(|c| c.as_secs_f64()))
+                .or(self.z_conv_decode)
+                .unwrap_or(zselect::PRIOR_T_Z - zselect::PRIOR_T_HIT),
+            t_fault: self.z_fault_price(),
+        }
+    }
+
     /// Whether the store in the stride form fits the room as it is now
     /// (`Options::zpages_stride_room`, `zselect::stride_fits`): every
     /// partition's values alone, a sparse form's keys' numbers with them
@@ -4346,7 +4382,7 @@ impl Maint {
                 }
             })
         };
-        let fits = zselect::stride_fits(budget, stride, pieces);
+        let fits = zselect::stride_fits(budget, stride, pieces, self.z_stride_price());
         if self.z_trace {
             eprintln!(
                 "zstrideroom t={:.1} fits {fits} budget_mb {} stride_mb {} pieces_mb {}",
@@ -4359,14 +4395,46 @@ impl Maint {
         fits
     }
 
-    /// Whether the block builds so far came out no smaller than the stride
-    /// form of their partitions, as they do over values that do not
-    /// compress. The stride form then takes no more of the cache than the
-    /// block form, and its reads decode nothing, so the room does not say
-    /// which to build.
+    /// Whether the block form is no smaller than the stride form of the same
+    /// partitions, as it is over values that do not compress: by the block
+    /// builds so far, and before one by a sample of a partition. The stride
+    /// form then takes no more of the cache than the block form, and its
+    /// reads decode nothing, so the room does not say which to build.
     pub(super) fn z_block_no_smaller(&self) -> bool {
-        let (block, stride) = self.z_block_built;
+        let (block, stride) = match self.z_block_built {
+            (_, 0) => self.z_block_sampled().unwrap_or_default(),
+            built => built,
+        };
         stride > 0 && block >= stride
+    }
+
+    /// What the largest partition comes to in the block form, by a sample of
+    /// it, and in the stride form: each with what stands beside it, as
+    /// `z_block_built` sums them. A store whose builds all took the stride
+    /// form has no block file to say, and one reading of the room short of
+    /// it by a burst's pieces then turned every output of a merge to the
+    /// larger form.
+    #[cold]
+    #[inline(never)]
+    fn z_block_sampled(&self) -> Option<(u64, u64)> {
+        let _op = self.op();
+        let parts = self.segs().iter().filter(|s| s.level > 0);
+        let s = parts.max_by_key(|s| s.blob.keys())?;
+        let (id, end) = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name))?;
+        let shape = zfile::FillShape {
+            coding: self.opts.z_coding(),
+            raw_tails: self.opts.zpages_raw_tails,
+            parse: true,
+            parse_chains: ZPARSE_CHAINS,
+            own_decode: true,
+            ..Default::default()
+        };
+        let sample = zfile::sample(s.blob.for_zfile(), id, end, 0, shape).ok()?;
+        if sample.declined.is_some() {
+            return None;
+        }
+        let block = sample.w_z.saturating_add(s.ord.file_bytes());
+        Some((block, self.z_stride_bytes(s)))
     }
 
     /// What a build on this thread asks of the stride form now: what the
@@ -4397,8 +4465,8 @@ impl Maint {
     /// of the one before, whose outputs' files are attached a tick later,
     /// and read as they stood the form's ranges ended with the first merge
     /// of a chain. Nothing is asked where there is no range, or where the
-    /// forms as they stand with the pieces beside them are past the budget
-    /// -- the outputs are then built in the block form, which is the way
+    /// forms as they stand with the pieces beside them do not fit the budget
+    /// (`zselect::stride_fits`) -- the outputs are then built in the block form, which is the way
     /// out of the stride form that costs no build of its own. Elsewhere
     /// what a build on this thread asks (`z_stride_ask_now`), of every
     /// output.
@@ -4451,7 +4519,7 @@ impl Maint {
         if spans.is_empty() {
             return (zfile::StrideAsk::No, None);
         }
-        if budget.is_some_and(|b| held > b) {
+        if budget.is_some_and(|b| !zselect::stride_fits(b, held, 0, self.z_stride_price())) {
             // Every output of this plan is built in the block form, so
             // none of them is taken for the stride form at the next.
             zfile::ZEvents::add(&self.shared.z.stride_no_room, 1);
@@ -5488,13 +5556,7 @@ impl Maint {
             if let (Some(want), Some(&built)) = (want, self.z_ahead_coding.get(&name)) {
                 // A build ahead cancelled or failed left no file to give.
                 if built != want && Db::z_on_disk(&self.dir, &seg.name) {
-                    let n = shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
-                    let dead = self.dir.join(zfile::zpg_dead_name(n));
-                    if vault::rename(self.dir.join(&name), &dead).is_ok() {
-                        self.spares.push(dead);
-                    } else {
-                        let _ = vault::remove_file(self.dir.join(&name));
-                    }
+                    self.spares.extend(z_dead_rename(&shared, &self.dir, seg));
                     zfile::ZEvents::add(&ev.ahead_recoded, 1);
                 }
                 self.z_ahead_coding.remove(&name);
@@ -5876,6 +5938,9 @@ impl Maint {
         // its plan (`z_coded_record`), before the body was known: a stride
         // file is on no record (`z_coded_entry`).
         if let Ok(zfile::Outcome::Built(b)) = &outcome {
+            if !convert {
+                self.z_report.spent += std::time::Duration::from_micros(b.wall_us);
+            }
             if b.coding != zfile::FileCoding::Stride && !convert {
                 let seg = live.as_ref().unwrap_or(&seg);
                 let (block, stride) = self.z_block_built;
@@ -6088,6 +6153,7 @@ impl Maint {
             }
             Ok(zfile::Outcome::Cancelled) => {
                 zfile::ZEvents::add(&ev.build_cancelled, 1);
+                self.z_report.spent += started.elapsed();
                 // By the merge that took its partition (`z_cancel_inputs`),
                 // and not by a decision that wants no build: a build
                 // wasted, as one that ended past the landing is. One ahead

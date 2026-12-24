@@ -3172,29 +3172,29 @@ impl Memo {
         let Ok(off) = u16::try_from(off) else {
             return;
         };
-        if self.keys.is_empty() && !self.makes_keys() {
-            return;
-        }
         let (i, tag) = Memo::key_slot(h);
-        self.keys[i] = KeyAt {
+        let at = KeyAt {
             zfile,
             page,
             off,
             index,
             tag,
         };
+        match self.keys.get_mut(i) {
+            Some(k) => *k = at,
+            None => self.first_key(i, at),
+        }
     }
 
     /// The key table made at the first key, where the memo's memory has room
-    /// for one.
+    /// for one, with `at` in its slot `i`.
     #[cold]
     #[inline(never)]
-    fn makes_keys(&mut self) -> bool {
-        if self.no_keys || !self.within() {
-            return false;
+    fn first_key(&mut self, i: usize, at: KeyAt) {
+        if !self.no_keys && self.within() {
+            self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
+            self.keys[i] = at;
         }
-        self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
-        true
     }
 
     /// A page touched, for the footprint; nothing while it is not kept.
@@ -11788,6 +11788,8 @@ fn group_budget(
     // The group with the least left under its limit, its shared memory out
     // of it, and what its anonymous memory alone leaves.
     let mut least: Option<(u64, &Path, Budget)> = None;
+    // What the nearest group holds, which every group above it holds too.
+    let mut nearest = None;
     for at in dir.ancestors().take_while(|d| d.starts_with(mount)) {
         let stat = || read(&at.join("memory.stat"));
         let (own, stat) = if v1 {
@@ -11813,6 +11815,7 @@ fn group_budget(
         let own_limit = own.unwrap_or(total).min(total);
         limit = limit.min(own_limit);
         if let Some((anon, cache, shmem, refaults)) = stat {
+            nearest = nearest.or(Some((anon, shmem.unwrap_or(0))));
             let left = own_limit.saturating_sub(anon);
             let refaults = least.as_ref().map_or(refaults, |(_, _, b)| b.refaults);
             let free = |left: u64, shmem: Option<u64>| left.saturating_sub(shmem.unwrap_or(0));
@@ -11844,14 +11847,13 @@ fn group_budget(
         .and_then(|t| t.trim().parse::<u64>().ok());
     let kernel = b.with_usage(usage).kernel;
     // Under a limit less than the group's own that was read, both are what
-    // of that limit they take.
-    let anon = limit.saturating_sub(left);
+    // of that limit they take, and no less than the nearest group holds.
+    let (own_anon, own_shmem) = nearest?;
+    let anon = limit.saturating_sub(left).max(own_anon);
     let shmem = b.shmem.map(|n| {
-        n.min(
-            limit
-                .saturating_sub(anon)
-                .saturating_sub(left.saturating_sub(n)),
-        )
+        let rest = limit.saturating_sub(anon);
+        n.min(rest.saturating_sub(left.saturating_sub(n)))
+            .max(own_shmem.min(rest))
     });
     Some(Budget {
         kernel,
@@ -12378,6 +12380,28 @@ mod tests {
         assert_eq!(b.budget, 172 * mib - margin, "the slice's");
         let taken = b.anon + b.shmem.unwrap();
         assert_eq!((b.limit, b.limit - taken), (1024 * mib, 172 * mib));
+    }
+
+    /// A limit whose group does not say what it holds has what the groups
+    /// under it hold taken off it, and not nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_limit_whose_group_says_nothing_has_the_nearest_ones_memory_off_it() {
+        let gib = 1u64 << 30;
+        let stat = format!("anon {}\nfile 5\nshmem 6\n", 3 * gib);
+        let max = (4 * gib).to_string();
+        let files = [
+            ("/proc/self/cgroup", "0::/s/g\n"),
+            (
+                "/proc/self/mountinfo",
+                "30 23 0:26 / /cg rw - cgroup2 cgroup2 rw\n",
+            ),
+            ("/cg/s/g/memory.stat", stat.as_str()),
+            ("/cg/s/g/memory.max", "max\n"),
+            ("/cg/s/memory.max", max.as_str()),
+        ];
+        let b = budget_from(&files_of(&files), false).unwrap();
+        assert_eq!((b.limit, b.anon, b.shmem), (4 * gib, 3 * gib, Some(6)));
     }
 
     /// A v1 group's `rss` has its huge pages in it, and `rss_huge` is the

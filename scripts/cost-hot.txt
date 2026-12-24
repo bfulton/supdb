@@ -92,6 +92,7 @@ supdb::db::zlz4::
 # (z_tick to one_look below), which no probe with a toggle runs; the rest
 # `land` and the reads count to the instruction.
 @supdb::db::zfile::read_budget
+@supdb::db::zfile::group_budget
 @supdb::db::zselect::parse_mount
 @supdb::db::zselect::parse_kb
 @supdb::db::zselect::model_populations

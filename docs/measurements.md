@@ -972,7 +972,8 @@ For a partition whose keys are a fixed prefix and a run of numbers, each
 with one value of one width, the stride form holds the values alone at
 their stride, so a point read parses the key's number and reads one or two
 pages. A build asks for it only where the partitions' values fit the
-budget read at that build (`Options::zpages_stride_room`); with the form
+budget read at that build, or are past it by no more than the block form's
+decodes are worth (`Options::zpages_stride_room`); with the form
 installed a look converts a partition between forms once the saving would
 repay the build (`Options::zpages_stride_convert`), the conversion's file
 dropped as written and asked back where it is taken in

@@ -3184,7 +3184,11 @@ impl Db {
     /// one. For a form file out of service after a page failed a check: what
     /// the rebuild replaces.
     pub(super) fn z_retire(&self, seg: &Seg) -> bool {
-        z_retire_cell(&self.shared, &self.dir, seg).is_some()
+        let taken = z_take_cell(&self.shared, seg, false);
+        if taken {
+            z_dead_rename(&self.shared, &self.dir, seg);
+        }
+        taken
     }
 
     /// The form files in `dir` that none of the segments named `live`
