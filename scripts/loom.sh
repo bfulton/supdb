@@ -106,6 +106,9 @@
 #   the chill         a form's block free again before its pages are given
 #                     back (`Class::give`): a buffer writes the block while
 #                     the kernel takes its pages;
+#   the slab          a slab given up and left on its length's list
+#                     (`Parts::put`): the next to ask has a part of a block
+#                     that is another buffer's;
 #   the refusal       a failed piece's bit set before the damage is kept
 #                     (`flatindex::refuse_piece`), and the bit read with
 #                     nothing acquired (`flatindex::piece_refused`): a read
@@ -195,6 +198,7 @@ db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing
 db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
 db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_forms_block_is_one_hands_at_a_time
+db::loom_models::a_slab_is_given_up_or_taken_of_never_both
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
@@ -589,6 +593,17 @@ red chill src/db.rs db::loom_models::a_forms_block_is_one_hands_at_a_time \
         idle.sort_unstable();
         self.with(|f| f.cold.append(&mut idle.clone()));
         for run in
+EOF
+
+red slab src/db.rs db::loom_models::a_slab_is_given_up_or_taken_of_never_both \
+  " beside " <<'EOF'
+            if !full {
+                open.unlink(h);
+            }
+            self.slabs
+=>
+            let _ = full;
+            self.slabs
 EOF
 
 red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for \

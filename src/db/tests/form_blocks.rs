@@ -140,3 +140,31 @@ fn a_trim_for_a_room_takes_the_idle_blocks() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The segment work's loop looks again on its clock while the pool holds an
+/// idle block, whether a trim is on or not, and lets the clock go at the
+/// look that finds the store as the one before it did and gives them all.
+#[test]
+fn the_loop_keeps_its_clock_while_a_block_lies_idle() {
+    for stride in [32 << 20, 0] {
+        let (mut db, d) = fixture("form-blocks-clock", Upkeep::Inline, stride);
+        let sh = db.shared.clone();
+        let own = sh.own();
+        drop(FormBuf::<u8>::with_capacity(64 << 10, own.form_pool()));
+        let pool = own.formed().expect("made by the first");
+        assert!(pool.idle_bytes() > 0, "premise");
+        let MaintHome::Here(m) = &mut db.maint else {
+            unreachable!("inline")
+        };
+        let now = std::time::Instant::now() + 10 * SHORT_LOOK_PERIOD;
+        m.trim_stands = None;
+        m.trim_ask(now);
+        assert!(pool.idle_bytes() > 0, "too few looks to give any");
+        assert!(m.trim_clock, "a stride of {stride}");
+        m.trim_ask(now + SHORT_LOOK_PERIOD);
+        assert_eq!(pool.idle_bytes(), 0);
+        assert!(!m.trim_clock, "nothing left to look for");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

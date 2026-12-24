@@ -15,7 +15,8 @@
 //! - a stripe's holds exclude each other, and a reader never keeps a copy
 //!   a hold overlapped (`a_stripe_*`);
 //! - a block of the forms' pool is one buffer's at a time, or the hand's
-//!   that gives its pages back (`a_forms_block_*`);
+//!   that gives its pages back (`a_forms_block_*`), and a slab of parts is
+//!   given up or has a part out, never both (`a_slab_*`);
 //! - a read under a commit's mark finds what was stored in the table before
 //!   that mark (`a_read_beside_a_dropped_batch_*`).
 //!
@@ -30,7 +31,7 @@ use super::{
     publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in,
     seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over,
     sweep_quiet_lists, take_waiting, write_begins, write_is_out, write_nests, write_reads_closed,
-    Class, CommitMarks, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
+    Class, CommitMarks, Parts, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN, SLAB_BYTES,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -852,6 +853,52 @@ fn a_forms_block_is_one_hands_at_a_time() {
         looker.join().unwrap();
         assert_eq!(class.take(), Some(had), "the block lost");
         assert_eq!(class.take(), None, "the block twice");
+    });
+}
+
+/// A slab's memory: `len` bytes from a multiple of `len`.
+struct Slab(std::ptr::NonNull<u8>, std::alloc::Layout);
+
+impl Slab {
+    fn new(len: usize) -> Slab {
+        let of = std::alloc::Layout::from_size_align(len, len).unwrap();
+        // SAFETY: a layout of some length.
+        let p = unsafe { std::alloc::alloc_zeroed(of) };
+        Slab(std::ptr::NonNull::new(p).expect("a slab's bytes"), of)
+    }
+}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        // SAFETY: made in `new` with this layout.
+        unsafe { std::alloc::dealloc(self.0.as_ptr(), self.1) };
+    }
+}
+
+/// The last part of a slab out given back beside a take of another: the
+/// taker has a part of the slab, whose head it finds as the giver left it,
+/// or none and the slab is the giver's, a block nobody has. Never both.
+#[test]
+fn a_slab_is_given_up_or_taken_of_never_both() {
+    model(2, || {
+        let slab = Slab::new(SLAB_BYTES);
+        let parts = Arc::new(Parts::new());
+        let had = parts.take_of(slab.0, 1024) as usize;
+        let p = parts.clone();
+        let taker = loom::thread::spawn(move || p.take(1024).map(|p| p as usize));
+        // SAFETY: the part taken above, which nobody else has.
+        let up = unsafe { parts.put(had as *mut u8, 1024) };
+        let got = taker.join().unwrap();
+        assert!(up.is_some() != got.is_some(), "{up:?} beside {got:?}");
+        if let Some(p) = got {
+            // SAFETY: the taker's, which has done with it.
+            let up = unsafe { parts.put(p as *mut u8, 1024) };
+            assert_eq!(up, Some(slab.0), "the last part's");
+        }
+        assert!(
+            parts.take(1024).is_none(),
+            "a slab given up is still listed"
+        );
     });
 }
 

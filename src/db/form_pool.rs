@@ -56,7 +56,7 @@ const PARTS: [usize; 14] = [
 /// The class of the blocks parts are cut from, and their length, which such
 /// a block starts at a multiple of.
 const SLAB: usize = 6;
-const SLAB_BYTES: usize = SIZES[SLAB];
+pub(super) const SLAB_BYTES: usize = SIZES[SLAB];
 
 /// Where a slab's first part starts: past its `Head`, on a line of its own.
 const PARTS_AT: usize = 64;
@@ -67,7 +67,7 @@ const CHUNK: usize = 1 << 20;
 /// The least of a class's idle bytes one look gives back, where as many lie
 /// idle; and the part of them it gives back where that is more.
 const LOOK_LEAST: usize = 4 << 20;
-const LOOK_PART: usize = 8;
+const LOOK_PART: usize = 2;
 
 /// The class of a buffer of `bytes`, none where it is no block.
 #[inline]
@@ -215,7 +215,7 @@ struct Head {
 
 /// The slabs of one length of part that have one to give.
 #[repr(align(128))]
-struct Parts {
+pub(super) struct Parts {
     open: Mutex<Open>,
     /// The bytes of the slabs, and of the parts of them that are out.
     slabs: AtomicUsize,
@@ -286,7 +286,7 @@ impl Open {
 }
 
 impl Parts {
-    fn new() -> Parts {
+    pub(super) fn new() -> Parts {
         Parts {
             open: Mutex::new(Open(std::ptr::null_mut())),
             slabs: AtomicUsize::new(0),
@@ -299,7 +299,7 @@ impl Parts {
     }
 
     /// A part of `size` bytes of a slab that has one.
-    fn take(&self, size: usize) -> Option<*mut u8> {
+    pub(super) fn take(&self, size: usize) -> Option<*mut u8> {
         let mut open = self.lock();
         let h = open.0;
         // SAFETY: the first of the list, by its lock.
@@ -310,7 +310,7 @@ impl Parts {
 
     /// `slab`, a block nobody else has, made one of this length's, and its
     /// first part.
-    fn take_of(&self, slab: NonNull<u8>, size: usize) -> *mut u8 {
+    pub(super) fn take_of(&self, slab: NonNull<u8>, size: usize) -> *mut u8 {
         let h = slab.cast::<Head>().as_ptr();
         self.slabs.fetch_add(SLAB_BYTES, AtomicOrdering::Relaxed);
         self.out.fetch_add(size, AtomicOrdering::Relaxed);
@@ -334,7 +334,7 @@ impl Parts {
     ///
     /// # Safety
     /// `p` is a part of `size` bytes of this length's that nobody has.
-    unsafe fn put(&self, p: *mut u8, size: usize) -> Option<NonNull<u8>> {
+    pub(super) unsafe fn put(&self, p: *mut u8, size: usize) -> Option<NonNull<u8>> {
         let at = p as usize % SLAB_BYTES;
         let mut open = self.lock();
         self.out.fetch_sub(size, AtomicOrdering::Relaxed);
@@ -1009,16 +1009,19 @@ mod tests {
             busy();
             assert_eq!(p.look(), 0, "asked for since the look before the last");
         }
-        let mut given = 0;
+        // All but what is used, a half and then the least a look gives.
+        let least = LOOK_LEAST / SIZE;
+        let mut due = n - 10;
+        assert!(due / LOOK_PART > least && due - due / LOOK_PART > least);
         for _ in 0..3 {
             busy();
-            let g = p.look();
-            assert!(g <= LOOK_LEAST, "{g} at one look");
-            given += g;
+            let gives = (due / LOOK_PART).max(least).min(due);
+            assert_eq!(p.look(), gives * SIZE, "of {due}");
+            due -= gives;
         }
+        assert_eq!(due, 0);
         busy();
-        p.look();
-        assert_eq!(given, (n - 10) * SIZE, "all but what is used");
+        assert_eq!(p.look(), 0);
         assert_eq!(p.idle_bytes(), 10 * SIZE);
         assert_eq!(resident(p), 20 * SIZE);
         assert_eq!(p.release(), 10 * SIZE);
