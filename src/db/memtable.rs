@@ -7306,17 +7306,19 @@ impl MemTable {
                     }
                 } else {
                     let r = ((low - 1) * 8) as usize;
-                    // One reservation holds the header and the key, so the
-                    // block that holds the one holds the other.
-                    let (b, w) = self.vals.block(r, REC_HDR + key.len());
+                    // The header alone: the record's key may be shorter than
+                    // the one asked for, and the record its block's last.
+                    let (b, w) = self.vals.block(r, REC_HDR);
                     // SAFETY: inside the block, as `block` checked for the
-                    // header and a key of this length; a record's header and
-                    // key are written before its slot names it.
+                    // header, which is written before its slot names it.
                     let p = unsafe { b.add(w) } as *const u8;
                     self.ask_record(p, key.len());
                     let klen = unsafe { std::ptr::read_unaligned(p.add(REC_KLEN) as *const u16) };
                     if usize::from(klen) == key.len() {
-                        // SAFETY: as above, the key's `klen` bytes.
+                        // SAFETY: the record's own key, of the length its
+                        // header says: one reservation holds the two, so the
+                        // block that holds the one holds the other, and both
+                        // are written before the slot names the record.
                         let k = unsafe { std::slice::from_raw_parts(p.add(REC_HDR), key.len()) };
                         if crate::flatindex::key_eq(k, key) {
                             return Ok(Some((r, p)));
