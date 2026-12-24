@@ -116,9 +116,7 @@ back while the read is under way.
   fails the commit that would have carried it. `rollback` drops what is
   staged. A failed sync is the exception: no read returns that batch again
   until the store is reopened, and only then is it known whether the device
-  holds it. One case is open (`ROADMAP.md`): a handle under `Isolation::Dirty`
-  that scanned the batch while it was staged in an ordered load may return it
-  again.
+  holds it.
 - A failed sync of any of the store's files, a seal that fails, and a
   write that cannot be put back are kept: from then on the store refuses
   every commit, `sync`, `flush` and `settle`, in the failure's own words,
@@ -280,13 +278,14 @@ refused until the store is reopened.
   the machine's where it has none. State `Options::memory_budget` where the
   process has other uses for its memory or opens several stores. The files are
   read through mappings and are the kernel's page cache.
-- **Threads.** Two while it is open, `supdb-maint` and `supdb-upkeep`, and a
-  third under a cipher, `supdb-pager`; `supdb-trim` from the first time memory is
-  found short; others while a seal, a merge or a layout is made. Every name
+- **Threads.** `supdb-maint` while it is open, `supdb-upkeep` from its first
+  commits on, and a third under a cipher, `supdb-pager`; `supdb-trim` from the
+  first time memory is found short; others while a seal, a merge or a layout is made. Every name
   starts with `supdb-`, and at rest all sleep.
 - **Signals.** It installs no handler and blocks no signal. Its threads take the
-  signal mask of the thread that opens the store, so a program that handles
-  signals on one thread blocks them before the open.
+  signal mask of the thread that makes them: the one that opens the store, and
+  later the one that writes to it. A program that handles signals on one thread
+  keeps them blocked on every thread that uses the store.
 - **The heap.** With glibc 2.33 or later, a store that finds memory short calls
   `malloc_trim`, which gives back the free pages of the whole process's heap.
 - **The environment.** It reads no variable.

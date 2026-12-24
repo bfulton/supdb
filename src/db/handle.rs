@@ -2211,6 +2211,10 @@ impl Reader {
     /// that holds no frames (`Options::held_frames` off), where a table is
     /// shared with the handle that writes, or `Options::shared_writers`.
     ///
+    /// Made from inside a read's callback, it moves the handle's own reads:
+    /// those begun after it, until the outermost read ends, are of the store
+    /// as it stood at the write.
+    ///
     /// `value` put to `key` from this handle's thread, beside the writer and
     /// every other handle that writes, with no lock between them. Every read
     /// takes it as it lands, and nothing of it is promised until the store's

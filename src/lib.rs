@@ -48,7 +48,7 @@
 //!
 //! ## Platforms and features
 //!
-//! The engine runs on little-endian Unix. Picking a layout at run time and
+//! The engine runs on 64-bit little-endian Unix. Picking a layout at run time and
 //! encrypting a live store need Linux. The reader alone also builds for
 //! `wasm32-unknown-unknown`. The `cipher` feature adds a live store under a
 //! cipher the caller supplies.
@@ -77,13 +77,12 @@
 //! - A read (`Reader::read_all`, `count`, `scan`, `scan_range`, `scan_prefix`,
 //!   `scan_page`, `cursor`)
 //!   made from inside a read's callback, or while a [`Cursor`] of the handle
-//!   stands, answers what it would outside one. It reads under the
-//!   isolation, and at the state and the commit, the outermost read began
-//!   under. A handle that writes there (`Reader::put`) moves its own reads:
-//!   those it begins after the write, until the outermost read ends, are of
-//!   the store as it stood at the write. A scan made from inside a scan's callback merges the store's
-//!   sources and takes nothing from the scans' block cache, so a key costs
-//!   it more than it costs the same scan made outside.
+//!   stands, is part of that read or cursor. It reads under the isolation,
+//!   and at the state and the commit, the outermost one began under, so
+//!   under [`Isolation::Latest`] it does not see a commit made since. A scan
+//!   made from inside a scan's callback merges the store's sources and takes
+//!   nothing from the scans' block cache, so a key costs it more than it
+//!   costs the same scan made outside.
 //! - `Reader::snapshot`, `release` and `set_isolation`, called there, are
 //!   the handle's from the call on: a read begun after the call, inside
 //!   the callback or after it, reads as a read begun at the call. The read

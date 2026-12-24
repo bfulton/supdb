@@ -426,10 +426,11 @@ The symbols of the [cost tables](design.md#amplification):
   design.
 - **door.** The rule that every file, mapping, advice, sync and `/proc` read
   in the library goes through seven modules: `vault`, `bytes`, `pager`,
-  `crypt`, `dirkey`, `blocks` and `onefile` (`scripts/door/`,
-  `tests/data/door.txt`).
+  `crypt`, `dirkey`, `blocks` and `onefile` (`scripts/door/`), apart from the
+  places `tests/data/door.txt` lists.
 - **wall.** The rule that no form module names the encryption and no
-  encryption module names a form (`tests/data/couplings.txt`).
+  encryption module names a form, apart from the places
+  `tests/data/couplings.txt` lists.
 
 ## Checks
 
