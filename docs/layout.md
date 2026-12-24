@@ -896,7 +896,7 @@ The finished file is linked under a `seg-` name, or a `pcs-` one once the store 
 
 ### 7.7 The range an open notes, `cov-<a>-<b>`
 
-`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32 of the key. An open refuses a note whose CRC fails, or whose key is in no named segment, unless the run's temp file still holds all `b - a` records. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
+`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32C of the key. An open refuses a note whose CRC fails, or whose key is in no named segment, unless the run's temp file still holds all `b - a` records. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
 
 ## 8. Ordered index `ord-<id>-<end>.oidx`
 

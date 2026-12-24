@@ -1616,9 +1616,18 @@ pub struct Options {
     #[doc(hidden)]
     pub forms_settle_builds_filed: bool,
     /// Who keeps the writer's upkeep current (`Upkeep`): by default a thread
-    /// of the store's own at level 1, to which every commit hands its writes
-    /// and for which none waits, so no write pays for the reads and the first
-    /// reads after a burst pay for what the thread has not yet filed.
+    /// of the store's own at level 1, to which the commits hand their writes.
+    ///
+    /// With no scan near, no commit waits for it, and the first reads after
+    /// a burst pay for what the thread has not yet filed. With a scan within
+    /// the last two stores' worth of writes and the store in memory, a
+    /// commit that syncs returns once the thread trails it by at most a
+    /// quarter of a percent of the store's keys, or by its own batch where
+    /// that is more, and by nothing where a scan has usually come next. One
+    /// that does not sync files its writes itself where a scan came since
+    /// the last commit, and a batch of 256 writes or more whenever scans are
+    /// near, except under `SyncPolicy::Explicit`, whose large batches the
+    /// thread files.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
     /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL`

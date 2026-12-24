@@ -405,8 +405,23 @@ def selftest_runs():
     assert read({WAL: before, RUN: run(7, [A, B])}) == (ONE, 9)
     assert read({WAL: before, RUN: run(7, [A, B])}, seg) == (ONE, 9)
     assert read({WAL: before, cov: A}, seg) == (ONE, 9)
-    # A run below what the slot covers holds nothing the segments do not.
     other = [("seg-00000009-0000000000000005.sup", seg[0][1])]
+    # The same with the key behind its magic and CRC, and with no key, which
+    # says nothing of a delete.
+    note = b"SUPDBCOV" + struct.pack("<I", crc32c(A)) + A
+    assert read({WAL: after, cov: note}, seg) == (want, 12)
+    assert read({WAL: before, cov: note}, seg) == (ONE, 9)
+    assert read({WAL: before, cov: b""}, seg) == ({A: [b"r"]}, 9)
+    # A note whose CRC fails, one with no key behind its magic, one of a key no
+    # named segment has: refused, unless a file of the run has every record.
+    torn = note[:8] + b"\0" + note[9:]
+    assert torn != note
+    for bad in (torn, note[:12], note[:10], b"zz", note[:8] + struct.pack("<I", crc32c(b"zz")) + b"zz"):
+        refused("no file of the run has its records", {WAL: before, cov: bad}, seg)
+        refused("no file of the run has its records", {WAL: before, cov: bad, RUN: run(7, [A])}, other)
+        assert read({WAL: before, cov: bad, RUN: run(7, [A, B])}, []) == (ONE, 9)
+    assert read({WAL: before, cov: b"", RUN: run(7, [A, B])}, []) == (ONE, 9)
+    # A run below what the slot covers holds nothing the segments do not.
     assert read({RUN: run(3, [A, B])}, other) == (ONE, 5)
     # And one whose range is noted, under a segment of another id.
     assert read({WAL: after, cov: A, RUN: run(7, [A, B])}, other) == (want, 12)
@@ -1054,6 +1069,15 @@ def walk_run(d, name):
     return note, batches, commit, named
 
 
+def run_range_key(d):
+    """Section 7.7: the key a `cov-` file holds, empty where it holds none and
+    None where its CRC fails."""
+    if d[:8] != b"SUPDBCOV":
+        return d
+    key = d[12:]
+    return key if key and u32(d, 8) == crc32c(key) else None
+
+
 def noteless_names_a_sync(d):
     """Section 7.3 step 1: whether a marker of a run with no valid note names
     a sync. With no seed a marker is known by its length and count alone."""
@@ -1527,6 +1551,22 @@ class Store:
                 self.notes.append("zpg %08d: %s form" % (sid, form))
 
     # -- section 7
+    def range_held(self, nm, a, b):
+        """Section 7.7: whether the named segments hold the run of `nm`'s
+        range. False where the run's own file is to be taken again."""
+        runs = [d for n in self.names if n.startswith("direct-") and n.endswith(".tmp")
+                for d in [self.read(n)] if d]
+        again = [w for w in (walk_run(d, nm) for d in runs) if w and w[0][1] == a]
+        key = run_range_key(self.read(nm))
+        if key == b"" and not again:
+            return True
+        if key and any(k == key for _, seg in self.segs for k, _, _ in seg.kv):
+            return True
+        need(any(sum(map(len, w[1])) >= b - a for w in again),
+             "%s: %s, and no file of the run has its records" % (
+                 nm, "a damaged note" if key is None else "its key is in no named segment"))
+        return False
+
     def walk_runs(self):
         """Sorts the runs by section 3.6: `runs` holds the ones the walk may
         take, by start, and `held` the ranges [a, b) whose records the named
@@ -1539,8 +1579,8 @@ class Store:
         for nm in self.names:
             if nm.startswith("cov-"):
                 a, b = (int(x) for x in nm[4:].split("-"))
-                if b > covered:
-                    self.held.append((a, b, self.read(nm) or None))
+                if b > covered and self.range_held(nm, a, b):
+                    self.held.append((a, b, run_range_key(self.read(nm)) or None))
         noted = [(a, b) for a, b, _ in self.held]
         for nm in self.names:
             if not (nm.startswith("direct-") and nm.endswith(".tmp")):

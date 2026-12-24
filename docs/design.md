@@ -1,8 +1,7 @@
 # Design
 
-[The glossary](glossary.md) defines its words and opens with [a
-table](glossary.md#the-standard-terms) from the standard terms of the
-literature to the ones used here. [The file layout](layout.md) gives every file
+[The glossary](glossary.md) defines its words and opens with [the literature's
+terms](glossary.md#the-standard-terms) beside the ones used here. [The file layout](layout.md) gives every file
 of a store in the clear to the byte. [`docs/measurements.md`](measurements.md)
 holds the measurements behind the decisions, each as the command that
 reproduces it at a commit, [`bench/DESIGN.md`](../bench/DESIGN.md) says how a
@@ -59,17 +58,15 @@ It departs from a textbook LSM-tree in five ways, each known from elsewhere.
 | **A partition can have a second layout.** The engine builds a compressed layout, or a plain array of values, beside a partition's own file, and switches back when it does not pay ([Forms](#forms)). | [fractured mirrors](https://www.vldb.org/conf/2002/S12P03.pdf), which keep a table in two layouts |
 | **The page cache is the buffer pool, and readers use epochs.** Files are read through `mmap` ([the objections](#reading-through-a-mapping)). A read pins an epoch and follows one pointer to an immutable version, with no lock and no reference count. | LMDB; [epoch-based reclamation](https://www.cl.cam.ac.uk/techreports/UCAM-CL-TR-579.html) (Fraser, 2004) |
 
-What this engine adds to them is choosing its partitions' layout while it runs,
-from the faults it measures, keeping the original beside the second layout, and
+This engine adds the choice of its partitions' layout while it runs, from the
+faults it measures, keeping the original beside the second layout, and
 pricing the switch by [ski rental](https://arxiv.org/abs/2002.05808). The
-nearest work is in [Related systems](#related-systems).
+nearest work is under [Related systems](#related-systems).
 
-The store pays in bytes on disk. Every quantity the design is
-willing to lose is in
-[`bench/DESIGN.md`](../bench/DESIGN.md#acceptable-losses), with what the loss
-buys.
-
-The README says [when not to use it](../README.md#when-not-to-use-it).
+The store pays in bytes on disk.
+[`bench/DESIGN.md`](../bench/DESIGN.md#acceptable-losses) gives every quantity
+the design is willing to lose and what the loss buys, and the README says [when
+not to use it](../README.md#when-not-to-use-it).
 
 ## The data model and the API
 
@@ -83,8 +80,9 @@ is staged first; `rollback`, a `commit` that fails, and a `Db` dropped without
 compare-and-set on a key's newest value.
 
 `read_all` hands a key's values to a callback in the order they were
-written, `count` counts them without reading them, and `scan` hands over keys from a starting key in key order. `flush` is a `sync` that also
-writes the commits into segments.
+written, `count` counts them without reading them, and `scan` hands over keys from a
+starting key in key order. `flush` is a `sync` that also writes the commits into
+segments.
 
 **Isolation.** Writes are serial: there is one `Db`, and a `Txn` borrows it
 exclusively, so no two transactions that write overlap. The `Db` reads its
@@ -142,21 +140,21 @@ were acknowledged.
 | `direct-<id>.tmp` | a run of ordered ingest: the log of the commits in it |
 | `*.tmp` | any other file before its rename |
 | `store.one` | the data file of a store kept in one file |
-| `cov-*`, `wal-<id>.aside`, `<name>.guard`, `dir-lost` | left by a recovery; each is in the glossary |
+| `cov-*`, `wal-<id>.aside`, `<name>.guard`, `dir-lost` | left by a recovery, or made after a failed sync of the directory; each is in the glossary |
 
 The manifest names the live segments and the log sequence they cover. The log,
 or a run of ordered ingest, holds every commit past that sequence that has been
 written out ([Writing](#writing) says which wait). A segment the manifest does
 not name is either a closed run, whose commits past the manifest's sequence the
 open replays, or left over from an interrupted flush or merge, which the open
-removes. An ordered index and a form file are functions of their segment: no
-manifest names them, each is checked against its segment where it is opened,
+removes. An ordered index and a form file are functions of their segment: in a
+store of files no manifest names them, each is checked against its segment where it is opened,
 and each is made again or set aside where it is missing or fails its check.
 
 A file the store has named never changes. New bytes go to a new file, which
 is renamed into place. That lets a checkpoint share segments by hard link,
-and lets a reader map a segment with no lock. The log and the manifest's two
-slots are the files written in place.
+and lets a reader map a segment with no lock. The log, the manifest's slots, an
+open run and `store.one` are the files written in place.
 
 A store may instead keep its segments, ordered indexes and form files as
 extents of one data file (`Options::one_file`). Each manifest slot then
@@ -182,7 +180,7 @@ The hash table has 8-byte slots, each a tag and the offset of the key's
 record, and is at most three-quarters full. A point read hashes the key,
 probes the table and compares the key in the record it lands on. A run of up
 to `Options::inline_bytes` (256) is in the record itself, so reading it
-touches no block. A key that is not there ends at an empty slot, so a
+touches no block. An absent key ends at an empty slot, so a
 partition needs no filter in front of it. The hash is keyed by a seed the
 segment carries, so keys cannot be chosen in advance to share a slot.
 
@@ -208,9 +206,9 @@ manifest says what it covers with one number. The same writes go to the
 
 The log is laid in 4,096-byte pages. Each page begins with a header that
 names the sequence that was durable when the header was last written. That
-tells damage from a torn tail at open: a commit that a header names was
-durable, so losing it is damage and the open refuses, while the last commit
-may have been torn by the crash and ends the log before it.
+tells damage from a torn tail at open: a commit a header names was durable, so
+losing it is damage and the open refuses, while the last commit may be torn and
+ends the log before it.
 
 When the live table reaches the **seal threshold**, the commit freezes it,
 starts a new one, and hands the **frozen table**, an immutable memtable, to
@@ -221,7 +219,9 @@ version, a **landing**, in the order the seals were handed out and in two
 steps: readable, when readers see them and the frozen table is let go, and
 durable, when their syncs have returned and a manifest names them. Commits
 go on while seals run. At most three frozen tables stand at once
-(`FROZEN_CAP`), and the writer waits when that list is full.
+(`FROZEN_CAP`). The writer waits when that list is full, when the tables' bytes
+pass `Options::frozen_bytes`, or, near the memory's limit, when merges have
+fallen too far behind.
 
 The log is rotated by size, not by a seal. A log file is retired once a
 durable manifest covers every record in it, and is kept to be written over
@@ -362,9 +362,10 @@ and writes both.
 
 These leave out the format's own overhead, and the forms a merge builds again
 where a form serves. [Pairings](measurements.md#bytes-the-device-writes-beside-rocksdb)
-count the device's bytes to three million keys, beside RocksDB's. A leveled
-LSM-tree bounds the factor by adding levels; this one grows the memtable, and so
-keeps the one level a read has to probe.
+count the device's bytes to three million keys: 1.4 to 2.9 times RocksDB's for a
+shuffled load or random updates, two thirds of them for an ordered load. A
+leveled LSM-tree bounds the factor by adding levels; this one grows the
+memtable, and so keeps the one level a read has to probe.
 **Past about 9 GiB the table stands still and the factor grows with the
 store:** in the suite's shape, 16-byte keys and 100-byte values, the model
 gives 6 at 10 GiB, 35 at 100 GiB and 330 at 1 TiB. Under a memory limit the
@@ -382,10 +383,9 @@ their range is merged; the outputs of a merge beside its inputs, until it
 lands; the log and one retired file of it; and a compact form where one is
 built, which is a second copy.
 
-**A held snapshot** keeps every file, table and version that was retired
-after it was taken, until it is released. Rewriting the store under a
-snapshot therefore keeps the old store as well. The writer never waits for
-it.
+**A held snapshot** keeps every file, table and version retired after it was
+taken, until it is released: a store rewritten under one keeps the old store as
+well. The writer never waits for it.
 
 ## Forms
 
@@ -408,9 +408,9 @@ built from the segment, and can be dropped and built again. Two are built:
   one value, all of one width, inline and of at most a page. A variant for
   numbers with gaps is off by default (`Options::zpages_stride_sparse`).
 
-Two layouts that are both read need the memory of both. The layout is therefore
-chosen for the workload and not for the operation: one store-level word, the
-gate, says whether reads go to the raw form or to the form files. Within that,
+Two layouts that are both read need the memory of both, so the layout is chosen
+for the workload, not the operation: one store-level word, the gate, says
+whether reads go to the raw form or to the form files. Within that,
 a partition's form file is compact or stride, and where memory is left over the
 partitions whose reads cost the most are served raw.
 
@@ -499,8 +499,8 @@ check segments at an open. Under a cipher one more evicts plaintext.
 
 ## Crashes
 
-Crash safety is an order of steps, chosen so that a crash between any two
-leaves a state the open understands.
+Crash safety is an order of steps: a crash between any two leaves a state the
+open understands.
 
 - **A commit** is a log append and one sync, or in a run of ordered ingest in
   the clear an append and a sync of the run's file. The batch is durable whole,
@@ -550,28 +550,27 @@ same](rust.md#damage).
 ## Memory
 
 Segments are read through mappings, so their bytes are the kernel's page
-cache, shared between processes and taken back under pressure. The process
+cache, taken back under pressure. The process
 holds the tables, a sorted view of them for scans, the block cache (merged
 results of scans, no [disk blocks](glossary.md#the-standard-terms)), the filters,
 and what seals and merges have in flight. Frozen tables have a budget
 (`Options::frozen_bytes`), the writer's block cache another, and the callers'
-handles twice that at most (`Options::scan_cache_bytes`). Each starts from an
+handles at most twice that (`Options::scan_cache_bytes`). Each starts from an
 eighth of memory, and the block cache grows into what the store's files leave
 free.
 
 ### Reading through a mapping
 
 [Crotty, Leis and Pavlo](https://www.cidrdb.org/cidr2022/papers/p13-crotty.pdf)
-(CIDR 2022) give four reasons not to use `mmap` in a database. Each, and where
-this store stands:
+(CIDR 2022) give four reasons not to use `mmap` in a database. This store's
+answers:
 
 - **Transactional safety.** The kernel may write a dirty mapped page back
-  before its transaction commits. Here file mappings are read-only and a named
-  file never changes. All writes to files go through write calls and explicit
-  syncs, so there is no dirty mapped page to write back.
+  before its transaction commits. Here file mappings are read-only, a named file
+  never changes, and every write is a write call and an explicit sync.
 - **I/O stalls.** A read of a page that is not in memory is a page fault, and
-  it blocks the calling thread. There is no asynchronous read: a caller that
-  wants several in flight uses several threads. Mappings are advised as random
+  it blocks the calling thread. A caller that wants several in flight uses
+  several threads. Mappings are advised as random
   for point reads and short scans, and as the kernel's default for long ones
   (`ReadAdvice::Adaptive`), out of core a scan asks for its pages ahead
   with `MADV_WILLNEED`, and the compact form takes a point read to one page.
@@ -604,7 +603,8 @@ a store that encrypts its own files and decrypts each chunk into a cache of
 its own (`Encryption::Cipher`).
 
 A store in the clear runs no instruction for any of this on a read, which the
-`cost` check counts by function. Two rules keep the third apart. The **door**:
+`cost` check counts by function. Two rules keep the third apart, but for the
+places `tests/data/door.txt` and `tests/data/couplings.txt` list. The **door**:
 every file, mapping, advice, sync and `/proc` read in the library goes through
 seven modules, which a lint holds. The **wall**: no module of the forms names
 the encryption, and none of the encryption names a form.

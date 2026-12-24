@@ -259,10 +259,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   across the return. Done when that state is carried or the return waits for
   it, and the form tests of `tests/zpages.rs` pass with the check at first read
   as the default.
-- **A staged batch a dirty handle scanned, after a failed sync.** A handle
-  under `Isolation::Dirty` that scanned a batch staged on an ordered run scans
-  it still after its commit failed, where every other read has lost it. Done
-  when it loses it too.
 - **The rest of the unsafe code under Miri.** The `miri` group runs the key
   index, the block decoder and a segment's reads. Not run under it: `reserve`,
   `crypt`, `ordindex`, `block`, and in the store the radix index, the memtable
