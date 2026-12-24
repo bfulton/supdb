@@ -2172,7 +2172,9 @@ pub(super) struct TrimSlot {
 /// the stride is zero: one thread for whoever frees forms to ask, and a
 /// request made before it starts is waiting for it (`Shared::trim_wanted`).
 pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
-    if opts.forms_trim_bytes == 0 {
+    // A forked child has none of the store's threads and takes none of its
+    // locks.
+    if opts.forms_trim_bytes == 0 || shared.forked.here() {
         return;
     }
     let mut slot = shared.trimmer.lock().unwrap_or_else(|e| e.into_inner());
@@ -2540,6 +2542,14 @@ impl RetireList<RetiredForm> {
 }
 
 impl<T> RetireList<T> {
+    /// The list emptied and nothing of it freed, by stores to its own words
+    /// alone: what a child is left with as it is forked.
+    pub(super) fn leave(&self) {
+        self.head
+            .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+        self.len.store(0, AtomicOrdering::Relaxed);
+    }
+
     pub(super) fn new() -> RetireList<T> {
         RetireList {
             alone: |_| {},

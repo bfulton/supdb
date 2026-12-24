@@ -44,7 +44,89 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
         db.commit().unwrap();
     }
     assert!(db.direct.is_some(), "premise: a run is open");
-    let (blocks, pieces) = (db.shared.block_pool.clone(), db.shared.piece_pool.clone());
+    forked_beside_held_locks(&db, |db| drop(db));
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The same of the memory a scan of the writer's left with it, the last
+/// holder of a frozen table's snapshot, and of what the parent had replaced
+/// and a handle still held: a commit refused in the child sweeps it, and the
+/// handle's leave does, which starts no trim thread there either.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_child_frees_nothing_its_parent_had_replaced() {
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-retired-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        seal_bytes: 64 << 20,
+        forms_trim_bytes: 1,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    let write = |db: &mut super::Db| {
+        for i in 0..8000u32 {
+            let k = i.wrapping_mul(2_654_435_761);
+            db.append(format!("k{k:011}").as_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+        db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+    };
+    write(&mut db);
+    let h = db.reader().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Forms published over the partitions, for the snapshot's end to free:
+    // a handle's scans beside commits.
+    for _ in 0..4 {
+        for i in 0..100u32 {
+            let k = (i * 80).wrapping_mul(2_654_435_761);
+            db.append(format!("k{k:011}").as_bytes(), &[8; 100]);
+        }
+        db.commit().unwrap();
+        h.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+    }
+    db.settle().unwrap();
+    {
+        let _op = db.op();
+        let forms = &db.state().forms_bytes;
+        let bytes = forms.load(super::AtomicOrdering::Relaxed);
+        assert!(bytes > 0, "premise: forms published");
+    }
+    h.snapshot();
+    db.flush().unwrap();
+    write(&mut db);
+    db.flush().unwrap();
+    assert!(
+        db.shared.retired.len.load(super::AtomicOrdering::Relaxed) > 0,
+        "premise: a state replaced and held"
+    );
+    // Staged here: a child's own write may wait for such a lock.
+    db.append(b"z", b"z");
+    // A child each.
+    forked_beside_held_locks(&db, |db| drop(db));
+    forked_beside_held_locks(&(&db, &h), |(db, _)| {
+        // SAFETY: the child's copy, which ends with it.
+        let mut db = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(db) });
+        assert!(db.commit().is_err());
+    });
+    forked_beside_held_locks(&(&db, &h), |(_, h)| {
+        // SAFETY: as above.
+        drop(unsafe { std::ptr::read(h) });
+    });
+    drop(h);
+    db.rollback().unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `child` run on a copy of `of` in a forked child, every lock the store's
+/// memory goes back through, and its trim thread's, held by another thread of
+/// this process at the fork.
+#[cfg(target_os = "linux")]
+fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
+    let shared = of.store();
+    let (blocks, pieces) = (shared.block_pool.clone(), shared.piece_pool.clone());
     let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
     let status = std::thread::scope(|s| {
         s.spawn(|| {
@@ -52,6 +134,7 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
                 super::blocks::hold_live(),
                 blocks.as_ref().map(|p| p.hold()),
                 pieces.as_ref().map(|p| p.hold()),
+                shared.trimmer.lock().unwrap(),
             );
             held.wait();
             forked.wait();
@@ -63,7 +146,7 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
             // SAFETY: calls with no memory of this process's in them.
             unsafe {
                 libc::alarm(10);
-                drop(std::ptr::read(&db));
+                child(std::ptr::read(of));
                 libc::_exit(0);
             }
         }
@@ -74,8 +157,26 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
         status
     });
     assert_eq!(status, 0, "the child's end: 14 is its alarm");
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What `forked_beside_held_locks` copies: a store, or one with a handle.
+#[cfg(target_os = "linux")]
+trait HasStore {
+    fn store(&self) -> std::sync::Arc<super::Shared>;
+}
+
+#[cfg(target_os = "linux")]
+impl HasStore for super::Db {
+    fn store(&self) -> std::sync::Arc<super::Shared> {
+        self.shared.clone()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl HasStore for (&super::Db, &super::Reader) {
+    fn store(&self) -> std::sync::Arc<super::Shared> {
+        self.0.shared.clone()
+    }
 }
 
 /// The store's writer key, and the proof it lends, are one each: the
