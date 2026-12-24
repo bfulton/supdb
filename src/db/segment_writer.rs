@@ -4510,9 +4510,7 @@ impl std::fmt::Debug for JobBuffers {
 ///
 /// Compression is deliberately not here. It is a property of one file rather
 /// than of the engine's configuration, so `SegmentWriter::set_compress` takes
-/// it; a field on this struct would be read by nothing and would silently do
-/// nothing, which is how `tests/ranges.rs` came to check the plain path while
-/// claiming to check the compressed one.
+/// it.
 #[derive(Clone, Debug)]
 pub struct SegmentOptions {
     /// Target size of a compression block. Bigger compresses better and costs
@@ -4524,10 +4522,7 @@ pub struct SegmentOptions {
     ///
     /// On by default: without it a bit flip, a torn write or a reused slot
     /// returns silently wrong data, because LZ4 decodes many corrupted inputs
-    /// into plausible bytes. The knob exists so the cost can be measured
-    /// honestly -- both arms in one process, interleaved -- rather than by
-    /// comparing two runs taken hours apart, which measures the machine as
-    /// much as the code.
+    /// into plausible bytes. Off, it prices the checksums.
     ///
     /// Each writer's own: a segment written with it off says so in its
     /// superblock, and every reader then reads that file's blocks unverified

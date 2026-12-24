@@ -837,14 +837,15 @@ pub(super) fn no_store(dir: &Path, names: &[String], verdict: &DirVerdict) -> st
         }
         _ => format!("files of another, {}", dir_found(names)),
     };
+    let made = match verdict {
+        DirVerdict::Empty | DirVerdict::Unfinished => "Db::create makes a store there",
+        _ => "Db::create makes a store in an empty directory",
+    };
     crate::error::marked(
         crate::ErrorKind::NoStore,
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!(
-                "no store at {}: {found}; Db::create makes the store there",
-                dir.display()
-            ),
+            format!("no store at {}: {found}; {made}", dir.display()),
         ),
     )
 }

@@ -226,7 +226,19 @@ fn a_path_that_is_no_store_is_named() {
         ErrorKind::Io,
         &["looking for", &at],
     );
+    // A directory a creation refuses is not said to be one it takes.
+    ask(
+        Db::open(&dir, plain()).map(drop),
+        ErrorKind::NoStore,
+        &["files of another", "makes a store in an empty directory"],
+    );
     let store = dir.join("store");
+    std::fs::create_dir(&store).unwrap();
+    ask(
+        Db::open(&store, plain()).map(drop),
+        ErrorKind::NoStore,
+        &["an empty directory", "makes a store there"],
+    );
     let mut db = Db::create(&store, plain()).unwrap();
     ask(
         db.checkpoint(dir.join("no/where")),

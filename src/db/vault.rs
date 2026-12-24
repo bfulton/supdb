@@ -161,8 +161,8 @@
 //! link (`Link`), bound to its key's wrap. The slot says the place in the
 //! chain where what it covers ends (`Place`). An open reads the log from
 //! there, takes nothing that does not follow it, and reads no record before
-//! it: a file before the place is not read, and one at it or after it that
-//! was not written after what the open holds is refused (`Wal::replay`).
+//! it: of a file before the place it reads the page headers alone, and one
+//! at it or after it that was not written after what the open holds is refused (`Wal::replay`).
 //!
 //! What a directory cannot refuse is the store taken back to an earlier
 //! state of itself: an old copy of the whole directory, or the log cut at a
