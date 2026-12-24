@@ -1062,6 +1062,15 @@ impl SegLazy {
             build_checks: Default::default(),
         }
     }
+
+    /// What a segment its open verified whole keeps, under
+    /// `KeyCheck::AtFirstRead`.
+    pub(super) fn verified() -> SegLazy {
+        SegLazy {
+            unverified: false,
+            ..SegLazy::unverified()
+        }
+    }
 }
 
 /// What an open of a segment knows of the bytes it opens.
@@ -1069,8 +1078,11 @@ impl SegLazy {
 pub(super) enum KeyRow {
     /// Nothing: the key index's checksum row is read back.
     Verify,
-    /// That this process has just read them, or written them.
+    /// That this process has just verified them, or written them.
     Known,
+    /// Nothing, and nothing is asked of them: an ordered index is composed
+    /// from no key of theirs.
+    Unread,
     /// That this process has just written them and their sync has not
     /// answered: the ordered index may stand under its temp name
     /// (`sync_landing`).

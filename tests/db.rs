@@ -8102,14 +8102,20 @@ fn forge_segment(d: &std::path::Path, f: impl Fn(&mut [u8], &supdb::flatindex::H
     b[to..to + row.len()].copy_from_slice(&row);
     std::fs::write(d.join(&seg), &b).unwrap();
     let row = common::crc32c_from(0, &row).to_le_bytes();
-    let name = seg.replacen("seg-", "ord-", 1).replace(".sup", ".oidx");
+    let mut of = seg.trim_end_matches(".sup").split('-').skip(1);
+    let name = format!("ord-{}-{}.oidx", of.next().unwrap(), of.next().unwrap());
     let mut o = std::fs::read(d.join(&name)).unwrap();
     let word = |o: &[u8], at: usize| u64::from_le_bytes(o[at..at + 8].try_into().unwrap()) as usize;
     let (facts, n) = (word(&o, 40), word(&o, 48));
-    assert!(n > 0, "premise: an index that carries its facts");
     o[56..60].copy_from_slice(&row);
-    o[facts + 24..facts + 28].copy_from_slice(&row);
-    for (from, end) in [(facts, facts + n - 4), (0, facts + n)] {
+    // A partition's carries none.
+    assert_eq!(n > 0, !seg.starts_with("par-"), "premise: its facts");
+    let mut sums = vec![(0, o.len() - 4)];
+    if n > 0 {
+        o[facts + 24..facts + 28].copy_from_slice(&row);
+        sums.insert(0, (facts, facts + n - 4));
+    }
+    for (from, end) in sums {
         let crc = common::crc32c_from(0, &o[from..end]).to_le_bytes();
         o[end..end + 4].copy_from_slice(&crc);
     }
@@ -8402,16 +8408,18 @@ fn runs_on(sec: &mut [u8], h: &supdb::flatindex::Header) {
 
 /// A store whose segment's records run on into each other, under a row that
 /// matches: its scans are refused and hand out no more than the file holds,
-/// verified at its open or at first read, and once every form a settle
-/// builds of the segment is built.
+/// verified at its open or at first read. Of a partition so no form file is
+/// built, where one of the same records in their places has one.
 #[test]
 fn a_store_scans_no_record_that_runs_on_into_the_next() {
     for zpages in [supdb::ZPages::Off, supdb::ZPages::Always] {
         let d = scratch("runs-on");
+        let forms = zpages == supdb::ZPages::Always;
         let o = Options {
-            compact: false,
+            compact: forms,
             publish_in_background: false,
             zpages,
+            zpages_min_bytes: 0,
             ..common::files(common::options())
         };
         let mut db = Db::create(&d, o.clone()).unwrap();
@@ -8423,7 +8431,15 @@ fn a_store_scans_no_record_that_runs_on_into_the_next() {
         db.close().unwrap();
         for forged in [false, true] {
             if forged {
+                let seg = common::seg_names(&d).remove(0);
+                assert_eq!(seg.starts_with("par-"), forms, "premise: {seg}");
                 forge_segment(&d, runs_on);
+                // The sound records' form file.
+                for f in common::store_names(&d) {
+                    if f.starts_with("zpg-") {
+                        std::fs::remove_file(d.join(f)).unwrap();
+                    }
+                }
             }
             for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
                 let o = Options {
@@ -8454,6 +8470,12 @@ fn a_store_scans_no_record_that_runs_on_into_the_next() {
                     }
                     let _ = db.settle();
                     let _ = db.zpages_settle();
+                    if forms && cfg!(target_os = "linux") {
+                        let c = db.zpage_counts();
+                        assert_eq!(c.form_files, u64::from(!forged) as _, "{what}: {c:?}");
+                        let failed = c.build_failed + c.declined_damage;
+                        assert_eq!(failed > 0, forged, "{what}: {c:?}");
+                    }
                 }
             }
         }

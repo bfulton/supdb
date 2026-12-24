@@ -106,7 +106,9 @@ pub enum KeyCheck {
     /// checks out is opened verified, as `AtOpen` opens it. The ordered
     /// indexes are checked at the open under every setting.
     AtFirstRead,
-    /// Never: what the section holds is read unchecked by the open and by
+    /// Never, but by an open that has to compose a segment's ordered index
+    /// again, which verifies the section it takes the keys from: what it
+    /// holds is read unchecked by any other open and by
     /// every read after it -- its keys, each record's extents and every
     /// value held inline in a record -- so damage there is answered as the
     /// store's, a key or a value that was not written, a scan that ends

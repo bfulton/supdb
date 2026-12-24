@@ -3885,7 +3885,7 @@ impl Maint {
                 },
                 None => plain(),
             };
-            let mut seg = opened.map_err(|e| input_failed("promotion", old, e))?;
+            let mut seg = opened.map_err(|e| input_failed(&self.dir, "promotion", old, e))?;
             self.count_install(&seg);
             // What the old name's open found of its records goes with the
             // file: a partition the open found holding a record with no
