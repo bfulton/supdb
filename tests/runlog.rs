@@ -2863,7 +2863,9 @@ fn a_run_an_open_takes_is_finished_where_it_lies() {
 /// open made of it, and the open after it finds the same store: every
 /// batch of the run, the frames behind it at their numbers, and the same
 /// piece, the run's own file cut back to its last commit and finished
-/// again -- or, once a manifest names it, not touched at all.
+/// again -- or, once a manifest names it, not touched at all. And it tells
+/// as many bytes of the log as the first, whatever stands behind the
+/// run's last commit.
 #[test]
 fn an_open_cut_short_in_a_runs_finish_is_made_again() {
     let opts = || Options {
@@ -2914,6 +2916,11 @@ fn an_open_cut_short_in_a_runs_finish_is_made_again() {
     let made = copy_of(&left, "refinish-made");
     let db = Db::open(&made, inline(opts())).unwrap();
     check(&db, "the open that finished");
+    let walked = db.stats().open_replayed_log_bytes;
+    assert!(
+        walked > raw.len() as u64,
+        "the run and the frames behind it"
+    );
     db.crash();
     let (name, piece) = one_segment(&made, "the open that finished");
     assert!(piece.len() > raw.len(), "an index behind the records");
@@ -2953,6 +2960,11 @@ fn an_open_cut_short_in_a_runs_finish_is_made_again() {
         }
         let db = Db::open(&d, inline(opts())).unwrap();
         check(&db, what);
+        assert_eq!(
+            db.stats().open_replayed_log_bytes,
+            walked,
+            "{what}: bytes behind the last commit told as the log's"
+        );
         db.crash();
         let (again, bytes) = one_segment(&d, what);
         assert_eq!(again, name, "{what}: the piece's name");
