@@ -1916,7 +1916,12 @@ impl Maint {
                 self.slot_sync_due.is_none(),
                 "a pending landing over a slot owed its fdatasync"
             );
-            let (slot, _) = self.write_slot(to, covered, &live, names)?;
+            // The envelopes of what it names are written and synced first: a
+            // wait on the device, as `publish_unsynced`'s is.
+            let (slot, _) = {
+                let _io = self.r.unlend();
+                self.write_slot(to, covered, &live, names)?
+            };
             if self.sync_helper.is_none() {
                 let dir = self
                     .helper_dir
@@ -1993,7 +1998,8 @@ impl Maint {
             // durable landing writes nothing. The slot names the seal before
             // this one durable too, so what that seal's landing deferred
             // retires.
-            if let Err(e) = self.sync_helper.as_ref().expect("started above").wait() {
+            let helper = self.sync_helper.as_ref().expect("started above");
+            if let Err(e) = self.r.unlent(|| helper.wait()) {
                 return Err(self.slot_failed(e));
             }
             self.slot.landed(to);
