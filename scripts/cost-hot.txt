@@ -436,7 +436,13 @@ scan_at_probe::scans
 # A landing's look for neighbouring partitions to make one, so that a store
 # flushed in small batches keeps few, and its plan's for pieces whose deletes
 # make their range due.
-+land: supdb::db::Maint::join_ranges 0.0119
++land: supdb::db::Maint::join_ranges 0.0178
+# A landing's look for a range that is due a merge whatever the store is doing,
+# by its deletes or by deletes sealed at no live range's fences, and an answer's
+# for a merge that was put off and is owed.
++land: supdb::db::Reader::range_behind 0.0163
++land: supdb::db::Reader::whole_dead 0.0028
++land: supdb::db::Maint::answer 0.0009
 # A merge's start, two in the run: its options and its three boxes, which the
 # compiler leaves out of line of it.
 +land: supdb::db::Maint::merge_opts 0.0016

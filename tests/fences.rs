@@ -1064,6 +1064,101 @@ fn a_settle_without_the_chain_merges_nothing_more() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `n` keys of four hundred bytes that do not compress, `seals` times over,
+/// each a piece over every key.
+fn whole_pieces(db: &mut Db, n: u32, seals: u32) {
+    let mut x = 1u64;
+    let mut value = [0u8; 400];
+    for _ in 0..seals {
+        for i in 0..n {
+            for b in value.as_chunks_mut::<8>().0 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x.to_le_bytes();
+            }
+            db.put(format!("key-{i:06}").as_bytes(), &value);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+}
+
+/// A settle merges deletes that were sealed at fences the live ranges do not
+/// have: over a store with no partition, whose first partitioning landed
+/// behind them or never came.
+#[test]
+fn a_settle_merges_deletes_sealed_at_no_live_range() {
+    const N: u32 = 4_000;
+    for seals in [4, 1] {
+        let d = scratch(&format!("dead-wide-{seals}"));
+        let o = Options {
+            seal_bytes: 64 << 20,
+            partition_bytes: Some(1 << 20),
+            l0_trigger: 4,
+            partition_on_flush: false,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        db.hold_merge_landing(true);
+        whole_pieces(&mut db, N, seals);
+        let begun = usize::from(seals == 4);
+        wait_for_with(
+            || db.stats().merges_in_flight == begun && db.levels().1 == seals as usize,
+            || format!("{:?}, {:?}", db.stats().merges_in_flight, db.levels()),
+        );
+        let full = u64::from(N) * 400;
+        delete_below(&mut db, N);
+        wait_for_with(
+            || db.levels().1 == seals as usize + 1,
+            || format!("{:?}", db.levels()),
+        );
+        assert_eq!(db.levels().0, 0, "premise: no partition yet");
+        db.hold_merge_landing(false);
+        db.settle().unwrap();
+        assert_eq!(db.levels().1, 0, "{seals} seals: a piece left due");
+        let left = seg_bytes(&db);
+        assert!(left * 4 < full, "{seals} seals: {left} bytes of {full}");
+        assert_eq!(db.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store whose lives are shorter than a second begins no merge of the
+/// ranges it was opened with: the drop would throw it away, and the next
+/// life would make it again.
+#[test]
+fn a_store_opened_for_a_moment_begins_no_merge() {
+    let d = scratch("dead-moment");
+    let (db, o, _, n) = store_of_ranges(&d);
+    db.close().unwrap();
+    let none = Options {
+        compact: false,
+        ..o.clone()
+    };
+    let mut db = Db::open(&d, none).unwrap();
+    delete_below(&mut db, n / 10 * 9);
+    db.settle().unwrap();
+    let pieces = db.levels();
+    drop(db);
+    let began = std::time::Instant::now();
+    let mut short = 0;
+    while short < 5 {
+        assert!(began.elapsed().as_secs() < 60, "premise: a short life");
+        let life = std::time::Instant::now();
+        let db = Db::open(&d, o.clone()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (levels, begun) = (db.levels(), db.stats().merges_in_flight);
+        if life.elapsed().as_millis() < 1_000 {
+            assert_eq!((levels, begun), (pieces, 0), "life {short}");
+            short += 1;
+        }
+        drop(db);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store opened with ranges due by their deletes merges them with nobody
 /// reading or writing.
 #[test]

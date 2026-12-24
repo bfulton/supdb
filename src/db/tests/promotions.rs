@@ -173,6 +173,18 @@ type Model = std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 /// `keys` appended with `v`, committed and sealed, a failure the segment
 /// work met answered by whichever call it comes to: the answers.
 fn round(db: &mut Db, model: &mut Model, keys: &[u32], v: &str) -> Vec<String> {
+    let (mut told, settled) = round_and_settle(db, model, keys, v);
+    told.extend(settled);
+    told
+}
+
+/// `round`, with what its settle answered apart.
+fn round_and_settle(
+    db: &mut Db,
+    model: &mut Model,
+    keys: &[u32],
+    v: &str,
+) -> (Vec<String>, Option<String>) {
     let mut told = Vec::new();
     for &k in keys {
         db.append(&key(k), v.as_bytes());
@@ -192,13 +204,11 @@ fn round(db: &mut Db, model: &mut Model, keys: &[u32], v: &str) -> Vec<String> {
         }
         done
     });
-    if let Err(e) = db.settle() {
-        told.push(e.to_string());
-    }
+    let settled = db.settle().err().map(|e| e.to_string());
     if let Err(e) = db.commit() {
         told.push(e.to_string());
     }
-    told
+    (told, settled)
 }
 
 fn holds(db: &Db, model: &Model, what: &str) {
@@ -318,7 +328,9 @@ fn a_range_whose_promotion_fails_waits_alone() {
             let stays = |db: &Db, on| db.shared.failing_stays.store(on, AtomicOrdering::Release);
             stays(&db, true);
             for r in 3..20 {
-                told.extend(round(&mut db, &mut model, &keys(r), "later"));
+                let (commits, settled) = round_and_settle(&mut db, &mut model, &keys(r), "later");
+                told.extend(commits);
+                assert!(settled.is_some(), "{what}: round {r}: a settle's Ok");
                 scans_and_commits(&mut db, &what);
             }
             assert!(ids(&db) > begun, "premise, {what}: merges beside");
@@ -343,9 +355,11 @@ fn a_range_whose_promotion_fails_waits_alone() {
                 beside.iter().all(|n| *n < o().l0_trigger),
                 "{what}: the pieces over each range: {n:?}"
             );
-            assert!(!told.is_empty(), "{what}: never answered");
+            // The settle of a round may be what hears of the first try, where
+            // the segment work is another thread's.
+            assert!(background || !told.is_empty(), "{what}: never answered");
             if fails == Fails::Link {
-                assert_eq!(told.len(), 1, "{what}: once a try: {told:?}");
+                assert!(told.len() <= 1, "{what}: once a try: {told:?}");
             }
             stays(&db, false);
             // The flush merges what is beside, and answers.
@@ -416,10 +430,9 @@ fn a_first_promotion_that_fails_refuses_no_commit_after_a_scan() {
             .unwrap();
             // The first try is a scan's, or the landing's.
             scans_and_commits(&mut db, &what);
-            let told = round(&mut db, &mut model, &keys(2), "v");
-            // A settle answers the damage again.
-            let most = if fails == Fails::Link { 1 } else { 2 };
-            assert!((1..=most).contains(&told.len()), "{what}: {told:?}");
+            let (told, settled) = round_and_settle(&mut db, &mut model, &keys(2), "v");
+            assert_eq!(told.len(), 1, "{what}: {told:?}");
+            assert!(settled.is_some(), "{what}: a settle tries it again");
             scans_and_commits(&mut db, &what);
             let e = db.flush().expect_err("a flush").to_string();
             assert!(!e.contains("drained nothing"), "{what}: the cause: {e}");
@@ -446,6 +459,75 @@ fn a_first_promotion_that_fails_refuses_no_commit_after_a_scan() {
             assert_eq!(db.levels().1, 0, "{what}");
             let told = round(&mut db, &mut model, &keys(3), "v");
             assert_eq!(told, Vec::<String>::new(), "{what}: after the flush");
+            holds(&db, &model, &what);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A promotion whose links find no room is put off and refuses no commit:
+/// it is counted with the reason, a settle answers it while there is none,
+/// and makes it once there is.
+#[test]
+fn a_promotion_that_finds_no_room_is_put_off() {
+    for partitioned in [true, false] {
+        for code in [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM, libc::EIO] {
+            let what = format!("{code}, partitioned {partitioned}");
+            let d = std::env::temp_dir().join(format!(
+                "supdb-next-promote-room-{partitioned}-{code}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            let o = Options {
+                publish_in_background: false,
+                direct_ingest: false,
+                adaptive_shape: false,
+                l0_trigger: 3,
+                ..Options::default()
+            };
+            let mut db = Db::create(&d, o).unwrap();
+            let mut model = Model::new();
+            let keys = |r: u32| -> Vec<u32> { (r * 200..r * 200 + 200).collect() };
+            assert!(round(&mut db, &mut model, &keys(0), "v").is_empty());
+            if partitioned {
+                db.flush().unwrap();
+                assert_eq!(db.levels(), (1, 0), "premise, {what}");
+            }
+            let sh = db.shared.clone();
+            sh.refuse_links.0.store(code, AtomicOrdering::Release);
+            let mut told = Vec::new();
+            for r in 1..8 {
+                for k in keys(r) {
+                    db.append(&key(k), b"v");
+                    model.entry(key(k)).or_default().push(b"v".to_vec());
+                }
+                told.extend(db.commit().err().map(|e| e.to_string()));
+                told.extend(db.seal().err().map(|e| e.to_string()));
+                // No settle, which would answer it.
+                crate::bytes::wait_for("the landing", || {
+                    told.extend(db.commit().err().map(|e| e.to_string()));
+                    !db.in_flight().0
+                });
+                told.extend(db.commit().err().map(|e| e.to_string()));
+            }
+            let asked = sh.refuse_links.1.load(AtomicOrdering::Acquire);
+            assert!(asked > 0, "premise, {what}");
+            let stats = db.stats();
+            let put_off = (stats.merges_put_off, stats.merge_put_off_for);
+            if code == libc::EIO {
+                assert!(!told.is_empty(), "{what}: told");
+                assert_eq!(put_off, (0, None), "{what}");
+            } else {
+                assert_eq!(told, Vec::<String>::new(), "{what}");
+                assert!(put_off.0 > 0 && put_off.1 == Some(code), "{put_off:?}");
+                let e = db.settle().expect_err("no room");
+                assert_eq!(e.raw_os_error(), Some(code), "{what}: {e}");
+            }
+            sh.refuse_links.0.store(0, AtomicOrdering::Release);
+            db.settle().unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(db.stats().merge_put_off_for, None, "{what}");
+            assert!(db.levels().0 > 1, "{what}: made: {:?}", db.levels());
             holds(&db, &model, &what);
             drop(db);
             let _ = std::fs::remove_dir_all(&d);

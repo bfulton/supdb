@@ -5338,6 +5338,29 @@ fn a_settle_answers_the_merge_it_waits_for_that_found_no_room() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A settle makes again a merge that was put off, though nobody waited for
+/// it and no delete makes its range due, and answers it while there is no
+/// room.
+#[test]
+fn a_settle_makes_again_a_merge_that_was_put_off() {
+    for background in [true, false] {
+        let d = scratch(&format!("full-again-{background}"));
+        let s = cutfs::watch(&[&d]);
+        let (mut db, told, _, _) = refused_for_long(&d, &s, libc::ENOSPC, an_output, background);
+        assert!(told.is_none(), "a commit answered {told:?}");
+        for _ in 0..2 {
+            let e = db.settle().expect_err("no room");
+            assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
+        }
+        s.fault(Box::new(|_, _| None));
+        db.settle().unwrap();
+        assert_eq!(db.stats().merge_put_off_for, None, "{background}: landed");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A merge's sync that finds no room, as where a filesystem allocates late,
 /// is a failed sync, which the store keeps, and no merge put off.
 #[test]
