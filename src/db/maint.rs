@@ -366,7 +366,9 @@ impl Maint {
         // writes -- until a range is behind (`Reader::range_behind`): each
         // seal leaves a piece in every range and its plan starts one merge,
         // of a range or two, so that with nothing chained the ranges of a
-        // store of many hold about as many pieces each as there are ranges. A
+        // store of many hold about as many pieces each as there are ranges --
+        // or a partition an older release left holds a deleted key, which no
+        // piece makes due (`Reader::bare_due`). A
         // settle joins the merge in flight itself and goes on with the
         // ranges due by their deletes (`settle_merges`).
         if merged && done.is_ok() && !between {
@@ -385,7 +387,7 @@ impl Maint {
                 && (reads
                     || writes
                     || self.range_behind(base.saturating_mul(2))
-                    || self.odd_behind());
+                    || self.bare_due());
             if plans {
                 self.merge_why.1 = true;
                 self.unasked = self.landed_unasked && !self.seal_landed;
@@ -395,8 +397,10 @@ impl Maint {
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
                 self.plan_made();
             }
-            // Behind every merge that is due.
-            if done.is_ok() && (plans || !(self.range_behind(base) || self.odd_behind())) {
+            // Behind the merges planned here: none is begun beside one in
+            // flight. A range left to the next seal's plan holds none back,
+            // since no join is over a range a piece lies over.
+            if done.is_ok() {
                 done = self.join_ranges(false).map(|_| ());
             }
         }

@@ -1769,6 +1769,70 @@ fn a_join_waits_for_the_merge_that_is_due() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A range that holds the trigger's pieces and waits for the next seal's plan
+/// (`Reader::range_behind`) holds no join back: a merge's landing joins the
+/// small partitions no piece lies over.
+#[test]
+fn a_range_at_the_trigger_holds_no_join_back() {
+    let d = scratch("join-beside-due");
+    let mut model = Model::new();
+    let apart = Options {
+        join_partitions: false,
+        merge_plan_idle: false,
+        partition_on_flush: false,
+        l0_trigger: 1,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, apart.clone()).unwrap();
+    for r in 0..8 {
+        write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    drop(db);
+    // A piece over the seventh, left by a store that merges nothing.
+    let mut db = Db::open(
+        &d,
+        Options {
+            compact: false,
+            ..apart.clone()
+        },
+    )
+    .unwrap();
+    write(&mut db, &mut model, 602..604, 1);
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (8, 1), "premise");
+    drop(db);
+    let o = Options {
+        join_partitions: true,
+        ..apart
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    let joined = db
+        .with_maint(|m| {
+            let first = (m.segs()[0].lo.clone(), m.segs()[0].hi.clone());
+            m.start_compact(Some(vec![first]), false)?;
+            assert!(!m.compacting.is_empty(), "premise: a merge to land");
+            crate::bytes::wait_for("the merge's end", || m.merge_finished());
+            assert!(m.range_behind(1) && !m.range_behind(2), "premise");
+            // No read since the last landing, or this one plans for it.
+            m.chain_life = m.scan_life();
+            m.collect();
+            let joined = m.compacting.iter().map(|c| c.inputs.len()).sum::<usize>();
+            let _op = m.op();
+            m.join_compact()?;
+            Ok(joined)
+        })
+        .unwrap();
+    assert_eq!(joined, 6, "the partitions below the piece");
+    assert_eq!(db.levels(), (3, 1));
+    holds(&db, &model, "joined");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Emptied partitions count for no bytes where a join is chosen and where it
 /// is begun: on a filesystem of no links, whose joins are merges, a run of
 /// them longer than an output's bytes in files is joined, and not asked for
