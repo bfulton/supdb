@@ -585,3 +585,8 @@ jobs:
     uses: ./.github/workflows/fuzz.yml
     with:
       minutes: '30'
+
+  guided:
+    uses: ./.github/workflows/guided.yml
+    with:
+      minutes: '30'

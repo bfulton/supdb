@@ -72,6 +72,7 @@ cfgout	src/block.rs	crc32c_hw_x4	1	aarch64: the CRC instructions, four inputs at
 cfgout	src/blob.rs	Blob::advised_random	1	not debug_assertions: no record of the advice is kept, and the answer is no
 cfgout	src/db.rs	io_priority_class	1	not Linux: no I/O class
 cfgout	src/db.rs	cpu_class_idle	1	not Linux: no scheduling class to read
+cfgout	src/db.rs	mod guided	1	the guided group (supdb_guided): the parsers its fuzzers call alone
 cfgout	src/db.rs	mod heap	1	not glibc: no allocator counts
 cfgout	src/db.rs	racy_copy_in	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)
 cfgout	src/db.rs	racy_copy_in_seen	1	not x86_64, or the tsan group (supdb_tsan): the shared table's copies by atomics the sanitizer sees, where x86_64 copies in assembly (copy_bytewise)

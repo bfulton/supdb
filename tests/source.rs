@@ -139,6 +139,7 @@ const FORM: &[&str] = &[
     "src/block.rs",
     "src/db.rs",
     "src/db/blocks.rs",
+    "src/db/guided.rs",
     "src/db/loom_models.rs",
     "src/db/zfile.rs",
     "src/db/zlz4.rs",
@@ -2875,9 +2876,11 @@ fn door_cfg(name: &str, value: Option<&str>, testing: bool) -> Option<bool> {
     match (name, value) {
         ("feature", Some("testing" | "cipher")) => Some(testing),
         ("debug_assertions" | "unix", None) => Some(true),
-        ("test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan", None) => {
-            Some(false)
-        }
+        (
+            "test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan"
+            | "supdb_guided",
+            None,
+        ) => Some(false),
         (k, Some(v)) => {
             let have = match k {
                 "target_os" => "linux",
@@ -4181,6 +4184,7 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("supdb_emulated", Some(false)),
         ("supdb_tsan", Some(false)),
         ("loom", Some(false)),
+        ("supdb_guided", Some(false)),
         ("all(target_arch = \"x86_64\", not(supdb_tsan))", Some(true)),
         ("target_family = \"unix\"", Some(true)),
         ("target_family = \"windows\"", Some(false)),
@@ -5120,6 +5124,7 @@ const CI_HELD: &[&str] = &[
     "main-green.yml",
     "cost.yml",
     "fuzz.yml",
+    "guided.yml",
 ];
 
 /// When ci.yml and main-green.yml run, whole: a branch or a path named under
@@ -5243,6 +5248,18 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "fuzz",
         "          FUZZ_RUN: ${{ github.run_id }}",
         "a run's number counts from one in each workflow, and its seeds repeat",
+    ),
+    (
+        "guided.yml",
+        "targets",
+        "          targets=$(sh scripts/guided.sh targets | jq -R . | jq -sc .)",
+        "a target the script gains is one the workflow runs",
+    ),
+    (
+        "guided.yml",
+        "guided",
+        "        target: ${{ fromJSON(needs.targets.outputs.targets) }}",
+        "as the line above",
     ),
 ];
 
@@ -5640,16 +5657,18 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
             }
         }
     }
-    let minutes = main_jobs.get("fuzz").and_then(|b| {
-        b.iter().find_map(|l| {
-            l.strip_prefix("      minutes: '")?
-                .strip_suffix('\'')?
-                .parse()
-                .ok()
-        })
-    });
-    if minutes.is_none_or(|m: u32| m == 0) {
-        errs.push(format!("main.yml: the fuzz is given {minutes:?} minutes"));
+    for job in ["fuzz", "guided"] {
+        let minutes = main_jobs.get(job).and_then(|b| {
+            b.iter().find_map(|l| {
+                l.strip_prefix("      minutes: '")?
+                    .strip_suffix('\'')?
+                    .parse()
+                    .ok()
+            })
+        });
+        if minutes.is_none_or(|m: u32| m == 0) {
+            errs.push(format!("main.yml: {job} is given {minutes:?} minutes"));
+        }
     }
     // The shares of the duets, first to last.
     let shards = main_jobs.get("perf").and_then(|b| {
@@ -5685,6 +5704,49 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
         errs.push("prune.yml, which deletes branches, is not the text held here".into());
     }
     errs
+}
+
+/// What the coverage-guided fuzzers start from (fuzz/corpus) is small and
+/// there, with a red input, for every target scripts/guided.sh names; and the
+/// build of theirs in which every checksum matches is one nothing but that
+/// script and the lint of it asks for.
+#[test]
+fn the_guided_fuzzers_corpus_is_small_and_their_build_their_own() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sh = std::fs::read_to_string(root.join("scripts/guided.sh")).unwrap();
+    let targets = sh
+        .lines()
+        .find_map(|l| l.strip_prefix("TARGETS=\""))
+        .unwrap();
+    let mut bytes = 0;
+    let mut named = 0;
+    for t in targets.trim_end_matches('"').split(' ') {
+        named += 1;
+        let files: Vec<u64> = std::fs::read_dir(root.join("fuzz/corpus").join(t))
+            .unwrap_or_else(|e| panic!("fuzz/corpus/{t}: {e}"))
+            .map(|f| f.unwrap().metadata().unwrap().len())
+            .collect();
+        assert!(!files.is_empty(), "fuzz/corpus/{t} is empty");
+        bytes += files.iter().sum::<u64>();
+        assert!(root.join("fuzz/red").join(t).is_file(), "fuzz/red/{t}");
+        assert!(root.join(format!("fuzz/targets/{t}.rs")).is_file(), "{t}");
+    }
+    assert!(named >= 3, "{targets}");
+    assert!(bytes < 1_000_000, "fuzz/corpus holds {bytes} bytes");
+    let out = std::process::Command::new("git")
+        .args([
+            "grep",
+            "-l",
+            "-e",
+            "--cfg supdb_guided",
+            "--",
+            ":!tests/source.rs",
+        ])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let asks = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(asks, "scripts/check.sh\nscripts/guided.sh\n");
 }
 
 #[test]

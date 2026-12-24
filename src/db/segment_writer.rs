@@ -2101,6 +2101,9 @@ pub(super) fn superblock(fields: &[u64; 16]) -> [u8; crate::format::SUPER_BYTES]
             h = h.wrapping_mul(0x1000_0000_01b3);
         }
     }
+    if cfg!(supdb_guided) {
+        h = crate::block::GUIDED_SUM;
+    }
     out[136..144].copy_from_slice(&h.to_le_bytes());
     out
 }

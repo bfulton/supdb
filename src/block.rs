@@ -140,6 +140,9 @@ pub fn crc32_resume(prev: u32, data: &[u8]) -> u32 {
 /// second is the whole's.
 #[inline]
 pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    if cfg!(supdb_guided) {
+        return GUIDED_SUM as u32;
+    }
     if len2 == 0 {
         return crc1;
     }
@@ -254,7 +257,15 @@ fn crc32c_shift_tables() -> Vec<Nibbles> {
     out
 }
 
+/// Every checksum of the engine, in the build the `guided` group of
+/// scripts/check.sh makes (`supdb_guided`) and in no other: a changed file
+/// reaches the parser behind its checksum there.
+pub(crate) const GUIDED_SUM: u64 = 0x5afe_c0de_5afe_c0de;
+
 fn crc32_from(init: u32, data: &[u8]) -> u32 {
+    if cfg!(supdb_guided) {
+        return GUIDED_SUM as u32;
+    }
     #[allow(unused_imports)]
     use std::sync::atomic::Ordering;
     #[cfg(target_arch = "aarch64")]
@@ -300,6 +311,9 @@ fn crc32_from(init: u32, data: &[u8]) -> u32 {
 /// one a cycle. The open's verification of a key section hashes its pieces
 /// four at a time (`flatindex::verify_pieces_with`).
 pub fn crc32_x4(data: [&[u8]; 4]) -> [u32; 4] {
+    if cfg!(supdb_guided) {
+        return [GUIDED_SUM as u32; 4];
+    }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         use std::sync::atomic::Ordering;
