@@ -4871,6 +4871,8 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 let now = z.seal_waits();
                 if now.batches_dropped > was.batches_dropped
                     && now.tables_remade == was.tables_remade
+                    // Not a run's, which leaves an empty table.
+                    && z.live_table_bytes() > 0
                 {
                     st.drops_copied += 1;
                 }
