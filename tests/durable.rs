@@ -22248,6 +22248,11 @@ fn a_put_past_a_dropped_batch_and_a_damaged_last_key_replaces() {
             drop(db);
             db = Db::open(&d, opts).unwrap();
         }
+        // A flush may answer before its landing has opened the segment
+        // (`Options::drain_answers_readable`), and the damage is of a file
+        // whose last key the store has: a report of the segments waits for it.
+        let landed = db.segments();
+        assert_eq!(landed, if from > 0 { 2 } else { 1 }, "premise: {how}");
         let mut segs = common::seg_names(&d);
         if how == "promoted" {
             segs.retain(|n| !n.starts_with("par-"));
