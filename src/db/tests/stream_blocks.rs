@@ -68,7 +68,11 @@ fn a_stream_takes_the_blocks_made_for_it_and_asks_for_none_of_their_pages() {
     let a = ByteArena::with_shift(STREAM_SHIFT, src);
     let block = a.block_len();
     pool.stock(block, 2, || true);
-    assert_eq!(pool.counts(), (2 * block, 0, 2), "the premise");
+    assert_eq!(
+        (pool.counts().0, pool.made()),
+        (2 * block, 2),
+        "the premise"
+    );
     // SAFETY: the arena is this test's own, written on its thread.
     let writing = || unsafe { Writing::for_test() };
     for (i, n) in [1, block, block].into_iter().enumerate() {

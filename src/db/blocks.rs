@@ -471,13 +471,6 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
     unsafe { std::alloc::dealloc(p, layout) };
 }
 
-/// What a table's blocks cost while they are out, in the allocator's bytes:
-/// the table's own count, the store's count over every table it has made
-/// and not yet freed, and the table's top, which a block that takes the
-/// table's count to it or past marks the table `full`
-/// (`Reader::room_top`). The top is set once, as the table is made, and
-/// is no bound on what a block may take: the table is sealed at the next
-/// commit, never refused a block.
 /// The ordering of a store-buffering pair's accesses (`Charge::add`,
 /// `Charge::set_top`): sequentially consistent, or relaxed in the bare
 /// copy a litmus runs to show what the ordering is for.
@@ -490,6 +483,13 @@ const fn pair_order<const FENCED: bool>() -> Ordering {
     }
 }
 
+/// What a table's blocks cost while they are out, in the allocator's bytes:
+/// the table's own count, the store's count over every table it has made
+/// and not yet freed, and the table's top, which a block that takes the
+/// table's count to it or past marks the table `full`
+/// (`Reader::room_top`). The top is set once, as the table is made, and
+/// is no bound on what a block may take: the table is sealed at the next
+/// commit, never refused a block.
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,
@@ -609,8 +609,9 @@ pub(crate) struct Source {
     /// handed out (`Options::index_populated`, `populate_write`).
     populate: bool,
     /// A mapped block of `HUGE` bytes or more is mapped on huge pages
-    /// (`map_huge`), and neither taken from the
-    /// pool nor given to it, whose blocks of its length are not.
+    /// (`map_huge`), and neither taken from the pool nor given to it, whose
+    /// blocks of its length are not, but for those made there for a run's
+    /// table (`BlockPool::stock`).
     huge: bool,
     /// What its blocks are for (`FOR_ARENA` and the rest), as a test's
     /// refusal names them (`Refusal`).
@@ -699,8 +700,10 @@ impl Source {
     }
 
     /// `alloc(len, false)`, and whether the block's pages are still to be
-    /// made: one the pool held was written before, or put there whole
-    /// (`BlockPool::stock`).
+    /// made: one the pool held is taken to have them, made there whole
+    /// (`BlockPool::stock`) or given back by a table that filled it. Of the
+    /// last block a table came to, which it left part full, the rest are each
+    /// a fault at the first touch.
     pub(crate) fn alloc_told(&self, len: usize) -> std::io::Result<(*mut u8, bool)> {
         let Some(pool) = self.pool.as_ref().filter(|_| maps(len, self.mapped)) else {
             return Ok((self.alloc(len, false)?, true));
@@ -796,9 +799,11 @@ pub(crate) struct BlockPool {
     bytes: AtomicUsize,
     cap: usize,
     on: std::sync::atomic::AtomicBool,
-    /// Blocks given out of the pool, and given to it, over its life.
+    /// Blocks given out of the pool, and given back to it, over its life.
     takes: AtomicUsize,
     gives: AtomicUsize,
+    /// Blocks made for it (`stock`), kept or not, over its life.
+    made: AtomicUsize,
     /// Blocks its tables asked for that it held none of the length of, so
     /// mapped fresh, and their bytes, over its life: the blocks whose
     /// pages are each a fault at the first touch.
@@ -830,6 +835,7 @@ impl BlockPool {
             on: std::sync::atomic::AtomicBool::new(on),
             takes: AtomicUsize::new(0),
             gives: AtomicUsize::new(0),
+            made: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
             missed_bytes: AtomicUsize::new(0),
             refusal: Refusal::default(),
@@ -899,27 +905,46 @@ impl BlockPool {
             self.keeps(len) && held.stack(len).len() < ready
         };
         while wanted() && short() {
-            let Ok(p) = alloc_huge(len) else { return };
+            let asked = self.refusal.ask(FOR_ARENA, BY_HUGE);
+            let Ok(p) = asked.and_then(|()| alloc_huge(len)) else {
+                return;
+            };
+            self.made.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the `len` bytes just mapped, nobody's yet.
             unsafe { populate_write(p, len) };
-            if !self.give(p, len) {
+            if !self.keep(p, len) {
                 // SAFETY: mapped above with this length, and nobody's still.
                 return unsafe { free(p, len, true) };
             }
         }
     }
 
-    /// `p`, a mapped block of `len` bytes, kept where the pool is on and
-    /// has room for it; false, and nothing kept, otherwise.
+    /// `p`, a mapped block of `len` bytes a table gives back, kept where the
+    /// pool is on and has room for it; false, and nothing kept, otherwise.
     fn give(&self, p: *mut u8, len: usize) -> bool {
+        let kept = self.keep(p, len);
+        if kept {
+            self.gives.fetch_add(1, Ordering::Relaxed);
+        }
+        kept
+    }
+
+    /// `give`'s keeping, and `stock`'s, whose block no table had.
+    #[inline(always)]
+    fn keep(&self, p: *mut u8, len: usize) -> bool {
         let mut held = self.held();
         if !self.keeps(len) {
             return false;
         }
         held.give(p as usize, len);
         self.bytes.fetch_add(len, Ordering::Relaxed);
-        self.gives.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// The blocks made for the pool over its life, and not given back to it
+    /// (`stock`).
+    pub(crate) fn made(&self) -> usize {
+        self.made.load(Ordering::Relaxed)
     }
 
     /// The pool on or off: off, it keeps nothing more and gives back to
@@ -2763,6 +2788,20 @@ mod tests {
         drop(pool);
     }
 
+    /// A block refused ends `stock`, and is no failure: what it was to make is
+    /// made at a later ask.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_stocked_block_refused_is_made_at_a_later_ask() {
+        let pool = BlockPool::new(4 * HUGE, true);
+        pool.refusal.arm(FOR_ARENA, BY_HUGE, 1, 1);
+        for held in [1, 3] {
+            pool.stock(HUGE, 3, || true);
+            assert_eq!((pool.counts().0, pool.made()), (held * HUGE, held));
+        }
+        assert_eq!(pool.refusal.refused(), 1);
+    }
+
     /// `stock` makes the blocks a pool is short of what is asked ready, and
     /// none past those, past what the pool keeps, while it is off, or once
     /// none is wanted. A block it made is handed out as one whose pages are
@@ -2773,15 +2812,17 @@ mod tests {
         let pool = std::sync::Arc::new(BlockPool::new(3 * LEN + MAP_FROM, true));
         for (ready, held) in [(1, 1), (1, 1), (2, 2), (9, 3), (1, 3)] {
             pool.stock(LEN, ready, || true);
-            assert_eq!(pool.counts(), (held * LEN, 0, held), "{ready} asked for");
+            assert_eq!(pool.counts(), (held * LEN, 0, 0), "{ready} asked for");
+            assert_eq!(pool.made(), held, "{ready} asked for: made for nothing");
         }
         pool.set_on(false);
         pool.stock(LEN, 2, || true);
-        assert_eq!(pool.counts().0, 0, "made while off");
+        assert_eq!((pool.counts().0, pool.made()), (0, 3), "made while off");
         pool.set_on(true);
         let asked = std::cell::Cell::new(0);
         pool.stock(LEN, 3, || asked.replace(asked.get() + 1) < 2);
         assert_eq!(pool.counts().0, 2 * LEN, "made once none is wanted");
+        assert_eq!(pool.made(), 5);
         let src = Source::new(true, Some(pool.clone()));
         let (p, fresh) = src.alloc_told(LEN).unwrap();
         assert!(!fresh, "a block made ahead");

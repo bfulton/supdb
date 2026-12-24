@@ -2237,14 +2237,16 @@ impl Db {
         };
         c.push(("wal_buffer".to_string(), wal as u64));
         // The blocks the store's pool holds for its next tables, and over
-        // its life the blocks it gave out, took back and held none of the
-        // length of, with the kibibytes mapped fresh for those: counts, and
-        // not bytes the process holds.
+        // its life the blocks it gave out, took back, had made for it and
+        // held none of the length of, with the kibibytes mapped fresh for
+        // those: counts, and not bytes the process holds.
         let (held, takes, gives) = self.block_pool_counts();
         let (misses, missed) = self.block_pool_misses();
+        let made = self.shared.block_pool.as_ref().map_or(0, |p| p.made());
         c.push(("block_pool".to_string(), held as u64));
         c.push(("block_pool_takes_n".to_string(), takes as u64));
         c.push(("block_pool_gives_n".to_string(), gives as u64));
+        c.push(("block_pool_made_n".to_string(), made as u64));
         c.push(("block_pool_misses_n".to_string(), misses as u64));
         c.push(("block_pool_missed_kib_n".to_string(), (missed >> 10) as u64));
         let (held, takes, gives) = self.piece_pool_counts();
