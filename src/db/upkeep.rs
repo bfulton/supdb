@@ -2742,15 +2742,25 @@ impl Db {
     }
 
     /// The bytes of forms the state readers follow holds published, and
-    /// whether a replaced state not freed yet holds any: for a test.
+    /// whether a replaced state not freed yet holds any: for a test. The
+    /// states a sweep has in its hands meanwhile are waited for, since a
+    /// census of the list alone reads none of them.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_in_states(&self) -> (usize, bool) {
         let _e = self.entered();
         let mut retired = false;
-        self.shared
-            .retired
-            .census(|s| retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0);
+        loop {
+            let mut seen = 0;
+            self.shared.retired.census(|s| {
+                seen += 1;
+                retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0;
+            });
+            if retired || seen >= self.shared.retired.len() {
+                break;
+            }
+            std::thread::yield_now();
+        }
         (
             self.state().forms_bytes.load(AtomicOrdering::Relaxed),
             retired,
@@ -2790,6 +2800,14 @@ impl Db {
             .upkeep
             .hold_ns
             .fetch_add(ns, AtomicOrdering::Relaxed);
+    }
+
+    /// Whether the upkeep thread has no pass in flight and none named
+    /// (`Lend::caught_up`): for a test.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn upkeep_caught_up(&self) -> bool {
+        self.shared.upkeep.caught_up()
     }
 
     /// Whether the writes have outrun the upkeep since the last scan:

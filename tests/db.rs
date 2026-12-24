@@ -11086,7 +11086,10 @@ fn given_up_beside_a_landing(case: Landed) {
     }
     db.hold_upkeep_pinned(false);
     if !during {
-        wait_for("the forms given up", || db.upkeep_outran());
+        // To the end of every pass posted: each gives up what the state
+        // carries, which would be the landing's.
+        wait_for("the passes' end", || db.upkeep_caught_up());
+        assert!(db.upkeep_outran(), "the forms were given up");
         db.hold_landing_swap(false);
         wait_past("the frozen table's landing", landed, || db.tables_landed());
         assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
