@@ -153,7 +153,7 @@ These are the kinds of cell it loses more than half of, and the rates and latenc
 - To LMDB, 128 of 932 cells: after a crash, open time (318x) and open time from a cold cache (297x); in the ordered load, stored bytes and bytes written; under a held snapshot, growth of its files; while one thread reads and another updates, p99 read latency (412x), p99.9 read latency (157x) and read rate (59x).
 - To FASTER, 124 of 446 cells: while one thread reads and another updates, p99 commit latency, p99 read latency, p99.9 read latency (37x), read rate, median read latency, p99.9 commit latency (63x) and bytes read; in the shuffled load, p99 commit latency and bytes read; in mix F, rate; in mix F with adjacent hot keys, rate.
 
-In no count is the memory a held snapshot makes it keep: up to 1.6 bytes for each byte stored, where a competitor kept at most 0.007.
+In no count is the memory a held snapshot makes it keep: up to 2.4 bytes for each byte stored, where a competitor kept at most 0.007.
 
 <!-- /printed -->
 

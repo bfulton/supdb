@@ -509,7 +509,7 @@ fn loses(cells: &[Cell]) -> Result<String, String> {
     Ok(s)
 }
 
-/// The most memory the default keeps for a held snapshot, as a factor of the
+/// The most memory a store of Supdb's that is counted keeps for a held snapshot, as a factor of the
 /// bytes stored, which is no cell; nothing where it keeps none or a competitor
 /// keeps as much.
 fn kept_in_memory(rows: &[Row]) -> String {
@@ -520,7 +520,7 @@ fn kept_in_memory(rows: &[Row]) -> String {
                     .into_iter()
                     .flat_map(move |q| medians(r, "snapshot-hold", q))
                     .filter(move |(arm, ..)| {
-                        (*arm == OWN[0]) == own && (own || engine_in(r, arm).is_some())
+                        OWN.contains(arm) == own && (own || engine_in(r, arm).is_some())
                     })
             })
             .map(|(.., v)| v)
@@ -4506,11 +4506,13 @@ mod tests {
                 at("supdb", 30_000, ours),
                 at("lmdb", 30_000, theirs),
                 at("supdb-nozpages", 30_000, 9.0),
+                at("supdb-heldnoframes", 10_000, ours / 2.0),
+                at("supdb-ingest", 10_000, ours * 1.05),
             ])])
         };
         let said = of(1.6, 0.01);
         assert!(
-            said.contains("up to 1.6 bytes") && said.contains("at most 0.010"),
+            said.contains("up to 1.7 bytes") && said.contains("at most 0.010"),
             "{said}"
         );
         for (ours, theirs) in [(1.6, 1.7), (0.05, 0.0), (-1.0, 0.0)] {
