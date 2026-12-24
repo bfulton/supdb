@@ -1202,7 +1202,9 @@ impl Db {
         }
         let chain = Db::log_ids(listed);
         let mut named = 0u64;
-        for &id in &chain {
+        // The files before the slot's place are none of the walk's, here as
+        // there (`Wal::walk_of`).
+        for &id in chain.iter().filter(|&&id| place.is_none_or(|p| id >= p.id)) {
             named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
         }
         // With no header past the slot, nothing to refuse for a header;

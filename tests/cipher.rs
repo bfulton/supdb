@@ -6121,6 +6121,9 @@ fn a_retired_log_put_back_from_another_history_is_not_read() {
     let first = wals(&dir).last().cloned().expect("a log");
     let cut = std::fs::read(dir.join(&first)).unwrap();
     batch(&mut db, 2, 50);
+    // A commit after it, whose sync a header of the file names: past where
+    // the history the store goes on in ends.
+    batch(&mut db, 5, 50);
     let whole = std::fs::read(dir.join(&first)).unwrap();
     assert!(whole.len() > cut.len(), "the premise: B is in the file");
     drop(db);

@@ -2061,7 +2061,9 @@ impl Db {
         // device, the files past where the log may end included: read as
         // each file is replayed, through the replay's own view of it
         // (`Wal::replay`), and held to where the history ends below,
-        // before anything is removed.
+        // before anything is removed. A file before the slot's place is not
+        // read at all: what a header of it names the slot covers, or it is
+        // of another history.
         let mut named = 0u64;
         // The greatest key the replay applies, kept as it goes: every
         // record makes or finds its key's entry, so this is the greatest
@@ -2085,7 +2087,6 @@ impl Db {
         for (i, &id) in wal_ids.iter().enumerate() {
             let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| wal_ids[b]), id, &mut link)?;
             if matches!(walk, LogWalk::Covered) {
-                named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
                 links.push(None);
                 applied.push(false);
                 file_ends.push(from);
