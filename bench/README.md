@@ -95,7 +95,7 @@ A cell is one measure of one workload at one size against one competitor. It is 
 
 <!-- printed: what chance decides -->
 
-How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost and another 185 a mixed win or loss. The cells of an arm's round move together: taken a round at a time, all rates at once, the first stands at 0.93x to 1.04x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
+How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost and another 185 a mixed win or loss. The cells of an arm's round move together: taken a round at a time, one repetition at one size with all its rates at once, the first stands at 0.81x to 1.14x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
 
 <!-- /printed -->
 
@@ -147,7 +147,7 @@ With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 238 of its 295
 
 <!-- printed: the comparators no row holds -->
 
-RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and blocks of 4 KiB. The suite also runs RocksDB's PlainTable, LMDB's writable map where commits are not synced and RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the memory, which these rows are too old to hold. Nor do they hold the HyperClockCache, the `bytes_per_sync` and the recycled log it now opens RocksDB with. Today's settings read faster on several threads and load in random order slower ([each](ARMS.md#rocksdbs-settings)). RocksDB in the rows in memory here writes its memory tables to files at the end of a load. One that keeps them, as nothing asks it to flush, reads small stores faster, and is what the suite now counts there ([each](EVIDENCE.md#rocksdbs-settings-paired)). FASTER in these rows had its memory on pages of 4 KiB; on the pages of 2 MiB the suite now gives it, it reads faster ([how much](ARMS.md#supdb-under-fasters-guarantee)).
+RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and blocks of 4 KiB. The suite also runs RocksDB's PlainTable, LMDB's writable map where commits are not synced and RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the memory, which these rows are too old to hold. Nor do they hold the HyperClockCache, the `bytes_per_sync` and the recycled log it now opens RocksDB with. Today's settings read faster on several threads and load in random order slower ([each](ARMS.md#rocksdbs-settings)). RocksDB in the rows in memory here writes its memory tables to files at the end of a load. One that keeps them, as nothing asks it to flush, loads and reads small stores faster, and is what the suite now counts there ([each](EVIDENCE.md#rocksdbs-settings-paired)). RocksDB allocates 4 MiB for its manifest and gives them back when it closes, and these rows counted them in its stored bytes: without them 6 more of those cells would be lost. FASTER in these rows had its memory on pages of 4 KiB; on the pages of 2 MiB the suite now gives it, it reads faster ([how much](ARMS.md#supdb-under-fasters-guarantee)). Its bursts of updates came with no read of the store first, which the suite now makes and which speeds FASTER's and not Supdb's ([how much](EVIDENCE.md#the-store-read-through-before-the-mixes-and-the-bursts)), and its keys were hashed in twice the steps, which reads slower ([how much](ARMS.md#faster)).
 
 <!-- /printed -->
 
@@ -240,7 +240,7 @@ Every kind of rate or latency lost under a memory limit, the farthest behind fir
 
 <!-- printed: the open after a crash -->
 
-The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it in 248 ms on the machine it was measured on, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
+The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it, on the machine it was measured on, loaded in order, in 248 ms, against 9.3 ms for RocksDB and 1.6 ms for LMDB; and loaded in random order, in 382 ms, against 9.6 ms for RocksDB and 1.5 ms for LMDB.
 
 <!-- /printed -->
 

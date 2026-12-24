@@ -113,7 +113,7 @@ FASTER, which syncs no commit, is not drawn. Supdb's rate over the competitor's,
 | Updates beside a reader | 41x (35 to 48) | 2.1x (2.0 to 2.2) | 2.2x (2.1 to 2.2) | 0.62x (0.57 to 0.67) |
 | Open after a crash | not run | not run | not run | not run |
 
-Each is the geometric mean over sizes, limits and threads, with the range after it, an open's rate being one over its time. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each.
+Each is the geometric mean over sizes, limits and threads, with the range after it, an open's rate being one over its time. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. In memory RocksDB's loads end with a flush the suite no longer asks it for, and it loads and reads small stores faster without ([how much](bench/EVIDENCE.md#rocksdbs-settings-paired)).
 
 <!-- /printed -->
 
@@ -133,7 +133,7 @@ Over random ids, in rows of the same commits near the memory limit, its factors 
 | [LMDB](https://github.com/LMDB/lmdb) | its process's death | 216 | 26 | 9 | 10 | 53 | 2.2x | 3.5x |
 | [FASTER](https://github.com/microsoft/FASTER) | nothing until a checkpoint | 145 | 55 | 82 | 40 | 124 | 1.9x | 2.0x |
 
-Against FASTER nothing of Supdb's is durable until a `sync`. Of those 446 cells 250 are of a store that builds no log frames, by an option its documentation hides; and 72 are of threads that write through handles of their own, a mode the crate marks as an experiment.
+Against FASTER nothing of Supdb's is durable until a `sync`. Of those 446 cells 250 are of a store that builds no log frames, by an option its documentation hides; and 72 are of threads that write through handles of their own, a mode the crate marks as an experiment. FASTER's checkpoint, the one its release takes, is part of what was measured: 50 of the cells are loads that wait for it or updates that follow it, each key's first copying its record, and a FASTER that takes none is faster in most such cells ([by how much](bench/ARMS.md#faster)).
 
 Under a memory limit 304 of RocksDB's cells are against it uncompressed, where Supdb wins 198; of its 304 against RocksDB with LZ4 it wins 182.
 
@@ -153,7 +153,9 @@ These are the kinds of cell it loses more than half of, and the rates and latenc
 - To LMDB, 128 of 932 cells: after a crash, open time (318x) and open time from a cold cache (297x); in the ordered load, stored bytes and bytes written; under a held snapshot, growth of its files; while one thread reads and another updates, p99 read latency (412x), p99.9 read latency (157x) and read rate (59x).
 - To FASTER, 124 of 446 cells: while one thread reads and another updates, p99 commit latency, p99 read latency, p99.9 read latency (37x), read rate, median read latency, p99.9 commit latency (63x) and bytes read; in the shuffled load, p99 commit latency and bytes read; in mix F, rate; in mix F with adjacent hot keys, rate.
 
-In no count is the memory a held snapshot makes it keep: up to 1.6 bytes for each byte stored, where a competitor kept at most 0.007.
+RocksDB's stored bytes hold the 4 MiB it allocates for its manifest and gives back when it closes. Without them it would be ahead in 6 more cells.
+
+In no count is the memory a held snapshot makes it keep: up to 2.4 bytes for each byte stored, where a competitor kept at most 0.007.
 
 <!-- /printed -->
 

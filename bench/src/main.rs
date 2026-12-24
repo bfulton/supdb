@@ -150,11 +150,19 @@ long   passes of minutes, read by the second (DESIGN.md, Long passes), each a pr
        --show  print a row's tables, and with --figures draw its figures into DIR
        --row   run what this row lacks of --runs, which the same binary wrote on a machine
                of the same class
-gate   compares ROW to the last ten rows of its class and scale under runs/ (--runs, default runs);
-       exits 1 if any quantity is worse than every one of them, or if the row carries a pass
-       killed under its bound; 3, not judged, where no engine cell had ten prior rows of its
-       class or a control withheld an engine cell's verdict, which is no pass; 2 where the
-       row could not be read
+gate   compares each cell of ROW to the last ten rows of its class and scale under runs/ (--runs,
+       default runs) that hold its arm at its size; exits 4 where the row is no whole
+       measurement: a cold cell refused in every rep, a pass that did nothing or was under the
+       minimum, a cell of the engine's all ten hold and it lacks, no RocksDB of the arm that
+       stands for it (`cells::rocksdb_in`), or less than its run was asked
+       for; else 1 if any quantity is worse than every one of the ten, or if the row carries a
+       pass killed under its bound or mixes that ran under a limit; 3, not judged, where no
+       engine cell had ten prior rows of its class or a control withheld an engine cell's
+       verdict, which is no pass; 2 where the row could not be read
+       --cut   the row is some of a run's sizes or arms by plan: the cells of an arm at a size
+               it holds nothing of are not missed
+       --pass-limit with --cut, the limit in seconds its mixes were to run under, which then
+               fails nothing
 figures draws every figure for the latest row of each class at --scale (default full) into
        --out (default figures), from --runs (default runs)
 cells  where the engine stands against each comparator, from the rows the figures are drawn
@@ -321,6 +329,24 @@ const BARE: [&str; 5] = [
     "--release",
     "--resume-passes",
 ];
+
+/// Refuses an argument a command that reads rows does not take, and a path
+/// past the `rows` it does: it would else read other rows than the line named.
+fn only(a: &Args, command: &str, words: &[&str], bare: &[&str], rows: usize) -> Result<(), String> {
+    let mut at = a.0.iter();
+    let mut paths = 0;
+    while let Some(arg) = at.next() {
+        if words.contains(&arg.as_str()) {
+            at.next().ok_or(format!("{arg} takes a value"))?;
+        } else if !bare.contains(&arg.as_str()) {
+            paths += 1;
+            if arg.starts_with("--") || paths > rows {
+                return Err(format!("bench {command} takes no {arg} here"));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// What `bench long` takes, each with a value or bare.
 const LONG: [&str; 13] = [
@@ -587,6 +613,10 @@ fn cmd_machine() -> i32 {
 }
 
 fn cmd_figures(a: Args) -> i32 {
+    if let Err(e) = only(&a, "figures", &["--runs", "--out", "--scale"], &[], 0) {
+        eprintln!("{e}\n\n{USAGE}");
+        return 2;
+    }
     let runs = PathBuf::from(a.get("--runs").unwrap_or("runs"));
     let out = PathBuf::from(a.get("--out").unwrap_or("figures"));
     let scale = a
@@ -659,6 +689,17 @@ fn cells_beside(a: &Args) -> Result<(), String> {
 }
 
 fn cmd_cells(a: Args) -> i32 {
+    let named = ["--beside", "--fixed", "--encrypted"];
+    let taken = if named.iter().any(|n| a.has(n)) {
+        let bare = ["--beside", "--fixed", "--encrypted", "--counts"];
+        only(&a, "cells", &[], &bare, usize::MAX)
+    } else {
+        only(&a, "cells", &["--runs", "--scale"], &["--counts"], 0)
+    };
+    if let Err(e) = taken {
+        eprintln!("{e}\n\n{USAGE}");
+        return 2;
+    }
     if a.has("--beside") {
         return match cells_beside(&a) {
             Ok(()) => 0,
@@ -841,6 +882,10 @@ fn cmd_gate(a: Args) -> i32 {
         eprintln!("gate needs the row to check\n\n{USAGE}");
         return 2;
     };
+    if let Err(e) = only(&a, "gate", &["--runs", "--pass-limit"], &["--cut"], 1) {
+        eprintln!("{e}\n\n{USAGE}");
+        return 2;
+    }
     let runs = PathBuf::from(a.get("--runs").unwrap_or("runs"));
     let row = match row::Row::read(std::path::Path::new(path)) {
         Ok(r) => r,
@@ -2015,6 +2060,27 @@ mod tests {
             ("run", "--quarter", "takes no --quarter"),
         ] {
             assert_eq!(of(command, line), Err(why.to_string()), "{line}");
+        }
+    }
+
+    /// A command that reads rows refuses a path it would not read, a flag it
+    /// does not take and a value left out, before it reads any.
+    #[test]
+    fn a_row_a_command_would_not_read_is_refused() {
+        let args = |line: &str| Args(line.split_whitespace().map(String::from).collect());
+        let row = "runs/none.json";
+        assert_eq!(cmd_cells(args(row)), 2);
+        assert_eq!(cmd_figures(args(row)), 2);
+        let of = |line: &str, rows| only(&args(line), "gate", &["--runs"], &["--cut"], rows);
+        assert_eq!(of("a.json --cut --runs d", 1), Ok(()));
+        assert_eq!(of("--runs d", 0), Ok(()));
+        for (line, rows, why) in [
+            ("a.json", 0, "bench gate takes no a.json here"),
+            ("a.json b.json", 1, "bench gate takes no b.json here"),
+            ("a.json --cu", 1, "bench gate takes no --cu here"),
+            ("a.json --runs", 1, "--runs takes a value"),
+        ] {
+            assert_eq!(of(line, rows), Err(why.to_string()), "{line}");
         }
     }
 

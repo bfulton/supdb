@@ -534,6 +534,28 @@ pub fn rocksdb_unstood(row: &Row) -> Vec<(Guarantee, String)> {
         .collect()
 }
 
+/// The guarantees in which a row counts nothing against RocksDB and should,
+/// each with why: it holds the wrong arm of it there (`rocksdb_unstood`), or
+/// another comparator and no RocksDB at all.
+pub fn rocksdb_missing(row: &Row) -> Vec<(Guarantee, String)> {
+    let mut out = rocksdb_unstood(row);
+    for (g, (stands, _)) in [Guarantee::Durable, Guarantee::Buffered]
+        .into_iter()
+        .zip(rocksdb_in(row))
+    {
+        let mut of = (row.measurements.iter())
+            .filter(|m| m.guarantee == g && COMPARATORS.contains(&m.arm.as_str()))
+            .peekable();
+        let told = out.iter().any(|(o, _)| *o == g);
+        if !told && of.peek().is_some() && !of.any(|m| m.arm == stands) {
+            let file = row.file_name();
+            let why = format!("{file} holds no {stands}, which stands for RocksDB");
+            out.push((g, why));
+        }
+    }
+    out
+}
+
 /// The shares of `cells` (`Shares`), of the comparators that stand for
 /// their engines: the one count `bench cells` prints and the README is held
 /// to.
@@ -886,7 +908,7 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
 pub struct Read {
     pub cells: Vec<Cell>,
     /// By class, why a row's cells against RocksDB of a guarantee are not
-    /// among the cells (`rocksdb_unstood`).
+    /// among the cells (`rocksdb_missing`).
     pub refused: Vec<(String, Guarantee, String)>,
 }
 
@@ -896,7 +918,7 @@ pub struct Read {
 pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Read> {
     let mut read = Read::default();
     newest_rows(runs, scale, |class, row, taken| {
-        let mut unstood = rocksdb_unstood(row);
+        let mut unstood = rocksdb_missing(row);
         unstood.retain(|(g, _)| !taken.contains(g));
         let (mut c, gave) = of_row(class, row, taken);
         c.retain(|c| {
@@ -1608,6 +1630,24 @@ mod tests {
             panic!("not the buffered guarantee alone");
         };
         assert!(why.contains("not rocksdb-tuned-nosync-memtable,"), "{why}");
+        assert_eq!(rocksdb_missing(&buffered), rocksdb_unstood(&buffered));
+        // One with another comparator and no RocksDB is told of apart, and
+        // one with none, or with the arm that stands, is not.
+        let missing = |ms: &[M]| {
+            let all = rocksdb_missing(&of(ms)).into_iter();
+            all.map(|(g, why)| (g, why.split_once(" holds ").unwrap().1.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let none = |arm| format!("no {arm}, which stands for RocksDB");
+        assert_eq!(missing(&own), [(Durable, none("rocksdb-tuned-memtable"))]);
+        let nosync = [
+            at("rocksdb-tuned-memtable", Durable),
+            at("lmdb-nosync", Buffered),
+        ];
+        let buffered_alone = (Buffered, none("rocksdb-tuned-nosync-memtable"));
+        assert_eq!(missing(&nosync), [buffered_alone]);
+        assert_eq!(missing(&own[..1]), []);
+        assert_eq!(missing(&[own[1], nosync[0]]), []);
         // Counted from a directory, the row gives its cell of LMDB alone.
         // The other holds its durable cell and not its buffered one, and a row
         // of RocksDB alone gives none and is said to be there.

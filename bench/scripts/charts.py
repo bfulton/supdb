@@ -93,15 +93,14 @@ def median_ci(vals, conf=0.95):
 # Each engine and guarantee is drawn from one arm: the first of its
 # candidates the row holds -- the roster's, then a bounded row's LMDB with
 # its readahead off, and the buffered LMDB of a row from before it wrote
-# through its map. Of RocksDB's two the one first stands for it where a row
-# holds it (`cells::rocksdb_in`).
+# through its map. Which RocksDB stands is the row's (`rocksdb_of`).
 SLOTS = {
     ("supdb", "durable"): ["supdb"],
     ("LMDB", "durable"): ["lmdb", "lmdb-nordahead"],
-    ("RocksDB", "durable"): ["rocksdb-tuned-memtable", "rocksdb-tuned"],
+    ("RocksDB", "durable"): ["rocksdb-tuned-memtable"],
     ("supdb", "buffered"): ["supdb-nosync", "supdb-ingest"],
     ("LMDB", "buffered"): ["lmdb-nosync-writemap", "lmdb-nosync"],
-    ("RocksDB", "buffered"): ["rocksdb-tuned-nosync-memtable", "rocksdb-tuned-nosync"],
+    ("RocksDB", "buffered"): ["rocksdb-tuned-nosync-memtable"],
 }
 # A row whose only buffered RocksDB arm is RocksDB as it ships is drawn
 # without it.
@@ -132,11 +131,26 @@ TODAY = {
 }
 
 
+def rocksdb_of(row, keeps, present):
+    """The arm that stands for RocksDB where `keeps` or its twin that flushes
+    does, by the rule the counts are by (`cells::rocksdb_in`): the first in
+    memory in a row of a build that has it, else the other. A row that holds
+    the other alone is drawn by neither, and refused."""
+    flushes = keeps.removesuffix("-memtable")
+    in_memory = row["machine"].get("mem_limit_bytes") is None
+    stands, other = (keeps, flushes) if in_memory and row.get("rocksdb_keeps") else (flushes, keeps)
+    if other in present and stands not in present:
+        raise SystemExit(f"{row['utc']} holds {other} and not {stands}, which stands for RocksDB")
+    return stands
+
+
 def load_row(path):
     row = json.load(open(path))
     present = {m["arm"] for m in row["measurements"]}
     arms = {}
     for slot, cands in SLOTS.items():
+        if slot[0] == "RocksDB":
+            cands = [rocksdb_of(row, cands[0], present)]
         pick = next((a for a in cands if a in present), None)
         if pick:
             arms[pick] = slot
