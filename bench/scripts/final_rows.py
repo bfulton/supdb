@@ -106,11 +106,7 @@ def rows():
     }
     all_ = dict(pairs)
     all_.update({n + "-ids": r.ids() for n, r in pairs.items()})
-    kib = ["--value-size", "1024"]
     all_["limit-1gib-30m"] = Row(30 * M, 30 * M, GIB)
-    all_["values-1kib-to-1m"] = Row(None, M, extra=kib)
-    all_["values-1kib-3m-durable"] = Row(3 * M, 3 * M, arms="durable", extra=kib)
-    all_["values-1kib-3m-others"] = Row(3 * M, 3 * M, arms="others", extra=kib)
     all_["held-out"] = Row(None, 300 * K, extra=["--release"], scale="quick")
     all_["first-version"] = Row(
         None, 300 * K, extra=["--pass-limit", "5"], first=True, scale="quick"

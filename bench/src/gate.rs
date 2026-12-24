@@ -676,36 +676,10 @@ impl Report {
         } else {
             format!("ok: nothing worse than the window ({flagged} flagged{withheld})\n")
         });
-        if !self.killed.is_empty() {
-            let which: Vec<String> = self.killed.iter().map(Kill::describe).collect();
-            out.push_str(&format!(
-                "KILLED: {} pass{} killed under the bound ({}); the row is not the series'\n",
-                self.killed.len(),
-                if self.killed.len() == 1 { "" } else { "es" },
-                which.join("; ")
-            ));
-        }
         for k in &self.memory_killed {
             out.push_str(&format!(
                 "memory: killed under the bound: {}; its own pass stands\n",
                 k.describe()
-            ));
-        }
-        if !self.empty.is_empty() {
-            out.push_str(&format!(
-                "EMPTY: {} cell{} measured nothing ({}); the row is not the series'\n",
-                self.empty.len(),
-                if self.empty.len() == 1 { "" } else { "s" },
-                self.empty.join("; ")
-            ));
-        }
-        if !self.short.is_empty() {
-            out.push_str(&format!(
-                "SHORT: {} pass{} under the minimum of {} s or with no seconds ({}); the row is not the series'\n",
-                self.short.len(),
-                if self.short.len() == 1 { "" } else { "es" },
-                crate::run::MIN_PASS_SECS,
-                self.short.join("; ")
             ));
         }
         if !self.gone.is_empty() {
@@ -715,20 +689,6 @@ impl Report {
                 self.gone.len(),
                 if self.gone.len() == 1 { "" } else { "s" },
                 self.gone.join("; ")
-            ));
-        }
-        for short in &self.unfinished {
-            out.push_str(&format!(
-                "UNFINISHED: the row falls short of what its run was asked for: {short}\n"
-            ));
-        }
-        for why in &self.without_rocksdb {
-            out.push_str(&format!("WITHOUT ROCKSDB: {why}\n"));
-        }
-        if let Some((limit, cut)) = self.limited {
-            out.push_str(&format!(
-                "LIMITED: the mixes ran under a limit of {limit} s, which cut {cut} of them; \
-                 the row is not the series'\n"
             ));
         }
         if !self.cold_refused.is_empty() {
@@ -744,10 +704,68 @@ impl Report {
                 which.join("; ")
             ));
         }
+        for no in self.of_the_row() {
+            out.push_str(&no);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The limit the row's mixes ran under fails nothing where it is `asked`.
+    fn not_limited_by(&mut self, asked: Option<f64>) {
+        self.limited = self.limited.filter(|(secs, _)| Some(*secs) != asked);
+    }
+
+    /// What fails the row whatever stands behind it, a line each: a kill, a
+    /// cell that measured nothing or not for long enough, less than its run was
+    /// asked for, no RocksDB where one should stand, a limit on a pass's length
+    /// and a cold cell refused in every rep.
+    fn of_the_row(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.killed.is_empty() {
+            let which: Vec<String> = self.killed.iter().map(Kill::describe).collect();
+            out.push(format!(
+                "KILLED: {} pass{} killed under the bound ({}); the row is not the series'",
+                self.killed.len(),
+                if self.killed.len() == 1 { "" } else { "es" },
+                which.join("; ")
+            ));
+        }
+        if !self.empty.is_empty() {
+            out.push(format!(
+                "EMPTY: {} cell{} measured nothing ({}); the row is not the series'",
+                self.empty.len(),
+                if self.empty.len() == 1 { "" } else { "s" },
+                self.empty.join("; ")
+            ));
+        }
+        if !self.short.is_empty() {
+            out.push(format!(
+                "SHORT: {} pass{} under the minimum of {} s or with no seconds ({}); the row is not the series'",
+                self.short.len(),
+                if self.short.len() == 1 { "" } else { "es" },
+                crate::run::MIN_PASS_SECS,
+                self.short.join("; ")
+            ));
+        }
+        for short in &self.unfinished {
+            out.push(format!(
+                "UNFINISHED: the row falls short of what its run was asked for: {short}"
+            ));
+        }
+        for why in &self.without_rocksdb {
+            out.push(format!("WITHOUT ROCKSDB: {why}"));
+        }
+        if let Some((limit, cut)) = self.limited {
+            out.push(format!(
+                "LIMITED: the mixes ran under a limit of {limit} s, which cut {cut} of them; \
+                 the row is not the series'"
+            ));
+        }
         for (arm, size) in &self.cold_refused_every_rep {
-            out.push_str(&format!(
+            out.push(format!(
                 "COLD REFUSED IN EVERY REP: {arm} at {size} keys; the store's or the churn's, \
-                 not the host's\n"
+                 not the host's"
             ));
         }
         out
@@ -988,7 +1006,7 @@ fn arm_of(series: &str) -> &str {
 /// The limit its mixes ran under fails nothing where it is the one `asked`.
 pub fn gate_cut(row: &Row, runs: &Path, asked: Option<f64>) -> io::Result<Report> {
     let mut report = gate(row, runs)?;
-    report.limited = report.limited.filter(|(secs, _)| Some(*secs) != asked);
+    report.not_limited_by(asked);
     report.without_rocksdb = told(crate::cells::rocksdb_unstood(row));
     let ran: std::collections::HashSet<String> = row
         .measurements
@@ -999,6 +1017,36 @@ pub fn gate_cut(row: &Row, runs: &Path, asked: Option<f64>) -> io::Result<Report
     let ran = |cell: &str| ran.iter().any(|r| cell.ends_with(r));
     report.gone.retain(|cell| ran(cell));
     Ok(report)
+}
+
+/// A row read alone, with no series behind it.
+fn alone(row: &Row) -> Report {
+    Report {
+        class: row.class(),
+        scale: row.scale.as_str(),
+        prior_rows: 0,
+        findings: Vec::new(),
+        killed: row.killed.clone(),
+        memory_killed: row.memory_killed.clone(),
+        cold_refused: row.cold_refused.clone(),
+        cold_refused_every_rep: every_rep_refused(row),
+        empty: empty_phases(row),
+        short: short_passes(row),
+        gone: Vec::new(),
+        unfinished: row.falls_short(),
+        without_rocksdb: told(crate::cells::rocksdb_missing(row)),
+        limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
+        share: Share::default(),
+    }
+}
+
+/// What the gate fails a row for whatever stands behind it, in its words: what
+/// `bench readme` asks of each row a page names. The limit its mixes ran under
+/// is none of it where it is the one `asked`.
+pub fn refused_alone(row: &Row, asked: Option<f64>) -> Vec<String> {
+    let mut report = alone(row);
+    report.not_limited_by(asked);
+    report.of_the_row()
 }
 
 /// What a row lacks of RocksDB, without the guarantee, which the arm's name
@@ -1185,25 +1233,15 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     }
 
     Ok(Report {
-        class: row.class(),
-        scale: row.scale.as_str(),
         prior_rows: all.len().min(WINDOW),
         findings,
-        killed: row.killed.clone(),
-        memory_killed: row.memory_killed.clone(),
-        cold_refused: row.cold_refused.clone(),
-        cold_refused_every_rep: every_rep_refused(row),
-        empty: empty_phases(row),
-        short: short_passes(row),
         gone: gone(
             row,
             &prior.iter().map(|(k, v)| (k.clone(), v.len())).collect(),
             &TAKEN_AWAY,
         ),
-        unfinished: row.falls_short(),
-        without_rocksdb: told(crate::cells::rocksdb_missing(row)),
-        limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
         share,
+        ..alone(row)
     })
 }
 
