@@ -14,6 +14,8 @@
 //!   last pin that held it has left (`a_pin_holds_*`, `two_publishers_*`);
 //! - a stripe's holds exclude each other, and a reader never keeps a copy
 //!   a hold overlapped (`a_stripe_*`);
+//! - a block of the forms' pool is one buffer's at a time, or the hand's
+//!   that gives its pages back (`a_forms_block_*`);
 //! - a read under a commit's mark finds what was stored in the table before
 //!   that mark (`a_read_beside_a_dropped_batch_*`).
 //!
@@ -28,7 +30,7 @@ use super::{
     publish_over, put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in,
     seq_begin, seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over,
     sweep_quiet_lists, take_waiting, write_begins, write_is_out, write_nests, write_reads_closed,
-    CommitMarks, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
+    Class, CommitMarks, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -817,6 +819,39 @@ fn an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind() {
         leaver.join().unwrap();
         assert!(matches!(back, None | Some(1)), "{back:?}");
         assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
+/// A form's buffer dropped by a reader beside a build that asks for one
+/// and a look that gives idle pages back: whoever has the block writes it,
+/// the kernel's fresh page among them, and what one wrote the next finds
+/// done. Nothing is lost: the block is free at the end.
+#[test]
+fn a_forms_block_is_one_hands_at_a_time() {
+    model(2, || {
+        let class = Arc::new(Class::new());
+        let cell = Arc::new(UnsafeCell::new(0u32));
+        class.grow(std::iter::once(8), 1);
+        let had = class.take().expect("the one block");
+        let (c, w) = (class.clone(), cell.clone());
+        let builder = loom::thread::spawn(move || {
+            if let Some(p) = c.take() {
+                w.with_mut(|v| unsafe { *v += 1 });
+                c.put(p);
+            }
+        });
+        let (c, w) = (class.clone(), cell.clone());
+        let looker = loom::thread::spawn(move || {
+            let idle = c.all();
+            c.give(8, idle, |_, _| w.with_mut(|v| unsafe { *v = 0 }));
+        });
+        // The reader's sweep: the form's last bytes, then its drop.
+        cell.with_mut(|v| unsafe { *v += 1 });
+        class.put(had);
+        builder.join().unwrap();
+        looker.join().unwrap();
+        assert_eq!(class.take(), Some(had), "the block lost");
+        assert_eq!(class.take(), None, "the block twice");
     });
 }
 

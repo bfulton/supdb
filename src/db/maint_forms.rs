@@ -4975,7 +4975,9 @@ impl Maint {
             .store(short, AtomicOrdering::Release);
     }
 
-    /// Once a second (`second_look`), whether what is resident beyond the
+    /// Once a second (`second_look`), the forms' blocks nobody has asked for
+    /// given back (`FormPool::look`), every idle one where the store stood
+    /// since the look before; and whether what is resident beyond the
     /// allocator's use may have come to a stride past what the last trim
     /// left (`Trim::worth`): one read of the kernel's and no lock of the
     /// allocator's, and only where it says so the trim thread, started by
@@ -4985,23 +4987,32 @@ impl Maint {
     /// the loop does not sleep for good before one look has found it so
     /// (`clock_due`).
     pub(super) fn trim_ask(&mut self, now: std::time::Instant) {
-        let stride = self.opts.forms_trim_bytes;
-        if stride == 0 {
-            return;
-        }
         // Taken before the look, so that a handle that goes meanwhile is
         // counted toward the next.
         let left = self.shared.handles_freed.swap(0, AtomicOrdering::SeqCst);
         self.shared.own_bytes(left);
-        let Some(anon) = heap::resident_anon() else {
-            return;
-        };
         let cached = self.shared.cached_bytes();
         let stands = {
             let _op = self.op();
             (self.state().gen, self.mem().committed_log(), cached)
         };
         let stood = self.trim_stands.replace(stands) == Some(stands) && left == 0;
+        self.trim_clock = false;
+        if let Some(pool) = self.shared.own().formed() {
+            if stood {
+                pool.release();
+            } else {
+                pool.look();
+                self.trim_clock = pool.idle_bytes() > 0;
+            }
+        }
+        let stride = self.opts.forms_trim_bytes;
+        if stride == 0 {
+            return;
+        }
+        let Some(anon) = heap::resident_anon() else {
+            return;
+        };
         let of = if stood {
             TrimFor::Quiet
         } else {
@@ -5013,7 +5024,7 @@ impl Maint {
             trim.freed = trim.freed.wrapping_add(left);
             *trim
         };
-        self.trim_clock = !stood && trim.could(anon, stride);
+        self.trim_clock |= !stood && trim.could(anon, stride);
         if !trim.worth(anon, cached, stride, of, now) {
             return;
         }

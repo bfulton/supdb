@@ -8,11 +8,11 @@ use super::*;
 /// over the block walks this and merges nothing.
 #[derive(Default, Clone)]
 pub(super) struct CachedBlock {
-    pub(super) keys: Vec<u8>,
-    pub(super) vals: Vec<u8>,
+    pub(super) keys: FormBuf<u8>,
+    pub(super) vals: FormBuf<u8>,
     /// key offset, key length, run offset, run length; the run is values
     /// each behind a u32 length.
-    pub(super) ents: Vec<[u32; 4]>,
+    pub(super) ents: FormBuf<[u32; 4]>,
     /// Whether the entries are the records of the partition `identity_of`
     /// names, entry `i` the block's record `lo + i` for every `i`: the
     /// copy was built over updates alone and no insert has been spliced
@@ -97,27 +97,21 @@ pub(super) struct CopyBuild {
 
 impl CopyBuild {
     /// A build of a copy of the key sequence `identity_of`, its buffers
-    /// sized `caps` -- keys, values, entries -- and packed where `packed`.
+    /// sized `caps` -- keys, values, entries -- of the pool's blocks, and
+    /// packed where `packed`.
     pub(super) fn new(
         identity_of: KeySeq,
         caps: (usize, usize, usize),
         packed: bool,
         max: usize,
+        pool: &Pool,
     ) -> CopyBuild {
         let (keys, vals, ents) = caps;
         CopyBuild {
             blk: CachedBlock {
-                keys: if packed {
-                    Vec::new()
-                } else {
-                    Vec::with_capacity(keys)
-                },
-                vals: Vec::with_capacity(vals),
-                ents: if packed {
-                    Vec::new()
-                } else {
-                    Vec::with_capacity(ents)
-                },
+                keys: FormBuf::with_capacity(if packed { 0 } else { keys }, pool),
+                vals: FormBuf::with_capacity(vals, pool),
+                ents: FormBuf::with_capacity(if packed { 0 } else { ents }, pool),
                 identity: false,
                 identity_of,
                 wide: false,
@@ -190,7 +184,7 @@ impl CopyBuild {
     /// next still to come.
     pub(super) fn unpack(&mut self) {
         self.packing = false;
-        let recs = std::mem::take(&mut self.blk.vals);
+        let recs = self.blk.vals.take();
         let (k, v, n) = (self.klen as usize, self.vlen as usize, self.n as usize);
         let whole = if self.open == 1 {
             n
@@ -273,9 +267,9 @@ impl CachedBlock {
         };
         let (k, v) = (k as usize, v as usize);
         let n = self.vals.len() / (k + v);
-        let mut keys = Vec::with_capacity(n * k);
-        let mut vals = Vec::with_capacity(n * (4 + v));
-        let mut ents = Vec::with_capacity(n);
+        let mut keys = self.vals.beside(n * k);
+        let mut vals = self.vals.beside(n * (4 + v));
+        let mut ents = self.vals.beside(n);
         for r in self.vals.chunks_exact(k + v) {
             ents.push([
                 keys.len() as u32,
@@ -923,11 +917,11 @@ pub(super) const SHARE_TURNS: u32 = 8;
 /// over the block touches three allocations however many keys it has.
 #[derive(Default, Clone)]
 pub(super) struct SparseBlock {
-    pub(super) keys: Vec<u8>,
-    pub(super) ents: Vec<DeltaEnt>,
+    pub(super) keys: FormBuf<u8>,
+    pub(super) ents: FormBuf<DeltaEnt>,
     /// Every delta's values, each behind a u32 length, as `CachedBlock`
     /// holds its runs.
-    pub(super) vals: Vec<u8>,
+    pub(super) vals: FormBuf<u8>,
 }
 
 /// Room for `need` more in a buffer that is full, for a form kept to fit
@@ -936,7 +930,7 @@ pub(super) struct SparseBlock {
 /// too. Doubling left half of a buffer empty after its last growth, and
 /// a growth at every write would have copied a form that a burst patches
 /// forty times forty times over.
-pub(super) fn fit_room<T>(v: &mut Vec<T>, need: usize) {
+pub(super) fn fit_room<T: Copy>(v: &mut FormBuf<T>, need: usize) {
     if v.len() + need > v.capacity() {
         v.reserve_exact(need + (v.len() / 4).max(need));
     }
@@ -1002,16 +996,16 @@ impl SparseBlock {
     /// count at birth: most forms a mix leaves hold a delta or two, and
     /// at thirty million keys the difference is the page cache's. To fit
     /// (`Options::forms_to_fit`), `ROOM_AT_BIRTH_FIT`.
-    pub(super) fn with_room(key_len: usize, run_len: usize, fit: bool) -> SparseBlock {
+    pub(super) fn with_room(key_len: usize, run_len: usize, fit: bool, pool: &Pool) -> SparseBlock {
         let n = if fit {
             ROOM_AT_BIRTH_FIT
         } else {
             ROOM_AT_BIRTH
         };
         SparseBlock {
-            keys: Vec::with_capacity(n * key_len.max(16)),
-            ents: Vec::with_capacity(n),
-            vals: Vec::with_capacity((n * (run_len + 8)).min(FORM_HEADROOM).max(run_len)),
+            keys: FormBuf::with_capacity(n * key_len.max(16), pool),
+            ents: FormBuf::with_capacity(n, pool),
+            vals: FormBuf::with_capacity((n * (run_len + 8)).min(FORM_HEADROOM).max(run_len), pool),
         }
     }
     /// Room for one more delta of a key and a run like these: a buffer
@@ -1020,7 +1014,7 @@ impl SparseBlock {
     /// as a copy grows on through the dense count, and growing it a
     /// delta at a time there was a reallocation a write.
     pub(super) fn room(&mut self, key_len: usize, run_len: usize) {
-        fn grow<T>(v: &mut Vec<T>, need: usize, dense: usize) {
+        fn grow<T: Copy>(v: &mut FormBuf<T>, need: usize, dense: usize) {
             if v.len() + need > v.capacity() {
                 let target = dense.max(2 * v.capacity()).max(v.len() + need);
                 v.reserve_exact(target - v.len());
@@ -1739,7 +1733,7 @@ mod room_tests {
     #[test]
     fn a_long_run_is_given_no_room_for_sixteen_more_of_it() {
         let run = 64 << 20;
-        let sb = SparseBlock::with_room(16, run, false);
+        let sb = SparseBlock::with_room(16, run, false, &None);
         assert!(sb.vals.capacity() >= run && sb.vals.capacity() < run + run / 4);
         let mut sb = SparseBlock::default();
         sb.room(16, run);
@@ -1748,7 +1742,9 @@ mod room_tests {
         sb.room(16, 100);
         assert_eq!(sb.vals.capacity(), CACHE_DENSE * 108, "a short run's room");
         assert_eq!(
-            SparseBlock::with_room(16, 100, false).vals.capacity(),
+            SparseBlock::with_room(16, 100, false, &None)
+                .vals
+                .capacity(),
             ROOM_AT_BIRTH * 108
         );
     }
@@ -1770,7 +1766,7 @@ mod room_tests {
     #[test]
     fn a_copys_build_stops_at_its_bounds() {
         let build = |keys: usize, vals: &[usize], packed: bool| {
-            let mut b = CopyBuild::new(KeySeq(1), (0, 0, 0), packed, form_room(0));
+            let mut b = CopyBuild::new(KeySeq(1), (0, 0, 0), packed, form_room(0), &None);
             for k in 0..keys {
                 b.begin(&[k as u8; 8]);
                 for &n in vals {
@@ -1790,7 +1786,7 @@ mod room_tests {
             // Values up to the bound, and the keys past it.
             assert!(build(8, &[FORM_RUN_MAX - 4], packed).is_none());
             // What is past the bound is not held on the way to the refusal.
-            let mut b = CopyBuild::new(KeySeq(1), (0, 0, 0), packed, form_room(0));
+            let mut b = CopyBuild::new(KeySeq(1), (0, 0, 0), packed, form_room(0), &None);
             b.begin(b"k");
             (0..40).for_each(|_| b.push(&[7u8; 128 << 10]));
             assert!(b.blk.vals.len() <= form_room(0) && b.refused > 0);

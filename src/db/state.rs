@@ -2011,8 +2011,17 @@ impl Trim {
 /// (`Trim::look`). Pages, not chunks: glibc releases
 /// the whole pages inside every free chunk of every arena, not only a
 /// heap's top.
+///
+/// What the forms' pool holds idle goes first, all of it, where the trim is
+/// not the stride's: the forms were given up, the store is short, or it has
+/// gone quiet.
 pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     let t = std::time::Instant::now();
+    if of != TrimFor::Stride {
+        if let Some(pool) = shared.own().formed() {
+            pool.release();
+        }
+    }
     // Copied out and put back, since only this thread writes it and the
     // segment work's look does not wait for a trim. The floor a moved limit
     // sets meanwhile (`Db::limit_moved`) is kept.

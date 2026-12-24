@@ -742,4 +742,5 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/dirkey.rs` | a store's directory under the kernel's key |
 | `src/db/onefile.rs` | a store's segments in one file |
 | `src/db/blocks.rs` | where the engine's large memory blocks come from |
+| `src/db/form_pool.rs` | the forms' buffers, and the store's pool of them |
 | `src/db/loom_models.rs` | the models of the lock-free protocols |

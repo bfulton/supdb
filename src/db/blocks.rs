@@ -474,6 +474,40 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
     unsafe { std::alloc::dealloc(p, layout) };
 }
 
+/// The kernel's page, in bytes.
+pub(crate) fn page_size() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: a constant's read.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as usize
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
+
+/// The pages of the `len` bytes at `p` given back to the kernel, and the
+/// range still mapped: fresh pages stand there at the next touch.
+///
+/// # Safety
+/// `[p, p + len)` is whole pages inside a block mapped by `alloc`, whose
+/// bytes nobody reads or writes until this returns nor reads after it.
+pub(crate) unsafe fn give_pages(p: *mut u8, len: usize) {
+    #[cfg(target_os = "linux")]
+    let how = libc::MADV_DONTNEED;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let how = libc::MADV_FREE;
+    #[cfg(unix)]
+    {
+        // SAFETY: the caller's range. A refusal leaves the pages, which are
+        // counted given and cost what they did.
+        unsafe { libc::madvise(p as *mut libc::c_void, len, how) };
+    }
+    #[cfg(not(unix))]
+    let _ = (p, len);
+}
+
 /// What a table's blocks cost while they are out, in the allocator's bytes:
 /// the table's own count, the store's count over every table it has made
 /// and not yet freed, and the table's top (`Options::room_top`), which is

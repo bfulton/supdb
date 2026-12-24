@@ -112,7 +112,14 @@ fn every_owner_is_out_of_the_memory_stated() {
         unsafe { src.free(block, bytes) };
     }
     let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
-    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128]);
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 0, 128]);
+    assert_eq!(budget(&own).budget, LEAVES - (255 << 20));
+    // The blocks no form has, until their pages go back.
+    let block = || FormBuf::<u8>::with_capacity(256 << 10, own.form_pool());
+    drop([block(), block(), block(), block()]);
+    assert_eq!(own.by_owner()[7], ("forms' pool", 1 << 20));
+    assert_eq!(budget(&own).budget, LEAVES - (256 << 20));
+    own.formed().expect("made by the first").release();
     assert_eq!(budget(&own).budget, LEAVES - (255 << 20));
 
     // The caches' floors, ten megabytes each, of which they hold two and

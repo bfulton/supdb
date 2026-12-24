@@ -104,6 +104,7 @@ mod db_log;
 mod db_seams;
 mod flush;
 mod forked;
+mod form_pool;
 mod handle;
 mod maint;
 mod maint_forms;
@@ -136,6 +137,7 @@ use ahead::*;
 pub(crate) use block_cache::*;
 use build::*;
 use db_seams::*;
+use form_pool::*;
 pub use handle::*;
 pub use manifest::*;
 pub use memtable::*;
@@ -632,6 +634,9 @@ mod trim_stride;
 #[path = "db/tests/sweep_gate.rs"]
 mod sweep_gate;
 
+#[cfg(test)]
+#[path = "db/tests/form_blocks.rs"]
+mod form_blocks;
 #[cfg(test)]
 #[path = "db/tests/snapshot_ends.rs"]
 mod snapshot_ends;

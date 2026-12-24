@@ -158,6 +158,10 @@ pub(super) struct StoreBytes {
     pub(super) memos_most: AtomicU64,
     /// The pools of given-back blocks: the tables' and the pieces'.
     pub(super) pools: [std::sync::OnceLock<std::sync::Arc<blocks::BlockPool>>; 2],
+    /// The pool of the forms' buffers (`StoreBytes::form_pool`), made for
+    /// the first of them. The buffers out are counted where the forms are,
+    /// the writer's and the handles', at their capacity.
+    pub(super) forms: std::sync::OnceLock<Pool>,
 }
 
 /// A count on a line of its own: the writer's thread and the handles' each
@@ -252,8 +256,19 @@ impl StoreBytes {
         AtomicUsize::new(auto)
     }
 
+    /// The pool a form's buffers are of.
+    #[inline]
+    pub(super) fn form_pool(&self) -> &Pool {
+        self.forms.get_or_init(|| Some(FormPool::new()))
+    }
+
+    /// The same, where a form has been built.
+    pub(super) fn formed(&self) -> Option<&FormPool> {
+        self.forms.get()?.as_deref()
+    }
+
     /// What each owner holds, bytes.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 8] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 9] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -267,6 +282,10 @@ impl StoreBytes {
             ("plaintext", self.plaintext.load(AtomicOrdering::Relaxed)),
             ("tables' pool", kept(0)),
             ("pieces' pool", kept(1)),
+            (
+                "forms' pool",
+                self.formed().map_or(0, |p| p.idle_bytes()) as u64,
+            ),
             ("handles' memos", self.memos.load(AtomicOrdering::Relaxed)),
         ]
     }

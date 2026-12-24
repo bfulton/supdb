@@ -559,7 +559,7 @@ mod copy_build_tests {
     /// feed one: an entry opened at a key, its values pushed, and closed at
     /// the next key or the end.
     fn build(entries: &[(&[u8], &[&[u8]])], packed: bool) -> CachedBlock {
-        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed, usize::MAX);
+        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed, usize::MAX, &None);
         let mut open = false;
         for (k, vals) in entries {
             if open {
@@ -2453,6 +2453,12 @@ impl Db {
         c.push(("block_pool_gives_n".to_string(), gives as u64));
         c.push(("block_pool_misses_n".to_string(), misses as u64));
         c.push(("block_pool_missed_kib_n".to_string(), (missed >> 10) as u64));
+        let forms = self.r.shared.own().formed();
+        let held = forms.map(|p| p.bytes()).unwrap_or_default();
+        c.push(("form_pool".to_string(), held.idle as u64));
+        c.push(("form_pool_mapped_n".to_string(), held.mapped as u64));
+        let given = forms.map_or(0, |p| p.given());
+        c.push(("form_pool_given_kib_n".to_string(), given >> 10));
         let (held, takes, gives) = self.piece_pool_counts();
         c.push(("piece_pool".to_string(), held as u64));
         c.push(("piece_pool_takes_n".to_string(), takes as u64));

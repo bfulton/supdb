@@ -28,11 +28,16 @@
 pub(crate) use std::hint::spin_loop;
 #[cfg(not(all(loom, test)))]
 pub(crate) use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
+#[cfg(not(all(loom, test)))]
+pub(crate) use std::sync::Mutex;
 
 #[cfg(all(loom, test))]
 pub(crate) use self::model::{
     fence, spin_loop, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
 };
+/// The lock of a class of the forms' blocks (`db::form_pool`).
+#[cfg(all(loom, test))]
+pub(crate) use loom::sync::Mutex;
 
 /// A word a shared table's stripe is: the generic protocol's view of an
 /// `AtomicU32`, so that the stripe's code runs over the table's own words

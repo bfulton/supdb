@@ -1571,10 +1571,16 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
 /// The bytes of forms allocated, each once: the writer's table's, the
 /// state's and the replaced ones that wait.
 fn forms_allocated(db: &Db) -> usize {
+    // As the store counts them (`Reader::fbytes`).
+    let counted = if db.opts.counts_capacity() {
+        "_cap"
+    } else {
+        "_len"
+    };
     db.memory_census()
         .iter()
         .filter(|(k, _)| {
-            k.ends_with("_len")
+            k.ends_with(counted)
                 && ["tab_", "tabshared_", "pub_", "retf_"]
                     .iter()
                     .any(|pre| k.starts_with(pre))

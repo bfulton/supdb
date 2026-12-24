@@ -1,0 +1,142 @@
+//! The forms' blocks in a store (`FormPool`): held while a pin reaches the
+//! form, and the kernel's again once nobody asks for them.
+use super::*;
+
+const KEYS: u32 = 4000;
+
+fn key(i: u32) -> Vec<u8> {
+    format!("key{i:09}").into_bytes()
+}
+
+fn value(i: u32, round: u32) -> Vec<u8> {
+    let mut v = format!("{i:08}.{round:08}.").into_bytes();
+    v.resize(200, b'a' + (round % 26) as u8);
+    v
+}
+
+fn write(db: &mut Db, round: u32) {
+    for i in (0..KEYS).step_by(2) {
+        db.put(&key(i), &value(i, round));
+    }
+    db.commit().unwrap();
+}
+
+fn fixture(name: &str, upkeep: Upkeep, stride: usize) -> (Db, PathBuf) {
+    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep,
+        publish_in_background: matches!(upkeep, Upkeep::Background(_)),
+        zpages: ZPages::Off,
+        scan_cache_bytes: 64 << 20,
+        forms_trim_bytes: stride,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for i in 0..KEYS {
+        db.put(&key(i), &value(i, 0));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    (db, d)
+}
+
+fn round_of(v: &[u8]) -> u32 {
+    std::str::from_utf8(&v[9..17]).unwrap().parse().unwrap()
+}
+
+/// A scan of a handle's goes on over what stood when it began while the
+/// writer replaces every form several times over, frees what no pin holds
+/// and builds in the blocks of it: each value the scan reads is whole and
+/// of the round it began in.
+#[test]
+fn a_scans_forms_keep_their_blocks_while_it_reads_them() {
+    let (mut db, d) = fixture("form-blocks-pin", Upkeep::Inline, 0);
+    let h = db.reader().unwrap();
+    let mut round = 1;
+    for _ in 0..3 {
+        // Twice, so that the handle scans forms the writer published.
+        for _ in 0..2 {
+            write(&mut db, round);
+            db.scan(b"", KEYS as usize, |_, _| ()).unwrap();
+            db.settle().unwrap();
+        }
+        h.scan(b"", KEYS as usize, |_, _| ()).unwrap();
+        let (began, mut n, mut waited) = (round, 0u32, 0);
+        h.scan(b"", KEYS as usize, |k, v| {
+            assert_eq!(k, key(n));
+            let of = if n % 2 == 0 { began } else { 0 };
+            assert_eq!(v, value(n, of), "key {n}");
+            n += 1;
+            if n % 700 == 0 {
+                round += 1;
+                write(&mut db, round);
+                db.scan(b"", KEYS as usize, |_, v| assert!(round_of(v) <= round))
+                    .unwrap();
+                db.settle().unwrap();
+                waited = waited.max(db.shared.retired_forms.len() + db.shared.retired.len());
+            }
+        })
+        .unwrap();
+        assert_eq!(n, KEYS);
+        assert!(waited > 0, "premise: something waits for the scan");
+        round += 1;
+    }
+    let held = db.shared.own().formed().expect("forms were built").bytes();
+    assert!(held.mapped > 0, "premise: of the pool's blocks");
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What the forms held is the kernel's again soon after they go, in a
+/// store nobody then writes or reads: where the handle's going wakes the
+/// segment work, and with no trim of the allocator's, at its next looks.
+#[test]
+fn a_store_at_rest_gives_its_idle_blocks_back() {
+    for stride in [256 << 10, 0] {
+        let (mut db, d) = fixture("form-blocks-rest", Upkeep::Background(1), stride);
+        write(&mut db, 1);
+        let h = db.reader().unwrap();
+        for _ in 0..3 {
+            h.scan(b"", KEYS as usize, |_, _| ()).unwrap();
+            db.scan(b"", KEYS as usize, |_, _| ()).unwrap();
+        }
+        let sh = db.shared.clone();
+        let pool = || sh.own().formed().expect("forms were built");
+        assert!(pool().bytes().mapped > 0, "premise: of the pool's blocks");
+        {
+            let _op = db.op();
+            db.r.drop_blocks_for(0);
+        }
+        db.put(b"key", b"v");
+        db.commit().unwrap();
+        if stride == 0 {
+            db.flush().unwrap();
+        }
+        drop(h);
+        crate::bytes::wait_for("the idle blocks given back", || {
+            pool().given() > 0 && pool().idle_bytes() == 0
+        });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A look for a room that fell short, or of a store gone quiet, gives every
+/// idle block back first; a handle's frees come to a stride and take none.
+#[test]
+fn a_trim_for_a_room_takes_the_idle_blocks() {
+    let (db, d) = fixture("form-blocks-room", Upkeep::Inline, 0);
+    let own = db.shared.own();
+    for of in [TrimFor::Stride, TrimFor::Room, TrimFor::Quiet] {
+        drop(FormBuf::<u8>::with_capacity(64 << 10, own.form_pool()));
+        let pool = own.formed().expect("made by the first");
+        assert!(pool.idle_bytes() > 0);
+        trim_free_memory(&db.shared, usize::MAX, of);
+        assert_eq!(pool.idle_bytes() == 0, of != TrimFor::Stride, "{of:?}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

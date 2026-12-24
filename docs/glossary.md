@@ -355,6 +355,9 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   (`FormsState::fill_owed`).
 - **trim.** Give the allocator's free pages back to the system
   (`trim_free_memory`, `heap::trim`).
+- **pool.** (1) The blocks the forms' buffers are cut from, kept by the
+  store for its next form (`FormPool`). (2) A table's mapped blocks kept
+  for the next table (`TablePool`).
 
 ## Readers and publishing
 

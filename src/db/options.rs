@@ -2636,11 +2636,13 @@ pub struct Options {
     /// available up to a sixteenth, so a cache that frees what its next
     /// build takes again is left its pages; a store that has gone quiet
     /// gives back all but the stride. A close gives back what the store leaves, past a stride.
-    /// A freed form goes back to the arena its thread took it from,
-    /// and an arena gives memory to the system only from its top: the
-    /// forms a burst's patches built on the upkeep thread and the scans
-    /// after it shed stay as small free chunks in an arena nothing
-    /// allocates from any more, resident beside a cache that has shrunk.
+    /// The forms' buffers are blocks of the store's own pool and not the
+    /// allocator's (`form_pool`): what of them nobody asks for goes back at
+    /// the same looks, whatever this says, and every idle one before a trim
+    /// for room or for quiet. This is for the rest: the smallest forms and
+    /// the structures around them, which go back to the arena their thread
+    /// took them from, and an arena gives memory to the system only from
+    /// its top.
     /// The trim runs on a thread of its own, so the segment work (a
     /// seal's landing, a flush's answer, a merge's publish) does not wait
     /// for it; but it returns each arena's pages with that arena's lock

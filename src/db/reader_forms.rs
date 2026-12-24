@@ -612,7 +612,8 @@ impl Reader {
     /// A caller's handle's forms and its memo gone with it. Their bytes are counted over
     /// every handle that goes, and once they are half of a trim's stride
     /// the segment work is woken to look (`Maint::trim_ask`), where it
-    /// sleeps: what a dead thread's arena holds nothing takes again. Freed
+    /// sleeps: nothing else gives back the pool's idle blocks, and what a
+    /// dead thread's arena holds nothing takes again. Freed
     /// before they are counted, and counted before the sleep is read, which
     /// is the sleeper's order the other way about (`Maint::fall_asleep`).
     pub(super) fn leave_forms(&self) {
@@ -5890,7 +5891,12 @@ impl Reader {
                 // Sized for the dense count at birth, and the run copied
                 // rather than its scratch taken: taken, the next splice
                 // allocated the scratch again, one allocation a write.
-                let mut sb = SparseBlock::with_room(key.len(), run.len(), self.fits());
+                let mut sb = SparseBlock::with_room(
+                    key.len(),
+                    run.len(),
+                    self.fits(),
+                    self.shared.own().form_pool(),
+                );
                 sb.keys.extend_from_slice(key);
                 sb.ents.push(DeltaEnt {
                     key: (0, key.len() as u32),
