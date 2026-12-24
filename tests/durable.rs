@@ -8337,13 +8337,16 @@ fn a_flush_after_a_failed_presync_is_not_ok_whichever_way_its_seal_lands() {
 /// run's segment, whose trailer no fsync covered. `strict` closes a
 /// flush's run on the seal thread and answers the drain behind its durable
 /// landing (`Options::close_readable_inline` and `drain_answers_readable`
-/// off), whose failure the flush answers; as shipped the writer closes it
+/// off), whose failure the flush answers, in the words of whichever thread
+/// is heard first: the writer's sync of the records, made beside
+/// the seal's, hears of the seal's failure where it comes after. `held`
+/// keeps it until the seal's has failed. As shipped the writer closes it
 /// and the drain is answered with the segment written, its fsync still to
 /// come: held there, the flush answers `Ok`, which the records' own syncs
 /// earned, and the failure behind it is the next call's. It is kept from
 /// then on (`Db::lost`): a write after it is refused, and every commit,
 /// `sync` and `flush` answers it.
-fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
+fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
     eprintln!("ss_run_close_fails: {tag}");
     let d = scratch(&format!("dur-ss-runclose-{tag}"));
     let crash = scratch(&format!("dur-ss-runclose-{tag}-crash"));
@@ -8363,7 +8366,7 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
     let ino = run_ino(&db, &d);
     let synced = db.run_synced_bytes().expect("a run is open");
     db.fail_next_seal_sync();
-    let cause = "a test failed this seal's fsync";
+    let mut cause = "a test failed this seal's fsync";
     let early = by_flush && !strict;
     if early {
         db.hold_seal_sync(true);
@@ -8375,10 +8378,26 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
             db.seals_wedged() && !db.in_flight().0
         });
     } else if by_flush {
-        let e = db
-            .flush()
-            .err()
-            .unwrap_or_else(|| panic!("{tag}: the flush answered Ok over its seal's failure"));
+        db.hold_presync(held);
+        let e = std::thread::scope(|s| {
+            if held {
+                let h = db.reader().unwrap();
+                s.spawn(move || {
+                    wait_for("the seal's failure beside the held presync", || {
+                        h.presync_hold_state().1 && !h.seal_sync_fault_pending()
+                    });
+                    h.hold_presync(false);
+                });
+            }
+            db.flush().err()
+        })
+        .unwrap_or_else(|| panic!("{tag}: the flush answered Ok over its seal's failure"));
+        // One failure of one file, kept in the words of the sync that said
+        // it first, which every answer after gives again.
+        let told = "a sync of this file failed through another description";
+        if e.to_string().contains(told) {
+            cause = told;
+        }
         assert!(
             e.to_string().contains(cause),
             "{tag}: the flush answers its seal's failure: {e}"
@@ -8451,9 +8470,10 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
 
 #[test]
 fn a_runs_close_whose_fsync_failed_is_named_by_no_manifest() {
-    ss_run_close_fails("seal", false, false);
-    ss_run_close_fails("flush", true, true);
-    ss_run_close_fails("flushearly", true, false);
+    ss_run_close_fails("seal", false, false, false);
+    ss_run_close_fails("flush", true, true, false);
+    ss_run_close_fails("flushheld", true, true, true);
+    ss_run_close_fails("flushearly", true, false, false);
 }
 
 // ---------------------------------------------------------------------
@@ -8946,8 +8966,8 @@ fn a_loose_run_the_log_cannot_say_yet_is_answered_once_and_said() {
                 .find(|p| p.to_string_lossy().contains("direct"))
                 .expect("premise: the run's file");
             db.hold_seal_landing(true);
-            // Refused: a directory under the next file's name, or the live
-            // file away from its own.
+            // Refused: a directory under the next file's name, or the write
+            // of the live file's header.
             let (log, _, _) = db.wal_durable();
             let id: u64 = log
                 .to_string_lossy()
@@ -8957,11 +8977,10 @@ fn a_loose_run_the_log_cannot_say_yet_is_answered_once_and_said() {
                 .parse()
                 .unwrap();
             let next = d.join(format!("wal-{:08}", id + 1));
-            let aside = d.with_extension("aside");
             if frames {
                 std::fs::create_dir(&next).unwrap();
             } else {
-                std::fs::rename(&log, &aside).unwrap();
+                db.fail_next_wal_write(0);
             }
             if by_commit {
                 // Past the table's bytes, in values a run holds.
@@ -8978,12 +8997,13 @@ fn a_loose_run_the_log_cannot_say_yet_is_answered_once_and_said() {
                 assert!(!e.to_string().contains(KEPT), "{what}: {at}: {e}");
             };
             // The seal's refusal, and that of the step made behind it.
+            if !frames {
+                db.fail_next_wal_write(0);
+            }
             db.append(b"c", b"dropped-1");
             refused(answer(&mut db), "the first");
             if frames {
                 std::fs::remove_dir(&next).unwrap();
-            } else {
-                std::fs::rename(&aside, &log).unwrap();
             }
             db.append(b"c", b"dropped-2");
             refused(answer(&mut db), "the second");
@@ -16283,22 +16303,6 @@ fn dl_closed_logs(d: &Path, db: &Db) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Each of `files` made a link to itself, so an open of it fails with an
-/// error that is not an absence; `dl_mend` puts them back.
-fn dl_break(files: &[PathBuf]) {
-    for f in files {
-        std::fs::rename(f, f.with_extension("aside")).unwrap();
-        std::os::unix::fs::symlink(f, f).unwrap();
-    }
-}
-
-fn dl_mend(files: &[PathBuf]) {
-    for f in files {
-        std::fs::remove_file(f).unwrap();
-        std::fs::rename(f.with_extension("aside"), f).unwrap();
-    }
-}
-
 /// How many syncs of `files` the store's trace holds.
 fn dl_synced_of(db: &Db, files: &[PathBuf]) -> usize {
     let names: Vec<_> = files
@@ -16363,14 +16367,15 @@ fn dl_rotated_loose(d: &Path, piece: usize, due: u32) -> (Db, Options, Vec<Vec<u
 }
 
 /// Behind a log that rotated with its commits unsynced, a run's first
-/// commit is due and syncs the log first; where that sync cannot open the
-/// live file to say that nothing before it is loose (`Wal::chain`) -- an
-/// error of the open, which nothing keeps -- the commit answers it with nothing of the run synced and its batch
+/// commit is due and syncs the log first; where that sync cannot write the
+/// live file's header to say that nothing before it is loose
+/// (`Wal::chain`) -- a write that failed, which nothing keeps -- the
+/// commit answers it with nothing of the run synced and its batch
 /// dropped, the run gone with it; the next batch in order commits, a
 /// sync acknowledges it, the log first, and a power cut after it keeps every
 /// key of that batch and of the log before it and none of the dropped one.
 #[test]
-fn a_runs_due_commit_whose_log_sync_could_not_open_the_live_file_drops_its_batch() {
+fn a_runs_due_commit_whose_log_sync_could_not_chain_the_live_file_drops_its_batch() {
     let d = scratch("dur-duelog-unopened-always");
     let crash = scratch("dur-duelog-unopened-always-crash");
     let (mut db, opts, logged) = dl_rotated_loose(&d, SegmentOptions::default().write_piece, 1);
@@ -16381,17 +16386,13 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_the_live_file_drops_its_batch
     db.hold_seal_durable(true);
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         db.seal().unwrap();
-        dl_break(&live);
-        let r = sr_commits_answer(&mut db, 0, 10);
-        dl_mend(&live);
-        match r {
-            Ok(()) => panic!("the due commit answered Ok where the live file would not open"),
-            Err(e) => assert_ne!(
-                e.as_io().kind(),
-                std::io::ErrorKind::NotFound,
-                "the premise, an error of the open that is not an absence: {e}"
-            ),
-        }
+        db.fail_next_wal_write(0);
+        let e = sr_commits_answer(&mut db, 0, 10)
+            .expect_err("the due commit answers the header that would not write");
+        assert!(
+            e.to_string().contains("injected: the log's write failed"),
+            "the premise, the header's write and nothing kept: {e}"
+        );
         assert_eq!(
             db.run_synced_bytes(),
             None,
@@ -16476,8 +16477,8 @@ const DW_PIECE: u64 = 4096;
 /// A run's batch that reaches the file whole, its marker with it, and
 /// whose commit then fails at a step nothing keeps: the batch ends on a
 /// write piece's boundary, so the writer has written all of it before the
-/// due commit's sync of the log, which cannot open the live file to write
-/// its header again (`Wal::chain`). `before` batches of the run are committed first, under a policy
+/// due commit's sync of the log, which cannot write the live file's
+/// header again (`Wal::chain`). `before` batches of the run are committed first, under a policy
 /// that syncs none of them, so the run holds a commit (`n > 0`) or none.
 /// The batch is dropped (`Db::unwrite_run_batch`): the run's file cut to
 /// its last commit behind a sync, or, with none, emptied behind one
@@ -16523,7 +16524,6 @@ fn dw_whole_batch_cut(tag: &str, due: u32, before: u32) {
         !dl_closed_logs(&d, &db).is_empty(),
         "{tag}: the premise, a closed log file"
     );
-    let live = [db.wal_durable().0];
     // The trace is kept by the path the store was given, not the
     // filesystem's name for it, which differ where a temp directory
     // stands behind a link.
@@ -16541,19 +16541,13 @@ fn dw_whole_batch_cut(tag: &str, due: u32, before: u32) {
         }
         let dropped = db.seal_waits().batches_dropped;
         let _ = Db::trace_dir_io(&real_d, true);
-        dl_break(&live);
-        let r = dw_batch(&mut db, to, pad);
-        dl_mend(&live);
-        match r {
-            Ok(()) => {
-                panic!("{tag}: the due commit answered Ok where the live file would not open")
-            }
-            Err(e) => assert_ne!(
-                e.as_io().kind(),
-                std::io::ErrorKind::NotFound,
-                "{tag}: the premise, an error of the open that is not an absence: {e}"
-            ),
-        }
+        db.fail_next_wal_write(0);
+        let e = dw_batch(&mut db, to, pad)
+            .expect_err("the due commit answers the header that would not write");
+        assert!(
+            e.to_string().contains("injected: the log's write failed"),
+            "{tag}: the premise, the header's write and nothing kept: {e}"
+        );
         assert_eq!(
             db.seal_waits().batches_dropped,
             dropped + 1,
@@ -16564,14 +16558,10 @@ fn dw_whole_batch_cut(tag: &str, due: u32, before: u32) {
             to > 0,
             "{tag}: the premise, a run with a commit stands and one without is gone"
         );
-        // A run closed with a commit owes the live file's header a word of
-        // it, which could not be written either: the next call answers that
-        // failure and makes the step again.
-        assert_eq!(
-            db.commit().is_err(),
-            to > 0,
-            "{tag}: the step owed is answered once"
-        );
+        // One write failed, and not the header's next, by which a run closed
+        // with a commit is told of: nothing is owed.
+        db.commit()
+            .unwrap_or_else(|e| panic!("{tag}: a commit of nothing after: {e}"));
         sr_commits_answer(&mut db, 1000, 1010)
             .unwrap_or_else(|e| panic!("{tag}: the next batch in order: {e}"));
         db.sync()

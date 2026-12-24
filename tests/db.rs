@@ -24828,6 +24828,60 @@ fn a_pending_manifest_is_the_store_only_once_its_segment_reads_back_whole() {
     }
 }
 
+/// A pending piece whose place holds another segment, whole, is not read back
+/// whole: the open takes the slot before it and replays the log, where it was
+/// refused later by the segment's own open.
+#[test]
+fn a_pending_name_over_another_segments_bytes_is_not_the_stores() {
+    let d = scratch("manifest-pending-swapped");
+    let opts = Options {
+        seal_bytes: 64 << 20,
+        partition_bytes: Some(64 << 10),
+        compact: false,
+        manifest_pending: true,
+        // A store in one file keeps no pending name.
+        ..common::files(common::options())
+    };
+    let shaped = Options {
+        compact: true,
+        ..opts.clone()
+    };
+    let mut db = Db::create(&d, shaped).unwrap();
+    let mut m = ScanModel::default();
+    let key = |k: u32| format!("key-{k:05}");
+    for k in (0..3000).rev() {
+        m.append(&mut db, &key(k), &"v".repeat(200));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.levels().0 > 2, "premise: partitions {:?}", db.levels());
+    db.close().unwrap();
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    for k in (0..3000).rev() {
+        m.append(&mut db, &key(k), "w");
+    }
+    db.commit().unwrap();
+    db.hold_seal_durable(true);
+    db.seal().unwrap();
+    let pending = || -> Vec<String> {
+        let names = manifest_names_v4(&newest_manifest(&d).1);
+        names.into_iter().filter(|n| n.1).map(|n| n.0).collect()
+    };
+    wait_for("the pieces' publish and their pending slot", || {
+        db.levels().1 > 2 && pending().len() > 2
+    });
+    let names = pending();
+    db.crash();
+    let (a, b) = (d.join(&names[0]), d.join(&names[1]));
+    let bytes = std::fs::read(&b).unwrap();
+    std::fs::write(&a, bytes).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    m.check(&db, "every key, from the log");
+    assert_eq!(db.levels().1, 0, "no pending piece is the store's");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Word `word` of both of a segment's superblock slots -- 9 is the flags, 16
 /// the magic -- set to `to` under a forged FNV, as another release's file
 /// would carry it.

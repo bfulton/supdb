@@ -1566,6 +1566,12 @@ such citation to its commit.
   model of faults a read takes ignores the other tenants of the cache and
   the reads' skew. Done when the model's prediction is printed beside the
   measured faults over a skewed mix under a bound with a second tenant.
+- [ ] **A store thinned evenly by deletes keeps its partitions.** A landing
+  joins small neighbours (`Maint::join_ranges`), and a partition of more than
+  128 KiB counts as small in a large store alone. Those left between that and
+  an eighth of a partition stay as they are, each a file and a mapping, so
+  the store keeps as many of both as it had partitions. Done when their
+  number follows the bytes held, with the writes the joins cost counted.
 
 ### Evidence
 
