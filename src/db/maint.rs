@@ -848,10 +848,10 @@ impl Maint {
         let Some(front) = self.sealing.front() else {
             return Ok(());
         };
-        let names = front.readable.placed().cloned().unwrap_or_default();
-        let facts = front.readable.facts.get().cloned().unwrap_or_default();
+        let readable = front.readable.clone();
+        let names = readable.placed().cloned().unwrap_or_default();
         let t = std::time::Instant::now();
-        let segs = self.open_placed(&names, &facts)?;
+        let segs = self.open_placed(&names, &readable)?;
         if let Some(s) = self.sealing.front_mut() {
             s.opened = Some(segs);
         }
@@ -863,21 +863,29 @@ impl Maint {
     }
 
     /// A seal's segments opened, and the directory synced for their names:
-    /// `open_front`'s work.
+    /// `open_front`'s work. Whether their syncs have all returned, so that
+    /// their ordered indexes have their names, is read at each: over many
+    /// segments the syncs return while they are opened.
     fn open_placed(
         &mut self,
         names: &[String],
-        facts: &[Option<(BlockedBloom, Tombs)>],
+        readable: &SealReadable,
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
+        let facts = readable.facts.get().map_or(&[][..], |f| f);
         let mut segs = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
+            let open = if readable.synced() {
+                Seg::open_landed
+            } else {
+                Seg::open_landing
+            };
             // Opened as a segment this process has just written: the key
             // section's checksum row is not read back, and the Bloom and
             // the tombstone flag are the writer's where it has them, not a
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            segs.push(std::sync::Arc::new(Seg::open_landing(
+            segs.push(std::sync::Arc::new(open(
                 &self.dir,
                 name,
                 self.advice_random(),
@@ -1787,10 +1795,7 @@ impl Maint {
             // What of the readable landing the loop has not come to.
             let opened = match opened {
                 Some(segs) => Ok(segs),
-                None => {
-                    let facts = readable.facts.get().cloned().unwrap_or_default();
-                    self.open_placed(&names, &facts)
-                }
+                None => self.open_placed(&names, &readable),
             };
             if let Err(e) = opened.and_then(|segs| self.land_readable(&names, segs, &table)) {
                 self.stop_seals(&e);
@@ -3905,16 +3910,8 @@ impl Maint {
         Ok(Some(named))
     }
 
-    /// Name the live set durably. Everything before this call is a file on
-    /// disk that nothing reaches; everything after it is the store.
-    ///
-    /// Never while a seal is between its phases: the live set then holds
-    /// segments whose seal has not ended, and may yet fail, and a manifest
-    /// naming them covers a sequence the WAL still has to hold. `collect` holds a
-    /// merge's landing back for that window, and the seal's own phase D
-    /// is the only landing that ends it.
-    /// `publish` for a drain's landing: the slot written and the sequence named, the fdatasync owed
-    /// (`sync_owed_slot`).
+    /// `publish` for a drain's landing: the slot written and the sequence
+    /// named, the fdatasync owed (`sync_owed_slot`).
     pub(super) fn publish_unsynced(&mut self) -> Result<()> {
         debug_assert!(
             !self.seal_between_phases(),
@@ -4232,7 +4229,7 @@ impl Maint {
         // made so the checkpoint is taken back, under its temp name first,
         // so that `dest` is never part of a store.
         let parent = parent_of(dest);
-        vault::sync_dir(parent).map_err(|e| {
+        vault::sync_dir_alone(parent).map_err(|e| {
             if let Err(back) = vault::rename(dest, &tmp) {
                 let at = dest.display();
                 let what = format!(
@@ -4242,7 +4239,7 @@ impl Maint {
                 return vault::reworded(&e, what);
             }
             let _ = std::fs::remove_dir_all(&tmp);
-            let _ = vault::sync_dir(parent);
+            let _ = vault::sync_dir_alone(parent);
             e
         })
     }
@@ -4279,9 +4276,17 @@ impl Maint {
             &[],
             false,
         )?;
-        vault::sync_dir(tmp)
+        vault::sync_dir_alone(tmp)
     }
 
+    /// Name the live set durably. Everything before this call is a file on
+    /// disk that nothing reaches; everything after it is the store.
+    ///
+    /// Never while a seal is between its phases: the live set then holds
+    /// segments whose seal has not ended, and may yet fail, and a manifest
+    /// naming them covers a sequence the WAL still has to hold. `collect` holds a
+    /// merge's landing back for that window, and the seal's own phase D
+    /// is the only landing that ends it.
     pub(super) fn publish(&mut self) -> Result<()> {
         // Nothing is named after a seal failed to make its segments
         // durable, and nothing here asks: the paths that write a manifest

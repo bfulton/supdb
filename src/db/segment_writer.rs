@@ -1583,27 +1583,6 @@ impl AlignedWriter {
     }
 }
 
-/// Writes an immutable segment in one forward pass, for input that arrives
-/// sorted by key with each key's values together.
-///
-/// `Store` is a general writer: a hash table to find keys again, a freelist
-/// to place blocks, a pending arena, a reuse log, and a checkpoint that
-/// publishes all of it. A seal and a merge need none of that -- their keys
-/// come sorted, each key's values come once and together, and nothing is
-/// ever read back or appended to -- and the general path was priced at
-/// 2.04x the floor for exactly that input. This is the writer that
-/// floor described: values are packed into blocks in the order they arrive,
-/// each key gets one extent, and the end of the pass writes the block table,
-/// the key section and both superblock slots. It emits the format `Store`
-/// writes and `Blob` reads, and `tests/segwriter.rs` holds the two writers
-/// to agreement on every read, `store::Reader` included.
-///
-/// A second writer of a format is a liability of the same kind as a second
-/// reader: its failure mode is a file that opens and answers differently.
-/// So the superblock is not re-derived here but copied field for field from
-/// `store::Super::encode`, the record encoding is `index::put_uvarint`
-/// because that is the reader's inverse, and the test corrupts a block to
-/// prove the checksum recorded is the one the reader checks.
 /// The keys of a run whose writer kept none (`SegmentWriter::set_deferred_keys`),
 /// answered by position in key order by the table that holds them: the
 /// i-th key, and where its record starts in the record section.
@@ -1993,6 +1972,12 @@ impl KeySource for RunWalk {
 /// to the next. After any other error the file may lack a part of what it
 /// was given: `finish` answers `Ok` only where it lacks none, and otherwise
 /// the segment is made again from the input.
+// One forward pass: values are packed into blocks in the order they arrive,
+// each key gets one extent, and the end of the pass writes the block table,
+// the key section and both superblock slots. Nothing is read back or
+// appended to. A second writer of a format fails as a second reader does,
+// by a file that opens and answers differently: `tests/segwriter.rs` holds
+// what it writes to what a reader answers.
 pub struct SegmentWriter {
     pub(super) out: AlignedWriter,
     /// File offset the next write lands at. Data starts after the header
@@ -4551,8 +4536,6 @@ impl SegmentWriter {
         Ok((header, trailer, total, b.map(BloomFill::finish)))
     }
 
-    /// The finish, with `compose` making the trailer of a writer whose
-    /// keys were deferred and the writer's own copies making it otherwise.
     /// The refusal of a key section past its limit, in words that name what
     /// was refused: the keys, the records' bytes and the cap. A cold path:
     /// a recurrence says which shape reached it.
@@ -4565,6 +4548,8 @@ impl SegmentWriter {
         ))
     }
 
+    /// The finish, with `compose` making the trailer of a writer whose
+    /// keys were deferred and the writer's own copies making it otherwise.
     pub(super) fn finish_unsynced_with(
         mut self,
         generation: u64,
@@ -5442,6 +5427,7 @@ impl Default for SegmentOptions {
 /// two in one process and price the change honestly. That comparison is
 /// settled and the old path is gone, so what is left is a thin shim that
 /// keeps `flush` and `merge` reading as a sequence of begin/value/end calls.
+///
 /// A piece's writer: the segment, the ordered index composed beside it
 /// from the keys as they are written, whether a key ended with a
 /// tombstone, and whether the keys are deferred -- kept by the table that

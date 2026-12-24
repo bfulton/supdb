@@ -214,10 +214,6 @@ impl Db {
         self.mem_bytes += key.len() + value.len();
     }
 
-    /// Whether the next key could start a direct run: ordered ingest on,
-    /// the memtable empty, nothing of this batch staged before it. A seal
-    /// in flight is no bar -- the run's keys lie above the frozen table's,
-    /// and the run's own close joins the seal first.
     /// The empty live table replaced by an ordered one at a direct run's
     /// start: the writer's own act, carried at once as a freeze is -- the
     /// published forms by the publish (`set_mem_with`), the writer's own
@@ -801,9 +797,7 @@ impl Db {
 
     /// The files `names`, whose pages the kernel keeps, made anew from what
     /// the open read of them (`vault::copy_held`), the manifest's slots before
-    /// the files they are held to, each durable but an
-    /// ordered index, which need not be where it is first written either:
-    /// torn, it is composed again from its segment (`Seg::open_ord`).
+    /// the files they are held to, each durable.
     ///
     /// Whether a copy was made, which may read otherwise than the open read:
     /// off Linux each is written again where it lies, and none is. `heard`'s
@@ -821,7 +815,7 @@ impl Db {
             .partition(|n| MANIFEST_SLOTS.contains(&n.as_str()));
         for name in slots.into_iter().chain(others) {
             let p = dir.join(name);
-            let taken = vault::copy_held(&p, !name.ends_with(".oidx")).and_then(|copy| {
+            let taken = vault::copy_held(&p).and_then(|copy| {
                 copied |= copy;
                 match heard.iter_mut().find(|(n, _)| copy && n == name) {
                     Some((_, f)) => vault::open_rw(&p).map(|new| *f = new),
@@ -946,19 +940,6 @@ impl Db {
         format!("cov-{a:016}-{b:016}")
     }
 
-    /// An open's sync of the store's directory. One that fails leaves the
-    /// mark that says so (`vault::DIR_LOST_MARK`): the names the failure was
-    /// for read as there until the machine stops, a sync asked again answers
-    /// `Ok` over them, and the next open makes each anew. The mark itself
-    /// asks for no sync, since past a stop the directory reads as the device
-    /// has it. Where the directory takes no new entry, nothing more is
-    /// promised than without it.
-    pub(super) fn sync_names(dir: &Path) -> Result<()> {
-        vault::sync_dir(dir).inspect_err(|_| {
-            let _ = vault::create(dir.join(vault::DIR_LOST_MARK));
-        })
-    }
-
     pub(super) fn cov_range(name: &str) -> Option<(u64, u64)> {
         let (a, b) = name.strip_prefix("cov-")?.split_once('-')?;
         let (a, b) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
@@ -982,7 +963,7 @@ impl Db {
                 f.write_all(&note)?;
                 f.sync_data()?;
             }
-            Db::sync_names(dir)?;
+            vault::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -1128,6 +1109,19 @@ impl Db {
             Some(lo) => format!("pcs-{id:08}-{sealed:016}-{lo}-.sup"),
             None => Db::seg_name(id, sealed),
         };
+        // The finish cuts and writes the file it is given. One with another
+        // name is a segment's already, a checkpoint's perhaps, where the
+        // unlink of the run's name never landed: a copy is finished, and
+        // `held`, which is of the file that was copied, only says that
+        // nothing of it was lost before the copy read it.
+        let copied = vault::unshared(tmp, &dir.join(format!("seal-{id:08}.tmp")))?;
+        let held = match held {
+            Some(h) if copied => {
+                h.sync_all()?;
+                None
+            }
+            h => h,
+        };
         let w = PieceWriter::resume_run(tmp, held, &Db::segment_opts(opts), run, run_start)?;
         // A piece, whose open takes the Bloom the finish composes.
         let (seg, ord, fact) = w.finish_unsynced_from(run, true)?;
@@ -1145,14 +1139,14 @@ impl Db {
         write_ord(dir, &name, &ord)?;
         // A link and not a rename: the temp name stays for the open after
         // a crash here. Nothing stands under the piece's name -- one an
-        // earlier open linked and no manifest named was swept with the
-        // orphans before any run was taken, and a name the manifest has
+        // earlier open linked and no manifest named was removed before any
+        // run was taken, and a name the manifest has
         // is a run this open does not finish -- so a file found there is
         // refused and not replaced.
         // Where links are refused the piece is a copy, synced before it
         // has its name.
         Db::name_run(dir, id, tmp, &name, None)?;
-        Db::sync_names(dir)?;
+        vault::sync_dir(dir)?;
         // What the finish's pass over the keys composed, for this open's
         // own open of the piece (`Seg::open_landed`): the walk held every
         // record to its marker and the finish read the section back for
@@ -1651,7 +1645,7 @@ impl Db {
             // inside them, as it would a log past the end of history.
             if run.is_empty() {
                 vault::remove_emptied(&tmp)?;
-                Db::sync_names(dir)?;
+                vault::sync_dir(dir)?;
                 break;
             }
             let held = heard.iter().position(|(n, _)| tmp.ends_with(n));
@@ -1728,6 +1722,11 @@ impl Db {
         np == 0 || key >= segs[np - 1].lo.as_slice() || self.opts.run_opens_below_fence()
     }
 
+    /// Whether the next key could start a direct run: ordered ingest on,
+    /// the memtable empty, nothing of this batch staged before it. A seal
+    /// in flight is no bar -- the run's keys lie above the frozen table's,
+    /// and the run's own close joins the seal first.
+    ///
     /// Never asked over a shared live table, whose writes go to it before
     /// this is reached (`append_pinned`): a run's ordered table takes the
     /// live one's place, and a handle may be writing the shared one.
@@ -2356,8 +2355,8 @@ impl Db {
     /// answered elsewhere:
     ///
     /// - By the next `commit`, once, which commits nothing: a seal that
-    ///   failed, or a merge that writes made due and that failed for
-    ///   anything but want of room. So a store with a damaged segment
+    ///   failed, or a merge that writes made due, or a promotion of pieces
+    ///   to partitions, that failed for anything but want of room. So a store with a damaged segment
     ///   that is due to be merged, and nothing else due, refuses one commit
     ///   for each seal that lands.
     /// - By no commit, and only by the `settle` or the `flush` that waits

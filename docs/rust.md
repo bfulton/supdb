@@ -76,9 +76,8 @@ let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
 A read lends each value where it lies, for the length of the callback. The
 limit of a scan counts keys, each scan reads one state of the store however
 long it is, and it returns the number of keys it handed over. Under
-`Isolation::Dirty` it may miss some of the staged batch, and never a
-committed key, where the writer leaves an ordered load or takes the batch
-back while the scan is under way.
+`Isolation::Dirty` it sees the staged batch as far as it had come when the
+scan began, and keeps what a rollback drops meanwhile.
 
 ## What a store promises
 

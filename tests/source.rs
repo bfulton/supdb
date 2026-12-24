@@ -198,6 +198,8 @@ const DOOR: &[&str] = &[
     "is_file",
     "read",
     "sync_dir",
+    "sync_dir_alone",
+    "mark_dir_lost",
     "copy",
     "dir_exists",
     "open_rw",
@@ -221,6 +223,8 @@ const DOOR: &[&str] = &[
     "guard",
     "guarded",
     "renew_entry",
+    "made_anew",
+    "unguard",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
@@ -5002,9 +5006,11 @@ fn a_line_the_tree_or_the_job_does_not_have_fails() {
 /// arm is stated there.
 fn unstated_memory(cost: &str, suite: &str, probes: &[(String, String)]) -> Vec<String> {
     let mut bad = Vec::new();
-    let runs = |l: &&str| l.contains(" valgrind ") && l.contains("SUPDB_HASH_SEED=");
-    let run: Vec<_> = cost.lines().filter(runs).collect();
-    if run.len() != 1 || !run[0].contains(" SUPDB_MEMORY_BUDGET=8589934592 ") {
+    // One command runs a probe, and its environment is the one it names.
+    let run = (cost.split_once(" && env -i ")).and_then(|r| r.1.split_once(" --tool=callgrind "));
+    if !run.is_some_and(|r| {
+        r.0.contains(" SUPDB_MEMORY_BUDGET=8589934592 ") && !r.1.contains("--tool=callgrind")
+    }) {
         bad.push("scripts/cost.sh: a probe's run states no memory".to_string());
     }
     if !suite
@@ -5063,6 +5069,8 @@ fn no_probe_of_the_cost_count_reads_the_platforms_memory() {
         &suite,
         &probes,
     );
+    assert_eq!(e.len(), 1, "{e:?}");
+    let e = unstated_memory(&of(" && env -i ", " && env ", &cost), &suite, &probes);
     assert_eq!(e.len(), 1, "{e:?}");
     let e = unstated_memory(
         &cost,
@@ -5206,6 +5214,18 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "perf",
         "          PERF_SHARD: ${{ matrix.shard }}",
         "one share on every machine leaves the rest unrun",
+    ),
+    (
+        "main.yml",
+        "tsan",
+        "          SAN_LEG: ${{ matrix.leg }}",
+        "one leg on every machine leaves the others unrun",
+    ),
+    (
+        "main.yml",
+        "asan",
+        "          SAN_LEG: ${{ matrix.leg }}",
+        "as the tsan job's",
     ),
     (
         "main.yml",
@@ -5466,6 +5486,55 @@ fn piped(yaml: &str) -> Vec<String> {
     out
 }
 
+/// What is wrong with a sanitizer's legs, in the words of scripts/sanbins.py:
+/// a binary a leg names is run once, whole or in all its parts, and one leg
+/// runs every other, by leaving out just those. The red inputs run where a leg
+/// names them, `reds` times over the legs.
+fn leg_errors(legs: &[&str], reds: usize) -> Vec<String> {
+    let mut errs = Vec::new();
+    let (mut run, mut rest) = (BTreeMap::<&str, BTreeSet<&str>>::new(), Vec::new());
+    let mut red = 0;
+    for leg in legs {
+        let words = || leg.split(' ').filter(|w| *w != "red");
+        red += leg.split(' ').count() - words().count();
+        if words().next() == Some("but") {
+            rest.push(words().skip(1).collect::<Vec<_>>());
+            continue;
+        }
+        let mut words = words().peekable();
+        while let Some(b) = words.next() {
+            let part = words.next_if(|w| w.contains('/')).unwrap_or("1/1");
+            if !run.entry(b).or_default().insert(part) {
+                errs.push(format!("{b} {part} is in two legs"));
+            }
+        }
+    }
+    if red != reds {
+        errs.push(format!("{red} legs run the red inputs, not {reds}"));
+    }
+    for (b, parts) in &run {
+        let of = |p: &&str| p.split_once('/').and_then(|(_, n)| n.parse().ok());
+        let n: usize = parts.first().and_then(of).unwrap_or(0);
+        let whole: Vec<String> = (1..=n).map(|k| format!("{k}/{n}")).collect();
+        if n == 0 || *parts != whole.iter().map(String::as_str).collect() {
+            errs.push(format!("{b}: the parts {parts:?} are not the whole of it"));
+        }
+        if *b != "lib" && !root().join(format!("tests/{b}.rs")).is_file() {
+            errs.push(format!("{b} is no test binary"));
+        }
+    }
+    let named: Vec<&str> = run.into_keys().collect();
+    for r in &mut rest {
+        r.sort_unstable();
+    }
+    if rest != [named.clone()] {
+        errs.push(format!(
+            "the legs of every other binary leave out {rest:?}, and the others name {named:?}"
+        ));
+    }
+    errs
+}
+
 /// What is wrong with the workflows, given as (name, text), over the texts of
 /// scripts/check.sh and scripts/cost-red.sh.
 fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
@@ -5568,6 +5637,9 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
                 // Twenty minutes of measuring, and ten for the two builds.
                 ("ci.yml", "perf") => 31,
                 ("ci.yml", _) => 21,
+                // A sanitizer's leg, which is cut in two before this is raised.
+                ("main.yml", "tsan" | "asan") => 75,
+                ("main.yml", "loom") => 60,
                 // A sweep on a machine of its own, which has no six hours' end.
                 ("quiet-bench.yml", "full") => 4320,
                 _ => 360,
@@ -5730,6 +5802,17 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
             "main.yml: perf: shares {shards:?} are not all of them"
         ));
     }
+    // The sanitizers' legs. A leg of tsan's runs its red inputs, which take
+    // minutes; asan's, a moment, every leg does.
+    for (job, reds) in [("tsan", 1), ("asan", 0)] {
+        let legs = main_jobs.get(job).and_then(|b| {
+            b.iter()
+                .find_map(|l| l.strip_prefix("        leg: [")?.strip_suffix(']'))
+        });
+        let legs: Vec<&str> = legs.map(|l| l.split(", ").collect()).unwrap_or_default();
+        let of = |e| format!("main.yml: {job}: {e}");
+        errs.extend(leg_errors(&legs, reds).into_iter().map(of));
+    }
     // Each step of the count's red input is in one leg of cost.yml's, and in
     // the script's own list, which runs where no step is named.
     let steps = red_steps(red);
@@ -5871,6 +5954,7 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "the group loom",
         ),
         ("ci.yml", "test-sync, ", "", "for the ci tier"),
+        ("ci.yml", "test-power, ", "", "for the ci tier"),
         (
             "ci.yml",
             "check.sh ci perf",
@@ -6026,6 +6110,51 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "shard: [1/12, 2/12, 3/12, 4/12, 5/12, 6/12, 7/12, 8/12, 9/12, 10/12, 11/12, 12/12]",
             "shard: [1/12]",
             "are not all of them",
+        ),
+        // A sanitizer's leg: a part of a binary dropped, one run twice, one
+        // of no such name, one no leg runs; the leg of the rest gone or
+        // short; the red inputs in no leg and in two; a job of one leg.
+        (
+            "main.yml",
+            "db 2/2 cipher",
+            "cipher",
+            "tsan: db: the parts {\"1/2\"} are not",
+        ),
+        ("main.yml", "red db 1/2 durable", "red db 1/2 durable lib", "tsan: lib 1/1 is in two legs"),
+        (
+            "main.yml",
+            "cipher lib, but cipher",
+            "ciphers lib, but ciphers",
+            "tsan: ciphers is no test binary",
+        ),
+        ("main.yml", "db 2/2 cipher lib", "db 2/2 cipher", "tsan: the legs of every other"),
+        (
+            "main.yml",
+            ", but cipher db durable lib]",
+            "]",
+            "tsan: the legs of every other binary leave out []",
+        ),
+        (
+            "main.yml",
+            "but cipher db durable lib",
+            "but cipher db durable fences lib",
+            "tsan: the legs of every other",
+        ),
+        ("main.yml", "red db 1/2", "db 1/2", "0 legs run the red inputs"),
+        ("main.yml", "db 2/2", "red db 2/2", "2 legs run the red inputs"),
+        ("main.yml", "[db durable, but db durable]", "[db durable, but db]", "asan: the legs of"),
+        ("main.yml", "[db durable, but db durable]", "[db durable]", "asan: the legs of"),
+        (
+            "main.yml",
+            "SAN_LEG: ${{ matrix.leg }}",
+            "SAN_LEG: links",
+            "leaves the others unrun",
+        ),
+        (
+            "main.yml",
+            "        env:\n          SAN_LEG: ${{ matrix.leg }}\n        run: sh scripts/check.sh asan",
+            "        run: sh scripts/check.sh asan",
+            "as the tsan job's",
         ),
         ("main.yml", ", macos-latest]", "]", "a platform's tests"),
         (
@@ -6201,6 +6330,21 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         *t = t.replacen(from, to, 1);
         let errs = ci_errors(&broken, &sh, &red);
         assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
+    }
+    for (job, limit) in [("tsan", 75), ("asan", 75), ("loom", 60)] {
+        let mut broken = files.clone();
+        let main = broken.iter_mut().find(|(f, _)| f == "main.yml");
+        let t = &mut main.expect("main.yml").1;
+        let at = t.find(&format!("\n  {job}:\n")).expect(job);
+        let more = t[at..].replacen(
+            &format!("    timeout-minutes: {limit}\n"),
+            &format!("    timeout-minutes: {}\n", limit + 1),
+            1,
+        );
+        t.replace_range(at.., &more);
+        let errs = ci_errors(&broken, &sh, &red);
+        let want = format!("main.yml: {job}: a limit of Some({}), not", limit + 1);
+        assert!(errs.iter().any(|e| e.contains(&want)), "{want}: {errs:?}");
     }
     let apart = sh.replacen("CI=\"unit ", "CI=\"", 1);
     let errs = ci_errors(&files, &apart, &red);
@@ -6580,6 +6724,21 @@ fn the_loom_groups_list_names_every_model() {
     let mut listed: Vec<&str> = list.split('"').next().expect("its end").lines().collect();
     listed.sort();
     assert_eq!(models, listed);
+    // Its models are explored under their own bounds, whatever the caller's
+    // shell says, and a red input's smaller one reaches each.
+    let unset = "unset SUPDB_LOOM_PREEMPTIONS LOOM_MAX_PERMUTATIONS LOOM_MAX_DURATION LOOM_CHECKPOINT_FILE\n";
+    let first = script.find("\nrun \"$root\"").expect("the tree's run");
+    assert!(script[..first].contains(unset), "a caller's bound is kept");
+    // Its logs are read by their lines, which a workflow's colours break.
+    let plain = "\nexport CARGO_TERM_COLOR=never\n";
+    assert!(script[..first].contains(plain), "a coloured log");
+    for f in ["src/db/loom_models.rs", "src/db/pager.rs"] {
+        let text = std::fs::read_to_string(root().join(f)).expect("read");
+        let bounds = text.matches("preemption_bound = ").count();
+        let least = text.matches(".min(most));").count() + text.matches("(most.min(").count();
+        let asks = text.matches("env::var(\"SUPDB_LOOM_PREEMPTIONS\")").count();
+        assert_eq!((bounds, least, asks), (1, 1, 1), "{f}: a bound of its own");
+    }
     let red = script.replace("\\\n", "");
     for m in &models {
         let has = |l: &str| l.starts_with("red ") && l.split_whitespace().any(|w| w == m);
@@ -6677,12 +6836,55 @@ esac
     std::fs::remove_dir_all(&at).expect("removed");
 }
 
+/// A crate at `at` whose test binaries are `bins`, shell scripts by name, with
+/// what cargo says of their build.
+fn stand_in_build(at: &Path, bins: &[(&str, String)]) {
+    for d in ["src", "tests"] {
+        std::fs::create_dir_all(at.join(d)).expect("made");
+    }
+    let write = |p: &str, text: &str| std::fs::write(at.join(p), text).expect("written");
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"san\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    );
+    write("src/lib.rs", "");
+    let mut build = String::new();
+    for (name, body) in bins {
+        write(name, &format!("#!/bin/sh\n{body}\n"));
+        if *name != "lib" {
+            write(&format!("tests/{name}.rs"), "");
+        }
+        let kind = if *name == "lib" { "lib" } else { "test" };
+        build += &format!(
+            "{{\"reason\":\"compiler-artifact\",\"executable\":\"{}\",\"profile\":{{\"test\":true}},\"target\":{{\"kind\":[\"{kind}\"],\"name\":\"{name}\"}}}}\n",
+            at.join(name).display()
+        );
+    }
+    build += "{\"reason\":\"build-finished\",\"success\":true}\n";
+    write("build.json", &build);
+}
+
+/// scripts/sanbins.py in the crate at `at`, over its build, for a leg: its exit
+/// and what it says.
+fn sanbins(at: &Path, leg: &str, args: &[&str]) -> (Option<i32>, String) {
+    let sh = "chmod +x [!.]* && exec python3 \"$@\" < build.json 2>&1";
+    let out = std::process::Command::new("sh")
+        .args(["-c", sh, "sh"])
+        .arg(root().join("scripts/sanbins.py"))
+        .args(args)
+        .current_dir(at)
+        .env("SAN_LEG", leg)
+        .output()
+        .expect("a shell");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.code(), said)
+}
+
 /// What a sanitizer's run says of a binary that failed: the first report
 /// whole and the others' summaries, or its failed tests and their panics.
 #[test]
 fn a_sanitizers_report_is_in_the_runs_own_output() {
     let at = common::scratch("sanbins");
-    std::fs::create_dir_all(&at).expect("made");
     let bins = [
         ("lib", "echo 'test result: ok. 3 passed; 0 failed'"),
         (
@@ -6697,36 +6899,334 @@ echo 'test result: ok. 1 passed; 0 failed'",
 echo 'the pin let go'; echo; echo 'test result: FAILED. 1 passed; 1 failed'; exit 101",
         ),
     ];
-    let mut build = String::new();
-    for (name, body) in bins {
-        let bin = at.join(name);
-        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).expect("written");
-        let kind = if name == "lib" { "lib" } else { "test" };
-        build += &format!(
-            "{{\"reason\":\"compiler-artifact\",\"executable\":\"{}\",\"profile\":{{\"test\":true}},\"target\":{{\"kind\":[\"{kind}\"],\"name\":\"{name}\"}}}}\n",
-            bin.display()
-        );
-    }
-    build += "{\"reason\":\"build-finished\",\"success\":true}\n";
-    std::fs::write(at.join("build.json"), build).expect("written");
-    let out = std::process::Command::new("sh")
-        .args(["-c", "chmod +x \"$1\"/lib \"$1\"/fences \"$1\"/pins && python3 scripts/sanbins.py san 'ERROR: Sanitizer' \"$1/logs\" < \"$1/build.json\"", "sh"])
-        .arg(&at)
-        .current_dir(root())
-        .output()
-        .expect("a shell");
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "{said}");
-    assert!(said.contains("san: lib: 3 passed"), "{said}");
-    for block in [
-        "san: fences: 2 reports (",
-        "\n  | ==7==ERROR: Sanitizer: use\n  |   #0 the_reader\n  | SUMMARY: first\n  | 1 further reports:\n  | SUMMARY: second\n",
-        "\n  | test held ... FAILED\n  | thread 'held' panicked at src/a.rs:1:2:\n  | the pin let go\n",
+    stand_in_build(&at, &bins.map(|(name, body)| (name, body.to_string())));
+    let (code, said) = sanbins(&at, "", &["san", "ERROR: Sanitizer", "logs"]);
+    assert_eq!(code, Some(1), "{said}");
+    // Two run at a time, and these end together: each one's verdict begins a
+    // line, and its report is the lines after it.
+    let lines: Vec<&str> = said.lines().collect();
+    for (verdict, report) in [
+        ("san: lib: 3 passed in ", ""),
+        (
+            "san: fences: 2 reports (",
+            "  | ==7==ERROR: Sanitizer: use\n  |   #0 the_reader\n  | SUMMARY: first\n  | 1 further reports:\n  | SUMMARY: second",
+        ),
+        (
+            "san: pins: its tests failed (",
+            "  | test held ... FAILED\n  | thread 'held' panicked at src/a.rs:1:2:\n  | the pin let go",
+        ),
     ] {
-        assert!(said.contains(block), "{block}\nnot in:\n{said}");
+        let at = lines.iter().position(|l| l.starts_with(verdict));
+        let at = at.unwrap_or_else(|| panic!("no line begins {verdict:?}:\n{said}"));
+        let report: Vec<&str> = report.lines().collect();
+        assert!(lines[at + 1..].starts_with(&report), "{verdict}\n{said}");
     }
     assert!(!said.contains("not_said"), "{said}");
     std::fs::remove_dir_all(&at).expect("removed");
+}
+
+/// The legs of a sanitizer's run build what they name, run each test once
+/// between them, and say which they were and how many tests; one that would
+/// run nothing, or another number of tests than its own, is red.
+#[test]
+fn a_sanitizers_legs_run_each_test_once() {
+    let at = common::scratch("sanlegs");
+    // libtest as far as the runner asks it: the tests it has, and those named
+    // or every one run, but the skipped, each noted.
+    let of = |tests: &str, fewer: u32| {
+        format!(
+            "[ \"$*\" != --list ] || {{ for t in {tests}; do echo \"$t: test\"; done; exit; }}
+skip=' '
+while [ \"$1\" = --skip ]; do skip=\"$skip$2 \"; shift 2; done
+[ \"$1\" != --exact ] || shift
+[ $# -gt 0 ] || set -- {tests}
+n=0
+for t; do
+  case \"$skip\" in *\" $t \"*) continue ;; esac
+  n=$((n + 1)); echo \"$(basename \"$0\")::$t\" >> ran
+done
+echo \"test result: ok. $((n - {fewer})) passed; 0 failed; 0 ignored; 0 measured\""
+        )
+    };
+    let bins = [
+        ("fences", of("m::a m::b", 0)),
+        ("lib", of("a b c d e f g h i j", 0)),
+        ("pins", of("one", 0)),
+        ("short", of("x y", 1)),
+    ];
+    stand_in_build(&at, &bins);
+    let args = [
+        "san",
+        "ERROR: Sanitizer",
+        "logs",
+        "short=it is short",
+        "lib::j*=it waits",
+    ];
+    let build = |leg: &str| sanbins(&at, leg, &["--build", "short=it is short"]);
+    let ran = || {
+        let ran = std::fs::read_to_string(at.join("ran")).expect("tests ran");
+        std::fs::remove_file(at.join("ran")).expect("removed");
+        let mut ran: Vec<String> = ran.lines().map(str::to_string).collect();
+        ran.sort_unstable();
+        ran
+    };
+    // The whole, less what is left out.
+    let what = "--test fences --lib --test pins\n".to_string();
+    assert_eq!(build(""), (Some(0), what));
+    let (code, said) = sanbins(&at, "", &args);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.contains("san: short is not run: it is short\nsan: lib: not run: it waits: j\n"),
+        "{said}"
+    );
+    assert!(
+        said.ends_with("san: ok (3 binaries, 12 tests, no report)\n"),
+        "{said}"
+    );
+    let whole = ran();
+    assert_eq!(whole.len(), 12, "{whole:?}");
+    // The same in legs.
+    for (leg, what) in [
+        ("red lib 1/3 fences", "--lib --test fences\n"),
+        ("lib 2/3", "--lib\n"),
+        ("lib 3/3", "--lib\n"),
+        ("but fences lib", "--test pins\n"),
+    ] {
+        assert_eq!(build(leg), (Some(0), what.to_string()));
+        let (code, said) = sanbins(&at, leg, &args);
+        assert_eq!(code, Some(0), "{leg}: {said}");
+        let last = said.lines().last().unwrap_or_default();
+        let named =
+            last.starts_with("san: ok (") && last.contains(&format!("of the leg `{leg}`, "));
+        assert!(named && !last.contains(", 0 tests"), "{said}");
+    }
+    assert_eq!(ran(), whole);
+    // Nothing to run, and each thing a leg may not name.
+    let parts = (1..=5).map(|k| sanbins(&at, &format!("pins {k}/5"), &args));
+    let (green, red): (Vec<_>, Vec<_>) = parts.partition(|(code, _)| *code == Some(0));
+    assert_eq!((green.len(), red.len()), (1, 4));
+    assert!(
+        red.iter().all(|(_, s)| s.contains("has no test")),
+        "{red:?}"
+    );
+    for (leg, words) in [
+        ("short", "nothing to run: it is short"),
+        ("red", "no test binary: none is named"),
+        ("but fences lib pins short", "no test binary: none is named"),
+        ("links", "no test binary: links"),
+        ("lib 4/3", "no test binary: 4/3"),
+        ("but links", "no test binary: links"),
+    ] {
+        for (code, said) in [build(leg), sanbins(&at, leg, &args)] {
+            assert_eq!(code, Some(1), "{leg}: {said}");
+            assert!(said.contains(words), "{leg}: {said}");
+        }
+    }
+    // A part that ran fewer than its own, a binary the build did not make, and
+    // a name left out that nothing has.
+    let made = std::fs::read_to_string(at.join("build.json")).expect("the build");
+    let (code, said) = sanbins(&at, "short 1/1", &args[..3]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("ran 1 tests of the 2"), "{said}");
+    let without: String = (made.lines())
+        .filter(|l| !l.contains("\"pins\""))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(at.join("build.json"), without).expect("written");
+    let (code, said) = sanbins(&at, "pins", &args);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("the build made no test binary pins"),
+        "{said}"
+    );
+    let (code, said) = sanbins(
+        &at,
+        "fences",
+        &[&args[..3], &["fences::m::c*=why"]].concat(),
+    );
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("fences::m::c*: no such test"), "{said}");
+    let (code, said) = sanbins(&at, "", &["--build", "links=why"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("links: no such binary"), "{said}");
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
+/// The thread sanitizer's red inputs, over stand-ins for cargo and rustup:
+/// they run where no leg is named and in the leg that names them, and one that
+/// is not reported ends the run; another leg says that it runs none.
+#[test]
+fn the_red_inputs_run_in_the_leg_that_names_them() {
+    let at = common::scratch("sanred");
+    for d in [
+        "bin",
+        "scripts",
+        "examples",
+        "sysroot/lib/rustlib/src/rust/library",
+    ] {
+        std::fs::create_dir_all(at.join(d)).expect("made");
+    }
+    for f in ["scripts/tsan.sh", "scripts/sanbins.py", "scripts/said.py"] {
+        std::fs::copy(root().join(f), at.join(f)).expect("copied");
+    }
+    let of_one = "echo 'test result: ok. 1 passed; 0 failed'".to_string();
+    stand_in_build(&at, &[("shared", of_one)]);
+    // The script leaves some of the tree's binaries out by name.
+    let bins = std::fs::read_dir(root().join("tests")).expect("tests/");
+    let bins = bins.map(|e| PathBuf::from(e.expect("an entry").file_name()));
+    let bins = bins.filter(|f| f.extension().is_some_and(|e| e == "rs"));
+    let mut meta = "{\"kind\":[\"lib\"],\"name\":\"san\"}".to_string();
+    for f in bins {
+        let name = f
+            .file_stem()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        meta += &format!(",{{\"kind\":[\"test\"],\"name\":\"{name}\"}}");
+    }
+    let cargo = r#"#!/bin/sh
+case "$* $STAND_IN" in
+  metadata*) cat meta.json; exit ;;
+  *" --no-run "*) cat build.json; exit ;;
+  *" --lib "*" lets the race pass" | *" --test shared "*" lets the box pass") ;;
+  *" --lib "*) echo "WARNING: ThreadSanitizer: data race"; echo "  #1 <MemTable>::lean_read"; echo SUMMARY ;;
+  *" --test shared "*) echo "WARNING: ThreadSanitizer: heap-use-after-free"; echo SUMMARY ;;
+esac
+echo "test result: ok. 1 passed; 0 failed"
+"#;
+    let rustup = "#!/bin/sh\nsed -n 's/^NIGHTLY=\\(.*\\)$/\\1-here/p' scripts/tsan.sh\n";
+    let uname = "#!/bin/sh\n[ \"$1\" = -m ] && echo x86_64 || echo Linux\n";
+    for (f, text) in [
+        ("bin/cargo", cargo),
+        ("bin/rustup", rustup),
+        ("bin/rustc", "#!/bin/sh\necho \"$PWD/sysroot\"\n"),
+        ("bin/uname", uname),
+        ("scripts/edit.py", ""),
+        ("Cargo.lock", ""),
+        (
+            "meta.json",
+            &format!("{{\"packages\":[{{\"targets\":[{meta}]}}]}}"),
+        ),
+    ] {
+        std::fs::write(at.join(f), text).expect("written");
+    }
+    let run = |leg: &str, how: &str| {
+        let sh = "chmod +x bin/* shared && PATH=\"$PWD/bin:$PATH\" sh scripts/tsan.sh 2>&1";
+        let out = std::process::Command::new("sh")
+            .args(["-c", sh])
+            .current_dir(&at)
+            .env("SAN_LEG", leg)
+            .env("STAND_IN", how)
+            .output()
+            .expect("a shell");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.code(), said)
+    };
+    let reported = "tsan: the red input reports 1 data races at the plain lean read
+tsan: the red input reports a read of a freed box\n";
+    let (code, said) = run("red shared", "");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.starts_with(reported), "{said}");
+    let ok = "tsan: ok (1 binaries of the leg `red shared`, 1 tests, no report)\n";
+    assert!(said.ends_with(ok), "{said}");
+    let (code, said) = run("shared", "lets the race pass");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.starts_with("tsan: the red inputs are not run here"),
+        "{said}"
+    );
+    for leg in ["", "red shared"] {
+        for (how, words) in [
+            ("lets the race pass", "a plain lean read reported no race"),
+            (
+                "lets the box pass",
+                "a read of a freed box was not reported",
+            ),
+        ] {
+            let (code, said) = run(leg, how);
+            assert_eq!(code, Some(1), "{leg}, {how}: {said}");
+            assert!(said.contains(words), "{leg}, {how}: {said}");
+            assert!(!said.contains("tsan: ok"), "{leg}, {how}: {said}");
+        }
+    }
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
+/// What a sanitizer's script leaves out by a name no test has, given the
+/// functions of each test binary's sources.
+fn left_out_of_nothing(sh: &str, fns: &dyn Fn(&str) -> BTreeSet<String>) -> Vec<String> {
+    let args = sh.lines().skip_while(|l| *l != "set -- \\").skip(1);
+    let args = args.take_while(|l| l.starts_with("  \""));
+    let mut bad = Vec::new();
+    let mut read = 0;
+    // The odd pieces are what stands in quotes; a reason holds no quote.
+    for arg in args.flat_map(|l| l.split('"').skip(1).step_by(2)) {
+        read += 1;
+        let Some((name, _)) = arg.split_once('=') else {
+            bad.push(format!("{arg}: no reason"));
+            continue;
+        };
+        let (bin, test) = name.split_once("::").unwrap_or((name, "*"));
+        // The last of a test's names is its function's, but where a pattern
+        // stands for it: the module's, whose file it is.
+        let last = test.rsplit("::").find(|w| *w != "*").unwrap_or("*");
+        let (head, tail) = last.split_once('*').unwrap_or((last, last));
+        let is = |f: &String| f.starts_with(head) && f.ends_with(tail);
+        if !fns(bin).iter().any(is) {
+            bad.push(format!("{name}: no such test"));
+        }
+    }
+    if read < 10 {
+        bad.push(format!("{read} names read of what the script leaves out"));
+    }
+    bad
+}
+
+/// What a sanitizer's run leaves out is there to be left out, which the run
+/// itself finds only after a merge; and a test that locks its process's pages,
+/// which a sanitizer answers for the kernel, is left out of both.
+#[test]
+fn what_a_sanitizer_leaves_out_is_in_the_tree() {
+    let word = |l: &str, before: &str| {
+        let at = l.find(before)?;
+        let name = l[at + before.len()..].split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        name.map(str::to_string).next().filter(|n| !n.is_empty())
+    };
+    let lib: Vec<String> = sources(&root()).into_values().collect();
+    let named = |text: &str| -> BTreeSet<String> {
+        (text.lines())
+            .filter_map(|l| word(l, "fn ").or_else(|| word(l, "mod ")))
+            .collect()
+    };
+    let of_lib: BTreeSet<String> = lib.iter().flat_map(|t| named(t)).collect();
+    let fns = |bin: &str| match std::fs::read_to_string(root().join(format!("tests/{bin}.rs"))) {
+        _ if bin == "lib" => of_lib.clone(),
+        Ok(text) => named(&text),
+        Err(_) => BTreeSet::new(),
+    };
+    let locks: Vec<String> = (lib.iter())
+        .flat_map(|t| {
+            let lines: Vec<&str> = t.lines().collect();
+            (0..lines.len())
+                .filter(|&i| lines[i].contains("libc::mlockall("))
+                .filter_map(|i| lines[..i].iter().rev().find_map(|l| word(l, "fn ")))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(locks, ["the_child_reads_through_a_cache_of_locked_pages"]);
+    for script in ["scripts/tsan.sh", "scripts/asan.sh"] {
+        let sh = std::fs::read_to_string(root().join(script)).expect(script);
+        assert_eq!(left_out_of_nothing(&sh, &fns), Vec::<String>::new());
+        for t in [
+            locks[0].as_str(),
+            "a_process_that_locks_its_memory_gets_the_caches_back",
+        ] {
+            let line = format!("\n  \"lib::db::pager::tests::{t}=$locked\" \\\n");
+            assert!(sh.contains(&line), "{script}: {t} is not left out");
+            let gone = sh.replacen(&format!("::{t}="), "::a_name_no_test_has=", 1);
+            assert_eq!(left_out_of_nothing(&gone, &fns).len(), 1, "{t}");
+        }
+    }
 }
 
 /// The edit loop on a machine perf cannot time on runs the rest of its tier
@@ -10100,6 +10600,131 @@ fn every_sleep_in_a_test_is_listed_with_its_reason() {
     let root = root();
     if let Err(e) = sleeps_check(&all_sources(&root), &sleeps_listed(&root)) {
         panic!("the sleeps:\n{e}");
+    }
+}
+
+/// The syncs of a directory that leave no `dir-lost` where they fail, by file
+/// and scope, how many there are, and why none is owed. Every other is
+/// `vault::sync_dir` or `vault::HeldDir::sync`, which leave it.
+const UNMARKED_DIR_SYNCS: &[(&str, &str, usize, &str)] = &[
+    (
+        "src/db.rs",
+        "Db::create",
+        6,
+        "a creation whose sync fails is put back and is no store",
+    ),
+    (
+        "src/db.rs",
+        "put_back",
+        1,
+        "that creation's, which marks the directory itself where a store may stand after all",
+    ),
+    (
+        "src/db.rs",
+        "manifest_make_slots",
+        1,
+        "a creation's slots; an open's call marks",
+    ),
+    (
+        "src/db.rs",
+        "Db::dir_barrier",
+        1,
+        "each name the barrier was for gets a guard, and the guards' own sync marks",
+    ),
+    (
+        "src/db.rs",
+        "Maint::checkpoint_fill",
+        1,
+        "a checkpoint not yet under its name, removed where this fails",
+    ),
+    (
+        "src/db.rs",
+        "Maint::checkpoint_into",
+        2,
+        "the directory a checkpoint is in, which is the caller's and no store's",
+    ),
+    ("src/db/vault.rs", "HeldDir::sync", 1, "the call that marks"),
+    (
+        "src/db/vault.rs",
+        "HeldDir::sync_unmarked",
+        1,
+        "the words of the failure",
+    ),
+    (
+        "src/db/vault.rs",
+        "dir_sync_failed",
+        1,
+        "the words of the failure",
+    ),
+    ("src/db/vault.rs", "sync_dir", 1, "the call that marks"),
+    (
+        "src/db/vault.rs",
+        "sync_dir_alone",
+        1,
+        "the words of the failure",
+    ),
+    (
+        "src/db/vault.rs",
+        "write_marker",
+        1,
+        "a creation's; one over a marker that stands marks (`replace_marker`)",
+    ),
+];
+
+/// The words that say a directory is synced with no mark for a failure: the
+/// door's two functions, its sync of a filesystem for a directory's name, and
+/// the wording of a directory's failed fsync, which each call of the system's
+/// own is given.
+const UNMARKED: [&str; 5] = [
+    "sync_dir_alone",
+    "sync_unmarked",
+    "sync_made",
+    "dir_sync_failed",
+    "DIR_SYNCS",
+];
+
+/// The syncs of a directory in `src` with no mark for a failure
+/// (`UNMARKED`), by file and scope, outside the tests.
+fn unmarked_dir_syncs(src: &BTreeMap<String, String>) -> BTreeMap<(String, String), usize> {
+    let mut out = BTreeMap::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            let l = &lines[line_of[*i]];
+            let defined = k > 0 && ["fn", "const"].contains(&ws[k - 1].1.as_str());
+            if UNMARKED.contains(&w.as_str()) && !l.test && !defined {
+                *out.entry((f.clone(), l.scope.clone())).or_insert(0) += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A sync of a store's directory that fails leaves `dir-lost`, whoever asks
+/// for it, or is listed with why it leaves none: without it the next open
+/// takes the names the failure was for as made, and acknowledges commits a
+/// power cut takes with them.
+#[test]
+fn every_sync_of_a_directory_that_leaves_no_mark_is_listed_with_its_reason() {
+    let src = sources(&root());
+    let have = unmarked_dir_syncs(&src);
+    let listed: BTreeMap<_, _> = UNMARKED_DIR_SYNCS
+        .iter()
+        .map(|(f, s, n, _)| ((f.to_string(), s.to_string()), *n))
+        .collect();
+    assert_eq!(have, listed, "left what the source has, right the list");
+    assert!(UNMARKED_DIR_SYNCS.iter().all(|l| !l.3.is_empty()));
+    // The count sees one made anywhere, by either name.
+    for call in [
+        "vault::sync_dir_alone(dir)",
+        "self.dir_held.sync_unmarked()",
+    ] {
+        let mut src = src.clone();
+        let text = src.get_mut("src/db.rs").unwrap();
+        text.push_str(&format!("\nfn another() {{ let _ = {call}; }}\n"));
+        assert_ne!(unmarked_dir_syncs(&src), listed, "{call}");
     }
 }
 

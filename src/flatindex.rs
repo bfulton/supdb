@@ -4208,15 +4208,15 @@ mod tests {
     use super::*;
     use crate::index::Extents;
 
-    /// `encode` returns only the bytes with anything in them; the file holds
-    /// the rest as a hole that reads back as zeroes. A test reading the section
-    /// has to see what a reader sees, so it fills the hole in.
     /// The encoder borrows keys out of the shard arenas rather than copying
     /// them; a test that owns its corpus lends it the same way.
     fn refs(all: &[(Vec<u8>, Extents)]) -> Vec<(&[u8], &Extents)> {
         all.iter().map(|(k, e)| (k.as_slice(), e)).collect()
     }
 
+    /// `encode` returns only the bytes with anything in them; the file holds
+    /// the rest as a hole that reads back as zeroes. A test reading the section
+    /// has to see what a reader sees, so it fills the hole in.
     fn padded(x: (Vec<u8>, usize)) -> Aligned {
         let (mut v, reserve) = x;
         v.resize(reserve, 0);
@@ -4693,6 +4693,7 @@ pub fn block_table_len(blocks: usize) -> usize {
 /// 34% of all instructions in a checkpoint-heavy workload: it is O(block
 /// count), block count grows with overwrite churn, and every open paid it
 /// again. Same treatment the key index already gets, for the same reason.
+///
 /// The block table, followed by a fixed row of per-chunk checksums per block.
 ///
 /// The checksums sit here rather than inside the blocks because a plain block
@@ -4840,8 +4841,6 @@ impl MappedBlocks {
 
 #[cfg(test)]
 mod block_tests {
-    /// One distinguishable checksum row per block, so a test can tell a row
-    /// read from the right block from one read from its neighbour.
     /// Per-chunk checksums must come back out where they went in.
     ///
     /// `Store::open` reads them from this section to rebuild the appender's
@@ -4880,6 +4879,8 @@ mod block_tests {
         }
     }
 
+    /// One distinguishable checksum row per block, so a test can tell a row
+    /// read from the right block from one read from its neighbour.
     fn crc_rows(n: usize) -> Vec<[u32; crate::block::MAX_CHUNK_CRCS]> {
         (0..n)
             .map(|i| {

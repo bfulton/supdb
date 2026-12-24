@@ -201,11 +201,6 @@ pub(super) enum Reject {
     Identity(String),
 }
 
-/// The stored filter `words`, held to the running engine: the trailer's
-/// signature and parameters are the engine's, the words are the size the
-/// engine builds for `nkeys`, and every key of `fence` tests present. Each
-/// failure is an identity refusal, since the file is whole and of something
-/// this engine does not compute.
 /// A form file's filter, with the hash its words were taken by
 /// (`Blob::key_hash`) settled where the file opens: a read's ask of it
 /// tests the one tag that says the filter is there and how a key reaches
@@ -252,6 +247,11 @@ impl ZFilter {
     }
 }
 
+/// The stored filter `words`, held to the running engine: the trailer's
+/// signature and parameters are the engine's, the words are the size the
+/// engine builds for `nkeys`, and every key of `fence` tests present. Each
+/// failure is an identity refusal, since the file is whole and of something
+/// this engine does not compute.
 fn engine_filter(
     t: &Trailer,
     words: &[u8],
@@ -576,7 +576,12 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
     Ok(true)
 }
 
-/// A position in a covered partition (3.10), for the merge that walks a
+/// The bytes of the next entry's page a cursor asks for at the last group
+/// of a page: the header, the directory and
+/// the start of the first group, sixteen lines.
+const ZGROUP_AHEAD: usize = 1024;
+
+/// A position in a covered partition, for the merge that walks a
 /// partition a key at a time beside the pieces over it
 /// (`Reader::scan_merged`): the entry the rank falls in, its group held in
 /// the cursor's own buffer across the calls that walk it, the record's
@@ -590,11 +595,6 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
 /// The cursor holds the thread's group buffer for its life; a read of a
 /// covered partition made inside the walk makes a buffer of its own, as a
 /// callback's nested read does.
-/// The bytes of the next entry's page a cursor asks for at the last group
-/// of a page: the header, the directory and
-/// the start of the first group, sixteen lines.
-const ZGROUP_AHEAD: usize = 1024;
-
 pub(super) struct ZCursor<'a> {
     memo: &'a ZMemo,
     zfile: &'a ZFile,
@@ -5782,14 +5782,14 @@ impl ZFile {
             + self.stride().map_or(0, StrideBody::heap_bytes)
     }
 
-    /// A group's decode begun: whether it is the one in sixteen this
-    /// thread counts (`ZFile::decodes16`), with its start where this form
-    /// file times the decodes it counts (`ZFile::time_decodes`).
     /// The decoder this file's block-coded groups are decoded by.
     fn dec(&self) -> Dec {
         Dec::of(self.own_decoder, self.flat_decoder).with_slack(self.flat_slack)
     }
 
+    /// A group's decode begun: whether it is the one in sixteen this
+    /// thread counts (`ZFile::decodes16`), with its start where this form
+    /// file times the decodes it counts (`ZFile::time_decodes`).
     fn decode_tick(&self) -> (bool, Option<std::time::Instant>) {
         thread_local! {
             static TICK: Cell<u32> = const { Cell::new(0) };
@@ -7406,6 +7406,11 @@ trait PieceSink {
     fn put(&mut self, at: u64, piece: &[u8]) -> Result<()>;
 }
 
+/// The file a build's writer makes under the temporary name, kept for the
+/// build's syncs through it (`name_built`); made again where a stride
+/// writer's late decline hands the name to the block body's.
+type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
+
 /// The build's sink: a piece written to the file whole, and handed to the
 /// device with a hint at once, nothing waited for -- or, where the file is
 /// to stay out of the page cache (`BuildPlan::drop_output`), the piece
@@ -7413,11 +7418,6 @@ trait PieceSink {
 /// file are cached at once: a build ahead beside a raw form that fits, whose
 /// dirty pages pushed the raw form's out until the file was dropped whole
 /// at its end, and the raw form's refaults read as the group's pressure.
-/// The file a build's writer makes under the temporary name, kept for the
-/// build's syncs through it (`name_built`); made again where a stride
-/// writer's late decline hands the name to the block body's.
-type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
-
 struct FileSink<'a> {
     file: &'a super::vault::File,
     drop: bool,
@@ -10811,8 +10811,6 @@ pub(super) const SAMPLE_GROUPS: usize = 32;
 /// leave and the third fits what the second compressed to.
 pub(super) const SAMPLE_CHAIN: usize = 3;
 
-/// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
-/// the partition is declined (`Options::zpages_min_bytes`).
 /// The fill's shape a sample and a build take from the options: the
 /// decoded bytes a group is cut at, the coding of the groups that compress,
 /// whether every tail is stored raw, and which encoder writes the block
@@ -10853,6 +10851,8 @@ impl FillShape {
     }
 }
 
+/// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
+/// the partition is declined (`Options::zpages_min_bytes`).
 pub(super) fn sample(
     blob: &Blob<MmapBytes>,
     id: u64,

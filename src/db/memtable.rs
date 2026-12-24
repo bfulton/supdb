@@ -4158,6 +4158,30 @@ impl Readers {
         self.oldest_walk(lowest)
     }
 
+    /// Whether the pin the last walk remembered still stands below every tag
+    /// `list` holds, so that a sweep of it would free nothing: `oldest_for`'s
+    /// first answer, asked before the list is taken. The writer asks at its
+    /// every operation's end while anything waits, and a sweep walks the list
+    /// twice to say no: under a snapshot held across four hundred landings a
+    /// put was a hundred times itself. Whoever publishes sweeps for itself
+    /// (`retire_in`), and so does a snapshot's release, so what is left out
+    /// here is only what would have found nothing.
+    #[inline]
+    pub(super) fn blocks<T>(&self, list: &RetireList<T>) -> bool {
+        let at = self.block_slot.load(AtomicOrdering::Relaxed);
+        let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
+        let stands = epoch < list.kept.load(AtomicOrdering::Relaxed)
+            && self
+                .slots
+                .first()
+                .get(at)
+                .is_some_and(|s| s.epoch.load(AtomicOrdering::Relaxed) == epoch);
+        if stands {
+            self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        stands
+    }
+
     /// `oldest_for` where the remembered pin does not answer: the walk of
     /// every slot, behind the barrier where the plain walk frees nothing,
     /// and the lowest pin it finds remembered. Out of line, so that the

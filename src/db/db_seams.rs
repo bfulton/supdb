@@ -330,10 +330,6 @@ impl Reader {
 }
 
 impl Db {
-    /// Whether every level-0 piece's fence is some partition's, over a
-    /// segment list `sort_segs` has ordered. Nothing to align to is not
-    /// aligned: before the first partitioning every piece spans the whole
-    /// key space.
     /// The layout of `segs` (`State::layout`) as a publish over `cur`
     /// makes it: a partition keeps its predecessor's -- the one at the
     /// same fences -- when it is that partition, or one a merge rewrote
@@ -390,26 +386,24 @@ impl Db {
         widened
     }
 
+    /// Whether every level-0 piece's fence is some partition's, over a
+    /// segment list `sort_segs` has ordered. Nothing to align to is not
+    /// aligned: before the first partitioning every piece spans the whole
+    /// key space.
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
         let np = segs.partition_point(|s| s.level > 0);
         let (parts, l0) = segs.split_at(np);
         !parts.is_empty() && l0.iter().all(|s| part_at(parts, &s.lo, &s.hi).is_some())
     }
 
-    /// The partitions' bytes on disk. A free function over the segments,
-    /// like `mean_key_bytes_of`, because `open` needs it before there is a
-    /// `Db` to ask.
-    /// Whether `b` cuts into the same blocks as `a`: the same fences and
-    /// key count, and the same key at every block's first rank and at the
-    /// last, so each block covers the same range of keys in both. What a
-    /// merge that folds updates into a partition leaves, and what lets a
-    /// block's copy outlive the partition it was built over.
     /// Whether `b`, a partition published over `a`'s fences, cuts the same
     /// blocks: the same key count and the same key at every block's first
     /// rank and at the last. Read from the two ordered indexes where both
     /// hold whole keys in their heads (`OrdIndex::whole_key_at`), the
     /// block's first ranks being the top level's, in memory, and from the
-    /// records otherwise.
+    /// records otherwise. A merge that folds updates into a partition
+    /// leaves the blocks so, and a block's copy may then outlive the
+    /// partition it was built over.
     ///
     /// A key a block of both partitions is, read from the records, for
     /// records of a hundred bytes a read of most of the pages of both, and
@@ -457,6 +451,9 @@ impl Db {
         })
     }
 
+    /// The partitions' bytes on disk. A free function over the segments,
+    /// like `mean_key_bytes_of`, because `open` needs it before there is a
+    /// `Db` to ask.
     pub(super) fn store_bytes_of(dir: &Path, segs: &[std::sync::Arc<Seg>]) -> u64 {
         segs.iter()
             .filter(|s| s.level > 0)
@@ -480,6 +477,7 @@ impl Db {
     /// blocks beside its index. That is inside the tolerance: what it feeds
     /// is a comparison against a crossing that is flat for a factor of three
     /// either side.
+    ///
     /// Free function over the segments, because `open` needs the number
     /// before there is a `Db` to ask. It sorts its segments itself rather
     /// than through `sort_segs`, so an opened store had a zero here and took
@@ -1903,6 +1901,15 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_loose_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
+    }
+
+    /// A test's: the write that chains the live file's header, once nothing
+    /// before the file is loose (`Db::sync_wal`), is refused. Apart from a
+    /// write of the log's frames (`fail_next_wal_write`), which is put back.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_wal_header(&mut self) {
+        self.fail_log_sync |= FAIL_CHAIN;
     }
 
     /// A test's: the next loose rotation is refused the handle it keeps of

@@ -128,7 +128,7 @@ A number in a name of a log, a spare, a run or a `cov-` range is written with ex
 | `zpg-dead-<n>.zpg` | `zpg-dead-{n:08}.zpg` | A retired form file awaiting removal. | extent |
 | `dir-lost` | literal | Marks a failed directory sync. Empty, and in the clear under a cipher too. | directory |
 | `<name>.guard` | any name | A hard link made after a failed directory sync. | directory |
-| `<name>.guard.guard` | any name | A guard caught between its two names, as an open made its entry anew. The open reads it as the guard. | directory |
+| `<name>.guard.guard` | any name | A guarded file caught between its two names, as an open made its entry anew. The open reads it as the guard. | directory |
 | `store.one` | literal | The data file of a store in one file (section 4). In a store of files, the open removes it. | directory |
 | `manifest.prev-<n>` | `{n}` | A spare slot of a manifest shape this release does not write. The open removes it. | directory |
 
@@ -303,7 +303,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 
 The open also refuses for what it finds in the log (section 5.6) and in a run (sections 7.3 to 7.5).
 
-Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
+Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment, and reads over it in memory where there is no room to write it. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
 
 ### 3.6 What a slot makes live
 
@@ -1179,7 +1179,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | run | Marker `named` | Set | used only by the search past the end (section 7.4) |
 | ordered index | `source` bits 34-63 | 0 | checked zero, as part of the whole word |
 | ordered index | `uniform`, `facts_at`, `facts_len` when unused | 0 | used: 0 means absent |
-| ordered index | Facts `flags` bits 2-63 | 0 | refused if set |
+| ordered index | Facts `flags` bits 2-63 | How many records have no value | used: a count past the keys, or at odds with bit 1, is refused, and the records are read (section 8.1) |
 | ordered index | Facts `row` bits 32-63 | 0 | checked zero, as part of the whole word |
 | form file | Page byte 23 | 0 | checked zero |
 | form file | Page `stored` bits ≥ `groups` | 0 | checked zero |
