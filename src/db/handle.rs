@@ -1775,10 +1775,11 @@ pub(super) enum Hand {
     /// them.
     Settle,
     /// Lent, and the commit returns once the thread trails by at most
-    /// this many writes, a share of the store's keys: a burst's batches
-    /// are filed on the thread's core behind the writer's commits, the
-    /// thread never further behind than the share.
-    Pace(u64),
+    /// the first of these many writes, a share of the store's keys: a
+    /// burst's batches are filed on the thread's core behind the writer's
+    /// commits. Or after `PACE_WAIT_MOST` by at most the second, which the
+    /// thread is never further behind than by the batch lent last.
+    Pace(u64, u64),
 }
 
 /// A scan held as a cursor (`Reader::cursor`): it holds the handle's pin

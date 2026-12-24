@@ -1211,6 +1211,69 @@ fn a_form_file_built_for_an_output_that_is_gone_is_removed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The record of the form files' codings, cut once it outgrows the live
+/// partitions, keeps what it holds of an output its merge has not handed
+/// over: the file is that partition's as the merge lands, and with no
+/// coding on record it would be attached whatever the pick. A name nothing
+/// has goes.
+#[test]
+fn a_form_file_of_a_merge_in_flight_stays_on_record() {
+    let d = scratch("on-record");
+    let mut db = Db::create(&d, opts()).unwrap();
+    let mut model = Model::new();
+    write(&mut db, &mut model, 0..3000, 0);
+    db.flush().unwrap();
+    db.hold_merge_landing(true);
+    for round in 1..3 {
+        write(&mut db, &mut model, (0..3000).step_by(10), round);
+        landed(&mut db);
+    }
+    crate::bytes::wait_for("the merge at its landing", || db.merge_waits_at_landing());
+    let names = live(&db);
+    let output = strays(&db)
+        .into_iter()
+        .find(|n| n.starts_with("par-") && !names.contains(n))
+        .expect("premise: an output");
+    let form = zfile::zpg_name_for(&output).unwrap();
+    // The build at the output's finish: its file, its coding, its word on
+    // the stride form and its seal.
+    vault::create(db.dir.join(&form)).unwrap();
+    let sh = db.shared.clone();
+    sh.z_finish_coded
+        .lock()
+        .unwrap()
+        .push((form.clone(), Some(true), Some(3)));
+    sh.z_left_seals.lock().unwrap().insert(form.clone(), 7);
+    let dead = |i: usize| format!("dead-{i}");
+    let n = 4 * live(&db).len().max(8) + 1;
+    db.with_maint(|m| {
+        for i in 0..n {
+            m.z_ahead_coding.insert(dead(i), false);
+            m.z_finish_stride.insert(dead(i), 1);
+            sh.z_left_seals.lock().unwrap().insert(dead(i), 1);
+        }
+        m.z_take_finish_codings();
+        assert_eq!(m.z_ahead_coding.get(&form), Some(&true));
+        assert_eq!(m.z_finish_stride.get(&form), Some(&3));
+        let seals = sh.z_left_seals.lock().unwrap();
+        assert_eq!(seals.get(&form), Some(&7));
+        let kept = (m.z_ahead_coding.len(), m.z_finish_stride.len(), seals.len());
+        assert_eq!(kept, (1, 1, 1), "the dead names cut");
+        Ok(())
+    })
+    .unwrap();
+    db.hold_merge_landing(false);
+    db.with_maint(|m| m.join_compact()).unwrap();
+    assert!(live(&db).contains(&output), "premise: landed");
+    db.with_maint(|m| {
+        assert_eq!(m.z_ahead_coding.get(&form), Some(&true));
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A job the segment work finds on its way to a sleep (`second_look_due`)
 /// is owed no plan once it is handled, as one its turn takes is not: a
 /// flush whose merge failed left the plan it was joined for owed, no turn

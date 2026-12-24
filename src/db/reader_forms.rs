@@ -699,6 +699,35 @@ impl Reader {
         self.understudy && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_POSTED != 0
     }
 
+    /// Whether a commit waits for the thread to file its writes
+    /// (`Db::hold_within`): asked by the fill before each block it builds,
+    /// which leaves the rest of the fill owed, so that the commit waits for
+    /// a block's build and the pass over its own writes.
+    pub(super) fn commit_waits(&self) -> bool {
+        // What is filed is this thread's own word.
+        let lend = &self.shared.upkeep;
+        self.understudy
+            && lend.filed.load(AtomicOrdering::Relaxed) < lend.paced.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Whether the fill stops before the block it would build next, for a
+    /// commit that waits: counted, and owed to the pass that files the
+    /// commit's writes, as one a posted commit put off is (`fill_deferred`).
+    /// That pass is due by it where nothing else makes it due: a batch below
+    /// the backlog's bound, where not every write is filed at its commit
+    /// (`Options::forms_settle_every`).
+    fn fill_left(&self) -> bool {
+        Reader::upkeep_held(&self.shared, 64);
+        if !self.commit_waits() {
+            return false;
+        }
+        self.shared
+            .fill_deferred
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        self.fs().fill_owed.set(true);
+        true
+    }
+
     /// Whether the writer wants its upkeep back while this pass's fill
     /// holds it, where the pass is not one that yields whole
     /// (`Options::upkeep_yields`): asked at the fill's blocks, so that the
@@ -3776,6 +3805,9 @@ impl Reader {
                     if yielding {
                         continue;
                     }
+                    if self.fill_left() {
+                        return false;
+                    }
                     let t_total = std::time::Instant::now();
                     // From the form itself where it can be: every delta's
                     // run is in it, resolved, so the copy is a merge of the
@@ -3866,6 +3898,9 @@ impl Reader {
                 } else if table.is_unbuildable(b) {
                     whole = false;
                     continue;
+                }
+                if self.fill_left() {
+                    return false;
                 }
                 self.shared.forms_events[6].fetch_add(1, AtomicOrdering::Relaxed);
                 let t_build = std::time::Instant::now();

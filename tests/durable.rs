@@ -21945,8 +21945,14 @@ fn a_table_made_again_is_kept_for_no_look() {
 /// they were made over and none after.
 #[test]
 fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
-    let d = scratch("dur-contract-rollback-one");
-    let mut db = Db::create(&d, base()).unwrap();
+    for (name, opts) in std::iter::once(("clear", base())).chain(cipher_arm()) {
+        keeps_one_table_made_again(name, opts);
+    }
+}
+
+fn keeps_one_table_made_again(name: &str, opts: Options) {
+    let d = scratch(&format!("dur-contract-rollback-one-{name}"));
+    let mut db = Db::create(&d, opts).unwrap();
     db.append(b"k-2", b"two");
     db.append(b"k-1", b"one");
     db.commit().unwrap();
@@ -21975,11 +21981,11 @@ fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
     )
     .unwrap();
     let (made, put_off) = inside.unwrap();
-    assert_eq!(made, 1, "inside a scan");
+    assert_eq!(made, 1, "{name}: inside a scan");
     assert!(put_off > 10, "each due after it put off: {put_off}");
     let mut cursor = held.cursor(b"", 10);
     let (made, put_off) = tries(&mut db);
-    assert!(made > 10, "while a cursor stands: {made}");
+    assert!(made > 10, "{name}: while a cursor stands: {made}");
     assert_eq!(put_off, 0, "while a cursor stands");
     let mut read = BTreeMap::new();
     while let Some((k, v)) = cursor.next_value().unwrap() {
@@ -22051,9 +22057,10 @@ fn refused_beside(snapshot: bool) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A table frozen with nothing in it but what dropped batches left, or right
-/// after a batch was dropped from it, seals what was committed and nothing
-/// more: no segment of no key, no key of a dropped batch, and the log let go.
+/// A table with entries of dropped batches in it, one dropped right before its
+/// freeze, seals what was committed beside them and nothing more: no key of a
+/// dropped batch, and the log let go. One with nothing else in it is not
+/// frozen: no segment of no key.
 #[test]
 fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     let d = scratch("dur-contract-rollback-freeze");
@@ -22061,40 +22068,58 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     db.append(b"0", b"kept");
     db.commit().unwrap();
     db.flush().unwrap();
-    // A read in progress from before the one table that is made again, so
-    // that the batches dropped after it stay where they lie.
+    // Batches dropped as a read is in progress from before the one table that
+    // is made again, so that those after it stay where they lie.
     let held = db.reader().unwrap();
-    held.scan(
-        b"",
-        10,
-        kv(&mut |_, _| {
-            for i in 0..20u32 {
-                for j in 0..5 {
-                    db.put(format!("gone-{}", (i + j) % 7).as_bytes(), b"dropped");
+    let drops = |db: &mut Db| {
+        let was = db.seal_waits();
+        held.scan(
+            b"",
+            1,
+            kv(&mut |_, _| {
+                for i in 0..20u32 {
+                    for j in 0..5 {
+                        db.put(format!("gone-{}", (i + j) % 7).as_bytes(), b"dropped");
+                    }
+                    db.rollback().unwrap();
                 }
-                db.rollback().unwrap();
-            }
-        }),
-    )
-    .unwrap();
-    assert!(
-        db.seal_waits().remakes_put_off > 0,
-        "premise: left in place"
-    );
+            }),
+        )
+        .unwrap();
+        let now = db.seal_waits();
+        assert_eq!(now.tables_remade - was.tables_remade, 1, "premise: once");
+        assert!(
+            now.remakes_put_off > was.remakes_put_off,
+            "premise: left in place"
+        );
+    };
+    drops(&mut db);
     assert_eq!(whole(&db).len(), 1);
+    let publishes = db.seal_waits().publishes;
     db.seal().unwrap();
     db.flush().unwrap();
+    assert_eq!(db.seal_waits().publishes, publishes, "nothing frozen");
     assert_eq!(db.segments(), 1, "no segment of no key");
     assert_eq!(whole(&db).len(), 1);
-    // Committed keys beside the dropped ones, and a batch dropped last.
-    db.append(b"b", b"kept");
-    db.append(b"a", b"kept");
-    db.append(b"gone-3", b"kept");
+    // Committed keys beside the dropped ones, one of them a dropped key, and
+    // of more bytes than the drops left, so that the table stands at the
+    // batch dropped last.
+    drops(&mut db);
+    let kept = [b'x'; 4000];
+    db.append(b"b", &kept);
+    db.append(b"a", &kept);
+    db.append(b"gone-3", &kept);
     db.commit().unwrap();
     db.put(b"a", b"dropped");
     db.put(b"gone-9", b"dropped");
     db.delete(b"b");
+    let remade = db.seal_waits().tables_remade;
     db.rollback().unwrap();
+    assert_eq!(
+        db.seal_waits().tables_remade,
+        remade,
+        "premise: the entries of dropped keys are in the table"
+    );
     let want = whole(&db);
     assert_eq!(want.len(), 4);
     db.seal().unwrap();
@@ -22104,6 +22129,7 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     }
     db.flush().unwrap();
     db.settle().unwrap();
+    assert!(db.seal_waits().publishes > publishes, "premise: sealed");
     assert_eq!(whole(&db), want, "sealed");
     assert_eq!(whole(&held), want, "through a handle");
     drop(held);
@@ -22298,7 +22324,7 @@ fn a_rollback_counts_the_greatest_key_only_where_its_batch_raised_it() {
 /// keys in order open a run as over an empty one, the dropped batch's own keys
 /// and those between it and the store's greatest among them. The forms and the
 /// snapshot the writer made over the dropped entries are not the run's, a
-/// cursor from before reads what it began over, and a flush or a seal of such
+/// cursor from before reads what it began over, and a sync or a flush of such
 /// a table starts no seal.
 #[test]
 fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
@@ -22342,16 +22368,25 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
                 remade,
                 "premise: dropped where it lay"
             );
-            // Nothing to seal in it.
+            // The same batch once more, its keys' entries in the table by now.
+            if round == 2 {
+                drop_one(&mut db, want.len(), round);
+            }
+            // Nothing to seal in it: a sync leaves it, and a drain replaces
+            // it with an empty one, which the run of one round opens over.
             let before = db.seal_waits().publishes;
-            db.flush().unwrap();
-            db.settle().unwrap();
-            assert_eq!(db.seal_waits().publishes, before, "a flush sealed nothing");
             db.sync().unwrap();
-            db.seal().unwrap();
             db.settle().unwrap();
+            assert!(db.live_table_bytes() > 0, "premise: the table stands");
+            if round == 1 {
+                db.flush().unwrap();
+                db.settle().unwrap();
+            }
             assert_eq!(db.seal_waits().publishes, before, "a seal of nothing");
-            let dropped = db.forms_events()[0];
+            // Of the writer's forms: a handle's go at each new table, which
+            // is their one refusal to be carried (`rebase_refusals`).
+            let forms_dropped = |db: &Db| db.forms_events()[1] - db.stats().rebase_refusals[1];
+            let dropped = forms_dropped(&db);
             let mut at = r.cursor(b"", usize::MAX);
             let first = at
                 .next_value()
@@ -22365,6 +22400,8 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
                 db.append(key, b"run");
                 assert!(db.live_ordered(), "no run opened, round {round}");
             }
+            let charged: usize = keys.iter().map(|k| k.len() + b"run".len()).sum();
+            assert_eq!(db.live_table_bytes(), charged, "of the run alone");
             // The forms published over the dropped entries are at a place
             // in their log, not in the run's: read before the upkeep has
             // published into the run's state.
@@ -22382,7 +22419,7 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
             drop(at);
             assert_eq!(whole(&db), want, "round {round}");
             assert_eq!(whole(&r), want, "a handle, round {round}");
-            assert_eq!(db.forms_events()[0], dropped, "the writer's forms dropped");
+            assert_eq!(forms_dropped(&db), dropped, "the writer's forms dropped");
             db.flush().unwrap();
             db.settle().unwrap();
         }
@@ -22403,6 +22440,127 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
         drop(db);
         assert_eq!(whole(&Db::open(&d, logged()).unwrap()), want);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A drain leaves the live table empty where nothing but dropped batches lay
+/// in it, by a rollback or by a commit refused, over partitions or beside a
+/// scan in progress that keeps the table the first was made again from: a checkpoint,
+/// a flush, a settle, a seal, a snapshot and a close each find the store as
+/// it was committed.
+#[test]
+fn a_drain_after_a_dropped_batch_leaves_an_empty_table() {
+    for (inside, refused) in [(false, false), (false, true), (true, false), (true, true)] {
+        let d = scratch(&format!("dur-contract-drain-{inside}-{refused}"));
+        let copies = scratch(&format!("dur-contract-drain-{inside}-{refused}-copies"));
+        std::fs::create_dir_all(&copies).unwrap();
+        // The default store, and one of the hashed table alone for the
+        // scan's, over too few keys for a hole to stand.
+        let opts = match inside {
+            true => logged(),
+            false => Options::default(),
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let keys = if inside { 4 } else { 2_000u32 };
+        for i in 0..keys {
+            db.append(format!("m-{i:05}").as_bytes(), b"kept");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let want = whole(&db);
+        assert_eq!(want.len(), keys as usize);
+        let other = db.reader().unwrap();
+        // The batches of one round, the last left where it lay.
+        let drops = |db: &mut Db, round: u32| {
+            let was = db.seal_waits();
+            for i in 0..3u32 {
+                if refused {
+                    db.fail_next_wal_write(0);
+                }
+                db.put(format!("m-{:05}-x", round * 10 + i).as_bytes(), b"gone");
+                match refused {
+                    true => assert!(db.commit().is_err(), "premise: refused"),
+                    false => db.rollback().unwrap(),
+                }
+            }
+            let now = db.seal_waits();
+            assert_eq!(now.batches_dropped - was.batches_dropped, 3);
+            assert!(
+                now.tables_remade - was.tables_remade <= 1,
+                "premise: left where it lay, round {round}"
+            );
+            assert!(db.live_table_bytes() > 0, "premise: charged for it");
+        };
+        type Drain = fn(&mut Db, &Path);
+        let drains: [(&str, Drain); 5] = [
+            ("checkpoint", |db, to| db.checkpoint(to).unwrap()),
+            ("flush", |db, _| db.flush().unwrap()),
+            ("settle", |db, _| {
+                db.flush().unwrap();
+                db.settle().unwrap()
+            }),
+            ("seal", |db, _| db.seal().unwrap()),
+            ("snapshot", |db, _| {
+                let held = db.reader().unwrap();
+                held.snapshot();
+                let before = whole(&held);
+                db.flush().unwrap();
+                assert_eq!(whole(&held), before, "a snapshot from before the drain");
+            }),
+        ];
+        let tries = |db: &mut Db| {
+            for (n, (what, drain)) in drains.iter().enumerate() {
+                let what = format!("{what}, inside a scan {inside}, refused {refused}");
+                drops(db, n as u32);
+                let publishes = db.seal_waits().publishes;
+                let to = copies.join(n.to_string());
+                drain(db, &to);
+                assert_eq!(db.live_table_bytes(), 0, "{what}: what the drop left");
+                assert_eq!(db.seal_waits().publishes, publishes, "{what}: a seal");
+                assert_eq!(whole(db), want, "{what}: by the writer");
+                assert_eq!(whole(&other), want, "{what}: by a handle");
+                if to.exists() {
+                    reopens_as(&to, &opts, &want, &what);
+                }
+            }
+            // And at every try, with an empty commit between.
+            drops(db, 7);
+            for n in 10..12 {
+                db.checkpoint(&copies.join(n.to_string())).unwrap();
+                db.commit().unwrap();
+            }
+        };
+        // Where `inside`, all of it as another handle's scan of the store
+        // from before the drops is at its first key.
+        match inside {
+            false => tries(&mut db),
+            true => {
+                let (held, mut n) = (db.reader().unwrap(), 0);
+                held.scan(
+                    b"",
+                    usize::MAX,
+                    kv(&mut |_, _| {
+                        if n == 0 {
+                            tries(&mut db);
+                        }
+                        n += 1;
+                    }),
+                )
+                .unwrap();
+                assert_eq!(n, want.len(), "by the scan");
+                assert!(db.seal_waits().remakes_put_off > 0, "premise: put off");
+            }
+        }
+        drop(other);
+        // With no scan the few keys' table is made again at every drop.
+        if !inside {
+            drops(&mut db, 8);
+        }
+        db.close().unwrap();
+        reopens_as(&d, &opts, &want, "closed over a dropped batch");
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&copies);
     }
 }
 

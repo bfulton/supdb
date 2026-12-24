@@ -1388,7 +1388,9 @@ impl Reader {
     /// while anything else is in progress: a second cursor reads under the
     /// first's end, or beside a move under none.
     pub(super) fn cursor_ends(&self) {
-        if self.slot.is_some() && self.depth.get() == 1 && self.upto.get() == u64::MAX {
+        // Less the marks: under a cipher the cursor's own start has set one
+        // (`RESTED`).
+        if self.slot.is_some() && self.depth_plain() == 1 && self.upto.get() == u64::MAX {
             self.snapshot_ends();
             self.cursor_upto.set(true);
         }

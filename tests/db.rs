@@ -11086,10 +11086,11 @@ fn given_up_beside_a_landing(case: Landed) {
     }
     db.hold_upkeep_pinned(false);
     if !during {
-        // To the end of every pass posted: each gives up what the state
-        // carries, which would be the landing's.
-        wait_for("the passes' end", || db.upkeep_caught_up());
-        assert!(db.upkeep_outran(), "the forms were given up");
+        // By the pass and any for the commits made beside it: one that ended
+        // after the landing would drop what it carried.
+        wait_for("the forms given up", || {
+            db.upkeep_outran() && db.upkeep_at_rest()
+        });
         db.hold_landing_swap(false);
         wait_past("the frozen table's landing", landed, || db.tables_landed());
         assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
@@ -11114,7 +11115,11 @@ fn given_up_beside_a_landing(case: Landed) {
             db.commit().unwrap();
         }
     }
+    // A pass that ends drops what a landing carried; the trim is the one asked
+    // for these forms, not any the store has begun.
+    wait_for("the passes ended", || db.upkeep_at_rest());
     wait_past("the trim", asked, || db.forms_trim_asked());
+    wait_for("nothing owed", || db.forms_waiting_trim() == 0);
     assert!(db.upkeep_outran(), "the forms were given up");
     assert_eq!(db.forms_in_states(), (0, false), "free before the trim");
     drop(r);
@@ -30845,17 +30850,20 @@ fn setting_snapshot_isolation_holds_the_store_as_snapshot_does() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    db.settle().unwrap();
+    // None of the store's own on its way out, to be freed beside the one the
+    // snapshot holds.
+    wait_for("the states before freed", || db.retired_states() == 0);
     let h = db.reader().unwrap();
     h.set_isolation(Isolation::Snapshot);
     assert_eq!(h.isolation(), Isolation::Snapshot);
-    let before = db.retired_states();
     db.put(&7u32.to_be_bytes(), b"later");
     db.commit().unwrap();
     db.flush().unwrap();
     db.put(&8u32.to_be_bytes(), b"later");
     db.commit().unwrap();
     assert!(
-        db.retired_states() > before,
+        db.retired_states() > 0,
         "the state the snapshot holds was freed: no pin held it"
     );
     let mut got = Vec::new();

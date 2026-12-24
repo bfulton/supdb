@@ -165,6 +165,13 @@ impl Shared {
         if !p.is_null() {
             self.maint_err.store(p, AtomicOrdering::Release);
         }
+        // What waits for the parent's readers is the parent's to free: a
+        // sweep in the child would give its memory back through those locks.
+        self.retired.leave();
+        self.retired_forms.leave();
+        self.retired_snaps.leave();
+        self.retired_z.leave();
+        self.retired_heads.leave();
     }
 }
 
@@ -176,7 +183,8 @@ impl Db {
     /// cache's thread; a run's writer and the segment work join theirs,
     /// which a C library answers in a child as it likes; and their memory
     /// goes back through locks another thread may have held at the fork, as
-    /// the shared state's would, which the segment work holds a share of.
+    /// the shared state's would, which the segment work holds a share of, and
+    /// the writer's forms' and snapshot's.
     /// The trim of a store that closes, whose look takes one of those locks,
     /// finds nothing counted for it here (`TrimAtClose::own`).
     #[cold]
@@ -192,5 +200,6 @@ impl Db {
             handle: None,
         });
         std::mem::forget(std::mem::replace(&mut self.maint, gone));
+        std::mem::forget(self.r.fs.0.get_mut().take());
     }
 }
