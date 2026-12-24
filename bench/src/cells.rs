@@ -80,18 +80,20 @@ pub const ENCRYPTED: [(&str, [&str; 3]); 2] = [
 ];
 
 /// The comparators a cell is read against, in the order they are said.
-pub const COMPARATORS: [&str; 15] = [
+pub const COMPARATORS: [&str; 17] = [
     "lmdb",
     "lmdb-nordahead",
     "lmdb-writemap",
     "lmdb-nosync",
     "lmdb-nosync-writemap",
     "rocksdb-tuned",
+    "rocksdb-tuned-memtable",
     "rocksdb-tuned-smallbuffers",
     "rocksdb-tuned-lz4",
     "rocksdb-tuned-lz4-block4k",
     "rocksdb-plain",
     "rocksdb-tuned-nosync",
+    "rocksdb-tuned-nosync-memtable",
     "rocksdb-tuned-nosync-smallbuffers",
     "rocksdb-nosync",
     "faster",
@@ -1454,6 +1456,8 @@ mod tests {
         let more = ["rocksdb-tuned-lz4", "rocksdb-plain", "rocksdb-tuned-nosync"];
         let prices = [
             "lmdb-writemap",
+            "rocksdb-tuned-memtable",
+            "rocksdb-tuned-nosync-memtable",
             "rocksdb-tuned-smallbuffers",
             "rocksdb-tuned-lz4-block4k",
             "rocksdb-tuned-nosync-smallbuffers",

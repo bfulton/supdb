@@ -33,10 +33,12 @@ process's death alone, or neither until the arm's `sync`.
 | `lmdb-nordahead` | bounded | a crash | `MDB_NORDAHEAD` |
 | `lmdb-nosync-writemap` | in core | its process | `MDB_NOSYNC` and `MDB_WRITEMAP` |
 | `rocksdb-tuned` | both | a crash | [the settings below](#rocksdbs-settings) |
+| `rocksdb-tuned-memtable` | in core | a crash | the same, its `sync` flushing nothing |
 | `rocksdb-tuned-smallbuffers` | both | a crash | the same, its write buffers sized to the store |
 | `rocksdb-tuned-lz4` | bounded | a crash | the same as `rocksdb-tuned` with LZ4 |
 | `rocksdb-tuned-lz4-block4k` | bounded | a crash | that in blocks of 4 KiB |
 | `rocksdb-tuned-nosync` | in core | its process | `rocksdb-tuned` with no sync at a commit |
+| `rocksdb-tuned-nosync-memtable` | in core | its process | that, its `sync` flushing nothing |
 | `rocksdb-tuned-nosync-smallbuffers` | in core | its process | that, its write buffers sized to the store |
 | `rocksdb-plain` | in core | a crash | PlainTable files |
 | `faster` | both | neither | FASTER as released, its memory on pages of 2 MiB |
@@ -498,6 +500,20 @@ same without it, at `e215820a`). Its device bytes are read after the `sync`,
 with the journal's spread at ten thousand keys. The audit counts RocksDB's
 tree as well: the levels holding a file and the files below level 0
 (`sst_levels`, `sst_files_below_l0`).
+
+**A RocksDB that flushes nothing.** Nothing asks RocksDB to flush, and its
+write buffers of 64 MiB hold a store of a few hundred thousand records
+whole. `rocksdb-tuned-memtable` and `rocksdb-tuned-nosync-memtable` are the
+two arms with a `sync` that syncs the log, waits for what the writes queued
+and flushes nothing, so that a small store is read from memory and a larger
+one's newest records are. LMDB's `sync` has no such step, FASTER's is a
+checkpoint that leaves its log in memory, and supdb's seals. The flushing
+arms are the ones of every row from before these, chosen so that each engine
+was read from its files. Over them the arms that keep the memtable are
+faster at ten thousand to three hundred thousand keys on loads, point reads,
+scans and most mixes, by the most at the smallest, and at a million level
+but for the durable scan on one thread, which is slower, and mix D, which is
+faster ([`EVIDENCE.md`](EVIDENCE.md#rocksdbs-settings-paired)).
 
 ## What each engine verifies
 

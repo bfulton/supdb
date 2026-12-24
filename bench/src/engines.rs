@@ -7848,8 +7848,8 @@ fn rocks_block_cache(bound: u64) -> Res<u64> {
 /// (`ROCKS_PRICED`): what the tuned arm's settings were chosen by, and what
 /// anyone who doubts one can pair again (`bench/ARMS.md`, *RocksDB's
 /// settings*). The rosters hold what shows the other side of a choice no
-/// one setting serves, `SmallBuffers`, and `Block4k` with LZ4 under a bound,
-/// and `--arms` opens the rest.
+/// one setting serves, `SmallBuffers`, `Memtable` in core, and `Block4k` with
+/// LZ4 under a bound, and `--arms` opens the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moved {
     /// Write buffers sized to the store (`rocks_write_side`) with level 0
@@ -7912,8 +7912,9 @@ enum Tuned {
 
 /// The arms that price one setting of the tuned RocksDB: the arm, the one
 /// it differs from, and the setting it moves. The rosters hold
-/// `-smallbuffers` everywhere and `rocksdb-tuned-lz4-block4k` under a bound.
-const ROCKS_PRICED: [(&str, Tuned, Moved); 28] = [
+/// `-smallbuffers` everywhere, `-memtable` in core and
+/// `rocksdb-tuned-lz4-block4k` under a bound.
+const ROCKS_PRICED: [(&str, Tuned, Moved); 29] = [
     (
         "rocksdb-tuned-smallbuffers",
         Tuned::Durable,
@@ -8010,6 +8011,7 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 28] = [
         Moved::RecycleOne,
     ),
     ("rocksdb-tuned-lz4-block4k", Tuned::Lz4, Moved::Block4k),
+    ("rocksdb-tuned-lz4-memtable", Tuned::Lz4, Moved::Memtable),
 ];
 
 /// `arm`'s row of `ROCKS_PRICED`.
@@ -10495,12 +10497,14 @@ macro_rules! roster {
         [
             "supdb",
             "supdb-nozpages",
+            "rocksdb-tuned-memtable",
             "supdb-settle",
             "supdb-nosnap",
             "supdb-noadvice",
             "supdb-nocache",
             "supdb-cache256",
             "lmdb",
+            "rocksdb-tuned-nosync-memtable",
             "rocksdb-tuned",
             "rocksdb-tuned-smallbuffers",
             "rocksdb-plain",
@@ -10514,13 +10518,13 @@ macro_rules! roster {
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 18] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 20] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 16] = roster!();
+pub const ARMS: [&str; 18] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 18] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 20] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -14414,9 +14418,11 @@ mod tests {
             assert_eq!(e.features().durable_commit, sync, "{arm}");
             assert_eq!(arm.contains("-nosync-"), !sync, "{arm}");
             assert!(crate::gate::is_comparator(arm), "{arm}");
-            // The two that show a setting's other answer are rostered: the
-            // write side's, and the blocks' under a bound and LZ4.
-            let shown = moved == Moved::SmallBuffers;
+            // Those that show a setting's other answer are rostered: the
+            // write side's, the kept memtable's in core, and the blocks'
+            // under a bound and LZ4.
+            let shown =
+                moved == Moved::SmallBuffers || (moved == Moved::Memtable && of != Tuned::Lz4);
             assert_eq!(ARMS.contains(&arm), shown, "{arm} in the roster");
             let shown = matches!(
                 (moved, of),

@@ -154,7 +154,48 @@ hundred thousand (`SUPDB_MULTI_FORM=own` against `composite`, six alternated
 rounds a sitting, `bench run --scale quick --reps 1 --passes multi --arms
 lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync`, at `7501efd7`).
 
-## The store read through before each family of mixes
+**RocksDB's memtable kept.** `rocksdb-tuned-memtable` over `rocksdb-tuned`, and
+the same of the buffered pair, whose `sync` is otherwise RocksDB's flush: the
+two sittings of each cell, over one faster but for the open's time.
+
+| durable | 10K | 100K | 300K | 1M |
+|---|---|---|---|---|
+| Ordered load | 1.70 1.63 | 1.11 1.20 | 1.36 1.25 | 0.88 0.98 |
+| Shuffled load | 1.51 1.49 | 1.29 1.25 | 1.15 1.17 | 1.04 1.17 |
+| Point reads | 1.90 1.85 | 1.27 1.35 | 1.21 1.14 | 0.96 1.03 |
+| on three threads | 2.26 2.20 | 1.31 1.56 | 1.32 1.11 | 1.00 0.98 |
+| Scans | 1.23 1.31 | 1.22 1.26 | 1.16 1.64 | 0.77 0.78 |
+| on three threads | 1.49 1.33 | 1.07 1.24 | 1.36 1.11 | 1.01 0.97 |
+| Mix A | 1.13 0.91 | 1.07 1.04 | 1.02 0.93 | 1.21 1.11 |
+| Mix B | 1.52 1.39 | 1.19 1.22 | 1.16 1.04 | 1.05 1.13 |
+| Mix C | 1.74 1.76 | 1.30 1.35 | 1.19 1.15 | 1.05 1.11 |
+| Mix D | 1.02 0.99 | 1.28 1.38 | 1.44 1.38 | 1.26 1.25 |
+| Mix E | 1.38 1.26 | 1.26 1.40 | 1.39 1.29 | 1.08 1.13 |
+| Mix F | 1.14 1.03 | 1.28 1.16 | 1.27 1.02 | 1.08 1.23 |
+| Open after a crash, shuffled, its time | 1.11 1.00 | 1.25 1.05 | 0.92 0.94 | 0.97 1.02 |
+
+| buffered | 10K | 100K | 300K | 1M |
+|---|---|---|---|---|
+| Ordered load | 1.73 1.87 | 1.59 1.53 | 1.58 1.39 | 0.98 0.93 |
+| Shuffled load | 1.62 1.61 | 1.30 1.28 | 1.22 1.22 | 1.05 1.09 |
+| Point reads | 1.88 1.87 | 1.29 1.29 | 1.19 1.18 | 0.97 0.98 |
+| on three threads | 2.15 2.40 | 1.84 1.65 | 1.26 1.21 | 1.10 0.88 |
+| Scans | 1.09 1.33 | 1.15 1.30 | 0.90 1.20 | 1.10 1.08 |
+| on three threads | 1.03 1.37 | 1.12 1.22 | 1.21 1.17 | 1.06 1.04 |
+| Mix A | 0.82 1.06 | 1.10 1.04 | 0.91 0.89 | 1.03 0.97 |
+| Mix B | 1.20 1.55 | 1.60 1.03 | 1.16 1.12 | 1.04 1.04 |
+| Mix C | 1.31 2.38 | 1.54 1.01 | 1.19 1.08 | 1.00 0.99 |
+| Mix D | 1.05 0.96 | 1.39 1.33 | 1.55 1.50 | 1.22 1.15 |
+| Mix E | 1.49 1.55 | 1.24 1.24 | 1.36 1.39 | 1.08 1.10 |
+| Mix F | 0.84 0.99 | 1.26 1.62 | 1.24 1.23 | 1.06 1.04 |
+| Open after a crash, shuffled, its time | 1.09 0.97 | 1.02 1.14 | 0.98 0.94 | 0.94 0.95 |
+
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-memtable SIZE --passes
+load,read,read-threaded,scan,scan-threaded,mixes-scrambled,recover`, `--reps
+6` and 4 at a million, and the same of `rocksdb-tuned-nosync`, at
+`75fc5592c`).
+
+## The store read through before the mixes and the bursts
 
 FASTER runs no scans, so its first mix would follow its point reads where
 every other arm's follows threaded scans that have pushed the store's index
