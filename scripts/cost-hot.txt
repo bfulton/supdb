@@ -540,3 +540,14 @@ scan_at_probe::scans
 # bounds are one structure (`TableBounds`).
 +land: supdb::db::Reader::rebase_tables 0.054
 +land: supdb::db::BlockTable::snap_at 0.0015
+# A segment's open holds the regions of its key section apart, for the reader
+# by ranges as for the whole one, in one function, and a reader that closes
+# gives its thread's long buffers back (`ReaderId`). Once a segment, of which
+# land_many opens and closes one in every few operations.
++merge: supdb::flatindex::regions_apart 0.012
++land: supdb::flatindex::regions_apart 0.0078
++land_many: supdb::flatindex::regions_apart 7.02
++land: supdb::blob::ReaderId::drop 0.0045
++land_many: supdb::blob::ReaderId::drop 3.92
++land_many: supdb::blob::Sec::read 0.55
++land_many: supdb::db::Seg::open_full 0.21
