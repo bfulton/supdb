@@ -834,6 +834,11 @@ def self_test():
         assert thin == (set() if second else {kept}), (some, thin)
         assert {q: (round(m, 9), n) for q, (m, n) in got.items()} == second, (some, got)
     assert again(at(()), [kept]) == ({}, {kept})
+    # Half the runs is not more than half, and a rate measured at every one and
+    # not settled was measured.
+    halves = lambda i: {kept: [0.02 if i % 4 else -0.1]} if i % 2 else {}
+    assert again(halves, [kept]) == ({}, {kept})
+    assert again(lambda i: {"a ops_per_s": [0.5 * (-1) ** i]}, ["a ops_per_s"]) == ({}, set())
     # A rate some runs lack is judged by those that have it.
     assert [look([0.0] * n) for n in (18, 24, 27)] == [LOOKS[18], LOOKS[18], LOOKS[27]]
     some = lambda i: {"a ops_per_s": [0.0]} | ({"b ops_per_s": [-0.1 + i % 2 / 100]} if i % 10 else {})
