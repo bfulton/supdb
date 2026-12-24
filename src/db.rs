@@ -633,6 +633,10 @@ mod wal_frames;
 mod segment_walks;
 
 #[cfg(test)]
+#[path = "db/tests/dropped_forms.rs"]
+mod dropped_forms;
+
+#[cfg(test)]
 #[path = "db/tests/drain_rounds.rs"]
 mod drain_rounds;
 

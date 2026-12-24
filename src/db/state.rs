@@ -1400,7 +1400,8 @@ pub(super) struct Shared {
     /// tables than the upkeep was behind and asked the thread to give up
     /// its forms, `u64::MAX` when nothing is
     /// asked. A scan since makes the ask stale: the writer's look has
-    /// dropped the tables by then, and the scan wants forms again.
+    /// dropped the tables by then, and the scan wants forms again. Or
+    /// `DROP_ASKED`, which none does.
     pub(super) abandon_at: AtomicU64,
     /// The store's scans when the upkeep thread last gave up its forms,
     /// `u64::MAX` before it ever has: while the count is still that, the
@@ -1430,8 +1431,9 @@ pub(super) struct Shared {
     pub(super) tables_landed: AtomicU64,
     /// A test's (`Db::hold_upkeep_pass`): bit 1 holds the upkeep thread
     /// before it begins a pass, bit 2 holds it inside one, pinned, and bit
-    /// 4 inside a settle's apply (`Db::hold_upkeep_applying`); and whether
-    /// it is waiting at any.
+    /// 4 inside a settle's apply (`Db::hold_upkeep_applying`), and bit 16
+    /// inside a settle, between the keys whose blocks it finds, until the
+    /// writer wants its upkeep; and whether it is waiting at any.
     pub(super) upkeep_hold_at: std::sync::atomic::AtomicU8,
     pub(super) upkeep_holding: std::sync::atomic::AtomicBool,
     /// A test's (`Db::hold_landing_swap`, `Db::look_after_a_landing`): bit

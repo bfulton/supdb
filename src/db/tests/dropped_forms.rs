@@ -1,0 +1,146 @@
+use super::*;
+
+fn key(k: u32) -> Vec<u8> {
+    format!("key-{k:07}").into_bytes()
+}
+
+/// The writer's calls that drop every form its upkeep holds, made while
+/// the upkeep thread's pass is between two of the keys whose blocks it
+/// finds: the pass gives its forms up there, and files none of the rest.
+fn dropped_mid_settle(name: &str, call: impl FnOnce(Db) -> Option<Db>) {
+    let d = std::env::temp_dir().join(format!("supdb-next-drop-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Background(1),
+        partition_bytes: Some(256 << 10),
+        seal_bytes: 16 << 20,
+        seal_max_pct: 0,
+        forms_settle_every: false,
+        forms_settle_builds: false,
+        // The held log, whose bursts are lent and never waited for
+        // (`Options::held_bursts_lend`).
+        sync: SyncPolicy::Explicit,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let keys = 20_000u32;
+    for k in 0..keys {
+        db.put(&key(k), b"loaded");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let read = |r: &Reader, want: u32| {
+        let (mut n, mut written) = (0, 0);
+        r.scan(&key(0), keys as usize, |_, v| {
+            n += 1;
+            written += u32::from(v == b"written");
+        })
+        .unwrap();
+        assert_eq!((n, written), (keys, want));
+    };
+    read(&db, 0);
+    // The first commit after a scan files its batch at the commit.
+    db.put(&key(0), b"written");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    let shared = db.shared.clone();
+    let count = |a: &AtomicU64| a.load(AtomicOrdering::Relaxed);
+    let filed = |db: &Db| db.settle_density()[1];
+    let before = (filed(&db), count(&shared.abandons));
+    let applied = count(&shared.apply_abandons);
+    shared.upkeep_hold_at.store(16, AtomicOrdering::Release);
+    let burst = 1000;
+    for k in 1..burst {
+        db.put(&key(k * 7), b"written");
+    }
+    db.commit().unwrap();
+    let t = std::time::Instant::now();
+    while !shared.upkeep_holding.load(AtomicOrdering::Acquire) {
+        assert!(t.elapsed().as_secs() < 60, "premise: a pass held");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let after = call(db);
+    assert_eq!(count(&shared.abandons), before.1 + 1, "given up once");
+    assert_eq!(
+        count(&shared.apply_abandons),
+        applied,
+        "heard among the keys, not once all their blocks were found"
+    );
+    if let Some(mut db) = after {
+        shared.upkeep_hold_at.store(0, AtomicOrdering::Release);
+        assert_eq!(filed(&db), before.0, "keys filed past the ask");
+        assert_eq!(
+            shared.abandon_at.load(AtomicOrdering::Relaxed),
+            u64::MAX,
+            "the ask withdrawn"
+        );
+        assert!(!shared.outran(), "the writes did not outrun the upkeep");
+        read(&db, burst);
+        // And the upkeep goes on: a burst after the scan is filed.
+        db.put(&key(0), b"written");
+        db.commit().unwrap();
+        db.settle().unwrap();
+        let filed0 = filed(&db);
+        for k in 1..burst {
+            db.put(&key(k * 7), b"written");
+        }
+        db.commit().unwrap();
+        db.settle().unwrap();
+        assert!(filed(&db) > filed0, "a burst after is filed");
+        read(&db, burst);
+        drop(db);
+    }
+    drop(shared);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_rollback_does_not_wait_out_a_settle() {
+    dropped_mid_settle("rollback", |mut db| {
+        for k in 0..38 {
+            db.put(&key(k), b"staged");
+        }
+        db.rollback().unwrap();
+        Some(db)
+    });
+}
+
+#[test]
+fn a_close_does_not_wait_out_a_settle() {
+    dropped_mid_settle("close", |db| {
+        drop(db);
+        None
+    });
+}
+
+/// A publish that asks for the forms leaves the ask of a writer waiting to
+/// drop them all: its own goes stale at the next scan, and that one's not.
+#[test]
+fn a_publish_leaves_the_ask_to_drop_standing() {
+    let d = std::env::temp_dir().join(format!("supdb-next-drop-ask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let ask = &db.shared.abandon_at;
+    let publish = || {
+        let op = db.op();
+        let keep = Some(Keep { from: 0, bytes: 0 });
+        db.shared.upkeep_lives.store(0, AtomicOrdering::SeqCst);
+        Db::ask_abandon(&db.opts, &db.shared, db.r.state(), keep);
+        drop(op);
+        ask.swap(u64::MAX, AtomicOrdering::AcqRel)
+    };
+    assert_eq!(
+        publish(),
+        db.shared.scans_all(),
+        "premise: the publish asks"
+    );
+    ask.store(DROP_ASKED, AtomicOrdering::Release);
+    assert_eq!(publish(), DROP_ASKED);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

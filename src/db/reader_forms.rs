@@ -549,7 +549,9 @@ impl Reader {
     /// Whether a step of the upkeep thread's pass is to stop and give
     /// the forms up, checked where the steps
     /// loop: an ask found now is noted in `FormsState::abandoned`, and one
-    /// noted before still holds. Two things ask. The writer, where a
+    /// noted before still holds. Three things ask. The writer, where it
+    /// drops every form the pass makes and waits for it to end
+    /// (`Reader::bring_fs_home_to_drop`). The writer, where a
     /// publish kept fewer tables than the look is behind
     /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
     /// one is cleared. And the pass's own pin, where the tables landed
@@ -740,7 +742,7 @@ impl Reader {
     pub(super) fn abandon_by_writer(&self, now: u64) -> bool {
         let at = self.shared.abandon_at.load(AtomicOrdering::Acquire);
         if at != u64::MAX {
-            if at == now {
+            if at == now || at == DROP_ASKED {
                 self.fs().abandoned.set(at);
                 return true;
             }
@@ -805,12 +807,14 @@ impl Reader {
     /// is set.
     pub(super) fn upkeep_held(shared: &Shared, bit: u8) {
         // `Db::hold_upkeep_unwanted`'s ends once the writer asks for its
-        // upkeep.
+        // upkeep, and so does the one inside a settle, which a close that
+        // lifts every hold leaves standing until its own ask.
+        let set = || shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0;
         let held = || {
-            shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0
-                && (bit != 8 || shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT == 0)
+            (bit == 16 || set())
+                && (bit < 8 || shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT == 0)
         };
-        if !held() {
+        if !set() || !held() {
             return;
         }
         shared.upkeep_holding.store(true, AtomicOrdering::Release);
@@ -834,7 +838,9 @@ impl Reader {
     /// drops them, the builder stopped, the look forgotten so that no
     /// publish keeps tables for it, and the store marked outrun at the
     /// scan count the ask was made at, which nothing files into forms
-    /// past until a scan moves it. Whether it did.
+    /// past until a scan moves it. Not so on the ask of a writer that drops
+    /// the forms whatever they hold (`DROP_ASKED`): that one marks nothing
+    /// and is the writer's to withdraw. Whether it did.
     pub(super) fn abandon_forms(&self) -> bool {
         let at = self.fs().abandoned.get();
         if at >= REST_HERE {
@@ -849,13 +855,15 @@ impl Reader {
         self.shared
             .upkeep_lives
             .store(u64::MAX, AtomicOrdering::Relaxed);
-        let _ = self.shared.abandon_at.compare_exchange(
-            at,
-            u64::MAX,
-            AtomicOrdering::AcqRel,
-            AtomicOrdering::Relaxed,
-        );
-        self.shared.outran_at.store(at, AtomicOrdering::Release);
+        if at != DROP_ASKED {
+            let _ = self.shared.abandon_at.compare_exchange(
+                at,
+                u64::MAX,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+            );
+            self.shared.outran_at.store(at, AtomicOrdering::Release);
+        }
         self.shared.abandons.fetch_add(1, AtomicOrdering::Relaxed);
         if self.fs().abandon_pinned.replace(false) {
             self.shared
@@ -4239,6 +4247,10 @@ impl Reader {
         for (n, &(ka, kb, _)) in keyed.iter().enumerate() {
             // A resolve out of core is a major fault a key: the ask to
             // give up is heard between them, not after the batch.
+            #[cfg(test)]
+            if n % 64 == 63 && self.understudy {
+                Reader::upkeep_held(&self.shared, 16);
+            }
             if n % 64 == 63 && self.abandon_asked() {
                 return Ok(());
             }

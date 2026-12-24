@@ -2690,7 +2690,9 @@ impl Db {
             Err(e) => return Err(self.keep_lost(e)),
         };
         // The writer's own tables and snapshot name the table that goes,
-        // and its scans may have filed the staged writes into them.
+        // and its scans may have filed the staged writes into them. A pass
+        // of the upkeep thread's gives up what it makes of them.
+        raise_pass(self.bring_fs_home_to_drop());
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();

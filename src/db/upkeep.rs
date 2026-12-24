@@ -739,6 +739,16 @@ mod pace_runs_tests {
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
 pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
 
+/// The panic of a pass that unwound raised on this thread: not beside one
+/// it is unwinding with, where a second aborts.
+pub(super) fn raise_pass(unwound: Option<ThreadPanic>) {
+    if let Some(p) = unwound {
+        if !std::thread::panicking() {
+            std::panic::resume_unwind(p);
+        }
+    }
+}
+
 /// What a thread of the store's that panicked unwound with, kept by
 /// whoever joins it until everything else is joined.
 pub(super) type ThreadPanic = Box<dyn std::any::Any + Send>;
@@ -1808,14 +1818,10 @@ impl Db {
     }
 
     /// The upkeep home and its thread stopped and joined, for the store's
-    /// drop: a pass's panic is answered and not raised, since what the
+    /// drop, which drops the forms with it: a pass's panic is answered and not raised, since what the
     /// drop has yet to join would run on past it.
     pub(super) fn stop_upkeep(&mut self) -> Option<ThreadPanic> {
-        let mut unwound = if self.fs_home() {
-            None
-        } else {
-            self.bring_fs_home()
-        };
+        let mut unwound = self.bring_fs_home_to_drop();
         if let Some(mut u) = self.upkeeper.take() {
             u.stop.store(UPKEEP_STOP, AtomicOrdering::SeqCst);
             self.shared.upkeep.wake();

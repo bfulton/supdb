@@ -324,6 +324,12 @@ pub(super) const LOOKS_READER_RESTS: u8 = 3;
 /// ask was noted at.
 pub(super) const REST_HERE: u64 = u64::MAX - 1;
 
+/// `Shared::abandon_at` while the writer waits for an upkeep whose every
+/// form it drops (`Reader::bring_fs_home_to_drop`), and
+/// `FormsState::abandoned` where a step found it: an ask no scan makes
+/// stale, and one that says nothing of the writes outrunning the upkeep.
+pub(super) const DROP_ASKED: u64 = u64::MAX - 2;
+
 /// The builder ahead's word (`Ahead::stop`): told to stop; and, in a store
 /// under a cipher, to rest at each block until it is.
 pub(super) const AHEAD_STOP: u8 = 1;
@@ -2964,15 +2970,34 @@ impl Reader {
 
     #[cold]
     pub(super) fn take_back_fs(&self) -> &FormsState {
-        if let Some(p) = self.bring_fs_home() {
-            // Not beside a panic this thread is unwinding with, where a
-            // second one aborts.
-            if !std::thread::panicking() {
-                std::panic::resume_unwind(p);
-            }
-        }
+        raise_pass(self.bring_fs_home());
         // SAFETY: as in `fs`: filled above.
         unsafe { (*self.fs.0.get()).as_ref().expect("just put back") }
+    }
+
+    /// `bring_fs_home` for a caller that drops every form the upkeep holds:
+    /// the pass in flight is asked to give them up, which it does at its
+    /// next look (`abandon_asked`) and not at its end. Nothing where the
+    /// upkeep is home.
+    #[cold]
+    pub(super) fn bring_fs_home_to_drop(&self) -> Option<ThreadPanic> {
+        if self.fs_home() {
+            return None;
+        }
+        // Over an ask of a publish's (`Db::ask_abandon`), whose forms go
+        // here with the rest.
+        let ask = &self.shared.abandon_at;
+        ask.store(DROP_ASKED, AtomicOrdering::Release);
+        let unwound = self.bring_fs_home();
+        // Withdrawn by the one that made it: a pass that found it leaves it
+        // for a pass begun before the upkeep is home.
+        let _ = ask.compare_exchange(
+            DROP_ASKED,
+            u64::MAX,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Relaxed,
+        );
+        unwound
     }
 
     /// This handle's upkeep taken back from the upkeep thread, which has

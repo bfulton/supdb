@@ -2290,9 +2290,13 @@ impl Db {
     /// ask stale.
     pub(super) fn ask_abandon(opts: &Options, shared: &Shared, st: &State, keep: Option<Keep>) {
         if matches!(opts.upkeep, Upkeep::Background(_)) && st.keeps_short(keep, shared) {
-            shared
-                .abandon_at
-                .store(shared.scans_all(), AtomicOrdering::Release);
+            // Not over the ask of a writer waiting to drop them all, which
+            // no scan makes stale (`DROP_ASKED`).
+            let _ = shared.abandon_at.try_update(
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+                |at| (at != DROP_ASKED).then(|| shared.scans_all()),
+            );
         }
     }
 

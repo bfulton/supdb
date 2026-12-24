@@ -646,7 +646,7 @@ pub struct Stats {
     /// applies.
     pub settle_apply_abandons: u64,
     /// The times the upkeep thread gave its forms up because the writes
-    /// outran it.
+    /// outran it, or because the writer waited to drop them.
     pub upkeep_abandons: u64,
     /// Of those, the ones the thread's own pin decided.
     pub upkeep_abandons_pinned: u64,
