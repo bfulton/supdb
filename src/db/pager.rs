@@ -1753,6 +1753,9 @@ impl Pager {
             if f.back.get().is_some() {
                 let got = f.mark(ui);
                 if got > 0 {
+                    // The budget's from here, where a reader took it back
+                    // from a drop in this pass.
+                    f.dropping[ui].store(false, Ordering::Relaxed);
                     bytes += got;
                     out.push((f.clone(), ui));
                 }
@@ -3643,9 +3646,12 @@ const fn pager_traced() -> bool {
 /// The pages at `at` and their store given back. Locked pages the kernel
 /// refuses to take (`EINVAL`), as every page of a process under
 /// `mlockall(MCL_FUTURE)` is: they are unlocked for it and locked again as
-/// each comes back, so that the caller's lock holds for what is there and
-/// the budget holds too. The refusal, where the kernel keeps them all the
-/// same.
+/// each comes back, or as they stand where the kernel keeps them all the
+/// same, so that the caller's lock holds for what is there and the budget
+/// holds too. Whether a lock is what it refuses for is asked first
+/// (`msync` with `MS_INVALIDATE`, which does nothing to a memory file and
+/// answers `EBUSY` over locked pages): pages nobody locked are not locked
+/// here. The refusal, where the kernel keeps them.
 ///
 /// # Safety
 /// `at..at + len` is whole pages of a shared, writable mapping of a memory
@@ -3657,20 +3663,26 @@ unsafe fn give_back(at: *mut u8, len: usize) -> Result<()> {
     unsafe {
         let remove = || {
             #[cfg(test)]
-            if let Some(code) = KEPT.get() {
-                return Err(Error::from_raw_os_error(code));
+            match KEPT.get() {
+                Some(0) => return Ok(()),
+                Some(code) => return Err(Error::from_raw_os_error(code)),
+                None => {}
             }
             match libc::madvise(at.cast(), len, libc::MADV_REMOVE) {
                 0 => Ok(()),
                 _ => Err(Error::last_os_error()),
             }
         };
+        let locked = || {
+            libc::msync(at.cast(), len, libc::MS_INVALIDATE) != 0
+                && Error::last_os_error().raw_os_error() == Some(libc::EBUSY)
+        };
         match remove() {
-            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) && locked() => {
                 libc::munlock(at.cast(), len);
-                remove()?;
+                let went = remove();
                 libc::mlock2(at.cast(), len, libc::MLOCK_ONFAULT as _);
-                Ok(())
+                went
             }
             went => went,
         }
@@ -3717,7 +3729,14 @@ fn gives_back() -> Result<()> {
     // SAFETY: the mapping just made, whole, written and given up here alone.
     let went = unsafe {
         at.write_volatile(1);
-        let went = give_back(at, len);
+        // The page and not the answer alone: one that went reads as zeroes.
+        let went = give_back(at, len).and_then(|()| match at.read_volatile() {
+            0 => Ok(()),
+            _ => Err(Error::new(
+                ErrorKind::Unsupported,
+                "the page is still there",
+            )),
+        });
         libc::munmap(at.cast(), len);
         went
     };
@@ -4461,7 +4480,7 @@ thread_local! {
     /// stack no system has the room for.
     pub(crate) static REFUSE_EVICTOR: Cell<bool> = const { Cell::new(false) };
     /// A test's: the kernel keeps the pages this thread gives back, with
-    /// this answer (`give_back`).
+    /// this answer (`give_back`), 0 for one that says they went.
     static KEPT: Cell<Option<i32>> = const { Cell::new(None) };
     /// A test's: the most of one ask ahead the kernel reads, as a device of
     /// small requests has it (`will_need`).
@@ -4862,6 +4881,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The open's look is at the page and not at the kernel's answer: one
+    /// that says the page went and keeps it is refused as one that says no.
+    #[test]
+    fn a_kernel_that_says_it_took_a_page_and_kept_it_is_refused() {
+        gives_back().unwrap();
+        KEPT.set(Some(0));
+        let e = gives_back().expect_err("the page is there still");
+        KEPT.set(None);
+        assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+        assert!(e.to_string().contains("MADV_REMOVE"), "{e}");
+    }
+
     /// A drop the kernel refuses is asked again at the evictor's next look,
     /// with the cache inside its budget and nobody dropping again, until the
     /// pages go; a unit read meanwhile stays, as after any drop.
@@ -4966,6 +4997,13 @@ mod tests {
         let unit = unit_chunks() * CHUNK;
         assert_eq!(resident(&p), p.mapped - unit, "the unit's stayed");
         assert!(has_flag(p.base.wrapping_add(unit), "lo"));
+        // One the kernel refuses once it is unlocked is locked again.
+        assert!(p.mark(0) > 0);
+        KEPT.set(Some(libc::EINVAL));
+        assert_eq!(p.free(0), 0, "the premise");
+        KEPT.set(None);
+        assert_eq!(resident(&p), p.mapped - unit, "the premise");
+        assert!(has_flag(p.base, "lo"), "what the kernel kept is unlocked");
         assert_eq!(
             read(&p, unit as u64, 100).as_deref(),
             Some(&bytes[unit..unit + 100])
@@ -5437,6 +5475,32 @@ mod tests {
         while pager.held() > 0 {
             assert!(pager.pass());
         }
+        let c = pager.counts();
+        assert_eq!((c.evicted_units, c.dropped_units), (1, 0), "{c:?}");
+        assert_eq!((c.dropped_bytes, p.given_bytes()), (0, bytes.len() as u64));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// So is one the budget takes in the drop's own pass, after a reader
+    /// took it back from the drop.
+    #[test]
+    fn a_unit_taken_back_from_a_drop_is_the_budgets_in_the_same_pass() {
+        let dir = scratch("dropandbudget");
+        let bytes = plain(unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        let h = pager.hold();
+        assert!(p.ensure(0, bytes.len()));
+        p.forget(0, bytes.len());
+        let (mut marked, _) = pager.mark_dropped();
+        assert_eq!(marked.len(), 1, "the drop's unit marked");
+        assert!(p.ensure(0, bytes.len()), "and taken back");
+        drop(h);
+        marked.extend(pager.mark(1));
+        assert_eq!(marked.len(), 2, "and marked for the budget");
+        pager.give(&marked);
         let c = pager.counts();
         assert_eq!((c.evicted_units, c.dropped_units), (1, 0), "{c:?}");
         assert_eq!((c.dropped_bytes, p.given_bytes()), (0, bytes.len() as u64));
