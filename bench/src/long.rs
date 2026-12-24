@@ -282,7 +282,9 @@ pub fn sitting(
     plan.value_size = row.value_size;
     plan.compress = row.compress;
     let made = (|| {
-        engines::check_matched(arms, &root)?;
+        // An arm this build is without is named in the row (`cannot`).
+        let built = arms.iter().filter(|a| engines::not_built(a).is_none());
+        engines::check_matched(&built.cloned().collect::<Vec<_>>(), &root)?;
         row.idle_bytes.extend(idle_bytes(&root, IDLE_SECS)?);
         let mut n = 0;
         for turn in 0..runs {
