@@ -5670,6 +5670,9 @@ fn run_range() {
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
+    // Of those, the ones that own their tables: a seed that shares drops
+    // no batch and fails no step, since a shared table stages nothing.
+    let mut frameless_asked = 0u64;
     let mut held_due = 0u64;
     let (mut unpartitioned, mut owed, mut given) = (0u64, 0u64, 0u64);
     let mut in_place = [0u64; 2];
@@ -5700,6 +5703,7 @@ fn run_range() {
         let drawn = seed_draws(seed, want_cache).0;
         if !drawn.held_frames {
             frameless += 1;
+            frameless_asked += u64::from(!shares(&drawn));
         }
         if !drawn.flush_partitions {
             unpartitioned += 1;
@@ -5933,15 +5937,16 @@ fn run_range() {
             .map(|(k, (n, u))| format!("{} {n} (unreached {u})", k.step))
             .collect();
         eprintln!(
-            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
+            "seeds {from}..{to}: steps of the segment work failed and answered: {}; a seal's in a seed with no frames, taken back to the flush ahead: {frameless_steps}, asked of {frameless_asked} seeds; a slot's in a seed with no frames, of another publish than the batch's seal in neither store, one, both: {slots_back:?}",
             steps.join(", ")
         );
         // Each kind failed and answered, in a range of the gate's length.
-        // And a seal's, in every seed whose held log builds no frames.
-        let frameless_due = frameless_steps < frameless;
+        // And a seal's, in every seed whose held log builds no frames and
+        // that shares no table.
+        let frameless_due = frameless_steps < frameless_asked;
         if bad.is_empty() && ran >= GATE_SEEDS && (seal_steps.contains(&0) || frameless_due) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of {frameless} seeds with no frames ({frameless_steps}): {}",
+                "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of the {frameless_asked} seeds with no frames asked for one ({frameless_steps}): {}",
                 steps.join(", ")
             ));
         }
