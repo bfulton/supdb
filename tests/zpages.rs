@@ -13514,6 +13514,9 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             }
             db.commit().unwrap();
             db.seal().unwrap();
+            // Until the piece has landed its keys are read from the table it
+            // was sealed from.
+            common::wait_for("the piece to land", || db.levels().1 > 0);
             let mut seen = 0usize;
             db.scan(b"", 2000, kv(&mut |_, _| seen += 1)).unwrap();
             let (_, ords) = resident_under(&dir, "ord-");
