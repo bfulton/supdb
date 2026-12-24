@@ -2251,10 +2251,16 @@ impl Db {
                 return;
             }
             // Full for a block refused: the batch's refusal, not a seal and
-            // a write again into a table that would meet it too.
+            // a write again into a table that would meet it too. Once a
+            // commit or a rollback has answered it for this table, a batch
+            // after takes a table of its own, as past a full one.
             if let Some(e) = self.mem().shared_refusal() {
-                self.shared_local = l;
-                return self.refuse_write(e);
+                let table = self.mem().shared.as_deref().map_or(0, |st| st.uid);
+                if self.pending_err.is_some() || self.refusal_told != table {
+                    self.refusal_told = table;
+                    self.shared_local = l;
+                    return self.refuse_write(e);
+                }
             }
             if let Err(e) = self.seal() {
                 self.shared_local = l;
