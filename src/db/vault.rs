@@ -918,12 +918,13 @@ fn caught<T>(write: impl FnOnce() -> Result<T>) -> Result<T> {
 /// `plain` sealed under `aead`: `nonce | ciphertext | tag`.
 #[cfg(feature = "cipher")]
 fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(NONCE + plain.len() + TAG);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(plain);
-    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out[NONCE..])))?;
-    out.extend_from_slice(&tag);
-    Ok(out)
+    // Zeroed where the cipher panics, which may leave the bytes as they were.
+    let mut out = crypt::Wiped(Vec::with_capacity(NONCE + plain.len() + TAG));
+    out.0.extend_from_slice(&nonce);
+    out.0.extend_from_slice(plain);
+    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out.0[NONCE..])))?;
+    out.0.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut out.0))
 }
 
 /// What `seal` sealed, or nothing where the tag does not hold: zeroed

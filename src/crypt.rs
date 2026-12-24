@@ -235,12 +235,13 @@ impl<A: Aead + ?Sized> KeyWrap for A {
     fn wrap(&self, key: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
         let mut nonce = [0u8; NONCE];
         random(&mut nonce)?;
-        let mut out = Vec::with_capacity(NONCE + key.len() + TAG);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(key);
-        let tag = self.encrypt(&nonce, context, &mut out[NONCE..]);
-        out.extend_from_slice(&tag);
-        Ok(out)
+        // Zeroed where the cipher panics, which may leave the key as it was.
+        let mut out = Wiped(Vec::with_capacity(NONCE + key.len() + TAG));
+        out.0.extend_from_slice(&nonce);
+        out.0.extend_from_slice(key);
+        let tag = self.encrypt(&nonce, context, &mut out.0[NONCE..]);
+        out.0.extend_from_slice(&tag);
+        Ok(std::mem::take(&mut out.0))
     }
 
     fn unwrap(&self, wrapped: &[u8], context: &[u8], out: &mut [u8]) -> std::io::Result<bool> {
