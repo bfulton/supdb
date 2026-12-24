@@ -119,12 +119,13 @@
 #      another: exit 2 over the durable load, in which it starts.
 #   E. the scan's probe run as the count runs it (`cost.sh --counted`), under
 #      two environments and from two directories with two TMPDIRs: one listing,
-#      to the instruction. And what holds it there, each part taken out: with
-#      the caller's environment let in and the probe's key anywhere on the
-#      stack, some length of a variable moves libc's compare; at that length
-#      the count's own environment holds that probe, and a key at a page's
-#      start holds with the caller's; and with the caller's TMPDIR let in, a
-#      longer one moves the count.
+#      to the instruction, but for the allocator's own functions, which follow
+#      what the load's threads gave back and when. And what holds it there,
+#      each part taken out: with the caller's environment let in and the
+#      probe's key anywhere on the stack, some length of its variables moves
+#      libc's compare, and with the caller's TMPDIR alone let in some length
+#      of that does; at that length the count's own environment holds that
+#      probe, and a key at a page's start holds with the caller's.
 # S, B, W, T and C count the point read alone, U the scan, K the ordered load,
 # Q the shared table, H a load of either arm and E the scan, and all ten build in the
 # count's own target, at its fixed path (scripts/cost.sh), which keeps RocksDB
@@ -260,8 +261,8 @@ printf '%s\n' 'supdb::db::zfile::' '@supdb::db::zfile::read_budget' >"$hot"
     fail "A: under a toggle, a function an @ line names was not held"
 [ "$(diffs a9 whole "$LIST")" = 1 ] || fail "A: beside an @ line, the rest of its module was not held"
 # One that names its probes takes it out there, under a toggle too, and in no
-# other; what is beside it is held. The tree's own, in `land`: the seal's wait
-# gains and is green, and what calls it gains and is red.
+# other; what is beside it is held. The tree's own, in `land`: the probe's wait
+# gains and is green, and what lands after it gains and is red.
 for m in toggle whole; do
     printf '%s\n' 'supdb::db::zfile::' '@a8,a9: supdb::db::zfile::read_budget' >"$hot"
     [ "$(diffs a8 $m "$OWN")" = 0 ] || fail "A: $m: a function an @ line takes out of its probe was held"
@@ -273,19 +274,17 @@ printf '%s\n' 'supdb::db::zfile::' '@a8 supdb::db::zfile::read_budget' >"$hot"
 [ "$(diffs a8 toggle "$OWN")" = 2 ] || fail "A: an @ line of no shape was not refused"
 lands() { # wait-count caller-count -> a listing of land
     row 60,000,000 'supdb::db::Reader::read_all'
-    row "$1" '<supdb::db::Maint>::seal_phase_wait'
-    row "$1" 'std::thread::functions::park_timeout' /rustc/0000/library/std/src/thread/functions.rs
-    row "$1" '<std::sys::pal::unix::time::Timespec>::now' /rustc/0000/library/std/src/sys/pal/unix/time.rs
+    row "$1" 'land_probe::alone' bench/examples/land_probe.rs
     row "$2" '<supdb::db::Maint>::land_sealed'
 }
 cp "$R/fx/base" "$R/fx/base.kept"
 hot=$ROOT/scripts/cost-hot.txt
 lands 100,000 100,000 >"$R/fx/base"
 lands 900,000 100,000 >"$R/fx/land"
-[ "$(diffs land toggle "$OWN")" = 0 ] || fail "A: a longer wait of the seal's in land was red: $(cat "$R/fx/land.out")"
+[ "$(diffs land toggle "$OWN")" = 0 ] || fail "A: a longer wait of the probe's in land was red: $(cat "$R/fx/land.out")"
 lands 100,000 100,100 >"$R/fx/land"
 [ "$(diffs land toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::Maint::land_sealed ' "$R/fx/land.out" ||
-    fail "A: a gain beside the seal's wait in land was not red"
+    fail "A: a gain beside the probe's wait in land was not red"
 hot="$R/fx/hot.txt"
 mv "$R/fx/base.kept" "$R/fx/base"
 printf '%s\n' 'supdb::db::zfile::' '@supdb::db::zfile::read_budget' >"$hot"
@@ -1011,11 +1010,13 @@ probed() { # name: the scan's probe of the tree at $R/h, built as the count's
     cp /tmp/supdb-cost/t/release/examples/lag0_probe "/tmp/supdb-cost/red-$1"
 }
 counts() { # script probe directory pad -> the listing, by function, at $e/said
-    (cd "$e/$3" && TMPDIR="$e/$3" PADDING=$(printf "%0$4d" 0) sh "$1" --counted "$e/run" \
+    pads=$(printf "%0$4d" 0)
+    slashes=$(echo "$pads" | tr 0 /)
+    (cd "$e/$3" && TMPDIR="$e/$3$slashes" PADDING=$pads sh "$1" --counted "$e/run" \
         'supdb_bench::engines::supdb_range' "/tmp/supdb-cost/red-$2" supdb-nocachezstride 100000 1) ||
         { python3 "$ROOT/scripts/said.py" "$e/run.vg"; fail "E: the probe did not run"; }
     callgrind_annotate --auto=no --inclusive=no --threshold=100 "$e/run.out" |
-        grep -E '^ *[0-9,]+ \(' >"$e/said"
+        grep -E '^ *[0-9,]+ \(' | grep -v -e 'PROGRAM TOTALS' -e '/malloc/malloc\.c:' >"$e/said"
     grep -q 'supdb' "$e/said" || fail "E: the listing names nothing of the engine's"
 }
 compare() { grep '__memcmp' "$e/said" || true; }
@@ -1033,30 +1034,34 @@ cp "$ROOT/scripts/cost.sh" "$e/tmpdir.sh"
 edit "$e/tmpdir.sh" 'PATH=/usr/bin:/bin TMPDIR="$RUN/tmp"' 'PATH=/usr/bin:/bin TMPDIR="$TMPDIR"'
 long=a-directory-of-a-longer-name-than-the-other-by-some-way
 # The length that moves the compare: the stack's place in steps of half a
-# cache line, over a page, so that some step of them meets the heap's.
-counts "$e/env.sh" anywhere a 1
-first=$(compare)
-[ -n "$first" ] || fail "E: the scan's probe ran no compare of libc's"
-pad=33
-while counts "$e/env.sh" anywhere a "$pad"; [ "$(compare)" = "$first" ]; do
-    pad=$((pad + 32))
-    [ "$pad" -le 4160 ] || fail "E: no length of a variable in the caller's environment moved the compare"
-done
-echo "cost-red: E: the compare moved at $pad bytes:" "$first" "->" "$(compare)"
+# cache line, up to the longest path the kernel takes, so that some step of
+# them meets the heap's.
+moves() { # script -> the length, at $pad
+    counts "$1" anywhere a 1
+    first=$(compare)
+    [ -n "$first" ] || fail "E: the scan's probe ran no compare of libc's"
+    pad=33
+    while counts "$1" anywhere a "$pad"; [ "$(compare)" = "$first" ]; do
+        pad=$((pad + 32))
+        [ "$pad" -le 3800 ] || fail "E: no length of what $(basename "$1") lets in moved the compare"
+    done
+    echo "cost-red: E: $(basename "$1"): the compare moved at $pad bytes"
+}
+moves "$e/tmpdir.sh"
+moves "$e/env.sh"
 for probe in anywhere page; do
     counts "$ROOT/scripts/cost.sh" "$probe" a 1
     cp "$e/said" "$e/held"
     counts "$ROOT/scripts/cost.sh" "$probe" "$long" "$pad"
-    cmp "$e/held" "$e/said" || fail "E: $probe: another environment and directory moved the count"
+    if ! diff "$e/held" "$e/said" >"$e/parted"; then
+        head -10 "$e/parted"
+        fail "E: $probe: another environment and directory moved the count"
+    fi
 done
 counts "$e/env.sh" page a 1
 first=$(compare)
 counts "$e/env.sh" page a "$pad"
 [ "$(compare)" = "$first" ] || fail "E: a key at a page's start left the compare to the stack's place"
-counts "$e/tmpdir.sh" page a 1
-cp "$e/said" "$e/held"
-counts "$e/tmpdir.sh" page "$long" 1
-! cmp -s "$e/held" "$e/said" || fail "E: with the caller's TMPDIR a longer one moved nothing"
 rm -rf "$R/h" "$e" /tmp/supdb-cost/red-page /tmp/supdb-cost/red-anywhere
 echo "cost-red: E ok"
 }
