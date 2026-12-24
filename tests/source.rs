@@ -8796,7 +8796,7 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
     for (asks, of) in [
         ("Reader::end_slow", ".stands("),
         ("Reader::page_stands", ".stands("),
-        ("Cursor::fill", ".page_stands("),
+        ("Cursor::fill_page", ".page_stands("),
     ] {
         if !has(asks, of) {
             bad.push(format!("{asks} does not go to Reader::stands"));
@@ -8876,7 +8876,7 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         (
             "            if let Err(e) = r.page_stands() {\n",
             "            if let Err(e) = Ok(()) {\n",
-            "Cursor::fill does not go to Reader::stands",
+            "Cursor::fill_page does not go to Reader::stands",
         ),
         (
             "                    return self.read_all_paged(key, f);\n",

@@ -493,6 +493,12 @@ such citation to its commit.
   Done when the commit that added them is named, the update pairs at or
   above `1701c3f`'s in two sittings, and the read counts no more than
   main's with ThreadSanitizer's group green.
+- [ ] **Idle handles and one cache budget.** The handles that keep block
+  tables divide `Options::scan_cache_bytes` evenly, one that scanned and
+  stopped as one that scans on, so that beside six idle ones two that scan
+  have a small part of it and merge most blocks. Done when a handle's part
+  follows who scans, and a suite cell with idle handles beside scanning ones
+  reads no worse than each handle with a budget of its own.
 
 ### Performance past memory
 
