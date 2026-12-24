@@ -5321,6 +5321,9 @@ impl Maint {
                 );
             }
             if !z_on_record(b) {
+            if !convert {
+                self.z_report.spent += std::time::Duration::from_micros(b.wall_us);
+            }
                 self.z_ahead_coding.remove(&zfile::zpg_name(id, end));
             }
         }

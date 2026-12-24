@@ -118,8 +118,8 @@
 //!   operations of the class.
 //! * **A switch must pay back what it cost.** At most one switch in a dwell,
 //!   where a switch is a build installed, a build cancelled, or COMPACT left,
-//!   and the dwell is a multiple of the last build's wall time, so a build is
-//!   repaid inside it. A cancelled build is a switch for this rule. The trial
+//!   and the dwell is a multiple of how long the last builds ran, so a build
+//!   is repaid inside it. A cancelled build is a switch for this rule. The trial
 //!   is not: it is the way out of COMPACT, bounded by its own back-off.
 //! * **Hysteresis is the gap between the way in and the way out.** SUSPECT is
 //!   entered at `theta_sus` and left at half of it, a build starts at
@@ -275,13 +275,13 @@ pub const E1_SMOOTHING: Duration = Duration::from_secs(30);
 /// The shortest dwell: a switch must pay back what it cost, and a build of
 /// seconds is repaid in a minute.
 pub const DWELL_FLOOR: Duration = Duration::from_secs(60);
-/// The dwell is this many times the last build's wall time when that is more
-/// than [`DWELL_FLOOR`].
+/// The dwell is this many times how long the last builds ran ([`Build::spent`])
+/// when that is more than [`DWELL_FLOOR`].
 pub const DWELL_BUILD_FACTOR: u32 = 10;
 /// The shortest time a form file is kept after the form is left, while a
 /// re-entry is likelier to be cheaper than a rebuild.
 pub const RETAIN_FLOOR: Duration = Duration::from_secs(600);
-/// The retention is this many times the last build's wall time when that is
+/// The retention is this many times how long the last builds ran when that is
 /// more than [`RETAIN_FLOOR`].
 pub const RETAIN_BUILD_FACTOR: u32 = 20;
 /// The back-off between one trial's end and the next one's start, until a
@@ -1060,6 +1060,9 @@ pub struct Build {
     pub superseded: u32,
     /// Builds collected since the last step that failed.
     pub failed: u32,
+    /// How long the builds collected since the last step ran, summed: of
+    /// those that wrote a file.
+    pub spent: Duration,
 }
 
 /// Everything one step knows.
@@ -1440,6 +1443,9 @@ pub struct ZSelect {
     /// When the last model reading that counted as a tick arrived.
     last_tick: Option<Duration>,
     sampler: Option<Sampler>,
+    /// The costs the samples have measured, the latest first: of the machine
+    /// and the values, so kept where the partitions a reading was of change.
+    sampled: Costs,
     /// When the sampler's reading arrived.
     sampler_at: Duration,
     /// The generation of the partitions, as the input last said.
@@ -1514,10 +1520,11 @@ pub struct ZSelect {
     attach_bought: bool,
     /// When the generation last changed, for the settle.
     gen_changed_at: Duration,
-    /// The wall time of the last build or cancelled build; the dwell and the
-    /// retention are multiples of it.
-    last_build_wall: Duration,
-    build_started: Duration,
+    /// How long the builds of the last purchase, installed or cancelled, ran
+    /// ([`Build::spent`]); the dwell and the retention are multiples of it.
+    last_build: Duration,
+    /// The same of the purchase under way, so far.
+    build_spent: Duration,
     vanished: u32,
     /// What the last interval's census said, for the trace.
     last_evidence: Evidence,
@@ -1549,6 +1556,7 @@ impl ZSelect {
             model: None,
             last_tick: None,
             sampler: None,
+            sampled: Costs::default(),
             sampler_at: Duration::ZERO,
             generation: 0,
             z_realized: None,
@@ -1574,8 +1582,8 @@ impl ZSelect {
             eager_spent: false,
             attach_bought: false,
             gen_changed_at: Duration::ZERO,
-            last_build_wall: Duration::ZERO,
-            build_started: Duration::ZERO,
+            last_build: Duration::ZERO,
+            build_spent: Duration::ZERO,
             vanished: 0,
             last_evidence: Evidence::default(),
             outcomes: 0,
@@ -1663,17 +1671,23 @@ impl ZSelect {
         )
     }
 
-    /// The dwell: `max(DWELL_FLOOR, DWELL_BUILD_FACTOR * the last build's
-    /// wall)`. A switch must pay back what it cost, and a long build costs
+    /// The dwell: `DWELL_BUILD_FACTOR` times how long the last purchase's
+    /// builds ran, and no less than `DWELL_FLOOR`. A switch must pay back
+    /// what it cost, and a long build costs
     /// more.
     pub fn dwell(&self) -> Duration {
-        DWELL_FLOOR.max(self.last_build_wall.saturating_mul(DWELL_BUILD_FACTOR))
+        self.last_build
+            .saturating_mul(DWELL_BUILD_FACTOR)
+            .max(DWELL_FLOOR)
     }
 
     /// How long form files are kept after the form is left:
-    /// `max(RETAIN_FLOOR, RETAIN_BUILD_FACTOR * the last build's wall)`.
+    /// `RETAIN_BUILD_FACTOR` times how long the last purchase's builds ran,
+    /// and no less than `RETAIN_FLOOR`.
     pub fn retain(&self) -> Duration {
-        RETAIN_FLOOR.max(self.last_build_wall.saturating_mul(RETAIN_BUILD_FACTOR))
+        self.last_build
+            .saturating_mul(RETAIN_BUILD_FACTOR)
+            .max(RETAIN_FLOOR)
     }
 
     /// The gap before the next trial may start; it doubles on a wrong trial
@@ -1749,10 +1763,20 @@ impl ZSelect {
         self.attach_on_reads = on;
     }
 
-    /// Whether form files are being kept for a re-entry: the form was left (or a
-    /// build cancelled) and the retention has not ended.
-    pub fn retained(&self) -> bool {
-        self.retain_until.is_some()
+    /// When the form files kept for a re-entry are due to be retired, on the
+    /// clock of [`Input::now`]: `None` where none are kept, the form not left
+    /// and no build cancelled, or the retention over.
+    pub fn retires_at(&self) -> Option<Duration> {
+        self.retain_until
+    }
+
+    /// A test's: a selector in FITS that keeps form files until `at`.
+    #[cfg(test)]
+    pub fn retaining(at: Duration) -> ZSelect {
+        ZSelect {
+            retain_until: Some(at),
+            ..ZSelect::new()
+        }
     }
 
     /// Whether the wasted-build budget is holding building off at `now`.
@@ -1896,6 +1920,7 @@ impl ZSelect {
         if let Some(s) = input.sampler {
             match s.sanitized() {
                 Some(s) if s.generation == self.generation => {
+                    self.sampled = s.costs.or(self.sampled);
                     self.sampler = Some(s);
                     self.sampler_at = self.now;
                 }
@@ -1934,10 +1959,7 @@ impl ZSelect {
 
     /// The costs, each from the best instrument there is.
     fn priced(&self) -> Priced {
-        let c = self
-            .measured
-            .or(self.sampler.map_or(Costs::default(), |s| s.costs))
-            .or(Costs::PRIOR);
+        let c = self.measured.or(self.sampled).or(Costs::PRIOR);
         Priced {
             t_f: c.t_f.unwrap_or(PRIOR_T_F),
             hit: [
@@ -2054,8 +2076,11 @@ impl ZSelect {
         let share_ok = if census.refaults.is_some() {
             refaults as f64 >= REFAULT_SHARE * total as f64
         } else {
-            self.model
-                .is_some_and(|m| self.faults_since_suspect >= m.budget / PAGE)
+            // A trial is not decided before its first touches are over.
+            self.trial.is_some()
+                || self
+                    .model
+                    .is_some_and(|m| self.faults_since_suspect >= m.budget / PAGE)
         };
         if share_ok {
             if let Some((_, newest)) = self.share.last_mut() {
@@ -2191,7 +2216,7 @@ impl ZSelect {
         self.accumulate(&ev, now);
         if self.build_clause(now, &ev) {
             self.phase = Phase::Building;
-            self.build_started = now;
+            self.build_spent = Duration::ZERO;
             self.vanished = 0;
             self.retain_until = None;
             self.counts.builds += 1;
@@ -2268,6 +2293,7 @@ impl ZSelect {
     }
 
     fn building(&mut self, input: &Input, now: Duration, tripped: bool) -> Option<Event> {
+        self.build_spent = self.build_spent.saturating_add(input.build.spent);
         let ev = self.evidence(&input.census, now);
         // Clause (e) holds throughout: a sampler that declines the partitions
         // ends the build, finished or not.
@@ -2311,7 +2337,7 @@ impl ZSelect {
     }
 
     fn install(&mut self, now: Duration) -> Event {
-        self.last_build_wall = now.saturating_sub(self.build_started);
+        self.last_build = self.build_spent;
         self.phase = Phase::Compact;
         self.attach_bought = false;
         self.last_switch = Some(now);
@@ -2335,7 +2361,7 @@ impl ZSelect {
     fn cancel(&mut self, now: Duration, why: Cancel) -> Event {
         self.eager_spent = true;
         self.attach_bought = false;
-        self.last_build_wall = now.saturating_sub(self.build_started);
+        self.last_build = self.build_spent;
         self.last_switch = Some(now);
         self.counts.switches += 1;
         self.counts.build_cancelled += 1;
@@ -3901,9 +3927,13 @@ mod tests {
             self.now += DT;
             let dt = DT.as_secs_f64();
             let z_form = self.last.gate == GATE_Z;
+            let mut worked = Duration::ZERO;
             if self.last.build {
                 let before = self.built;
                 self.built = (self.built + dt / self.cell.build_wall).min(1.0);
+                if self.built > before {
+                    worked = DT;
+                }
                 if before < 1.0 && self.built >= 1.0 && self.numbers_form_files {
                     // The last form file is attached.
                     self.generation += 1;
@@ -3940,6 +3970,7 @@ mod tests {
             }
             input.build = Build {
                 coverage: self.built,
+                spent: worked,
                 ..std::mem::take(&mut self.collected)
             };
             input.footprint = served.footprint;
@@ -4666,17 +4697,11 @@ mod tests {
         // registered one, written out.)
         assert_eq!(SAVING_FLOOR_SHARE, 0.25);
         let mut s = ZSelect::new();
-        s.sampler = Some(Sampler {
-            costs: Costs {
-                t_z: Some(PRIOR_T_HIT / 2.0),
-                t_z_scan: Some(PRIOR_T_HIT_SCAN / 2.0),
-                ..Costs::default()
-            },
-            c_build: 1.0,
-            declined: false,
-            generation: 0,
-            attach: false,
-        });
+        s.sampled = Costs {
+            t_z: Some(PRIOR_T_HIT / 2.0),
+            t_z_scan: Some(PRIOR_T_HIT_SCAN / 2.0),
+            ..Costs::default()
+        };
         assert_eq!(s.saving_star(Class::Read), star / 4.0);
         assert_eq!(s.saving_star(Class::Scan), scan / 4.0);
         assert_eq!(s.theta_sus(Class::Read), SUSPECT_FACTOR * star / 4.0);
@@ -4688,7 +4713,6 @@ mod tests {
             t_z: Some(2.0 * PRIOR_T_Z),
             ..Costs::default()
         };
-        s.sampler = None;
         assert_eq!(
             s.saving_star(Class::Read),
             (2.0 * PRIOR_T_Z - PRIOR_T_HIT) / (2.0 * PRIOR_T_F)
@@ -4774,17 +4798,17 @@ mod tests {
             (s.dwell(), s.retain()),
             (Duration::from_secs(60), Duration::from_secs(600))
         );
-        s.last_build_wall = Duration::from_secs(20);
+        s.last_build = Duration::from_secs(20);
         assert_eq!(s.dwell(), Duration::from_secs(200));
         assert_eq!(
             s.retain(),
             Duration::from_secs(600),
             "20 x 20 s is under the floor"
         );
-        s.last_build_wall = Duration::from_secs(45);
+        s.last_build = Duration::from_secs(45);
         assert_eq!(s.dwell(), Duration::from_secs(450));
         assert_eq!(s.retain(), Duration::from_secs(900));
-        s.last_build_wall = Duration::MAX;
+        s.last_build = Duration::MAX;
         assert_eq!(s.dwell(), Duration::MAX, "saturates");
     }
 
@@ -5741,7 +5765,7 @@ mod tests {
         let retired: Vec<Duration> = sim.log.iter().filter(|r| r.d.retire).map(|r| r.t).collect();
         assert_eq!(retired.len(), 1);
         near(retired[0] - exit, sim.sel.retain().as_secs_f64(), 0.2);
-        assert!(!sim.sel.retained());
+        assert!(!sim.sel.retires_at().is_some());
         let c = sim.sel.counts();
         assert_eq!((c.exits, c.retired, c.builds), ([1, 0, 0], 1, 1));
     }
@@ -5787,7 +5811,7 @@ mod tests {
                 // From the first S1 tick after the install, for a dwell.
                 let exit = sim.first(Event::Exit(Exit::E3));
                 near(exit - install, dwell.as_secs_f64(), 2.0);
-                assert!(sim.sel.retained());
+                assert!(sim.sel.retires_at().is_some());
             } else {
                 assert_eq!(sim.last.phase, Phase::Compact);
                 assert_eq!(sim.sel.counts().switches, 1);
@@ -5981,9 +6005,122 @@ mod tests {
             (sim.last.phase, sim.last.gate),
             (Phase::Suspect, GATE_CENSUS)
         );
-        assert!(sim.sel.retained());
+        assert!(sim.sel.retires_at().is_some());
         let c = sim.sel.counts();
         assert_eq!((c.trials, c.trials_back, c.exits), (1, 0, [0, 1, 0]));
+    }
+
+    /// A form bought on the model's word, on a platform that counts no
+    /// refaults: the faults since SUSPECT never come to a cacheful, and a
+    /// trial is decided all the same, for the raw form where it holds what is
+    /// read and against it where it does not.
+    #[test]
+    fn a_trial_is_decided_where_no_refaults_are_counted() {
+        let cell = Cell::ten_million();
+        let bought = || {
+            let mut sim = Sim::new(cell.clone(), Load::Idle);
+            sim.counter = false;
+            sim.phi_raw_override = Some(0.4);
+            sim.sel.set_eager(true);
+            sim.run_until(Phase::Compact, 120.0);
+            assert_eq!(sim.last.phase, Phase::Compact, "the premise");
+            sim
+        };
+        let mut sim = bought();
+        sim.load = cell.hot(50);
+        sim.run(2.0 * sim.sel.dwell().as_secs_f64());
+        let c = sim.sel.counts();
+        assert_eq!((c.trials, c.trials_back, c.exits), (1, 0, [0, 1, 0]));
+        assert_eq!(sim.last.phase, Phase::Suspect, "and the raw form stays");
+
+        let mut sim = trial_from(bought(), &cell, 50_000_000);
+        sim.load = raw_interval(1_000.0, 0.45, 50_000_000);
+        let faults = sim.sel.faults_since_suspect;
+        sim.run_until(Phase::Compact, 2.0 * sim.sel.dwell().as_secs_f64());
+        assert_eq!(sim.last.event, Some(Event::TrialBack));
+        assert_eq!(sim.sel.backoff(), 2 * TRIAL_BACKOFF_MIN, "a wrong trial");
+        assert!(
+            faults < cell.budget() / PAGE,
+            "the premise: under a cacheful"
+        );
+    }
+
+    /// The costs a sample measured price the thresholds after the partitions
+    /// it was taken of have changed: a form file attached while the rest are
+    /// built moves no threshold, and neither does the return to FITS.
+    #[test]
+    fn a_samples_costs_outlive_the_partitions_it_was_taken_of() {
+        // A compact read three times as dear over a hit as the prior has it.
+        let cell = Cell {
+            t_z: PRIOR_T_HIT + 3.0 * (PRIOR_T_Z - PRIOR_T_HIT),
+            ..Cell::ten_million()
+        };
+        let mut sim = Sim::new(cell.clone(), cell.uniform());
+        sim.sampler_once = true;
+        sim.run_until(Phase::Building, 120.0);
+        let bought = sim.sel.theta_enter(Class::Read);
+        let prior = ZSelect::new().theta_enter(Class::Read);
+        assert!(bought > 2.0 * prior, "the premise: {bought} and {prior}");
+        sim.step();
+        sim.generation += 1;
+        sim.step();
+        assert_eq!(sim.last.phase, Phase::Building, "the premise");
+        assert!(sim.sel.sampler_attach().is_none(), "the reading is dropped");
+        assert_eq!(sim.sel.theta_enter(Class::Read), bought);
+
+        // The next sample's stand in for the one before's.
+        let mut sim = Sim::new(cell.clone(), Load::Idle);
+        sim.sampler_once = true;
+        sim.phi_raw_override = Some(0.48);
+        sim.run(10.0);
+        assert_eq!(sim.sel.theta_enter(Class::Read), bought);
+        sim.cell.t_z = PRIOR_T_Z;
+        sim.generation += 1;
+        sim.run(10.0);
+        assert_eq!(sim.sel.theta_enter(Class::Read), prior);
+
+        // A model over the prior's line to suspect and under half the line
+        // the sampled costs draw.
+        let phi = 1.2 * ZSelect::new().theta_sus(Class::Read);
+        let mut sim = Sim::new(cell.clone(), Load::Idle);
+        sim.sampler_once = true;
+        sim.phi_raw_override = Some(phi);
+        sim.run(3600.0);
+        assert_eq!(sim.count(Event::Suspect), 1, "constant input");
+        assert_eq!(sim.count(Event::Relax), 1);
+        assert_eq!(sim.last.phase, Phase::Fits);
+    }
+
+    /// The dwell is of the time the builder worked, not of the time the
+    /// selector spent wanting builds, and no build makes it longer than its
+    /// most: the store buys the form again as soon as builds that failed for
+    /// hours work again.
+    #[test]
+    fn hours_of_failed_builds_make_no_dwell() {
+        let cell = Cell::ten_million();
+        let mut sim = Sim::new(cell.clone(), cell.uniform());
+        sim.run_until(Phase::Building, 120.0);
+        // A purchase given up part way, whose builds are not the next one's.
+        sim.run(10.0);
+        sim.load = cell.fixed(0.0, 0.0, PAGE);
+        sim.run_until(Phase::Suspect, 60.0);
+        near(
+            sim.sel.dwell(),
+            10.0 * (10.0 + f64::from(VANISH_INTERVALS) * DT.as_secs_f64()),
+            1.5,
+        );
+        sim.built = 0.0;
+        sim.load = cell.uniform();
+        sim.run_until(Phase::Building, 1200.0);
+        assert_eq!(sim.sel.counts().builds, 2, "the premise");
+        // Every build fails as it starts.
+        let builds = std::mem::replace(&mut sim.cell.build_wall, f64::INFINITY);
+        sim.run_with(2.0 * 3600.0, |s| s.collected.failed = 1);
+        assert_eq!(sim.last.phase, Phase::Building, "the premise");
+        sim.cell.build_wall = builds;
+        sim.run_until(Phase::Compact, 120.0);
+        assert_eq!(sim.last.phase, Phase::Compact);
+        near(sim.sel.dwell(), 10.0 * COVERED_ENOUGH * builds, 5.0);
     }
 
     #[test]
@@ -6684,7 +6821,7 @@ mod tests {
         near(r.dwell, 10.0 * (cancel - start).as_secs_f64(), 0.01);
         assert!(r.dwell > DWELL_FLOOR);
         assert_eq!(r.backoff, 2 * TRIAL_BACKOFF_MIN);
-        assert!(sim.sel.retained());
+        assert!(sim.sel.retires_at().is_some());
         let c = sim.sel.counts();
         assert_eq!((c.build_cancelled, c.switches), (1, 1));
         // The rent is paid again at once when the reads are uniform again,
@@ -7221,7 +7358,7 @@ mod tests {
         let dwell = sim.sel.dwell();
         // Back under the bound before the retention is over.
         sim.run(100.0);
-        assert!(sim.sel.retained());
+        assert!(sim.sel.retires_at().is_some());
         sim.cell.cache = cell.cache;
         sim.load = sim.cell.uniform();
         sim.run(dwell.as_secs_f64() + 60.0);
@@ -7233,7 +7370,7 @@ mod tests {
         assert!(starts[1] - exit < sim.sel.retain(), "inside the retention");
         assert_eq!(sim.built, 1.0);
         assert_eq!(sim.sel.counts().retired, 0);
-        assert!(!sim.sel.retained());
+        assert!(!sim.sel.retires_at().is_some());
         // FITS forgot the sampler's reading, so the second episode asked for
         // another: the partitions may have changed.
         assert_eq!(sim.sel.counts().samples_wanted, 2);
@@ -7502,6 +7639,7 @@ mod tests {
                             0
                         },
                         failed: rng.below(2) as u32,
+                        spent: Duration::from_secs(rng.below(9)),
                     },
                     footprint: (rng.below(3) == 0).then(|| rng.next() >> rng.below(40)),
                     generation: rng.below(3),
@@ -8181,7 +8319,7 @@ mod tests {
         sel.retain_until = Some(end);
         assert!(!sel.retire(end - Duration::from_nanos(1)));
         assert!(sel.retire(end));
-        assert!(!sel.retained());
+        assert!(!sel.retires_at().is_some());
     }
 
     #[test]
@@ -8645,7 +8783,7 @@ mod tests {
                 TRIAL_BACKOFF_MIN,
                 "the saving did not vanish"
             );
-            assert!(sim.sel.retained());
+            assert!(sim.sel.retires_at().is_some());
             // It stays declined: the rent is paid and nothing is built for
             // as long as the sampler says so.
             sim.run(30.0);

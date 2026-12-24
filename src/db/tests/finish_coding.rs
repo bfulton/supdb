@@ -642,6 +642,45 @@ fn a_builders_job_that_panics_is_said_ended() {
     }
 }
 
+/// What the selector sizes its dwell by is reported by the collect of every
+/// build: how long each ran on its thread (`zselect::Build::spent`).
+#[test]
+fn the_builds_time_is_reported_to_the_selector() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-zspent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        zpages: ZPages::Always,
+        publish_in_background: false,
+        zpages_build_at_finish: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..40_000u32 {
+        db.append(format!("key-{i:06}").as_bytes(), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let MaintHome::Here(m) = &mut db.maint else {
+        panic!("the segment work is the writer's here");
+    };
+    let op = m.op();
+    let part = (m.segs().iter().find(|s| s.level > 0)).cloned();
+    drop(op);
+    m.z_start(part.expect("a partition"), ZKind::Build, false);
+    let b = m.zbuild.take().expect("a build started");
+    crate::bytes::wait_for("the build's end", || b.job.is_finished());
+    let op = m.op();
+    m.z_collect(b);
+    drop(op);
+    let wall = m.shared.z.build_wall_us.load(AtomicOrdering::Relaxed);
+    assert!(wall > 0, "the premise: a build timed");
+    let spent = m.z_report.spent.as_micros() as u64;
+    assert_eq!(spent, wall);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A build at a merge's finish that panics gives its slot back as it
 /// unwinds (`ZFinishEnd`): the count of builds in flight is back to
 /// nothing, its name off the list, the wait for every build ends, and
