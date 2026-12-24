@@ -702,13 +702,9 @@ impl Reader {
     /// Whether a commit waits for the thread to file its writes
     /// (`Db::hold_within`): asked by the fill before each block it builds,
     /// which leaves the rest of the fill owed, so that the commit waits for
-    /// a block's build and the pass over its own writes. A commit newer than
-    /// the pass's, which it posted before it said that it waits: the pass's
-    /// own has been told ahead of the fill, and says so until it has woken.
+    /// a block's build and the pass over its own writes.
     pub(super) fn commit_waits(&self) -> bool {
-        self.understudy
-            && self.shared.upkeep.paced.load(AtomicOrdering::Acquire)
-            && self.fill_deferred()
+        self.understudy && self.shared.upkeep.paced.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether the fill stops before the block it would build next, for a
