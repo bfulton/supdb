@@ -1623,6 +1623,18 @@ impl Db {
         // and the ranges' are none of theirs.
         let sweeps = held.as_ref().is_some_and(|h| h.vault().sweep_due());
         let named = Among::of(&live);
+        // The ordered indexes and the form files the slot's segments claim:
+        // any other goes, as a temp name does (below).
+        let claimed: std::collections::HashSet<String> = live
+            .iter()
+            .flat_map(|n| [Db::ord_name_for(n), zfile::zpg_name_for(n)])
+            .flatten()
+            .collect();
+        let goes = |n: &str| match name_kind(n) {
+            Some((Named::Temp, _)) => true,
+            Some((Named::Index | Named::Form, _)) => !claimed.contains(n),
+            _ => false,
+        };
         let acts = had_pending
             || upgrade
             || !kept.is_empty()
@@ -1631,9 +1643,7 @@ impl Db {
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
             || listed.iter().any(|n| n == vault::DIR_LOST_MARK)
             || on_disk.iter().any(|n| !named.has(n))
-            || listed
-                .iter()
-                .any(|n| matches!(name_kind(n), Some((Named::Temp, _))))
+            || listed.iter().any(|n| goes(n))
             || (one.is_none()
                 && listed
                     .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
@@ -1710,6 +1720,16 @@ impl Db {
             &mut open_synced,
             &mut wal_opened,
         )?;
+        // From here the open removes and writes. The temp names of a seal or a
+        // merge a crash or a failure left go first, ahead of the copies below,
+        // which take room a full disk has only in these: each is renamed into
+        // place when its file is whole, so one that stands under its temp name
+        // is nobody's.
+        for name in &listed {
+            if matches!(name_kind(name), Some((Named::Temp, _))) {
+                let _ = vault::remove_file(dir.join(name));
+            }
+        }
         // The last life kept a directory failure it could not guard, or a sync
         // of the directory failed that no guard answers
         // (`vault::DIR_LOST_MARK`): the names, seen here in the kernel's
@@ -1745,10 +1765,10 @@ impl Db {
             listed.retain(|n| n != vault::DIR_LOST_MARK);
         }
         // The store is what the slot taken names: from here the open
-        // removes what nothing names and writes what it owes.
+        // removes the segments nothing names and writes what it owes.
         // A slot file made where a life under the shape before the slots
         // left one, the directory fsynced before it is made and after,
-        // before anything is removed: the first fsync is what makes that
+        // before a segment is removed: the first fsync is what makes that
         // life's renames durable before the file is there to say they are.
         manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
         // A name an earlier open linked to a run it finished and named in no
@@ -1779,14 +1799,6 @@ impl Db {
             }
         }
         let unnamed: Vec<String> = unnamed.into_iter().cloned().collect();
-        // And the temp names of a seal or a merge a crash or a failure left:
-        // each is renamed into place when its file is whole, so one that
-        // stands under its temp name is nobody's.
-        for name in &listed {
-            if matches!(name_kind(name), Some((Named::Temp, _))) {
-                let _ = vault::remove_file(dir.join(name));
-            }
-        }
         // A data file beside a store of files is nobody's: a creation's
         // that never wrote its manifest, or what a store made over this
         // one left. One that holds anything beside no slot was refused
@@ -1889,11 +1901,9 @@ impl Db {
         // whose unlink a crash came before, a build that never finished, or a
         // file left by a store that was `Always` and is not. Nothing else
         // removes them.
-        let live_ord: std::collections::HashSet<String> =
-            live.iter().filter_map(|n| Db::ord_name_for(n)).collect();
         let stray: Vec<String> = vault::names(dir)?
             .into_iter()
-            .filter(|n| matches!(name_kind(n), Some((Named::Index, _))) && !live_ord.contains(n))
+            .filter(|n| matches!(name_kind(n), Some((Named::Index, _))) && !claimed.contains(n))
             .collect();
         let mut checked: Vec<String> = Vec::new();
         let removes = sweeps || run_held || !unnamed.is_empty();
@@ -1918,10 +1928,7 @@ impl Db {
             let _ = vault::remove_file(dir.join(name));
         }
         let zev = zfile::ZEvents::default();
-        zfile::ZEvents::add(
-            &zev.swept,
-            Db::z_sweep(dir, live.iter().map(String::as_str))?,
-        );
+        zfile::ZEvents::add(&zev.swept, Db::z_sweep_but(dir, &claimed)?);
         // The runs of ordered ingest a crash left under their temp names.
         // A run's records up to its last commit marker are the batches
         // that were acknowledged, rewritten as a piece over the last range
