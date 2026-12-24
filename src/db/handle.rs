@@ -1673,6 +1673,57 @@ mod store_lock_tests {
         assert!(!dir.exists(), "an empty directory the creation made");
     }
 
+    /// A refused creation's put back takes what a creation makes and no
+    /// more: a file another program put there after the creation read the
+    /// directory as empty stands with its bytes, and the directory with it.
+    #[test]
+    fn a_put_back_leaves_a_file_another_program_made_meanwhile() {
+        use crate::db::{put_back, Found};
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lock-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = Found {
+            dir: false,
+            lock: false,
+        };
+        let lock = StoreLock::take(&dir).unwrap();
+        for n in ["manifest", "manifest.alt", "wal-00000000", "dir-lost"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        let e = put_back(&dir, made, Some(lock), std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert_eq!(super::vault::names(&dir).unwrap(), ["notes.txt"]);
+        assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A put back that fails with a slot still under its name leaves the mark
+    /// of a lost sync of the directory beside it: what stands may be opened as
+    /// a store, over names the refused creation's syncs may have failed for.
+    #[test]
+    fn a_put_back_that_leaves_a_slot_marks_the_directory() {
+        use crate::db::{put_back, Found};
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lock-marked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = Found {
+            dir: false,
+            lock: false,
+        };
+        let lock = StoreLock::take(&dir).unwrap();
+        std::fs::write(dir.join("manifest"), b"").unwrap();
+        // No file, so its removal is refused.
+        std::fs::create_dir(dir.join("manifest.alt")).unwrap();
+        let e = put_back(&dir, made, Some(lock), std::io::Error::other("the refusal"));
+        assert!(e.to_string().contains("not all put back"), "{e}");
+        assert!(dir.join("manifest").exists(), "premise: a slot stands");
+        assert!(dir.join("dir-lost").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A forked child that drops its copy of the lock leaves it its
     /// parent's: the drop's unlock reaches every copy of the descriptor,
     /// the parent's with the store still open among them, so it is the
