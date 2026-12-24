@@ -5379,25 +5379,17 @@ mod tests {
         assert_eq!(p.mapped(1_100_000, 800_000), Some(0.0), "and unmapped");
         assert_eq!(p.resident(2_100_000, 1_000_000), 1.0, "and none after it");
         assert!(p.willneed(1_000_000, 1_000_000) >= 1_000_000);
-        // The kernel may take an ask and read less than it: asked again for
-        // as long as its count falls short, here and below.
-        let back_by = |what: &str, ask: &dyn Fn()| {
-            crate::bytes::wait_for(what, || {
-                p.resident(1_000_000, 1_000_000) == 1.0 || {
-                    ask();
-                    false
-                }
-            });
-        };
-        let ask = || drop(p.willneed(1_000_000, 1_000_000));
-        back_by("the range back in the kernel's cache", &ask);
+        crate::bytes::wait_for("the range back in the kernel's cache", || {
+            p.resident(1_000_000, 1_000_000) == 1.0
+        });
         // A read of several chunks asks for them in one piece.
         p.forget(1_000_000, 1_000_000);
         assert!(p.resident(1_100_000, 800_000) < 0.05, "the premise");
         p.ask_together(1_000_000 / CHUNK, 1_999_999 / CHUNK);
         assert_eq!(pager.counts().together, 1, "the kernel took the ask");
-        let ask = || p.ask_together(1_000_000 / CHUNK, 1_999_999 / CHUNK);
-        back_by("what the read asked for", &ask);
+        crate::bytes::wait_for("what the read asked for", || {
+            p.resident(1_000_000, 1_000_000) == 1.0
+        });
         // And as a merge reads it: what a stream maps and asks for.
         assert!(p.populate(1_000_000, 1_000_000));
         let hold = pager.hold();
@@ -5416,8 +5408,9 @@ mod tests {
         p.forget(1_000_000, 1_000_000);
         assert!(p.resident(1_100_000, 800_000) < 0.05, "the premise");
         assert!(s.willneed(1_000_000, 1_000_000) >= 1_000_000);
-        let ask = || drop(s.willneed(1_000_000, 1_000_000));
-        back_by("what a stream asked for", &ask);
+        crate::bytes::wait_for("what a stream asked for", || {
+            p.resident(1_000_000, 1_000_000) == 1.0
+        });
     }
 
     /// A drop of a range gives back the units wholly inside it, whatever
