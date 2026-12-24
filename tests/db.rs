@@ -10980,7 +10980,8 @@ fn given_up_under_a_pin(pin: &str) {
 /// the pass's own copies alone gone, it looks at memory not free yet, and
 /// nothing asks again. The pass's end drops them where it landed during
 /// the pass, with no commit after. Where the landing swapped its state in
-/// after, the next commit's pass does; and a freeze that replaces the
+/// after, the next commit's pass does, or the commit itself where the
+/// writer keeps the upkeep; and a freeze that replaces the
 /// state first leaves them to whoever is pinned to it, a snapshot here.
 #[test]
 fn forms_given_up_beside_a_landing_are_trimmed_once_no_state_holds_them() {
@@ -10991,6 +10992,7 @@ fn forms_given_up_beside_a_landing_are_trimmed_once_no_state_holds_them() {
     for landed in [
         Landed::DuringThePass,
         Landed::BeforeACommit,
+        Landed::BeforeAWritersCommit,
         Landed::BeforeAFreeze,
     ] {
         given_up_beside_a_landing(landed);
@@ -11001,15 +11003,19 @@ fn forms_given_up_beside_a_landing_are_trimmed_once_no_state_holds_them() {
 enum Landed {
     DuringThePass,
     BeforeACommit,
+    /// The forms given up by the writer, whose commits file what they do
+    /// themselves (`Upkeep::Background(2)`).
+    BeforeAWritersCommit,
     BeforeAFreeze,
 }
 
 fn given_up_beside_a_landing(case: Landed) {
+    let writers = case == Landed::BeforeAWritersCommit;
     let d = scratch(&format!("trim-past-landing-{case:?}"));
     let mut db = Db::create(
         &d,
         Options {
-            upkeep: supdb::Upkeep::Background(1),
+            upkeep: supdb::Upkeep::Background(1 + u8::from(writers)),
             seal_bytes: 256 << 10,
             forms_trim_bytes: 1,
             ..common::options()
@@ -11045,14 +11051,21 @@ fn given_up_beside_a_landing(case: Landed) {
         db.forms_in_states().0 > 0
     });
     // A pass pinned to that state, asked to give them up.
-    db.hold_upkeep_pinned(true);
+    db.hold_upkeep_pinned(!writers);
     db.put(&key(2), b"c");
     db.commit().unwrap();
-    wait_for("the pass began", || db.upkeep_holding());
+    if !writers {
+        wait_for("the pass began", || db.upkeep_holding());
+    }
     db.add_upkeep_wait(3_600_000_000_000);
     assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
-    db.put(&key(3), b"d");
-    db.commit().unwrap();
+    let ask = |db: &mut Db| {
+        db.put(&key(3), b"d");
+        db.commit().unwrap();
+    };
+    if !writers {
+        ask(&mut db);
+    }
     // The landing: past the pass while it runs, or its state made while
     // the pass runs and swapped in once it has ended.
     let during = case == Landed::DuringThePass;
@@ -11065,8 +11078,12 @@ fn given_up_beside_a_landing(case: Landed) {
     } else {
         wait_for("the landing's state made", || db.landing_holding());
     }
-    db.hold_trim(during);
-    let begun = db.forms_trims_begun();
+    let asked = db.forms_trim_asked();
+    if writers {
+        assert!(!db.upkeep_outran(), "premise: the forms stand");
+        ask(&mut db);
+        assert!(db.upkeep_outran(), "the commit gave them up");
+    }
     db.hold_upkeep_pinned(false);
     if !during {
         wait_for("the forms given up", || db.upkeep_outran());
@@ -11074,17 +11091,13 @@ fn given_up_beside_a_landing(case: Landed) {
         wait_past("the frozen table's landing", landed, || db.tables_landed());
         assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
         // The trim the pass's own copies are owed is asked with no commit.
-        wait_past("the pass's trim", begun, || db.forms_trims_begun());
+        wait_past("the pass's trim", asked, || db.forms_trim_asked());
         assert_eq!(db.forms_waiting_trim(), 0);
     }
-    let begun = if during {
-        begun
-    } else {
-        db.forms_trims_begun()
-    };
+    let asked = if during { asked } else { db.forms_trim_asked() };
     match case {
         Landed::DuringThePass => {}
-        Landed::BeforeACommit => {
+        Landed::BeforeACommit | Landed::BeforeAWritersCommit => {
             db.put(&key(4), b"e");
             db.commit().unwrap();
         }
@@ -11098,10 +11111,9 @@ fn given_up_beside_a_landing(case: Landed) {
             db.commit().unwrap();
         }
     }
-    wait_past("the trim", begun, || db.forms_trims_begun());
+    wait_past("the trim", asked, || db.forms_trim_asked());
     assert!(db.upkeep_outran(), "the forms were given up");
     assert_eq!(db.forms_in_states(), (0, false), "free before the trim");
-    db.hold_trim(false);
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);

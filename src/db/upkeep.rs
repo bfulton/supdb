@@ -101,7 +101,8 @@ pub(super) struct Lend {
     /// For a measurement: passes that found another table live than the
     /// one their commit named, and filed nothing.
     pub(super) skipped: AtomicU64,
-    /// Passes cut short at `UpkeepTo::cap` and re-posted.
+    /// Passes cut short for a writer that wants the upkeep back
+    /// (`Options::upkeep_yields`) and re-posted.
     pub(super) partial: AtomicU64,
     /// The thread's parks, its sleeps with no deadline, and the commits
     /// that woke it from one (`Db::idle_counts`).
@@ -1344,17 +1345,13 @@ impl Reader {
         // skipped it: most passes of a dense burst, a landing every few
         // milliseconds.
         let ran = self.state().lives == to.lives;
-        // A pass reads at most `to.cap` writes of the live log past where
-        // it has read, and settles at most that many of the frozen tables'
-        // carried writes, and the thread takes the rest in its next pass
-        // at once: a reader waits for at most one pass, so a pass is
-        // bounded by what a reader may wait for.
-        // The bound is applied where the position is known -- in the log
-        // read and the frozen settle -- and not computed here: a first
-        // version compared the handle's position against the commit's
-        // generation, took a landing between the two for a position of
-        // zero, and re-posted a pass that read nothing seventy thousand
-        // times in one burst.
+        // The pass reads the live log to the commit's position and settles
+        // what the frozen tables carry, with no bound on how many writes that
+        // is: a writer that wants the upkeep back waits for that, and for one
+        // block of the fill after it (`Reader::fill_wanted`). Under
+        // `Options::upkeep_yields` it waits for one step, and what the pass
+        // left is the writer's own. The position is asked where it is known,
+        // in the log read and the frozen settle.
         let mut whole = true;
         if ran {
             Reader::upkeep_held(&self.shared, 8);
@@ -2030,10 +2027,15 @@ impl Db {
     /// The forms given up here, where they are asked for by want of scans
     /// (`unscanned_look`) and the commit keeps the upkeep itself: level 2
     /// lends nothing once they stand down, and a thread that ended, or was
-    /// refused, answers no ask.
+    /// refused, answers no ask. Copies of them that a landing publishes after
+    /// are dropped by the next commit here, which has no pass to do it.
     fn answer_ask(&mut self) {
+        if self.shared.outran() {
+            self.give_up_carried();
+            return;
+        }
         let scans = self.shared.scans_all();
-        if self.unscanned.asked != Some(scans) || self.shared.outran() {
+        if self.unscanned.asked != Some(scans) {
             return;
         }
         self.take_back_upkeep();
@@ -2762,6 +2764,16 @@ impl Db {
     pub fn forms_waiting_trim(&self) -> usize {
         let owed = self.shared.trim_owed.load(AtomicOrdering::Acquire);
         (owed - self.shared.trim_asked.load(AtomicOrdering::Relaxed)) as usize
+    }
+
+    /// The bytes of forms given up that a trim was asked for once no copy
+    /// of them stood (`Shared::trim_asked`): for a test, which cannot tell
+    /// that trim from the segment work's own among those begun
+    /// (`Reader::forms_trims_begun`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn forms_trim_asked(&self) -> u64 {
+        self.shared.trim_asked.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: the writer has waited `ns` nanoseconds more for the

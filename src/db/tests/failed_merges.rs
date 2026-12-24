@@ -760,6 +760,53 @@ fn a_form_built_ahead_that_a_write_cannot_be_spliced_into_is_not_kept() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What the builder ahead made of a partition, met by an install that cannot
+/// read that partition: it goes, counted, and the rest is installed. The
+/// scan that installs answers for what it reads, the builder is done, and
+/// the commit after calls the tables complete.
+#[test]
+fn a_part_of_the_builder_aheads_that_cannot_be_installed_strands_no_other() {
+    use reader_forms::{InstallStep, INSTALL_FAILS};
+    for step in [InstallStep::Table, InstallStep::Bounds] {
+        let d = scratch("strands");
+        let mut model = Model::new();
+        let (mut db, lo) = blocks_of_a_partition(&d, &mut model, true);
+        let far = 1_990;
+        write(&mut db, &mut model, [lo, far].into_iter(), 1);
+        {
+            let _op = db.op();
+            let part = |k: u32| db.segs().iter().position(|s| s.may_hold(&key(k)));
+            assert!(part(lo) != part(far), "premise: two partitions");
+            db.start_ahead();
+            db.join_ahead();
+        }
+        let count = |db: &Db| {
+            (
+                db.shared.forms_events[3].load(AtomicOrdering::Relaxed),
+                db.shared.forms_not_made.load(AtomicOrdering::Relaxed),
+            )
+        };
+        assert_eq!(count(&db), (0, 0), "premise: nothing installed");
+        INSTALL_FAILS.set(Some(step));
+        let scanned = db.scan(&key(far), 1, |_, _| ());
+        assert_eq!(INSTALL_FAILS.get(), None, "premise: an install failed");
+        write(&mut db, &mut model, std::iter::once(lo), 2);
+        {
+            let _op = db.op();
+            let ahead = db.fs().ahead.borrow();
+            let a = ahead.as_ref().expect("premise: the state's builder");
+            assert!(a.done.get(), "{step:?}: the builder is done");
+        }
+        let (installed, unmade) = count(&db);
+        assert!(installed > 0 && unmade == 1, "{installed} {unmade}");
+        assert!(scanned.is_ok(), "{step:?}: {scanned:?}");
+        assert!(db.fs().tables_complete.get(), "{step:?}: complete");
+        scans_as(&db, &model, 0, 2_000, "the writer");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Two pieces over one partition, their merge held before its landing,
 /// and an output taken from its name: what the landing opens is not
 /// there.

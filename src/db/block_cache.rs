@@ -917,14 +917,11 @@ pub(super) const SHARE_TURNS: u32 = 8;
 pub(super) const HELD_FORMS_LEAST: usize = 4 << 20;
 
 /// PROTOTYPE: a sparse block's keys above the partition, resolved once:
-/// each key's bytes, where it cuts the walk, and its values as (source,
-/// position) pairs read from the source at walk time -- the partition or
-/// a piece by rank, a memtable by value offset. The values were copied
-/// into the block before; measured against references on one store of
-/// three million keys, the copies bought a sparse block nothing and cost
-/// a seventh of the cache. The dense copy keeps its bytes: there,
-/// references cost the hot region most of a microsecond a scan. A walk
-/// over the block touches three allocations however many keys it has.
+/// each key's bytes, where it cuts the walk, and its values, copied at the
+/// build from the partition, a piece or a memtable. The form names no source,
+/// so it holds over a state in which a merge has replaced the piece a value
+/// came from (`Reader::carry_tables`). A walk over the block touches three
+/// allocations however many keys it has.
 #[derive(Default, Clone)]
 pub(super) struct SparseBlock {
     pub(super) keys: Vec<u8>,
