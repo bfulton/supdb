@@ -427,6 +427,8 @@ fn a_loose_file_whose_name_cannot_be_looked_up_is_still_synced() {
     let first = db.wal_durable().0;
     db.rotate_wal().unwrap();
     assert_eq!(db.loose_wals.len(), 1, "premise: left loose");
+    // Another file's note, so that the rotation goes over what it holds.
+    db.shared.note_retired(&dir.join("direct-00000009.tmp"));
     std::fs::rename(&dir, &away).unwrap();
     let refused = db.rotate_wal();
     std::fs::rename(&away, &dir).unwrap();
