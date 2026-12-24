@@ -1960,7 +1960,11 @@ fn nothing_is_built_beside_a_standing_cursor_past_the_share() {
             let mut n = 0u32;
             r.scan(b"", usize::MAX, |k: &[u8], v: &[u8]| {
                 assert_eq!(k, n.to_be_bytes());
-                assert_eq!(v, [if n % 3 == 0 { round } else { 1 }; 100], "key {n}");
+                assert_eq!(
+                    v,
+                    [if n.is_multiple_of(3) { round } else { 1 }; 100],
+                    "key {n}"
+                );
                 n += 1;
             })
             .unwrap();
