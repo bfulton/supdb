@@ -545,57 +545,60 @@ no CRC (`SegmentOptions::checksums` off) and RocksDB reads with
 beside that, at its defaults:
 
 - supdb. Every commit's batch in the log carries a CRC-32C, checked where an
-open replays it, which is the recovery workloads' open, as an ordered load's
-commit markers in its run's file are, and a manifest slot carries one,
-checked where an open reads it. A segment's superblock carries a checksum,
-checked at every open of the segment, and its key section a checksum row
-whatever the switch says, checked whole at the open of a segment this
-process did not write -- a merge's output, every segment of a reopened store
-(`Options::key_check` at `KeyCheck::AtOpen`) -- and at no read; an ordered
-index's file carries a CRC, checked at its open. A form file's page carries
-a CRC, checked at the page's first decode in a process and not again, except
-in a stride file this process built and read back from the device, whose
-pages it trusts; only the bounded roster builds form files. The switch the
-arms turn off reaches the blocks alone, and the suite's stores hold none: no
-segment of `supdb` or `supdb-ingest` holds a block after the ordered load,
-the shuffled load or a full rewrite of either, at three hundred thousand
-keys or three million, where a 300-byte value puts 138 in a store of thirty
-thousand (`cargo run --release --example check_reach -- 3000000
-supdb,supdb-ingest,rocksdb-tuned,rocksdb-tuned-nosync,lmdb`, and the control
-`-- 30000 supdb 300`, at `2a502e8`). So it reaches no cell. - supdb under a
-cipher (`supdb-cipher` and its family). Every chunk of every file is under a
-GCM tag, checked as the chunk is decrypted into the store's cache: at its
-first read, and again at a read after the cache gave it back. A read of a
-chunk the cache holds checks nothing. A log record, a manifest slot and an
-envelope's header are checked as they are read. The key section's row and
-the ordered index's CRC are not taken, the tags having covered every byte
-they cover; a form file's page CRC is, as it is in the clear. - RocksDB.
-Every log record carries a CRC-32C, checked where an open replays the log
-whatever the read's options say (`log::Reader` is made with its checksum on
-in `db_impl_open.cc`). Every block of a table carries an XXH3 checksum
-written at the flush (`checksum` is `kXXH3` at 10.4.2, the version the suite
-links), and the flush that wrote a table opens it with checks on, its
-footer, index and filter included. With `verify_checksums` off, a block a
-read fetches from a table file is not checked
-(`BlockFetcher::ProcessTrailerIfPresent`), but a compaction checks every
-block it reads; a block found in the block cache is checked by no read,
-whatever the option says; and the memtable carries no protection
-(`memtable_protection_bytes_per_key` is 0). A load's `sync` flushes, so
-every RocksDB store a quick pass reads is of table files (`check_reach SIZE
-rocksdb-tuned` lists them); a block a read fetches from them past the block
-cache is one the option leaves unchecked, and out of core every block-cache
-miss is such a read. - `rocksdb-tuned-enc`. The same, under an Env whose
-AES-256-CTR has no tag: a changed byte decrypts to a changed byte, and the
-block checksums over the plaintext, which would see it, are the ones its
-reads leave unchecked (`shim/rocks_enc.cc`). The arm authenticates nothing.
-Its tables are the plain arm's (the same example in the encrypted build,
-`cargo run --release --no-default-features --features enc,cipher
---target-dir target-enc --example check_reach -- SIZE rocksdb-tuned-enc`). -
-LMDB. Nothing: its pages carry no checksum. `lmdb3-enc` checks a page's GCM
-tag at every decryption LMDB asks of its hook, and refuses a page whose tag
-does not match (`shim/lmdb_enc.c`); LMDB decrypts a page, and checks its
-tag, once for each transaction that reads it. - FASTER. Nothing: its log
-records carry no checksum.
+  open replays it, which is the recovery workloads' open, as an ordered
+  load's commit markers in its run's file are, and a manifest slot carries
+  one, checked where an open reads it. A segment's superblock carries a
+  checksum, checked at every open of the segment, and its key section a
+  checksum row whatever the switch says, checked whole at the open of a
+  segment this process did not write -- a merge's output, every segment of a
+  reopened store (`Options::key_check` at `KeyCheck::AtOpen`) -- and at no
+  read; an ordered index's file carries a CRC, checked at its open. A form
+  file's page carries a CRC, checked at the page's first decode in a process
+  and not again, except in a stride file this process built and read back
+  from the device, whose pages it trusts; only the bounded roster builds
+  form files. The switch the arms turn off reaches the blocks alone, and the
+  suite's stores hold none: no segment of `supdb` or `supdb-ingest` holds a
+  block after the ordered load, the shuffled load or a full rewrite of
+  either, at three hundred thousand keys or three million, where a 300-byte
+  value puts 138 in a store of thirty thousand (`cargo run --release
+  --example check_reach -- 3000000
+  supdb,supdb-ingest,rocksdb-tuned,rocksdb-tuned-nosync,lmdb`, and the
+  control `-- 30000 supdb 300`, at `2a502e8`). So it reaches no cell.
+- supdb under a cipher (`supdb-cipher` and its family). Every chunk of every
+  file is under a GCM tag, checked as the chunk is decrypted into the
+  store's cache: at its first read, and again at a read after the cache gave
+  it back. A read of a chunk the cache holds checks nothing. A log record, a
+  manifest slot and an envelope's header are checked as they are read. The
+  key section's row and the ordered index's CRC are not taken, the tags
+  having covered every byte they cover; a form file's page CRC is, as it is
+  in the clear.
+- RocksDB. Every log record carries a CRC-32C, checked where an open replays
+  the log whatever the read's options say (`log::Reader` is made with its
+  checksum on in `db_impl_open.cc`). Every block of a table carries an XXH3
+  checksum written at the flush (`checksum` is `kXXH3` at 10.4.2, the
+  version the suite links), and the flush that wrote a table opens it with
+  checks on, its footer, index and filter included. With `verify_checksums`
+  off, a block a read fetches from a table file is not checked
+  (`BlockFetcher::ProcessTrailerIfPresent`), but a compaction checks every
+  block it reads; a block found in the block cache is checked by no read,
+  whatever the option says; and the memtable carries no protection
+  (`memtable_protection_bytes_per_key` is 0). A load's `sync` flushes, so
+  every RocksDB store a quick pass reads is of table files (`check_reach
+  SIZE rocksdb-tuned` lists them); a block a read fetches from them past the
+  block cache is one the option leaves unchecked, and out of core every
+  block-cache miss is such a read.
+- `rocksdb-tuned-enc`. The same, under an Env whose AES-256-CTR has no tag:
+  a changed byte decrypts to a changed byte, and the block checksums over
+  the plaintext, which would see it, are the ones its reads leave unchecked
+  (`shim/rocks_enc.cc`). The arm authenticates nothing. Its tables are the
+  plain arm's (the same example in the encrypted build, `cargo run --release
+  --no-default-features --features enc,cipher --target-dir target-enc
+  --example check_reach -- SIZE rocksdb-tuned-enc`).
+- LMDB. Nothing: its pages carry no checksum. `lmdb3-enc` checks a page's
+  GCM tag at every decryption LMDB asks of its hook, and refuses a page
+  whose tag does not match (`shim/lmdb_enc.c`); LMDB decrypts a page, and
+  checks its tag, once for each transaction that reads it.
+- FASTER. Nothing: its log records carry no checksum.
 
 What the matching leaves falls on the arms that do it: supdb's checks at an
 open, at a replay and at a form page's first decode, and RocksDB's at its
