@@ -3076,11 +3076,8 @@ impl Memo {
         let Ok(off) = u16::try_from(off) else {
             return;
         };
-        if self.keys.is_empty() {
-            if self.no_keys || !self.within() {
-                return;
-            }
-            self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
+        if self.keys.is_empty() && !self.makes_keys() {
+            return;
         }
         let (i, tag) = Memo::key_slot(h);
         self.keys[i] = KeyAt {
@@ -3090,6 +3087,18 @@ impl Memo {
             index,
             tag,
         };
+    }
+
+    /// The key table made at the first key, where the memo's memory has room
+    /// for one.
+    #[cold]
+    #[inline(never)]
+    fn makes_keys(&mut self) -> bool {
+        if self.no_keys || !self.within() {
+            return false;
+        }
+        self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
+        true
     }
 
     /// A page touched, for the footprint; nothing while it is not kept.
@@ -6823,8 +6832,10 @@ pub(super) struct ZEvents {
     /// trims gave back.
     pub rewarm_trims: AtomicU64,
     pub rewarm_trim_bytes: AtomicU64,
-    /// The looks at the page cache's unused room that read it, the fills
-    /// begun, and those ended for want of room (`Maint::fill_look`).
+    /// The looks at the page cache's unused room, the fills begun, and
+    /// those ended for want of room (`Maint::fill_look`). No look is one
+    /// that read the room and went no further, the count of the files'
+    /// pages put off.
     pub fill_looks: AtomicU64,
     pub fills: AtomicU64,
     pub fill_ends: AtomicU64,
@@ -10602,6 +10613,8 @@ pub struct ZInject {
     /// room's reading: the reading fed back with what the store's own
     /// seals make (`set_room_piece`).
     pub room_piece: AtomicU64,
+    /// The margin of the budget set (`set_margin`).
+    pub margin: AtomicU64,
 }
 
 #[cfg(feature = "testing")]
@@ -10631,6 +10644,7 @@ impl Default for ZInject {
             room_others: AtomicU64::new(0),
             room_kernel: AtomicU64::new(0),
             room_piece: AtomicU64::new(0),
+            margin: AtomicU64::new(0),
         }
     }
 }
@@ -10661,6 +10675,16 @@ impl ZInject {
 
     pub fn set_slack(&self, bytes: u64) {
         self.slack.store(bytes, Ordering::Release);
+    }
+
+    /// What the budget set leaves out of the limit for the margin, nothing
+    /// where it is not set (`zselect::Budget::margin`).
+    pub fn set_margin(&self, bytes: u64) {
+        self.margin.store(bytes, Ordering::Release);
+    }
+
+    pub(crate) fn margin(&self) -> u64 {
+        self.margin.load(Ordering::Acquire)
     }
 
     /// The seal's room read as a group limited at `limit` bytes, the
@@ -10981,6 +11005,9 @@ impl ZInject {
         match *self {}
     }
     pub(crate) fn slack(&self) -> Option<u64> {
+        match *self {}
+    }
+    pub(crate) fn margin(&self) -> u64 {
         match *self {}
     }
     pub(crate) fn budget(&self) -> Option<u64> {
@@ -11527,10 +11554,10 @@ pub fn read_budget(usage: Usage) -> Option<Budget> {
 }
 
 /// Whether a reading of the platform (`read_budget`) takes the group's
-/// usage: the room's top alone asks for it (`Options::room_top`).
+/// usage: the store's room asks for it (`Options::room_top`, `Db::room_of`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Usage {
-    /// Left out: every reading but the room's.
+    /// Left out: a reading of the budget alone.
     Left,
     /// Read beside the rest, so the reading carries what the kernel holds
     /// charged (`Budget::kernel`).

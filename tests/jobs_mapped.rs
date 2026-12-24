@@ -34,8 +34,8 @@ type Life = (
 type Kept = (usize, usize, usize);
 
 /// `room`: the room the store reads through the seam (limit, others,
-/// kernel), or the platform's where none is given. `sizes`: a value's bytes
-/// as it is loaded and as it is written over.
+/// kernel), or the memory stated (`common::ROOM`) where none is given.
+/// `sizes`: a value's bytes as it is loaded and as it is written over.
 fn life(name: &str, room: Option<(u64, u64, u64)>, sizes: (usize, usize)) -> Life {
     let d = common::scratch(&format!("jobsmapped-{name}"));
     // The files are listed by name: a store of files (`common::files`).
@@ -118,7 +118,7 @@ fn life(name: &str, room: Option<(u64, u64, u64)>, sizes: (usize, usize)) -> Lif
 /// trailer composed in a mapping too. A piece's own buffers, the block it
 /// is written through and its index's heads, are mappings of their own
 /// only where the job starts with the tables in reach of their room
-/// (`Shared::job_buffers`): a store whose room is the machine's takes them
+/// (`Shared::job_buffers`): a store whose stated memory is large takes them
 /// from the mappings it keeps and gives them back, one whose room the seam
 /// makes small keeps none and maps each fresh, and a store that comes into
 /// reach gives back what it kept at the first job that starts there.
@@ -159,9 +159,11 @@ fn a_jobs_large_arrays_are_mapped_and_go_with_the_job() {
     );
     // The same life in a room the tables are in reach of from their first
     // blocks: the piece's two are mappings, and go with the job.
+    // Of a limit whose eighth is held back: a top of sixteen megabytes, and
+    // in reach from four.
     let mb = |x: u64| x << 20;
     let (_, near, read_near, kept_near) =
-        life("mapped-near", Some((mb(120), mb(30), mb(6))), (100, 90));
+        life("mapped-near", Some((mb(288), mb(198), mb(6))), (100, 90));
     // The run of ordered ingest is no table's blocks, so its piece is
     // written out of reach and its buffers kept; the first job that starts
     // in reach gives them back to the kernel, and nothing is kept after.

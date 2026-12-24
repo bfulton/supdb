@@ -211,7 +211,8 @@ impl Db {
         // A shared table a refused block marked full is replaced too,
         // empty as the refusal left it: its writes answer the refusal for
         // as long as it stands (`SharedTable::refused`).
-        if self.mem().is_empty()
+        // Nor of one that holds nothing but dropped batches.
+        if (self.mem().is_empty() || self.mem().bare())
             && !force
             && !self.mem().closed.load(AtomicOrdering::Acquire)
             && !self.mem().full()
@@ -1417,6 +1418,7 @@ impl Db {
             && matches!(self.maint, MaintHome::Away(_))
             && self.mem_handed.is_none()
             && !self.mem().is_empty()
+            && !self.mem().bare()
         {
             self.hand_tail()?;
         }
@@ -2326,7 +2328,7 @@ impl Db {
     /// The memory a store whose owners hold `own` may have by a reading of
     /// the platform, the seam's where a test has set one: the limit less
     /// what others hold of it that the kernel cannot take back, the rest of
-    /// the process and the group's other processes. A neighbour with two
+    /// the process, the group's other processes and the kernel's own. A neighbour with two
     /// gigabytes of four leaves the store eighths of two, and not of four.
     /// Shared memory is not told apart from a cipher's plaintext, so a store
     /// under one leaves it out. A memory stated is the store's whole.
@@ -2347,7 +2349,11 @@ impl Db {
             Encryption::Cipher(_) => 0,
             _ => b.shmem.unwrap_or(0),
         };
-        let others = b.anon.saturating_add(shmem).saturating_sub(own);
+        let others = b
+            .anon
+            .saturating_add(shmem)
+            .saturating_add(b.kernel.unwrap_or(0))
+            .saturating_sub(own);
         Some(b.limit.saturating_sub(others))
     }
 
@@ -2386,7 +2392,13 @@ impl Db {
         );
         let most = Db::trim_most_of(Some(limit));
         shared.trim_most.store(most, AtomicOrdering::Relaxed);
-        shared.trim.lock().unwrap_or_else(|e| e.into_inner()).least = most / 4;
+        {
+            // What trims let stand by now is held to the new most here, since
+            // no look is made until more than it is free (`Trim::worth`).
+            let mut trim = shared.trim.lock().unwrap_or_else(|e| e.into_inner());
+            trim.least = most / 4;
+            trim.rest = trim.rest.min(most.max(opts.forms_trim_bytes));
+        }
         for pool in [&shared.block_pool, &shared.piece_pool]
             .into_iter()
             .flatten()
@@ -2395,6 +2407,12 @@ impl Db {
         }
         if let Some(room) = &shared.table_pool.2 {
             room.reach.store(0, AtomicOrdering::Relaxed);
+            // More given back than the others took at once: their step is
+            // of memory they no longer hold, and is read afresh.
+            let was = shared.mem_limit.load(AtomicOrdering::Relaxed);
+            if limit.saturating_sub(was) > room.step.load(AtomicOrdering::Relaxed) {
+                room.step.store(0, AtomicOrdering::Relaxed);
+            }
         }
         shared.mem_limit.store(limit, AtomicOrdering::Relaxed);
     }

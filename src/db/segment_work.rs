@@ -1604,10 +1604,13 @@ pub(super) struct Maint {
     /// last steps (`heads_left_raw`): what `z_heads_look` copies heads on.
     pub(super) z_leaves_raw: bool,
     /// The look at the page cache's unused room (`Maint::fill_look`):
-    /// whether the platform counts the cache against a limit, the looks to
-    /// put off, and the process's major faults as the last one read them.
+    /// whether the platform counts the cache against a limit, the steps the
+    /// next count of the files' pages is put off by and the bytes the last
+    /// one found held, and the process's major faults as the last look read
+    /// them.
     pub(super) fill_bounded: bool,
     pub(super) fill_wait: u32,
+    pub(super) fill_refused: u64,
     pub(super) fill_faults: u64,
     /// Whether the writer committed since the step before, by the live
     /// table's log as that step found it, and nobody read in it: no commit

@@ -109,14 +109,20 @@ impl Db {
         self.append_pinned(key, value)
     }
 
-    /// The empty live table replaced by an ordered one at a direct run's
-    /// first key (`append_pinned`). Out of line and cold: the append runs
+    /// The live table that holds nothing replaced by an ordered one at a
+    /// direct run's first key (`append_pinned`): an empty one with its
+    /// forms carried here. Out of line and cold: the append runs
     /// for every key, and this once a run.
     #[cold]
     #[inline(never)]
     pub(super) fn open_direct_table(&mut self) {
         self.max_key_below.clone_from(&self.max_key);
         let old = self.mem().clone();
+        // One dropped batches left entries in is a table that was replaced
+        // and has landed, as nothing: the look at the log reads the rest of
+        // it from `State::replaced` and carries the tables across
+        // (`Reader::rebase_tables`).
+        let bare = old.bare();
         let mut table = MemTable::new_ordered(
             self.opts.block_shape(&self.shared.table_pool),
             self.opts.segment.compact_records,
@@ -132,8 +138,10 @@ impl Db {
         } else {
             table
         };
-        self.set_mem_with(std::sync::Arc::new(table), true);
-        self.carry_switch(&old);
+        self.set_mem_with(std::sync::Arc::new(table), !bare);
+        if !bare {
+            self.carry_switch(&old);
+        }
     }
 
     pub(super) fn append_pinned(&mut self, key: &[u8], value: &[u8]) {
@@ -205,10 +213,6 @@ impl Db {
         self.mem_bytes += key.len() + value.len();
     }
 
-    /// Whether the next key could start a direct run: ordered ingest on,
-    /// the memtable empty, nothing of this batch staged before it. A seal
-    /// in flight is no bar -- the run's keys lie above the frozen table's,
-    /// and the run's own close joins the seal first.
     /// The empty live table replaced by an ordered one at a direct run's
     /// start: the writer's own act, carried at once as a freeze is -- the
     /// published forms by the publish (`set_mem_with`), the writer's own
@@ -648,7 +652,9 @@ impl Db {
     /// ranges an open noted and, in the clear, the segments' ordered indexes,
     /// which are written unsynced (`Options::ord_durable`) and held to their
     /// checksum once, where the open maps them. A sync or a writeback of any
-    /// may have failed in a life before this one. A segment a slot names is
+    /// may have failed in a life before this one. Of a run what a returned
+    /// sync covered stands, as its last marker says (`RunWalk::doubted`), but
+    /// its first bytes, which a finish writes again in place. A segment a slot names is
     /// none of them: it was named once its fsync had returned, and one named
     /// before (`Options::manifest_pending`) is asked where it is read back
     /// (`Db::pending_whole`). Nor is a form file, synced before it has its
@@ -657,7 +663,14 @@ impl Db {
     /// each chunk read of it is held to its tag. An index made anew is not
     /// synced, as it need not be where it is first written: torn, it is
     /// composed again from its segment (`Seg::open_ord`).
-    pub(super) fn from_device(dir: &Path) -> Result<()> {
+    ///
+    /// Each run is opened before its pages go and answered with its name, for
+    /// the finish the open makes of it to go on in (`SegmentWriter::resume_run`):
+    /// a writeback error is told once to each description open when the
+    /// kernel recorded it, and one opened after another party was told
+    /// answers `Ok` over what the open read and that failure lost.
+    pub(super) fn from_device(dir: &Path) -> Result<Vec<(String, vault::File)>> {
+        let mut heard = Vec::new();
         let clear = vault::under(dir).is_none();
         for name in vault::names(dir)? {
             let log = name.starts_with("wal-") && !name.ends_with(".aside");
@@ -667,20 +680,37 @@ impl Db {
             let index = clear && name.ends_with(".oidx");
             if log || run || slot || range || index {
                 let p = dir.join(&name);
-                let taken = vault::from_device(&p, !index).and_then(|written| match written {
-                    // Which no step after this syncs, written where it lies.
-                    true if range => vault::open(&p)?.sync_data(),
-                    _ => Ok(()),
+                let taken = Db::run_heard(&p, run).and_then(|held| {
+                    let (held, from) = held.unzip();
+                    let head = RunWalk::BASE as u64;
+                    match vault::from_device_but(&p, !index, head, from.unwrap_or(0))? {
+                        // Which no step after this syncs, written where it lies.
+                        vault::Taken::Written if range => vault::open(&p)?.sync_data()?,
+                        // The copy's from here, which is durable.
+                        vault::Taken::Copied if run => return vault::open_rw(&p).map(Some),
+                        _ => {}
+                    }
+                    Ok(held)
                 });
-                taken.map_err(|e| {
+                let held = taken.map_err(|e| {
                     vault::reworded(
                         &e,
                         format!("the open could not take {name} from the device: {e}"),
                     )
                 })?;
+                heard.extend(held.map(|f| (name, f)));
             }
         }
-        Ok(())
+        Ok(heard)
+    }
+
+    /// Where the file at `path` is a run, a description of it to finish it
+    /// through, and from where no returned sync covered it.
+    fn run_heard(path: &Path, run: bool) -> Result<Option<(vault::File, u64)>> {
+        match run {
+            true => Ok(Some((vault::open_rw(path)?, RunWalk::doubted(path)?))),
+            false => Ok(None),
+        }
     }
 
     /// Whether every segment in `names` reads back whole: its superblock
@@ -910,6 +940,7 @@ impl Db {
         opts: &Options,
         id: u64,
         tmp: &Path,
+        held: Option<vault::File>,
         run: &RunWalk,
         run_start: Option<(u64, bool)>,
         sealed: u64,
@@ -926,7 +957,7 @@ impl Db {
             Some(lo) => format!("pcs-{id:08}-{sealed:016}-{lo}-.sup"),
             None => Db::seg_name(id, sealed),
         };
-        let w = PieceWriter::resume_run(tmp, &Db::segment_opts(opts), run, run_start)?;
+        let w = PieceWriter::resume_run(tmp, held, &Db::segment_opts(opts), run, run_start)?;
         // A piece, whose open takes the Bloom the finish composes.
         let (seg, ord, fact) = w.finish_unsynced_from(run, true)?;
         let fact = fact.expect("a Bloom asked for");
@@ -1345,6 +1376,7 @@ impl Db {
         mut next: u64,
         upto: u64,
         runs: &mut std::collections::BTreeMap<u64, (u64, PathBuf, bool)>,
+        heard: &mut Vec<(String, vault::File)>,
         walks: &mut RunWalks,
         covs: &mut Vec<(u64, u64)>,
         live: &mut Vec<String>,
@@ -1377,11 +1409,13 @@ impl Db {
                 vault::sync_dir(dir)?;
                 break;
             }
+            let held = heard.iter().position(|(n, _)| tmp.ends_with(n));
             Db::finish_run(
                 dir,
                 opts,
                 id,
                 &tmp,
+                held.map(|i| heard.swap_remove(i).1),
                 &run,
                 Some((next, chained)),
                 sealed,
@@ -1411,9 +1445,10 @@ impl Db {
     /// from them did not tile, and a merge refused its own key.
     ///
     /// One a dropped batch raised (`max_key_high`) is counted again whole,
-    /// and only over an empty live table, where a run could open.
+    /// and only over a live table that holds nothing, where a run could
+    /// open.
     pub(super) fn refresh_max_key(&mut self) {
-        if self.max_key_high && self.mem().is_empty() {
+        if self.max_key_high && self.mem().shared.is_none() && self.mem().holds_nothing() {
             return self.recount_max_key();
         }
         self.max_key_stale = self.max_key_high;
@@ -1458,11 +1493,17 @@ impl Db {
         np == 0 || key >= segs[np - 1].lo.as_slice() || self.opts.run_opens_below_fence()
     }
 
+    /// Whether the next key could start a direct run: ordered ingest on,
+    /// the memtable empty or left with nothing but dropped batches
+    /// (`MemTable::holds_nothing`), nothing of this batch staged before it.
+    /// A seal in flight is no bar -- the run's keys lie above the frozen
+    /// table's, and the run's own close joins the seal first.
+    ///
     /// Never asked over a shared live table, whose writes go to it before
     /// this is reached (`append_pinned`): a run's ordered table takes the
     /// live one's place, and a handle may be writing the shared one.
     pub(super) fn direct_can_open(&self) -> bool {
-        self.opts.direct_ingest && self.mem().is_empty() && !self.wal.staged()
+        self.opts.direct_ingest && self.mem().holds_nothing() && !self.wal.staged()
     }
 
     /// `direct_inline` under `opts`.
@@ -2544,7 +2585,7 @@ impl Db {
                 d.w.0
                     .retire_helper()
                     .and_then(|()| SegmentWriter::cut_run(&d.tmp, n))
-                    .and_then(|run| PieceWriter::resume_run(&d.tmp, &opts, &run, run_start));
+                    .and_then(|run| PieceWriter::resume_run(&d.tmp, None, &opts, &run, run_start));
             let w = match made {
                 Ok(w) => w,
                 Err(e) => {

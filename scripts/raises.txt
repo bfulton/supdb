@@ -596,3 +596,7 @@ tests/data/couplings.txt	src/db.rs cipher test	108	110	a store under a cipher le
 tests/data/couplings.txt	src/db.rs crypt test	59	62	a store under a cipher leaves its memory files out of the budget its askers read: the test names the store's cipher in its options, and announces a file as a writer does
 tests/data/couplings.txt	src/db.rs vault::expect test	0	1	a store under a cipher leaves its memory files out of the budget its askers read: the test names the store's cipher in its options, and announces a file as a writer does
 tests/data/couplings.txt	src/db.rs vault::tests test	40	41	a store under a cipher leaves its memory files out of the budget its askers read: the test names the store's cipher in its options, and announces a file as a writer does
+tests/data/door.txt	allow src/db.rs RunWalk::doubted	0	1	an open maps a run's file for its last marker, which says what of it a sync covered
+tests/data/couplings.txt	src/db.rs cipher test	110	112	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs crypt test	62	64	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	41	42	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options

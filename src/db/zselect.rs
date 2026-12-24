@@ -2744,6 +2744,9 @@ pub struct Budget {
     /// a store's own reads go through and with what its writers are still to
     /// write (`beside`).
     pub apart: u64,
+    /// The budget with its margin: what the limit and the machine leave,
+    /// less the anonymous memory and `apart` (`cold_room`).
+    pub cold: u64,
 }
 
 /// The least room a fill is begun for (`fill_begins`).
@@ -2883,6 +2886,7 @@ impl Budget {
             margin: margin(limit),
             gives: 0,
             apart: 0,
+            cold: limit.saturating_sub(anon),
         }
     }
 
@@ -2918,17 +2922,22 @@ impl Budget {
     /// memory, and is charged what its writers announced.
     pub fn beside(self, files: MemFiles) -> Budget {
         let signed = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-        let budget = match self.shmem {
-            Some(shmem) => {
-                let taken = self.anon.saturating_add(self.margin).saturating_add(shmem);
-                (signed(self.limit) - signed(taken))
-                    .min(signed(self.budget))
-                    .saturating_add(signed(files.held))
-                    .saturating_sub(signed(files.coming))
-            }
-            None => signed(self.budget) - signed(files.announced),
+        // `was`, less the shared memory, with `margin` left out of it.
+        let left = |was: u64, margin: u64| {
+            let left = match self.shmem {
+                Some(shmem) => {
+                    let taken = self.anon.saturating_add(margin).saturating_add(shmem);
+                    (signed(self.limit) - signed(taken))
+                        .min(signed(was))
+                        .saturating_add(signed(files.held))
+                        .saturating_sub(signed(files.coming))
+                }
+                None => signed(was) - signed(files.announced),
+            };
+            u64::try_from(left).unwrap_or(0)
         };
-        let budget = u64::try_from(budget).unwrap_or(0);
+        let budget = left(self.budget, self.margin);
+        let cold = left(self.cold, 0);
         let apart = match self.shmem {
             Some(shmem) => shmem
                 .saturating_add(files.coming)
@@ -2938,6 +2947,7 @@ impl Budget {
         Budget {
             budget,
             apart,
+            cold,
             ..self
         }
     }
@@ -2956,6 +2966,7 @@ impl Budget {
             shmem,
             apart,
             budget,
+            cold: self.cold.saturating_sub(apart),
             ..self
         }
     }
@@ -2968,6 +2979,16 @@ impl Budget {
             .zip(self.cache)
             .map(|(u, c)| u.saturating_sub(self.anon).saturating_sub(c));
         Budget { kernel, ..self }
+    }
+
+    /// What a page cache that holds none of the store yet may be asked to
+    /// take in: the budget and its margin (`cold`). The margin keeps a form
+    /// that stands from being priced as held where the kernel gives pages of
+    /// it up; an ask that goes into it costs no page but one asked for beside
+    /// it. The budget alone where the platform counts no page cache against
+    /// the limit.
+    pub fn cold_room(&self) -> u64 {
+        self.cache.map_or(self.budget, |_| self.cold)
     }
 
     /// The group's unused memory less the margin: its limit less its
@@ -3000,6 +3021,7 @@ impl Budget {
         };
         Budget {
             budget: self.budget.min(avail.saturating_sub(self.margin)),
+            cold: self.cold.min(avail),
             ..self
         }
     }
@@ -3646,6 +3668,48 @@ mod tests {
             },
         );
         assert_eq!(asked, FILL_RANGES * FILL_RANGE);
+    }
+
+    /// A cold cache may be asked into the margin, not past the limit less
+    /// the anonymous memory, and only where the platform counts one.
+    #[test]
+    fn a_cold_caches_room_is_the_budget_and_its_margin() {
+        let mb = |n: u64| n << 20;
+        let b = Budget::of(mb(500), mb(20), None);
+        assert_eq!((b.budget, b.margin), (mb(430), mb(50)));
+        assert_eq!(b.cold_room(), mb(430), "no cache counted");
+        let c = Budget {
+            cache: Some(0),
+            ..b
+        };
+        assert_eq!(c.cold_room(), mb(480));
+        // Shared memory stays taken out, of the margin too once it has the
+        // budget, and so does what the machine has not got.
+        let room = |shmem| c.with_shmem(Some(mb(shmem))).cold_room();
+        assert_eq!((room(100), room(450), room(480)), (mb(380), mb(30), 0));
+        let room = |has| c.within_available(Some(mb(has))).cold_room();
+        assert_eq!((room(200), room(30), room(0)), (mb(200), mb(30), 0));
+        assert_eq!(room(900), mb(480), "more than the limit leaves");
+        // Of the shared memory the store's own files' pages are given back,
+        // and what is to be written is taken.
+        let files = |held, coming| MemFiles {
+            held: mb(held),
+            coming: mb(coming),
+            ..MemFiles::default()
+        };
+        let room = |f| c.with_shmem(Some(mb(480))).beside(f).cold_room();
+        assert_eq!(
+            (room(files(100, 0)), room(files(100, 40))),
+            (mb(100), mb(60))
+        );
+        // The budget at nothing, the margin partly taken.
+        let short = Budget {
+            cache: Some(0),
+            ..Budget::of(mb(500), mb(470), None)
+        };
+        assert_eq!((short.budget, short.cold_room()), (0, mb(30)));
+        let stated = Budget::stated(mb(500), mb(20));
+        assert_eq!(stated.cold_room(), stated.budget, "a stated memory");
     }
 
     #[test]

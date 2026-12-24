@@ -113,7 +113,7 @@ pub enum KeyCheck {
     /// store's, a key or a value that was not written, a scan that ends
     /// short of a piece's keys, or refused only where a read's bounds check
     /// meets it. The open still reads each segment's first and last key,
-    /// and refuses the store where the record of one does not parse.
+    /// and refuses the store where the last one's record does not parse.
     Never,
 }
 
@@ -290,8 +290,11 @@ pub struct Options {
     /// place of the platform's reading. `None`, the default, reads the
     /// platform: the limit of the control group the process runs in, or
     /// the machine's memory where there is none, and the group's file
-    /// refaults where it counts them, at the open and again as the store
-    /// runs. Stated, the store reads none of it: every quantity it sizes by
+    /// refaults where it counts them, less what the process and the group
+    /// hold beside the store, at the open and again as the store works. One
+    /// that nobody writes reads nothing, and keeps what it held when a
+    /// neighbour grew. Stated, it is the store's own memory and not the
+    /// process's, and the store reads none of it: every quantity it sizes by
     /// the memory (the scan cache's share, the table pool, the frozen
     /// tables' bound, the compact form's budget, and under a cipher the
     /// cache of its files' plaintext where `StoreCipher::cache_bytes` is
@@ -314,16 +317,17 @@ pub struct Options {
     /// Four things may pass it. The block a memtable takes as it comes to its
     /// part, four megabytes at most, and what the commit it is in writes
     /// after. What no owner counts, which a twentieth is
-    /// left for: the segments' own structures, the kernel's part, and the
-    /// arrays of a merge and of a build while they run, whatever is
-    /// stated. A merge's are under twenty-four bytes for each key it
-    /// writes, and one of pieces that span the key space, the first that
-    /// partitions a store among them, may write every key: at ten million
-    /// that is up to 240 MB, several times a memory of 64 MiB, until the
-    /// merge ends. The least a store runs with, for as long as a
+    /// left for: the segments' own structures, the kernel's part, and what
+    /// a merge and a build hold while they run, whatever is stated. A merge
+    /// holds the smaller part of each segment it writes, its keys or its
+    /// values, half of `partition_bytes` at most, and arrays of under
+    /// twenty-four bytes for each key it writes; and one of pieces that span
+    /// the key space, the first that partitions a store among them, may
+    /// write every key: at ten million that is up to 240 MB, several times a
+    /// memory of 64 MiB, until the merge ends. The least a store runs with, for as long as a
     /// smaller memory is stated: three fresh memtables, and one more for
-    /// each that lands while a pass of the upkeep thread or a read is
-    /// still in the state before it, for as long as it is; an eighth for
+    /// each that lands for as long as a sync of its segments, a pass of the
+    /// upkeep thread or a read holds it; an eighth for
     /// the writer's block cache and one for the handles' together, and
     /// under a cipher an eighth for the plaintext. And under a cipher the
     /// plaintext, which gives way to the others at its cache's next look, a
@@ -467,7 +471,8 @@ pub struct Options {
     /// The partitions' second form (`ZPages`). `Auto`, the default: a
     /// controller builds and reads the form where the store's reads block past
     /// the page cache and leaves it where they do not, and in memory a read
-    /// pays its checks and nothing else. `Off` is the raw form alone. `Always`
+    /// pays its checks and nothing else. `Off` is the raw form alone, and a
+    /// memory limit that moves is followed as segments land. `Always`
     /// builds the form for every partition and answers every read of one from
     /// its form file.
     pub zpages: ZPages,
@@ -3683,14 +3688,16 @@ impl Options {
         // no such history yet would hold more.
         let step = kept.stepped(held, landings);
         // No step measured yet: the others are supposed able to grow by
-        // what they hold, so a store whose tables are a small part of its
-        // room asks nothing until they are not.
+        // what they hold, an eighth of the limit at most, so a store whose
+        // tables are a small part of its room asks nothing until they are
+        // not, and one opened beside a large neighbour has a room.
         let back = match (self.memory_budget, step) {
             // A memory stated counts its owners by their own bytes, with what
             // those that fill are about to take (`StoreBytes::grant`), so
-            // nothing is left for a step to stand for.
-            (Some(_), _) => reserve,
-            (None, 0) => reserve.max(held),
+            // a step stands for nothing but the block the live table takes
+            // as it comes to its top.
+            (Some(_), _) => reserve.saturating_add(1 << ARENA_SHIFT),
+            (None, 0) => reserve.max(held.min(limit / 8)),
             (None, step) => reserve.max(step),
         };
         let room = limit
@@ -3700,7 +3707,8 @@ impl Options {
             .saturating_sub(replaced as u64);
         let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
-        kept.pieces(pieces, held, top);
+        let part = self.memory_budget.map_or(0, zselect::stated_least);
+        kept.pieces(pieces, held, top, part);
         top
     }
 

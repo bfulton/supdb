@@ -63,7 +63,7 @@ pub(super) struct Lend {
     pub(super) thread: std::sync::OnceLock<std::thread::Thread>,
     /// Whoever waits for the end of a pass, woken by the thread when it
     /// puts the upkeep back.
-    pub(super) waiter: AtomicPtr<std::thread::Thread>,
+    pub(super) waiter: crate::sync::AtomicPtr<std::thread::Thread>,
     /// A pass that panicked -- a debug assertion in the maintenance, in
     /// the checked profile -- for the writer to raise when it takes the
     /// upkeep back, rather than wait on a thread that has none to give.
@@ -93,9 +93,11 @@ pub(super) struct Lend {
     /// core for. The thread runs in the idle class, so the gap to
     /// `busy_ns` is time the machine had something else to run.
     pub(super) cpu_ns: AtomicU64,
-    /// `UpkeepTo::lent` of the last pass done: how far the thread has
-    /// filed, for the pace's hold (`Db::hold_within`).
-    pub(super) filed: AtomicU64,
+    /// `UpkeepTo::lent` of the last commit the thread has filed whole: told
+    /// inside its pass, once the commit's writes are in the forms and these
+    /// published, and at the pass's end; for the pace's hold
+    /// (`Db::hold_within`).
+    pub(super) filed: crate::sync::AtomicU64,
     /// For a measurement: passes that found another table live than the
     /// one their commit named, and filed nothing.
     pub(super) skipped: AtomicU64,
@@ -839,6 +841,32 @@ pub(super) fn raise_pass(unwound: Option<ThreadPanic>) {
 /// whoever joins it until everything else is joined.
 pub(super) type ThreadPanic = Box<dyn std::any::Any + Send>;
 
+/// The thread's side of the pace's hold: how far it has filed, and then
+/// the waiter taken, null where none is named. The waiter's side names
+/// itself and then reads how far (`name_and_read`). Each takes the waiter's
+/// word by a swap, so whichever swap comes second reads the other's: either
+/// the thread takes the waiter and wakes it, or the waiter reads what was
+/// told before it waits.
+pub(super) fn tell_and_take<T>(
+    filed: &crate::sync::AtomicU64,
+    lent: u64,
+    waiter: &crate::sync::AtomicPtr<T>,
+) -> *mut T {
+    filed.store(lent, AtomicOrdering::Release);
+    waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel)
+}
+
+/// The waiter's side of `tell_and_take`: the waiter named before, for its
+/// owner to free, and how far the thread has filed.
+pub(super) fn name_and_read<T>(
+    filed: &crate::sync::AtomicU64,
+    waiter: &crate::sync::AtomicPtr<T>,
+    me: *mut T,
+) -> (*mut T, u64) {
+    let old = waiter.swap(me, AtomicOrdering::AcqRel);
+    (old, filed.load(AtomicOrdering::Acquire))
+}
+
 impl Lend {
     /// What the writer waited for the upkeep since `t`, for the balance of
     /// what unscanned forms cost (`Unscanned`).
@@ -899,9 +927,7 @@ impl Lend {
     }
 
     pub(super) fn set_waiter(&self, t: std::thread::Thread) {
-        let old = self
-            .waiter
-            .swap(Box::into_raw(Box::new(t)), AtomicOrdering::AcqRel);
+        let (old, _) = name_and_read(&self.filed, &self.waiter, Box::into_raw(Box::new(t)));
         if !old.is_null() {
             // SAFETY: made by `Box::into_raw` here, and swapped out once.
             drop(unsafe { Box::from_raw(old) });
@@ -1026,6 +1052,16 @@ impl Lend {
         self.state.fetch_and(!LEND_BUSY, AtomicOrdering::AcqRel);
         if let Some(w) = self.take_waiter() {
             w.unpark();
+        }
+    }
+
+    /// Everything lent up to `lent` is filed and published, told to a commit
+    /// that waits for it (`Db::hold_within`) while the pass goes on.
+    pub(super) fn tell_filed(&self, lent: u64) {
+        let w = tell_and_take(&self.filed, lent, &self.waiter);
+        if !w.is_null() {
+            // SAFETY: as in `set_waiter`.
+            unsafe { Box::from_raw(w) }.unpark();
         }
     }
 
@@ -1327,6 +1363,7 @@ impl Reader {
             self.wm.set(to.wm);
             self.force_due.set(to.force);
             self.fs().pass_batch.set(to.big);
+            self.fs().pass_lent.set(to.lent);
             self.fs().log_short.set(false);
             // The step afresh: the writer may have settled since what a cut
             // pass left.
@@ -1350,6 +1387,7 @@ impl Reader {
                 self.fs().log_gen.set(u64::MAX);
             }
             self.fs().pass_batch.set(0);
+            self.fs().pass_lent.set(0);
             self.give_up_carried();
             self.sweep_retired_forms();
         }
@@ -2016,11 +2054,19 @@ impl Db {
     /// caught up, or does not have the upkeep: it goes on filing while
     /// the writer waits, and the writer goes on as soon as the bound is
     /// met rather than when the thread has nothing left, so the two
-    /// stay side by side and the passes stay long.
+    /// stay side by side and the passes stay long. A pass says it is met
+    /// once it has filed and published, ahead of its fill
+    /// (`Lend::tell_filed`), so that no commit waits while the store's
+    /// forms are built.
     pub(super) fn hold_within(&mut self, within: u64) {
         let t = std::time::Instant::now();
         let lend = &self.shared.upkeep;
-        while self.upkeep_behind() > within && !lend.caught_up_or_home(std::thread::current()) {
+        // Asked again once this thread is named the waiter
+        // (`tell_and_take`).
+        while self.upkeep_behind() > within
+            && !lend.caught_up_or_home(std::thread::current())
+            && self.upkeep_behind() > within
+        {
             if self
                 .upkeeper
                 .as_ref()
@@ -2706,9 +2752,9 @@ impl Db {
     pub fn forms_in_states(&self) -> (usize, bool) {
         let _e = self.entered();
         let mut retired = false;
-        self.shared
-            .retired
-            .census(|s| retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0);
+        self.shared.retired.census(&self.shared.readers, |s| {
+            retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0;
+        });
         (
             self.state().forms_bytes.load(AtomicOrdering::Relaxed),
             retired,

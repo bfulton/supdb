@@ -238,8 +238,8 @@ fn a_trim_owed_is_asked_once_the_state_that_holds_a_copy_is_freed() {
     assert!(looks.get() > 0, "premise: a state with copies replaced");
     assert!(db.forms_in_states().1, "premise: held by the snapshot");
     assert!(!asked(&db) && db.forms_waiting_trim() > 0);
+    // The release that frees it asks.
     r.release();
-    db.shared.trim_swept();
     assert!(!db.forms_in_states().1, "premise: freed");
     assert!(asked(&db) && db.forms_waiting_trim() == 0);
     // Bytes that come between a look and its ask are the next look's.

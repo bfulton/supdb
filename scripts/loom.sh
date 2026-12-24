@@ -83,6 +83,10 @@
 #   a take back       the sweep after it gone (`RetireList::take_back`): the
 #                     leave's sweep found the list in the take's hands and
 #                     left its part, and the item it held stands;
+#   the birth         an item taken back whatever it was retired as published
+#                     at (`RetireList::take_back`): retired again by its
+#                     later owner's birth it is past the end of the snapshot
+#                     that reads it, and the next sweep frees it;
 #   a close           the flag relaxed and the bump relaxed at a scan's close
 #                     (`close_to_writes`): a write that read the table open
 #                     beside a close that read its pin out. The flag
@@ -109,6 +113,10 @@
 #   the slab          a slab given up and left on its length's list
 #                     (`Parts::put`): the next to ask has a part of a block
 #                     that is another buffer's;
+#   the filing        the waiter taken before what is filed is told
+#                     (`tell_and_take`): a commit names itself behind the
+#                     swap, reads the old count and waits for a word
+#                     already given;
 #   the refusal       a failed piece's bit set before the damage is kept
 #                     (`flatindex::refuse_piece`), and the bit read with
 #                     nothing acquired (`flatindex::piece_refused`): a read
@@ -171,6 +179,11 @@ fail() {
 command -v cargo >/dev/null 2>&1 || fail "did not run: no cargo"
 export RUSTFLAGS="--cfg loom -D warnings"
 unset RUSTUP_TOOLCHAIN
+# A caller's bound ends an exploration early, and the model passes.
+unset SUPDB_LOOM_PREEMPTIONS LOOM_MAX_PERMUTATIONS LOOM_MAX_DURATION LOOM_CHECKPOINT_FILE
+# A log is read by its lines, and a coloured one (CARGO_TERM_COLOR=always, as the
+# workflows set it) begins none with the word it says.
+export CARGO_TERM_COLOR=never
 work="$root/target/loom-red"
 mkdir -p "$work" || fail "no target/loom-red"
 copy=""
@@ -199,11 +212,13 @@ db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
 db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_forms_block_is_one_hands_at_a_time
 db::loom_models::a_slab_is_given_up_or_taken_of_never_both
+db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
+db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it
 db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage
 db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
@@ -613,6 +628,13 @@ red slab src/db.rs db::loom_models::a_slab_is_given_up_or_taken_of_never_both \
             self.slabs
 EOF
 
+red birth src/db.rs db::loom_models::an_item_a_later_owner_asks_for_is_held_for_the_readers_of_the_first \
+  "Causality violation: Concurrent read and write accesses" <<'EOF'
+if found.is_none() && n.born == born && want(&n._item) {
+=>
+if found.is_none() && n.born <= born && want(&n._item) {
+EOF
+
 red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for \
   "a write read the table open while the close found its pin out" <<'EOF'
     closed.store(true, AtomicOrdering::SeqCst);
@@ -672,6 +694,16 @@ red stop-order src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_h
     let over = slot.swap(answer(), AtomicOrdering::AcqRel);
     stopped.store(true, AtomicOrdering::Release);
     over
+EOF
+
+red filed src/db.rs db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it \
+  "a commit left waiting for a word already told" <<'EOF'
+    filed.store(lent, AtomicOrdering::Release);
+    waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel)
+=>
+    let w = waiter.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+    filed.store(lent, AtomicOrdering::Release);
+    w
 EOF
 
 red refusal src/flatindex.rs db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage \

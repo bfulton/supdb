@@ -27,9 +27,11 @@ crate (`supdb::,supdb_bench::,read_only::`). What is hot, and its slack:
           the whole run, not an operation: a toggle collects the operation
           on its own thread and nothing else, and against itself every such
           function has read the same to the instruction but a few that wait
-          on another thread or a clock -- the segment writer's look at its
-          helper (+63 over a commit probe's run), the seal's wait in `land`
-          (+332) -- which `~` lines bound; so a cost of one instruction a
+          on another thread or a clock: the segment writer's look at its
+          helper, inside the slack (28 apart in eight counts of
+          commit_durable, half of them beside a busy loop a processor),
+          and the seal's wait in the landing probes, which `@` lines hold
+          to nothing; so a cost of one instruction a
           block or a piece of a probe's whole run is red where a slack an
           operation would let it through. A library function instantiated
           over the engine's types (`std::thread::local::LocalKey::with::<
@@ -244,7 +246,7 @@ def by_canon(rows, own=()):
 
 # A path, or a library function's monomorphs over the engine's types as `key`
 # names them: `<path> (over the engine)`; then instructions an operation.
-PRICED = r"(\S+(?: \(over the engine\))?) +([\d.]+)$"
+PRICED = r"(\S+(?: as \S+)?(?: \(over the engine\))?) +([\d.]+)$"
 
 
 def raises(path):
