@@ -1128,9 +1128,12 @@ of theirs. One better than all of them is flagged: it is a win or a broken
 measurement, and a person should know which. It sees large drift and not a
 tenth ([what it can see](EVIDENCE.md#what-the-series-gate-can-see)).
 
-A cell with fewer than ten rows of its class behind it has no band. A row none
-of whose engine cells has a band is *not judged*, and `bench gate` exits 3, as
-it does where a control withheld an engine cell's verdict. A row with a pass
+A row is history to another only where the passes of both were held to the
+[minimum](#the-minimum-pass), or of neither: a longer pass writes more, and
+every pass after it on that store reads what it wrote. A cell with fewer than
+ten such rows of its class behind it has no band. A row none
+of whose engine cells has a band is *not judged*, and `bench gate` says how many
+more it wants and exits 3, as it does where a control withheld an engine cell's verdict. A row with a pass
 killed under its bound fails whatever its cells read, but for a kill in the
 `memory` pass, which is named and fails nothing. So does a row that holds fewer
 sizes than its run was asked for, or an arm of it with fewer reps at a size,
