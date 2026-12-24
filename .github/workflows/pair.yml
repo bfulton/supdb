@@ -55,22 +55,5 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # The toolchain rust-toolchain.toml names, the one the local gate runs
-      # under; no workflow names a version or a channel of its own.
-      - name: The pinned toolchain
-        run: sh scripts/toolchain.sh
-      - name: libclang, for bindgen
-        run: sh bench/scripts/libclang.sh
-      # FASTER is a comparator too, and not a crate: the suite's build needs
-      # its sources, which the script fetches at the pinned commit.
-      - name: FASTER, for the `faster` arm
-        run: sh bench/scripts/faster.sh
-      # No cache of the suite's build: the base's, the head's and the liar's
-      # each build in a target of their own (bench/scripts/pair-gate.sh).
-      - name: The head against the base, for a tenth
-        env:
-          PAIR_BASE: ${{ inputs.base }}
-          PAIR_AB: ${{ inputs.ab }}
-          PAIR_SIZES: ${{ inputs.sizes }}
-          PAIR_DUETS: ${{ inputs.duets }}
-        run: sh scripts/check.sh pair
+      - name: What a commit of a never-synced load waits for on this machine
+        run: sh bench/scripts/waitprobe.sh ${{ matrix.machine }}

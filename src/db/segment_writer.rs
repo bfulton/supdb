@@ -386,11 +386,11 @@ impl AlignedWriter {
             pwritev_all(&self.file, self.written, &parts, &mut self.fault)?;
             self.written = stop;
             self.held_from = to;
-            if self.writeback && stop % piece == 0 {
+            if self.writeback && stop % piece == 0 && !knob(2) {
                 self.file.plain().start_writeback(stop - piece, piece);
             }
         }
-        if self.ahead > 0 {
+        if self.ahead > 0 && !knob(3) {
             self.landed()?;
         }
         Ok(())
@@ -1066,6 +1066,13 @@ pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
 /// (`supdb-ingest:load-put:40000` at 7124f05f8).
 pub(super) const RUN_STOCKS_FROM: u64 = 2 << STREAM_SHIFT;
 
+/// The probe's: 0 no wait for the device, 1 no blocks made ahead, 2 no
+/// writeback begun by the writer, 3 no helper at all.
+pub(super) fn knob(i: usize) -> bool {
+    static K: std::sync::OnceLock<[bool; 4]> = std::sync::OnceLock::new();
+    K.get_or_init(|| ["X_NOWAIT", "X_NOSTOCK", "X_NOWRITE", "X_NOHELP"].map(|k| std::env::var(k).is_ok()))[i]
+}
+
 /// The thread behind a segment's writer (`SegmentOptions::sync_ahead`):
 /// it syncs the file whenever `ahead` bytes are on it past what is synced,
 /// an fdatasync on an open file description of its own
@@ -1174,6 +1181,7 @@ impl HelperShared {
     /// writer's own sync moves it, and a range from a later reading would
     /// end past `landed`, over bytes nothing has written.
     fn owes_wait(&self, landed: u64) -> Option<(u64, u64)> {
+        if knob(0) { return None; }
         let back = self.back.load(AtomicOrdering::Relaxed);
         let taken = self.taken.load(AtomicOrdering::Acquire);
         (back > 0 && landed.saturating_sub(taken) >= back).then_some((taken, back))
@@ -1206,6 +1214,7 @@ impl HelperShared {
     /// no more than those two are made.
     pub(super) fn stock(&self, landed: u64) {
         let Some(pool) = &self.stock else { return };
+        if knob(1) { return; }
         if landed < RUN_STOCKS_FROM {
             return;
         }
