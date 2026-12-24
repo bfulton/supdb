@@ -5474,7 +5474,7 @@ fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
             &d,
             Options {
                 encryption: Encryption::Cipher(if floored { c } else { c.cache_bytes(1 << 20) }),
-                memory_budget: floored.then_some(8 << 20),
+                memory_budget: floored.then_some(16 << 20),
                 seal_bytes: 4 << 20,
                 partition_bytes: None,
                 l0_trigger: 1,

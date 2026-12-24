@@ -189,6 +189,13 @@ pub(crate) fn put_here() -> u64 {
     PUT.get()
 }
 
+#[cfg(feature = "cipher")]
+thread_local! {
+    /// When this thread's last wait for a crowded cache ended with the cache
+    /// as crowded (`Pager::working`).
+    static BREATHED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
 /// No build without the cipher pins a cache (`cipher`): a hold is a type
 /// nothing makes there, and every branch on one is removed.
 #[cfg(not(feature = "cipher"))]
@@ -1426,7 +1433,7 @@ impl Pager {
     /// cipher can decrypt.
     #[cfg(feature = "cipher")]
     fn breathe(&self) {
-        if self.stopped() {
+        if self.stopped() || self.working() {
             return;
         }
         Counts::bump(&self.counts.breaths);
@@ -1438,13 +1445,33 @@ impl Pager {
             self.nudge();
             std::thread::sleep(Duration::from_micros(200));
         }
+        BREATHED.set(self.holders_wait().then(std::time::Instant::now));
+    }
+
+    /// Whether this thread is at the work its last wait earned it. A breath
+    /// that ends with the cache as crowded gave nothing back: others read it
+    /// full as fast. The thread then works for as long as it may wait before
+    /// it waits again, short of `swamped`, where the readers wait too. With
+    /// a wait at every rest two handles that scanned held the merges and the
+    /// builds to a step a breath, and a commit behind a merge waited
+    /// minutes.
+    ///
+    /// Two waiters have a stricter rule before they come here. The writer's
+    /// own fill waits a share of what it has worked, over all its commits,
+    /// and not at all beside a cache at its floor (`Reader::writer_rest`).
+    /// And a holder a commit waits for waits only past the second line,
+    /// which the readers then do not reach (`Pager::hurry`): there it waits
+    /// at every rest, for what it put there itself.
+    #[cfg(feature = "cipher")]
+    fn working(&self) -> bool {
+        BREATHED.get().is_some_and(|t| t.elapsed() < BREATH) && !self.swamped()
     }
 
     /// `breathe` for a waiter someone may be waiting for in turn: the
     /// wait ends as well where `leave` says so, looked at between naps.
     #[cfg(feature = "cipher")]
     pub(crate) fn breathe_unless(&self, leave: impl Fn() -> bool) {
-        if !self.crowded() || self.stopped() || leave() {
+        if !self.crowded() || self.stopped() || leave() || self.working() {
             return;
         }
         Counts::bump(&self.counts.breaths);
@@ -1453,6 +1480,7 @@ impl Pager {
             self.nudge();
             std::thread::sleep(Duration::from_micros(200));
         }
+        BREATHED.set(self.crowded().then(std::time::Instant::now));
     }
 
     /// Counts a fill of the writer's own given up (`given_up`).
@@ -6158,6 +6186,8 @@ mod tests {
             drop(commit);
             pager.set_budget(10 * unit);
             assert!(pager.crowded() && !pager.swamped(), "the lines as before");
+            // As though it had worked for as long as it just waited.
+            BREATHED.set(None);
             put_one();
             h.rest();
             assert_eq!(waits(), (3, 1), "a holder nobody waits for");
@@ -6291,6 +6321,55 @@ mod tests {
         let c = pager.counts();
         assert!(c.evicted_units > 0, "{c:?}");
         assert!(pager.check().is_ok());
+        drop(p);
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cache others keep crowded is waited for half the time and worked
+    /// beside the other half, and one far past its budget at every rest. A
+    /// hold that keeps the evictor from giving back stands for the readers
+    /// that take back what it gives.
+    #[test]
+    fn a_cache_kept_crowded_holds_the_stores_work_to_half_its_time() {
+        let dir = scratch("half");
+        let unit = (unit_chunks() * CHUNK) as u64;
+        let bytes = plain(16 * unit as usize, 23);
+        envelope(&dir.join("e"), &bytes, 23);
+        let pager = Pager::new(4 * unit);
+        let p = sparse(&pager, &dir.join("e"), 23);
+        let kept = pager.hold();
+        let mut at = 0;
+        while !pager.crowded() {
+            assert!(read(&p, at, 100).is_some());
+            at += 4080;
+        }
+        assert!(!pager.swamped(), "premise: between the two lines");
+        let rests = |n: u32| {
+            let pager = pager.clone();
+            std::thread::spawn(move || {
+                let began = std::time::Instant::now();
+                (0..n).for_each(|_| pager.breathe());
+                began.elapsed()
+            })
+            .join()
+            .unwrap()
+        };
+        let took = rests(1);
+        assert!(
+            took >= BREATH,
+            "a crowded cache was not waited for: {took:?}"
+        );
+        let took = rests(200);
+        assert!(took < 100 * BREATH, "a wait at every rest: {took:?}");
+        assert!(pager.crowded(), "premise: crowded throughout");
+        while !pager.swamped() {
+            assert!(read(&p, at, 100).is_some());
+            at += 4080;
+        }
+        let took = rests(5);
+        assert!(took >= 5 * BREATH, "a swamped cache read on: {took:?}");
+        drop(kept);
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);
