@@ -970,12 +970,7 @@ impl Db {
     pub(super) fn points_far_now(&mut self, points: u64) -> bool {
         let (lives, log, keys) = {
             let st = self.state();
-            let keys: usize = st
-                .segs
-                .iter()
-                .filter(|s| s.level > 0)
-                .map(|s| s.blob.keys())
-                .sum();
+            let keys: usize = st.part_totals.keys;
             (st.lives, st.mem.committed_at().0, keys)
         };
         let batch = if self.points_log.0 == lives {

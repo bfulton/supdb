@@ -1339,6 +1339,11 @@ pub(super) struct Maint {
     /// The store's scan count at the loop's last idle look
     /// (`Options::merge_plan_idle`).
     pub(super) idle_life: u64,
+    /// The generation the last idle plan looked at and when, where it
+    /// started nothing: the next would find the same until the generation
+    /// moves, a merge is started or joined, which clears this, or a failed
+    /// one's inputs are due again (`Maint::idle_settled`).
+    pub(super) idle_none: Option<(u64, std::time::Instant)>,
     /// WAL files whose records no segment has been *named* as covering
     /// yet. One rule governs every one of them: a WAL may be deleted only
     /// after the manifest names a segment that covers its records. The

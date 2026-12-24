@@ -438,7 +438,10 @@ impl Merging {
 
 /// Whether two merges, each its inputs and its fences, would touch the
 /// same thing: an input both take, or a range both rewrite. The first
-/// partitioning (no fences) takes every segment and meets everything.
+/// partitioning (no fences) takes every segment and meets everything. The
+/// fences are each merge's own, disjoint and in key order, and one side's
+/// names and ranges are searched for each of the other's: two merges of
+/// small partitions hold thousands each.
 pub(super) fn merges_meet(
     a_inputs: &[String],
     a_fences: Option<&[Fence]>,
@@ -448,9 +451,9 @@ pub(super) fn merges_meet(
     let (Some(a), Some(b)) = (a_fences, b_fences) else {
         return true;
     };
-    b_inputs.iter().any(|n| a_inputs.contains(n))
-        || a.iter()
-            .any(|(lo, hi)| b.iter().any(|(blo, bhi)| fences_overlap(lo, hi, blo, bhi)))
+    let among = Among::of(a_inputs);
+    b_inputs.iter().any(|n| among.has(n))
+        || a.iter().any(|(lo, hi)| !fences_met(b, lo, hi).is_empty())
 }
 
 /// A form file build in flight on the builder's thread (`Maint::z_step`):
@@ -1353,22 +1356,23 @@ pub(super) fn resolve_fences(parts: &[Fence], pieces: &[Fence], given: &[Fence])
     }
     // A piece over one partition, which is every piece cut at the standing
     // fences, reaches into no other and grows nothing.
-    let wide: Vec<_> = pieces
+    let mut wide: Vec<_> = pieces
         .iter()
         .map(|(lo, hi)| fences_met(parts, lo, hi))
         .filter(|r| r.len() > 1)
         .collect();
-    loop {
-        let mut grew = false;
-        for r in &wide {
-            let over = &mut taken[r.clone()];
-            if over.contains(&true) && over.contains(&false) {
-                over.fill(true);
-                grew = true;
-            }
+    // The wide ones that reach into each other are one run of partitions,
+    // however long the chain of them, and any of it taken takes it all: one
+    // pass over them from the lowest partition up.
+    wide.sort_unstable_by_key(|r| r.start);
+    let mut wide = wide.into_iter().peekable();
+    while let Some(mut run) = wide.next() {
+        while let Some(r) = wide.next_if(|r| r.start < run.end) {
+            run.end = run.end.max(r.end);
         }
-        if !grew {
-            break;
+        let over = &mut taken[run];
+        if over.contains(&true) {
+            over.fill(true);
         }
     }
     let fences: Vec<Fence> = parts
@@ -1829,6 +1833,29 @@ mod merge_fences {
         (lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()))
     }
 
+    /// Whether two merges meet costs what their inputs and ranges come to,
+    /// not their product.
+    #[test]
+    fn two_merges_are_held_apart_by_searches() {
+        let asked = |n: usize| {
+            let names = |of: &str| (0..4 * n).map(|i| format!("{of}-{i}")).collect::<Vec<_>>();
+            let bound = |i: usize| format!("k{i:08}");
+            let ranges = |odd: usize| -> Vec<Fence> {
+                let at = |i: usize| 2 * i + odd;
+                let one = |i| f(&bound(at(i)), Some(&bound(at(i) + 1)));
+                (0..n).map(one).collect()
+            };
+            let (a, b) = (ranges(0), ranges(1));
+            let was = (NAMES_READ.get(), RANGES_READ.get());
+            assert!(!merges_meet(&names("a"), Some(&a), &names("b"), Some(&b)));
+            let now = (NAMES_READ.get(), RANGES_READ.get());
+            (now.0 - was.0, now.1 - was.1)
+        };
+        let (few, many) = (asked(500), asked(1000));
+        assert!(few.0 > 0 && few.1 > 0, "the premise: {few:?}");
+        assert!(many.0 < 3 * few.0 && many.1 < 3 * few.1, "{few:?} {many:?}");
+    }
+
     /// The searches of a tiling answer what a walk of it does, for every
     /// range over it: aligned to one tile, over several, inside one, at the
     /// ends, open on either side, and empty; and the ranges a merge's own
@@ -1966,18 +1993,37 @@ pub(super) trait Ranged {
 
 impl Ranged for Fence {
     fn lo(&self) -> &[u8] {
+        #[cfg(test)]
+        RANGES_READ.with(|n| n.set(n.get() + 1));
         &self.0
     }
     fn hi(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        RANGES_READ.with(|n| n.set(n.get() + 1));
         self.1.as_deref()
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the segments' fences this thread's searches read.
+    pub(super) static FENCES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// And of ranges that are no segment's.
+    pub(super) static RANGES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's: the names this thread's searches of names read (`Among`),
+    /// at the most.
+    pub(super) static NAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Ranged for std::sync::Arc<Seg> {
     fn lo(&self) -> &[u8] {
+        #[cfg(test)]
+        FENCES_READ.with(|n| n.set(n.get() + 1));
         &self.lo
     }
     fn hi(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        FENCES_READ.with(|n| n.set(n.get() + 1));
         self.hi.as_deref()
     }
 }
@@ -2004,6 +2050,54 @@ pub(super) fn fences_met<R: Ranged>(
     from..from + met
 }
 
+/// Each partition's pieces, by their places in `l0`, in its order: the
+/// pieces that meet its range. One walk of the pieces, each finding its
+/// partitions, for whoever asks it of every partition.
+pub(super) fn pieces_met(parts: &[std::sync::Arc<Seg>], l0: &[std::sync::Arc<Seg>]) -> PiecesMet {
+    let over: Vec<_> = l0.iter().map(|p| fences_met(parts, &p.lo, &p.hi)).collect();
+    // Each partition's count, then where its places begin, then, as they
+    // are laid down, where they end.
+    let mut ends = vec![0u32; parts.len() + 1];
+    for met in &over {
+        for n in &mut ends[met.start + 1..met.end + 1] {
+            *n += 1;
+        }
+    }
+    let mut total = 0;
+    for n in &mut ends {
+        total += *n;
+        *n = total;
+    }
+    let mut places = vec![0u32; total as usize];
+    for (j, met) in over.into_iter().enumerate() {
+        for at in &mut ends[met] {
+            places[*at as usize] = j as u32;
+            *at += 1;
+        }
+    }
+    ends.pop();
+    PiecesMet { ends, places }
+}
+
+/// What `pieces_met` finds, in one run of places and not a list a partition.
+pub(super) struct PiecesMet {
+    /// Where each partition's places end, the next one's beginning there.
+    ends: Vec<u32>,
+    places: Vec<u32>,
+}
+
+impl PiecesMet {
+    /// Each partition's, in the partitions' order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = usize> + '_> + '_ {
+        let mut from = 0;
+        self.ends.iter().map(move |&to| {
+            let of = &self.places[from..to as usize];
+            from = to as usize;
+            of.iter().map(|&j| j as usize)
+        })
+    }
+}
+
 /// The partition of `parts` at exactly these fences, if one is: `parts`
 /// are a state's partitions, in key order and no two opening at one key.
 pub(super) fn part_at<R: Ranged>(parts: &[R], lo: &[u8], hi: &Option<Vec<u8>>) -> Option<usize> {
@@ -2021,13 +2115,15 @@ pub(super) fn part_at<R: Ranged>(parts: &[R], lo: &[u8], hi: &Option<Vec<u8>>) -
 pub(super) struct Among<'a>(Vec<&'a str>);
 
 impl<'a> Among<'a> {
-    pub(super) fn of(names: &'a [String]) -> Among<'a> {
-        let mut v: Vec<&str> = names.iter().map(String::as_str).collect();
+    pub(super) fn of(names: impl IntoIterator<Item = &'a String>) -> Among<'a> {
+        let mut v: Vec<&str> = names.into_iter().map(String::as_str).collect();
         v.sort_unstable();
         Among(v)
     }
 
     pub(super) fn has(&self, name: &str) -> bool {
+        #[cfg(test)]
+        NAMES_READ.with(|n| n.set(n.get() + 1 + self.0.len().checked_ilog2().map_or(0, u64::from)));
         self.0.binary_search(&name).is_ok()
     }
 }

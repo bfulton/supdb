@@ -778,6 +778,7 @@ impl Maint {
             let _op = self.op();
             let mut other = 0u64;
             let mut rows = Vec::new();
+            let in_flight = self.in_flight_inputs();
             for s in self.segs().iter() {
                 if s.level == 0 {
                     other = other.saturating_add(s.data);
@@ -785,7 +786,7 @@ impl Maint {
                 }
                 match s.z.get().filter(|z| !z.damaged()) {
                     Some(z) => {
-                        if self.in_flight_input(&s.name)
+                        if in_flight.has(&s.name)
                             || self.z_finishing(&s.name)
                             || self.z_ahead_holds(&s.name)
                         {
@@ -1151,13 +1152,14 @@ impl Maint {
         }
         let seg = {
             let _op = self.op();
+            let in_flight = self.in_flight_inputs();
             let served: Vec<&std::sync::Arc<Seg>> = self
                 .segs()
                 .iter()
                 .filter(|s| {
                     s.level > 0
                         && s.z.get().is_some_and(|z| !z.damaged())
-                        && !self.in_flight_input(&s.name)
+                        && !in_flight.has(&s.name)
                         && !self.z_finishing(&s.name)
                         && !self.z_ahead_holds(&s.name)
                 })
@@ -1228,14 +1230,16 @@ impl Maint {
             }
         }
         let mut left = Vec::with_capacity(self.z_redrop.len());
-        for (name, due, asked) in std::mem::take(&mut self.z_redrop) {
+        let rows = std::mem::take(&mut self.z_redrop);
+        let in_flight = self.in_flight_inputs();
+        for (name, due, asked) in rows {
             let Some(seg) = segs.iter().find(|s| s.name == name) else {
                 continue;
             };
             if seg.z.get().is_none() {
                 continue;
             }
-            let held = self.in_flight_input(&name)
+            let held = in_flight.has(&name)
                 || self.z_finishing(&name)
                 || self.z_ahead_holds(&name)
                 || self.z_hot_fill_asks.iter().any(|(lo, _)| *lo == seg.lo)
@@ -1396,12 +1400,13 @@ impl Maint {
                 .filter(|s| s.level > 0)
                 .map(|s| s.lo.clone())
                 .collect();
+            let in_flight = self.in_flight_inputs();
             let rows = self
                 .segs()
                 .iter()
                 .filter(|s| {
                     s.level > 0
-                        && !self.in_flight_input(&s.name)
+                        && !in_flight.has(&s.name)
                         && !self.z_finishing(&s.name)
                         && !self.z_ahead_holds(&s.name)
                         && !self.z_builder_holds(&s.name)
@@ -3362,10 +3367,11 @@ impl Maint {
         }
         let (segs, generation) = {
             let _op = self.op();
+            let in_flight = self.in_flight_inputs();
             let segs: Vec<std::sync::Arc<Seg>> = self
                 .segs()
                 .iter()
-                .filter(|s| s.level > 0 && !self.in_flight_input(&s.name))
+                .filter(|s| s.level > 0 && !in_flight.has(&s.name))
                 .filter(|s| {
                     let why = s.z_declined.load(AtomicOrdering::Relaxed);
                     why == 0 || why == zfile::DECLINED_REFUSED
@@ -3556,8 +3562,9 @@ impl Maint {
         let mut c = ZCover::default();
         let _op = self.op();
         let mut missing: Vec<(&std::sync::Arc<Seg>, u64)> = Vec::new();
+        let in_flight = self.in_flight_inputs();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
-            if self.in_flight_input(&seg.name) {
+            if in_flight.has(&seg.name) {
                 continue;
             }
             let why = seg.z_declined.load(AtomicOrdering::Relaxed);
@@ -3853,10 +3860,11 @@ impl Maint {
     /// refused coding: what a buy attaches before it builds.
     pub(super) fn z_unattached_on_disk(&self) -> Vec<std::sync::Arc<Seg>> {
         let _op = self.op();
+        let in_flight = self.in_flight_inputs();
         self.segs()
             .iter()
             .filter(|s| s.level > 0)
-            .filter(|s| !self.in_flight_input(&s.name))
+            .filter(|s| !in_flight.has(&s.name))
             .filter(|s| !self.z_building_ahead(&s.name))
             .filter(|s| s.z.get().is_none())
             .filter(|s| {
@@ -4507,11 +4515,12 @@ impl Maint {
         if held_by != 0 {
             return None;
         }
+        let in_flight = self.in_flight_inputs();
         let mut due: Vec<&std::sync::Arc<Seg>> = self
             .segs()
             .iter()
             .filter(|s| s.level > 0)
-            .filter(|s| !self.in_flight_input(&s.name))
+            .filter(|s| !in_flight.has(&s.name))
             .filter(|s| !self.z_ahead_holds(&s.name))
             .filter(|s| !self.z_finishing(&s.name))
             .filter(|s| !self.z_builder_holds(&s.name))
@@ -5312,11 +5321,9 @@ impl Maint {
         &self,
         take: impl Fn(ZKind) -> bool,
     ) -> Option<(std::sync::Arc<Seg>, ZKind)> {
+        let in_flight = self.in_flight_inputs();
         for s in self.segs().iter().filter(|s| s.level > 0) {
-            if self.in_flight_input(&s.name)
-                || self.z_ahead_holds(&s.name)
-                || self.z_finishing(&s.name)
-            {
+            if in_flight.has(&s.name) || self.z_ahead_holds(&s.name) || self.z_finishing(&s.name) {
                 continue;
             }
             let why = s.z_declined.load(AtomicOrdering::Relaxed);

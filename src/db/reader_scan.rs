@@ -411,6 +411,7 @@ impl Reader {
                 if recopy {
                     self.recopy_slot(src, table, (pi, b), unsealed, wide_copy.then_some(entries))?;
                 }
+                let mut grew = 0;
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     // Filed since the order was made: sorted and merged in.
                     let filed = &table.added[b];
@@ -431,11 +432,15 @@ impl Reader {
                                 j += 1;
                             }
                         }
-                        let grew = (merged.len() - w.sorted.len()) * 8;
+                        grew = (merged.len() - w.sorted.len()) * 8;
                         w.sorted = merged;
                         w.seen = filed.len();
-                        self.set_cache_bytes(self.fs().cache_bytes.get() + grew);
                     }
+                }
+                if grew > 0 && table.listed[b] == u32::MAX {
+                    self.list_built_bytes(pi, b, table, grew);
+                } else if grew > 0 {
+                    self.set_cache_bytes(self.fs().cache_bytes.get() + grew);
                 }
                 // This block's cold lines, and the next block's when the
                 // scan will cross into it, fetched while this one walks.
@@ -1002,6 +1007,7 @@ impl Reader {
         self.set_cache_bytes(0);
         self.fs().built.borrow_mut().clear();
         self.fs().dirty_any.set(false);
+        self.fs().dirty_blocks.borrow_mut().clear();
         self.fs().tables_complete.set(false);
         drop(op);
     }
@@ -1282,7 +1288,8 @@ impl Reader {
             FormTally::default(),
             FormTally::default(),
         );
-        let (mut tables, mut blocks, mut aux) = (0u64, 0u64, 0u64);
+        let (mut tables, mut blocks) = (0u64, 0u64);
+        let mut aux = fs.dirty_blocks.borrow().capacity() as u64 * 8;
         for cell in fs.tables.borrow().iter() {
             // A table a scan's walk holds, where the census is taken from
             // its callback (`scan_body`), is not counted: tried, where a

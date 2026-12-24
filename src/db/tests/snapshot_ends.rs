@@ -765,6 +765,51 @@ fn a_sweep_answered_by_a_reads_pin_leaves_what_a_snapshot_holds() {
     assert_eq!(held(&list, &rd), 0);
 }
 
+/// A list one pin holds whole is left as it is while the pin has no end,
+/// and read again once it has one: what is published after that end goes
+/// though the pin stands. Beside what a snapshot holds from before the pin,
+/// no pin holds the list whole, and each sweep reads it.
+#[test]
+fn a_sweep_leaves_a_list_to_a_pin_with_no_end_alone() {
+    use super::state::SWEPT_READ;
+    let rd = Readers::new(false);
+    let list = RetireList::new();
+    let read = || {
+        let before = SWEPT_READ.with(|n| n.get());
+        let left = held(&list, &rd);
+        (left, SWEPT_READ.with(|n| n.get()) - before)
+    };
+    let (s, o) = (rd.claim().unwrap(), rd.claim().unwrap());
+    rd.bump();
+    rd.pin(o);
+    let born = rd.birth();
+    list.push(born, rd.bump(), 0);
+    assert_eq!(read(), (1, 1), "found held");
+    let born = rd.birth();
+    list.push(born, rd.bump(), 1);
+    assert_eq!(read(), (2, 0), "held with the first");
+    rd.close_at(&rd.slots[o]);
+    rd.bump();
+    let born = rd.birth();
+    list.push(born, rd.bump(), 2);
+    assert_eq!(read(), (2, 3), "published past the pin's end");
+    rd.release(o);
+    assert_eq!(read().0, 0);
+
+    rd.pin(s);
+    rd.close_at(&rd.slots[s]);
+    list.push(0, rd.bump(), 3);
+    assert_eq!(read(), (1, 1), "the snapshot's");
+    rd.pin(o);
+    list.push(REACHED_OPEN, rd.bump(), 4);
+    assert_eq!(read(), (2, 2), "the snapshot's and the read's");
+    rd.release(s);
+    assert_eq!(read(), (1, 2), "the snapshot's part goes");
+    assert_eq!(read(), (1, 0), "the read's alone");
+    rd.unpin(o);
+    assert_eq!(read().0, 0);
+}
+
 /// A handle that held a snapshot and released it: its next reads' pins
 /// have no end, so that what a publish replaces under one waits for it.
 #[test]

@@ -478,6 +478,7 @@ impl Maint {
         if self.compacting.len() >= self.opts.merge_parallel().max(1) {
             SealCounts::add(&self.shared.seal_counts.merges_quiet, 1);
         }
+        self.idle_none = None;
         self.compacting.push(Merging {
             inputs,
             bytes,
@@ -734,16 +735,14 @@ impl Maint {
         }
         out = self.cover_inputs(out);
         // Nor a range a merge in flight holds, as the plan leaves it out.
-        out.extend(
-            self.compacting
-                .iter()
-                .flat_map(|m| m.fences.iter().flatten().cloned()),
-        );
+        // Each is a merge's own fences, disjoint and in key order.
+        let merging = self.compacting.iter().filter_map(|m| m.fences.as_deref());
+        let held: Vec<&[Fence]> = merging.chain([&out[..]]).collect();
         let parts: Vec<std::sync::Arc<Seg>> = self
             .segs()
             .iter()
             .filter(|s| s.level > 0)
-            .filter(|p| !out.iter().any(|o| fences_overlap(&o.0, &o.1, &p.lo, &p.hi)))
+            .filter(|p| held.iter().all(|h| fences_met(h, &p.lo, &p.hi).is_empty()))
             .cloned()
             .collect();
         (self.merge_due_in(&parts, threshold, every), why)
@@ -796,6 +795,7 @@ impl Maint {
             taken,
             ..
         } = self.compacting.remove(i);
+        self.idle_none = None;
         self.z_cancel_inputs(&inputs);
         // The plan this landing is owed, marked before the merge is
         // counted out: a writer that waits on the merges for the pieces
@@ -873,7 +873,10 @@ impl Maint {
             .collect();
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());
         let mut kept_seqs = 0u64;
+        // Of the outputs, in their order (`MergeOut`).
+        let mut kept_keys = kept_keys.iter().peekable();
         for name in &outputs {
+            let keeps_keys = kept_keys.next_if(|n| *n == name).is_some();
             let random = self.opens_random();
             let mut out = Seg::open(
                 &self.dir,
@@ -906,7 +909,7 @@ impl Maint {
             // (`Options::identity_by_keys`). The partition at the output's
             // fences is the one it rewrote, the partitions tiling the keys;
             // a piece cut at the same fences is not a partition.
-            if self.opts.identity_by_keys && kept_keys.contains(name) {
+            if self.opts.identity_by_keys && keeps_keys {
                 let segs = self.segs();
                 let parts = &segs[..segs.partition_point(|s| s.level > 0)];
                 let rewrote = part_at(parts, &out.lo, &out.hi).map(|i| &parts[i]);

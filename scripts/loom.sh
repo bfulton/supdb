@@ -76,6 +76,10 @@
 #                     alone passes: the holder's splice reads the later
 #                     sweep's take of the head, a release while the take
 #                     is sequentially consistent, and the count before it;
+#   a pin asked first a sweep's look for the pin that stood at the last one
+#                     taken before the sweep is counted
+#                     (`RetireList::sweep`): two leaves each read
+#                     the other's pin standing and the item stands;
 #   a take back       the sweep after it gone (`RetireList::take_back`): the
 #                     leave's sweep found the list in the take's hands and
 #                     left its part, and the item it held stands;
@@ -185,6 +189,7 @@ db::loom_models::a_look_past_a_cursors_going_holds_what_it_loads
 db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
+db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
 db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
@@ -528,12 +533,35 @@ EOF
 red later-sweep src/db.rs db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind \
   "an item left behind past every pin" <<'EOF'
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
 =>
         let mut said = self.asks.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
+EOF
+
+red asked-first src/db.rs db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind \
+  "an item left behind past every pin" <<'EOF'
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
+=>
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
 EOF
 
 red take-back src/db.rs db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind \

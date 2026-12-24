@@ -442,7 +442,8 @@ impl Reader {
         let mut sent = 0usize;
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
-        for (pi, seg) in self.segs()[..np].iter().enumerate() {
+        let met = pieces_met(&self.segs()[..np], l0);
+        for ((pi, seg), met) in self.segs()[..np].iter().enumerate().zip(met.iter()) {
             // A partition whose pages the page cache does not hold is the
             // scans' to build from, block by block, not the builder's to
             // read whole from the device.
@@ -451,7 +452,7 @@ impl Reader {
                 continue;
             }
             let nblocks = seg.blocks();
-            let (pieces, piece_ranks) = ctx.table_bounds(seg, l0)?;
+            let (pieces, piece_ranks) = ctx.table_bounds(seg, l0, met)?;
             let table = BlockTable {
                 slots: (0..nblocks).map(|_| None).collect(),
                 dense: (0..nblocks).map(|_| None).collect(),

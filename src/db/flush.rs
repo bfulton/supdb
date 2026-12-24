@@ -428,6 +428,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
+            part_totals: cur.part_totals,
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -821,12 +822,7 @@ impl Db {
             self.seal_life = life;
             self.seal_since_scan = 0;
         }
-        let keys: usize = self
-            .segs()
-            .iter()
-            .filter(|s| s.level > 0)
-            .map(|s| s.blob.keys())
-            .sum();
+        let keys: usize = self.state().part_totals.keys;
         let scans = reads_around(life, self.seal_since_scan, keys);
         if !scans {
             self.shared
@@ -2192,6 +2188,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
+            part_totals: cur.part_totals,
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -2429,9 +2426,13 @@ impl Db {
     /// ask stale.
     pub(super) fn ask_abandon(opts: &Options, shared: &Shared, st: &State, keep: Option<Keep>) {
         if matches!(opts.upkeep, Upkeep::Background(_)) && st.keeps_short(keep, shared) {
-            shared
-                .abandon_at
-                .store(shared.scans_all(), AtomicOrdering::Release);
+            // Not over the ask of a writer waiting to drop them all, which
+            // no scan makes stale (`DROP_ASKED`).
+            let _ = shared.abandon_at.try_update(
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+                |at| (at != DROP_ASKED).then(|| shared.scans_all()),
+            );
         }
     }
 
@@ -2486,7 +2487,8 @@ impl Db {
         let bounds: Option<Vec<_>> = {
             next.segs[..np]
                 .iter()
-                .map(|seg| ctx.table_bounds(seg, l0).ok())
+                .zip(pieces_met(&next.segs[..np], l0).iter())
+                .map(|(seg, met)| ctx.table_bounds(seg, l0, met).ok())
                 .collect()
         };
         drop(ctx);
@@ -2596,6 +2598,7 @@ impl Db {
                 mean_key_bytes: cur.mean_key_bytes,
                 store_bytes: cur.store_bytes,
                 data_bytes: cur.data_bytes,
+                part_totals: cur.part_totals,
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),

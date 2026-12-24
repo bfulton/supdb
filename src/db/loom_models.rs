@@ -765,6 +765,35 @@ fn a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind() {
     });
 }
 
+/// Two readers leaving at once, each with its leave's sweep, over an item
+/// both their pins hold and a sweep has kept past the older: the one whose
+/// sweep finds that pin standing leaves the list as it is
+/// (`RetireList::kept_by`), and the item is freed all the same, by the
+/// other's sweep, which reads the first one's unpin.
+#[test]
+fn a_leave_that_reads_no_list_beside_another_leaves_nothing_behind() {
+    model(2, || {
+        let rd = Arc::new(Readers::with_slots(false, 2));
+        let list = Arc::new(RetireList::<u64>::new());
+        let old = rd.claim_in(0..2).expect("a slot");
+        rd.pin(old);
+        let young = rd.claim_in(0..2).expect("a slot");
+        rd.pin(young);
+        list.push(rd.bump(), 0);
+        list.sweep(&*rd);
+        assert_eq!(list.len(), 1, "premise: kept past the pins");
+        let (r, l) = (rd.clone(), list.clone());
+        let leaver = loom::thread::spawn(move || {
+            r.unpin(young);
+            l.sweep(&*r);
+        });
+        rd.unpin(old);
+        list.sweep(&*rd);
+        leaver.join().unwrap();
+        assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
 /// An item taken back (`RetireList::take_back`) beside a leave whose pin
 /// held another: the take has the whole list in hand, so the leave's sweep
 /// finds it taken and leaves its part, and the sweep after the take frees
