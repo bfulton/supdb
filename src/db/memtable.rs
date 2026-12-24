@@ -577,9 +577,11 @@ const _: () =
 /// and none of them touches those cells: each reserves its bytes from strides
 /// it claims of the arenas' ends, claims an entry's number and a key's slot by
 /// compare-and-swap, and moves a key's chain under the lock of its stripe or
-/// its record. The one thing written over there is a value put in place
+/// its record. Two things are written over there: a value put in place
 /// (`rewrite_in_place`), which its readers copy by atomic loads between two
-/// equal readings of that lock.
+/// equal readings of that lock, and the range of a chain a write replaced
+/// (`chunks_shared`), taken back once no reader's pin is from before the
+/// replacing.
 #[repr(C)]
 pub(super) struct MemTable {
     /// The seed and the index, at the table's start, where a read takes
@@ -1949,11 +1951,8 @@ impl Index {
     }
 }
 
-/// Bytes in blocks that never move. A block is `block_len()` bytes, or
-/// a value's own size when the value is larger; a reservation never
-/// straddles two, so the tail steps to a fresh block when one will not
-/// hold it. Offsets are logical, block number times the block size plus
-/// the place inside, so an offset finds its block with a shift.
+/// A block of the arena (`ByteArena`), as the shift of an offset that finds
+/// it: four megabytes.
 pub(super) const ARENA_SHIFT: u32 = 22;
 /// A recycled record stream's block: a megabyte, the writer's piece. A block
 /// is used again once the device has taken what it held, so the stream runs
@@ -1998,6 +1997,12 @@ pub(super) fn past_a_table() -> std::io::Error {
 /// gives back what it holds as the gate leaves the raw form.
 pub(super) const BLOCK_POOL_BYTES: usize = 64 << 20;
 
+/// Bytes in blocks that never move. A block is `block_len()` bytes, or
+/// a value's own size when the value is larger; a reservation never
+/// straddles two, so the tail steps to a fresh block when one will not
+/// hold it. Offsets are logical, block number times the block size plus
+/// the place inside, so an offset finds its block with a shift.
+///
 /// The fields' order is fixed: the block pointers sixteen bytes in, where
 /// the compiler laid them before the source carried a table's charge. Left
 /// to it, the larger source moved the pointers to the arena's first word,

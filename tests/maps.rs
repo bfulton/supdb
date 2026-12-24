@@ -525,6 +525,172 @@ fn a_refusal_a_commit_answered_refuses_no_batch_after_it() {
     }
 }
 
+/// A store of a shared live table whose next block is refused, with nothing
+/// yet written to the table.
+fn block_refused_next(name: &str) -> (std::path::PathBuf, Db) {
+    let d = common::scratch(name);
+    let mut db = Db::create(&d, shared_opts()).unwrap();
+    db.flush().unwrap();
+    db.refuse_blocks(BlockSite::Huge, 0, 1);
+    (d, db)
+}
+
+/// A conditional write of the store's own keeps the rule of a put
+/// (`a_refusal_a_commit_answered_refuses_no_batch_after_it`): a refusal a
+/// commit has answered is not answered again by it.
+#[test]
+fn a_conditional_write_answers_no_refusal_a_commit_answered() {
+    let (d, mut db) = block_refused_next("shared-if-after");
+    db.put(b"refused", b"v");
+    assert_eq!(db.blocks_refused(), 1, "premise: refused");
+    db.commit().expect_err("the refusal is the answer");
+    assert!(db.put_if(b"after", None, b"v").unwrap());
+    db.commit().unwrap();
+    assert!(db.delete_if(b"after", Some(b"v")).unwrap());
+    db.commit().unwrap();
+    assert!(all(&db).is_empty());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A refusal a conditional write of the store's own answers is that write's,
+/// and is not told again to the put after it.
+#[test]
+fn a_refusal_a_conditional_write_answered_refuses_no_put_after_it() {
+    let (d, mut db) = block_refused_next("shared-if-first");
+    db.put_if(b"refused", None, b"v")
+        .expect_err("the refusal is this write's answer");
+    assert_eq!(db.blocks_refused(), 1, "premise: refused");
+    db.put(b"after", b"v");
+    db.commit().unwrap();
+    assert_eq!(all(&db).into_keys().collect::<Vec<_>>(), [b"after"]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A batch refused for a write past its limit stays refused for that alone
+/// when a write after it, `conditional` or a put, finds the shared table full:
+/// its rollback forgets the refusal, and its commit answers it.
+fn a_refused_batch_meets_a_full_table(conditional: bool, rolled: bool) {
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let (d, mut db) = block_refused_next(&format!("shared-long-{conditional}-{rolled}"));
+    db.put(b"refused", b"v");
+    assert_eq!(db.blocks_refused(), 1, "premise: refused");
+    // Answered, and the table full still.
+    db.commit().expect_err("the block's refusal is the answer");
+    db.put(&long, b"v");
+    if conditional {
+        let e = db
+            .put_if(b"beside", None, b"v")
+            .expect_err("a write of a refused batch into a full table");
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    } else {
+        db.put(b"beside", b"v");
+    }
+    if rolled {
+        db.rollback()
+            .expect("the refusal goes with the batch it was of");
+    } else {
+        let e = db.commit().expect_err("the batch is short of a write");
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    }
+    assert!(all(&db).is_empty());
+    db.put(b"after", b"v");
+    db.commit().unwrap();
+    assert_eq!(all(&db).len(), 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_rollback_forgets_a_refusal_past_a_put_into_a_full_table() {
+    a_refused_batch_meets_a_full_table(false, true);
+}
+
+#[test]
+fn a_commit_answers_a_refusal_past_a_put_into_a_full_table() {
+    a_refused_batch_meets_a_full_table(false, false);
+}
+
+#[test]
+fn a_rollback_forgets_a_refusal_past_a_conditional_write_into_a_full_table() {
+    a_refused_batch_meets_a_full_table(true, true);
+}
+
+#[test]
+fn a_commit_answers_a_refusal_past_a_conditional_write_into_a_full_table() {
+    a_refused_batch_meets_a_full_table(true, false);
+}
+
+/// As `a_refused_batch_meets_a_full_table`, of a table its writes filled to
+/// its cap, which a write that finds it full would seal.
+fn a_refused_batch_fills_a_table(conditional: bool, rolled: bool) {
+    let d = common::scratch(&format!("shared-cap-{conditional}-{rolled}"));
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 256 << 10,
+            seal_max_pct: 0,
+            ..shared_opts()
+        },
+    )
+    .unwrap();
+    // Several tables' worth, in values of a kilobyte.
+    const N: usize = 2048;
+    let value = [b'v'; 1 << 10];
+    let write = |db: &mut Db, i: usize| {
+        if conditional {
+            db.put_if(format!("k{i:04}").as_bytes(), None, &value)
+        } else {
+            db.put(format!("k{i:04}").as_bytes(), &value);
+            Ok(true)
+        }
+    };
+    for i in 0..N {
+        assert!(write(&mut db, i).unwrap());
+    }
+    db.commit().unwrap();
+    assert!(db.levels().0 + db.levels().1 > 0, "premise: writes seal");
+    db.flush().unwrap();
+    let sealed = db.levels();
+    db.put(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
+    let refused = (N..2 * N).filter_map(|i| write(&mut db, i).err()).count();
+    assert_eq!(db.levels(), sealed, "a refused batch seals nothing");
+    assert_eq!(refused > 0, conditional, "{refused} refused");
+    if rolled {
+        db.rollback()
+            .expect("the refusal goes with the batch it was of");
+    } else {
+        let e = db.commit().expect_err("the batch is short of a write");
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    }
+    db.put(b"last", b"v");
+    db.commit().unwrap();
+    assert!(all(&db).contains_key(b"last".as_slice()));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_rollback_forgets_a_refusal_past_puts_that_fill_a_table() {
+    a_refused_batch_fills_a_table(false, true);
+}
+
+#[test]
+fn a_commit_answers_a_refusal_past_puts_that_fill_a_table() {
+    a_refused_batch_fills_a_table(false, false);
+}
+
+#[test]
+fn a_rollback_forgets_a_refusal_past_conditional_writes_that_fill_a_table() {
+    a_refused_batch_fills_a_table(true, true);
+}
+
+#[test]
+fn a_commit_answers_a_refusal_past_conditional_writes_that_fill_a_table() {
+    a_refused_batch_fills_a_table(true, false);
+}
+
 /// The shared table's value arena block, mapped on huge pages.
 #[test]
 fn a_refused_huge_block_refuses_a_handles_write() {

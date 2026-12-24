@@ -2159,16 +2159,41 @@ impl Db {
             let mut l = std::mem::take(&mut self.shared_local);
             let done = self.r.cond_shared(&mut l, self.r.state(), key, expect, w);
             self.shared_local = l;
-            match done? {
-                CondWrite::Applied => return Ok(true),
-                CondWrite::Refused => return Ok(false),
-                // Asked again of a fresh table, as `write_shared_own` asks.
-                CondWrite::Full => {
-                    self.seal()?;
-                    self.own_seal_hold();
-                }
+            let failed = match done {
+                Ok(CondWrite::Applied) => return Ok(true),
+                Ok(CondWrite::Refused) => return Ok(false),
+                Ok(CondWrite::Full) => None,
+                Err(e) => Some(e),
+            };
+            // Asked again of a fresh table where `write_shared_own` asks: a
+            // refusal already told is no answer of this write's, and a batch
+            // refused stays so, its error the commit's to answer.
+            let told = self.table_told();
+            if let Some(e) = &self.pending_err {
+                return Err(vault::copied(e));
             }
+            if let (Some(e), false) = (failed, told) {
+                return Err(e);
+            }
+            self.seal()?;
+            self.own_seal_hold();
         }
+    }
+
+    /// Whether the refusal the live table keeps (`MemTable::shared_refusal`)
+    /// has been told to a write of the writer's, and from here on it has.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn table_told(&mut self) -> bool {
+        let mem = self.mem();
+        let refused = mem
+            .shared
+            .as_deref()
+            .filter(|_| mem.shared_refusal().is_some());
+        let Some(table) = refused.map(|st| st.uid) else {
+            return false;
+        };
+        std::mem::replace(&mut self.refusal_told, table) == table
     }
 
     /// The hold point of `Reader::hold_own_seals`, in the writer's own
@@ -2245,13 +2270,17 @@ impl Db {
             // a write again into a table that would meet it too. Once a
             // commit or a rollback has answered it for this table, a batch
             // after takes a table of its own, as past a full one.
-            if let Some(e) = self.mem().shared_refusal() {
-                let table = self.mem().shared.as_deref().map_or(0, |st| st.uid);
-                if self.pending_err.is_some() || self.refusal_told != table {
-                    self.refusal_told = table;
-                    self.shared_local = l;
-                    return self.refuse_write(e);
-                }
+            let told = self.table_told();
+            // A batch refused already is left as it is: a seal would answer
+            // for its commit, and the error put back would no longer say
+            // that it goes with the batch (`pending_refusal`).
+            if self.pending_err.is_some() {
+                self.shared_local = l;
+                return;
+            }
+            if let (Some(e), false) = (self.mem().shared_refusal(), told) {
+                self.shared_local = l;
+                return self.refuse_write(e);
             }
             if let Err(e) = self.seal() {
                 self.shared_local = l;
