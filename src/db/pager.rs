@@ -1440,12 +1440,19 @@ impl Pager {
         if *lock(&self.hurried) > 0 {
             Counts::bump(&self.counts.behind);
         }
+        self.breath(|| self.holders_wait(), || false);
+    }
+
+    /// The wait of `breathe` and `breathe_unless`, for the cache to be past
+    /// the waiter's line no longer.
+    #[cfg(feature = "cipher")]
+    fn breath(&self, past: impl Fn() -> bool, leave: impl Fn() -> bool) {
         let began = std::time::Instant::now();
-        while self.holders_wait() && began.elapsed() < BREATH {
+        while past() && began.elapsed() < BREATH && !leave() {
             self.nudge();
             std::thread::sleep(Duration::from_micros(200));
         }
-        BREATHED.set(self.holders_wait().then(std::time::Instant::now));
+        BREATHED.set(past().then(std::time::Instant::now));
     }
 
     /// Whether this thread is at the work its last wait earned it. A breath
@@ -1475,12 +1482,7 @@ impl Pager {
             return;
         }
         Counts::bump(&self.counts.breaths);
-        let began = std::time::Instant::now();
-        while self.crowded() && began.elapsed() < BREATH && !leave() {
-            self.nudge();
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        BREATHED.set(self.crowded().then(std::time::Instant::now));
+        self.breath(|| self.crowded(), leave);
     }
 
     /// Counts a fill of the writer's own given up (`given_up`).
