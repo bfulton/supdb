@@ -2046,8 +2046,18 @@ fn a_stated_grant_is_of_the_cache_and_the_forms_beside_it() {
     own.memos.fetch_sub((short - 8 * MIB) as u64, at);
     // Forms being made bring the grant near as the cache's own do.
     assert_eq!(r.cache_budget(), 34 * MIB, "a whole step left");
+    assert!(r.cache_within_own(), "and no budget to work out");
+    let (step, held) = (own.cache_seed() as usize, 50 * MIB);
+    assert_eq!(step, 4 * MIB, "the premise: a step");
+    assert!(own.within_grant(held + step / 2, 20 * MIB));
+    assert!(
+        !own.within_grant(held + step / 2 - 1, 20 * MIB),
+        "a part cut"
+    );
     own.forms_made.store(23 * MIB, at);
+    assert!(!r.cache_within_own(), "under half a step left is asked for");
     assert_eq!(r.cache_budget(), 41 * MIB, "asked for, and all granted");
+    assert!(r.cache_within_own());
     // A caller's handle's grant is of the handles' forms alone.
     let a = db.reader().unwrap();
     let a_in = a.entered();
@@ -2233,7 +2243,12 @@ fn forms_an_operation_replaced_are_held_by_others_alone() {
 fn a_builders_forms_are_counted_until_they_are_taken() {
     let d = std::env::temp_dir().join(format!("supdb-next-made-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    // Every partition's pages in memory, whatever the machine holds as the
+    // test runs: a builder leaves out a partition whose pages are not.
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_records_resident(1.0);
     let opts = |budget| Options {
+        zpages_inject: Some(inject.clone()),
         partition_bytes: Some(64 << 10),
         l0_trigger: 64,
         scan_cache_ahead: true,
