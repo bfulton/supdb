@@ -198,6 +198,22 @@ load,read,read-threaded,scan,scan-threaded,mixes-scrambled,recover`, `--reps
 6` and 4 at a million, and the same of `rocksdb-tuned-nosync`, at
 `75fc5592c`).
 
+### Recycled logs under a memory limit
+
+Under 1 GiB one log kept over none, two sittings each at three million keys
+and at ten: `rocksdb-tuned` loads in order at 1.37x and 1.28x and at 1.36x
+and 1.19x, and shuffled at 1.11x and 1.01x and at 1.01x and 1.09x;
+`rocksdb-tuned-lz4` in order at 1.28x and 1.22x and at 1.29x and 1.38x, and
+shuffled at 1.09x and 1.11x and at 1.02x and 1.08x. Mix F gains at each,
+1.03x-1.23x, and no other mix loses in both sittings but C of the
+uncompressed arm at three million keys, 0.97x and 0.95x
+(`bench/scripts/pair.sh rocksdb-tuned-norecyclelog rocksdb-tuned SIZE
+--bound 1073741824 --ops-div 10 --passes load,mixes-scrambled --reps 3`, and
+the same of the two `-lz4` arms, at `6e347b181`). Four kept over none at ten
+million under 1.25 GiB load in order at 1.37x and 1.30x and shuffled at
+1.08x and 1.03x (`rocksdb-tuned rocksdb-tuned-recycle4`, `--reps 2`, at
+`804436a97`), as one does.
+
 ## The store read through before the mixes and the bursts
 
 FASTER runs no scans, so its first mix would follow its point reads where

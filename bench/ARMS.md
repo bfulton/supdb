@@ -79,12 +79,14 @@ It is in no bounded roster, where the store does not fit.
 slightly faster for DBs that fit entirely in RAM", and in no roster:
 `--arms` opens it. A commit there is an `msync` of the map's whole used
 length. Over `lmdb` at ten, thirty, a hundred and three hundred thousand
-keys it loads in order at 0.76x, 0.55x, 0.54x and 0.51x on ARM and 0.78x,
-0.75x, 0.70x and 0.52x on x86-64, runs mix A at 0.33x, 0.21x, 0.14x and 0.13x
-and at 0.71x, 0.37x, 0.23x and 0.19x, and reads points and scans, on one
-thread and three, at 0.87x-1.03x and 0.83x-1.02x (`bench run --scale quick`,
-medians, both machines of the hosted run `51280844786`, at `0f3354a63`). So
-`lmdb` alone stands for LMDB where commits are durable.
+keys, two sittings each, it loads in order at 0.90x and 0.92x, 0.87x and
+0.95x, 0.77x and 0.85x, and 0.89x and 0.81x, and shuffled at 0.93x and
+0.88x, 1.09x and 1.14x, 1.04x and 1.04x, and 0.70x and 0.73x. It runs mix A
+at 0.99x and 0.90x at the least and 0.33x at the most, where a shuffled load
+hands the device 8.5 times the bytes, and reads points and scans level
+(`bench/scripts/pair.sh lmdb lmdb-writemap SIZE --reps 4 --passes
+load,read,scan,mixes-scrambled`, at `804436a97`). So `lmdb` alone stands for
+LMDB where commits are durable.
 
 Where commits are not synced the map is LMDB's faster form, as its author's
 report of stores in memory runs it, and the buffered arm is
@@ -144,12 +146,16 @@ pairing resolves: without it they read 0.98x-1.06x at three million keys,
 both guarantees, in order and shuffled (`bench/scripts/pair.sh rocksdb-tuned
 rocksdb-tuned-nowait 3000000 --passes load --reps 5`, and the same of
 `rocksdb-tuned-nosync`, at `90c9c0a5c`). Supdb's returns once its seals'
-segments are published, their fsyncs still to come (*What a `sync` leaves*):
-`supdb` partitions what it sealed before it answers
-(`Options::partition_on_flush`), and `supdb-ingest` does not, and leaves a
-merge in flight whose work is after the window. LMDB has no background work.
-Each pass at an offered rate begins once an engine has nothing in flight
-(`Engine::settle`).
+segments are published, their fsyncs still to come (*What a `sync` leaves*).
+Waiting for those too, `supdb-drainstrict` loads at ten, thirty and a
+hundred thousand keys at 0.91x and 1.00x, 0.95x and 0.93x, and 1.00x twice
+in order, and at 0.90x and 0.99x, 0.94x and 0.98x, and 1.05x twice shuffled
+(`bench/scripts/pair.sh supdb supdb-drainstrict SIZE --reps 6 --passes
+load`, at `804436a97`). `supdb` partitions what it sealed before it
+answers (`Options::partition_on_flush`), and `supdb-ingest` does not, and
+leaves a merge in flight whose work is after the window. LMDB has no
+background work. Each pass at an offered rate begins once an engine has
+nothing in flight (`Engine::settle`).
 
 RocksDB stores its blocks uncompressed in every arm but `rocksdb-tuned-lz4`
 and `rocksdb-tuned-lz4-block4k`, the tuned durable arm with
@@ -162,12 +168,18 @@ with and without the crate's jemalloc, which on Linux is `malloc` for the
 whole process, the harness's allocations with RocksDB's, runs
 `rocksdb-tuned` over the quick ladder from each on one hosted runner, and
 prints the two beside each other with the reps' spread. Neither is ahead
-throughout: jemalloc over glibc at ten, thirty, a hundred and three hundred
-thousand keys loads in order at 1.08x, 1.05x, 1.09x and 0.85x, reads points
-at 1.08x, 1.03x, 1.06x and 0.90x and scans at 0.99x, 1.21x, 0.79x and 1.09x
-(`gh workflow run rocksdb-alloc.yml`, at `4e65e9f74`). A switch of the
-suite's RocksDB to jemalloc is made with the row that priced it, never by
-the table alone.
+throughout: jemalloc over glibc under `rocksdb-tuned-memtable`, at ten, a
+hundred and three hundred thousand keys and a million, two sittings each,
+loads in order at 0.95x and 1.01x, 1.05x and 0.86x, 1.12x and 1.01x, and
+1.05x and 0.90x, and shuffled at 1.03x and 1.04x, 0.97x and 0.92x, 0.97x and
+1.00x, and 1.08x and 0.93x. It reads points at 0.96x-1.13x and scans at
+0.98x-1.09x; under the buffered arm the scans are 1.00x-1.11x and the rest
+divide alike (`ROUNDS=4 bench/scripts/pair_builds.py` of the build and of
+one with the suite's jemalloc feature, `--arms
+rocksdb-tuned-memtable,rocksdb-tuned-nosync-memtable --passes
+load,read,scan,mixes-scrambled`, at `804436a97`). A switch of the suite's
+RocksDB to jemalloc is made with the row that priced it, never by the table
+alone.
 
 ## RocksDB's settings
 
@@ -185,7 +197,7 @@ have had others ([which](README.md#what-the-readme-counts)).
 | `bytes_per_sync` | 0 | 1 MiB | the guide; paired |
 | block cache size | 32 MiB | a third of the machine's memory in core, a third of the bound under one | the guide: "about 1/3 of your total memory budget"; paired |
 | block cache kind | LRU | HyperClockCache in core, LRU under a bound | paired; an exception to the rule below |
-| `recycle_log_file_num` | 0 | 1 where commits are durable and the store is in core, 0 elsewhere | `options.h`; paired in core, and not under a bound |
+| `recycle_log_file_num` | 0 | 1 where commits are durable, 0 elsewhere | `options.h`; paired in core and under a bound |
 | write buffers and level 0 | two of 64 MiB; compacted at 4 files, slowed at 20, stopped at 36 | the same | paired; the arms of small buffers show the other answer |
 | compression | Snappy where it is linked | none; LZ4 at every level in `rocksdb-tuned-lz4` | the build links no Snappy; the guide has LZ4, and ZSTD at the last level |
 
@@ -245,10 +257,11 @@ the guide's 16 KiB, and `rocksdb-tuned-lz4-block4k` stands beside
 **Recycled logs.** `recycle_log_file_num` keeps retired log files to be
 written over, "more efficient because the blocks are already allocated and
 fdatasync does not need to update the inode after each write" (`options.h`).
-That is of a store that syncs its commits, so the durable arm in core keeps
-one. The buffered arm keeps none, as RocksDB ships: a new log is deleted
-before the kernel writes it back, where one kept is written to the device.
-A retired log holds nothing of the store and is not among its bytes on disk.
+That is of a store that syncs its commits, so the durable arms keep one, in
+core and [under a bound](EVIDENCE.md#recycled-logs-under-a-memory-limit).
+The buffered arm keeps none, as RocksDB ships: a new log is deleted before
+the kernel writes it back, where one kept is written to the device. A
+retired log holds nothing of the store and is not among its bytes on disk.
 
 **Keys of several values** (`multi`) are kept in the faster of two forms for
 each comparator: LMDB's duplicates (`MDB_DUPSORT`), and for RocksDB
@@ -271,8 +284,20 @@ priority) are left as they are.
 | a Bloom filter for each file of level 0 | RocksDB's (`filter_policy`), for each file of any level | none | on |
 | a hash table over the live writes | RocksDB's filter over its memtable's keys (`memtable_whole_key_filtering`) | off | off; `rocksdb-tuned-pointlookup`, with the hash index |
 | files read through a mapping | RocksDB's (`allow_mmap_reads`) | off | off; `rocksdb-tuned-mmapreads` |
-| a retired log written over | RocksDB's (`recycle_log_file_num`) | none kept | one kept where commits are durable and the store is in core |
+| a retired log written over | RocksDB's (`recycle_log_file_num`) | none kept | one kept where commits are durable |
 | the shared table on pages of 2 MiB | RocksDB's memtable on them (`memtable_huge_page_size`), which wants pages the machine has set aside | off | off, and unpriced |
+
+Two of these were paired and not taken. `rocksdb-tuned-pointlookup` runs mix
+D at 1.17x-1.32x and reads beside a writer at 1.21x-1.44x from three hundred
+thousand keys, reads points alone level, and loads slower but for one
+shuffled sitting: at ten thousand, three hundred thousand and a million keys
+0.83x and 0.84x, 0.93x and 0.97x, and 0.95x and 0.82x in order, and 0.92x
+and 0.89x, 0.88x and 0.90x, and 1.01x and 0.97x shuffled.
+`rocksdb-tuned-mmapreads` loads level and reads slower, points on one thread
+at 0.78x, 0.78x, 0.94x, 0.93x, 0.97x and 0.99x and mix C at 0.69x-0.85x
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-pointlookup SIZE
+--passes load,read,read-threaded,scan,scan-threaded,mixes,beside`, and the
+same of `rocksdb-tuned-mmapreads`, at `4bbfc626b`).
 
 ## FASTER
 
@@ -320,7 +345,7 @@ sitting's median:
 | Ordered load | 4.5-6.0, 1.3-1.6, 1.3, 0.8-1.4 | 1.06, 1.00, 0.96, 0.96 |
 | Shuffled load | 4.1-5.6, 1.3-1.5, 1.2, 1.0-1.4 | 0.99, 1.00, 1.01, 0.98 |
 | Updates beside a reader | 0.7-0.9, 1.1-1.6, 1.6, 1.3-1.6 | 0.8, 1.2, 1.6, 1.5 |
-| The lag sweep's bursts over every key | 1.0-1.2, 1.1-1.5, 1.4, 1.0-1.5 | 1.1, 1.2, 1.4, 1.4 |
+| The lag sweep's bursts over every key | 1.0-1.2, 1.0-1.5, 1.4, 1.0-1.5 | 1.1, 1.2, 1.4, 1.4 |
 
 The bursts over a hundredth of the keys are not resolved: at ten thousand
 such a burst is a hundred updates, and at a million the sittings disagree.
@@ -332,7 +357,9 @@ and `bench/scripts/pair_builds.py` over the two builds, `--arms faster` and
 the same passes, six rounds and four at a million, at `a8854a4aa`. The
 second build is that commit with line 439 of the fetched
 `vendor/faster/src/core/faster.h` edited by hand, `static constexpr bool
-fold_over_snapshot = true;` to `false`, which no commit holds.)
+fold_over_snapshot = true;` to `false`, which no commit holds. Two of the
+four sittings are at that commit; the other two were taken at `d595ec702`
+merged with a branch of the engine, a tree no commit holds either.)
 
 The arm gives a key to FASTER's own hash, which multiplies once an element,
 as eight elements of two bytes. Over sixteen of one byte it reads points on
@@ -341,9 +368,9 @@ level, ordered and shuffled (`bench/scripts/pair_builds.py`, the two builds
 at `a8854a4aa` and `25f3741c3`, `--arms faster --passes
 load,read,read-threaded,mixes,mixes-scrambled,beside,mixes-threaded`). Of
 the suite's numbered keys it puts a few under one index entry, which costs a
-lookup of the older of the two a second record: 12 pairs at ten thousand and
-926 at a hundred thousand, and none at a million, where the bytes put none
-at any of them.
+lookup of the older of the two a second record: there are 12 more keys than
+entries at ten thousand and 928 at a hundred thousand, none at a million,
+and with the bytes none at any of the three.
 
 A store larger than memory is what FASTER's log is made for -- its tail in
 memory, the rest read from the device with `O_DIRECT`, past the page cache
@@ -667,7 +694,13 @@ replay, are each engine's price for refusing a damaged file rather than
 answering from it, which LMDB's cells do not pay. Two settings would take
 back a part of it and are left as they ship: Supdb's `KeyCheck::Never`,
 which opens a segment with its key section unchecked, and RocksDB's
-`kNoChecksum`, which writes its blocks with none. In the encrypted roster,
+`kNoChecksum`, which writes its blocks with none and is worth nothing the
+pairing resolves: `rocksdb-tuned-nochecksum` and its buffered twin load at
+0.94x-1.08x in order and 0.96x-1.07x shuffled and read points at
+0.96x-1.04x, from ten thousand keys to a million, and no mix is faster in
+both sittings at every size (`bench/scripts/pair.sh rocksdb-tuned
+rocksdb-tuned-nochecksum SIZE --passes load,read,mixes-scrambled`, and the
+same of `rocksdb-tuned-nosync`, at `804436a97`). In the encrypted roster,
 `supdb-cipher` and `lmdb3-enc` authenticate every byte they decrypt and
 `rocksdb-tuned-enc` authenticates none, so a cell of `supdb-cipher` against
 it prices an authenticated store against one that is not, and is read so.
