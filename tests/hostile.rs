@@ -998,6 +998,48 @@ fn an_offset_at_the_top_of_the_range_panics_no_sparse_open() {
     }
 }
 
+/// A key section whose header lays its hash, its directory or its records over
+/// one another, or says of the records that they have room past the section,
+/// under checksums that hold: every reader refuses it at its open.
+#[test]
+fn regions_over_each_other_are_refused_by_every_reader() {
+    for (i, (good, m)) in shapes().iter().enumerate() {
+        let ko = key_section(good).0;
+        let word =
+            |w: usize| u64::from_le_bytes(good[ko + w * 8..][..8].try_into().unwrap()) as usize;
+        // Words 8, 9: the hash's slots and place. 10: the directory's place.
+        // 11, 13: the records' place and room.
+        let (hash, dir, recs) = (word(9), word(10), word(11));
+        let len = u64::from_le_bytes(good[32..40].try_into().unwrap()) as usize;
+        let sets = [
+            ("the hash over the directory", 9, dir),
+            ("the directory over the hash", 10, hash),
+            ("the directory over the records", 10, recs),
+            ("the hash over the records", 9, recs),
+            ("room past the section", 13, len - recs + 1),
+            ("room into the rest", 13, hash.max(dir).max(recs) + 4 - recs),
+        ];
+        for (what, w, v) in sets {
+            // With the records behind both, the rest is the row alone.
+            if what == "room into the rest" && hash.max(dir) < recs {
+                continue;
+            }
+            let mut b = good.clone();
+            let v = (v as u64).to_le_bytes();
+            b[ko + w * 8..ko + w * 8 + 8].copy_from_slice(&v);
+            forge_row(&mut b);
+            forge_ext_header(&mut b, |h| h[w * 8..w * 8 + 8].copy_from_slice(&v));
+            // The extension's own words of the two places.
+            for (x, of) in [(4, 10), (6, 9)] {
+                if of == w {
+                    forge_ext_word(&mut b, x, u64::from_le_bytes(v));
+                }
+            }
+            hold(&format!("{what} shape{i}"), i, &b, m, true);
+        }
+    }
+}
+
 /// HI-4. A u64 header word narrowed to `usize`: on wasm32 `2^32` read as
 /// 0, and the key header's `recs_cap` (word 13) at `2^32` or `2^62` made
 /// the parse `clamp` with its minimum past its maximum, which panicked,

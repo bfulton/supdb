@@ -4534,15 +4534,9 @@ impl<B: Bytes> SparseBlob<B> {
         index_of_magic(&sb, hdr.key_hash)?;
         // Every region a walk will address, checked against the section now,
         // so a damaged offset fails the open rather than a read.
-        let fits = |a: usize, len: usize| {
-            a >= flatindex::HEADER_BYTES && a.checked_add(len).is_some_and(|e| e <= sec_len)
-        };
-        if !fits(hdr.hash_off, hdr.hash_cap.saturating_mul(8))
-            || !fits(hdr.dir_off, hdr.nkeys.saturating_mul(4))
-            || !fits(hdr.recs_off, hdr.bump)
-        {
+        if flatindex::regions_apart(&hb, sec_len).is_none() {
             return Err(crate::Error::from(corrupt(
-                "the key index header names a region outside its section",
+                "the key index header names a region outside its section, or two over each other",
             )));
         }
         if let Some(x) = &ext {
