@@ -3715,7 +3715,7 @@ fn a_log_of_several_files_is_read_as_the_device_holds_it() {
 /// of ordered ingest the open finishes: a sync of the store's that answers
 /// `Ok`, the open's or the one after, covers what the open read of it, and
 /// one that cannot says so. The loss comes once the open has returned, or inside it,
-/// at its first sync.
+/// at its first sync, beside a segment no slot names too.
 #[test]
 fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -3729,12 +3729,20 @@ fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
                 ("live", true),
                 ("all", true),
                 ("torn", true),
+                ("all beside a segment", true),
                 ("run", true),
                 ("run copied", false),
             ] {
                 // A run under a cipher is memory until it closes.
                 let run = lost.starts_with("run");
                 if run && form.contains("cipher") {
+                    continue;
+                }
+                // A segment written and synced that no slot names, which has
+                // the open sync the log ahead of its removal. A store in one
+                // file has no segment's file to leave.
+                let beside = lost == "all beside a segment";
+                if beside && o.one_file {
                     continue;
                 }
                 let tag = format!("{form} {policy:?} {lost} inside {inside}");
@@ -3748,7 +3756,11 @@ fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
                 };
                 let s = std::sync::Arc::new(cutfs::watch(&[&d]));
                 let mut db = Db::create(&d, opts.clone()).unwrap();
-                db.hold_seal_landing(true);
+                if beside {
+                    db.hold_seal_durable(true);
+                } else {
+                    db.hold_seal_landing(true);
+                }
                 let k =
                     |i: usize| format!("k{:06}", if run { i } else { 999_999 - i }).into_bytes();
                 // A run takes a value its record holds, and its bytes reach
@@ -3761,7 +3773,20 @@ fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
                         db.commit().unwrap();
                     }
                 }
+                // Under a cipher a segment's file has no name of its kind.
+                let kind = if form.contains("cipher") {
+                    "x-"
+                } else {
+                    "seg-"
+                };
+                let segment = || names(&d).iter().any(|n| n.starts_with(kind));
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while beside && !segment() {
+                    assert!(std::time::Instant::now() < until, "{tag}: premise");
+                    std::thread::yield_now();
+                }
                 db.crash();
+                assert!(!beside || segment(), "{tag}: premise: {:?}", names(&d));
                 let mut logs: Vec<String> = names(&d)
                     .into_iter()
                     .filter(|n| {
@@ -3832,6 +3857,8 @@ fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
                         false
                     }
                     Ok(mut db) => {
+                        let ahead = db.seal_waits().log_dry_walks;
+                        assert!(!beside || ahead == 1, "{tag}: premise: {ahead}");
                         db.hold_seal_landing(true);
                         // The run a copy was made of is finished, and gone.
                         if !inside && !run {
@@ -4078,11 +4105,16 @@ fn commits_synced_behind_frames_only_a_slot_covers_stand_past_a_cut() {
                     db.put(&k(i), &vec![i as u8; size]);
                     db.commit().unwrap();
                 };
-                // The kernel's own writeback of the log's files.
+                // The kernel's own writeback of the log's files, less one the
+                // store has retired since the listing, as it may behind the
+                // answer of a flush.
                 let written_back = || {
                     for n in names(&d) {
                         if n.starts_with("wal-") || n.starts_with("direct-") {
-                            let _ = std::fs::File::open(d.join(n)).unwrap().sync_data();
+                            match std::fs::File::open(d.join(n)) {
+                                Ok(f) => drop(f.sync_data()),
+                                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+                            }
                         }
                     }
                 };

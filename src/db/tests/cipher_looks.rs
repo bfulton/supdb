@@ -2038,6 +2038,8 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     db.settle().unwrap();
     let handle = db.reader().unwrap();
     let pager = db.shared.pager.clone().unwrap();
+    let hold = |on| pager.hold_evictor(on);
+    let counts = || pager.counts();
     db.scan(b"", usize::MAX, |_, _| ()).unwrap();
     // Full, with the evictor through with what the scan read.
     let mut from = 0;
@@ -2047,17 +2049,17 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
         // The evictor held from the look on: a turn of it begun over what
         // the scan read gives back under the commit, and the cache is full
         // no longer.
-        pager.hold_evictor(true);
+        hold(true);
         let full = pager.pressed() && !pager.crowded();
-        pager.hold_evictor(full);
+        hold(full);
         full
     });
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
     }
-    let (was, put) = (pager.counts(), pager::put_here());
+    let (was, put) = (counts(), pager::put_here());
     db.commit().unwrap();
-    let now = pager.counts();
+    let now = counts();
     assert!(pager.pressed(), "premise: full through the commit");
     assert_eq!(
         pager::put_here(),
@@ -2066,7 +2068,7 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     );
     assert_eq!(now.breaths, was.breaths, "waits");
     assert_eq!(now.given_up, was.given_up + 1);
-    pager.hold_evictor(false);
+    hold(false);
     for r in [&*db, &handle] {
         let mut i = 0;
         r.scan(b"", usize::MAX, |key, v| {
@@ -2553,4 +2555,17 @@ fn a_kept_list_keeps_no_end_from_its_looks() {
     drop(db);
     let dir = format!("supdb-next-keys-kept-looks-{}", std::process::id());
     std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+}
+
+/// Staged keys filed into a handle's list of the unsealed ones are read by no
+/// commit past a merge's landing, by the scans that walk what a rest allows
+/// (`kept_memory` has the same in the clear, and of a seal's landing).
+#[test]
+fn staged_keys_in_a_list_stay_with_who_filed_them_past_a_merge() {
+    let opts = super::kept_memory::merged_by_itself();
+    let db = store_of_keys_with("kept-filed", 3_000, opts);
+    let dir =
+        std::env::temp_dir().join(format!("supdb-next-keys-kept-filed-{}", std::process::id()));
+    super::kept_memory::staged_keys_beneath_a_merge(db, 3_000, |i| rest_key(i as u32));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
