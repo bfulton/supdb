@@ -1034,14 +1034,14 @@ pub(super) fn run_write_fault(
 }
 
 /// The most a run's helper waits for the writeback of at a time
-/// (`AlignedWriter::back`): two blocks of the run's table (`STREAM_SHIFT`),
+/// (`AlignedWriter::back`): a block of the run's table (`STREAM_SHIFT`),
 /// or a quarter of `SegmentOptions::sync_ahead` where that is less. A block
 /// is given up once the device has taken its bytes, and until then the run
 /// takes a fresh one, every page of it a fault. A wait and not a sync, since
 /// a sync flushes the device and nothing here is acknowledged; where only a
 /// sync says that the bytes were taken (`vault::File::written_back`), the
 /// helper makes the one and leaves the rest to `sync_ahead`'s.
-pub(super) const RUN_BACK: u64 = 2 << STREAM_SHIFT;
+pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
 
 /// The thread behind a segment's writer (`SegmentOptions::sync_ahead`):
 /// it syncs the file whenever `ahead` bytes are on it past what is synced,

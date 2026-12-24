@@ -206,7 +206,7 @@ fn a_null_from_the_allocator_refuses_the_batch() {
 /// A run of ordered ingest's stream, refused its next block: the run's file
 /// is the table's log, and the record is taken back before anything names
 /// it (`MemTable::append_ordered`). Values small enough to go direct
-/// (`Options::inline_bytes`), a megabyte and more of them, so the stream
+/// (`Options::inline_bytes`), two megabytes and more of them, so the stream
 /// steps to a block of its own.
 #[test]
 fn a_refused_stream_block_refuses_a_runs_batch() {
@@ -218,17 +218,17 @@ fn a_refused_stream_block_refuses_a_runs_batch() {
         0,
         &|db, d| {
             for i in 0..10 {
-                db.append(format!("run-{i:04}").as_bytes(), b"v");
+                db.append(format!("run-{i:05}").as_bytes(), b"v");
             }
             db.commit().unwrap();
             assert!(run_open(d), "the premise, a run");
         },
         &|db| {
-            for i in 10..6010 {
-                db.append(format!("run-{i:04}").as_bytes(), &val);
+            for i in 10..12010 {
+                db.append(format!("run-{i:05}").as_bytes(), &val);
             }
         },
-        &[b"run-0010", b"run-6009"],
+        &[b"run-00010", b"run-12009"],
     );
 }
 

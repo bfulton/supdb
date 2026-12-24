@@ -1946,12 +1946,13 @@ impl Index {
 /// hold it. Offsets are logical, block number times the block size plus
 /// the place inside, so an offset finds its block with a shift.
 pub(super) const ARENA_SHIFT: u32 = 22;
-/// A recycled record stream's block: a megabyte, the writer's piece. A block
+/// A recycled record stream's block: two megabytes, what the kernel can back
+/// with one page (`ByteArena::block_at`). A block
 /// is used again once the device has taken what it held, so the stream runs
 /// in a few of them where the device keeps up with the writer, and in as
-/// many as it takes where it does not, to the run's seal. The arena addresses `ARENA_BLOCKS`
-/// of them, four gigabytes of one run.
-pub(super) const STREAM_SHIFT: u32 = 20;
+/// many as it takes where it does not, to the run's seal. The arena addresses
+/// four gigabytes of one run in them.
+pub(super) const STREAM_SHIFT: u32 = 21;
 /// What of a fresh block of a record stream is given its pages in one call
 /// (`ByteArena::pages_to`).
 pub(super) const STREAM_STEP: usize = 64 << 10;
@@ -2538,9 +2539,12 @@ impl ByteArena {
         // microseconds at its first touch.
         let p = match t.free.pop() {
             Some(p) => p,
-            // Freed by `Drop`.
+            // Freed by `Drop`. A run past its first block fills the next,
+            // so those are mapped on huge pages, one fault each where the
+            // kernel has them. A run of a few records stands on a few pages
+            // of its first (`step`).
             None => {
-                let p = self.src.alloc(self.block_len(), false)?;
+                let p = self.src.alloc_as(self.block_len(), false, b > 0)?;
                 t.fresh.push(b);
                 p
             }
@@ -4849,7 +4853,10 @@ impl MemTable {
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),
             keys: ByteArena::new(src(blocks::FOR_ARENA)).ending_at(KEYS_BIAS as usize),
-            vals: ByteArena::with_shift(STREAM_SHIFT, src(blocks::FOR_ARENA)),
+            // The stream is the run's records, which its index addresses in
+            // thirty-two bits.
+            vals: ByteArena::with_shift(STREAM_SHIFT, src(blocks::FOR_ARENA))
+                .ending_at(flatindex::MAX_RECS),
             tombs: AtomicUsize::new(0),
             marks: Default::default(),
             mark: AtomicU64::new(0),

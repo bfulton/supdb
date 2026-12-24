@@ -4820,9 +4820,9 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let key = |k: u32| format!("key-{k:06}").into_bytes();
     let val = |k: u32| format!("value-{k}-{}", "x".repeat(200)).into_bytes();
-    // Eight committed batches of a thousand: some two megabytes of
-    // stream, so the first blocks are given up while the run is open.
-    for b in 0u32..8 {
+    // Sixteen committed batches of a thousand: some four megabytes of
+    // stream, so the first block is given up while the run is open.
+    for b in 0u32..16 {
         for k in b * 1000..(b + 1) * 1000 {
             db.append(&key(k), &val(k));
         }
@@ -4830,15 +4830,15 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     }
     assert!(db.stream_recycled() >= 1, "a block was given up");
     assert!(db.run_remaps() >= 1, "the mapping grew with the file");
-    for k in [0u32, 1, 999, 1000, 4000, 7999] {
+    for k in [0u32, 1, 999, 1000, 8000, 15_999] {
         assert_eq!(read_vec(&db, &key(k)), vec![val(k)], "the writer reads {k}");
     }
     let r = db.reader().unwrap();
-    for k in [0u32, 2500, 7999] {
+    for k in [0u32, 5000, 15_999] {
         assert_eq!(read_vec(&r, &key(k)), vec![val(k)], "a handle reads {k}");
     }
     // The handle reads committed keys on its own thread while the writer
-    // commits eight more batches and gives up their blocks: a key answers
+    // commits sixteen more batches and gives up their blocks: a key answers
     // its value or, not yet committed when the handle looked, nothing.
     std::thread::scope(|s| {
         let reader = s.spawn(move || {
@@ -4846,13 +4846,13 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
             loop {
                 rounds += 1;
                 let mut last = false;
-                for k in (0u32..16000).step_by(13).chain(std::iter::once(15999)) {
+                for k in (0u32..32_000).step_by(13).chain(std::iter::once(31_999)) {
                     let got = read_vec(&r, &key(k));
-                    if k < 8000 {
+                    if k < 16_000 {
                         assert_eq!(got, vec![val(k)], "committed key {k} in round {rounds}");
                     } else if !got.is_empty() {
                         assert_eq!(got, vec![val(k)], "key {k} read with another's value");
-                        last |= k == 15999;
+                        last |= k == 31_999;
                     }
                 }
                 if last {
@@ -4861,7 +4861,7 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
                 assert!(rounds < 1_000_000, "the last commit never became visible");
             }
         });
-        for b in 8u32..16 {
+        for b in 16u32..32 {
             for k in b * 1000..(b + 1) * 1000 {
                 db.append(&key(k), &val(k));
             }
@@ -4885,16 +4885,16 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
         }),
     )
     .unwrap();
-    assert_eq!(n, 16000);
+    assert_eq!(n, 32_000);
     // The run closed by a key below its greatest, flushed, reopened.
     db.append(b"aaa", b"below");
     db.commit().unwrap();
-    assert_eq!(read_vec(&db, &key(12345)), vec![val(12345)]);
+    assert_eq!(read_vec(&db, &key(23_456)), vec![val(23_456)]);
     db.flush().unwrap();
     db.settle().unwrap();
     let r = db.reader().unwrap();
     assert_eq!(read_vec(&r, &key(100)), vec![val(100)]);
-    assert_eq!(read_vec(&r, &key(15999)), vec![val(15999)]);
+    assert_eq!(read_vec(&r, &key(31_999)), vec![val(31_999)]);
     db.close().unwrap();
     let db = Db::open(&d, opts).unwrap();
     let mut n = 0u32;
@@ -4908,7 +4908,7 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
         }),
     )
     .unwrap();
-    assert_eq!(n, 16000);
+    assert_eq!(n, 32_000);
     assert_eq!(read_vec(&db, b"aaa"), vec![b"below".to_vec()]);
     db.close().unwrap();
 }
