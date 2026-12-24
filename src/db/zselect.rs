@@ -360,7 +360,8 @@ pub const PAGE: u64 = 4096;
 pub const PRIOR_T_F: f64 = 41.5e-6;
 /// A major fault's own CPU, seconds, which the census leaves out of what it
 /// measures of one, the wait: what a random read of a mapped file takes on
-/// the thread's clock a fault, 4 KiB at a time with nothing cached.
+/// the thread's clock a fault, 4 KiB at a time with nothing cached
+/// (`python3 scripts/faultprobe.py DIR`, which reads within a fifth of it).
 pub const FAULT_CPU: f64 = 19e-6;
 /// The cost of a point read that hits, seconds: the arm's read of a store its
 /// cache holds whole, from the in-core rung.
