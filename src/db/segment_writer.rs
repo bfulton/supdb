@@ -2789,18 +2789,19 @@ impl SegmentWriter {
         self.out.helper.as_ref().map(|h| h.shared.clone())
     }
 
-    /// The helper joined, ahead of the writer's own end, and the failure of
-    /// an fdatasync it made answered and kept as `helper_failed` keeps it:
-    /// for a caller that goes on over the file through another open of it
-    /// (`Db::unwrite_run_batch`), which Linux tells of no writeback error
-    /// already reported to the helper's.
+    /// The helper joined, ahead of the writer's own end, and the file synced
+    /// through the open its bytes were written by, a failure of either
+    /// answered and kept as `helper_failed` keeps it: for a caller that goes
+    /// on over the file through another open of it (`Db::unwrite_run_batch`),
+    /// which Linux tells of no writeback error recorded before it was made
+    /// and told to some open already, the helper's or anyone's.
     #[cold]
     #[inline(never)]
-    pub(crate) fn retire_helper(&mut self) -> Result<()> {
-        match self.out.join_helper() {
-            Ok(_) => Ok(()),
-            Err(e) => Err(self.out.lose(e)),
-        }
+    pub(crate) fn retire(&mut self) -> Result<()> {
+        let joined = self.out.join_helper().map(|_| ());
+        joined
+            .and_then(|()| self.out.file.sync_data())
+            .map_err(|e| self.out.lose(e))
     }
 
     /// The keys and values a direct segment's stream holds up to its last

@@ -7061,6 +7061,82 @@ fn a_run_gives_up_no_block_behind_a_refused_writeback() {
     }
 }
 
+/// A run finished after a refused commit hears of the pages the device
+/// lost before it, though another party was told of them first: `flush` and
+/// `close` answer the error, or what they answered `Ok` for is there after a
+/// power cut.
+#[test]
+fn a_run_finished_after_a_refused_commit_answers_for_pages_lost_before_it() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let mut wrong = Vec::new();
+    for (one_file, close) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tag = format!("one file {one_file}, close {close}");
+        let d = scratch(&format!("run-refused-lost-{one_file}-{close}"));
+        // No merge, which would write the lost pages again from the cache.
+        let opts = Options {
+            one_file,
+            sync: SyncPolicy::EveryN(u32::MAX),
+            partition_bytes: Some(1 << 30),
+            seal_bytes: 64 << 20,
+            ..common::options()
+        };
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..40 {
+            db.append(&key(i), &[7; 200]);
+            db.commit().unwrap();
+        }
+        // Another party's sync of the run fails, and it alone is told.
+        s.fault(Box::new(|w, p| {
+            (w == "fdatasync" && named(p, "direct-")).then_some(libc::EIO)
+        }));
+        let run = names(&d)
+            .into_iter()
+            .map(|n| d.join(n))
+            .find(|p| named(p, "direct-") && std::fs::metadata(p).unwrap().len() > 0)
+            .expect("premise: a run");
+        let other = std::fs::File::open(run).unwrap();
+        other.sync_data().expect_err("premise: another is told");
+        drop(other);
+        // The next commit's write is refused.
+        let mut armed = true;
+        s.fault(Box::new(move |w, p| {
+            let hit = armed && w.contains("write") && named(p, "direct-");
+            armed &= !hit;
+            hit.then_some(libc::ENOSPC)
+        }));
+        db.append(&key(40), &[7; 200]);
+        db.commit().expect_err("premise: the refused write");
+        s.fault(Box::new(|_, _| None));
+        let answer = if close {
+            let answer = db.close();
+            s.cut_now();
+            answer
+        } else {
+            let answer = db.flush().and_then(|()| db.sync());
+            s.cut_now();
+            db.crash();
+            answer
+        };
+        s.restore(Mode::Drop);
+        drop(s);
+        if answer.is_ok() {
+            match Db::open(&d, opts) {
+                Err(e) => wrong.push(format!("{tag}: answered Ok, then: {e}")),
+                Ok(db) => {
+                    let there = |&i: &usize| read_vec(&db, &key(i)) == [[7; 200]];
+                    let kept = (0..40).filter(there).count();
+                    if kept < 40 {
+                        wrong.push(format!("{tag}: answered Ok, {kept} of 40 there"));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert_eq!(wrong, [""; 0]);
+}
+
 /// Where a wait for a range says nothing of the bytes -- an overlay mount,
 /// whose files answer it `0` with nothing written, or a system without the
 /// call -- a sync says it, and no block is given up but behind one. The
