@@ -4606,7 +4606,7 @@ struct BlockRec {
     uncompressed: u32,
     cap: u32,
     crc: u32,
-    /// bit 0 solo, bit 1 chunked, bit 2 per-chunk checksums present, bit 3
+    /// bit 0 zero and ignored, bit 1 chunked, bit 2 per-chunk checksums present, bit 3
     /// the entry's own checksum (`ENTRY_SUM`).
     flags: u8,
     _pad: [u8; 7],
@@ -4633,7 +4633,6 @@ impl BlockRec {
             uncompressed: self.uncompressed,
             cap: self.cap,
             crc: self.crc,
-            solo: self.flags & 1 != 0,
             chunked: self.flags & 2 != 0,
             chunk_crc: self.flags & 4 != 0,
         }
@@ -4646,7 +4645,7 @@ impl BlockRec {
             uncompressed: b.uncompressed,
             cap: b.cap,
             crc: b.crc,
-            flags: (b.solo as u8) | ((b.chunked as u8) << 1) | ((b.chunk_crc as u8) << 2),
+            flags: ((b.chunked as u8) << 1) | ((b.chunk_crc as u8) << 2),
             _pad: [0; 7],
         }
     }
@@ -4831,7 +4830,6 @@ mod block_tests {
                 uncompressed: 1000,
                 cap: 4096,
                 chunked: false,
-                solo: false,
                 chunk_crc: true,
                 crc: 7 + i,
             })
@@ -4879,7 +4877,6 @@ mod block_tests {
                 uncompressed: i as u32 * 5,
                 cap: i as u32 * 7,
                 crc: i as u32 * 11,
-                solo: i % 3 == 0,
                 chunked: i % 5 == 0,
             })
             .collect()
@@ -4894,24 +4891,8 @@ mod block_tests {
         for (i, b) in blocks.iter().enumerate() {
             let g = m.get(&sec[..], i).expect("present");
             assert_eq!(
-                (
-                    g.off,
-                    g.stored,
-                    g.uncompressed,
-                    g.cap,
-                    g.crc,
-                    g.solo,
-                    g.chunked
-                ),
-                (
-                    b.off,
-                    b.stored,
-                    b.uncompressed,
-                    b.cap,
-                    b.crc,
-                    b.solo,
-                    b.chunked
-                ),
+                (g.off, g.stored, g.uncompressed, g.cap, g.crc, g.chunked),
+                (b.off, b.stored, b.uncompressed, b.cap, b.crc, b.chunked),
                 "block {i}"
             );
         }
@@ -4933,7 +4914,7 @@ mod block_tests {
             if let Some(m) = MappedBlocks::parse(&d) {
                 for j in 0..m.len().min(200) {
                     if let Some(b) = m.get(&d[..], j) {
-                        std::hint::black_box((b.solo, b.chunked, b.off));
+                        std::hint::black_box((b.chunk_crc, b.chunked, b.off));
                     }
                 }
             }
