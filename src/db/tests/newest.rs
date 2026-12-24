@@ -110,7 +110,43 @@ fn a_refused_write_passes_as_many_values_at_any_number_of_them() {
         let _ = std::fs::remove_dir_all(&d);
         all
     };
-    assert_eq!(at(50), at(5_000));
+    // A short run read where its record lies passes nothing, and a long one,
+    // in a block, its newest value.
+    let (few, many) = (at(50), at(5_000));
+    assert_eq!(few.len(), many.len());
+    assert!(
+        few.iter().zip(&many).all(|(f, m)| *m <= f + 1),
+        "{few:?} {many:?}"
+    );
+}
+
+/// The record most keys have, one run of values of one width beside its key,
+/// is read where it lies, in a piece and in a partition: its run goes
+/// through no walk of values.
+#[test]
+fn a_condition_reads_the_common_record_where_it_lies() {
+    for n in [1, 3] {
+        let (d, mut db) = store(&format!("newest-common-{n}"), formed(ZPages::Off));
+        for layer in 0..2 {
+            for i in 0..n {
+                db.append(b"a", &[b'a' + i; 40]);
+            }
+            db.append(b"z", b"z");
+            db.commit().unwrap();
+            if layer == 0 {
+                db.flush().unwrap();
+            } else {
+                db.seal().unwrap();
+                db.settle().unwrap();
+            }
+            let newest = [b'a' + n - 1; 40];
+            let (values, holds) = passed(|| db.holds_newest(b"a", Some(&newest)).unwrap());
+            assert!(holds, "{n} {layer}");
+            assert_eq!(values, 0, "{n} {layer}: values walked");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A delete that is the newest thing a key has, over values in its partition,

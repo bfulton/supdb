@@ -3161,6 +3161,14 @@ impl<B: Bytes> Blob<B> {
         h: u64,
         out: &mut Vec<u8>,
     ) -> crate::Result<Option<bool>> {
+        // The common record's where it lies, whose run holds a value.
+        if let Some(found) = self.find_fixed_hashed(key, h) {
+            return Ok(found.map(|c| {
+                out.clear();
+                out.extend_from_slice(&c.run[c.run.len() - c.run.len() / c.records..]);
+                true
+            }));
+        }
         let newest = |exts: &[Ext], tail: &[u8]| -> crate::Result<Option<bool>> {
             for e in exts.iter().rev() {
                 if let Some(one) = e.newest().map_err(corrupt)? {
