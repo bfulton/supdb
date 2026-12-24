@@ -45,6 +45,7 @@ fn main() {
             std::process::exit(1);
         }
     }
+    whole_program();
     level_check();
     #[cfg(feature = "codecs")]
     lzav();
@@ -182,6 +183,33 @@ fn build_flags() -> Result<String, String> {
          file from the directory it runs in: run it from bench/, as every script and workflow \
          does, not with --manifest-path from elsewhere."
     ))
+}
+
+/// Whether the comparators' C++ is optimised across its files as
+/// `bench` is linked, as `lto` does the Rust: where the flags that compiled
+/// it say so (`.cargo/config.toml`), a comparator of C++ is in the build, and the
+/// build is the one that is timed.
+fn whole() -> bool {
+    let var = |v: &str| std::env::var(v).unwrap_or_default();
+    let under = var("TARGET").replace('-', "_");
+    ["ROCKSDB", "FASTER"]
+        .iter()
+        .any(|f| std::env::var_os(format!("CARGO_FEATURE_{f}")).is_some())
+        && var(&format!("CXXFLAGS_{under}")).contains("-flto")
+        && var("OPT_LEVEL") == "3"
+        && std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none()
+}
+
+/// The link of `bench` that does it: GCC's, through GNU ld, since the linker
+/// rustc brings reads none of GCC's objects of that kind and would link the
+/// ordinary ones beside them with no word. `check.sh figures` reads the
+/// binary for what the link leaves.
+fn whole_program() {
+    if whole() {
+        for arg in ["-flto=auto", "-O3", "-fuse-ld=bfd"] {
+            println!("cargo:rustc-link-arg-bin=bench={arg}");
+        }
+    }
 }
 
 /// The host's check against the level, written from `LEVELS` for the target:

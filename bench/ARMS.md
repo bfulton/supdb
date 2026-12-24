@@ -580,17 +580,33 @@ is not, and is read so.
 ## One build
 
 Every arm is compiled to one build (`.cargo/config.toml`): one machine level
-and one code-generation policy for the engine's Rust and the comparators'
-C and C++ alike. x86-64 Linux is held at x86-64-v3 with PCLMUL and ARM Linux
-at ARMv8 with CRC and the crypto extensions; macOS takes Apple's default CPU.
-The C and C++ have frame pointers as rustc has them for the target, and none
-of the stack protector, CET or fortified string calls a host compiler may add
-to C and C++ alone, which rustc does not add to the engine. GCC is told that
-no global function of a library is replaced when the program loads, which
-the position-independent code `cc` compiles otherwise makes it assume and
-which keeps it from inlining them; clang and rustc assume nothing of the
-kind. Each row records the flags (`build`). `bench` refuses a host without the
-level, and the build refuses to run where the file did not reach it.
+and one code-generation policy for the engine's Rust and the comparators' C
+and C++ alike. x86-64 Linux is held at x86-64-v3 with PCLMUL and ARM Linux
+at ARMv8 with CRC and the crypto extensions; macOS takes Apple's default
+CPU. On x86-64 Linux three engines are optimised across their files when
+`bench` is linked: Supdb by `lto = true` with one codegen unit, and RocksDB
+and FASTER by GCC's `-flto` (`scripts/whole.sh` reads the binary for it).
+LMDB is not, whose scans are slower with it. On ARM and macOS Supdb alone
+is. The C and C++ have frame pointers as rustc has them for the target, and
+none of the stack protector, CET or fortified string calls a host compiler
+may add to C and C++ alone, which rustc does not add to the engine. GCC is
+told that no global function of a library is replaced when the program
+loads, which the position-independent code `cc` compiles otherwise makes it
+assume and which keeps it from inlining them; clang and rustc assume nothing
+of the kind. Each row records the flags (`build`). `bench` refuses a host
+without the level, and the build refuses to run where the file did not reach
+it.
+
+What that is worth, each engine with it over without, one thread, at ten
+thousand, three hundred thousand and a million keys: RocksDB reads points at
+1.03x, 1.01x and 1.03x and scans at 0.97x, 1.00x and 0.99x; Supdb reads at
+1.02x, 1.02x and 1.01x and scans at 1.07x, 1.03x and 1.01x (`python3
+bench/scripts/duet.py collect WITHOUT WITH OUT ARM:PASS:SIZE... --runs 12`,
+6 at a million, with builds of `d3bb704e7` for RocksDB and `4b100b5ed` for
+Supdb). LMDB reads at 0.98x, 1.02x and 1.01x and scans at 0.93x, 0.96x and
+0.99x, behind in every run of the first two, and `lmdb-nosync-writemap`
+scans at 0.93x, 0.94x and 0.96x; FASTER reads at 1.03x, 1.01x and 1.01x (the
+same with builds of `573ba8610`).
 
 RocksDB is built with what its own build finds on the host. It reads the
 platform from macros its build defines after testing the host

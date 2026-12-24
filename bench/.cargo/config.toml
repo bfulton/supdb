@@ -34,6 +34,15 @@
 # every function of the binary internal. So GCC is told the same
 # (`-fno-semantic-interposition`), and Apple's clang needs nothing.
 #
+# The whole program. The release profile optimises the engine across its
+# files when it is linked (`lto`), so on x86-64 Linux, where GCC and GNU ld
+# are the build's, the C++, RocksDB's and FASTER's, carries what the same
+# takes (`-flto`), and `build.rs` has the release `bench` linked with it, each
+# language across its own files. The C is LMDB's, whose scans are slower with
+# it (ARMS.md, *One build*), and has not. The objects are ordinary ones too
+# (`-ffat-lto-objects`): every other binary, the tests' among them, links
+# those as they are. On ARM and macOS the Rust alone is optimised so.
+#
 # RocksDB's platform. RocksDB reads what the host has from macros its own
 # build defines after testing the host (`build_tools/build_detect_platform`,
 # and the same tests in its CMake file), and `librocksdb-sys` defines a few of
@@ -58,7 +67,7 @@ rustflags = ["-Ctarget-feature=+crc,+aes,+sha2"]
 # `cc` set. The RocksDB macros are C++ alone.
 [env]
 CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition"
-CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition -DROCKSDB_AUXV_GETAUXVAL_PRESENT -DROCKSDB_FALLOCATE_PRESENT -DROCKSDB_RANGESYNC_PRESENT -DROCKSDB_PTHREAD_ADAPTIVE_MUTEX -DROCKSDB_MALLOC_USABLE_SIZE -DHAVE_UINT128_EXTENSION -faligned-new -DHAVE_ALIGNED_NEW"
+CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v3 -mpclmul -flto=auto -ffat-lto-objects -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition -DROCKSDB_AUXV_GETAUXVAL_PRESENT -DROCKSDB_FALLOCATE_PRESENT -DROCKSDB_RANGESYNC_PRESENT -DROCKSDB_PTHREAD_ADAPTIVE_MUTEX -DROCKSDB_MALLOC_USABLE_SIZE -DHAVE_UINT128_EXTENSION -faligned-new -DHAVE_ALIGNED_NEW"
 CFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a+crc+crypto -fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition"
 CXXFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a+crc+crypto -fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition -DROCKSDB_AUXV_GETAUXVAL_PRESENT -DROCKSDB_FALLOCATE_PRESENT -DROCKSDB_RANGESYNC_PRESENT -DROCKSDB_PTHREAD_ADAPTIVE_MUTEX -DROCKSDB_MALLOC_USABLE_SIZE -DHAVE_UINT128_EXTENSION -faligned-new -DHAVE_ALIGNED_NEW"
 CFLAGS_aarch64_apple_darwin = "-fno-omit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
