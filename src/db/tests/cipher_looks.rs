@@ -175,6 +175,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         data_bytes: cur.data_bytes,
         l0_aligned: cur.l0_aligned,
         parts: cur.parts,
+        part_totals: cur.part_totals,
         piece_runs: cur.piece_runs.clone(),
         fence_words: cur.fence_words.clone(),
         segs_tombs: cur.segs_tombs,

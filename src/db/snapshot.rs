@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the entries this thread's extensions copied out of the
+    /// runs they carried forward.
+    pub(super) static ENTRIES_CARRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// One key of the unsealed snapshot a scan merges: where the key sits in
 /// the snapshot's arena, and where it sits in the live and the frozen
 /// memtable (`u32::MAX` for absent), so emitting it is an indexed chain
@@ -991,6 +998,8 @@ impl Snapshot {
             self.ents.iter().all(|e| e.frozen == u32::MAX),
             "an extension is of live runs; a frozen table's own is a base"
         );
+        #[cfg(test)]
+        ENTRIES_CARRIED.with(|n| n.set(n.get() + self.ents.len() as u64));
         let from = self.live_len;
         // The log's length first, then the chains: a write that lands
         // between is logged past this mark and read from its chain.

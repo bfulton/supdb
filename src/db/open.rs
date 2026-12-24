@@ -517,6 +517,7 @@ impl Db {
             let mean_key_bytes = 0;
             let store_bytes = 0;
             let data_bytes = 0;
+            let part_totals = PartTotals::default();
             let l0_aligned = false;
             let segs_tombs = false;
             let segs_bare = false;
@@ -562,6 +563,7 @@ impl Db {
                 mean_key_bytes,
                 store_bytes,
                 data_bytes,
+                part_totals,
                 l0_aligned,
                 parts,
                 piece_runs,
@@ -862,6 +864,7 @@ impl Db {
                 trim_for_room: std::sync::atomic::AtomicBool::new(false),
                 trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
                 handles_freed: AtomicUsize::new(0),
+                memos_freed: AtomicUsize::new(0),
                 own_most: AtomicUsize::new(0),
                 trim_looks: AtomicU64::new(0),
                 trim_ns: AtomicU64::new(0),
@@ -1306,7 +1309,7 @@ impl Db {
         // version 2 or 1, gets both slots rewritten in this version below,
         // since a reader of those versions skips a slot it cannot parse for
         // one it can, and would take the older state for the store.
-        Db::from_device(dir)?;
+        let mut heard = Db::from_device(dir)?;
         let (mut slots, mut slot_files) = manifest_read_all(dir)?;
         // Every slot's version, the older one's too: a slot a newer release
         // wrote is refused whichever slot is the newest, before anything
@@ -1926,6 +1929,7 @@ impl Db {
                         next,
                         upto,
                         &mut runs,
+                        &mut heard,
                         &mut run_walks,
                         &mut covs,
                         &mut live,
@@ -2702,6 +2706,7 @@ impl Db {
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
         let store_bytes = Db::store_bytes_of(dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
+        let part_totals = PartTotals::of(&segs);
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
@@ -2747,6 +2752,7 @@ impl Db {
             mean_key_bytes,
             store_bytes,
             data_bytes,
+            part_totals,
             l0_aligned,
             parts,
             piece_runs,
@@ -3045,6 +3051,7 @@ impl Db {
             trim_for_room: std::sync::atomic::AtomicBool::new(false),
             trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
             handles_freed: AtomicUsize::new(0),
+            memos_freed: AtomicUsize::new(0),
             own_most: AtomicUsize::new(0),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),

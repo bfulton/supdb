@@ -1129,6 +1129,14 @@ thread_local! {
 /// Reader ids, one per open.
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: how many blobs this thread has asked for their keys
+    /// (`Blob::keys`), which a walk that adds up a store's segments asks
+    /// each of.
+    pub(crate) static KEYS_ASKED: Cell<u64> = const { Cell::new(0) };
+}
+
 /// What a derived file that copies a segment's records (a form file of the z
 /// form, `db::zpages`) binds itself to, as the segment says it of itself:
 /// every quantity a writer fixes once and nothing changes after. The form file
@@ -1581,6 +1589,8 @@ impl<B: Bytes> Blob<B> {
     }
 
     pub fn keys(&self) -> usize {
+        #[cfg(test)]
+        KEYS_ASKED.with(|n| n.set(n.get() + 1));
         match &self.index {
             Index::Flat { idx, .. } => idx.len(),
             Index::Sparse(s) => s.hdr.nkeys,
@@ -2148,17 +2158,6 @@ impl<B: Bytes> Blob<B> {
             Index::Flat { idx, .. } => idx.hash_bytes(),
             Index::Sparse(_) => 0,
         }
-    }
-
-    /// The record region's bytes as the section's header gives them, the
-    /// `recs_len` of [`Blob::z_source_facts`] without the checksum row's
-    /// hash: what the raw-tail form's size is read off where the coding is
-    /// picked again (`zselect::choose_coding`).
-    #[cfg(not(target_family = "wasm"))]
-    #[doc(hidden)]
-    pub fn z_records_len(&self) -> Option<u64> {
-        let (sec, _) = self.flat()?;
-        flatindex::Header::parse(sec).map(|h| h.recs_len as u64)
     }
 
     /// What a form file binds itself to (`ZSource`), or `None` where there is

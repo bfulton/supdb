@@ -547,12 +547,7 @@ impl Reader {
         if div == 0 || !self.shared.zgate.is_raw() {
             return true;
         }
-        let blocks: u64 = self
-            .segs()
-            .iter()
-            .take_while(|s| s.level > 0)
-            .map(|s| s.blocks() as u64)
-            .sum();
+        let blocks = self.state().part_totals.blocks as u64;
         self.state()
             .scans
             .load(AtomicOrdering::Relaxed)
@@ -595,12 +590,7 @@ impl Reader {
         // A store too small for a builder: its run beside the scans costs
         // them more than the builds it saves; the option's doc has the
         // measurement.
-        let blocks: usize = self
-            .segs()
-            .iter()
-            .take_while(|s| s.level > 0)
-            .map(|s| s.blocks())
-            .sum();
+        let blocks: usize = self.state().part_totals.blocks;
         if blocks < self.opts.scan_cache_ahead_min_blocks() {
             return;
         }
@@ -3315,7 +3305,11 @@ impl Db {
                         (Db::name_id(&seg.name), Db::name_end_seq(&seg.name))
                     {
                         let path = self.dir.join(zfile::zpg_name(id, end));
-                        if let Ok(w) = zfile::warm_file(&path, None, true) {
+                        let fits = match &self.maint {
+                            MaintHome::Here(m) => m.z_warm_fits(),
+                            MaintHome::Away(_) => true,
+                        };
+                        if let Ok(w) = zfile::warm_file(&path, None, fits) {
                             ev.warmed(&w);
                         }
                     }

@@ -209,11 +209,14 @@ fn holds(db: &Db, model: &Model, what: &str) {
     }
 }
 
-/// The scans that make a plan of the segment work's, and a commit after
-/// each.
+/// The scans that have the segment work look for a plan, and a commit
+/// after each.
 fn scans_and_commits(db: &mut Db, what: &str) {
     for i in 0..3 {
-        let plans = |db: &Db| db.shared.seal_counts.plans.load(AtomicOrdering::Relaxed);
+        let plans = |db: &Db| {
+            let c = &db.shared.seal_counts;
+            c.plans.load(AtomicOrdering::Relaxed) + c.plans_kept.load(AtomicOrdering::Relaxed)
+        };
         let made = plans(db);
         db.scan(b"", 10, |_, _| ()).unwrap();
         // And what a point read of a store of pieces leaves for the look
@@ -221,7 +224,7 @@ fn scans_and_commits(db: &mut Db, what: &str) {
         SealCounts::add(&db.shared.seal_counts.unshaped, 1);
         db.shared.unshaped_wake.store(true, AtomicOrdering::Release);
         if db.opts.publish_in_background {
-            crate::bytes::wait_for("the plan a scan makes", || plans(db) > made);
+            crate::bytes::wait_for("the look a scan makes", || plans(db) > made);
         } else {
             db.with_maint(|m| {
                 m.idle_plan();
@@ -660,6 +663,20 @@ fn a_piece_over_a_partition_a_merge_is_rewriting_is_not_promoted() {
     plans.unwrap();
     assert!(db.in_flight().1, "premise: the merge still held");
     assert_eq!(db.levels(), (2, 1), "the piece waits for the landing");
+    // The merge's partition is found among the inputs in flight and the
+    // other is not, and a plan beside a damaged input leaves it out.
+    let found = db.with_maint(|m| {
+        let parts: Vec<_> = m.segs().iter().filter(|s| s.level > 0).cloned().collect();
+        let (bare, other): (Vec<_>, Vec<_>) = parts.iter().partition(|s| s.bare);
+        let flying = m.in_flight_inputs();
+        let found = (flying.has(&bare[0].name), flying.has(&other[0].name));
+        m.refused.push((other[0].name.clone(), "damaged".into()));
+        let due = vec![(bare[0].lo.clone(), bare[0].hi.clone())];
+        let (due, _) = m.past_kept_out(due, 1, false);
+        m.refused.pop();
+        Ok((found, due.len()))
+    });
+    assert_eq!(found.unwrap(), ((true, false), 0));
     db.hold_merge_start(false);
     db.settle().unwrap();
     db.flush().unwrap();

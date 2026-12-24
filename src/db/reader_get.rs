@@ -1701,10 +1701,10 @@ impl Reader {
     pub(super) fn recut_sparse(
         &self,
         seg: &Seg,
-        b: usize,
+        (p, b): (usize, usize),
         form: &mut std::sync::Arc<Cached>,
     ) -> bool {
-        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(self.fbytes(form)) {
+        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(p, b, form) {
             return false;
         }
         let Cached::Sparse(sb) = std::sync::Arc::make_mut(form) else {
@@ -4253,8 +4253,14 @@ impl Reader {
                 self.fs().snap_added.borrow_mut().clear();
                 self.fs().snap_stale.borrow_mut().clear();
             }
-            self.fs().pending.borrow_mut().clear();
-            self.drop_blocks_for(1);
+            // A handle's tables stand with its snapshot, and the writes it
+            // has read and not settled with them; the writer's, which the
+            // state's forms are copies of, are `rebase_tables`'s to carry.
+            if stands && self.slot.is_some() && self.fs().cache_used.get() {
+                self.carry_tables(st);
+            } else {
+                self.drop_blocks_for(1);
+            }
             if self.fs().tables.borrow().len() != st.segs.len() {
                 *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
             }

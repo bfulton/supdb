@@ -54,7 +54,8 @@ pub(super) struct AlignedWriter {
     pub(super) ahead: u64,
     /// Bytes the thread waits for the writeback of at a time, for a run
     /// whose table gives its blocks up behind them (`RUN_BACK`); zero for
-    /// none. The thread then starts at two of these.
+    /// none, as from the finish on (`end_waits`). The thread then starts at
+    /// two of these, and is handed the hashing at `ahead` as any is.
     pub(super) back: u64,
     pub(super) helper: Option<WriterHelper>,
     pub(super) helper_done: bool,
@@ -73,8 +74,8 @@ pub(super) struct AlignedWriter {
     pub(super) hashed: std::sync::Arc<AtomicU64>,
     /// The key section's checksum pieces hashed on the writer's own thread
     /// as their bytes are buffered, while they are hot, from the section's
-    /// first piece boundary until the helper is spawned to take over or
-    /// the section ends: a segment too small for the helper -- every
+    /// first piece boundary until the helper takes over, the file an
+    /// `ahead` long, or the section ends: a segment too small for the helper -- every
     /// segment the small rungs' drains close -- had every piece read back
     /// and hashed at its finish instead, 0.3 ms of a drain of 3 at ten
     /// thousand keys. `own_from` is the
@@ -551,20 +552,19 @@ impl AlignedWriter {
                 self.helper_done = true;
                 return Ok(());
             };
-            let hands_over = self.helper_hashes && self.own_on;
-            let own = if hands_over {
+            // One started sooner for its waits is handed the hashing below,
+            // where every other starts: it reads the pieces back from the
+            // file, and the writer has them in hand.
+            let hashes = self.helper_hashes && self.written >= self.ahead;
+            let own = if hashes && self.own_on {
                 self.own_row_so_far()
             } else {
                 None
             };
-            if self.helper_hashes {
+            if hashes {
                 self.own_on = false;
             }
-            let section = if self.helper_hashes {
-                self.section
-            } else {
-                None
-            };
+            let section = if hashes { self.section } else { None };
             let (flushes, hashed) = (self.flushes.clone(), self.hashed.clone());
             // A test's seams choose the thread's body, so a writer with none
             // spawns the thread it always did.
@@ -625,6 +625,16 @@ impl AlignedWriter {
                 f.row_handed();
             }
             self.helper = Some(h);
+        }
+        if self.own_on && self.helper_hashes && self.written >= self.ahead {
+            if let Some(own) = self.own_row_so_far() {
+                self.own_on = false;
+                let s = &self.helper.as_ref().expect("spawned above").shared;
+                *s.row.lock().unwrap_or_else(|e| e.into_inner()) = own.crcs;
+                s.hashed_to.store(own.to, AtomicOrdering::Release);
+                // Last: what the thread reads before the two above.
+                s.hash_from.store(own.from, AtomicOrdering::Release);
+            }
         }
         let h = self.helper.as_mut().expect("spawned above");
         h.shared.landed.store(self.written, AtomicOrdering::Release);
@@ -700,6 +710,16 @@ impl AlignedWriter {
         self.fault |= RUN_ATTN_LOST;
         self.held_err = Some(vault::reworded(&e, e.to_string()));
         e
+    }
+
+    /// The finish begins, behind the run's last commit: no block is given
+    /// up from here, so no writeback is waited for, by the helper or by one
+    /// the finish's own writes would start.
+    pub(super) fn end_waits(&mut self) {
+        self.back = 0;
+        if let Some(h) = &self.helper {
+            h.shared.back.store(0, AtomicOrdering::Relaxed);
+        }
     }
 
     /// The key section starts at `at`, the next byte written: the helper
@@ -1055,14 +1075,14 @@ pub(super) fn run_write_fault(
 }
 
 /// The most a run's helper waits for the writeback of at a time
-/// (`AlignedWriter::back`): one block of the run's table (`STREAM_SHIFT`),
-/// or an eighth of `SegmentOptions::sync_ahead` where that is less. A block
+/// (`AlignedWriter::back`): two blocks of the run's table (`STREAM_SHIFT`),
+/// or a quarter of `SegmentOptions::sync_ahead` where that is less. A block
 /// is given up once the device has taken its bytes, and until then the run
 /// takes a fresh one, every page of it a fault. A wait and not a sync, since
 /// a sync flushes the device and nothing here is acknowledged; where only a
 /// sync says that the bytes were taken (`vault::File::written_back`), the
 /// helper makes the one and leaves the rest to `sync_ahead`'s.
-pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
+pub(super) const RUN_BACK: u64 = 2 << STREAM_SHIFT;
 
 /// The thread behind a segment's writer (`SegmentOptions::sync_ahead`):
 /// it syncs the file whenever `ahead` bytes are on it past what is synced,
@@ -1084,8 +1104,8 @@ pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
 /// then the close's largest piece, 11.5 ms of a 29 ms flush at three
 /// hundred thousand keys, and it moved here for the same reason.
 ///
-/// The thread parks between pieces and is woken by each; told to stop, it
-/// hashes to the section's end and exits. Behind a run it waits for the
+/// The thread parks until a landing owes it work (`HelperShared::owes`);
+/// told to stop, it hashes to the section's end and exits. Behind a run it waits for the
 /// writeback of each `RUN_BACK` too, which gives the run's table its blocks
 /// back and is no sync. A failure of either is kept
 /// for the writer's next sync and for `finish`, each of which answers it
@@ -1104,7 +1124,8 @@ const HELPER_HASHES: usize = 1 << 20;
 
 pub(super) struct HelperShared {
     /// How far behind its writer the thread works (`Behind`); `back` zero
-    /// from where the thread finds that no range is waited for here.
+    /// from where the thread finds that no range is waited for here, or the
+    /// finish wants no block back (`AlignedWriter::end_waits`).
     pub(super) ahead: u64,
     pub(super) back: AtomicU64,
     /// Bytes on the file, as the writer tells it (`AlignedWriter::landed`):
@@ -1688,6 +1709,55 @@ impl RunWalk {
             }
         }
         named
+    }
+
+    /// From where the run's file at `path` may hold bytes a failed sync lost
+    /// while the page cache kept them: the
+    /// place its last marker says a returned sync had covered
+    /// (`DIRECT_MARK_NAMED`), before which only the head is written again;
+    /// the section's start where it has none to say. A marker stands at the
+    /// end of what was committed, so it is looked for from the file's end,
+    /// past the zeroes of room made ahead and no further than
+    /// `LAST_MARK_REACH`.
+    // The door (tests/data/door.txt): a run's file mapped from a handle the door gave.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub(super) fn doubted(path: &Path) -> Result<u64> {
+        const LAST_MARK_REACH: usize = 1 << 20;
+        let base = RunWalk::BASE;
+        let file = vault::open(path)?;
+        if file.len()? <= base as u64 {
+            return Ok(0);
+        }
+        // SAFETY: a read-only view of a file this open holds the store's
+        // lock over, dropped before anything writes it.
+        let map = vault::mapped(unsafe { memmap2::Mmap::map(file.as_os()?) })?;
+        let buf: &[u8] = &map;
+        // A run with no seed has no marker a caller's value cannot forge.
+        let Some((_, _, seed)) = seeded_note_of(buf) else {
+            return Ok(0);
+        };
+        let written = buf.len()
+            - buf
+                .rchunks(8)
+                .take_while(|w| w.iter().all(|&b| b == 0))
+                .map(<[u8]>::len)
+                .sum::<usize>();
+        // The marker's own last bytes may be the zeroes stepped over.
+        let last = (written + DIRECT_MARK_LEN).min(buf.len());
+        let word = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().expect("four"));
+        // Values packed with what reads as a marker each name a batch to
+        // hash: no more is hashed for them than the file holds.
+        let mut left = buf.len();
+        let named = (base.max(last.saturating_sub(LAST_MARK_REACH))..=last - DIRECT_MARK_LEN)
+            .rev()
+            .filter(|&q| buf[q..q + 4] == [0; 4] && buf[q + 4..q + 8] == DIRECT_MARK_NAMED)
+            .find_map(|q| {
+                let batch = (q - base).checked_sub(word(q + 12) as usize)?;
+                left = left.checked_sub(q - base - batch)?;
+                let crc = block::crc32_resume(crc32(&buf[base + batch..q]), &buf[q + 12..q + 24]);
+                (word(q + 8) == crc ^ seed_crc(seed)).then(|| word(q + 20))
+            });
+        Ok(named.map_or(0, |n| base as u64 + n as u64))
     }
 
     /// Whether the key section's header a close wrote stands, and the walk
@@ -3067,8 +3137,14 @@ impl SegmentWriter {
     /// most of the device time of the open of a killed store of three
     /// hundred thousand keys, for bytes the file already held in the
     /// form a segment keeps them.
+    ///
+    /// The finish goes on in `held`, the description the open has had of the
+    /// file from before it gave the file's pages back (`Db::from_device`), so
+    /// that the sync after it hears of what was lost since; opened here for
+    /// a run of this life's own.
     pub(crate) fn resume_run(
         path: &Path,
+        held: Option<vault::File>,
         opts: &SegmentOptions,
         run: &RunWalk,
         run_start: Option<(u64, bool)>,
@@ -3080,7 +3156,7 @@ impl SegmentWriter {
         // open asked this of every run before it changed anything
         // (`Db::run_refusals`), and it is asked again where the cut is.
         run.whole(path)?;
-        let mut file = vault::open_rw(path)?;
+        let mut file = held.map_or_else(|| vault::open_rw(path), Ok)?;
         // What stands past the last good marker is what no returned sync
         // covered (`DIRECT_MARK`), or the index an earlier finish wrote
         // here before a crash took the open that made it.
@@ -4380,6 +4456,7 @@ impl SegmentWriter {
             ));
         }
         self.layout()?;
+        self.out.end_waits();
         let mut bloom: Option<BlockedBloom> = None;
         let steps_on = finish_steps_on();
         let t_finish = std::time::Instant::now();
@@ -4846,9 +4923,9 @@ pub struct SegmentOptions {
     /// shape in two sittings. What the thread's sync saves the close, its
     /// presence beside the writer's last pieces and the finish costs
     /// more at those sizes, by a mechanism the stamps did not name.
-    /// On Linux a run whose commits are not synced starts the thread at two
-    /// megabytes, or a quarter of this where that is less, and syncs no
-    /// sooner: the thread waits for writebacks there, and what they give
+    /// On Linux a run whose commits are not synced starts the thread at four
+    /// megabytes, or half of this where that is less, and syncs and hashes
+    /// no sooner: the thread waits for writebacks there, and what they give
     /// back is the memory of the run's table (`RUN_BACK`).
     pub sync_ahead: u64,
     /// A test's: every fdatasync the helper thread of a writer made with
@@ -5409,11 +5486,12 @@ impl PieceWriter {
     /// run left, its keys deferred to the walk that found them.
     pub(super) fn resume_run(
         path: &Path,
+        held: Option<vault::File>,
         opts: &SegmentOptions,
         run: &RunWalk,
         run_start: Option<(u64, bool)>,
     ) -> Result<PieceWriter> {
-        let w = SegmentWriter::resume_run(path, opts, run, run_start)?;
+        let w = SegmentWriter::resume_run(path, held, opts, run, run_start)?;
         Ok(PieceWriter(
             Box::new(w),
             crate::ordindex::Builder::new(),
@@ -5509,7 +5587,7 @@ impl PieceWriter {
         // Elsewhere nothing waits for a range, and the blocks wait for the
         // syncs (`vault::File::written_back`).
         if cfg!(target_os = "linux") {
-            self.0.out.back = RUN_BACK.min(self.0.out.ahead / 8);
+            self.0.out.back = RUN_BACK.min(self.0.out.ahead / 4);
         }
     }
 

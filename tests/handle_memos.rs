@@ -88,12 +88,13 @@ fn handles(name: &str, stated: Option<u64>) -> (u64, u64, Db) {
     let with = anon();
     println!("{name}: {before} with no handle, {with} with {HANDLES}");
     if stated.is_none() {
-        // One handle's, half a stride, are asked about by themselves: the
-        // look counts its own stride from the last trim.
-        let r = standing.pop().unwrap();
+        // Two handles', more than half a stride, are asked about by
+        // themselves: they are in no count of what the store held, and the
+        // look takes them since the one before.
+        let (r, q) = (standing.pop().unwrap(), standing.pop().unwrap());
         let begun = standing[0].forms_trims_begun();
-        drop(r);
-        common::wait_for("a look for one handle's", || {
+        drop((r, q));
+        common::wait_for("a look for two handles'", || {
             standing[0].forms_trims_begun() > begun
         });
     }

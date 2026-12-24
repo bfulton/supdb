@@ -348,6 +348,12 @@ pub(super) const LOOKS_READER_RESTS: u8 = 3;
 /// ask was noted at.
 pub(super) const REST_HERE: u64 = u64::MAX - 1;
 
+/// `Shared::abandon_at` while the writer waits for an upkeep whose every
+/// form it drops (`Reader::bring_fs_home_to_drop`), and
+/// `FormsState::abandoned` where a step found it: an ask no scan makes
+/// stale, and one that says nothing of the writes outrunning the upkeep.
+pub(super) const DROP_ASKED: u64 = u64::MAX - 2;
+
 /// The builder ahead's word (`Ahead::stop`): told to stop; and, in a store
 /// under a cipher, to rest at each block until it is.
 pub(super) const AHEAD_STOP: u8 = 1;
@@ -757,6 +763,10 @@ pub(super) struct FormsState {
     /// Whether any table holds a block built or patched
     /// since the last publish; the writer's own handle alone sets it.
     pub(super) dirty_any: std::cell::Cell<bool>,
+    /// The blocks marked so (`BlockTable::dirty`), by partition and block,
+    /// each once while its mark stands: what a publish goes over. One whose
+    /// table has gone since is passed over there.
+    pub(super) dirty_blocks: std::cell::RefCell<Vec<(u32, u32)>>,
     /// Whether every block an unsealed key overlays has a
     /// form in this handle's tables, which the state's `forms_complete`
     /// takes at each publish.
@@ -1041,6 +1051,7 @@ impl FormsState {
             clean: std::sync::Arc::new(Cached::Clean),
             emit_offs: std::cell::RefCell::new(Vec::new()),
             dirty_any: std::cell::Cell::new(false),
+            dirty_blocks: std::cell::RefCell::new(Vec::new()),
             tables_complete: std::cell::Cell::new(false),
             #[cfg(debug_assertions)]
             unchecked: std::cell::Cell::new(0),
@@ -3153,15 +3164,36 @@ impl Reader {
 
     #[cold]
     pub(super) fn take_back_fs(&self) -> &FormsState {
-        if let Some(p) = self.bring_fs_home() {
-            // Not beside a panic this thread is unwinding with, where a
-            // second one aborts.
-            if !std::thread::panicking() {
-                std::panic::resume_unwind(p);
-            }
-        }
+        raise_pass(self.bring_fs_home());
         // SAFETY: as in `fs`: filled above.
         unsafe { (*self.fs.0.get()).as_ref().expect("just put back") }
+    }
+
+    /// `bring_fs_home` for a caller that drops every form the upkeep holds:
+    /// the pass in flight is asked to give them up, which it does at its
+    /// next look (`abandon_asked`) and not at its end. Nothing where the
+    /// upkeep is home.
+    #[cold]
+    pub(super) fn bring_fs_home_to_drop(&self) -> Option<ThreadPanic> {
+        if self.fs_home() {
+            return None;
+        }
+        // Over an ask that stood (`Db::ask_abandon`, `Db::unscanned_look`),
+        // which is put back after: its forms go here with the rest, but
+        // the mark a pass that hears it leaves (`Shared::outran_at`) is
+        // still to be made.
+        let ask = &self.shared.abandon_at;
+        let stood = ask.swap(DROP_ASKED, AtomicOrdering::AcqRel);
+        let unwound = self.bring_fs_home();
+        // Withdrawn by the one that made it: a pass that found it leaves it
+        // for a pass begun before the upkeep is home.
+        let _ = ask.compare_exchange(
+            DROP_ASKED,
+            stood,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Relaxed,
+        );
+        unwound
     }
 
     /// This handle's upkeep taken back from the upkeep thread, which has

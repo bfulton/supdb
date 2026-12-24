@@ -77,6 +77,129 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The step the room holds back for what the others may take by the next
+/// reading goes with memory that comes back by more than it: a neighbour that
+/// took much at once and gave it back would hold every top after down for its
+/// one jump. Less, or a fall, leaves it.
+#[test]
+fn the_others_step_goes_with_the_memory_they_give_back() {
+    const MB: u64 = 1 << 20;
+    let d = fresh("step-back");
+    let opts = Options::default();
+    let db = Db::create(&d, opts.clone()).unwrap();
+    let step = &db.shared.table_pool.2.as_ref().unwrap().step;
+    Db::limit_moved(&opts, &db.shared, 1000 * MB);
+    step.store(200 * MB, AtomicOrdering::Relaxed);
+    for (limit, holds) in [(700, 200), (900, 200), (1101, 0)] {
+        Db::limit_moved(&opts, &db.shared, limit * MB);
+        let now = step.load(AtomicOrdering::Relaxed);
+        assert_eq!(now, holds * MB, "a limit of {limit} MiB");
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a store holds goes back, and not its bounds alone, when a neighbour
+/// takes the memory it was sized by: the pools' blocks at the look that reads
+/// it, the tables' at the landings that let them go, and the block cache's at
+/// its next scan.
+#[test]
+fn a_neighbour_that_takes_the_memory_is_given_what_the_store_held() {
+    const LIMIT: u64 = 256 << 20;
+    const LEFT: u64 = 1 << 20;
+    let d = fresh("given-back");
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_room(LIMIT, 0, 0);
+    let opts = Options {
+        zpages: ZPages::Off,
+        zpages_inject: Some(inject.clone()),
+        seal_bytes: 4 << 20,
+        scan_cache_ahead: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut n = 0u32;
+    let mut write = |db: &mut Db, keys: u32| {
+        for _ in 0..keys {
+            n = n.wrapping_add(2_654_435_761);
+            db.append(&n.to_be_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+    };
+    let held = |db: &Db| {
+        let own: std::collections::HashMap<_, _> = db.shared.own().by_owner().into_iter().collect();
+        ["tables", "writer's blocks", "tables' pool", "pieces' pool"].map(|k| own[k])
+    };
+    let scan = |db: &Db| {
+        db.scan(b"", usize::MAX, |_, _| ()).unwrap();
+    };
+    for _ in 0..3 {
+        write(&mut db, 60_000);
+        db.flush().unwrap();
+    }
+    db.settle().unwrap();
+    // Over a live table's keys, which is what the cache is built for.
+    write(&mut db, 20_000);
+    (0..4).for_each(|_| scan(&db));
+    let [_, blocks, pool, _] = held(&db);
+    assert!(blocks > LEFT, "premise: a cache: {:?}", held(&db));
+    assert!(pool > 0, "premise: a pool: {:?}", held(&db));
+
+    // The page cache's own budget, which a cache grows into, with it.
+    inject.set_budget(1);
+    inject.set_room(LIMIT, LIMIT - LEFT, 0);
+    crate::bytes::wait_for("a landing's look at the neighbour", || {
+        write(&mut db, 1);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.shared.mem_limit.load(AtomicOrdering::Relaxed) <= LEFT
+    });
+    // Written and scanned as before.
+    write(&mut db, 20_000);
+    (0..4).for_each(|_| scan(&db));
+    let [tables, blocks, pool, pieces] = held(&db);
+    assert_eq!((pool, pieces), (0, 0), "the pools");
+    assert!(blocks <= LEFT / 8, "the block cache holds {blocks}");
+    assert!(tables <= 16 << 20, "one table and its blocks: {tables}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A block cache's budget may be given as any number: what the caches, the
+/// tables and the plaintext leave one another is held at the type's end, not
+/// carried past it, and a store under one is written and scanned.
+#[test]
+fn a_budget_of_every_bit_is_a_budget() {
+    let opts = Options {
+        scan_cache_bytes: usize::MAX,
+        ..Options::default()
+    };
+    let own = std::sync::Arc::new(StoreBytes::default());
+    own.floored(&opts, 0);
+    own.memos.store(1, AtomicOrdering::Relaxed);
+    assert_eq!(own.lack(), u64::MAX);
+    assert_eq!(own.promised(1 << 20), u64::MAX);
+    assert_eq!(own.grant(1 << 30, true), u64::MAX);
+    #[cfg(feature = "cipher")]
+    assert_eq!(
+        own.plaintext_room(1 << 30, 0),
+        zselect::stated_least(1 << 30)
+    );
+
+    let d = fresh("every-bit");
+    let mut db = Db::create(&d, opts).unwrap();
+    for i in 0..2000u32 {
+        db.append(&i.to_be_bytes(), &[7; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.scan(b"", usize::MAX, |_, _| ()).unwrap(), 2000);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Every owner of the store's memory is out of what a caller's statement
 /// leaves, by its own bytes, and what an owner takes unasked is left to it
 /// by the ones that ask: the tables' room leaves the block caches what they
@@ -147,11 +270,12 @@ fn every_owner_is_out_of_the_memory_stated() {
     // The tables' room: a third of what the others leave, and what each is
     // about to take: as much again as it holds, or what is left of its part
     // (the writer's cache two megabytes, the handles' four, the memos 122);
-    // and no step: what they hold has nothing unseen in it.
+    // and for a step the block the live table comes to its top with: what
+    // they hold has nothing unseen in it.
     let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
     let top =
         |own: &StoreBytes| opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Unread(own));
-    let others = STATED / 20 + ((254 + 2 + 4 + 122) << 20);
+    let others = STATED / 20 + (1 << ARENA_SHIFT) + ((254 + 2 + 4 + 122) << 20);
     assert_eq!(top(&own) as u64, (STATED - others) / 3);
     let grants = || [0, 1].map(|i| own.cache_grants[i].load(at));
     assert_eq!(grants(), [4 * MB, 8 * MB], "what each holds twice");
@@ -162,7 +286,7 @@ fn every_owner_is_out_of_the_memory_stated() {
     own.memos.store(0, at);
     assert_eq!(own.lack(), (20 + 250) << 20);
     let seed = 10 * MB as u64 / 16;
-    let others = STATED / 20 + ((254 - 2 - 4 - 128) << 20) + 2 * seed;
+    let others = STATED / 20 + (1 << ARENA_SHIFT) + ((254 - 2 - 4 - 128) << 20) + 2 * seed;
     assert_eq!(top(&own) as u64, (STATED - others) / 3);
     assert_eq!(grants(), [seed as usize; 2]);
     // Nothing is granted of what the tables have yet, though they are told;
@@ -252,6 +376,140 @@ fn a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more() {
         assert!(held > 8 * seed, "{held}, no more than was granted first");
     }
     drop(handle);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cache at its grant asks for more only where a grant would take it past
+/// being asked again: under so many steps left (`StoreBytes::cache_seed`), two
+/// for the writer's and four for the handles', whose part is of what the
+/// writer's leaves, no call reads the room, and with them one does. A reading
+/// for a cache moves the live table's top, and leaves the next commit an ask
+/// to look.
+#[test]
+fn a_cache_with_nothing_to_be_granted_asks_for_nothing() {
+    let dir = fresh("cache-asks");
+    let opts = Options {
+        memory_budget: Some(256 << 20),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.append(b"key", b"value");
+    db.commit().unwrap();
+    let handle = db.reader().unwrap();
+    let sh = db.r.shared.clone();
+    let (own, at) = (sh.own(), AtomicOrdering::Relaxed);
+    let reads = || sh.table_pool.2.as_ref().unwrap().reads.load(at);
+    let seed = own.cache_seed() as usize;
+    let left = || sh.budget(&db.r.opts).unwrap().budget as usize;
+    let charge = || {
+        let _op = db.op();
+        &db.mem().charge
+    };
+    for (which, r, steps) in [("the writer's", &db.r, 2), ("the handles'", &handle, 4)] {
+        // The cache said to hold its grant, the writer's a quarter of its
+        // part, and the tables all but a little less than the steps.
+        let grants = [4 * seed, own.cache_grants[1].load(at)];
+        own.cache_grants[0].store(grants[0], at);
+        own.writers.fetch_add(grants[0], at);
+        own.handles.fetch_add(grants[1], at);
+        let tables = left() - (steps * seed - seed / 2);
+        own.tables.fetch_add(tables, at);
+        let ask = |times: u32| {
+            let _e = r.entered();
+            for _ in 0..times {
+                r.cache_budget();
+            }
+        };
+        let r0 = reads();
+        ask(100);
+        assert_eq!(reads(), r0, "{which}: asked for what it cannot have");
+        own.tables.fetch_sub(seed, at);
+        charge().asked();
+        assert!(!charge().full(), "{which}: the premise: nothing asked");
+        ask(100);
+        assert_eq!(reads(), r0 + 1, "{which}: one reading for a grant");
+        assert!(charge().full(), "{which}: the commit is to look");
+        own.writers.fetch_sub(grants[0], at);
+        own.handles.fetch_sub(grants[1], at);
+        own.tables.fetch_sub(tables - seed, at);
+    }
+    // From nothing, and with room to spare, a cache that grows a block at a
+    // time asks once a half step of its first and not once a block.
+    for (which, r, count) in [
+        ("the writer's", &db.r, &own.writers),
+        ("the handles'", &handle, &own.handles),
+    ] {
+        own.cache_grants.iter().for_each(|g| g.store(0, at));
+        let r0 = reads();
+        for _ in 0..32 {
+            count.fetch_add(seed / 32, at);
+            let _e = r.entered();
+            r.cache_budget();
+        }
+        let grown = reads() - r0;
+        assert!((1..=3).contains(&grown), "{which}: {grown} readings a step");
+        count.fetch_sub(32 * (seed / 32), at);
+    }
+    drop(handle);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The pieces a stated memory allows to stand are of the statement, and
+/// never of what the caches leave the tables: with the tables' top at nothing
+/// and a merge in flight that does not land, the writer goes on past pieces
+/// it had been allowed, where it waited for every one of them to be merged.
+#[test]
+fn a_cache_that_takes_a_stated_room_leaves_the_pieces_their_allowance() {
+    const MEMORY: u64 = 64 << 20;
+    let dir = fresh("piece-share");
+    let opts = Options {
+        memory_budget: Some(MEMORY),
+        seal_bytes: 1 << 20,
+        seal_max_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    let mut n = 0u32;
+    let mut seal = |db: &mut Db| {
+        for _ in 0..1000 {
+            n = n.wrapping_add(2_654_435_761);
+            db.append(&n.to_be_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    };
+    seal(&mut db);
+    db.settle().unwrap();
+    db.hold_merge_landing(true);
+    let at = AtomicOrdering::Relaxed;
+    sh.own().handles.fetch_add(MEMORY as usize, at);
+    let landed = sh.seal_counts.publishes.load(at);
+    let (done, over) = std::sync::mpsc::channel();
+    let go = sh.clone();
+    let end = std::thread::spawn(move || {
+        // A writer that waits is let go for the test to fail and not hang.
+        let late = over.recv_timeout(std::time::Duration::from_secs(20));
+        Db::set_hold(&go.merge_hold, MERGE_HOLD_LANDING, false);
+        late.is_err()
+    });
+    let mut in_flight = false;
+    for _ in 0..12 {
+        seal(&mut db);
+        in_flight |= sh.in_merge.load(AtomicOrdering::Acquire) > 0;
+    }
+    let _ = done.send(());
+    assert!(!end.join().unwrap(), "a seal waited for the merges");
+    assert!(in_flight, "the premise: a merge in flight");
+    assert!(sh.seal_counts.publishes.load(at) > landed);
+    assert_eq!(room.top.load(at), 0, "the premise: no room for a table");
+    let pieces = MEMORY / 8 / room.piece_bytes;
+    assert_eq!(room.piece_allow.load(at) as u64, pieces);
+    sh.own().handles.fetch_sub(MEMORY as usize, at);
+    db.settle().unwrap();
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -502,7 +760,13 @@ fn a_table_a_pin_holds_and_a_grant_not_taken_are_out_of_the_tables_room() {
                     live.top()
                 }
                 _ => {
-                    assert!(!db.room_floor());
+                    // Past the mark its top set, and short of the top.
+                    let more = 1 << 28;
+                    live.set_room(1 << 30, 0);
+                    live.add(more);
+                    let due = db.room_floor();
+                    live.sub(more);
+                    assert!(!due);
                     live.top()
                 }
             };
@@ -576,4 +840,179 @@ fn a_frozen_table_is_no_pins() {
     assert_eq!(named.map(|t| t.0), Some(counted));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The store's room (`Db::room_of`) and its tables' (`Options::room_top`)
+/// are one: over one reading, what the first leaves is the limit less what
+/// the second counts held, the kernel's own memory in both.
+#[test]
+fn the_stores_room_and_its_tables_are_of_one_reading() {
+    const LIMIT: u64 = 4 << 30;
+    let opts = Options::default();
+    let own = std::sync::Arc::new(StoreBytes::default());
+    let read = Some(
+        zselect::Budget::of(LIMIT, 900 << 20, None)
+            .with_shmem(Some(200 << 20))
+            .with_cache(Some(500 << 20))
+            .with_usage(Some(1470 << 20)),
+    );
+    assert_eq!(
+        read.as_ref().and_then(|b| b.kernel),
+        Some(70 << 20),
+        "the premise"
+    );
+    let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
+    let top = opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Read(&read));
+    let held = pool.2.as_ref().unwrap().held.load(AtomicOrdering::Relaxed);
+    assert_eq!(held, 1170 << 20);
+    assert_eq!(Db::room_of(&opts, 0, read.as_ref()), Some(LIMIT - held));
+    // And what others hold comes off the first top once, with an eighth of
+    // the limit at most for what they may take before the next reading.
+    assert_eq!(top as u64, (LIMIT - held - LIMIT / 8) / 3);
+}
+
+/// A table marked under one limit reads the room no more once the limit is
+/// gone: its top goes with its mark, and a commit is a commit again.
+#[test]
+fn a_limit_that_goes_away_takes_the_tables_mark_with_it() {
+    let dir = fresh("limit-gone");
+    let inject = std::sync::Arc::new(zfile::ZInject::new());
+    inject.set_room(120 << 20, 0, 0);
+    let opts = Options {
+        zpages: ZPages::Off,
+        zpages_inject: Some(inject.clone()),
+        seal_bytes: 64 << 20,
+        seal_max_pct: 0,
+        seal_idle: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"first", b"v");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let look = |db: &Db| {
+        let _op = db.op();
+        (db.mem().charge.top(), db.mem().charge.full())
+    };
+    assert!(look(&db).0 < usize::MAX, "a top to lose");
+    let mut n = 0u32;
+    let mut fill = |db: &mut Db, commits: u32| {
+        for _ in 0..commits * 100 {
+            n += 1;
+            db.put(&n.to_be_bytes(), &[7u8; 1024]);
+            if n.is_multiple_of(100) {
+                db.commit().unwrap();
+            }
+        }
+    };
+    // Past the floor under the limit, with the mark still ahead.
+    fill(&mut db, 20);
+    inject.set_room_unread();
+    // Twelve megabytes on, past the mark the limit left.
+    fill(&mut db, 120);
+    // No limit, no top; and no reading asked for at a commit.
+    assert_eq!(look(&db), (usize::MAX, false));
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The readings of the room a table asks for on its way to its top are
+/// eight at most, one an eighth of it: a reading is the platform's files.
+#[test]
+fn a_table_reads_the_room_eight_times_at_most() {
+    let dir = fresh("readings-a-table");
+    let inject = std::sync::Arc::new(zfile::ZInject::new());
+    inject.set_room(300 << 20, 0, 0);
+    let opts = Options {
+        zpages: ZPages::Off,
+        zpages_inject: Some(inject.clone()),
+        seal_bytes: 256 << 20,
+        seal_max_pct: 0,
+        seal_idle: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"first", b"v");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let reads = |db: &Db| {
+        let room = db.shared.table_pool.2.as_ref().unwrap();
+        room.reads.load(AtomicOrdering::Relaxed)
+    };
+    let seals = |db: &Db| {
+        let c = &db.shared.seal_counts;
+        c.room_seals.load(AtomicOrdering::Relaxed)
+    };
+    let (r0, mut n) = (reads(&db), 0u32);
+    while seals(&db) == 0 {
+        assert!(n < 400_000, "the room seals the table");
+        n += 1;
+        db.put(&n.to_be_bytes(), &[7u8; 1024]);
+        if n % 20 == 0 {
+            db.commit().unwrap();
+        }
+    }
+    // The freeze and its table read beside them.
+    let r = reads(&db) - r0;
+    assert!((4..=10).contains(&r), "{r} readings a table of {n} puts");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Deletes alone, whose records are a third of what they cost a table,
+/// under a small room: the table's own bytes, its index's with them, pass
+/// its top by a block at the most at every write, the index's doubling
+/// among them, and it is sealed ahead of a doubling that has no room.
+#[test]
+fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
+    let mut ahead = 0;
+    for room in (130u64..=250).step_by(10) {
+        let dir = fresh(&format!("deletes-{room}"));
+        let inject = std::sync::Arc::new(zfile::ZInject::new());
+        inject.set_room(room << 20, 50 << 20, 5 << 20);
+        let opts = Options {
+            zpages: ZPages::Off,
+            zpages_inject: Some(inject.clone()),
+            seal_bytes: 64 << 20,
+            seal_max_pct: 0,
+            seal_idle: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        db.put(b"first", b"v");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (mut was, mut slots) = (0, 0);
+        for i in 0..600_000u64 {
+            db.delete(format!("key-{:016}", i * 7919 % 600_000).as_bytes());
+            if i % 50 != 49 {
+                continue;
+            }
+            let (len, now, bytes, top) = {
+                let _op = db.op();
+                let mem = db.mem();
+                let slots = mem.index().map_or(0, |x| x.slots.len());
+                (mem.len(), slots, mem.charge.bytes(), mem.charge.top())
+            };
+            // At a doubling the old index stood beside the new one.
+            let old = if now > slots && len > was {
+                slots * 8
+            } else {
+                0
+            };
+            assert!(
+                bytes + old <= top + (1 << ARENA_SHIFT),
+                "room {room}: {bytes} and {old} over {top} at {len} deletes"
+            );
+            // Sealed since the last look, short of the index's half load.
+            ahead += (len < was && was * 2 < slots && was * 16 >= slots * 7) as u32;
+            (was, slots) = (len, now);
+            if i % 500 == 499 {
+                db.commit().unwrap();
+            }
+        }
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(ahead > 0, "a seal ahead of a doubling");
 }

@@ -6,7 +6,9 @@ name: pair
 # bench/scripts/pair-gate.sh, after the gate has been shown to fail a build
 # made a tenth slower by hand and to pass the head against itself). Run by
 # hand: every pull request's run times the engine against its base as duets
-# (the `perf` job of ci.yml), and this is for a shape those do not take.
+# (the `perf` job of ci.yml), and this is for a shape those do not take, or,
+# with `duets`, for a few of theirs by themselves on several machines: whether
+# a loss that one of them read is the engine's or that machine's.
 # The base left empty is the merge-base of the run's head and main
 # (scripts/base.sh).
 
@@ -25,6 +27,14 @@ on:
         description: 'The rungs, space-separated (empty: 10000 100000)'
         required: false
         default: ''
+      duets:
+        description: "Tests of the `perf` group to make instead, ARM:PASS:SIZE each, space-separated"
+        required: false
+        default: ''
+      machines:
+        description: 'The machines that each make the whole of it, a JSON list'
+        required: false
+        default: '[1]'
 
 permissions:
   contents: read
@@ -36,6 +46,10 @@ jobs:
   pair:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(inputs.machines) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,4 +72,5 @@ jobs:
           PAIR_BASE: ${{ inputs.base }}
           PAIR_AB: ${{ inputs.ab }}
           PAIR_SIZES: ${{ inputs.sizes }}
+          PAIR_DUETS: ${{ inputs.duets }}
         run: sh scripts/check.sh pair

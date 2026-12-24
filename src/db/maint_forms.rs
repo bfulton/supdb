@@ -778,6 +778,7 @@ impl Maint {
             let _op = self.op();
             let mut other = 0u64;
             let mut rows = Vec::new();
+            let in_flight = self.in_flight_inputs();
             for s in self.segs().iter() {
                 if s.level == 0 {
                     other = other.saturating_add(s.data);
@@ -785,7 +786,7 @@ impl Maint {
                 }
                 match s.z.get().filter(|z| !z.damaged()) {
                     Some(z) => {
-                        if self.in_flight_input(&s.name)
+                        if in_flight.has(&s.name)
                             || self.z_finishing(&s.name)
                             || self.z_ahead_holds(&s.name)
                         {
@@ -1151,13 +1152,14 @@ impl Maint {
         }
         let seg = {
             let _op = self.op();
+            let in_flight = self.in_flight_inputs();
             let served: Vec<&std::sync::Arc<Seg>> = self
                 .segs()
                 .iter()
                 .filter(|s| {
                     s.level > 0
                         && s.z.get().is_some_and(|z| !z.damaged())
-                        && !self.in_flight_input(&s.name)
+                        && !in_flight.has(&s.name)
                         && !self.z_finishing(&s.name)
                         && !self.z_ahead_holds(&s.name)
                 })
@@ -1228,14 +1230,16 @@ impl Maint {
             }
         }
         let mut left = Vec::with_capacity(self.z_redrop.len());
-        for (name, due, asked) in std::mem::take(&mut self.z_redrop) {
+        let rows = std::mem::take(&mut self.z_redrop);
+        let in_flight = self.in_flight_inputs();
+        for (name, due, asked) in rows {
             let Some(seg) = segs.iter().find(|s| s.name == name) else {
                 continue;
             };
             if seg.z.get().is_none() {
                 continue;
             }
-            let held = self.in_flight_input(&name)
+            let held = in_flight.has(&name)
                 || self.z_finishing(&name)
                 || self.z_ahead_holds(&name)
                 || self.z_hot_fill_asks.iter().any(|(lo, _)| *lo == seg.lo)
@@ -1396,12 +1400,13 @@ impl Maint {
                 .filter(|s| s.level > 0)
                 .map(|s| s.lo.clone())
                 .collect();
+            let in_flight = self.in_flight_inputs();
             let rows = self
                 .segs()
                 .iter()
                 .filter(|s| {
                     s.level > 0
-                        && !self.in_flight_input(&s.name)
+                        && !in_flight.has(&s.name)
                         && !self.z_finishing(&s.name)
                         && !self.z_ahead_holds(&s.name)
                         && !self.z_builder_holds(&s.name)
@@ -2487,9 +2492,10 @@ impl Maint {
     /// looks with no page more after the last of them -- a device that has
     /// stopped, or a page cache giving the pages up as fast as they come
     /// -- or at `ASK_JOIN_CAP`. Files the page cache cannot hold together
-    /// are not asked for again (`z_cache_holds`), since what the kernel
-    /// left short it had no page for. Once an ask: a settle after it finds
-    /// nothing pending.
+    /// beside what else of the store stands in it are not asked for again
+    /// (`z_cache_holds`), since what the kernel left short it had no page
+    /// for: the ordered indexes, and the raw records no ask drops. Once an
+    /// ask: a settle after it finds nothing pending.
     pub(super) fn z_join_asks(&mut self) {
         if !std::mem::take(&mut self.z_ask_pending) {
             return;
@@ -2506,8 +2512,15 @@ impl Maint {
         // only a partition its form serves: one served raw on purpose
         // (`Options::zpages_hot_raw`) keeps its records.
         let installed = self.zsel.counts().installs > 0;
+        let mut beside = 0.0f64;
         let asked: Vec<Asked> = {
             let _op = self.op();
+            for s in self.segs().iter() {
+                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
+                if s.level == 0 || (installed && s.z.get().is_none()) {
+                    beside += s.records_resident() * s.foot().1 as f64;
+                }
+            }
             self.segs()
                 .iter()
                 .filter(|s| {
@@ -2557,7 +2570,7 @@ impl Maint {
                 }
             }
         };
-        let reask_most = if self.z_cache_holds(size) {
+        let reask_most = if self.z_cache_holds(size.saturating_add(beside as u64)) {
             ASK_JOIN_REASKS
         } else {
             0
@@ -3362,10 +3375,11 @@ impl Maint {
         }
         let (segs, generation) = {
             let _op = self.op();
+            let in_flight = self.in_flight_inputs();
             let segs: Vec<std::sync::Arc<Seg>> = self
                 .segs()
                 .iter()
-                .filter(|s| s.level > 0 && !self.in_flight_input(&s.name))
+                .filter(|s| s.level > 0 && !in_flight.has(&s.name))
                 .filter(|s| {
                     let why = s.z_declined.load(AtomicOrdering::Relaxed);
                     why == 0 || why == zfile::DECLINED_REFUSED
@@ -3556,8 +3570,9 @@ impl Maint {
         let mut c = ZCover::default();
         let _op = self.op();
         let mut missing: Vec<(&std::sync::Arc<Seg>, u64)> = Vec::new();
+        let in_flight = self.in_flight_inputs();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
-            if self.in_flight_input(&seg.name) {
+            if in_flight.has(&seg.name) {
                 continue;
             }
             let why = seg.z_declined.load(AtomicOrdering::Relaxed);
@@ -3853,10 +3868,11 @@ impl Maint {
     /// refused coding: what a buy attaches before it builds.
     pub(super) fn z_unattached_on_disk(&self) -> Vec<std::sync::Arc<Seg>> {
         let _op = self.op();
+        let in_flight = self.in_flight_inputs();
         self.segs()
             .iter()
             .filter(|s| s.level > 0)
-            .filter(|s| !self.in_flight_input(&s.name))
+            .filter(|s| !in_flight.has(&s.name))
             .filter(|s| !self.z_building_ahead(&s.name))
             .filter(|s| s.z.get().is_none())
             .filter(|s| {
@@ -4116,7 +4132,7 @@ impl Maint {
             self.segs()
                 .iter()
                 .filter(|s| s.level > 0)
-                .filter_map(|s| s.blob.for_zfile().z_records_len())
+                .map(|s| s.foot().1)
                 .sum()
         };
         if at_recs == 0 || recs <= at_recs {
@@ -4508,11 +4524,12 @@ impl Maint {
         if held_by != 0 {
             return None;
         }
+        let in_flight = self.in_flight_inputs();
         let mut due: Vec<&std::sync::Arc<Seg>> = self
             .segs()
             .iter()
             .filter(|s| s.level > 0)
-            .filter(|s| !self.in_flight_input(&s.name))
+            .filter(|s| !in_flight.has(&s.name))
             .filter(|s| !self.z_ahead_holds(&s.name))
             .filter(|s| !self.z_finishing(&s.name))
             .filter(|s| !self.z_builder_holds(&s.name))
@@ -4993,16 +5010,40 @@ impl Maint {
     /// since the look before, with no commit and no cache grown or shrunk,
     /// has nothing about to take the memory again (`TrimFor::Quiet`), and
     /// the loop does not sleep for good before one look has found it so
-    /// (`clock_due`).
+    /// (`clock_due`). At most once a period: a loop that looks again at the
+    /// floor calls it each turn, as one that handles left something to look
+    /// at does until the period is up (`fall_asleep`). And only for a store
+    /// that held a stride since its last trim (`Shared::own_bytes`): the
+    /// walk and the trim take the lock of every arena, for as long as what
+    /// the whole program has free in it takes, and a smaller store has left
+    /// it nothing to give back; or for one whose handles left half a stride
+    /// of memos since the last look, which are in no count of what it held.
     pub(super) fn trim_ask(&mut self, now: std::time::Instant) {
         let stride = self.opts.forms_trim_bytes;
         if stride == 0 {
             return;
         }
+        if self
+            .trim_last
+            .is_some_and(|t| now.saturating_duration_since(t) < SHORT_LOOK_PERIOD)
+        {
+            return;
+        }
+        self.trim_last = Some(now);
         // Taken before the look, so that a handle that goes meanwhile is
         // counted toward the next.
         let left = self.shared.handles_freed.swap(0, AtomicOrdering::SeqCst);
-        self.shared.own_bytes(left);
+        IdleCounts::add(&self.shared.idle.trim_asks);
+        let memos = self.shared.memos_freed.swap(0, AtomicOrdering::Relaxed);
+        let memos = {
+            let mut trim = self.shared.trim.lock().unwrap_or_else(|e| e.into_inner());
+            trim.freed = trim.freed.wrapping_add(memos);
+            trim.memos_left()
+        };
+        if self.shared.own_bytes() < stride && memos < stride.div_ceil(2) {
+            self.trim_clock = false;
+            return;
+        }
         let Some(anon) = heap::resident_anon() else {
             return;
         };
@@ -5020,7 +5061,6 @@ impl Maint {
         let trim = {
             let mut trim = self.shared.trim.lock().unwrap_or_else(|e| e.into_inner());
             trim.saw(anon);
-            trim.freed = trim.freed.wrapping_add(left);
             *trim
         };
         self.trim_clock = !stood && trim.could(anon, stride);
@@ -5034,6 +5074,7 @@ impl Maint {
                 .store(true, AtomicOrdering::Release);
         }
         self.shared.trim_wanted.store(true, AtomicOrdering::Release);
+        IdleCounts::add(&self.shared.idle.trim_wants);
         if let Some(t) = self.shared.trim_thread.get() {
             t.unpark();
         }
@@ -5078,7 +5119,7 @@ impl Maint {
             return;
         }
         self.limit_looked = Some(now);
-        let platform = self.shared.budget(&self.opts);
+        let platform = self.shared.budget_of(&self.opts, zfile::Usage::Read);
         self.limit_note(platform.as_ref());
     }
 
@@ -5088,7 +5129,7 @@ impl Maint {
     /// where the platform gives no budget.
     pub(super) fn z_model(&mut self, now: std::time::Duration) -> Option<zselect::Model> {
         let inject = self.opts.inject().cloned();
-        let platform = self.shared.budget(&self.opts);
+        let platform = self.shared.budget_of(&self.opts, zfile::Usage::Read);
         if let Some(b) = &platform {
             self.z_anon_note(b.anon);
         }
@@ -5331,11 +5372,9 @@ impl Maint {
         &self,
         take: impl Fn(ZKind) -> bool,
     ) -> Option<(std::sync::Arc<Seg>, ZKind)> {
+        let in_flight = self.in_flight_inputs();
         for s in self.segs().iter().filter(|s| s.level > 0) {
-            if self.in_flight_input(&s.name)
-                || self.z_ahead_holds(&s.name)
-                || self.z_finishing(&s.name)
-            {
+            if in_flight.has(&s.name) || self.z_ahead_holds(&s.name) || self.z_finishing(&s.name) {
                 continue;
             }
             let why = s.z_declined.load(AtomicOrdering::Relaxed);
@@ -6033,16 +6072,9 @@ impl Maint {
         }
     }
 
-    /// `seg`'s form file read into the page cache on a thread of its
-    /// own at idle priority (`Options::zpages_warm`, `zfile::warm_file`),
-    /// once per process: the segment is marked before the thread starts,
-    /// so the next turn does not pick it again, and a merge that retires
-    /// the partition cancels the job as it cancels a build. Where the form
-    /// files cannot all stand in the page cache at once (`z_cache_holds`)
-    /// none is read: each would push out one read before it, and the reads
-    /// running beside the warm would wait behind the whole of it.
-    pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {
-        seg.z_warmed.store(true, AtomicOrdering::Relaxed);
+    /// Whether a warm reads what is cold of a form file: the live files all
+    /// together within the page cache (`z_cache_holds`), counted where not.
+    pub(super) fn z_warm_fits(&self) -> bool {
         let all = {
             let _op = self.op();
             self.segs()
@@ -6055,6 +6087,20 @@ impl Maint {
         if !fits {
             zfile::ZEvents::add(&self.shared.z.warms_unfit, 1);
         }
+        fits
+    }
+
+    /// `seg`'s form file read into the page cache on a thread of its
+    /// own at idle priority (`Options::zpages_warm`, `zfile::warm_file`),
+    /// once per process: the segment is marked before the thread starts,
+    /// so the next turn does not pick it again, and a merge that retires
+    /// the partition cancels the job as it cancels a build. Where the form
+    /// files cannot all stand in the page cache at once (`z_cache_holds`)
+    /// none is read: each would push out one read before it, and the reads
+    /// running beside the warm would wait behind the whole of it.
+    pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {
+        seg.z_warmed.store(true, AtomicOrdering::Relaxed);
+        let fits = self.z_warm_fits();
         let path = self.dir.join(zfile::zpg_name(id, end));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = cancel.clone();

@@ -7691,8 +7691,8 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
     }
     // Files the page cache cannot hold are not read: at a budget a byte
     // under the file the warm runs and reads nothing, counted.
-    evict(&file);
-    {
+    for background in [true, false] {
+        evict(&file);
         let len = std::fs::metadata(&file).unwrap().len();
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_budget(len - 1);
@@ -7700,6 +7700,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
             &dir,
             forced_files(|o| {
                 wide(o);
+                o.publish_in_background = background;
                 o.zpages_eager = false;
                 o.zpages_inject = Some(inject);
             }),
@@ -7712,7 +7713,7 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         assert_eq!(
             (c.warms, c.warms_unfit, c.warm_bytes, c.warm_skipped),
             (1, 1, 0, len),
-            "{c:?}"
+            "background {background}: {c:?}"
         );
         let after = resident(&file);
         witness.holds("the file the warm left");
@@ -13244,7 +13245,9 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
 /// (`ZInject::hold_asked`): with every look reading nothing resident it
 /// asks again as often as it may and gives up at the looks a stall is after
 /// the last, and files the budget cannot hold together it asks for no more
-/// (`Case::Unfit`). A settle before any ask and a settle after the wait look at
+/// (`Case::Unfit`), nor files it cannot hold beside the ordered indexes
+/// (`Case::Beside`) or a sealed piece (`Case::Piece`) that stand in the
+/// cache; the records an ask drops first take no room (`Case::Held`). A settle before any ask and a settle after the wait look at
 /// nothing, and the store reads as it did throughout.
 ///
 /// The test's own drop is advice too, and skips a page dirty, locked by a
@@ -13261,11 +13264,22 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         Short,
         Held,
         Unfit,
+        Beside,
+        Piece,
     }
-    for case in [Case::Evicted, Case::Short, Case::Held, Case::Unfit] {
+    for case in [
+        Case::Evicted,
+        Case::Short,
+        Case::Held,
+        Case::Unfit,
+        Case::Beside,
+        Case::Piece,
+    ] {
         let what = format!("settle joins asks, {case:?}");
-        let (dir, mut db, model, inject, raw) =
+        let (dir, mut db, mut model, inject, raw) =
             land_store_with(&format!("auto-join-asks-{case:?}"), 50, |o| {
+                o.l0_trigger = 64;
+                o.merge_plan_idle = false;
                 // The swap at the crossing before any buy, as the
                 // crossing's own test has it.
                 o.zpages_cover_resident = false;
@@ -13356,8 +13370,54 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             by_file(),
             form_files(&dir)
         );
-        if matches!(case, Case::Held | Case::Unfit) {
+        if matches!(case, Case::Held | Case::Unfit | Case::Beside | Case::Piece) {
             inject.hold_asked(100);
+        }
+        if case == Case::Held {
+            // The records the asks would drop stand, and take no room from
+            // the files.
+            let mut seen = 0usize;
+            db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            assert_eq!(seen, model.len(), "{what}");
+            let (_, ords) = resident_under(&dir, "ord-");
+            let (_, records) = resident_under(&dir, "par-");
+            assert!(records > size / 2, "{what}: premise, {records} of {size}");
+            inject.set_budget(size + ords + records / 4);
+        }
+        if case == Case::Beside {
+            // The files alone fit, and not beside the ordered indexes that
+            // stand in the cache.
+            let mut seen = 0usize;
+            db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            assert_eq!(seen, model.len(), "{what}");
+            let (_, ords) = resident_under(&dir, "ord-");
+            assert!(ords > 0, "{what}: premise, the indexes stand in the cache");
+            inject.set_budget(size + ords / 2);
+        }
+        if case == Case::Piece {
+            // Nor beside the records of a sealed piece: the partitions'
+            // own are out, and would not count in if they stood.
+            for p in common::store_paths(&dir) {
+                if p.extension().is_some_and(|e| e == "sup") {
+                    unmap_pages(&p);
+                    evict(&p);
+                }
+            }
+            let keys: Vec<Vec<u8>> = model.keys().take(2000).cloned().collect();
+            let mut rng = Rng(0x4AB);
+            for k in keys {
+                let v = suite_value(&mut rng);
+                db.append(&k, &v);
+                model.get_mut(&k).unwrap().push(v);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            let mut seen = 0usize;
+            db.scan(b"", 2000, kv(&mut |_, _| seen += 1)).unwrap();
+            let (_, ords) = resident_under(&dir, "ord-");
+            let (_, piece) = resident_under(&dir, "seg-");
+            assert!(piece > 0, "{what}: premise, a piece stands in the cache");
+            inject.set_budget(size + ords + piece / 2);
         }
         if case == Case::Unfit {
             inject.set_budget(size - 1);
@@ -13388,9 +13448,10 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
                     "{what}: the asks again and the stall's looks: {c:?}"
                 );
             }
-            Case::Unfit => {
-                // More than the page cache can hold: nothing is asked for
-                // again, and the wait is the looks a stall is.
+            Case::Unfit | Case::Beside | Case::Piece => {
+                // More than the page cache can hold, alone or beside what
+                // stands in it: nothing is asked for again, and the wait is
+                // the looks a stall is.
                 assert_eq!(
                     (c.ask_joins, c.ask_join_reasks, c.ask_join_polls),
                     (1, 0, 10),
@@ -13921,18 +13982,31 @@ fn the_sample_waits_for_a_seal_in_flight_where_the_controller_suspects_at_the_cr
 /// at the same size: grown, the partitions built after the growth are
 /// block-coded and the ones served before it keep their raw tails;
 /// rewritten, nothing is taken back and every build is raw-tailed. The
-/// reads answer the model through both.
+/// reads answer the model through both. Under a cipher too, where a reader
+/// lends no key section whole.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_raw_tail_pick_is_taken_back_once_the_store_grows_past_the_fill_share() {
-    for grow in [true, false] {
-        let what = format!("grow {grow}");
+    for (grow, cipher) in [(true, false), (false, false), (true, true)] {
+        if cipher && !cfg!(feature = "cipher") {
+            continue;
+        }
+        let what = format!("grow {grow} cipher {cipher}");
         let (dir, mut db, mut model, inject) = auto_store_with(
-            &format!("coding-repick-{grow}"),
+            &format!("coding-repick-{grow}-{cipher}"),
             1 << 40,
             0.0,
             FAULT_1MS,
-            |o| o.zpages_build_eager = true,
+            |o| {
+                o.zpages_build_eager = true;
+                #[cfg(feature = "cipher")]
+                if cipher {
+                    o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+                        common::Gcm::new(&[0x5a; 32]),
+                        common::Gcm::new,
+                    ));
+                }
+            },
             |_| {},
         );
         // A reader before the pick, which the raw tails wait for.
@@ -18463,7 +18537,8 @@ fn filling_store(name: &str) -> FillingStore {
 /// A settle that waits for the form files a rewarm asked for asks nothing of
 /// a partition the hot-raw policy serves raw, one released since the rewarm
 /// asked for its file included: its form file's pages were dropped for its
-/// raw form's, and stay out.
+/// raw form's, and stay out. Its raw pages are out of the room the files
+/// waited for are asked again in.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_settle_asks_no_form_file_back_of_a_partition_served_raw() {
@@ -18525,6 +18600,21 @@ fn a_settle_asks_no_form_file_back_of_a_partition_served_raw() {
         assert_eq!(cached(f), 0, "{}: asked back: {c:?}", f.display());
     }
     assert!(cached(&served[0]) > 0, "the one asked for is in: {c:?}");
+    // The raw pages the released are read from stand in the cache: files
+    // that do not fit beside them are not asked for again.
+    rewarm(&db, &served[..1], "one that serves, again");
+    db.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    let forms: u64 = served.iter().map(common::store_len).sum();
+    let (_, ords) = resident_under(&dir, "ord-");
+    inject.hold_asked(100);
+    inject.set_budget(forms + ords + raw_one / 2);
+    db.settle().unwrap();
+    let after = db.zpage_counts();
+    assert_eq!(
+        (after.ask_joins, after.ask_join_reasks - c.ask_join_reasks),
+        (2, 0),
+        "no room beside the raw pages: {after:?}"
+    );
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

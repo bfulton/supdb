@@ -428,6 +428,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
+            part_totals: cur.part_totals,
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -826,12 +827,7 @@ impl Db {
             self.seal_life = life;
             self.seal_since_scan = 0;
         }
-        let keys: usize = self
-            .segs()
-            .iter()
-            .filter(|s| s.level > 0)
-            .map(|s| s.blob.keys())
-            .sum();
+        let keys: usize = self.state().part_totals.keys;
         let scans = reads_around(life, self.seal_since_scan, keys);
         if !scans {
             self.shared
@@ -2197,6 +2193,7 @@ impl Db {
             mean_key_bytes: cur.mean_key_bytes,
             store_bytes: cur.store_bytes,
             data_bytes: cur.data_bytes,
+            part_totals: cur.part_totals,
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
@@ -2329,7 +2326,7 @@ impl Db {
     /// The memory a store whose owners hold `own` may have by a reading of
     /// the platform, the seam's where a test has set one: the limit less
     /// what others hold of it that the kernel cannot take back, the rest of
-    /// the process and the group's other processes. A neighbour with two
+    /// the process, the group's other processes and the kernel's own. A neighbour with two
     /// gigabytes of four leaves the store eighths of two, and not of four.
     /// Shared memory is not told apart from a cipher's plaintext, so a store
     /// under one leaves it out. A memory stated is the store's whole.
@@ -2350,7 +2347,11 @@ impl Db {
             Encryption::Cipher(_) => 0,
             _ => b.shmem.unwrap_or(0),
         };
-        let others = b.anon.saturating_add(shmem).saturating_sub(own);
+        let others = b
+            .anon
+            .saturating_add(shmem)
+            .saturating_add(b.kernel.unwrap_or(0))
+            .saturating_sub(own);
         Some(b.limit.saturating_sub(others))
     }
 
@@ -2398,6 +2399,12 @@ impl Db {
         }
         if let Some(room) = &shared.table_pool.2 {
             room.reach.store(0, AtomicOrdering::Relaxed);
+            // More given back than the others took at once: their step is
+            // of memory they no longer hold, and is read afresh.
+            let was = shared.mem_limit.load(AtomicOrdering::Relaxed);
+            if limit.saturating_sub(was) > room.step.load(AtomicOrdering::Relaxed) {
+                room.step.store(0, AtomicOrdering::Relaxed);
+            }
         }
         shared.mem_limit.store(limit, AtomicOrdering::Relaxed);
     }
@@ -2434,9 +2441,13 @@ impl Db {
     /// ask stale.
     pub(super) fn ask_abandon(opts: &Options, shared: &Shared, st: &State, keep: Option<Keep>) {
         if matches!(opts.upkeep, Upkeep::Background(_)) && st.keeps_short(keep, shared) {
-            shared
-                .abandon_at
-                .store(shared.scans_all(), AtomicOrdering::Release);
+            // Not over the ask of a writer waiting to drop them all, which
+            // no scan makes stale (`DROP_ASKED`).
+            let _ = shared.abandon_at.try_update(
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+                |at| (at != DROP_ASKED).then(|| shared.scans_all()),
+            );
         }
     }
 
@@ -2491,7 +2502,8 @@ impl Db {
         let bounds: Option<Vec<_>> = {
             next.segs[..np]
                 .iter()
-                .map(|seg| ctx.table_bounds(seg, l0).ok())
+                .zip(pieces_met(&next.segs[..np], l0).iter())
+                .map(|(seg, met)| ctx.table_bounds(seg, l0, met).ok())
                 .collect()
         };
         drop(ctx);
@@ -2601,6 +2613,7 @@ impl Db {
                 mean_key_bytes: cur.mean_key_bytes,
                 store_bytes: cur.store_bytes,
                 data_bytes: cur.data_bytes,
+                part_totals: cur.part_totals,
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
