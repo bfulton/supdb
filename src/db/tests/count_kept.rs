@@ -179,6 +179,81 @@ fn a_count_beside_a_write_not_yet_logged_is_its_commits() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A handle under `Isolation::Dirty` counts what it reads beside a write of
+/// the key still being made: at the writer's stop between the chain's head
+/// and the entry's count, and with the writer gone on, once the count has
+/// looked at the head, to its stop between the count and the mark.
+#[test]
+fn a_dirty_count_beside_a_write_still_being_made_is_what_a_read_hands_over() {
+    use std::sync::mpsc::channel;
+    let minute = std::time::Duration::from_secs(60);
+    let mut wrong = Vec::new();
+    for write in 0..3 {
+        for goes_on in [false, true] {
+            let (d, mut db) = store(&format!("count-dirty-{write}-{goes_on}"));
+            for _ in 0..5 {
+                db.append(b"a", b"sealed");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            for _ in 0..20 {
+                db.append(b"a", b"v");
+            }
+            db.commit().unwrap();
+            // Staged, so that the log's last write is one of the key's.
+            db.append(b"a", b"v");
+            let mut h = db.reader().unwrap();
+            h.set_isolation(Isolation::Dirty);
+            assert_eq!(h.count(b"a").unwrap(), 26, "premise: it sees the staged");
+            let (stored, head) = channel::<()>();
+            let (go, gone) = channel::<()>();
+            let (counted, half) = channel::<()>();
+            let (free, freed) = channel::<()>();
+            let writer = std::thread::spawn(move || {
+                set_look(At::HeadStored, move || {
+                    stored.send(()).unwrap();
+                    let _ = gone.recv_timeout(minute);
+                    set_look(At::Counted, move || {
+                        let _ = counted.send(());
+                        let _ = freed.recv_timeout(minute);
+                    });
+                });
+                match write {
+                    0 => db.append(b"a", b"w"),
+                    1 => db.put(b"a", b"w"),
+                    _ => db.delete(b"a"),
+                }
+                db
+            });
+            head.recv_timeout(minute).unwrap();
+            let read = h.read_all(b"a", |_| {}).unwrap();
+            assert_eq!(read, [27, 1, 0][write], "premise: the write is read");
+            let go = Rc::new(go);
+            if goes_on {
+                let go = go.clone();
+                // Where the count takes the entry's word at all.
+                set_look(At::CountHead, move || {
+                    let _ = go.send(());
+                    let _ = half.recv_timeout(minute);
+                });
+            }
+            let count = h.count(b"a").unwrap();
+            set_look(At::CountHead, || {});
+            let _ = go.send(());
+            let _ = free.send(());
+            let db = writer.join().unwrap();
+            if count != read {
+                wrong.push((write, goes_on, count, read));
+            }
+            assert_eq!(h.count(b"a").unwrap(), read, "{write} {goes_on}");
+            drop(h);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    assert!(wrong.is_empty(), "write, goes on, count, read: {wrong:?}");
+}
+
 /// However a key's tombstone came to its chain, a count knows it and leaves
 /// the sealed values out: a put or a delete that began the chain, and one
 /// that came to a key only appended to. One that has none adds them.

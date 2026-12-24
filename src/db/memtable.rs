@@ -5976,6 +5976,8 @@ impl MemTable {
                 None => self.push_tomb(w.by_ref(), prev),
             };
             e.head.store(off + 1, AtomicOrdering::Release);
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::HeadStored);
             // After the head and before the log, each with a release
             // (`count_kept`).
             match value {
@@ -5984,14 +5986,16 @@ impl MemTable {
                         e.count.load(AtomicOrdering::Relaxed) + 1,
                         AtomicOrdering::Release,
                     );
+                    #[cfg(test)]
+                    super::dirty::look(super::dirty::At::Counted);
                 }
                 None => {
                     e.count.store(0, AtomicOrdering::Release);
+                    #[cfg(test)]
+                    super::dirty::look(super::dirty::At::Counted);
                     e.tomb.store(true, AtomicOrdering::Release);
                 }
             }
-            #[cfg(test)]
-            super::dirty::look(super::dirty::At::Counted);
             self.log_write(w, id, false);
             return;
         }
@@ -6132,7 +6136,11 @@ impl MemTable {
                 }
                 let off = self.push_tomb_chunk(w.by_ref(), head, value);
                 e.head.store(off + 1, AtomicOrdering::Release);
+                #[cfg(test)]
+                super::dirty::look(super::dirty::At::HeadStored);
                 e.count.store(1, AtomicOrdering::Release);
+                #[cfg(test)]
+                super::dirty::look(super::dirty::At::Counted);
                 e.tomb.store(true, AtomicOrdering::Release);
                 self.log_write(w, id, false);
                 return false;
@@ -7374,13 +7382,17 @@ impl MemTable {
 
     /// The live values of `key`'s chain and whether a tombstone ends it,
     /// from the entry; `None` where the entry does not say it of `wm`: a
-    /// chunk at or past `wm` heads the chain, another thread writes the
-    /// key, or the table is not the one writer's hashed one.
+    /// chunk at or past `wm` heads the chain, or for a handle one at or
+    /// past the last commit's watermark, another thread writes the key, or
+    /// the table is not the one writer's hashed one.
     ///
     /// The head, the count and the tombstone's mark are three words, and a
-    /// handle reads them beside the writer. A head below `wm` was logged,
-    /// with its count and its mark, before `wm` was published, so what is
-    /// read is of that head or of a later write. A later write's is seen by
+    /// handle reads them beside the writer. A head below a commit's
+    /// watermark was logged, with its count and its mark, before the
+    /// watermark was published, so what is read is of that head or of a
+    /// later write. A dirty handle's `wm` says less: it may end at a write
+    /// still being made (`written_at`), whose count and mark are not stored
+    /// yet, so a staged head is walked. A later write's is seen by
     /// its head, which was stored before them -- or, where a rollback has
     /// put the old head back since, by the log, which had the write before
     /// the rollback began.
@@ -7394,6 +7406,9 @@ impl MemTable {
         let log = self.log_len();
         let head = e.chain_head();
         if head == NO_CHUNK || head >= wm {
+            return None;
+        }
+        if wm != SEE_ALL && head >= self.committed_at().2 {
             return None;
         }
         #[cfg(test)]

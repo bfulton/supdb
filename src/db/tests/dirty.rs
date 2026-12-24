@@ -24,8 +24,11 @@ pub(super) enum At {
     CountHead,
     /// The same count between what it read and its look at the head again.
     CountRead,
-    /// The writer with a write in its key's entry and not yet in the log
-    /// (`MemTable::write`).
+    /// The writer with a write at its key's head, the entry's count and mark
+    /// still those of the write before it (`MemTable::write`, `put_with`).
+    HeadStored,
+    /// The writer with the write's count stored too, and neither the mark of
+    /// its tombstone nor its log entry.
     Counted,
     /// The writer with a commit's batch lent to the upkeep and not yet
     /// synced (`Db::commit`).
