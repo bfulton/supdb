@@ -2948,7 +2948,10 @@ mod tests {
         // SAFETY: the block just mapped, this test's alone.
         unsafe { populate_write(p, HUGE) };
         let slow = HUGE_WAIT + std::time::Duration::from_nanos(1);
-        for (took, large) in [(slow, true), (HUGE_WAIT, true), (slow, true)] {
+        // Under the emulator no block reads as whole, so the page between the
+        // two slow ones begins nothing anew.
+        let anew = !cfg!(supdb_emulated);
+        for (took, large) in [(slow, true), (HUGE_WAIT, true), (slow, anew)] {
             let whole = src.came_whole(p, HUGE, took);
             assert_eq!((whole, pool.large()), (!cfg!(supdb_emulated), large));
         }
