@@ -2802,7 +2802,6 @@ impl Maint {
                 .collect::<Vec<_>>()
         );
         let mean_key_bytes = Db::mean_key_bytes_of(&segs);
-        let store_bytes = Db::store_bytes_of(&self.dir, &segs);
         let data_bytes = Db::data_bytes_of(&segs);
         self.shared
             .raw_ahead
@@ -2877,7 +2876,6 @@ impl Maint {
                     cur.replaced_after(swapped_live.then_some(&cur.mem), from),
                 ),
                 mean_key_bytes,
-                store_bytes,
                 data_bytes,
                 l0_aligned,
                 parts,
