@@ -217,10 +217,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   21.3M of its 30M pairs when it was stopped at one hour, at about 2,700 a
   second. RocksDB's four arms, FASTER and `supdb-heldpart` are unmeasured there,
   and the stores took 17.5 GB at most (`sh bench/scripts/ooc.sh 1073741824
-  --bottom 30000000 --top 30000000 --reps 1`, at `14b280ceb`). Done when the arms
-  are split over machines of one processor model with `supdb` on each, a row
-  says that it is one part of several, a single round gives no verdict, and the
-  row is committed.
+  --bottom 30000000 --top 30000000 --reps 1`, at `14b280ceb`). The entry above
+  asks for more at this size and waits on this one. To be taken the row is split
+  by engine over machines of one processor model, with `supdb` on each to show
+  that they read alike. Done when a row says that it is one part of several, a
+  cell of one round has no verdict, the pages read the parts as one row, and the
+  parts are committed, of one commit and with every arm of the roster in them.
 - **The comparators beside their own tools.** The check that holds LMDB and
   RocksDB to `lmdb_bench` and `db_bench` (`comparators.yml`) does not pass
   reliably: RocksDB's load and LMDB's one-thread reads have each fallen under
