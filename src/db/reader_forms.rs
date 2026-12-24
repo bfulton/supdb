@@ -5239,8 +5239,9 @@ impl Reader {
             fs.seeks_planned.set(fs.seeks_planned.get() + planned);
         }
         // By partition and then by position: a cut packs the rank it is
-        // taken at, and a cut left unresolved sorts after its block's
-        // resolved ones, so one block's keys stay contiguous.
+        // taken at, and a cut left unresolved sorts as its block's last
+        // record does, before a key created past that one, so one block's
+        // keys stay contiguous.
         resolved.sort_unstable_by_key(|r| {
             let c = if r.2 == LAZY_CUT {
                 ((u64::from(r.1) * CACHE_BLOCK as u64 + CACHE_BLOCK as u64 - 1) << 1) | 1
@@ -5501,9 +5502,8 @@ impl Reader {
                     && !self.cache_over_binds()
                     // A damaged block's records are in no copy.
                     && !table.is_unbuildable(b)
-                    // And a write with its cut left, the last of its
-                    // block's as they sort, drops the form.
-                    && resolved[group_end - 1].2 != LAZY_CUT
+                    // And a write with its cut left drops the form.
+                    && resolved[i..group_end].iter().all(|r| r.2 != LAZY_CUT)
                 {
                     self.convert_settled(at, b, table);
                     // The walk a patch left the fill where it left a form

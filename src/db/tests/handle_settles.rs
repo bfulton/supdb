@@ -11,11 +11,11 @@ fn key(k: u32) -> Vec<u8> {
     key
 }
 
-/// A handle's scan files a write into a block it holds no form of by the
-/// heads alone, reading no record for it. Of the writes over forms it
-/// resolves so many out of core and drops the form under each past them; a
-/// settle of fewer drops none, and no settle does in core. The handle answers
-/// what was written each time.
+/// Out of core a handle's scan files a write into a block it holds no form
+/// of by the heads alone, reading no record for it. Of the writes over forms
+/// it resolves so many and drops the form under each past them; a settle of
+/// fewer drops none. In core no settle files a write so or drops a form. The
+/// handle answers what was written each time.
 #[test]
 fn a_handles_settle_reads_no_more_records_than_its_bound() {
     const KEYS: u32 = 32_000;
@@ -52,17 +52,20 @@ fn a_handles_settle_reads_no_more_records_than_its_bound() {
         db.flush().unwrap();
         db.shared.zgate.store(gate);
         assert!(db.levels().0 >= 4, "premise: partitions apart");
-        // A write into each of the blocks named, at a rank of its own in each.
-        let mut round = |db: &mut Db, blocks: std::ops::Range<u32>, v: &[u8]| {
+        // A write into each of the blocks named, at a rank of its own in each,
+        // or as many as `each` says past that one.
+        let mut round = |db: &mut Db, blocks: std::ops::Range<u32>, each: u32, v: &[u8]| {
             for b in blocks {
-                let k = key(b * 64 + 1 + b * 7 % 62);
-                db.put(&k, v);
-                model.insert(k, v.to_vec());
+                for n in 0..each {
+                    let k = key(b * 64 + 1 + (b * 7 + n) % 62);
+                    db.put(&k, v);
+                    model.insert(k, v.to_vec());
+                }
             }
             db.commit().unwrap();
             model.clone()
         };
-        round(&mut db, 0..BLOCKS, b"first");
+        round(&mut db, 0..BLOCKS, 1, b"first");
         let h = db.reader().unwrap();
         let whole = |want: &BTreeMap<Vec<u8>, Vec<u8>>, at: &str| {
             let mut got = Vec::new();
@@ -79,22 +82,25 @@ fn a_handles_settle_reads_no_more_records_than_its_bound() {
         // Forms of the first partition's first blocks alone, and a write into
         // every block.
         nudge();
-        let want = round(&mut db, 0..BLOCKS, b"second");
+        let want = round(&mut db, 0..BLOCKS, 1, b"second");
         nudge();
         let (filed, dropped) = counts();
         assert_eq!(dropped, 0, "{what}: a form dropped of few");
-        // But the few whose heads tie a sample's.
-        assert!(filed > u64::from(BLOCKS) * 9 / 10, "{what}: {filed}");
+        match gate == CENSUS {
+            // But the few whose heads tie a sample's.
+            true => assert!(filed > u64::from(BLOCKS) * 9 / 10, "{what}: {filed}"),
+            false => assert_eq!(filed, 0, "{what}"),
+        }
         whole(&want, "past the blocks with no form");
 
         // A form of every block, and fewer writes than the bound.
-        let want = round(&mut db, 0..100, b"third");
+        let want = round(&mut db, 0..100, 1, b"third");
         nudge();
         assert_eq!(counts(), (filed, 0), "{what}: fewer than the bound");
         whole(&want, "past a settle under the bound");
 
         // And more.
-        let want = round(&mut db, 0..BLOCKS, b"fourth");
+        let want = round(&mut db, 0..BLOCKS, 1, b"fourth");
         nudge();
         let (more, dropped) = counts();
         let past = u64::from(BLOCKS - HANDLE_EXACT_MOST);
@@ -108,12 +114,25 @@ fn a_handles_settle_reads_no_more_records_than_its_bound() {
         }
         whole(&want, "past a settle over the bound");
 
-        // And as many once the store is in core.
-        db.shared.zgate.store(RAW);
-        let before = counts().1;
-        let want = round(&mut db, 0..BLOCKS, b"fifth");
+        // Past the bound in blocks written densely: a form the settle drops
+        // is not made a copy first, as one it patches is.
+        let copied = || h.shared.settle_converted.load(AtomicOrdering::Relaxed);
+        let before = copied();
+        round(&mut db, 0..HANDLE_EXACT_MOST + 40, 1, b"few");
+        let want = round(&mut db, HANDLE_EXACT_MOST + 60..BLOCKS, 24, b"many");
         nudge();
-        assert_eq!(counts().1, before, "{what}: dropped in core");
+        match gate == CENSUS {
+            true => assert_eq!(copied(), before, "{what}: copies of forms dropped"),
+            false => assert!(copied() > before + 100, "{what}: premise: copies made"),
+        }
+        whole(&want, "past a settle of dense writes");
+
+        // And as many as before once the store is in core.
+        db.shared.zgate.store(RAW);
+        let before = counts();
+        let want = round(&mut db, 0..BLOCKS, 1, b"fifth");
+        nudge();
+        assert_eq!(counts(), before, "{what}: filed so or dropped in core");
         whole(&want, "past a settle in core");
         drop(h);
         drop(db);

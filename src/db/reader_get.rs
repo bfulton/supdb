@@ -1682,11 +1682,15 @@ impl Reader {
                 }
             },
             // A raw partition's from the samples alone
-            // (`Options::settle_lazy_raw`), and a caller's handle's always:
-            // its scan settles every write of the store since its last,
-            // wherever its own range lies, and the exact resolve reads the
-            // record of each key whose head ties, an update's always.
-            None => sampled(self.opts.settle_lazy_raw || self.slot.is_some())?,
+            // (`Options::settle_lazy_raw`), and for a caller's handle out of
+            // core, whose settle has a bound: its scan settles every write of
+            // the store since its last, wherever its own range lies, and the
+            // exact resolve reads the record of each key whose head ties, an
+            // update's always.
+            None => {
+                let bound = self.fs().exact_left.get() != u32::MAX;
+                sampled(self.opts.settle_lazy_raw || bound)?
+            }
         };
         let tables = self.fs().tables.borrow();
         let held = tables.get(at)?.borrow();
