@@ -2754,7 +2754,13 @@ impl Db {
             // jobs it never took, a closed run's writer among them, go
             // with the channel's last sender: dropped, they write nothing.
             // SAFETY: as above.
-            MaintHome::Away(a) => drop(unsafe { std::ptr::read(&a.tx) }),
+            // And its handle, ended as it is: a thread nobody detaches or
+            // joins keeps its stack mapped, and a test binary that leaves a
+            // store so at every cut of a history runs out of mappings.
+            MaintHome::Away(a) => unsafe {
+                drop(std::ptr::read(&a.tx));
+                drop(std::ptr::read(&a.handle));
+            },
         }
         // SAFETY: `me` is never dropped, and nothing of the store runs:
         // each field is read here once and closed once.
@@ -2772,6 +2778,9 @@ impl Db {
             }
             drop(std::ptr::read(&me.loose_runs));
             drop(std::ptr::read(&me.drain_run));
+            if let Some(u) = &me.upkeeper {
+                drop(std::ptr::read(&u.handle));
+            }
         }
         me.lock.release();
         // The lock's own descriptions last, `LOCK`'s and the directory's, as
