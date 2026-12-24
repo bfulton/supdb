@@ -408,9 +408,7 @@ scan_at_probe::scans
 # value keeps its length, and 46.3 and 32.9 fewer where it does not and over a
 # key appended to.
 +shared_rmw: supdb::db::Reader::rmw 5
-+shared_rmw: __memcpy_avx_unaligned_erms 22
 +shared_rmw_resized: supdb::db::Reader::rmw 34
-+shared_rmw_appended: __memcpy_avx_unaligned_erms 8.1
 # The first lengths of a writer's ranges are walked in place of a tree looked
 # through twice, so a writer whose values change length reuses what it leaves.
 +shared_rmw_appended: supdb::db::MemTable::chunks_shared 0.64
