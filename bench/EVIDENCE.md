@@ -31,7 +31,7 @@ its `sync` writing no log: small buffers over RocksDB's own, at ten
 thousand, a hundred thousand and a million keys, load in order 0.92x-0.98x,
 1.27x-1.30x and 1.20x-1.54x and shuffled 1.17x-1.23x, 1.76x-1.97x and
 1.87x-1.98x, update beside a reader 1.42x-2.22x and read beside that writer
-0.37x-0.80x, run mix E at 4.6x-4.8x, 2.0x-5.2x and 0.67x-0.76x, and scan
+0.37x-0.80x, run mix E with adjacent hot keys at 4.6x-4.8x, 2.0x-5.2x and 0.67x-0.76x, and scan
 level at the first and 0.70x-0.89x above it (`bench/scripts/pair.sh
 rocksdb-tuned-nosync rocksdb-tuned-nosync-smallbuffers SIZE --passes
 load,read,read-threaded,scan,mixes,beside`, `--reps 5`, `5` and `3`, at
@@ -62,9 +62,10 @@ at `92e93ad8`).
 **The pin of level 0's index and filter blocks.** With it over without: at a
 hundred thousand and a million keys, two sittings each, reads on three
 threads 1.22x-1.45x at the first and 1.18x-1.41x at the second, on two
-1.09x-1.54x and 0.99x-1.23x, and mixes B, C and D 1.06x-1.22x at the first.
+1.09x-1.54x and 0.99x-1.23x, and mixes B, C and D, with adjacent hot keys,
+1.06x-1.22x at the first.
 It costs at a million: scans 0.68x and 0.89x, the ordered load 0.88x and
-0.98x and mix A 0.86x and 0.87x (`bench/scripts/pair.sh rocksdb-tuned
+0.98x and mix A with adjacent hot keys 0.86x and 0.87x (`bench/scripts/pair.sh rocksdb-tuned
 rocksdb-tuned-nopin SIZE --passes load,read,read-threaded,scan,mixes`,
 `--reps 5` and `3`, at `90c9c0a5c`). The arm keeps it for the reads, and
 `rocksdb-tuned-nopin` is the arm without it.
@@ -253,8 +254,8 @@ updates leave a large share of the store in the live table. The loss is an
 The hosted macOS runner has three cores, one L2 of 12 MiB for the cluster,
 and names no L3. Churns of one to sixty-four times the L2 held the premise in
 six tries of fourteen, with no trend in the size, and the cold reads read
-0.9-1.5x the control (CI runs 292 and 297 of `ci.yml`, at `8d91e36` and at a
-probe taken out after it, `f47f680`). The control there is as dear as a cold
+0.9-1.5x the control (the macOS test leg of `ci.yml`, at `8d91e36` and at a probe
+taken out after it, `f47f680`). The control there is as dear as a cold
 get, 789-1,728 ns: walking the core's own L2 already goes past the last cache
 the host names.
 
@@ -433,9 +434,7 @@ the last three rows in 20, of the last five in 9 and of the last ten in 7
 Nine hosted pairings of changes that put nothing on a scan's path read 191
 engine cells worse. The comparators' lean accounts for 94 of them, and leaves
 cells at 0.938x to 0.996x, scans most of them, that no comparator of their
-slice leaned as far (the `quick` jobs of `ci` runs 50611546921, 50623135966,
-50601595819, 50607758747, 50634741154, 50614905598, 50663268810, 50677604973
-and 50698999131, at `f23802e3`, `6c069e71`, `8e864f77`, `9727c985` twice,
+slice leaned as far (the `quick` job of `ci.yml`, at `f23802e3`, `6c069e71`, `8e864f77`, `9727c985` twice,
 `c7a787d9`, `49354915`, `4e3907cf` and `f5a0cb93`, read with `alternate.py read
 --suites same`). So two builds of one engine source differ by more than the
 sitting's lean.
@@ -445,7 +444,7 @@ sitting's lean.
 With RocksDB's arm redefined, `supdb-settle`'s ordered load at three hundred
 thousand keys read 0.62x in the slice that runs it straight after
 `rocksdb-tuned`, over forty rounds, where the four other arms on that load
-path read 0.98-1.00x (the `quick` job of `ci` run 48640187922, at `8684b536`).
+path read 0.98-1.00x (the `quick` job of `ci.yml`, at `8684b536`).
 Alone it read 1.02x (`alternate.py run BASE HEAD OUT --first base|head
 --rounds 20 -- run --scale quick --reps 1 --top 300000 --bottom 300000 --arms
 supdb-settle`, both orders, at `6f5c131b` against `283d193e`).

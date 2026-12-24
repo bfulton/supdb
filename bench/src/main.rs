@@ -120,7 +120,7 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        --min-pass-ms as for run: the least a timed pass lasts (default 100).
        --compress the fraction of each value that is a repeated phrase (default 0.5,
                the suite's); 0.0 is the incompressible control for a compact form.
-       --keys  what the stores' keys are: numbered, db_bench's sixteen decimal digits of the
+       --keys  what the stores' keys are: numbered, sixteen decimal digits of the
                key's index and every row's (the default), or ids, sixteen hex digits of a
                random 64-bit id that ascends with the index, so no key is the next number
                after another and a key inserted later falls among the loaded ones, or long,

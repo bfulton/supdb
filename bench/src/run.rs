@@ -665,7 +665,7 @@ pub struct Plan {
     /// 0.0 stores the same number of bytes that nothing can shrink, which is
     /// what a compact form of the records is priced against.
     pub compress: f64,
-    /// What the stores' keys are (`KeyShape`): db_bench's numbered keys in
+    /// What the stores' keys are (`KeyShape`): numbered keys in
     /// every row of the series so far, or random ids, over which the same
     /// workloads run from the same indexes (`Plan::keymap`).
     #[serde(default)]
@@ -971,7 +971,7 @@ enum ThreadedMix {
 /// `threads-RMW` and `threads-RMW-uniform`: point gets and puts from
 /// several threads at once, which no other workload here has -- the
 /// threaded passes read with the writer idle, and the mixes write from
-/// one thread. They are the two workloads FASTER's own benchmark runs
+/// one thread. They are two of the four workloads of FASTER's own benchmark
 /// (`cc/benchmark-dir`: 50:50 reads and upserts, and 100% read-modify-
 /// write), each under YCSB's Zipfian (`KeyDist::Scrambled`) and uniform,
 /// as that benchmark's key files are. Every key is one the load wrote:
@@ -4904,7 +4904,7 @@ fn beside_rewrite(
     )
 }
 
-/// `beside_rewrite` with the bytes the device wrote an update, to the end
+/// `beside_rewrite` with the bytes the device wrote a byte updated, to the end
 /// of a `sync` and the merges it leaves: a buffered commit's bytes are in no
 /// device before the one, nor all of a store's rewriting before the other.
 fn beside_rewrite_priced(

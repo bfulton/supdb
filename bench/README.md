@@ -16,7 +16,7 @@ cargo build --release                           # about ten minutes the first ti
 ./target/release/bench run --scale full --top 1000000  # hours, on a quiet machine
 sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
-./target/release/bench long --size 10000000       # ten-minute passes, a count a second (DESIGN.md, Long passes); hours
+./target/release/bench long --size 10000000       # passes of ten minutes and more, a count a second (DESIGN.md, Long passes); hours
 ./target/release/bench long --row ROW --workloads ycsb1-A  # a cut sitting, taken up where it stopped
 ./target/release/bench long --show ROW --figures DIR  # a long row's tables, and its figures in DIR
 ./target/release/bench gate runs/quick/<row>.json # a row against the series

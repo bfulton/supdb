@@ -461,8 +461,9 @@ lay (`Options::zpages_point_keys`).
   10`, at `18c3a30`.
 - The partial decode reads the read pass 1.39x and 1.24x and C 1.38x and 1.21x
   over a whole decode, and the key table C 1.02-1.19x. `bench ab --arms
-  supdb,ARM --size 10000000 --bound 1342177280 --passes $ROW --ops-div 10 --reps
-  3`, swapped, at `f0093bd`.
+  supdb,supdb-zpointwhole --size 10000000 --bound 1342177280 --passes $ROW
+  --ops-div 10 --reps 3` and the same of `supdb,supdb-znopointkeys`, swapped, at
+  `f0093bd`.
 - A walk's partial decode opens 0.65-0.88 groups a scan in part, at 58-59% of
   their bytes; its rate does not resolve. `bench ab --arms supdb,supdb-zwalkwhole
   --size 10000000 --bound 1342177280 --passes $ROW --ops-div 10 --reps 1`, at
@@ -524,9 +525,10 @@ are near (`Options::zpages_land_scans_far`). Buying the form is then an attach
 - At five million keys under 640 MiB the form is in 2.2 s after the load against
   40-80: the read pass reads 1.31-1.39x, threaded reads 6.3-7.9x and scans
   7.9-8.8x. The ordered load pays 0.85-0.89x, and the shuffled one reads
-  0.99-1.04x. `pair.sh A B 5000000 --reps 3
-  --bound 671088640 --passes load,read,read-threaded,scan,scan-threaded,mixes
-  --ops-div 10`, over the arms that take one option away each, at `5971f16`.
+  0.99-1.04x. `pair.sh
+  supdb-cache64tofitautozpagesdropland50 supdb-cache64tofitautozpagesdrop 5000000
+  --reps 3 --bound 671088640 --passes
+  load,read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, at `5971f16`.
 - Waiting while scans are near reads the pass after ten percent 2.2x and 1.4x at
   ten million keys under 1.25 GiB. `bench ab --arms supdb,supdb-landnearscans
   --size 10000000 --bound 1342177280 --ops-div 30 --reps 1`, at `5648ab5`.
@@ -702,8 +704,9 @@ after files what the thread had not (`Options::held_bursts_lend`). A buffered
 commit made near reads files its own (`Options::upkeep_inline_bursts`).
 
 - Lent, a burst at three hundred thousand keys takes 100 ms and the pass after it
-  84; filed by the commits, 297 and 9.4. `bench ab --arms A,B --size 300000
-  --passes load,lag --reps 4`, at `3f413cd`.
+  84; filed by the commits, 297 and 9.4. `bench ab --arms
+  supdb-heldnoframes,supdb-heldfiles --size 300000 --passes load,lag --reps 4`, at
+  `3f413cd`.
 - At a hundred and three hundred thousand keys the bursts read 1.9-3.6x and the
   passes after them 0.70-0.92x, 0.31-0.58x and 0.09-0.18x after one, ten and a
   hundred percent; the sweep's weighted time is 0.78-0.92x. `pair.sh

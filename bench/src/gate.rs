@@ -23,7 +23,8 @@
 //! One thing stands between that rule and a verdict: the machine. A row
 //! is compared to rows of its class, and the class is the CPU model, the
 //! core count, the memory and virtualisation -- which does not pin the
-//! host a guest lands on. So every row measures the machine with no
+//! host a guest lands on, and on ARM Linux, which names no model, two
+//! kinds of machine share a class. So every row measures the machine with no
 //! engine in the way, in the floors, and the floors are this gate's
 //! control: when a floor is below every row in the window, the quantities
 //! that depend on the machine get no verdict rather than a regression,
