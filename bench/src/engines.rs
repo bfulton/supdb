@@ -9876,6 +9876,8 @@ enum FasterShape {
     ReadCache,
     /// The pages its allocator gives it, `faster-smallpages`.
     SmallPages,
+    /// No checkpoint at a `sync`, `faster-nocheckpoint`.
+    NoCheckpoint,
 }
 
 /// Why FASTER opened no store at `path`.
@@ -9950,6 +9952,12 @@ impl Faster {
     /// them, 4 KiB under the kernel's `madvise` policy, as FASTER ships.
     pub fn create_smallpages(path: &Path) -> Res<Faster> {
         Faster::with(path, FasterShape::SmallPages)
+    }
+
+    /// `faster` whose `sync` does nothing, so a load is on no device: what a
+    /// checkpoint costs is this arm beside `faster`.
+    pub fn create_nocheckpoint(path: &Path) -> Res<Faster> {
+        Faster::with(path, FasterShape::NoCheckpoint)
     }
 
     fn with(path: &Path, shape: FasterShape) -> Res<Faster> {
@@ -10124,6 +10132,7 @@ impl Engine for Faster {
             FasterShape::Roster => "faster",
             FasterShape::ReadCache => "faster-readcache",
             FasterShape::SmallPages => "faster-smallpages",
+            FasterShape::NoCheckpoint => "faster-nocheckpoint",
         }
     }
     fn features(&self) -> Features {
@@ -10168,6 +10177,9 @@ impl Engine for Faster {
             .collect())
     }
     fn sync(&mut self) -> Res<()> {
+        if self.shape == FasterShape::NoCheckpoint {
+            return Ok(());
+        }
         match unsafe { faster_ffi::fkv_checkpoint(self.h.0) } {
             0 => Ok(()),
             _ => Err("FASTER's checkpoint failed".to_string()),
@@ -10884,7 +10896,8 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "proto-shared"
         | "faster"
         | "faster-readcache"
-        | "faster-smallpages" => Guarantee::Memory,
+        | "faster-smallpages"
+        | "faster-nocheckpoint" => Guarantee::Memory,
         _ => return None,
     })
 }
@@ -12107,6 +12120,8 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "faster-readcache" => Box::new(Faster::create_readcache(dir)?),
         #[cfg(faster)]
         "faster-smallpages" => Box::new(Faster::create_smallpages(dir)?),
+        #[cfg(faster)]
+        "faster-nocheckpoint" => Box::new(Faster::create_nocheckpoint(dir)?),
         // The probe's live table shared by every writer thread, over a
         // read-only base (`proto::Shared`): what a shared live table
         // costs the threaded writers' mixes, beside FASTER's.
@@ -12115,7 +12130,7 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             n => n,
         })),
         #[cfg(not(faster))]
-        "faster" | "faster-readcache" | "faster-smallpages" => {
+        "faster" | "faster-readcache" | "faster-smallpages" | "faster-nocheckpoint" => {
             return Err(format!("{arm}: {NO_FASTER}"))
         }
         other => return Err(format!("no such arm: {other}")),
@@ -12147,6 +12162,7 @@ const ALLOWED_GAPS: &[(&str, &[&str])] = &[
     ("faster", &["ordered_scan", "reopen_for_write"]),
     ("faster-readcache", &["ordered_scan", "reopen_for_write"]),
     ("faster-smallpages", &["ordered_scan", "reopen_for_write"]),
+    ("faster-nocheckpoint", &["ordered_scan", "reopen_for_write"]),
     ("supdb-v0", &["reopen_for_write"]),
     ("supdb-v0held", &["reopen_for_write"]),
 ];
@@ -13719,6 +13735,24 @@ mod tests {
             }
             assert_eq!(index == log, syncs > 1, "the index with a later sync's log");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `faster` writes its log at a `sync` and `faster-nocheckpoint` none.
+    #[cfg(faster)]
+    #[test]
+    fn a_faster_told_to_take_no_checkpoint_writes_no_log() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-fasternock-{}", std::process::id()));
+        let grew = [Faster::create, Faster::create_nocheckpoint].map(|create| {
+            let _ = std::fs::remove_dir_all(&root);
+            let mut e = create(&root).unwrap();
+            let before = e.size_bytes();
+            e.write_batch(&[(&sixteen(1), &[1; FASTER_VALUE])]).unwrap();
+            e.sync().unwrap();
+            e.size_bytes() - before
+        });
+        assert!(grew[0] >= FASTER_PAGE && grew[1] < 1 << 20, "{grew:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
