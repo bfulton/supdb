@@ -516,8 +516,15 @@ fn a_slot_that_names_room_since_written_over_is_refused_in(small: fn(bool) -> Op
     let e = Db::open(&d, small(true))
         .err()
         .expect("a slot of another time");
+    // Under a cipher the look is for the envelope, and says no more.
+    let why = if tag.is_empty() {
+        "which store.one does not hold there"
+    } else {
+        "which is missing"
+    };
+    let e = e.to_string();
     assert!(
-        e.to_string().contains("refused") && e.to_string().contains("missing"),
+        e.contains("refused: the manifest slot") && e.contains(why),
         "{e}"
     );
     assert_eq!(

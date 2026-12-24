@@ -346,7 +346,6 @@ src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind
 src/db/vault.rs	LogCipher::<item>	log record	code	3	S6	one of them the impl of the build without the cipher, whose log cipher is a type nothing makes
 src/db/vault.rs	LogCipher::reaches	log record	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db/vault.rs	a_log_record_opens_only_behind_the_one_it_was_sealed_after	log record	test	4	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db/vault.rs	an_envelope_that_fails_leaves_no_file	kind of form file	test	2	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	seg/ord/form ident	test	10	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	enum LogCipher	log record	code	1	S6	the build without the cipher: a log's cipher a type nothing makes, so every branch on one folds away
 src/db/vault.rs	LogCipher::new	log record	code	2	S6	
@@ -582,6 +581,8 @@ src/db.rs	store_of_keys_sealed_at	cipher	test	2	stays	cipher_looks: the settled 
 src/db.rs	store_of_keys_sealed_at	crypt	test	2	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
 src/db.rs	store_of_keys_sealed_at	vault::tests	test	1	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+src/db/vault.rs	an_index_composed_again_leaves_the_view_over_the_first_reading_the_first	file name prefix/suffix	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
+src/db/vault.rs	an_index_composed_again_leaves_the_view_over_the_first_reading_the_first	seg/ord/form ident	test	1	S6	vault unit tests by stored name; rewritten or die with the envelope arm (design.md 10, test table)
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	cipher	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote

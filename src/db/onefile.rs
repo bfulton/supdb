@@ -3126,8 +3126,10 @@ mod tests {
             let end = one.counts().end;
             let f = one.make("seal-2.tmp").unwrap();
             one.expect("seal-2.tmp", 32 << 20);
+            // Of a write the free room cannot take, so that both the
+            // estimate and the write are asked of the device.
             one.refused_asks.lock().unwrap().extend([code; 4]);
-            let e = f.write_all_at(&bytes(4096, 2), 0).unwrap_err();
+            let e = f.write_all_at(&bytes(16 << 20, 2), 0).unwrap_err();
             assert_eq!(e.raw_os_error(), Some(code), "{e}");
             assert_eq!(
                 (one.counts().end, on_disk(&d)),
@@ -3160,13 +3162,13 @@ mod tests {
             let end = one.counts().end;
             let f = one.make("seal-2.tmp").unwrap();
             one.expect("seal-2.tmp", 32 << 20);
-            // The estimate with the step ahead, the estimate alone, and
-            // the write with the step ahead.
-            one.refused_asks.lock().unwrap().extend([code; 3]);
+            // The estimate with the step ahead, and the estimate alone:
+            // the write fits what the data file has free.
+            one.refused_asks.lock().unwrap().extend([code; 2]);
             f.write_all_at(&bytes(4096, 2), 0).unwrap();
             assert!(one.refused_asks.lock().unwrap().is_empty(), "all asked");
             assert_eq!(f.u.ext.loc().cap, 4096, "the write's room, {code}");
-            assert!(one.counts().end <= end + (1 << 20), "{:?}", one.counts());
+            assert_eq!(one.counts().end, end, "{:?}", one.counts());
             f.write_all_at(&bytes(3 << 20, 3), 4096).unwrap();
             drop(f);
             let whole = [bytes(4096, 2), bytes(3 << 20, 3)].concat();

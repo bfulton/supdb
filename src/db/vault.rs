@@ -9169,22 +9169,24 @@ pub(crate) mod tests {
     #[cfg(feature = "cipher")]
     fn an_index_composed_again_leaves_the_view_over_the_first_reading_the_first() {
         for in_one in [false, true] {
-            let real = dir(&format!("ordagain-{in_one}"));
+            let real = dir(&format!("again-{in_one}"));
             let held = Vault::create(&real, &cipher(4).cache_bytes(4096)).unwrap();
             if in_one {
                 held.vault().keep_in(One::create(&real).unwrap());
             }
             let (d, v) = (held.dir(), held.vault());
+            let (whole, index) = ("par-1.sup", "ord-1.oidx");
+            let made = d.join(format!("{index}.tmp"));
             let first = b"the index as it was, ".repeat(2000);
             let second = b"the index composed again, ".repeat(3000);
-            put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
-            put(&d.join("ord-1.oidx"), &first);
-            let pairs = pair("par-1.sup", Some("ord-1.oidx"));
+            put(&d.join(whole), &b"a segment ".repeat(100));
+            put(&d.join(index), &first);
+            let pairs = pair(whole, Some(index));
             v.persist(&pairs, false).unwrap();
             // A view with nothing of it read yet.
-            let old = map(d.join("ord-1.oidx")).unwrap();
-            put(&d.join("ord-1.oidx.tmp"), &second);
-            rename(d.join("ord-1.oidx.tmp"), d.join("ord-1.oidx")).unwrap();
+            let old = map(d.join(index)).unwrap();
+            put(&made, &second);
+            rename(made, d.join(index)).unwrap();
             v.persist(&pairs, true).unwrap();
             {
                 let _held = v.pager().hold();
@@ -9193,7 +9195,7 @@ pub(crate) mod tests {
                 assert!(got == first, "in one file {in_one}: other bytes");
             }
             v.pager().check().unwrap();
-            assert!(read(d.join("ord-1.oidx")).unwrap() == second);
+            assert!(read(d.join(index)).unwrap() == second);
             drop(old);
             drop(held);
             let _ = std::fs::remove_dir_all(&real);

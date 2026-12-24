@@ -572,3 +572,5 @@ tests/data/couplings.txt	src/bytes.rs vault::unmapped code	0	1	the refusal of a 
 tests/data/couplings.txt	src/db/onefile.rs vault::data_file code	0	1	an open drops the pages of the free room neither slot names and counts what stayed, through an open of its own of the data file by the door's own words
 tests/data/sleeps.txt	tests/cipher.rs a_copy_beside_a_store_that_goes_on_is_of_one_moment	0	1	paces a directory's steps against copies made beside it in real time, so that a copy is overtaken in its middle
 tests/data/couplings.txt	src/db.rs cipher code	30	32	the row of merge_read_ahead_cipher among the bounds of the numbers (src/db/bounds.rs): its name and its field
+tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	216	220	an ordered index composed again under a view of the one before: the test names the segment and the index it persists twice
+tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	72	73	an ordered index composed again under a view of the one before: the test names the segment and the index it persists twice
