@@ -4215,8 +4215,6 @@ impl Reader {
         Ok(snap)
     }
 
-    /// PROTOTYPE: every cached block dropped, and the flag that says a
-    /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
     /// memtable's log: the keys created since the snapshot, for filing,
     /// and every write's key, for settling into the block it landed in

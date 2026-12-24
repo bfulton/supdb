@@ -1102,6 +1102,8 @@ impl Reader {
         self.drop_blocks();
     }
 
+    /// PROTOTYPE: every cached block dropped, and the flag that says a
+    /// write need not look.
     pub(super) fn drop_blocks(&self) {
         self.shared.forms_events[0].fetch_add(1, AtomicOrdering::Relaxed);
         self.note_freed(self.fs().cache_bytes.get());
@@ -1310,8 +1312,6 @@ impl Reader {
             .collect()
     }
 
-    /// The canonical form of block `b` of partition `p`, for a
-    /// reader at the table's position; none where the slot is empty.
     /// The log position a canonical form must have been
     /// settled at for this handle to read it, or none where the handle
     /// may not read one at all. A handle with a slot holds the position
@@ -1337,6 +1337,8 @@ impl Reader {
         st.snap.load(AtomicOrdering::Acquire)
     }
 
+    /// The canonical form of block `b` of partition `p`, for a
+    /// reader at the table's position; none where the slot is empty.
     pub(super) fn canonical(&self, p: usize, b: usize) -> Option<&Cached> {
         debug_assert!(self.reaches(), "a form followed past the snapshot's end");
         let st = self.state();
@@ -1376,11 +1378,6 @@ impl Reader {
         }
     }
 
-    /// The writer installs `form` as block `b` of partition
-    /// `p`'s canonical form, retiring the one it replaces.
-    /// This state's published snapshot, cloned. Called under
-    /// a pin, which is what holds the pointee across the clone: a swap
-    /// beside it retires the old reference rather than dropping it.
     /// A snapshot of the live memtable up to `to`, over this
     /// state, got the cheapest way that is correct: carried forward from
     /// `have` when it is a run of the same state that stops short of
@@ -1496,6 +1493,9 @@ impl Reader {
         }
     }
 
+    /// This state's published snapshot, cloned. Called under
+    /// a pin, which is what holds the pointee across the clone: a swap
+    /// beside it retires the old reference rather than dropping it.
     pub(super) fn adopt_snapshot(&self) -> Option<std::sync::Arc<Snapshot>> {
         if !self.opts.share_snapshot {
             return None;
@@ -1725,10 +1725,6 @@ impl Reader {
         }
     }
 
-    /// A scan the block path did not serve, counted for the seals
-    /// (`Shared::scans_merged`): the writer's at every scan, a handle's
-    /// once per commit, by the mark the block path keeps for its own
-    /// count, since a scan takes one path or the other within a state.
     /// Whether this scan takes the merge path with no forms kept
     /// (`Options::scan_forms_off_unreused`), the window's share taken at
     /// its start: forms given up where recent scans' start blocks recur
@@ -1993,6 +1989,10 @@ impl Reader {
         }
     }
 
+    /// A scan the block path did not serve, counted for the seals
+    /// (`Shared::scans_merged`): the writer's at every scan, a handle's
+    /// once per commit, by the mark the block path keeps for its own
+    /// count, since a scan takes one path or the other within a state.
     pub(super) fn note_merged_scan(&self) {
         if self.slot.is_some() {
             let now = (self.state().gen, self.mem().committed_log());
@@ -2465,6 +2465,8 @@ impl Reader {
         }
     }
 
+    /// The writer installs `form` as block `b` of partition
+    /// `p`'s canonical form, retiring the one it replaces.
     pub(super) fn publish_form(
         &self,
         p: usize,
@@ -6144,17 +6146,6 @@ impl Reader {
         Ok(())
     }
 
-    /// PROTOTYPE: bookkeeping after a memtable write, when the block cache
-    /// is on: a rehash renumbers every slot the snapshot and the lists
-    /// hold, a created key joins the list of keys since the snapshot, and
-    /// while any partition has a table the key joins the writes the next
-    /// scan settles.
-    /// PROTOTYPE: a partition's table, made on its first touch: every
-    /// level-0 piece meeting its range walked once against its block
-    /// boundaries, the snapshot walked once, and the keys created since
-    /// the snapshot filed by block. Before this every block's build
-    /// seeked each of those sources from scratch: on one store of three
-    /// million keys, three microseconds of a seven microsecond build.
     /// The layout of the state's partition `seg` is, or its own blob id
     /// for a segment the state does not hold as a partition.
     pub(super) fn layout_of_seg(&self, seg: &Seg) -> u64 {
@@ -6164,6 +6155,12 @@ impl Reader {
             .unwrap_or_else(|| seg.blob.id())
     }
 
+    /// PROTOTYPE: a partition's table, made on its first touch: every
+    /// level-0 piece meeting its range walked once against its block
+    /// boundaries, the snapshot walked once, and the keys created since
+    /// the snapshot filed by block. Before this every block's build
+    /// seeked each of those sources from scratch: on one store of three
+    /// million keys, three microseconds of a seven microsecond build.
     pub(super) fn make_table(
         &self,
         seg: &Seg,
