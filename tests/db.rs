@@ -1412,6 +1412,64 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
     assert!(db.stats().upkeep_abandons >= 1);
 }
 
+/// A freeze that carries the forms vouches for them only where the last of
+/// the writes filed were published: with a handle held that has not
+/// scanned they are not, and its first scan reads what was written.
+#[test]
+fn a_freeze_that_settles_vouches_only_for_forms_it_published() {
+    let d = scratch("freeze-unpublished");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            scan_cache_ahead: false,
+            upkeep: supdb::Upkeep::Inline,
+            freeze_settles: true,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    for k in 0..3_000 {
+        db.put(&key(k), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let mut n = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, 3_000);
+    // The commit after a scan has every form made, for the claim to publish.
+    db.put(&key(2_999), b"old");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    assert!(
+        db.canonical_forms().0 > 0,
+        "premise: published at the claim"
+    );
+    db.hold_seal_landing(true);
+    db.put(&key(7), b"new");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let read = |r: &Reader| {
+        let mut got = Vec::new();
+        r.scan(&key(7), 1, kv(&mut |_, v| got.push(v.to_vec())))
+            .unwrap();
+        got
+    };
+    assert_eq!(read(&r), [b"new".to_vec()], "a handle's first scan");
+    // The next commit publishes the block the freeze left.
+    db.put(&key(2_000), b"new");
+    db.commit().unwrap();
+    assert_eq!(read(&r), [b"new".to_vec()], "and after a commit");
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    assert_eq!(read(&r), [b"new".to_vec()], "and after the landing");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Forms nobody scans stand down: once a point read has come since the
 /// last scan and the writer has waited for the filing longer than building
 /// every form again takes, the thread gives them up, the writer waits for
@@ -1421,13 +1479,15 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
 /// it that walked as much as the wait would build; and a read with a wait
 /// short of the building. A scan of a few entries pays back a block's
 /// worth, and the forms go. Where every commit has the thread file it
-/// (`Held`), a commit after has it file nothing.
+/// (`Held`), a commit after has it file nothing; and where the commits file
+/// what they do themselves (`Inline`), the writer gives the forms up.
 #[test]
 fn forms_nobody_scans_stand_down_until_a_scan() {
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Case {
         Handle,
         Held,
+        Inline,
         Writer,
         NoRead,
         Scanned,
@@ -1437,6 +1497,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
     for case in [
         Case::Handle,
         Case::Held,
+        Case::Inline,
         Case::Writer,
         Case::NoRead,
         Case::Scanned,
@@ -1447,7 +1508,11 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         let mut db = Db::create(
             &d,
             Options {
-                upkeep: supdb::Upkeep::Background(if case == Case::Held { 3 } else { 1 }),
+                upkeep: supdb::Upkeep::Background(match case {
+                    Case::Held => 3,
+                    Case::Inline => 2,
+                    _ => 1,
+                }),
                 ..common::options()
             },
         )
@@ -1499,7 +1564,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
             _ => 3_600_000_000_000,
         });
         match case {
-            Case::Handle | Case::Held | Case::Short => {
+            Case::Handle | Case::Held | Case::Inline | Case::Short => {
                 assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
             }
             Case::Writer => {
@@ -1520,7 +1585,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         db.settle().unwrap();
         let down = matches!(
             case,
-            Case::Handle | Case::Held | Case::Writer | Case::ScannedLittle
+            Case::Handle | Case::Held | Case::Inline | Case::Writer | Case::ScannedLittle
         );
         assert_eq!(
             db.stats().upkeep_abandons_unscanned,
@@ -1554,60 +1619,6 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
-}
-
-/// A batch the writer files itself, where its commit does not sync, is a
-/// wait for the filing as the thread's is: with a point reader and no scan
-/// the forms are given up, and the commits after file nothing.
-#[test]
-fn the_writers_own_filing_counts_toward_standing_down() {
-    let d = scratch("unscanned-own-filing");
-    let mut db = Db::create(
-        &d,
-        Options {
-            upkeep: supdb::Upkeep::Background(1),
-            sync: supdb::SyncPolicy::EveryN(1_000_000),
-            ..common::options()
-        },
-    )
-    .unwrap();
-    let keys = 20_000u32;
-    let key = |i: u32| format!("k{:08}", i % keys).into_bytes();
-    for i in 0..keys {
-        db.put(&key(i), b"a");
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    let r = db.reader().unwrap();
-    let mut n = 0u32;
-    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
-    assert_eq!(n, keys);
-    // Each batch a key in twenty, through far more commits than the
-    // filing of a store's worth takes.
-    let mut at = 0u32;
-    let mut commits = 0;
-    while !db.upkeep_outran() && commits < 2_000 {
-        for _ in 0..1_000 {
-            at += 7;
-            db.put(&key(at), b"b");
-        }
-        db.commit().unwrap();
-        commits += 1;
-        assert_eq!(r.read_all(&key(at), vf(&mut |_| {})).unwrap(), 1);
-        // The store stays near its scan by the count of writes alone.
-        if at / 7 > keys {
-            break;
-        }
-    }
-    db.settle().unwrap();
-    assert!(
-        db.stats().upkeep_abandons_unscanned == 1 && db.upkeep_outran(),
-        "given up within {commits} commits"
-    );
-    drop(r);
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Forms given up leave an idle store asleep whatever serves its point

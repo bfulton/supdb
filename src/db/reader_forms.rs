@@ -545,9 +545,7 @@ impl Reader {
         let stride = self.opts.forms_trim_bytes;
         if stride > 0 && bytes >= stride {
             start_trimmer(&self.shared, &self.opts);
-            self.shared
-                .trim_waiting
-                .fetch_add(bytes, AtomicOrdering::Relaxed);
+            self.shared.owe_trim(bytes);
             self.shared.trim_swept();
         }
     }

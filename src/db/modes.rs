@@ -340,9 +340,14 @@ pub enum Upkeep {
     ///   read hands it to the thread and holds until the thread has filed
     ///   everything, so that read finds nothing left. It lends nothing
     ///   else, and a store whose commits never hold runs no thread.
-    /// - 3: everything, at every commit, whoever reads; and while reads
-    ///   are around a commit holds for every batch, however small, where
-    ///   level 2 files a small one itself.
+    /// - 3: everything, at every commit, whether or not a scan came lately;
+    ///   and while reads are around a commit holds for every batch, however
+    ///   small, where level 2 files a small one itself.
+    ///
+    /// At every level the forms are given up where nobody scans and keeping
+    /// them has cost the writer and the point reads more than building them
+    /// again would, or where the writes outrun the thread: nothing is filed
+    /// from then on, and the next scan has them built again.
     ///
     /// A level past 3 is 3, and 0 lends a commit's batch as 1 does without
     /// the cases in which a commit of 1 files or waits for a burst's.

@@ -652,7 +652,11 @@ impl Maint {
         let mut clock = self.clock_due();
         let mut rest = std::time::Duration::ZERO;
         if self.z_auto && (self.zsel.phase() == zselect::Phase::Suspect || self.z_past_fill) {
-            rest = watch_rest_after(self.watch_rest);
+            rest = if self.zsel.calming() {
+                SHORT_LOOK_PERIOD
+            } else {
+                watch_rest_after(self.watch_rest)
+            };
             clock = Some(clock.map_or(rest, |c| c.min(rest)));
             // Read afresh at the next step: what the group refaulted while
             // the store rested is no interval's (`z_refault_delta`).
@@ -1329,6 +1333,7 @@ impl Maint {
             z_census_last: ZCensusSums::default(),
             z_census_refaults: None,
             z_refill: 0,
+            z_refill_cures: false,
             z_refill_came: None,
             z_kept: (0, std::time::Duration::ZERO),
             z_lately: Lately::default(),

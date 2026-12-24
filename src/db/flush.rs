@@ -1965,12 +1965,17 @@ impl Db {
             if !std::sync::Arc::ptr_eq(&cur.mem, table) || cur.frozen.len() >= FROZEN_CAP {
                 return None;
             }
-            let carry = settled && std::ptr::eq(cur, settled_at);
+            let carry = settled.is_some() && std::ptr::eq(cur, settled_at);
             carried.set(carry);
             let mut next = Db::frozen_over(cur, &fresh, from);
             if carry {
                 cur.carry_published(&mut next, by_capacity, Some(0));
-                next.forms_at = AtomicUsize::new(0);
+                // Where the last of the filed blocks were left dirty, with
+                // nobody to publish for, the copies are short of them and
+                // vouch for nothing until a publish covers them.
+                if settled == Some(true) {
+                    next.forms_at = AtomicUsize::new(0);
+                }
                 next.forms_complete = std::sync::atomic::AtomicBool::new(complete);
             }
             Some(next)
@@ -2426,26 +2431,27 @@ impl Db {
     /// Whether the freeze carries the forms (`Options::freeze_settles`), with
     /// what it needs done first: the log read, which carries the writer's
     /// tables to the state it holds, then the backlog settled and every
-    /// dirty form published into it. In the tests' build alone.
+    /// dirty form published into it: whether they were (`publish_dirty`), none
+    /// where nothing is carried. In the tests' build alone.
     #[cfg(feature = "testing")]
-    pub(super) fn freeze_prepare(&self) -> bool {
+    pub(super) fn freeze_prepare(&self) -> Option<bool> {
         if !(self.opts.commit_forms() && self.opts.scan_block_cache) {
-            return false;
+            return None;
         }
         let cur = self.state();
         let np = cur.segs.partition_point(|s| s.level > 0);
         if np == 0 || cur.forms.len() < np {
-            return false;
+            return None;
         }
         self.sync_log();
         // The forms were published from this handle's tables: none, or
         // tables of another generation, and nothing current is here to
         // carry.
         if !self.fs().cache_used.get() || self.fs().log_gen.get() != cur.gen {
-            return false;
+            return None;
         }
         if self.settle_pending().is_err() {
-            return false;
+            return None;
         }
         // Published regardless, every form the writer held became a
         // shared one, and every patch after the carry cloned its block
@@ -2453,8 +2459,7 @@ impl Db {
         // keys wrote in 400 ms against 130 with the forms carried, most
         // of it those clones.
         // Filed to the log's end by the read and the settle above.
-        self.publish_dirty(false, self.mem().log_len());
-        true
+        Some(self.publish_dirty(false, self.mem().log_len()))
     }
 
     /// The writer's own tables and snapshot carried across its freeze from

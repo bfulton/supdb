@@ -1769,8 +1769,9 @@ pub struct Options {
     /// start in the blocks recent scans started in under an eighth of the
     /// time keeps no block forms and takes the merge path, as the arm with
     /// no block cache does, until that share passes a quarter, the store is
-    /// back in core, a handle the caller holds is live, which the forms
-    /// are published for, or the reading has gone stale under a stretch of
+    /// back in core, a handle the caller holds keeps block tables, whose
+    /// scans walk the forms the writer publishes, or the reading has gone
+    /// stale under a stretch of
     /// small commits (`scan_forms_off_stale_writes`). The block path builds a form
     /// for every block a scan walks, and repays the build only where a
     /// later scan walks the block again: at ten million keys under

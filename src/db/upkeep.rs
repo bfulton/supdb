@@ -249,8 +249,8 @@ pub(super) const AHEAD_RESIDENT_PCT: u32 = 90;
 /// against the pass after it, counts the pass twice.
 pub(super) const PACE_READ_WEIGHT: u64 = 2;
 
-/// The longest run of commits between scans `PaceRuns` keeps apart; the
-/// runs longer than this share its last count.
+/// The counts `PaceRuns` keeps of the runs between scans, by their commits:
+/// the last is shared by the runs of this many and more.
 pub(super) const PACE_RUN_HIST: usize = 64;
 
 /// The runs of syncing commits between scans, for the syncing pace's
@@ -757,8 +757,9 @@ mod pace_runs_tests {
     }
 
     /// The same of a store's syncing commits: after two runs of eighty
-    /// between scans, no commit of the next eighty waits for the whole
-    /// backlog, and each still holds for its share of it.
+    /// between scans, the commits of the next eighty return while the
+    /// thread's pass is held, since each holds for no more than the batches
+    /// that may stand unfiled, which are more than the eighty.
     #[test]
     fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
         let d =
@@ -769,6 +770,7 @@ mod pace_runs_tests {
             Options {
                 upkeep: Upkeep::Background(1),
                 sync: SyncPolicy::Always,
+                upkeep_pace_syncs_bp: 10_000,
                 ..Options::default()
             },
         )
@@ -778,9 +780,22 @@ mod pace_runs_tests {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // A commit that waits for the pass is let go after a minute, and told.
+        let (done, told) = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::spawn({
+            let shared = db.shared.clone();
+            move || {
+                let late = told
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .is_err();
+                Db::set_hold_bit(&shared.upkeep_hold_at, 1, false);
+                late
+            }
+        });
         let mut held = Vec::new();
-        for _ in 0..3 {
+        for run in 0..3 {
             db.scan(b"", 1, |_, _| ()).unwrap();
+            db.hold_upkeep_pass(run == 2);
             for k in 1..=80u32 {
                 db.put(&k.to_be_bytes(), b"w");
                 let holds = |db: &Db| db.shared.upkeep.holds.load(AtomicOrdering::Relaxed);
@@ -793,6 +808,9 @@ mod pace_runs_tests {
                 }
             }
         }
+        assert!(db.upkeep_behind() >= 80, "premise: the pass was held");
+        done.send(()).unwrap();
+        assert!(!watch.join().unwrap(), "a commit waited for the pass");
         assert_eq!(db.pace_runs.ended[PACE_RUN_HIST - 1], 2, "premise");
         assert_eq!(held, []);
         drop(db);
@@ -1376,6 +1394,9 @@ pub(super) struct Unscanned {
     /// The store's scans (`Shared::scans_all`) when the forms were asked
     /// for, until they are given up or a scan makes the ask stale.
     asked: Option<u64>,
+    /// `Shared::outran_at` at the last look: the giving up the counts here
+    /// begin after.
+    outran_at: u64,
     /// Whether the counts above were read for these forms: what was waited
     /// before the first look at them is not owed.
     begun: bool,
@@ -1629,16 +1650,19 @@ impl Db {
         let (r, u) = (&self.r, &mut self.unscanned);
         let sh = &r.shared;
         let scans = sh.scans_all();
-        if let Some(at) = u.asked {
-            if sh.outran_at.load(AtomicOrdering::Acquire) == at {
-                // Given up, and taken back by the scan that has this asked
-                // again: nothing is owed of the forms before.
-                *u = Unscanned::default();
-            } else if scans == at {
-                return true;
-            }
-            u.asked = None;
+        if u.asked == Some(scans) {
+            return true;
         }
+        let outran_at = sh.outran_at.load(AtomicOrdering::Acquire);
+        if u.outran_at != outran_at {
+            // Given up, whoever asked, and taken back by the scan that has
+            // this asked again: nothing is owed of the forms before.
+            *u = Unscanned {
+                outran_at,
+                ..Unscanned::default()
+            };
+        }
+        u.asked = None;
         if r.walked.get() > 0 {
             r.say_walked();
         }
@@ -1917,6 +1941,7 @@ impl Db {
         match std::mem::take(&mut self.upkeep_hand) {
             Hand::Lend => true,
             Hand::Inline => {
+                self.answer_ask();
                 self.maintain_forms();
                 false
             }
@@ -1957,6 +1982,21 @@ impl Db {
                 false
             }
         }
+    }
+
+    /// The forms given up here, where they are asked for by want of scans
+    /// (`unscanned_look`) and the commit keeps the upkeep itself: level 2
+    /// lends nothing once they stand down, and a thread that ended, or was
+    /// refused, answers no ask.
+    fn answer_ask(&mut self) {
+        let scans = self.shared.scans_all();
+        if self.unscanned.asked != Some(scans) || self.shared.outran() {
+            return;
+        }
+        self.take_back_upkeep();
+        self.fs().abandoned.set(scans);
+        self.abandon_forms();
+        self.give_up_carried();
     }
 
     /// Writes lent and not yet filed, by the thread's last report or the
@@ -2669,11 +2709,12 @@ impl Db {
     }
 
     /// The bytes of forms given up and not yet free, a read's pin holding
-    /// copies of them (`Shared::trim_waiting`): for a test.
+    /// copies of them (`Shared::trim_owed`): for a test.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_waiting_trim(&self) -> usize {
-        self.shared.trim_waiting.load(AtomicOrdering::Relaxed)
+        let owed = self.shared.trim_owed.load(AtomicOrdering::Acquire);
+        (owed - self.shared.trim_asked.load(AtomicOrdering::Relaxed)) as usize
     }
 
     /// A test's: the writer has waited `ns` nanoseconds more for the
@@ -3081,6 +3122,87 @@ mod unscanned_tests {
                 }
             }
         }
+    }
+
+    /// A store of `keys` keys in partitions, scanned whole, whose upkeep is
+    /// level 1's.
+    fn scanned(name: &str, keys: u32, sync: SyncPolicy) -> (PathBuf, Db) {
+        let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: Upkeep::Background(1),
+                sync,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        for i in 0..keys {
+            db.put(&i.to_be_bytes(), b"a");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let mut n = 0;
+        db.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+        assert_eq!(n, keys);
+        (d, db)
+    }
+
+    /// A batch the writer files itself, where its commit does not sync, is
+    /// a wait for the filing as the thread's is.
+    #[test]
+    fn the_writers_own_filing_is_a_wait_for_it() {
+        let (d, mut db) = scanned("own-filing", 20_000, SyncPolicy::EveryN(1_000_000));
+        let held = |db: &Db| db.shared.upkeep.hold_ns.load(AtomicOrdering::Relaxed);
+        for i in 0..UPKEEP_WAKE_WRITES as u32 {
+            db.put(&(i * 7).to_be_bytes(), b"b");
+        }
+        let (before, lent) = (held(&db), db.upkeep_lent);
+        db.commit().unwrap();
+        assert_eq!(db.upkeep_lent, lent, "premise: no thread has the batch");
+        assert!(db.fs().pending.borrow().is_empty(), "premise: it is filed");
+        assert!(held(&db) > before);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What was owed of forms given up is owed no more once a scan takes
+    /// them back, whoever asked for them: a small wait after is not added
+    /// to a balance of before.
+    #[test]
+    fn forms_the_writes_outran_leave_nothing_owed() {
+        let keys = 20_000u32;
+        let (d, mut db) = scanned("outran-owes", keys, SyncPolicy::Always);
+        let built = u64::from(keys).div_ceil(CACHE_BLOCK as u64) * FORM_BUILD_NS;
+        let write = |db: &mut Db, i: u32| {
+            db.put(&i.to_be_bytes(), b"b");
+            db.commit().unwrap();
+            db.read_all(&i.to_be_bytes(), |_| ()).unwrap();
+        };
+        db.add_upkeep_wait(0);
+        write(&mut db, 1);
+        db.add_upkeep_wait(built - 1);
+        write(&mut db, 2);
+        write(&mut db, 3);
+        assert_eq!(db.unscanned.owed_held, built - 1, "premise: just short");
+        // The ask of a publish that kept no table for the thread.
+        let now = db.shared.scans_all();
+        db.shared.abandon_at.store(now, AtomicOrdering::Release);
+        write(&mut db, 4);
+        db.settle().unwrap();
+        assert!(db.upkeep_outran(), "premise: given up");
+        db.scan(&9u32.to_be_bytes(), 1, |_, _| ()).unwrap();
+        for i in 5..9 {
+            db.add_upkeep_wait(FORM_BUILD_NS);
+            write(&mut db, i);
+        }
+        assert!(db.unscanned.owed_held < built / 2, "nothing of before");
+        assert_eq!(db.stats().upkeep_abandons_unscanned, 0);
+        db.settle().unwrap();
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -1898,16 +1898,20 @@ impl Cursor<'_> {
     /// The next page (`fill_page`), and what it took told to the census
     /// where that stamps the cursor.
     pub(super) fn fill(&mut self) -> Result<()> {
-        if !self.stamped {
+        // A read that ended has nothing left to stamp.
+        if !self.stamped || self.entered.is_none() {
             return self.fill_page();
         }
         self.r.zcensus_again();
         let before = self.walked;
         let filled = self.fill_page();
-        // The page that ends the read has its end read the stamps, and
-        // walked no key: the page before it found the scan's end.
         if self.entered.is_some() {
             self.r.zcensus_walked((self.walked - before) as u64);
+        }
+        // The page that ends the read walked no key, the page before it
+        // having found the scan's end, and has its end read the stamps,
+        // where no other cursor stands (`Reader::end_slow`).
+        if self.r.attn_open.get() & ATTN_COUNTING != 0 {
             self.r.zcensus_end();
         }
         filled

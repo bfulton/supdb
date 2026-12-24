@@ -651,8 +651,9 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The longest the segment work sleeps while the controller watches the
-/// store (`Maint::fall_asleep`): how late a store at rest may learn that
-/// it is no longer short.
+/// store (`Maint::fall_asleep`): how late a store at rest may take the
+/// first reading that finds it no longer short, the readings that confirm
+/// it coming the shortest rest apart (`ZSelect::calming`).
 pub(super) const WATCH_REST_MAX: std::time::Duration = std::time::Duration::from_secs(64);
 
 /// Such a sleep after one of `last` that no read ended: twice as long, so
@@ -1558,6 +1559,9 @@ pub(super) struct Maint {
     /// The pages of forms given up whose room the page cache has yet to
     /// fill (`Maint::z_refilling`).
     pub(super) z_refill: u64,
+    /// Whether the misfit was those forms' own bytes when they were given
+    /// up (`z_misfit_caches`; `zselect::Input::cures`).
+    pub(super) z_refill_cures: bool,
     /// The step that last had a page of them come, none until the next one.
     pub(super) z_refill_came: Option<std::time::Duration>,
     /// The upkeep's passes and the first step that read the count there,
@@ -1858,16 +1862,19 @@ impl std::ops::Deref for Maint {
 /// state is freed (`Shared::trim_swept`): the look that drops what a landing
 /// carried (`Reader::give_up_carried`) reads the state that stands.
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
-    if shared.outran() {
-        // SAFETY: the caller's until it is retired below.
-        let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
-        shared
-            .trim_waiting
-            .fetch_add(bytes, AtomicOrdering::Relaxed);
-    }
+    // SAFETY: the caller's until it is retired below.
+    let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
     // SAFETY: the caller swapped it out of the state pointer and owns it.
     let old = unsafe { Box::from_raw(old) };
     retire_in(&shared.readers, &shared.retired, old.born, old);
+    // Owed once the state is on the list, where a look finds it, and looked
+    // at then: its reader may have left before the bytes were owed.
+    if bytes > 0 && shared.outran() {
+        shared.owe_trim(bytes);
+        #[cfg(test)]
+        AT_TRIM_OWED.with_borrow(|f| f.iter().for_each(|f| f(shared)));
+        shared.trim_swept();
+    }
     shared.owe();
 }
 
