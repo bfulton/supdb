@@ -2166,6 +2166,11 @@ pub struct SegmentWriter {
 /// it was hashed.
 const LOST_PIECE: &str = "segment writer: the file no longer holds the records written to it";
 
+/// The refusal of a finish whose blocks came back from the file beside the
+/// segment other than they went (`HeldBlocks::spilled_crc`).
+const LOST_BLOCK: &str =
+    "segment writer: the file beside it no longer holds the blocks written to it";
+
 /// What a writer that bounds what it holds (`Holds::Smaller`) lets
 /// stand before it asks which of the two to hold: these many blocks of its
 /// block size, a megabyte at the default, and never more than `HELD_CAP`
@@ -2241,6 +2246,10 @@ pub(super) struct HeldBlocks {
     pub(super) file: Option<vault::File>,
     /// The bytes on `file`, all ahead of `mem`'s.
     pub(super) spilled: u64,
+    /// The CRC of those bytes as they were written, which the finish holds
+    /// what it copies back to: nothing syncs the file, and a page the device
+    /// did not take reads back as something else.
+    pub(super) spilled_crc: u32,
 }
 
 impl HeldBlocks {
@@ -2283,12 +2292,14 @@ impl HeldBlocks {
     #[inline(never)]
     fn spill(&mut self) -> Result<()> {
         let f = self.file.as_ref().expect("asked by the caller");
-        let mut at = self.spilled;
+        let (mut at, mut crc) = (self.spilled, self.spilled_crc);
         for b in &self.mem {
             f.write_all_at(b, at)?;
             at += b.len() as u64;
+            crc = block::crc32_resume(crc, b);
         }
         self.spilled = at;
+        self.spilled_crc = crc;
         self.mem.clear();
         self.bytes = 0;
         Ok(())
@@ -2298,12 +2309,16 @@ impl HeldBlocks {
     fn write_to(self, out: &mut AlignedWriter) -> Result<()> {
         if let Some(f) = &self.file {
             let mut buf = vec![0u8; 1 << 20];
-            let mut at = 0;
+            let (mut at, mut crc) = (0, 0);
             while at < self.spilled {
                 let n = (self.spilled - at).min(buf.len() as u64) as usize;
                 f.read_exact_at(&mut buf[..n], at)?;
+                crc = block::crc32_resume(crc, &buf[..n]);
                 out.write_all(&buf[..n])?;
                 at += n as u64;
+            }
+            if crc != self.spilled_crc {
+                return Err(err(LOST_BLOCK));
             }
         }
         for b in self.mem {

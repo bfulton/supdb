@@ -951,6 +951,52 @@ fn a_writers_syncs_are_spread_in_either_layout() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Blocks a writer put on its file beside the segment and the device did not
+/// keep are damage to its finish, and never a segment that reads other bytes:
+/// each finish holds what it copies back to what was written, one whose blocks
+/// went there in two parts as well.
+#[test]
+fn a_finish_over_blocks_its_side_file_lost_is_refused() {
+    let dir = fresh("lost-blocks");
+    let o = SegmentOptions {
+        checksums: false,
+        ..Default::default()
+    };
+    for (lost, n) in [
+        (None, 40),
+        (Some(0), 40),
+        (Some(20 << 20), 40),
+        (Some(0), 17),
+    ] {
+        let path = dir.join("seg.sup");
+        let mut w = SegmentWriter::create(&path, &o).unwrap();
+        w.set_inline_max(256);
+        for i in 0..n {
+            w.put_one(format!("key-{i:08}").as_bytes(), &[i; 1 << 20])
+                .unwrap();
+        }
+        let held = &w.pending_blocks;
+        let parts = held.spilled >> 20;
+        assert_eq!(parts, u64::from(n / 17) * 17, "premise: parts of 17");
+        if let Some(at) = lost {
+            // What a page dropped after a failed writeback reads as.
+            held.file
+                .as_ref()
+                .unwrap()
+                .write_all_at(&[0xff; 4096], at)
+                .unwrap();
+        }
+        match w.finish(1) {
+            Ok(_) => assert!(lost.is_none(), "{lost:?} of {n}: finished"),
+            Err(e) => assert!(
+                lost.is_some() && e.to_string().contains("no longer holds the blocks"),
+                "{lost:?} of {n}: {e}"
+            ),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The blocks a records-first writer holds until its finish are held to a
 /// bound: past it they go to a file with no name, and the segment is byte
 /// for byte what a writer that held them all in memory makes. A store's own
