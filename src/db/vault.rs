@@ -1281,7 +1281,7 @@ fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
         f.sync_all().map_err(|e| wanted(e, SYNCS))?;
     }
     std::fs::rename(&tmp, dir.join(MARKER))?;
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     tests::marker_named(dir);
     d.sync_all().map_err(|e| wanted(e, DIR_SYNCS))
 }
