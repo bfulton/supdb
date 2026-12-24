@@ -4865,6 +4865,15 @@ impl<B: Bytes> SparseBlob<B> {
             if dir_from_section {
                 s.dir = dir;
             }
+            // The checksum row covers what lies ahead of it.
+            let end = flatindex::fence_end(&s.fence, &s.hdr).unwrap_or(0);
+            if end > s.hdr.crc_off as u64 {
+                return Err(crate::Error::from(corrupt(if end > sec_len as u64 {
+                    "the key index names a fence outside its section"
+                } else {
+                    "the key index's fence runs past what its checksums cover"
+                })));
+            }
         }
         sp.blob.blocks_apart()?;
         Ok(sp)

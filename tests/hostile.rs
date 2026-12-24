@@ -912,6 +912,11 @@ fn a_checksum_row_ahead_of_the_content_is_refused() {
         let whole = moved(word, from, n, 0);
         assert_eq!(taken(&whole, b"aa").len(), 16, "premise: {what} last");
         let b = moved(word, from, n, short);
+        let ranged = SparseBlob::open(SliceBytes(&b));
+        assert!(
+            ranged.is_err(),
+            "a row ahead of the end of {what}, by ranges"
+        );
         for all in [true, false] {
             let opts = supdb::blob::BlobOptions {
                 verify_index: all,

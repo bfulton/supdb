@@ -641,6 +641,14 @@ pub fn fence_span(h: &Header, sec_len: usize) -> (usize, usize) {
     (start, end - start)
 }
 
+/// Where in the section the fence's keys end, as its last offset says; `None`
+/// for a section with no fence. `fence` is the bytes at `fence_span`.
+pub(crate) fn fence_end(fence: &[u8], h: &Header) -> Option<u64> {
+    let last = h.fence_n.checked_mul(4).filter(|_| h.fence_n > 0)?;
+    let keys = rd_u32(fence, last)?;
+    Some(h.fence_offs_off as u64 + (h.fence_n as u64 + 1) * 4 + u64::from(keys))
+}
+
 /// Piece `i`'s expected checksum out of a row.
 pub fn piece_crc(row: &[u8], i: usize) -> Option<u32> {
     rd_u32(row, i * 4)
