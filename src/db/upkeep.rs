@@ -2766,6 +2766,16 @@ impl Db {
         (owed - self.shared.trim_asked.load(AtomicOrdering::Relaxed)) as usize
     }
 
+    /// The bytes of forms given up that a trim was asked for once no copy
+    /// of them stood (`Shared::trim_asked`): for a test, which cannot tell
+    /// that trim from the segment work's own among those begun
+    /// (`Reader::forms_trims_begun`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn forms_trim_asked(&self) -> u64 {
+        self.shared.trim_asked.load(AtomicOrdering::Acquire)
+    }
+
     /// A test's: the writer has waited `ns` nanoseconds more for the
     /// upkeep thread, as its holds count (`Db::hold_within`), and from here
     /// its own waits, which the machine's load sets, are not counted.

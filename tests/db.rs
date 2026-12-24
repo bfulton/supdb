@@ -11078,13 +11078,15 @@ fn given_up_beside_a_landing(case: Landed) {
     } else {
         wait_for("the landing's state made", || db.landing_holding());
     }
-    db.hold_trim(during);
-    let begun = db.forms_trims_begun();
+    let asked = db.forms_trim_asked();
     if writers {
         assert!(!db.upkeep_outran(), "premise: the forms stand");
         ask(&mut db);
         assert!(db.upkeep_outran(), "the commit gave them up");
     }
+    let other = db.forms_trims_begun();
+    if during { wait_past("WIDE", other, || db.forms_trims_begun()); }
+    assert!(!during || db.forms_in_states().0 > 0, "WIDE premise");
     db.hold_upkeep_pinned(false);
     if !during {
         wait_for("the forms given up", || db.upkeep_outran());
@@ -11092,14 +11094,10 @@ fn given_up_beside_a_landing(case: Landed) {
         wait_past("the frozen table's landing", landed, || db.tables_landed());
         assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
         // The trim the pass's own copies are owed is asked with no commit.
-        wait_past("the pass's trim", begun, || db.forms_trims_begun());
+        wait_past("the pass's trim", asked, || db.forms_trim_asked());
         assert_eq!(db.forms_waiting_trim(), 0);
     }
-    let begun = if during {
-        begun
-    } else {
-        db.forms_trims_begun()
-    };
+    let asked = if during { asked } else { db.forms_trim_asked() };
     match case {
         Landed::DuringThePass => {}
         Landed::BeforeACommit | Landed::BeforeAWritersCommit => {
@@ -11116,10 +11114,9 @@ fn given_up_beside_a_landing(case: Landed) {
             db.commit().unwrap();
         }
     }
-    wait_past("the trim", begun, || db.forms_trims_begun());
+    wait_past("the trim", asked, || db.forms_trim_asked());
     assert!(db.upkeep_outran(), "the forms were given up");
     assert_eq!(db.forms_in_states(), (0, false), "free before the trim");
-    db.hold_trim(false);
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
