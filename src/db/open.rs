@@ -183,13 +183,13 @@ impl Db {
         let (Some(lo), Some(hi), None) = (f.next(), f.next(), f.next()) else {
             return true;
         };
-        let Some(lo) = unhex(lo) else {
+        let Some(low) = cmp_hex(key, lo) else {
             return true;
         };
-        if !piece && key < lo.as_slice() {
+        if !piece && low.is_lt() {
             return false;
         }
-        hi.is_empty() || unhex(hi).is_none_or(|h| key < h.as_slice())
+        hi.is_empty() || cmp_hex(key, hi).is_none_or(|h| h.is_lt())
     }
 
     /// Whether a segment whose first and last keys are these may be the one
@@ -199,16 +199,16 @@ impl Db {
     pub(super) fn name_fits(name: &str, first: &[u8], last: &[u8]) -> bool {
         Db::name_takes(name, first)
             && Db::name_takes(name, last)
-            && (name.ends_with("-.sup")
-                || Db::name_low(name).is_none_or(|lo| last >= lo.as_slice()))
+            && (name.ends_with("-.sup") || Db::name_reached(name, last))
     }
 
-    /// The low fence a partition's or a piece's name gives.
-    pub(super) fn name_low(name: &str) -> Option<Vec<u8>> {
-        let rest = name
-            .strip_prefix("par-")
-            .or_else(|| name.strip_prefix("pcs-"))?;
-        unhex(rest.split('-').nth(2)?)
+    /// Whether `last` reaches the low fence a partition's or a piece's name
+    /// gives: one with none is reached by every key.
+    pub(super) fn name_reached(name: &str, last: &[u8]) -> bool {
+        name.strip_prefix("par-")
+            .or_else(|| name.strip_prefix("pcs-"))
+            .and_then(|rest| cmp_hex(last, rest.split('-').nth(2)?))
+            .is_none_or(|o| o.is_ge())
     }
 
     pub(super) fn name_end_seq(name: &str) -> Option<u64> {

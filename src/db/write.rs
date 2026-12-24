@@ -527,7 +527,7 @@ impl Db {
     /// range.
     fn holds_its_range(dir: &Path, name: &str) -> bool {
         Db::holds_keys_of(dir, name, |name, first, last| {
-            Db::name_takes(name, first) && Db::name_low(name).is_none_or(|lo| last >= lo.as_slice())
+            Db::name_takes(name, first) && Db::name_reached(name, last)
         })
     }
 
