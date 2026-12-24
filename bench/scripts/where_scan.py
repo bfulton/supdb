@@ -55,7 +55,7 @@ def run(binary):
 def listing(binary, names):
     """Each named function's instructions by offset."""
     out, on, start = {}, None, 0
-    p = subprocess.Popen(["objdump", "-d", "--no-show-raw-insn", binary], stdout=subprocess.PIPE, text=True)
+    p = subprocess.Popen(["objdump", "-d", "-C", "--no-show-raw-insn", binary], stdout=subprocess.PIPE, text=True)
     for l in p.stdout:
         m = re.match(r"^([0-9a-f]+) <(.*)>:$", l)
         if m:
@@ -64,7 +64,7 @@ def listing(binary, names):
             continue
         m = on and re.match(r"^\s*([0-9a-f]+):\s+(.*)$", l)
         if m:
-            text = re.sub(r"<_[^>]*>", "", m[2].split("#")[0])
+            text = re.sub(r"<.*$", "", m[2].split("#")[0])
             out[on, int(m[1], 16) - start] = " ".join(text.split())
     return out
 
