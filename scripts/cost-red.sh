@@ -128,8 +128,10 @@
 #      probe, and a key at a page's start holds with the caller's.
 #   D. the job's merge probe, which opens a store a round, over a scratch copy
 #      whose count of a file's cached pages (`vault::File::cached_pages`) maps
-#      it to be read, against HEAD: exit 1, `cost: RED`, and the gain reported
-#      in the copy an open makes of a file whose pages will not go. valgrind
+#      it to be read, against HEAD: exit 1, `cost: RED`, and the copy an open
+#      makes of a file whose pages will not go in the head's listing and not in
+#      the base's: in the listing, since three copies are fewer instructions
+#      than a gain has to be to be reported. valgrind
 #      reads the head of a file mapped so, and the count then finds it held:
 #      mapped with no access, the opens counted are the opens a store makes.
 # S, B, W, T and C count the point read alone, U the scan, K the ordered load,
@@ -474,15 +476,54 @@ for m in toggle whole; do
         grep -q 'declared gain spent' "$R/fx/a50.out" ||
         fail "A: $m: a gain the base's list declares already was allowed again"
     # Twice in the head's list and once in the base's: one is fresh.
-    printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" "+a50,a51: $of 5" >"$hot"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" "+a50,a51: $of 5 adds" >"$hot"
     [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: a line written a second time was spent by the first"
     : >"$was"
     printf '%s\n' 'supdb::db::Reader::read_all' "+a51: $of 5" >"$hot"
     [ "$(diffs a50 $m "$OWN")" = 1 ] || fail "A: $m: a gain declared in another probe was allowed"
     # Two raises of one function add up.
-    printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 3" "+a50,a51: $of 2" >"$hot"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 3" "+a50,a51: $of 2 adds" >"$hot"
     [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: two declared gains of one function did not add up"
 done
+# A second line over a function of one probe says that it adds: one step
+# declared twice would be let through twice. A line for a function covers what
+# stands under it.
+for l in "$of 2" "$of::{closure#0} 2" 'supdb::db::KeyWord:: 2'; do
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 5" "+a50,a51: $l" >"$hot"
+    [ "$(diffs a50 toggle "$OWN")" = 2 ] && grep -q 'covers what `+a50: .* 5` does' "$R/fx/a50.out" ||
+        fail "A: a second line over one function, \`$l\`, was not refused: $(cat "$R/fx/a50.out")"
+done
+printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 5" "+a51: $of 2" "+a50: ${of}f 2" >"$hot"
+[ "$(diffs a50 toggle "$OWN")" = 0 ] || fail "A: a line of another probe or function was taken for a second one"
+# The heap a landing probe brings is held as a library is, and another
+# function of the probe's as the engine is.
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 land_probe::heap::free bench/examples/land_probe.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/base"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,040,000 land_probe::heap::free bench/examples/land_probe.rs; row 1,040,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a53"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,300,000 land_probe::heap::free bench/examples/land_probe.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a54"
+printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
+[ "$(diffs a53 toggle "$OWN")" = 1 ] && [ "$(grep 'GAINED: ' "$R/fx/a53.out" | cut -d' ' -f3-5)" = 'HOT GAINED: land_probe::rounds' ] ||
+    fail "A: the probe's heap was not held as a library: $(cat "$R/fx/a53.out")"
+[ "$(diffs a54 toggle "$OWN")" = 1 ] && grep -q 'LIBRARY GAINED: land_probe::heap::free ' "$R/fx/a54.out" ||
+    fail "A: the probe's heap was held to nothing: $(cat "$R/fx/a54.out")"
+# A `~` or `@` line whose function the binaries it is of do not have is told.
+gone() { # line -> the check's exit status, over a probe with a toggle and two without
+    printf '%s\n' 'supdb::db::Reader::read_all' "$1" >"$hot"
+    st=0
+    python3 "$ROOT/scripts/cost-diff.py" gone "$hot" one=toggle="$R/fx/one" two=whole="$R/fx/two" three=whole="$R/fx/three" >"$R/fx/gone.out" || st=$?
+    echo "$st"
+}
+echo '00000000000801c0 t <supdb::db::Maint>::land_front' >"$R/fx/one"
+echo '00000000000801c0 t <supdb::db::Maint>::z_tick::{closure#0}' >"$R/fx/two"
+echo '00000000000801c0 t <supdb::db::Maint>::other' >"$R/fx/three"
+for l in '~one: supdb::db::Maint::land_front 1' '@one: supdb::db::Maint::land_front' '@supdb::db::Maint::z_tick' \
+    '~four: supdb::db::Maint::none 1' '~one: memcpy 1' '+one: supdb::db::Maint::none 1'; do
+    [ "$(gone "$l")" = 0 ] || fail "A: the line \`$l\` was said to name nothing: $(cat "$R/fx/gone.out")"
+done
+for l in '~one: supdb::db::Maint::land 1' '@one,two: supdb::db::Maint::land_front' '@supdb::db::Maint::land_front' '~supdb::db::Maint::none 1'; do
+    [ "$(gone "$l")" = 1 ] && grep -qF "the line \`$l\` names no function of " "$R/fx/gone.out" ||
+        fail "A: the line \`$l\`, whose function is in no binary of its probes', was not told"
+done
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/base"
 printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" >"$hot"
 [ "$(diffs a51 toggle "$OWN")" = 1 ] && grep -q "HOT GAINED: $of .*declared 5 an op" "$R/fx/a51.out" ||
     fail "A: a hundred instructions past a declared gain were not red"
@@ -861,7 +902,9 @@ if anchored; then echo "cost-red: D's edit applies"; rm -rf "$R/h"; return 0; fi
 shown D
 [ "$st" = 1 ] || fail "D: the job exited $st over opens that copy what they had dropped"
 tail -1 "$R/D.log" | grep -qx 'cost: RED' || fail "D: the verdict line is not cost: RED"
-grep -q 'HOT GAINED: supdb::db::vault::copied_anew ' "$R/D.log" || fail "D: the gain was not reported in the copy"
+grep -q ':supdb::db::vault::copied_anew ' "$R/w/out/head.merge.self" || fail "D: the head's opens copied no file"
+grep -q ':supdb::db::vault::copied_anew ' "$R/w/out/base.merge.self" && fail "D: the base's opens copied a file"
+grep -q 'HOT GAINED: ' "$R/D.log" || fail "D: the verdict was not of a function that gained"
 echo "cost-red: D ok"
 rm -rf "$R/h"
 }
