@@ -502,9 +502,9 @@ pub struct PagerCounts {
     /// (`madvise` with `MADV_REMOVE`), each time it was asked: they stay
     /// present and held, and the evictor asks again. The open refuses a
     /// store whose kernel takes none back, so this is one that stopped
-    /// since; while it grows with the cache past its budget, what is read
-    /// is right and the reads wait, twenty milliseconds at a time
-    /// (`breaths`).
+    /// since: while it grows with the cache past its budget, what is read
+    /// is right, no read waits for these units, and the cache holds more
+    /// than it was told.
     pub kept: u64,
     /// What the evictor's passes waited for the readers before them, in
     /// microseconds: all of it, and the longest one wait. A read holds
@@ -752,6 +752,13 @@ pub(crate) struct Pager {
     /// written, taken whole, of which nothing can be given back until
     /// there is somewhere to read it again from.
     unbacked: AtomicU64,
+    /// Of `held`, what is in units the kernel would not take the pages of
+    /// when last asked (`Paged::keep`).
+    unwilling: AtomicU64,
+    /// A test's: what the kernel answers a unit's give-back, whichever
+    /// thread asks (`KEPT` is one thread's), where not 0.
+    #[cfg(test)]
+    keeps: std::sync::atomic::AtomicI32,
     peak: AtomicU64,
     /// Whether an ask of several chunks leaves each chunk's ciphertext to
     /// its own fault: a test's control (`keep_apart`).
@@ -870,6 +877,9 @@ impl Pager {
             limit: AtomicU64::new(limit),
             held: AtomicU64::new(0),
             unbacked: AtomicU64::new(0),
+            unwilling: AtomicU64::new(0),
+            #[cfg(test)]
+            keeps: Default::default(),
             peak: AtomicU64::new(0),
             apart: AtomicBool::new(false),
             beside: AtomicBool::new(false),
@@ -1392,7 +1402,8 @@ impl Pager {
     }
 
     /// What the cache holds that it could give back: all of it but the
-    /// files with no envelope yet. The lines a reader waits at are drawn
+    /// files with no envelope yet and the units the kernel would not take
+    /// the pages of when last asked. The lines a reader waits at are drawn
     /// against this, since a wait is for the evictor and the evictor can
     /// do nothing about a file being written: counted whole, a seal's
     /// output in flight read as a cache past every line for as long as the
@@ -1403,6 +1414,7 @@ impl Pager {
     fn could_give(&self) -> u64 {
         self.held()
             .saturating_sub(self.unbacked.load(Ordering::Relaxed))
+            .saturating_sub(self.unwilling.load(Ordering::Relaxed))
     }
 
     /// Whether the cache holds far more than it may: past its budget by
@@ -1556,8 +1568,19 @@ impl Pager {
             let held = p.evictor_held();
             #[cfg(not(feature = "testing"))]
             let held = false;
+            let kept = p.counts.kept.load(Ordering::Relaxed);
             let idle = held || !p.pass();
-            if idle {
+            if p.counts.kept.load(Ordering::Relaxed) != kept {
+                // The kernel would not take a unit's pages, and asked again
+                // at once it would not again: the wait stands whatever the
+                // fills tell meanwhile.
+                let mut owed = p
+                    .woken
+                    .wait_timeout_while(lock(&p.wake), p.idle_wait(), |_| !p.stopped())
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                *owed = false;
+            } else if idle {
                 // Nothing to give back, or nothing that may be: wait to be
                 // told, and look again before long in case the telling was
                 // missed or a file has its envelope now.
@@ -1607,9 +1630,8 @@ impl Pager {
         let kept = self.counts.kept.load(Ordering::Relaxed);
         self.give(&marked);
         if self.counts.kept.load(Ordering::Relaxed) != kept {
-            // The kernel would not take a unit's pages, and asked again at
-            // once it would not again: the evictor waits as for nothing to
-            // give back.
+            // The kernel would not take a unit's pages, and the evictor
+            // rests before it asks again (`run`).
             Counts::bump(&self.counts.stalls);
             return false;
         }
@@ -1953,6 +1975,8 @@ pub(crate) struct Paged {
     /// The units the pass under way marked for a drop, for the count
     /// of what drops gave back (`PagerCounts::dropped_units`).
     dropping: Box<[AtomicBool]>,
+    /// By unit, the bytes of it counted in `Pager::unwilling`.
+    unwilling: Box<[AtomicU64]>,
     back: OnceLock<Back>,
     /// The view advised for reads in order (`Paging::advise` with `random`
     /// false), which its envelope is given where it has one and when it
@@ -2146,6 +2170,9 @@ impl Paged {
                 .collect(),
             dropping: (0..chunks.div_ceil(unit_chunks))
                 .map(|_| AtomicBool::new(false))
+                .collect(),
+            unwilling: (0..chunks.div_ceil(unit_chunks))
+                .map(|_| AtomicU64::new(0))
                 .collect(),
             back: OnceLock::new(),
             around: Flag(AtomicBool::new(false)),
@@ -2564,6 +2591,20 @@ impl Paged {
         let _ = self.unit[u].compare_exchange(EVICTING, LIVE, Ordering::SeqCst, Ordering::SeqCst);
     }
 
+    /// Unit `u` counted as `bytes` the kernel would not take
+    /// (`Pager::unwilling`), whatever it was counted as before: by the
+    /// evictor as each ask of the kernel is answered, and none once the
+    /// file goes.
+    #[cfg(feature = "cipher")]
+    fn keep(&self, u: usize, bytes: u64) {
+        let was = self.unwilling[u].swap(bytes, Ordering::Relaxed);
+        if was != bytes {
+            // Added to before it is taken from, so that it never wraps.
+            self.pager.unwilling.fetch_add(bytes, Ordering::Relaxed);
+            self.pager.unwilling.fetch_sub(was, Ordering::Relaxed);
+        }
+    }
+
     /// Unit `u`'s pages given back, unless a reader took the unit back
     /// since it was marked. The bytes given back: none too where the kernel
     /// keeps the pages, whose chunks then stay as the mark left them,
@@ -2599,9 +2640,20 @@ impl Paged {
             // has been waited out, and none is lent from them until the
             // unit is `LIVE` again. The pages and the file's store behind
             // them go, and read as zeroes until filled again.
-            let went = unsafe { give_back(self.base.add(a), b - a) };
+            let ask = || unsafe { give_back(self.base.add(a), b - a) };
+            #[cfg(not(test))]
+            let went = ask();
+            #[cfg(test)]
+            let went = match self.pager.keeps.load(Ordering::SeqCst) {
+                0 => ask(),
+                code => Err(Error::from_raw_os_error(code)),
+            };
             if went.is_err() {
                 Counts::bump(&self.pager.counts.kept);
+                let stays = (lo..hi)
+                    .filter(|&c| !matches!(self.state[c].load(Ordering::SeqCst), EMPTY | BUSY))
+                    .map(|c| self.chunk_len(c) as u64);
+                self.keep(u, stays.sum());
                 self.unit[u].store(LIVE, Ordering::SeqCst);
                 if self.dropping[u].load(Ordering::Relaxed)
                     && !self.drop_asked[u].swap(true, Ordering::AcqRel)
@@ -2636,6 +2688,7 @@ impl Paged {
         }
         self.present.fetch_sub(chunks, Ordering::Relaxed);
         self.pager.sub(bytes);
+        self.keep(u, 0);
         self.unit[u].store(LIVE, Ordering::SeqCst);
         bytes
     }
@@ -2680,7 +2733,9 @@ impl Paged {
                         unread(s);
                         present = true;
                     }
-                    COLD => present = true,
+                    // Dying where the kernel kept the unit's pages: as
+                    // `mark` has it.
+                    COLD | DYING => present = true,
                     _ => {}
                 }
             }
@@ -2743,6 +2798,9 @@ impl Drop for Paged {
             lock(&VIEWED).remove(&ino);
         }
         self.pager.sub(self.present_bytes());
+        for u in 0..self.unwilling.len() {
+            self.keep(u, 0);
+        }
         let given = self.given_bytes();
         if given > 0 {
             let field = self.label.split('-').next().unwrap_or(&self.label);
@@ -3649,9 +3707,9 @@ const fn pager_traced() -> bool {
 /// each comes back, or as they stand where the kernel keeps them all the
 /// same, so that the caller's lock holds for what is there and the budget
 /// holds too. Whether a lock is what it refuses for is asked first
-/// (`msync` with `MS_INVALIDATE`, which does nothing to a memory file and
-/// answers `EBUSY` over locked pages): pages nobody locked are not locked
-/// here. The refusal, where the kernel keeps them.
+/// (`MADV_COLD`, which only ages pages about to go and answers `EINVAL`
+/// over locked ones, as a kernel older than it does over any): pages nobody
+/// locked are not locked here. The refusal, where the kernel keeps them.
 ///
 /// # Safety
 /// `at..at + len` is whole pages of a shared, writable mapping of a memory
@@ -3674,8 +3732,8 @@ unsafe fn give_back(at: *mut u8, len: usize) -> Result<()> {
             }
         };
         let locked = || {
-            libc::msync(at.cast(), len, libc::MS_INVALIDATE) != 0
-                && Error::last_os_error().raw_os_error() == Some(libc::EBUSY)
+            libc::madvise(at.cast(), len, libc::MADV_COLD) != 0
+                && Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
         };
         match remove() {
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) && locked() => {
@@ -3730,8 +3788,10 @@ fn gives_back() -> Result<()> {
     let went = unsafe {
         at.write_volatile(1);
         // The page and not the answer alone: one that went reads as zeroes.
+        // Under qemu-user none goes, whatever it answers.
         let went = give_back(at, len).and_then(|()| match at.read_volatile() {
             0 => Ok(()),
+            _ if cfg!(supdb_emulated) => Ok(()),
             _ => Err(Error::new(
                 ErrorKind::Unsupported,
                 "the page is still there",
@@ -4883,6 +4943,7 @@ mod tests {
 
     /// The open's look is at the page and not at the kernel's answer: one
     /// that says the page went and keeps it is refused as one that says no.
+    #[cfg(not(supdb_emulated))]
     #[test]
     fn a_kernel_that_says_it_took_a_page_and_kept_it_is_refused() {
         gives_back().unwrap();
@@ -4930,6 +4991,88 @@ mod tests {
         assert_eq!((c.evicted_units, c.dropped_units), (1, 1), "{c:?}");
         assert_eq!(pager.held(), unit as u64, "the unit read stays");
         assert!(!pager.pass(), "and nothing is asked for any more");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// So is one asked for after the kernel refused the unit to the budget,
+    /// which left its chunks as the evictor's mark has them.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_unit_the_kernel_kept_can_be_dropped() {
+        let dir = scratch("keptdrop");
+        let bytes = plain(2 * unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(u64::MAX);
+        pager.stop();
+        let p = sparse(&pager, &dir.join("e"), 9);
+        {
+            let _h = pager.hold();
+            assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+        }
+        pager.set_budget(0);
+        KEPT.set(Some(libc::EOPNOTSUPP));
+        assert!(!pager.pass(), "the premise");
+        KEPT.set(None);
+        pager.set_budget(u64::MAX);
+        assert_eq!(pager.held(), bytes.len() as u64, "the premise");
+        p.forget(0, bytes.len());
+        pager.pass();
+        assert_eq!(pager.counts().dropped_units, 2, "{:?}", pager.counts());
+        assert_eq!(pager.held(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where the kernel stops taking pages back under an open store, the
+    /// cache holds what it is made to and nobody waits for it: neither a
+    /// read nor a merge, and the evictor asks again at its rest's pace
+    /// however often it is told. Once the kernel takes them again the
+    /// cache is brought to its budget.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn nobody_waits_for_pages_the_kernel_keeps() {
+        let dir = scratch("keptwait");
+        let bytes = plain(10 * unit_chunks() * CHUNK, 4);
+        envelope(&dir.join("e"), &bytes, 9);
+        let pager = Pager::new(0);
+        pager.keeps.store(libc::EOPNOTSUPP, Ordering::Relaxed);
+        let p = sparse(&pager, &dir.join("e"), 9);
+        {
+            let _h = pager.hold();
+            assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+        }
+        let len = bytes.len() as u64;
+        crate::bytes::wait_for("every unit refused", || {
+            pager.unwilling.load(Ordering::Relaxed) == len
+        });
+        assert_eq!(pager.held(), len, "held all the same");
+        assert!(len > pager.swamp.load(Ordering::Relaxed), "the premise");
+        assert!(!pager.crowded() && !pager.swamped() && !pager.holders_wait());
+        let before = pager.counts();
+        pager.breathe_swamped();
+        assert_eq!(pager.counts().breaths, before.breaths, "a read waited");
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_millis(200) {
+            pager.nudge();
+            std::thread::yield_now();
+        }
+        let passes = pager.counts().passes - before.passes;
+        let rests = began.elapsed().as_millis() as u64 / 20 + 2;
+        assert!(passes <= rests, "{passes} passes in {rests} rests");
+        pager.keeps.store(0, Ordering::Relaxed);
+        crate::bytes::wait_for("the cache at its budget", || pager.held() == 0);
+        assert_eq!(pager.unwilling.load(Ordering::Relaxed), 0);
+        // A file that goes takes its count with it.
+        {
+            let _h = pager.hold();
+            pager.keeps.store(libc::EOPNOTSUPP, Ordering::Relaxed);
+            assert_eq!(read(&p, 0, bytes.len()).as_deref(), Some(&bytes[..]));
+        }
+        crate::bytes::wait_for("a unit refused", || {
+            pager.unwilling.load(Ordering::Relaxed) > 0
+        });
+        pager.stop();
+        drop(p);
+        assert_eq!(pager.unwilling.load(Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
