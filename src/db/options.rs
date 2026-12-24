@@ -3597,9 +3597,10 @@ impl Options {
     /// and none of the three, with the next seal's ahead of it. The tables
     /// replaced that a pin still holds, which are the tables' bytes too and
     /// none of the three (`Standing`). What the block caches were granted
-    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's place where it is the
-    /// larger, the step: the most the others and the kernel have grown
-    /// between two readings of this store (`Room`); under a memory stated,
+    /// and have not filled (`StoreBytes::unfilled`). And, in the reserve's
+    /// place where it is the larger, the step: the most the others and the
+    /// kernel have grown between two readings of this store, by more
+    /// than those grants (`Room::stepped`); under a memory stated,
     /// whose owners are counted and not read, the reserve alone.
     #[cold]
     #[inline(never)]
@@ -3679,7 +3680,7 @@ impl Options {
         // What the others may take before the next reading: the most they
         // have between two so far, or the merge's cuts where a store with
         // no such history yet would hold more.
-        let step = kept.stepped(held, landings);
+        let step = kept.stepped(held, unfilled, landings);
         // No step measured yet: the others are supposed able to grow by
         // what they hold, an eighth of the limit at most, so a store whose
         // tables are a small part of its room asks nothing until they are
@@ -3701,7 +3702,8 @@ impl Options {
         let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
         let part = self.memory_budget.map_or(0, zselect::stated_least);
-        kept.pieces(pieces, held, top, part);
+        let each = self.inject().map_or(0, |i| i.room_piece());
+        kept.pieces(pieces, held, top, part, each);
         top
     }
 

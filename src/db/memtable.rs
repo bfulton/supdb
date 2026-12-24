@@ -479,10 +479,11 @@ pub(super) struct Room {
     /// be, and left out of the room ahead of it (`Options::room_top`).
     pub(super) copy_most: AtomicUsize,
     /// The readings made; what the other owners and the kernel held at
-    /// the last; and the step, the most that grew from one reading to the
-    /// next.
+    /// the last, and of it what the block caches were promised and had not
+    /// taken; and the step, the most that grew from one reading to the next.
     pub(super) reads: AtomicU64,
     pub(super) held: AtomicU64,
+    pub(super) promised: AtomicU64,
     pub(super) step: AtomicU64,
     /// The store's landings at the last reading (`Room::stepped`).
     pub(super) landings: AtomicU64,
@@ -491,8 +492,8 @@ pub(super) struct Room {
     pub(super) fell: std::sync::atomic::AtomicBool,
     /// The level-0 pieces that may stand unmerged before the writer waits
     /// on the merges (`Db::pieces_over`): one table's share of the room,
-    /// the top last read at `vault::PIECE_STANDING_BYTES` a piece, `usize::MAX`
-    /// with no top.
+    /// the top last read or `SEAL_CAP_FLOOR` where that is more, at
+    /// `vault::piece_standing_bytes` a piece; `usize::MAX` with no top.
     pub(super) piece_allow: AtomicUsize,
     /// The readings with the fewest pieces standing and the most, each
     /// with what the others and the kernel held at it: the store's own
@@ -556,6 +557,7 @@ impl Default for Room {
             copy_most: AtomicUsize::new(0),
             reads: AtomicU64::new(0),
             held: AtomicU64::new(0),
+            promised: AtomicU64::new(0),
             step: AtomicU64::new(0),
             landings: AtomicU64::new(0),
             fell: std::sync::atomic::AtomicBool::new(false),
@@ -588,19 +590,23 @@ impl Room {
     /// A reading's `held`, what the other owners and the kernel hold,
     /// taken into the step: the most it has grown since the reading
     /// before, over every pair of readings with at most one landing
-    /// between them. `landings`: the store's landings so far. Readings in
+    /// between them. What of the growth is `promised`, memory a block
+    /// cache was granted since and has not taken, is no growth: it is in
+    /// `held` ahead of its taking, and left out of the room by that.
+    /// `landings`: the store's landings so far. Readings in
     /// reach come at every landing, so two with more landings between
     /// them were apart for a stretch out of reach, and what grew over that
     /// stretch is no measure of what grows between two readings.
-    pub(super) fn stepped(&self, held: u64, landings: u64) -> u64 {
-        let was_at = self.landings.swap(landings, AtomicOrdering::Relaxed);
-        if self.reads.fetch_add(1, AtomicOrdering::Relaxed) > 0 && landings <= was_at + 1 {
-            let was = self.held.load(AtomicOrdering::Relaxed);
-            self.step
-                .fetch_max(held.saturating_sub(was), AtomicOrdering::Relaxed);
+    pub(super) fn stepped(&self, held: u64, promised: u64, landings: u64) -> u64 {
+        let at = AtomicOrdering::Relaxed;
+        let was_at = self.landings.swap(landings, at);
+        let was = self.held.swap(held, at);
+        let promised = promised.saturating_sub(self.promised.swap(promised, at));
+        if self.reads.fetch_add(1, at) > 0 && landings <= was_at + 1 {
+            let grew = held.saturating_sub(was).saturating_sub(promised);
+            self.step.fetch_max(grew, at);
         }
-        self.held.store(held, AtomicOrdering::Relaxed);
-        self.step.load(AtomicOrdering::Relaxed)
+        self.step.load(at)
     }
 
     /// A reading's pieces: the allowance its top gives them, the two
@@ -616,9 +622,15 @@ impl Room {
     /// writer waits sooner. Of a stated memory, whose owners are counted
     /// without the pieces, `part` is theirs whatever is left the tables:
     /// a cache that filled took the allowance with the tops, and a commit
-    /// waited for every piece standing to be merged beside its scans.
-    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize, part: u64) {
-        let allow = (top as u64).max(part) / self.piece_bytes.max(1);
+    /// waited for every piece standing to be merged beside its scans. And
+    /// never less than the least a table is sealed at (`SEAL_CAP_FLOOR`),
+    /// which the store takes whatever the top: a reading that left no top
+    /// had the writer wait on the merges for a few dozen pieces, whose
+    /// bytes are less than a merge itself takes. `each`: what a piece costs
+    /// where a test's seam says so, at least the store's own figure.
+    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize, part: u64, each: u64) {
+        let share = (top as u64).max(part).max(SEAL_CAP_FLOOR as u64);
+        let allow = share / self.piece_bytes.max(each).max(1);
         let allow = usize::try_from(allow).unwrap_or(usize::MAX);
         self.piece_allow.store(allow, AtomicOrdering::Relaxed);
         if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {

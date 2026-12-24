@@ -170,11 +170,26 @@ pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LIVE` held, for a test of a child forked while another thread had it.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn hold_live() -> impl Sized {
-    live()
+/// `LIVE` held across a `fork` (`db::forked`), so that a child gives its
+/// copies of the mapped blocks back as its parent would: whichever thread had
+/// the list lets it go first. Nothing is taken or waited for under it, so it
+/// is taken last.
+pub(crate) struct Live {
+    _list: std::sync::MutexGuard<'static, Vec<(usize, usize)>>,
 }
+
+pub(crate) fn hold_live() -> Live {
+    #[cfg(test)]
+    if let Err(std::sync::TryLockError::WouldBlock) = LIVE.try_lock() {
+        LIVE_WAITED.fetch_add(1, Ordering::SeqCst);
+    }
+    Live { _list: live() }
+}
+
+/// The times `hold_live` found the list held: a test's thread that holds it
+/// as another forks knows by it that the fork has come to the list.
+#[cfg(test)]
+pub(crate) static LIVE_WAITED: AtomicUsize = AtomicUsize::new(0);
 
 /// The stores' block pools, for the census to ask which blocks they hold
 /// idle (`by_length`), each joined where it is made (`BlockPool::joined`).
@@ -1977,6 +1992,12 @@ impl Slab {
                 }),
             }),
         })
+    }
+
+    /// The block's bytes, for a test.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn held(&self) -> usize {
+        self.inner.bytes
     }
 
     /// A cell: one handed back before, else the next never handed out,

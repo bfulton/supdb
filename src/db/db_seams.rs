@@ -957,13 +957,13 @@ impl Db {
             // before it is counted out (`Maint::stop_seals`). So a full list
             // with the queue going on is waited for, and nothing else.
             self.rehold();
-            let (ahead, room) = self.frozen_room();
-            if room {
+            let (ahead, short) = self.frozen_room();
+            let Some(short) = short else {
                 SealCounts::add(&self.shared.seal_counts.frozen_ahead[ahead], 1);
                 break;
-            }
-            by_pieces |= self.pieces_over(self.state());
-            by_bytes |= ahead < FROZEN_CAP;
+            };
+            by_pieces |= short == Short::Pieces;
+            by_bytes |= short == Short::Bytes;
             if let Some(e) = self.shared.take_maint_err() {
                 return Err(self.heard(e));
             }
@@ -1007,22 +1007,26 @@ impl Db {
         Ok(())
     }
 
-    /// The tables frozen in the state the writer holds, and whether the
-    /// list has room for the live one: fewer than `FROZEN_CAP` frozen,
+    /// The tables frozen in the state the writer holds, and what the list is
+    /// short of for the live one, none where it has room: fewer than
+    /// `FROZEN_CAP` frozen, no more pieces than may stand (`pieces_over`),
     /// and either none, or their bytes with the live table's within
     /// `Options::frozen_bytes` and within the live table's top
     /// (`Options::room_top`), each table at what keeping it costs
     /// (`MemTable::kept_bytes`). The one definition of room for the
     /// writer's waits and its deferral; the publish that freezes holds
     /// the count alone, since the list only shrinks between this and it.
-    pub(super) fn frozen_room(&self) -> (usize, bool) {
+    pub(super) fn frozen_room(&self) -> (usize, Option<Short>) {
         let st = self.state();
         let ahead = st.frozen.len();
-        if ahead >= FROZEN_CAP || self.pieces_over(st) {
-            return (ahead, false);
+        if ahead >= FROZEN_CAP {
+            return (ahead, Some(Short::Count));
+        }
+        if self.pieces_over(st) {
+            return (ahead, Some(Short::Pieces));
         }
         if ahead == 0 {
-            return (ahead, true);
+            return (ahead, None);
         }
         // The limit's figure, or the live table's top where the room gave
         // it one and that is less: the figure was taken when the others
@@ -1036,7 +1040,10 @@ impl Db {
             .frozen_bytes
             .load(AtomicOrdering::Relaxed)
             .min(st.mem.charge.top() as u64);
-        (ahead, Db::frozen_held(st) <= allowed)
+        (
+            ahead,
+            (Db::frozen_held(st) > allowed).then_some(Short::Bytes),
+        )
     }
 
     /// Whether the level-0 pieces standing unmerged are more than the room

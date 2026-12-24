@@ -3751,6 +3751,15 @@ impl ZMemo {
         self.memo.borrow_mut().take_free()
     }
 
+    /// A test's: the memo's slab made as its first decode makes it, and its
+    /// bytes.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn slab_made(&self) -> usize {
+        let _ = self.fresh_buf();
+        let m = self.memo.borrow();
+        m.slab.as_ref().map_or(0, |s| s.held())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn put(
         &self,

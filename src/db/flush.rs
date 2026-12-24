@@ -1527,8 +1527,9 @@ impl Db {
             if replaced {
                 break;
             }
-            let (ahead, room) = self.frozen_room();
-            by_bytes |= !room && ahead < FROZEN_CAP;
+            let short = self.frozen_room().1;
+            let room = short.is_none();
+            by_bytes |= short == Some(Short::Bytes);
             // Before the freeze, not only before the wait: frozen under a
             // fresh table with its seal failed and the queue going on, the
             // handed table would sit in the list for no landing to retire,

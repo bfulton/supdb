@@ -1704,6 +1704,16 @@ pub(super) fn block_bounds_of(
 /// the list is full.
 pub(super) const FROZEN_CAP: usize = 3;
 
+/// What the frozen list is short of where it has no room for the live table
+/// (`Db::frozen_room`): a place in it, a merge of the pieces standing, or the
+/// tables' bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Short {
+    Count,
+    Pieces,
+    Bytes,
+}
+
 /// A settle's asks for the heads ahead of its resolves
 /// (`OrdIndex::willneed_heads`). Where a batch is dense in a partition --
 /// each key's page the one before's or the next -- the asks are runs of
