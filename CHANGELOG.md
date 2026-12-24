@@ -78,6 +78,9 @@ the open, and refuses a newer one by its version.
   implements `DerefMut`.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
+- `StoreCipher::cache_bytes` counts whole pages of memory. A store read at
+  far-apart keys held up to about half as much again as the size stated; to
+  keep what it held, state that much.
 - A thread the system refuses is an error, or work done without it, and never a
   panic. A panic of a store's own thread is raised once every thread of the
   store has ended.

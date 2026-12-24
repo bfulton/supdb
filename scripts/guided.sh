@@ -29,6 +29,8 @@
 # What a run finds is under target/guided/out/<target>: a crash's input, which
 # goes to a test of tests/hostile.rs or tests/forged.rs with its cure, and the
 # corpus it grew, which is added to fuzz/corpus by hand where it is wanted.
+# An input of `store` is edits to the stores under target/guided/out/stores,
+# and is run again over them, by GUIDED_STORES: another build of them differs.
 #
 # The nightly is scripts/tsan.sh's, whose one definition it is.
 set -u
@@ -139,6 +141,7 @@ done
 echo "guided: the red input of each target crashes it: $targets"
 
 # 2. The tree.
+export GUIDED_STORES="$out/stores"
 build "$root" "$work/build"
 said=
 for t in $targets; do

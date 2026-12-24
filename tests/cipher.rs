@@ -6342,7 +6342,9 @@ fn a_retired_log_put_back_from_another_history_is_not_read() {
 fn a_changed_version_word_in_a_stores_envelope_is_damage() {
     let _one = one_at_a_time();
     let dir = common::scratch_name("version-word");
-    let mut db = Db::create(&dir, under(14)).unwrap();
+    // Envelopes by their names in the directory.
+    let opts = || common::files(under(14));
+    let mut db = Db::create(&dir, opts()).unwrap();
     for i in 0..2000 {
         db.put(&k(i), &v(i, 1));
     }
@@ -6362,7 +6364,7 @@ fn a_changed_version_word_in_a_stores_envelope_is_damage() {
         b[8] ^= 1;
         std::fs::write(dir.join(&name), &b).unwrap();
         // An index is made again; what is a segment's refuses.
-        if let Err(e) = Db::open(&dir, under(14)) {
+        if let Err(e) = Db::open(&dir, opts()) {
             assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{name}: {e}");
             refused += 1;
         }
@@ -7958,6 +7960,10 @@ fn a_cipher_that_panics_in_a_commit_fails_it_and_loses_no_other() {
             db.commit().unwrap();
             db.sync().unwrap();
             assert_eq!(db.live_ordered(), ordered, "{name}: the premise");
+            // The next to encrypt is the commit.
+            common::wait_for("the segment work with nothing to encrypt", || {
+                db.in_flight() == (false, false)
+            });
             db.put(b"b2", b"2");
             // For the commit's encryption alone: a run whose batch fails is
             // closed, and its seal, which begins before the call answers,
@@ -8035,6 +8041,9 @@ fn a_cipher_that_panics_as_a_log_is_closed_fails_the_next_commit() {
     // The table is empty and the log past the size, so that a commit of
     // nothing closes the log and seals nothing.
     let mut db = Db::open(&dir, opts(64)).unwrap();
+    common::wait_for("the segment work with nothing to encrypt", || {
+        db.in_flight() == (false, false)
+    });
     let log = db.wal_durable().0;
     away.store(true, Ordering::SeqCst);
     db.commit().unwrap();

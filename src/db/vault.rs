@@ -437,8 +437,9 @@ impl StoreCipher {
     /// set here is held to whatever the process does beside it, and one
     /// near the limit under a process that grows is a process killed.
     ///
-    /// The budget is of the files' plaintext, and it is where the cache
-    /// gives back, not a line it never passes: a file being written is in
+    /// The budget is of the files' plaintext in memory, by the whole pages it
+    /// lies in, so that a chunk read by itself is two of them. It is where
+    /// the cache gives back, not a line it never passes: a file being written is in
     /// memory whole until it is sealed into the directory, a read holds
     /// what it was lent until it ends or rests, and the store's own work
     /// waits for a cache past its budget before a caller's read does. The
@@ -2203,7 +2204,7 @@ fn trace_room(slack: i64) {
         // plaintext held is what the reads ask for.
         let mut by: Vec<(String, u64, u64)> = Vec::new();
         for (field, p) in &views {
-            let (held, given) = (p.present_bytes(), p.given_bytes());
+            let (held, given) = (p.held_bytes(), p.given_bytes());
             match by.iter_mut().find(|(f, _, _)| f == field) {
                 Some((_, b, g)) => {
                     *b += held;
@@ -7178,6 +7179,13 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// for, which is no sync, and the ask is made again (`DROP_ASKS`). A
 /// writeback that fails there answers nothing here: its pages are clean then,
 /// and go with the rest.
+///
+/// A page still dirty is no better evidence, and is given back like the
+/// others. One append makes the whole of its folio, the run of pages the
+/// cache holds as one, count as dirty, over bytes whose first write failed;
+/// where that failure was told to another description, a writeback asked
+/// here then answers `Ok` over them, and the device reads as zeroes (seen
+/// on ext4 of Linux 6.18).
 ///
 /// A filesystem that is memory holds every page and has no writeback to fail:
 /// a file there is taken as it is, under an overlay too (`over_memory`).

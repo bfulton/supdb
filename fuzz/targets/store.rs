@@ -102,6 +102,8 @@ fn build(d: &Path, shape: usize) {
 
 type Files = Vec<(PathBuf, Vec<u8>)>;
 
+/// Every file under `at`, by its path from `root`: one a store open there
+/// takes away meanwhile is left out.
 fn walk(root: &Path, at: &Path, out: &mut Files) {
     let mut names: Vec<_> = std::fs::read_dir(at)
         .unwrap()
@@ -112,11 +114,25 @@ fn walk(root: &Path, at: &Path, out: &mut Files) {
         if p.is_dir() {
             walk(root, &p, out);
         } else {
-            out.push((
-                p.strip_prefix(root).unwrap().to_path_buf(),
-                std::fs::read(&p).unwrap(),
-            ));
+            match std::fs::read(&p) {
+                Ok(b) => out.push((p.strip_prefix(root).unwrap().to_path_buf(), b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{}: {e}", p.display()),
+            }
         }
+    }
+}
+
+/// The directory `d` made of `files` and nothing else.
+fn lay(d: &Path, files: &Files) {
+    let _ = std::fs::remove_dir_all(d);
+    std::fs::create_dir_all(d).unwrap();
+    for (n, b) in files {
+        let p = d.join(n);
+        if let Some(up) = p.parent() {
+            std::fs::create_dir_all(up).unwrap();
+        }
+        std::fs::write(p, b).unwrap();
     }
 }
 
@@ -124,17 +140,31 @@ fn root() -> PathBuf {
     std::env::temp_dir().join(format!("supdb-next-guided-{}", std::process::id()))
 }
 
+/// The stores the inputs edit, one a shape. Two builds of one differ, in
+/// whether its last run had closed and in the names and bytes a cipher
+/// draws, and an input is of the store it was found over: under
+/// `GUIDED_STORES` they are kept in the directory it names, and taken from
+/// there where they stand.
 fn pristine() -> &'static Vec<Files> {
     static P: OnceLock<Vec<Files>> = OnceLock::new();
     P.get_or_init(|| {
+        let kept = std::env::var_os("GUIDED_STORES").map(PathBuf::from);
         (0..SHAPES)
             .map(|s| {
+                let mut f = Vec::new();
+                let kept = kept.as_ref().map(|k| k.join(format!("p{s}")));
+                if let Some(k) = kept.as_ref().filter(|k| k.exists()) {
+                    walk(k, k, &mut f);
+                    return f;
+                }
                 let d = root().join(format!("p{s}"));
                 let _ = std::fs::remove_dir_all(&d);
                 std::fs::create_dir_all(d.parent().unwrap()).unwrap();
                 build(&d, s);
-                let mut f = Vec::new();
                 walk(&d, &d, &mut f);
+                if let Some(k) = &kept {
+                    lay(k, &f);
+                }
                 if std::env::var_os("LIST").is_some() {
                     for (n, b) in &f {
                         eprintln!("shape {s}: {} {}", n.display(), b.len());
@@ -282,15 +312,7 @@ fuzz_target!(
         let mut f = pristine()[shape].clone();
         edit(&mut f, &mut r);
         let d = root().join("s");
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        for (n, b) in &f {
-            let p = d.join(n);
-            if let Some(up) = p.parent() {
-                std::fs::create_dir_all(up).unwrap();
-            }
-            std::fs::write(p, b).unwrap();
-        }
+        lay(&d, &f);
         let mut o = options(shape);
         if how & 1 != 0 {
             o.key_check = KeyCheck::AtFirstRead;
@@ -325,7 +347,14 @@ fuzz_target!(
             reads(&db);
         }
         if how & 16 != 0 {
-            db.crash();
+            // As a kill leaves it: the files as they stand while the store is
+            // open, laid again once it has closed. `Db::crash` keeps its
+            // store's memory for good, which a process of this many stores
+            // has not got.
+            let mut left = Files::new();
+            walk(&d, &d, &mut left);
+            let _ = db.close();
+            lay(&d, &left);
         } else {
             let _ = db.close();
         }

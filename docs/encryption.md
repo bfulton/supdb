@@ -148,7 +148,9 @@ process itself holds and a margin, read again as the store runs. What the
 store holds in plaintext is memory the kernel cannot take back, as it can
 take back a plain store's page cache, so the store gives way itself as the
 process grows. Where the store's memory is stated (`Options::memory_budget`),
-the cache is that less a margin, whatever the process holds. A size you set is held whatever the process does beside it,
+the cache is that less a margin, whatever the process holds. What it holds is
+counted in whole pages of memory, so a chunk of 4,080 bytes read far from any
+other counts as the two pages it lies in. A size you set is held whatever the process does beside it,
 except while one read holds more than it: what a read is lent stays until
 the read ends or rests, and a key's values are read in one piece, so a key
 whose values outrun the cache holds it past its size for that read. A scan,
