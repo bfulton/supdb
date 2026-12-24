@@ -174,7 +174,20 @@ impl Reader {
     /// The one mark that can stand then is a forgotten cursor's
     /// (`enter_writer`), which nobody steps: the slot goes on holding from
     /// this operation's start, until the next moves it on.
+    ///
+    /// No ask to give the forms up stands past it (`Reader::abandon_forms`):
+    /// a settle that met one stops short and answers `Ok`, for the pass it
+    /// is in to drop what it left unfiled, and in a scan of the writer's
+    /// nobody does. Asked where the upkeep is home: one that is lent is the
+    /// pass's that has it.
     pub(super) fn leave_writer(&self) {
+        debug_assert!(
+            self.depth_plain() != 1 + WRITER_OP
+                || !self.fs_home()
+                || !self.abandon_pending()
+                || std::thread::panicking(),
+            "forms given up in an operation of the writer's, and not dropped at its end"
+        );
         self.leave_by(1 + WRITER_OP, true, false);
     }
 

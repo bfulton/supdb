@@ -3,12 +3,13 @@
 //! given back where it has not been read for a while.
 //!
 //! A store reads by lending from mappings, and under a cipher the caller
-//! supplies (`Encryption::Cipher`, `db::vault`) the plaintext is the
-//! process's to hold: the kernel cannot decrypt a page into its cache.
-//! Here a file is address space its plaintext's length, of which a chunk
-//! is present once something has asked for it, and the chunks nobody has
-//! asked for lately are given back when the cache passes its budget. A store of any size opens by reading its files' headers, reads
-//! at the rate of its misses, and holds the plaintext it was told it may.
+//! supplies (`Encryption::Cipher`, `db::vault`) the plaintext is the process's
+//! to hold: the kernel cannot decrypt a page into its cache. Here a file is
+//! address space its plaintext's length, of which a chunk is present once
+//! something has asked for it, and the chunks nobody has asked for lately are
+//! given back when the cache passes its budget. A store of any size opens by
+//! reading its files' headers, reads at the rate of its misses, and holds the
+//! plaintext it was told it may.
 //!
 //! ## The pieces
 //!
@@ -58,20 +59,20 @@
 //!
 //! ## Who waits
 //!
-//! The evictor waits for readers, so a cache can run past its budget for
-//! as long as some reader holds what it was lent, and two lines past the
-//! budget say who waits for it in turn. Past the first (`crowded`, a
-//! sixteenth of the budget over it) the store's own work does: a merge and
-//! a builder at their rests, each for a breath at most and only for what it
-//! has put into the cache itself (`Hold::rest`). A builder of the block
-//! cache stops if the cache is crowded still, and one that is a commit's
-//! own fill rests a share of its time over all the commits, and none where
-//! the cache is full at the least its room leaves it
-//! (`db::Reader::writer_rest`). Past the second (`swamped`, half the budget
-//! over it) a caller's read does, before it begins. While a commit waits
-//! for the store's pieces the two lines change places, and the merges and
-//! the builders go ahead of the reads (`Pager::hurry`). Both are drawn against what the cache could give back: a file
-//! being written is in memory whole until it has its envelope, counted in
+//! The evictor waits for readers, so a cache can run past its budget for as
+//! long as some reader holds what it was lent, and two lines past the budget
+//! say who waits for it in turn. Past the first (`crowded`, a sixteenth of the
+//! budget over it) the store's own work does: a merge and a builder at their
+//! rests, each for a breath at most and only for what it has put into the
+//! cache itself (`Hold::rest`). A builder of the block cache stops if the
+//! cache is crowded still, and one that is a commit's own fill rests a share
+//! of its time over all the commits, and none where the cache is full at the
+//! least its room leaves it (`db::Reader::writer_rest`). Past the second
+//! (`swamped`, half the budget over it) a caller's read does, before it
+//! begins. While a commit waits for the store's pieces the two lines change
+//! places, and the merges and the builders go ahead of the reads
+//! (`Pager::hurry`). Both are drawn against what the cache could give back: a
+//! file being written is in memory whole until it has its envelope, counted in
 //! what the cache holds, and no wait is for it.
 //!
 //! A reader that waits for another thread, or for the device, says for the
@@ -985,6 +986,13 @@ impl Pager {
     pub(crate) fn pressed(&self) -> bool {
         self.floored.load(Ordering::Relaxed)
             && self.could_give().saturating_add(FULL) >= self.budget()
+    }
+
+    /// A test's: the cache full at its floor from here on.
+    #[cfg(all(test, feature = "cipher"))]
+    pub(crate) fn press(&self) {
+        self.floored.store(true, Ordering::Relaxed);
+        self.set_budget(0);
     }
 
     /// The budget brought to the room, for a cache that follows one: read
