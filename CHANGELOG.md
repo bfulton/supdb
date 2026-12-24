@@ -116,6 +116,8 @@ the open, and refuses a newer one by its version.
   worker, and arguments out of range are refused.
 - `lz4_flex` is asked for without its `frame` feature, so a dependent builds
   one crate fewer.
+- An open makes the commits it replays durable before it returns, under every
+  sync policy. An open after a killed buffered store takes longer by that write.
 
 ### Removed or renamed
 

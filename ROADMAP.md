@@ -843,6 +843,11 @@ such citation to its commit.
   by another within `ONE_RIDE_WAIT`, held to by
   `tests/onefile.rs::a_failed_sync_of_the_tables_description_lists_nothing_it_was_for`
   reading the listing after it.
+- [ ] **An open of a killed buffered store writes its log to the device.**
+  What the open replays is made durable before it returns, and pages it is to
+  trust are given back first, which writes back the dirty ones. Done when
+  `recover open_ms` of supdb-ingest reads level with main, or the loss is
+  declared.
 - [ ] **What a guard does not cover.** A failed directory barrier on the
   writer's path is made good by guards (`vault::guard`) and the writes go
   on, or the store leaves `dir-lost` for the next open to guard and sync.
