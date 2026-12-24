@@ -5001,6 +5001,7 @@ impl Maint {
         let trim = {
             let mut trim = self.shared.trim.lock().unwrap_or_else(|e| e.into_inner());
             trim.saw(anon);
+            trim.freed(left);
             *trim
         };
         self.trim_clock = !stood && trim.could(anon, stride);

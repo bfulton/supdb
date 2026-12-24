@@ -1895,6 +1895,17 @@ impl Trim {
         }
     }
 
+    /// `left` bytes that handles freed as they went, counted among what the
+    /// caches held at the last look (`worth`), since a memo's are in no
+    /// count of the caches: resident then as now, they showed as nothing
+    /// moved, and a store at rest kept every memo of the handles that had
+    /// gone. A form's are counted twice, which brings a look forward.
+    pub(super) fn freed(&mut self, left: usize) {
+        if let Some((_, had, _)) = &mut self.looked {
+            *had = had.saturating_add(left);
+        }
+    }
+
     /// Whether as many anonymous bytes are resident as a store gone quiet
     /// would give back a trim's worth of.
     pub(super) fn could(&self, anon: usize, stride: usize) -> bool {

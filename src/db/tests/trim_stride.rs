@@ -271,6 +271,12 @@ fn a_look_is_worth_it_only_where_something_moved() {
             "{anon} {cached}"
         );
     }
+    // What handles freed as they went, their memos in no cache's count.
+    for (left, is) in [(29, false), (1, true)] {
+        t.freed(left);
+        assert_eq!(worth(&t, 1000, 500, TrimFor::Stride, now), is, "{left}");
+    }
+    t.looked = Some((was, 500, now));
     let old = now + TRIM_LOOK_AGAIN;
     assert!(worth(&t, 1000, 500, TrimFor::Stride, old));
     // What may stand past the stride counts for the stride's asker alone.
