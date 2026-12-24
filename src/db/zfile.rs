@@ -11527,10 +11527,10 @@ pub fn read_budget(usage: Usage) -> Option<Budget> {
 }
 
 /// Whether a reading of the platform (`read_budget`) takes the group's
-/// usage: the room's top alone asks for it (`Options::room_top`).
+/// usage: the store's room asks for it (`Options::room_top`, `Db::room_of`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Usage {
-    /// Left out: every reading but the room's.
+    /// Left out: a reading of the budget alone.
     Left,
     /// Read beside the rest, so the reading carries what the kernel holds
     /// charged (`Budget::kernel`).

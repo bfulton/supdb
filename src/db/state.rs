@@ -2976,9 +2976,15 @@ impl Shared {
     /// The memory as the store reads it now (`StoreBytes::budget`), with
     /// its own memory files out of the budget (`zselect::Budget::beside`).
     pub(super) fn budget(&self, opts: &Options) -> Option<zselect::Budget> {
+        self.budget_of(opts, zfile::Usage::Left)
+    }
+
+    /// `Shared::budget`, with the group's usage where `usage` says, which
+    /// the store's room is reckoned with (`Db::room_of`).
+    pub(super) fn budget_of(&self, opts: &Options, usage: zfile::Usage) -> Option<zselect::Budget> {
         // What is written between the two readings is in both.
         let files = self.mem_files();
-        let b = self.table_pool.3.budget(opts, zfile::Usage::Left)?;
+        let b = self.table_pool.3.budget(opts, usage)?;
         Some(files.map_or(b, |f| b.beside(f)))
     }
 

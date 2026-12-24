@@ -22375,11 +22375,11 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         assert!(!tops.is_empty(), "{name}: no table read a top");
         for &(t, r) in &tops {
             // The others never grow here, so no step is measured, and the
-            // room holds back what they hold, or the reserve where it is
-            // more.
+            // room holds back what they hold, an eighth of the limit at
+            // most, or the reserve where it is more.
             assert_eq!(
                 t,
-                (l - o - k - r.max(o + k)) / 3,
+                (l - o - k - r.max((o + k).min(l / 8))) / 3,
                 "{name}: every table's top"
             );
         }
@@ -22417,7 +22417,7 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         "a reserve of {most} bytes"
     );
     let base = at("room-top-base", limit, others, kernel);
-    assert_eq!(base, mb(4));
+    assert_eq!(base, (mb(36) - limit / 8) / 3);
     assert!(at("room-top-limit-up", limit + mb(3), others, kernel) > base);
     assert!(at("room-top-limit-down", limit - mb(3), others, kernel) < base);
     assert!(at("room-top-others-up", limit, others + mb(3), kernel) < base);
@@ -22477,7 +22477,7 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
     let (before, r0) = room(&db);
     assert_eq!(
         before,
-        (limit - mb(18) - kernel - r0.max(mb(18) + kernel)) / 3,
+        (limit - mb(18) - kernel - r0.max((mb(18) + kernel).min(limit / 8))) / 3,
         "the fresh table's top"
     );
     inject.set_room(limit, mb(33), kernel);
@@ -22648,7 +22648,7 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
         get(&db, "room_top"),
         // The copy standing, and the next seal's ahead of it, taken as
         // the largest made so far, which is this one.
-        (limit - others - kernel - reserve.max(others + kernel) - 2 * bytes) / 3,
+        (limit - others - kernel - reserve.max((others + kernel).min(limit / 8)) - 2 * bytes) / 3,
         "the live table's top leaves the copy out of the room, before the landing"
     );
     db.hold_readable_landing(false);
@@ -23320,8 +23320,10 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
         "no reading has found the others grown"
     );
     let before = get(&db, "room_top");
-    // With no step measured the room holds back what the others hold.
-    assert_eq!(before, (limit - 2 * (mb(18) + kernel)) / 3);
+    // With no step measured the room holds back what the others hold, an
+    // eighth of the limit at most.
+    let back = (mb(18) + kernel).min(limit / 8);
+    assert_eq!(before, (limit - mb(18) - kernel - back) / 3);
     // The others grown by ten megabytes while the seal runs.
     inject.set_room(limit, mb(28), kernel);
     db.hold_readable_landing(false);
@@ -23437,7 +23439,10 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
     assert_eq!((unread, trims), (0, 0), "no limit read, no trim asked");
     // A room the tables stand in reach of whose others hold steady: every
     // landing reads it and none finds the top lower, so none asks.
-    let short = Some(Some((mb(40), mb(10), mb(4))));
+    // Of a limit whose eighth, held back for what the others may take, is
+    // past the reserve for the merges the load comes to, which grows with
+    // the store.
+    let short = Some(Some((mb(120), mb(86), mb(4))));
     let (steady, _, landings) = room_trim_asks("room-trim-steady", short, None);
     assert!(landings >= 4, "the fixture lands {landings} times");
     assert_eq!(steady, 0, "a top that never fell asked {steady} trims");
@@ -23445,7 +23450,7 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
     // landing that reads them there finds the top lower and asks, and the
     // trim thread trims for the ask, under any stride.
     let (short, trims, landings) =
-        room_trim_asks("room-trim-short", short, Some((mb(40), mb(22), mb(4))));
+        room_trim_asks("room-trim-short", short, Some((mb(120), mb(98), mb(4))));
     assert!(short >= 1, "a room that fell short asked {short} trims");
     // The trim is glibc's (`malloc_trim`): where the allocator is another,
     // the ask is made and nothing trims for it.

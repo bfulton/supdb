@@ -311,14 +311,17 @@ impl StoreBytes {
     pub(super) fn plaintext_room(&self, memory: u64, held: u64) -> u64 {
         let held = held.max(zselect::stated_least(memory));
         self.plaintext.store(held, AtomicOrdering::Relaxed);
-        let others = self.total().saturating_sub(held) + self.lack();
+        let others = (self.total().saturating_sub(held)).saturating_add(self.lack());
         zselect::stated_room(memory, others)
     }
 
     /// What the two block caches and the memos may still take without
     /// asking.
     pub(super) fn lack(&self) -> u64 {
-        self.lacks().iter().map(|(_, lack)| lack).sum()
+        // A budget given may be the whole of the type, twice.
+        self.lacks()
+            .iter()
+            .fold(0, |n, (_, lack)| n.saturating_add(*lack))
     }
 
     /// A reading of a stated `memory` for the two block caches, in the
@@ -337,7 +340,7 @@ impl StoreBytes {
         let [writers, handles, (held, lack)] = self.lacks();
         let memos = if held > 0 { lack } else { 0 };
         if given {
-            return writers.1 + handles.1 + memos;
+            return writers.1.saturating_add(handles.1).saturating_add(memos);
         }
         let seed = self.cache_seed();
         let mut free = zselect::Budget::stated(memory, self.total()).budget;
@@ -352,8 +355,8 @@ impl StoreBytes {
         coming
     }
 
-    /// The step a block cache is first granted of its part, and the nearest
-    /// to its grant it comes before it asks for more.
+    /// The step a block cache is first granted of its part; it asks for
+    /// more where half of one is left of its grant.
     pub(super) fn cache_seed(&self) -> u64 {
         self.cache_floor.load(AtomicOrdering::Relaxed) as u64 / 16
     }
@@ -384,7 +387,7 @@ impl StoreBytes {
     pub(super) fn promised(&self, threshold: usize) -> u64 {
         let tables = (threshold as u64).saturating_mul(TABLES_AT_THE_FLOORS);
         let held = self.tables.load(AtomicOrdering::Relaxed) as u64;
-        tables.saturating_sub(held) + self.lack()
+        tables.saturating_sub(held).saturating_add(self.lack())
     }
 }
 
@@ -610,9 +613,13 @@ impl Room {
     /// nothing is taken out twice and the constant enters the writer's
     /// wait alone; and the loop closes the right way: pieces standing
     /// raise the others, the top falls, the allowance falls, and the
-    /// writer waits sooner.
-    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize) {
-        let allow = usize::try_from(top as u64 / self.piece_bytes.max(1)).unwrap_or(usize::MAX);
+    /// writer waits sooner. Of a stated memory, whose owners are counted
+    /// without the pieces, `part` is theirs whatever is left the tables:
+    /// a cache that filled took the allowance with the tops, and a commit
+    /// waited for every piece standing to be merged beside its scans.
+    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize, part: u64) {
+        let allow = (top as u64).max(part) / self.piece_bytes.max(1);
+        let allow = usize::try_from(allow).unwrap_or(usize::MAX);
         self.piece_allow.store(allow, AtomicOrdering::Relaxed);
         if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {
             self.lo_pieces.store(pieces, AtomicOrdering::Relaxed);
@@ -828,7 +835,8 @@ impl Drop for CopyCharge {
 /// once a reading, to trim what the allocator holds free without waiting
 /// for the stride a handle's ask waits for (`Options::forms_trim_bytes`),
 /// but for what earlier trims gave back and saw taken again
-/// (`TrimFor::Room`). No limit read, no top and no ask.
+/// (`TrimFor::Room`). No limit read, no top, and none kept from a limit
+/// that was.
 #[cold]
 #[inline(never)]
 pub(super) fn room_reread(
@@ -850,10 +858,10 @@ pub(super) fn room_reread(
             // A freeze's or a landing's reading is its own, taken now.
             Platform::Unread(&shared.table_pool.3),
         );
-        if top == usize::MAX {
-            return;
-        }
+        // With no limit read, no top: the mark goes with it, or a table past
+        // it would read the platform's files at every commit to its seal.
         live.charge.set_room(top, reserve);
+        live.charge.moved();
     });
     // A reading since the last ask found the top lower, this one or the
     // one a fresh table made: one ask for it.
@@ -882,13 +890,18 @@ pub(super) fn room_regrant(
 ) {
     let landings = &shared.seal_counts.publishes;
     let platform = Platform::Unread(&shared.table_pool.3);
-    opts.room_for(
-        &shared.table_pool,
-        &live.charge,
-        standing,
-        landings,
-        platform,
-    );
+    let Some(room) = shared.table_pool.2.as_ref() else {
+        return;
+    };
+    // What a merge's cuts take is the landings' to say, which walk every
+    // piece for it, and moves with nothing a cache takes.
+    let reserve = room.reserve.load(AtomicOrdering::Relaxed);
+    room.ordered(&mut || {
+        let landings = landings.load(AtomicOrdering::Relaxed);
+        let top = opts.room_top(&shared.table_pool, reserve, landings, standing, platform);
+        live.charge.set_room(top, reserve);
+        live.charge.moved();
+    });
 }
 
 /// How a table's blocks are made, mapped from the kernel and unmapped at
@@ -6049,6 +6062,7 @@ impl MemTable {
         let idx = self.index().expect("a hashed table has an index");
         if index_full(self.len() + 1, idx.slots.len()) {
             self.rebuild_index(w, rd)?;
+            self.note_doubling();
         }
         Ok(())
     }
@@ -6678,6 +6692,35 @@ impl MemTable {
             "the probe's vacant slot is vacant at the insert"
         );
         idx.slots[vacant].store(Index::word(hash, id), AtomicOrdering::Release);
+    }
+
+    /// Whether the index's next doubling is `within` so many entries and
+    /// would take the table past its top, the old index standing beside the
+    /// new one until every entry is in it. A doubling is inside a write,
+    /// which no top refuses, and is the most a table takes at once: at a
+    /// million entries sixteen megabytes stand and thirty-two are asked for.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn doubling_passes_top(&self, within: impl FnOnce(usize) -> usize) -> bool {
+        let Some(idx) = self.index().filter(|_| self.shared.is_none()) else {
+            return false;
+        };
+        let slots = idx.slots.len();
+        let left = (slots / 2).saturating_sub(self.len());
+        // The new index, and the block the entries take on the way to it.
+        let takes = slots * 2 * 8 + (1 << ARENA_SHIFT);
+        left <= within(slots) && self.charge.left() < takes
+    }
+
+    /// Writer: a commit asked to count what is left to the index's doubling
+    /// (`Db::room_floor`), where it is less than a block of the log away and
+    /// has no room: at a block of the log, and at the doubling before it.
+    #[cold]
+    #[inline(never)]
+    fn note_doubling(&self) {
+        if self.doubling_passes_top(|_| SLAB_BLOCK) {
+            self.charge.ask();
+        }
     }
 
     /// Writer: a table twice the size with every entry reinserted,
@@ -7598,7 +7641,8 @@ impl MemTable {
     }
 
     /// Writer: the write log's next block made (`Slab::room`), and the
-    /// table's records read against their bound past it (`note_records`).
+    /// table's records read against their bound past it (`note_records`), and
+    /// its index's doubling against its top (`note_doubling`).
     /// Out of the room's line, which a hook run there took an instruction
     /// more of at every write: the room tests the block and calls this at
     /// one write in a block's.
@@ -7607,6 +7651,7 @@ impl MemTable {
     pub(super) fn log_block(&self, w: Writing<'_>) -> std::io::Result<()> {
         self.log.room(w)?;
         self.note_records();
+        self.note_doubling();
         Ok(())
     }
 
