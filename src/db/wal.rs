@@ -4161,7 +4161,8 @@ pub(super) enum RunSpare {
 /// committed so far and this run's records are before it
 /// (`Db::sync_wal`), and the directory with it where no barrier has
 /// promised the temp name yet (`named`, the run's own at its close); one
-/// whose temp name is gone landed durable and needs nothing.
+/// a landing has noted retired (`Shared::note_retired`) is forgotten and
+/// needs nothing.
 pub(super) struct LooseRun {
     pub(super) tmp: PathBuf,
     pub(super) file: vault::Watch,
