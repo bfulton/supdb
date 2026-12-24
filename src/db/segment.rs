@@ -1193,6 +1193,10 @@ pub(super) struct Seg {
     /// values alone come to where its keys are one width, as the stride
     /// form asks (`Seg::stride_bytes`).
     pub(super) key0_len: u32,
+    /// The last key as it read at the open, or as the segment was published:
+    /// the greatest the segment holds, whatever its file has become since
+    /// (`Db::recount_max_key`).
+    pub(super) last: Box<[u8]>,
     /// A `pcs-` piece whose first key lies below the low fence its name
     /// gives: a run of ordered ingest a writer before `Db::run_opens_at`
     /// opened below the last partition's fence and laid over it. Found

@@ -448,6 +448,20 @@ fn arms() -> Vec<Arm> {
     wide.shape.fixed = true;
     wide.kinds.extend(KINDS_WIDE);
     v.push(wide);
+    // A run whose commits are unsynced, waited for behind its writer.
+    let mut back = arm(
+        "back",
+        Options {
+            segment: supdb::SegmentOptions {
+                sync_ahead: 8192,
+                ..base(SyncPolicy::EveryN(3)).segment
+            },
+            ..base(SyncPolicy::EveryN(3))
+        },
+    );
+    back.shape.commits = 60;
+    back.kinds.push("sync_file_range direct by supdb-helper");
+    v.push(back);
     // The form under the controller, as shipped, past a budget nothing
     // fits: a merge builds each output's form file as the output is
     // finished, on a thread of the merge's making that no collector of

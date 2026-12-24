@@ -2575,8 +2575,9 @@ fn a_closed_run_whose_synced_note_is_damaged_is_refused() {
 /// page says one covered it, written behind the first that returned, and
 /// where the run closed before its sync the header of the log file behind it
 /// says so. Its note damaged, the open refuses it and leaves the directory
-/// as it found it: with the run standing open, closed after the sync, and
-/// closed before the sync that covered it.
+/// as it found it: with the run standing open, closed after the sync,
+/// closed before the sync that covered it, and so with the log rotated
+/// between the two, past frames behind the run.
 #[test]
 fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -2584,13 +2585,15 @@ fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
         Open,
         Closed,
         Loose,
+        Rotated,
     }
-    for shape in [Shape::Open, Shape::Closed, Shape::Loose] {
+    for shape in [Shape::Open, Shape::Closed, Shape::Loose, Shape::Rotated] {
+        let loose = matches!(shape, Shape::Loose | Shape::Rotated);
         let d = scratch(&format!("noteless-one-{shape:?}"));
         let mut db = Db::create(&d, torn(buffered())).unwrap();
         db.hold_seal_durable(true);
         ordered_batch(&mut db, 0);
-        if shape != Shape::Loose {
+        if !loose {
             db.sync().unwrap();
         }
         if shape != Shape::Open {
@@ -2601,8 +2604,15 @@ fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
                     .any(|x| x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
             });
         }
-        if shape == Shape::Loose {
+        if loose {
             assert_eq!(db.runs_unsynced(), (None, 1), "premise: closed unsynced");
+            if shape == Shape::Rotated {
+                let log = db.wal_durable().0;
+                db.put(b"a", &vec![7u8; 1 << 20]);
+                db.commit().unwrap();
+                assert_ne!(db.wal_durable().0, log, "premise: the log rotated");
+                assert_eq!(db.runs_unsynced(), (None, 1), "premise: unsynced yet");
+            }
             db.sync().unwrap();
         }
         db.crash();
@@ -2614,7 +2624,7 @@ fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
             Err(e) => e.to_string(),
         };
         let words = match shape {
-            Shape::Loose => "a durable commit is missing",
+            Shape::Loose | Shape::Rotated => "a durable commit is missing",
             _ => "has no note to read",
         };
         assert!(e.contains(words), "{shape:?}: {e}");
@@ -4105,6 +4115,78 @@ fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touche
             .collect::<Vec<_>>()
     );
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What an open replays is named by the log's headers as soon as this life
+/// has made it durable: damage in a commit synced before a reopen is
+/// refused once one commit stands behind the sync that covered it, as it is
+/// without the reopen. Under `Always` the open itself is that sync; under
+/// `EveryN` the first `sync` is, with nothing written since the open, or the
+/// open where it synced the log to cut a torn tail.
+#[test]
+fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
+    let count = SyncPolicy::EveryN(u32::MAX);
+    for (what, reopened, syncs) in [
+        ("always", SyncPolicy::Always, false),
+        ("by count", count, true),
+        ("torn tail", count, true),
+    ] {
+        let d = scratch("named-replayed");
+        let opts = |sync| Options {
+            sync,
+            seal_bytes: 8 << 20,
+            direct_ingest: false,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts(SyncPolicy::Explicit)).unwrap();
+        for i in 0..1_000 {
+            db.put(&key(i), &VALUE);
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        db.crash();
+        let log = d.join(&names(&d, "wal-")[0]);
+        if what == "torn tail" {
+            // Half a record, past the last.
+            let mut torn = std::fs::read(&log).unwrap();
+            let end = torn.iter().rposition(|&b| b != 0).unwrap() + 1;
+            torn.truncate(end);
+            torn.extend([0xab; 40]);
+            std::fs::write(&log, &torn).unwrap();
+        }
+        let was = std::fs::read(&log).unwrap().len();
+        let mut db = Db::open(&d, opts(reopened)).unwrap();
+        if what == "torn tail" {
+            let is = std::fs::read(&log).unwrap().len();
+            assert!(is < was, "premise: the open cut the tail");
+        }
+        if syncs {
+            db.sync().unwrap();
+        }
+        db.put(&key(1_000), &VALUE);
+        db.commit().unwrap();
+        db.crash();
+        let wals = names(&d, "wal-");
+        assert_eq!(wals.len(), 1, "premise: one log file: {wals:?}");
+        let mut bad = std::fs::read(d.join(&wals[0])).unwrap();
+        let k = key(5);
+        let at = bad.windows(k.len()).position(|w| w == k).unwrap();
+        bad[at] ^= 1;
+        std::fs::write(d.join(&wals[0]), &bad).unwrap();
+        match Db::open(&d, opts(reopened)) {
+            Ok(db) => panic!(
+                "{what}: opened with {} of 1,001 synced commits",
+                (0..=1_000)
+                    .filter(|&i| !values(&db, &key(i)).is_empty())
+                    .count()
+            ),
+            Err(e) => assert!(
+                e.to_string().contains("a durable commit is missing"),
+                "{what}: {e}"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A synced commit lost from a log file left loose is refused by the page

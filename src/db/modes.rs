@@ -72,9 +72,13 @@ use super::*;
 /// commits no sync covered is synced by the next sync, before the log,
 /// whether or not its seal has landed. The run's file reaches the device
 /// by other ways as well: the thread behind the run's writer fdatasyncs
-/// it once the file is `SegmentOptions::sync_ahead` long, the kernel
-/// writes back its pages, and a run that closes has its records synced by
-/// the flush that closes it and its whole file
+/// it once the file is `SegmentOptions::sync_ahead` long. On Linux, where the
+/// policy leaves commits unsynced, it also waits for the writeback of what is
+/// written, two megabytes at a time or a quarter of `sync_ahead` where that is
+/// less, before the table gives up the memory that held it, and fdatasyncs
+/// the file in place of the first such wait on a filesystem that has none. The
+/// kernel writes back the file's pages, and a run that closes has its records
+/// synced by the flush that closes it and its whole file
 /// by its seal. A crash that keeps such bytes and loses older frames of
 /// the log keeps none of them: a run's records take sequence numbers as
 /// frames do, its file says where it began and whether everything before
@@ -94,7 +98,8 @@ use super::*;
 /// is held for a later commit or sync; a step of the cut that fails is
 /// kept as a failed sync is.
 /// A failed fdatasync of the run's file, the commit's own or the one a
-/// thread makes behind the writer, is kept as the log's is, and the run is
+/// thread makes behind the writer, or a writeback that thread waited for
+/// and the device refused, is kept as the log's is, and the run is
 /// never closed into a segment over it. The batch of the commit that
 /// answers it is cut out of the run's table at the table's mark
 /// (`Db::cut_run_at_mark`), which stands until the store is reopened: no

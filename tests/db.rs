@@ -4820,9 +4820,9 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let key = |k: u32| format!("key-{k:06}").into_bytes();
     let val = |k: u32| format!("value-{k}-{}", "x".repeat(200)).into_bytes();
-    // Eight committed batches of a thousand: some two megabytes of
-    // stream, so the first blocks are given up while the run is open.
-    for b in 0u32..8 {
+    // Sixteen committed batches of a thousand: some four megabytes of
+    // stream, so the first block is given up while the run is open.
+    for b in 0u32..16 {
         for k in b * 1000..(b + 1) * 1000 {
             db.append(&key(k), &val(k));
         }
@@ -4830,15 +4830,15 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
     }
     assert!(db.stream_recycled() >= 1, "a block was given up");
     assert!(db.run_remaps() >= 1, "the mapping grew with the file");
-    for k in [0u32, 1, 999, 1000, 4000, 7999] {
+    for k in [0u32, 1, 999, 1000, 8000, 15_999] {
         assert_eq!(read_vec(&db, &key(k)), vec![val(k)], "the writer reads {k}");
     }
     let r = db.reader().unwrap();
-    for k in [0u32, 2500, 7999] {
+    for k in [0u32, 5000, 15_999] {
         assert_eq!(read_vec(&r, &key(k)), vec![val(k)], "a handle reads {k}");
     }
     // The handle reads committed keys on its own thread while the writer
-    // commits eight more batches and gives up their blocks: a key answers
+    // commits sixteen more batches and gives up their blocks: a key answers
     // its value or, not yet committed when the handle looked, nothing.
     std::thread::scope(|s| {
         let reader = s.spawn(move || {
@@ -4846,13 +4846,13 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
             loop {
                 rounds += 1;
                 let mut last = false;
-                for k in (0u32..16000).step_by(13).chain(std::iter::once(15999)) {
+                for k in (0u32..32_000).step_by(13).chain(std::iter::once(31_999)) {
                     let got = read_vec(&r, &key(k));
-                    if k < 8000 {
+                    if k < 16_000 {
                         assert_eq!(got, vec![val(k)], "committed key {k} in round {rounds}");
                     } else if !got.is_empty() {
                         assert_eq!(got, vec![val(k)], "key {k} read with another's value");
-                        last |= k == 15999;
+                        last |= k == 31_999;
                     }
                 }
                 if last {
@@ -4861,7 +4861,7 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
                 assert!(rounds < 1_000_000, "the last commit never became visible");
             }
         });
-        for b in 8u32..16 {
+        for b in 16u32..32 {
             for k in b * 1000..(b + 1) * 1000 {
                 db.append(&key(k), &val(k));
             }
@@ -4885,16 +4885,16 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
         }),
     )
     .unwrap();
-    assert_eq!(n, 16000);
+    assert_eq!(n, 32_000);
     // The run closed by a key below its greatest, flushed, reopened.
     db.append(b"aaa", b"below");
     db.commit().unwrap();
-    assert_eq!(read_vec(&db, &key(12345)), vec![val(12345)]);
+    assert_eq!(read_vec(&db, &key(23_456)), vec![val(23_456)]);
     db.flush().unwrap();
     db.settle().unwrap();
     let r = db.reader().unwrap();
     assert_eq!(read_vec(&r, &key(100)), vec![val(100)]);
-    assert_eq!(read_vec(&r, &key(15999)), vec![val(15999)]);
+    assert_eq!(read_vec(&r, &key(31_999)), vec![val(31_999)]);
     db.close().unwrap();
     let db = Db::open(&d, opts).unwrap();
     let mut n = 0u32;
@@ -4908,7 +4908,7 @@ fn a_streamed_runs_recycled_blocks_read_through_the_runs_segment() {
         }),
     )
     .unwrap();
-    assert_eq!(n, 16000);
+    assert_eq!(n, 32_000);
     assert_eq!(read_vec(&db, b"aaa"), vec![b"below".to_vec()]);
     db.close().unwrap();
 }
@@ -8178,6 +8178,78 @@ fn damage_after_the_return_is_read_as_a_store_checked_at_its_open_reads_it() {
     let _ = std::fs::remove_dir_all(&at_open);
 }
 
+/// The bytes from `off` of `key` changed to `to` on the device, in the one
+/// record that holds it beside `value`.
+fn change_key(d: &std::path::Path, key: &[u8], value: &[u8], off: usize, to: &[u8]) {
+    let mut damaged = 0;
+    // The record of the level-0 piece's is the key beside its value, in a
+    // segment's file or in the one file under `SUPDB_TEST_ONEFILE`.
+    for n in common::store_names(d) {
+        if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
+            continue;
+        }
+        // A name the one file holds is no file of the directory's.
+        let path = d.join(&n);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let Some(at) = bytes.windows(value.len()).position(|w| w == value) else {
+            continue;
+        };
+        let near = &bytes[at.saturating_sub(64)..at];
+        if let Some(at) = near
+            .windows(key.len())
+            .rposition(|w| w == key)
+            .map(|i| at.saturating_sub(64) + i)
+        {
+            use std::io::{Seek, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(std::io::SeekFrom::Start((at + off) as u64)).unwrap();
+            f.write_all(to).unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1, "the piece's key found and changed");
+}
+
+/// The store counts its greatest key from each segment's last, which an
+/// open under `AtFirstRead` reads through the piece checks: a last key
+/// damaged while the store was closed is refused there, as a first key is.
+/// Taken unchecked, a lower one let a put of a key the store holds be laid
+/// as an append beside its old value.
+#[test]
+fn a_damaged_last_key_is_refused_by_an_open_that_checks_at_first_read() {
+    let d = scratch("last-first-read");
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        compact: false,
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    // The second over the first, so that it stays a level-0 piece, which
+    // is what an open leaves to its reads.
+    for (from, val) in [(0..3000u32, "first"), (0..6000, "above")] {
+        for k in from {
+            let key = format!("key-{k:05}");
+            db.put(key.as_bytes(), format!("{val}-{k:05}").as_bytes());
+        }
+        db.commit().unwrap();
+        if val == "first" {
+            db.flush().unwrap();
+        }
+    }
+    db.close().unwrap();
+    Db::open(&d, o.clone()).unwrap().close().unwrap();
+    change_key(&d, b"key-05999", b"above-05999", 5, b"1");
+    let e = Db::open(&d, o)
+        .err()
+        .expect("opened over a damaged last key");
+    assert!(e.to_string().contains("checksum mismatch in piece"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store of a partition and a level-0 piece of several pieces of keys
 /// over it, written under `AtFirstRead`, with a byte of a key in a piece of
 /// the level-0 piece's key section changed on the device after its close,
@@ -8209,36 +8281,7 @@ fn damaged_first_read_store(name: &str) -> (std::path::PathBuf, Db) {
     db.close().unwrap();
     // A key of the piece, in a piece of keys between its first and its
     // last, which the open reads.
-    let mut damaged = 0;
-    // The record of the level-0 piece's is the key beside its value, in a
-    // segment's file or in the one file under `SUPDB_TEST_ONEFILE`.
-    for n in common::store_names(&d) {
-        if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
-            continue;
-        }
-        // A name the one file holds is no file of the directory's.
-        let path = d.join(&n);
-        if !path.is_file() {
-            continue;
-        }
-        let bytes = std::fs::read(&path).unwrap();
-        let Some(value) = bytes.windows(11).position(|w| w == b"again-01501") else {
-            continue;
-        };
-        let near = &bytes[value.saturating_sub(64)..value];
-        if let Some(at) = near
-            .windows(9)
-            .rposition(|w| w == b"key-01501")
-            .map(|i| value.saturating_sub(64) + i)
-        {
-            use std::io::{Seek, Write};
-            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-            f.seek(std::io::SeekFrom::Start(at as u64 + 4)).unwrap();
-            f.write_all(b"1").unwrap();
-            damaged += 1;
-        }
-    }
-    assert_eq!(damaged, 1, "the piece's key found and changed");
+    change_key(&d, b"key-01501", b"again-01501", 4, b"1");
     // The premise: the change is in a key piece, which the open refuses
     // when it checks.
     let refused = Db::open(
@@ -20518,11 +20561,13 @@ fn a_writer_freezes_into_room_while_three_seals_are_held() {
     let key = |k: u32| format!("key-{k:05}");
     for (name, base) in scan_path_arms() {
         let (mut db, mut m, _) = partitions_under_a_piece(&format!("three-held-{name}"), base);
-        let watch = Watchdog::arm("a freeze waited for a held seal: the list had no room");
         let w0 = db.seal_waits();
         db.hold_seal_landing(true);
         for f in 0..3u32 {
+            // The freeze alone is watched: nothing else here waits.
+            let watch = Watchdog::arm("a freeze waited for a held seal: the list had no room");
             freeze_one_of_three(&mut db, &mut m, f);
+            drop(watch);
             assert_eq!(
                 db.frozen_tables(),
                 f as usize + 1,
@@ -20530,7 +20575,6 @@ fn a_writer_freezes_into_room_while_three_seals_are_held() {
             );
             m.check(&db, &format!("{name}: the writer over {} frozen", f + 1));
         }
-        drop(watch);
         let w = db.seal_waits();
         assert_eq!(
             (
@@ -20766,7 +20810,7 @@ fn a_freeze_past_the_frozen_tables_bytes_waits_for_the_front_to_land() {
 #[test]
 fn the_frozen_tables_bound_is_taken_from_the_memory_available() {
     let d = scratch("frozen-bytes-auto");
-    let db = Db::create(&d, common::options()).unwrap();
+    let db = Db::create(&d, common::machine_options()).unwrap();
     let (_, bound) = db.frozen_bytes_held();
     let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
         let line = m.lines().find(|l| l.starts_with("MemTotal:"))?;
@@ -21224,15 +21268,15 @@ fn a_landing_walks_no_bounds_for_a_handle_refused_its_tables() {
     }
 }
 
-/// A store's load under the room's seam (`ZInject::set_room`), the seam
-/// left to the platform where `room` is `None`, and its seals: the seals
+/// A store's load under the room's seam (`ZInject::set_room`), no limit
+/// read where `room` is `None`, and its seals: the seals
 /// joined by the flush and a settle, the flush's own among them, those the
 /// room's top made due under the threshold,
 /// and the tops the live table was made with, read off the census after
 /// every commit, each change once.
 fn room_load(
     name: &str,
-    room: Option<Option<(u64, u64, u64)>>,
+    room: Option<(u64, u64, u64)>,
     seal_bytes: usize,
     keys: u32,
     value: usize,
@@ -21240,9 +21284,8 @@ fn room_load(
     let d = scratch(name);
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     match room {
-        Some(Some((limit, others, kernel))) => inject.set_room(limit, others, kernel),
-        Some(None) => inject.set_room_unread(),
-        None => {}
+        Some((limit, others, kernel)) => inject.set_room(limit, others, kernel),
+        None => inject.set_room_unread(),
     }
     let mut db = Db::create(
         &d,
@@ -21308,7 +21351,7 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     // (`a_landing_out_of_reach_of_the_room_reads_nothing`).
     let (limit, others, kernel) = (mb(60), mb(18), mb(6));
     let at = |name: &str, l: u64, o: u64, k: u64| {
-        let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, 400);
+        let (seals, _, tops) = room_load(name, Some((l, o, k)), 1 << 20, 20_000, 400);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
         assert!(!tops.is_empty(), "{name}: no table read a top");
         for &(t, r) in &tops {
@@ -21427,8 +21470,8 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
 /// The trims a store's landings asked for over a load of several seals,
 /// before its flush, whose seal's copy is a reading of its own; the trims
 /// made by the end; and its landings: under the room `room` sets through the
-/// seam, `Some(None)` for no limit read, or under the platform's own
-/// reading where it is `None`.
+/// seam, `Some(None)` for no limit read, or under the memory stated
+/// (`common::ROOM`), of which nothing is taken off, where it is `None`.
 fn room_trim_asks(
     name: &str,
     room: Option<Option<(u64, u64, u64)>>,
@@ -22376,10 +22419,9 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
 }
 
 /// A room that holds the tables asks no trim, whatever its reading does
-/// between two landings: a limit far past anything the tables take, and
-/// the platform's own reading on a machine whose memory holds the load,
-/// where the reserve for a merge's cuts grows at every seal's landing and
-/// lowers the top a little each time.
+/// between two landings: a limit far past anything the tables take, and a
+/// memory stated that holds the load, where the reserve for a merge's cuts
+/// grows at every seal's landing and lowers the top a little each time.
 #[test]
 fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     let (roomy, _, landings) = room_trim_asks(
@@ -22390,9 +22432,9 @@ fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     );
     assert!(landings >= 4, "the fixture lands {landings} times");
     assert_eq!(roomy, 0, "a room of a terabyte asked {roomy} trims");
-    let (platform, _, landings) = room_trim_asks("room-trim-platform", None, None);
+    let (stated, _, landings) = room_trim_asks("room-trim-stated", None, None);
     assert!(landings >= 4, "the fixture lands {landings} times");
-    assert_eq!(platform, 0, "the platform's room asked {platform} trims");
+    assert_eq!(stated, 0, "a stated memory's room asked {stated} trims");
 }
 
 /// A live table the handles write (`Options::share_on_write`) counts
@@ -22459,7 +22501,7 @@ fn a_small_room_seals_a_table_the_handles_write() {
 #[test]
 fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
     let (unread, unread_room, unread_tops) =
-        room_load("room-space-unread", Some(None), 2 << 20, 40_000, 400);
+        room_load("room-space-unread", None, 2 << 20, 40_000, 400);
     assert!(
         unread_tops.is_empty(),
         "no limit read, no top: {unread_tops:?}"
@@ -22468,7 +22510,7 @@ fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
     assert!(unread >= 4, "the fixture seals {unread} tables");
     let (roomy, roomy_room, tops) = room_load(
         "room-space",
-        Some(Some((1 << 40, 1 << 20, 1 << 20))),
+        Some((1 << 40, 1 << 20, 1 << 20)),
         2 << 20,
         40_000,
         400,
@@ -22490,7 +22532,7 @@ fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     // MiB each table's blocks pass.
     let (seals, room, _) = room_load(
         "room-small",
-        Some(Some((mb(80), mb(4), mb(4)))),
+        Some((mb(80), mb(4), mb(4))),
         256 << 20,
         120_000,
         400,
@@ -22498,14 +22540,13 @@ fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     assert!(room >= 2, "the small room sealed {room} of {seals}");
     // The same load with no limit read seals at the flush alone: the
     // room's seals are every seal but the flush's.
-    let (unread, unread_room, _) =
-        room_load("room-small-unread", Some(None), 256 << 20, 120_000, 400);
+    let (unread, unread_room, _) = room_load("room-small-unread", None, 256 << 20, 120_000, 400);
     assert_eq!((unread, unread_room), (1, 0), "the threshold seals nothing");
     assert_eq!(seals, room + 1, "every seal the room's but the flush's");
     // A top of a few kilobytes, which the table's first blocks pass at its
     // first write: a megabyte's records less a little are never sealed, two
     // megabytes' are, by the floor.
-    let tiny = Some(Some((mb(10), mb(5), mb(5) - (12 << 10))));
+    let tiny = Some((mb(10), mb(5), mb(5) - (12 << 10)));
     let (under, under_room, _) = room_load("room-floor-under", tiny, 256 << 20, 2_000, 400);
     assert_eq!(
         (under, under_room),
@@ -29362,9 +29403,12 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
                 loop_asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
             });
         }
-        assert!(
+        // The controller runs on Linux alone (`z_auto_inert`): elsewhere no
+        // read wakes the loop, and it sleeps through all three scans.
+        assert_eq!(
             idle(&h).read_wakes > first.read_wakes,
-            "{what}: premise, a scan woke the loop"
+            cfg!(target_os = "linux"),
+            "{what}: premise, a scan woke the loop under the controller"
         );
         drop((h, db));
         let _ = std::fs::remove_dir_all(&d);

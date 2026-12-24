@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use supdb_bench::bound::Bound;
 use supdb_bench::ledger::{self, Ledger};
-use supdb_bench::{cells, engines, env, figures, gate, readme, row, run, Scale};
+use supdb_bench::{cells, duet, engines, env, figures, gate, readme, row, run, Scale};
 
 /// Every allocation counted by its thread (`alloc_census`), in a build
 /// made to ask whose memory the allocator kept and in no other.
@@ -279,6 +279,8 @@ fn main() {
         );
         std::process::exit(2);
     }
+    // Before anything is allocated that a pass may read.
+    duet::scatter();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
         Some("run") => cmd_run(Args(args[1..].to_vec())),

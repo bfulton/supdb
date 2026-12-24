@@ -4,7 +4,7 @@
 #
 #   sh scripts/cost-red.sh
 #
-# Twelve steps, each a fact about the job and not about the engine:
+# Fifteen steps, each a fact about the job and not about the engine:
 #   A. the comparator (scripts/cost-diff.py) over made-up counts: a hot
 #      function that gains while the total stands still is red; a total that
 #      gains in no hot function is green; a side whose toggle collected
@@ -113,10 +113,32 @@
 #      with the flag scripts/cost.sh links its probes with
 #      (`cost.sh --probe-link`), valgrind reads and counts. The same program
 #      off that page, with RELRO, is read: the layout is the cause.
-# S, B, W, T and C count the point read alone, U the scan, K the ordered load
-# and Q the shared table, and all eight build in the count's own target, at
-# its fixed path (scripts/cost.sh), which keeps RocksDB built from one run to
-# the next. Everything else is made under COST_RED_DIR (default
+#   H. the job's own script with the buffered load's stores at 100,000 keys, past
+#      where the segment writer's helper thread starts: exit 2, the thread
+#      named, and no count of the head's. And with the thread's name in it
+#      another: exit 2 over the durable load, in which it starts.
+#   E. the scan's probe run as the count runs it (`cost.sh --counted`), under
+#      two environments and from two directories with two TMPDIRs: one listing,
+#      to the instruction. So does a copy of it that reads one entry more where
+#      the stack begins at an odd multiple of sixteen; and that copy's count
+#      moves with sixteen bytes more of the caller's variables where the
+#      caller's environment is let in, and with sixteen more of its TMPDIR
+#      where that alone is. And the probe over a heap that does not begin each
+#      block at a page's start says so and does not run: there libc's compare
+#      and its copy count by where a block lies, which follows what the store's
+#      own threads allocated, and when.
+#   D. the job's merge probe, which opens a store a round, over a scratch copy
+#      whose count of a file's cached pages (`vault::File::cached_pages`) maps
+#      it to be read, against HEAD: exit 1, `cost: RED`, and the copy an open
+#      makes of a file whose pages will not go in the head's listing and not in
+#      the base's: in the listing, since three copies are fewer instructions
+#      than a gain has to be to be reported. valgrind
+#      reads the head of a file mapped so, and the count then finds it held:
+#      mapped with no access, the opens counted are the opens a store makes.
+# S, B, W, T and C count the point read alone, U the scan, K the ordered load,
+# Q the shared table, H a load of either arm, E the scan and D the merge, and
+# all eleven build in the count's own target, at its fixed path (scripts/cost.sh), which keeps RocksDB
+# built from one run to the next. Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
 # COST_RED_STEPS (default every step, in the order of STEPS below) runs the
 # steps it names, in the order named, as the machines of
@@ -248,8 +270,8 @@ printf '%s\n' 'supdb::db::zfile::' '@supdb::db::zfile::read_budget' >"$hot"
     fail "A: under a toggle, a function an @ line names was not held"
 [ "$(diffs a9 whole "$LIST")" = 1 ] || fail "A: beside an @ line, the rest of its module was not held"
 # One that names its probes takes it out there, under a toggle too, and in no
-# other; what is beside it is held. The tree's own, in `land`: the seal's wait
-# gains and is green, and what calls it gains and is red.
+# other; what is beside it is held. The tree's own, in `land`: the probe's wait
+# gains and is green, and what lands after it gains and is red.
 for m in toggle whole; do
     printf '%s\n' 'supdb::db::zfile::' '@a8,a9: supdb::db::zfile::read_budget' >"$hot"
     [ "$(diffs a8 $m "$OWN")" = 0 ] || fail "A: $m: a function an @ line takes out of its probe was held"
@@ -261,19 +283,17 @@ printf '%s\n' 'supdb::db::zfile::' '@a8 supdb::db::zfile::read_budget' >"$hot"
 [ "$(diffs a8 toggle "$OWN")" = 2 ] || fail "A: an @ line of no shape was not refused"
 lands() { # wait-count caller-count -> a listing of land
     row 60,000,000 'supdb::db::Reader::read_all'
-    row "$1" '<supdb::db::Maint>::seal_phase_wait'
-    row "$1" 'std::thread::functions::park_timeout' /rustc/0000/library/std/src/thread/functions.rs
-    row "$1" '<std::sys::pal::unix::time::Timespec>::now' /rustc/0000/library/std/src/sys/pal/unix/time.rs
+    row "$1" 'land_probe::alone' bench/examples/land_probe.rs
     row "$2" '<supdb::db::Maint>::land_sealed'
 }
 cp "$R/fx/base" "$R/fx/base.kept"
 hot=$ROOT/scripts/cost-hot.txt
 lands 100,000 100,000 >"$R/fx/base"
 lands 900,000 100,000 >"$R/fx/land"
-[ "$(diffs land toggle "$OWN")" = 0 ] || fail "A: a longer wait of the seal's in land was red: $(cat "$R/fx/land.out")"
+[ "$(diffs land toggle "$OWN")" = 0 ] || fail "A: a longer wait of the probe's in land was red: $(cat "$R/fx/land.out")"
 lands 100,000 100,100 >"$R/fx/land"
 [ "$(diffs land toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::Maint::land_sealed ' "$R/fx/land.out" ||
-    fail "A: a gain beside the seal's wait in land was not red"
+    fail "A: a gain beside the probe's wait in land was not red"
 hot="$R/fx/hot.txt"
 mv "$R/fx/base.kept" "$R/fx/base"
 printf '%s\n' 'supdb::db::zfile::' '@supdb::db::zfile::read_budget' >"$hot"
@@ -457,15 +477,54 @@ for m in toggle whole; do
         grep -q 'declared gain spent' "$R/fx/a50.out" ||
         fail "A: $m: a gain the base's list declares already was allowed again"
     # Twice in the head's list and once in the base's: one is fresh.
-    printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" "+a50,a51: $of 5" >"$hot"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" "+a50,a51: $of 5 adds" >"$hot"
     [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: a line written a second time was spent by the first"
     : >"$was"
     printf '%s\n' 'supdb::db::Reader::read_all' "+a51: $of 5" >"$hot"
     [ "$(diffs a50 $m "$OWN")" = 1 ] || fail "A: $m: a gain declared in another probe was allowed"
     # Two raises of one function add up.
-    printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 3" "+a50,a51: $of 2" >"$hot"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 3" "+a50,a51: $of 2 adds" >"$hot"
     [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: two declared gains of one function did not add up"
 done
+# A second line over a function of one probe says that it adds: one step
+# declared twice would be let through twice. A line for a function covers what
+# stands under it.
+for l in "$of 2" "$of::{closure#0} 2" 'supdb::db::KeyWord:: 2'; do
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 5" "+a50,a51: $l" >"$hot"
+    [ "$(diffs a50 toggle "$OWN")" = 2 ] && grep -q 'covers what `+a50: .* 5` does' "$R/fx/a50.out" ||
+        fail "A: a second line over one function, \`$l\`, was not refused: $(cat "$R/fx/a50.out")"
+done
+printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 5" "+a51: $of 2" "+a50: ${of}f 2" >"$hot"
+[ "$(diffs a50 toggle "$OWN")" = 0 ] || fail "A: a line of another probe or function was taken for a second one"
+# The heap a landing probe brings is held as a library is, and another
+# function of the probe's as the engine is.
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 land_probe::heap::free bench/examples/probe_heap/mod.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/base"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,040,000 land_probe::heap::free bench/examples/probe_heap/mod.rs; row 1,040,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a53"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,300,000 land_probe::heap::free bench/examples/probe_heap/mod.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a54"
+printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
+[ "$(diffs a53 toggle "$OWN")" = 1 ] && [ "$(grep 'GAINED: ' "$R/fx/a53.out" | cut -d' ' -f3-5)" = 'HOT GAINED: land_probe::rounds' ] ||
+    fail "A: the probe's heap was not held as a library: $(cat "$R/fx/a53.out")"
+[ "$(diffs a54 toggle "$OWN")" = 1 ] && grep -q 'LIBRARY GAINED: land_probe::heap::free ' "$R/fx/a54.out" ||
+    fail "A: the probe's heap was held to nothing: $(cat "$R/fx/a54.out")"
+# A `~` or `@` line whose function the binaries it is of do not have is told.
+gone() { # line -> the check's exit status, over a probe with a toggle and two without
+    printf '%s\n' 'supdb::db::Reader::read_all' "$1" >"$hot"
+    st=0
+    python3 "$ROOT/scripts/cost-diff.py" gone "$hot" one=toggle="$R/fx/one" two=whole="$R/fx/two" three=whole="$R/fx/three" >"$R/fx/gone.out" || st=$?
+    echo "$st"
+}
+echo '00000000000801c0 t <supdb::db::Maint>::land_front' >"$R/fx/one"
+echo '00000000000801c0 t <supdb::db::Maint>::z_tick::{closure#0}' >"$R/fx/two"
+echo '00000000000801c0 t <supdb::db::Maint>::other' >"$R/fx/three"
+for l in '~one: supdb::db::Maint::land_front 1' '@one: supdb::db::Maint::land_front' '@supdb::db::Maint::z_tick' \
+    '~four: supdb::db::Maint::none 1' '~one: memcpy 1' '+one: supdb::db::Maint::none 1'; do
+    [ "$(gone "$l")" = 0 ] || fail "A: the line \`$l\` was said to name nothing: $(cat "$R/fx/gone.out")"
+done
+for l in '~one: supdb::db::Maint::land 1' '@one,two: supdb::db::Maint::land_front' '@supdb::db::Maint::land_front' '~supdb::db::Maint::none 1'; do
+    [ "$(gone "$l")" = 1 ] && grep -qF "the line \`$l\` names no function of " "$R/fx/gone.out" ||
+        fail "A: the line \`$l\`, whose function is in no binary of its probes', was not told"
+done
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/base"
 printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" >"$hot"
 [ "$(diffs a51 toggle "$OWN")" = 1 ] && grep -q "HOT GAINED: $of .*declared 5 an op" "$R/fx/a51.out" ||
     fail "A: a hundred instructions past a declared gain were not red"
@@ -834,6 +893,23 @@ echo "cost-red: K ok"
 rm -rf "$R/h"
 }
 
+step_D() {
+same_as_head D
+# D. An open whose drops the count's own instrument undoes.
+copy "$R/h"
+edit "$R/h/src/db/vault.rs" 'libc::PROT_NONE' 'libc::PROT_READ'
+st=$(job "$R/h" D merge)
+if anchored; then echo "cost-red: D's edit applies"; rm -rf "$R/h"; return 0; fi
+shown D
+[ "$st" = 1 ] || fail "D: the job exited $st over opens that copy what they had dropped"
+tail -1 "$R/D.log" | grep -qx 'cost: RED' || fail "D: the verdict line is not cost: RED"
+grep -q ':supdb::db::vault::copied_anew ' "$R/w/out/head.merge.self" || fail "D: the head's opens copied no file"
+grep -q ':supdb::db::vault::copied_anew ' "$R/w/out/base.merge.self" && fail "D: the base's opens copied a file"
+grep -q 'HOT GAINED: ' "$R/D.log" || fail "D: the verdict was not of a function that gained"
+echo "cost-red: D ok"
+rm -rf "$R/h"
+}
+
 step_C() {
 same_as_head C
 # C. The probe changed and the engine not.
@@ -911,7 +987,7 @@ RS
 }
 mk() { # out [link flag]: built by the repository's toolchain
     (cd "$ROOT" && rustc -O ${2:+-C "link-arg=$2"} -o "$r/$1" "$r/p.rs") >"$r/$1.log" 2>&1 ||
-        fail "R: the program did not build; see $r/$1.log"
+        { python3 "$ROOT/scripts/said.py" "$r/$1.log"; fail "R: the program did not build; see $r/$1.log"; }
 }
 # The writable segments as (vaddr, file offset end) and RELRO's end.
 layout() { # binary -> `relro_file_end%page data_vaddr%page writable_loads`
@@ -928,7 +1004,8 @@ print("none" if relro is None else relro, rw[-1] % 4096 if rw else "none", len(r
 }
 read_syms() { # binary -> 1 where valgrind read its symbols and the toggle counted
     valgrind -v --tool=callgrind --callgrind-out-file="$r/cg.out" --collect-atstart=no \
-        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" || fail "R: valgrind failed; see $r/vg.log"
+        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" ||
+        { python3 "$ROOT/scripts/said.py" "$r/vg.log"; fail "R: valgrind failed; see $r/vg.log"; }
     if grep -q "Reading syms from $1\$" "$r/vg.log" &&
         callgrind_annotate --auto=no --inclusive=no "$r/cg.out" | grep -q 'p::work'; then
         echo 1
@@ -968,9 +1045,97 @@ echo "cost-red: R ok (padding $fit)"
 rm -rf "$r"
 }
 
+step_H() {
+# H. A count the device has a say in, and a name that finds nothing.
+helper() { # name old new probe said
+    cp "$ROOT/scripts/cost.sh" "$R/$1.sh"
+    edit "$R/$1.sh" "$2" "$3"
+    st=0
+    env -u COST_TARGET -u COST_BASE_TARGET -u COST_HEAD_TARGET COST_DIR="$R/w" \
+        sh "$R/$1.sh" HEAD "$4" >"$R/$1.log" 2>&1 || st=$?
+    shown "$1"
+    [ "$st" = 2 ] && grep -q "$5" "$R/$1.log" || fail "H: $1: the job exited $st"
+    [ ! -e "$R/w/out/head.$4.self" ] || fail "H: $1: the head was counted all the same"
+}
+helper H1 'BUFFERED=10000' 'BUFFERED=100000' load_buffered \
+    "base load_buffered started the segment writer's helper thread"
+helper H2 "grep -c 'WriterHelper>::spawn'" "grep -c 'NoSuchThread>::spawn'" load_durable \
+    "base load_durable names no start of the segment writer's helper thread"
+echo "cost-red: H ok"
+}
+
+step_E() {
+# E. One count whatever shell and directory it is made from.
+e="$R/place"
+mkdir -p "$e/a" "$e/a-directory-of-a-longer-name-than-the-other-by-some-way"
+probed() { # name: the scan's probe of the tree at $R/h, built as the count's
+    (cd "$R/h/bench" && CARGO_TARGET_DIR=/tmp/supdb-cost/t cargo rustc --release --example lag0_probe -- \
+        -C "link-arg=$(sh "$ROOT/scripts/cost.sh" --probe-link)") >"$e/$1.log" 2>&1 ||
+        { python3 "$ROOT/scripts/said.py" "$e/$1.log"; fail "E: the probe did not build; see $e/$1.log"; }
+    cp /tmp/supdb-cost/t/release/examples/lag0_probe "/tmp/supdb-cost/red-$1"
+}
+counts() { # script probe directory pad -> the listing, by function, at $e/said
+    pads=$(printf "%0$4d" 0)
+    slashes=$(echo "$pads" | tr 0 /)
+    (cd "$e/$3" && TMPDIR="$e/$3$slashes" PADDING=$pads sh "$1" --counted "$e/run" \
+        'supdb_bench::engines::supdb_range' "/tmp/supdb-cost/red-$2" supdb-nocachezstride 100000 1) ||
+        { python3 "$ROOT/scripts/said.py" "$e/run.vg"; fail "E: the probe did not run"; }
+    callgrind_annotate --auto=no --inclusive=no --threshold=100 "$e/run.out" |
+        grep -E '^ *[0-9,]+ \(' >"$e/said"
+    grep -q 'supdb' "$e/said" || fail "E: the listing names nothing of the engine's"
+}
+copy "$R/h"
+if [ -d "$ROOT/bench/vendor/faster/src" ]; then
+    rm -rf "$R/h/bench/vendor/faster"
+    cp -R "$ROOT/bench/vendor/faster" "$R/h/bench/vendor/faster"
+fi
+probed page
+# An entry more where the stack begins at an odd multiple of sixteen bytes: the
+# kernel lays the variables' strings above it, so sixteen bytes of them move it
+# from the one to the other, whatever the build.
+edit "$R/h/bench/examples/lag0_probe.rs" 'e.range(kb, len)' 'e.range(kb, len + {
+                    unsafe extern "C" {
+                        static environ: *const u8;
+                    }
+                    (unsafe { environ } as usize >> 4) & 1
+                })'
+probed deep
+edit "$R/h/bench/examples/lag0_probe.rs" 'HEAP_LEAST: usize = 4096' 'HEAP_LEAST: usize = 1'
+probed loose
+cp "$ROOT/scripts/cost.sh" "$e/env.sh"
+edit "$e/env.sh" 'env -i PATH=/usr/bin:/bin TMPDIR=' 'env TMPDIR='
+cp "$ROOT/scripts/cost.sh" "$e/tmpdir.sh"
+edit "$e/tmpdir.sh" 'PATH=/usr/bin:/bin TMPDIR="$RUN/tmp"' 'PATH=/usr/bin:/bin TMPDIR="$TMPDIR"'
+if (counts "$ROOT/scripts/cost.sh" loose a 1) >"$e/loose" 2>&1; then
+    fail "E: the probe ran over a heap whose blocks lie anywhere in a page"
+fi
+grep -q "a block's place in its page" "$e/loose" || { cat "$e/loose"; fail "E: the probe over a loose heap did not say what was wrong"; }
+for script in tmpdir env; do
+    counts "$e/$script.sh" deep a 1
+    cp "$e/said" "$e/held"
+    counts "$e/$script.sh" deep a 17
+    ! cmp -s "$e/held" "$e/said" || fail "E: sixteen bytes more of what $script.sh lets in did not move the count"
+done
+long=a-directory-of-a-longer-name-than-the-other-by-some-way
+for probe in deep page; do
+    counts "$ROOT/scripts/cost.sh" "$probe" a 1
+    cp "$e/said" "$e/held"
+    for at in "a 17" "$long 1000"; do
+        # shellcheck disable=SC2086
+        counts "$ROOT/scripts/cost.sh" "$probe" $at
+        if ! diff "$e/held" "$e/said" >"$e/parted"; then
+            head -10 "$e/parted"
+            fail "E: $probe: another environment and directory moved the count"
+        fi
+    done
+done
+rm -rf "$R/h" "$e" /tmp/supdb-cost/red-page /tmp/supdb-cost/red-deep /tmp/supdb-cost/red-loose
+echo "cost-red: E ok"
+}
+
 # Every step, the quick ones first. tests/source.rs holds this list to the
 # steps above, and the legs of .github/workflows/cost.yml to both.
-STEPS="A G R V S B W U K T C Q"
+STEPS="A G R V S B W U K T C Q H E D"
 # The steps with no edit of the tree have nothing to anchor.
 anchored && default="V B W U K T C Q" || default=$STEPS
 for step in ${COST_RED_STEPS:-$default}; do

@@ -96,8 +96,8 @@ pub enum KeyCheck {
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
     /// reader (`blob::Blob::check_as_read`), and the pieces the open
-    /// itself reads at the open: a segment's header and its first key. A
-    /// read that meets a piece that fails its word is answered with the
+    /// itself reads at the open: a segment's header, its first key and its
+    /// last. A read that meets a piece that fails its word is answered with the
     /// damage, and so is every read of the store after it until the store
     /// is opened again, since a piece that failed stays failed; the read
     /// does not answer from the damaged bytes, nor take them for an absent
@@ -1945,7 +1945,8 @@ pub struct Options {
     /// FASTER updates a record in its mutable region. The write is still
     /// logged, so whatever keeps a copy of the key's values reads its chain
     /// again, and it is charged to the seal's count as the log's entry, the
-    /// one thing it grows. The writer's own reads are the only ones that
+    /// one thing it grows: once a few of the log's files have closed behind
+    /// the table it is sealed, whatever it counts. The writer's own reads are the only ones that
     /// may see the bytes while it writes them. So a put overwrites only
     /// while no handle the caller made is live (`Db::put_pinned`), and
     /// appends beside one; a handle is claimed only with nothing staged
