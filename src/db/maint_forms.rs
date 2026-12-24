@@ -2101,9 +2101,10 @@ impl Maint {
     /// looks with no page more after the last of them -- a device that has
     /// stopped, or a page cache giving the pages up as fast as they come
     /// -- or at `ASK_JOIN_CAP`. Files the page cache cannot hold together
-    /// are not asked for again (`z_cache_holds`), since what the kernel
-    /// left short it had no page for. Once an ask: a settle after it finds
-    /// nothing pending.
+    /// beside what else of the store stands in it are not asked for again
+    /// (`z_cache_holds`), since what the kernel left short it had no page
+    /// for: the ordered indexes, and the raw records no ask drops. Once an
+    /// ask: a settle after it finds nothing pending.
     pub(super) fn z_join_asks(&mut self) {
         if !std::mem::take(&mut self.z_ask_pending) {
             return;
@@ -2120,8 +2121,15 @@ impl Maint {
         // only a partition its form serves: one served raw on purpose
         // (`Options::zpages_hot_raw`) keeps its records.
         let installed = self.zsel.counts().installs > 0;
+        let mut beside = 0.0f64;
         let asked: Vec<Asked> = {
             let _op = self.op();
+            for s in self.segs().iter() {
+                beside += s.ord.resident_share() * s.ord.file_bytes() as f64;
+                if s.level == 0 || (installed && s.z.get().is_none()) {
+                    beside += s.records_resident() * s.foot().1 as f64;
+                }
+            }
             self.segs()
                 .iter()
                 .filter(|s| {
@@ -2171,7 +2179,7 @@ impl Maint {
                 }
             }
         };
-        let reask_most = if self.z_cache_holds(size) {
+        let reask_most = if self.z_cache_holds(size.saturating_add(beside as u64)) {
             ASK_JOIN_REASKS
         } else {
             0
