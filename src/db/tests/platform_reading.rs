@@ -318,3 +318,80 @@ fn a_neighbour_that_grows_under_a_table_brings_its_top_down() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A store under a cipher keeps its files in memory: what its writers have
+/// announced is out of the memory every asker of the store's budget reads,
+/// and the records' place, which is pages the kernel can take back, is
+/// granted to none of its caches where a store in the clear has it.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_store_of_memory_files_reads_its_budget_without_them() {
+    const STATED: u64 = 4 << 30;
+    const FILE: u64 = 300 << 20;
+    for paged in [false, true] {
+        let d = std::env::temp_dir().join(format!(
+            "supdb-next-mem-files-{paged}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            memory_budget: Some(STATED),
+            upkeep: Upkeep::Inline,
+            scan_cache_ahead: false,
+            zpages: ZPages::Off,
+            encryption: if paged {
+                Encryption::Cipher(vault::tests::cipher(5))
+            } else {
+                Encryption::None
+            },
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for k in 0..3000u32 {
+            db.put(&k.to_be_bytes(), &[b'x'; 96]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let read = |db: &Db| db.shared.budget(&opts).unwrap().budget;
+        let before = read(&db);
+        let tmp = db.dir.join("compact-99.tmp");
+        let f = vault::create(&tmp).unwrap();
+        vault::expect(&tmp, FILE);
+        let gone = before.abs_diff(read(&db));
+        let want = if paged { FILE } else { 0 };
+        assert!(
+            gone.abs_diff(want) < 32 << 20,
+            "paged {paged}: {gone} B gone of {want}"
+        );
+        drop(f);
+        vault::remove_file(&tmp).unwrap();
+        let op = db.op();
+        assert_eq!(db.r.grant_copies(1 << 30, 4096), !paged, "paged {paged}");
+        drop(op);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store's own cache budget is an eighth of what the others leave it, at
+/// its making and at an open, and not of the limit.
+#[test]
+fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
+    let d = std::env::temp_dir().join(format!("supdb-next-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_room(3 << 30, 2 << 30, 0);
+    let opts = Options {
+        zpages_inject: Some(inject),
+        ..Options::default()
+    };
+    let own = |db: &Db| db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+    let db = Db::create(&d, opts.clone()).unwrap();
+    assert_eq!(own(&db), 1 << 27, "made");
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(own(&db), 1 << 27, "opened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

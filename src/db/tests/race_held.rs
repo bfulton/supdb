@@ -976,7 +976,9 @@ fn a_grant_held_or_given_back_is_of_the_whole_budget() {
     let room = 4 * grown as u64;
     assert!(a.grant_copies(room, before), "the premise: a grant");
     let granted = a.cache_budget();
-    assert!(granted > before);
+    let own = db.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) as u64;
+    let step = zselect::grow_step(room, own) as usize;
+    assert_eq!(granted, before + step, "a step of the place");
     a.hold_copies_place(room);
     assert_eq!(a.cache_budget(), granted, "held to the same place");
     assert!(a.give_copies_back());
