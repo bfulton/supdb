@@ -2231,7 +2231,13 @@ impl Reader {
             .bytes
             .load(AtomicOrdering::Relaxed);
         let over = self.shared.own().forms_over.load(AtomicOrdering::Relaxed);
-        retired + over > most && (retired > most || self.shared.readers.a_caller_stands())
+        if retired + over <= most {
+            return false;
+        }
+        // What no pin holds is the trim thread's to free, and no pin's price.
+        let given = &self.shared.retired_forms.given_bytes;
+        let kept = retired.saturating_sub(given.load(AtomicOrdering::Relaxed));
+        kept + over > most && (kept > most || self.shared.readers.a_caller_stands())
     }
 
     /// `form`, the writer's own for block `b` of partition `p`, about to be
