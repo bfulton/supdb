@@ -1135,9 +1135,12 @@ keys 6.0-9.3 ms a hundred milliseconds after the burst against 7.2-9.6 for
 
 A syncing commit's batch of a burst near reads returns after its fsync
 once the upkeep thread trails by at most a quarter of a percent of the
-store's keys (`Options::upkeep_pace_syncs_bp`), while the store is in core;
-the pace stops only at the compact form's gate. The mixes' batches are
-under `UPKEEP_WAKE_WRITES` and never hold.
+store's keys or by its own batch, whichever is more
+(`Options::upkeep_pace_syncs_bp`), while the store is in core; the pace
+stops only at the compact form's gate. A commit that has waited fifty
+milliseconds returns with at most four times that behind. Where a scan is
+the likelier next operation it waits for the whole of its batch, a small
+one too.
 
 At three million keys under 1.25 GiB the full rewrite's pass reads 3.29x
 and 2.43x, after ten percent 1.02x and 1.41x, after one percent 1.20x and

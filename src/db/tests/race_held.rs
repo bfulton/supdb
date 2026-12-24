@@ -291,12 +291,20 @@ fn a_paced_commit_waits_for_no_fill_of_the_stores_forms() {
                 .fetch_and(!FILLING, AtomicOrdering::AcqRel)
         }
     };
-    let holds = shared.upkeep.holds.load(AtomicOrdering::Relaxed);
+    let held_back = || shared.upkeep.held_back.load(AtomicOrdering::Relaxed);
+    let waited = held_back();
+    // The pass held until the commit has come to wait for it.
+    db.hold_upkeep_pass(true);
     write(&mut db, 200, b'c');
     let (back, waits) = std::sync::mpsc::channel::<()>();
     let gave_up = std::thread::scope(|s| {
-        let let_go = let_go.clone();
+        let (let_go, shared) = (let_go.clone(), &shared);
         let end = s.spawn(move || {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while held_back() == waited && std::time::Instant::now() < end {
+                std::thread::yield_now();
+            }
+            Db::set_hold_bit(&shared.upkeep_hold_at, 1, false);
             let late = waits
                 .recv_timeout(std::time::Duration::from_secs(20))
                 .is_err();
@@ -315,14 +323,15 @@ fn a_paced_commit_waits_for_no_fill_of_the_stores_forms() {
         db.pace_runs.hold_pays(),
         "the premise: all of it waited for"
     );
-    assert_eq!(
-        shared.upkeep.holds.load(AtomicOrdering::Relaxed),
-        holds + 1,
-        "the premise: the commit waited"
-    );
+    assert_eq!(held_back(), waited + 1, "the premise: the commit waited");
     let t = std::time::Instant::now();
-    while !shared.upkeep_holding.load(AtomicOrdering::Acquire) {
-        assert!(t.elapsed().as_secs() < 60, "the pass came to no fill");
+    // Told of the filing with the fill held, and not let go by the wait's own
+    // end (`PACE_WAIT_MOST`).
+    while !shared.upkeep_holding.load(AtomicOrdering::Acquire) || db.upkeep_behind() > 0 {
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "no word of the filing ahead of a fill"
+        );
         std::thread::yield_now();
     }
     {
@@ -439,6 +448,8 @@ fn a_fill_stops_at_a_block_for_a_commit_that_waits() {
     paced_batch(&mut db, KEYS, 80, 104, b'c');
     db.commit().unwrap();
     paced_batch(&mut db, KEYS, 80, 154, b'c');
+    // However long the watcher and the thread take to come to it.
+    db.pace_waits_on();
     let waited = std::thread::scope(|s| {
         let shared = &shared;
         let seen = s.spawn(move || {
@@ -592,7 +603,7 @@ fn a_paced_commits_wait_has_an_end_until_the_backlog_has_none() {
     const KEYS: u32 = 20_000;
     let (d, mut db, h) = paced("pace-end", KEYS, 1, true);
     db.hold_upkeep_pass(true);
-    let held = db.shared.upkeep.holds.load(AtomicOrdering::Relaxed);
+    let held = db.shared.upkeep.held_back.load(AtomicOrdering::Relaxed);
     let shared = db.shared.clone();
     // The share a syncing batch is held to, and more than any batch here.
     let share = u64::from(KEYS) * db.opts.upkeep_pace_syncs_bp as u64 / 10_000;
@@ -620,10 +631,8 @@ fn a_paced_commits_wait_has_an_end_until_the_backlog_has_none() {
             "a fill stops for a commit that went on"
         );
     }
-    assert!(
-        shared.upkeep.holds.load(AtomicOrdering::Relaxed) > held,
-        "the premise: they waited"
-    );
+    let waited = shared.upkeep.held_back.load(AtomicOrdering::Relaxed) - held;
+    assert!(waited > 0, "the premise: they waited");
     let from = std::time::Instant::now();
     std::thread::scope(|s| {
         s.spawn(|| {

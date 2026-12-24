@@ -89,6 +89,14 @@ pub(super) struct Lend {
     /// Commits that held for their pass, and the nanoseconds they held.
     pub(super) holds: AtomicU64,
     pub(super) hold_ns: AtomicU64,
+    /// A test's: of the commits held to the pace, those that found the thread
+    /// further behind than that and waited.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) held_back: AtomicU64,
+    /// A test's: such a wait has no end but the thread's word
+    /// (`Db::pace_waits_on`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) waits_on: std::sync::atomic::AtomicBool,
     /// A test's: the waits counted are the test's alone
     /// (`Db::add_upkeep_wait`).
     #[cfg(feature = "testing")]
@@ -774,9 +782,9 @@ mod pace_runs_tests {
     }
 
     /// The same of a store's syncing commits: after two runs of eighty
-    /// between scans, the commits of the next eighty return while the
-    /// thread's pass is held, since each holds for no more than the batches
-    /// that may stand unfiled, which are more than the eighty.
+    /// between scans, none of the next eighty waits with the thread's pass
+    /// held, since each holds for no more than the batches that may stand
+    /// unfiled, which are more than the eighty.
     #[test]
     fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
         let d =
@@ -797,22 +805,12 @@ mod pace_runs_tests {
         }
         db.commit().unwrap();
         db.flush().unwrap();
-        // A commit that waits for the pass is let go after a minute, and told.
-        let (done, told) = std::sync::mpsc::channel::<()>();
-        let watch = std::thread::spawn({
-            let shared = db.shared.clone();
-            move || {
-                let late = told
-                    .recv_timeout(std::time::Duration::from_secs(60))
-                    .is_err();
-                Db::set_hold_bit(&shared.upkeep_hold_at, 1, false);
-                late
-            }
-        });
+        let held_back = |db: &Db| db.shared.upkeep.held_back.load(AtomicOrdering::Relaxed);
         let mut held = Vec::new();
         for run in 0..3 {
             db.scan(b"", 1, |_, _| ()).unwrap();
             db.hold_upkeep_pass(run == 2);
+            let waited = held_back(&db);
             for k in 1..=80u32 {
                 db.put(&k.to_be_bytes(), b"w");
                 let holds = |db: &Db| db.shared.upkeep.holds.load(AtomicOrdering::Relaxed);
@@ -824,10 +822,12 @@ mod pace_runs_tests {
                     held.push(k);
                 }
             }
+            if run == 2 {
+                assert_eq!(held_back(&db), waited, "a commit waited for the pass");
+            }
         }
         assert!(db.upkeep_behind() >= 80, "premise: the pass was held");
-        done.send(()).unwrap();
-        assert!(!watch.join().unwrap(), "a commit waited for the pass");
+        db.hold_upkeep_pass(false);
         assert_eq!(db.pace_runs.ended[PACE_RUN_HIST - 1], 2, "premise");
         assert_eq!(held, []);
         drop(db);
@@ -2083,13 +2083,23 @@ impl Db {
             lend.paced
                 .store(self.upkeep_lent - within, AtomicOrdering::Relaxed);
         }
+        #[cfg(any(test, feature = "testing"))]
+        let mut waited = false;
+        #[cfg(any(test, feature = "testing"))]
+        let waits_on = lend.waits_on.load(AtomicOrdering::Relaxed);
+        #[cfg(not(any(test, feature = "testing")))]
+        let waits_on = false;
         // Asked again once this thread is named the waiter
         // (`tell_and_take`).
         while self.upkeep_behind() > within
             && !lend.caught_up_or_home(std::thread::current())
             && self.upkeep_behind() > within
-            && (self.upkeep_behind() > most || t.elapsed() < PACE_WAIT_MOST)
+            && (self.upkeep_behind() > most || waits_on || t.elapsed() < PACE_WAIT_MOST)
         {
+            #[cfg(any(test, feature = "testing"))]
+            if !std::mem::replace(&mut waited, true) {
+                lend.held_back.fetch_add(1, AtomicOrdering::Relaxed);
+            }
             if self
                 .upkeeper
                 .as_ref()
@@ -2817,6 +2827,19 @@ impl Db {
     #[doc(hidden)]
     pub fn upkeep_outran(&self) -> bool {
         self.shared.outran()
+    }
+
+    /// A commit held to the pace waits until the thread has come within it,
+    /// however long that is: for a test of the pace on a machine that keeps
+    /// the thread off its core for longer than a commit's wait lasts
+    /// (`PACE_WAIT_MOST`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn pace_waits_on(&self) {
+        self.shared
+            .upkeep
+            .waits_on
+            .store(true, AtomicOrdering::Relaxed);
     }
 
     /// Whether the upkeep thread has no pass to end and none to begin: for a

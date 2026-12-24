@@ -27069,7 +27069,8 @@ fn a_bursts_batches_are_filed_in_their_commits() {
 /// followed by a scan is on record, each such commit returns with the
 /// thread caught up, so the scan after it meets nothing to file, and a
 /// small batch is paced as a large one is. Every key reads as written
-/// after each scan.
+/// after each scan. The store's own wait ends after a while where the thread
+/// gets no core; the test's does not (`Db::pace_waits_on`).
 #[test]
 fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
     let run = |name: &str, batch: u32| -> (u32, u32) {
@@ -27085,6 +27086,7 @@ fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
             },
         )
         .unwrap();
+        db.pace_waits_on();
         assert!(matches!(db.options().sync, supdb::SyncPolicy::Always));
         let keys = 10_000u32;
         let key = |k: u32| format!("key-{k:06}").into_bytes();
@@ -27154,7 +27156,9 @@ fn a_syncing_commit_a_scan_follows_holds_for_its_filing() {
 /// for nothing. In core is every gate but the compact form's: the burst
 /// holds at the census's gate as at the raw form's, and at the compact
 /// form's holds for nothing. The gate
-/// is set by hand, the controller off so that nothing moves it.
+/// is set by hand, the controller off so that nothing moves it. The store's
+/// own wait ends after a while where the thread gets no core; the test's does
+/// not (`Db::pace_waits_on`).
 #[test]
 fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
     // Batches of a thousand over twenty thousand keys, paced within a
@@ -27173,6 +27177,7 @@ fn a_syncing_commits_burst_batches_are_paced_behind_the_thread() {
             },
         )
         .unwrap();
+        db.pace_waits_on();
         assert!(
             matches!(db.options().sync, supdb::SyncPolicy::Always),
             "the commits sync: {:?}",
