@@ -637,11 +637,13 @@ the values fit the budget (`Options::zpages_stride_room`), and the segment work
 converts a partition once the saving would repay it
 (`Options::zpages_stride_convert`).
 
-- At ten million keys under 1.25 GiB, against the block form alone, in both
-  orders of the arms: reads 2.16-3.8x, scans 1.79-2.24x, C 3.77x and 2.42x, D
-  2.63x and 2.76x, A 1.22x and 1.15x, E 1.13x, the scrambled mixes 1.23-3.07x.
-  `pair.sh supdb-zstridealldropagaincdrop supdb 10000000 --bound 1342177280
-  --passes $ROW --ops-div 10 --reps 4`, at `9e47454`.
+- At ten million keys under 1.25 GiB, against the block form alone, every cell
+  taken but the ordered load reads ahead in both orders of the arms: reads
+  2.16-3.8x, scans 1.79-2.24x, C 3.77x and 2.42x, D 2.63x and 2.76x, A 1.22x and
+  1.15x, E 1.13x, the scrambled mixes 1.23-3.07x. `pair.sh
+  supdb-zstridealldropagaincdrop supdb 10000000 --bound 1342177280 --passes $ROW
+  --ops-div 10 --reps 4`, at `9e47454`. The form costs the ordered load; the
+  shuffled load beside it was not kept.
 - At three million keys under 1.25 GiB, where every form fits, it reads point
   reads 1.2-1.85x of the raw form, C 1.9-2.2x and D 1.5-1.7x, and A and E
   0.7-0.8x. `pair.sh A B SIZE --bound BYTES --passes $ROW --reps 1 --ops-div 10`,
