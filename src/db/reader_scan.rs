@@ -1508,16 +1508,18 @@ impl Reader {
         // retirement to leave.
         let mut retf = FormTally::default();
         let (mut retf_n, mut retf_shared) = (0u64, 0u64);
-        self.shared.retired_forms.census(|rf| {
-            retf_n += 1;
-            // SAFETY: held by the list until a sweep drops it.
-            let cf = unsafe { &*rf.0 };
-            if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
-                retf.add(&cf.form);
-            } else {
-                retf_shared += 1;
-            }
-        });
+        self.shared
+            .retired_forms
+            .census(&self.shared.readers, |rf| {
+                retf_n += 1;
+                // SAFETY: held by the list until a sweep drops it.
+                let cf = unsafe { &*rf.0 };
+                if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
+                    retf.add(&cf.form);
+                } else {
+                    retf_shared += 1;
+                }
+            });
         // The memtables, labelled by the first owner that reaches each:
         // live, frozen, settled from (`pending_frozen`), kept for the
         // upkeep's look (`State::replaced`), retired with a state, handed
@@ -1534,7 +1536,7 @@ impl Reader {
         mems.extend(st.replaced().iter().map(|m| (3, m.clone())));
         let mut rets = FormTally::default();
         let mut rets_n = 0u64;
-        self.shared.retired.census(|b| {
+        self.shared.retired.census(&self.shared.readers, |b| {
             rets_n += 1;
             if !b.forms_moved.load(AtomicOrdering::Relaxed) {
                 for slot in b.forms.iter().flat_map(|f| f.iter()) {
@@ -1562,12 +1564,14 @@ impl Reader {
                     .map(|m| (4, m.clone())),
             );
         });
-        self.shared.retired_snaps.census(|rs| {
-            if seen.snaps.insert(rs.0 as usize) {
-                // SAFETY: the list holds the reference it was published with.
-                unsafe { &*rs.0 }.census(&mut seen, &mut snaps[2]);
-            }
-        });
+        self.shared
+            .retired_snaps
+            .census(&self.shared.readers, |rs| {
+                if seen.snaps.insert(rs.0 as usize) {
+                    // SAFETY: the list holds the reference it was published with.
+                    unsafe { &*rs.0 }.census(&mut seen, &mut snaps[2]);
+                }
+            });
         mems.extend(handed.iter().map(|m| (5, m.clone())));
         let mut memt = [[0u64; 6]; 6];
         for (label, m) in &mems {

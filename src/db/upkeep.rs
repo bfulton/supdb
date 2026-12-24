@@ -2771,10 +2771,15 @@ impl Db {
     #[doc(hidden)]
     pub fn forms_in_states(&self) -> (usize, bool) {
         let _e = self.entered();
-        let mut retired = false;
-        self.shared
-            .retired
-            .census(|s| retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0);
+        let (mut retired, mut met) = (false, false);
+        // A list found in a sweep's hands is asked for again, not taken for
+        // an empty one.
+        while !met && self.shared.retired.len() > 0 {
+            self.shared.retired.census(&self.shared.readers, |s| {
+                met = true;
+                retired |= s.forms_bytes.load(AtomicOrdering::Relaxed) > 0
+            });
+        }
         (
             self.state().forms_bytes.load(AtomicOrdering::Relaxed),
             retired,

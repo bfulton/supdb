@@ -2600,8 +2600,11 @@ impl<T> RetireList<T> {
     /// `f` on every item, for `Reader::memory_census`: the list is taken
     /// as a sweep takes it, walked, and put back whole, so a sweep or a
     /// push meanwhile finds the list empty or adds to its front, and
-    /// nothing is freed that a sweep would not have.
-    pub(super) fn census(&self, mut f: impl FnMut(&T)) {
+    /// nothing is freed that a sweep would not have. A sweep that came
+    /// meanwhile left its part (`asks`), which is made after: in a store at
+    /// rest it may have been the last.
+    pub(super) fn census(&self, pins: &impl PinTable, mut f: impl FnMut(&T)) {
+        let said = self.asks.load(AtomicOrdering::SeqCst);
         let first = self
             .head
             .swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
@@ -2618,6 +2621,9 @@ impl<T> RetireList<T> {
             }
         }
         self.splice(first, last);
+        if self.asks.load(AtomicOrdering::SeqCst) != said {
+            self.sweep(pins);
+        }
     }
 
     /// An item that waits here and that `want` says is wanted again, taken
