@@ -4266,7 +4266,10 @@ mod loom_models {
 
     fn model(f: impl Fn() + Sync + Send + 'static) {
         let mut b = loom::model::Builder::new();
-        b.preemption_bound = Some(2);
+        // A red input's smaller bound first, as in `db::loom_models`.
+        let most = std::env::var("SUPDB_LOOM_PREEMPTIONS").ok();
+        let most = most.map_or(2, |m| m.parse().expect("a count"));
+        b.preemption_bound = Some(most.min(2));
         b.max_branches = 100_000;
         b.check(f);
     }

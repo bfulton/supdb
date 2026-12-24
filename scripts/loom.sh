@@ -165,6 +165,11 @@ fail() {
 command -v cargo >/dev/null 2>&1 || fail "did not run: no cargo"
 export RUSTFLAGS="--cfg loom -D warnings"
 unset RUSTUP_TOOLCHAIN
+# A caller's bound ends an exploration early, and the model passes.
+unset SUPDB_LOOM_PREEMPTIONS LOOM_MAX_PERMUTATIONS LOOM_MAX_DURATION LOOM_CHECKPOINT_FILE
+# A log is read by its lines, and a coloured one (CARGO_TERM_COLOR=always, as the
+# workflows set it) begins none with the word it says.
+export CARGO_TERM_COLOR=never
 work="$root/target/loom-red"
 mkdir -p "$work" || fail "no target/loom-red"
 copy=""

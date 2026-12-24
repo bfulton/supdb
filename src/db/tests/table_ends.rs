@@ -460,6 +460,7 @@ pub(super) fn replayed_into_several(
         // may wait for the room the machine's memory leaves.
         seal_room: false,
         frozen_bytes: usize::MAX,
+        memory_budget: Some(ROOM),
         ..of
     };
     let wals = || {

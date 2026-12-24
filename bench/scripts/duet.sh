@@ -97,6 +97,8 @@ if [ "$suite" = base ]; then
   length="$length --suite $bin/suite"
 fi
 echo "perf: both builds in $(($(date +%s) - at)) s, under the $suite's suite; the base is $base"
+# A loss can be one processor's.
+echo "perf: on $(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo | sort -u | head -1)"
 # The lines the base has: an ask git refuses is no empty file.
 had=$(git ls-tree "$base" -- scripts/slower.txt)
 : > "$bin/spent"

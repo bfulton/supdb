@@ -22283,15 +22283,15 @@ fn a_landing_walks_no_bounds_for_a_handle_refused_its_tables() {
     }
 }
 
-/// A store's load under the room's seam (`ZInject::set_room`), the seam
-/// left to the platform where `room` is `None`, and its seals: the seals
+/// A store's load under the room's seam (`ZInject::set_room`), no limit
+/// read where `room` is `None`, and its seals: the seals
 /// joined by the flush and a settle, the flush's own among them, those the
 /// room's top made due under the threshold,
 /// and the tops the live table was made with, read off the census after
 /// every commit, each change once.
 fn room_load(
     name: &str,
-    room: Option<Option<(u64, u64, u64)>>,
+    room: Option<(u64, u64, u64)>,
     seal_bytes: usize,
     keys: u32,
     value: usize,
@@ -22299,9 +22299,8 @@ fn room_load(
     let d = scratch(name);
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     match room {
-        Some(Some((limit, others, kernel))) => inject.set_room(limit, others, kernel),
-        Some(None) => inject.set_room_unread(),
-        None => {}
+        Some((limit, others, kernel)) => inject.set_room(limit, others, kernel),
+        None => inject.set_room_unread(),
     }
     let mut db = Db::create(
         &d,
@@ -22370,7 +22369,7 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     // (`a_landing_out_of_reach_of_the_room_reads_nothing`).
     let (limit, others, kernel) = (mb(60), mb(18), mb(6));
     let tops_of = |name: &str, (l, o, k): (u64, u64, u64), value: usize| {
-        let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, value);
+        let (seals, _, tops) = room_load(name, Some((l, o, k)), 1 << 20, 20_000, value);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
         assert!(!tops.is_empty(), "{name}: no table read a top");
         for &(t, r) in &tops {
@@ -22507,8 +22506,8 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
 /// The trims a store's landings asked for over a load of several seals,
 /// before its flush, whose seal's copy is a reading of its own; the trims
 /// made by the end; and its landings: under the room `room` sets through the
-/// seam, `Some(None)` for no limit read, or under the platform's own
-/// reading where it is `None`.
+/// seam, `Some(None)` for no limit read, or under the memory stated
+/// (`common::ROOM`), of which nothing is taken off, where it is `None`.
 fn room_trim_asks(
     name: &str,
     room: Option<Option<(u64, u64, u64)>>,
@@ -23464,10 +23463,9 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
 }
 
 /// A room that holds the tables asks no trim, whatever its reading does
-/// between two landings: a limit far past anything the tables take, and
-/// the platform's own reading on a machine whose memory holds the load,
-/// where the reserve for a merge's cuts grows at every seal's landing and
-/// lowers the top a little each time.
+/// between two landings: a limit far past anything the tables take, and a
+/// memory stated that holds the load, where the reserve for a merge's cuts
+/// grows at every seal's landing and lowers the top a little each time.
 #[test]
 fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     let (roomy, _, landings) = room_trim_asks(
@@ -23478,9 +23476,9 @@ fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     );
     assert!(landings >= 4, "the fixture lands {landings} times");
     assert_eq!(roomy, 0, "a room of a terabyte asked {roomy} trims");
-    let (platform, _, landings) = room_trim_asks("room-trim-platform", None, None);
+    let (stated, _, landings) = room_trim_asks("room-trim-stated", None, None);
     assert!(landings >= 4, "the fixture lands {landings} times");
-    assert_eq!(platform, 0, "the platform's room asked {platform} trims");
+    assert_eq!(stated, 0, "a stated memory's room asked {stated} trims");
 }
 
 /// A live table the handles write (`Options::share_on_write`) counts
@@ -23547,7 +23545,7 @@ fn a_small_room_seals_a_table_the_handles_write() {
 #[test]
 fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
     let (unread, unread_room, unread_tops) =
-        room_load("room-space-unread", Some(None), 2 << 20, 40_000, 400);
+        room_load("room-space-unread", None, 2 << 20, 40_000, 400);
     assert!(
         unread_tops.is_empty(),
         "no limit read, no top: {unread_tops:?}"
@@ -23556,7 +23554,7 @@ fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
     assert!(unread >= 4, "the fixture seals {unread} tables");
     let (roomy, roomy_room, tops) = room_load(
         "room-space",
-        Some(Some((1 << 40, 1 << 20, 1 << 20))),
+        Some((1 << 40, 1 << 20, 1 << 20)),
         2 << 20,
         40_000,
         400,
@@ -23578,7 +23576,7 @@ fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     // MiB each table's blocks pass.
     let (seals, room, _) = room_load(
         "room-small",
-        Some(Some((mb(80), mb(4), mb(4)))),
+        Some((mb(80), mb(4), mb(4))),
         256 << 20,
         120_000,
         400,
@@ -23586,14 +23584,13 @@ fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     assert!(room >= 2, "the small room sealed {room} of {seals}");
     // The same load with no limit read seals at the flush alone: the
     // room's seals are every seal but the flush's.
-    let (unread, unread_room, _) =
-        room_load("room-small-unread", Some(None), 256 << 20, 120_000, 400);
+    let (unread, unread_room, _) = room_load("room-small-unread", None, 256 << 20, 120_000, 400);
     assert_eq!((unread, unread_room), (1, 0), "the threshold seals nothing");
     assert_eq!(seals, room + 1, "every seal the room's but the flush's");
     // A top of a few kilobytes, which the table's first blocks pass at its
     // first write: a megabyte's records less a little are never sealed, two
     // megabytes' are, by the floor.
-    let tiny = Some(Some((mb(10), mb(5), mb(5) - (12 << 10))));
+    let tiny = Some((mb(10), mb(5), mb(5) - (12 << 10)));
     let (under, under_room, _) = room_load("room-floor-under", tiny, 256 << 20, 2_000, 400);
     assert_eq!(
         (under, under_room),
