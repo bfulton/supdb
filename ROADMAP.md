@@ -118,9 +118,9 @@ such citation to its commit.
   used, and serves no other scheme) with known answers an adapter can be run
   against, and a store holds the cipher
   it is given to the first of those where it takes it.
-- [ ] **An export and an import in a standard format.** A store under a
-  cipher keeps no reader of an earlier layout (`docs/rust.md`), so the way
-  across a release that moves the layout is the caller's own scan and load.
+- [ ] **An export and an import in a standard format.** What a store holds
+  leaves it by the caller's own scan and enters another by the caller's own
+  load: for another program, or for a release that no longer reads the layout.
   Wanted: one call that writes every key with its values, in key order, as
   JSON Lines, a key a line, streamed; and one that loads such a file into
   an empty store. By default the export finds the likely type of each
@@ -1646,11 +1646,9 @@ such citation to its commit.
   says which thread it still leaves out and why.
 - [ ] **What a publish ships.** `publish = false` stands until the owner
   says otherwise. A publish with no `include` ships the suite, the documents
-  and the web reader with the crate; `crate-type` names `cdylib`, so every
-  dependent links a native library it does not use; and `cargo audit` has
-  not been run. Done before a publish: an `include` of the sources, the
-  examples, the manifest, the license and the README; the wasm build in a
-  crate of its own, or the `cdylib` said; `cargo audit` in a workflow.
+  and the web reader with the crate, and `cargo audit` has not been run. Done
+  before a publish: an `include` of the sources, the examples, the manifest,
+  the license and the README; `cargo audit` in a workflow.
 - [ ] **A library's manners in a host process.** The upkeep thread wakes
   every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
   host's heap from a thread of its own (`malloc_trim`); a segment is read
