@@ -391,7 +391,29 @@ fn table(cells: &[Cell]) -> String {
             told.join("; and ")
         );
     }
+    let after = faster().filter(|(_, c)| by_a_checkpoint(c)).count();
+    if after > 0 {
+        let _ = write!(
+            s,
+            " FASTER's checkpoint, the one its release takes, is part of what was measured: {} of \
+             the cells are loads that wait for it or updates that follow it, each key's first \
+             copying its record, and a FASTER that takes none is faster in most such cells \
+             ([by how much](bench/ARMS.md#faster)).",
+            count(after)
+        );
+    }
     s
+}
+
+/// Whether a cell of FASTER's is a rate its checkpoint after a load holds
+/// down: the load's own, which waits for it, or of the updates of the passes
+/// that follow it.
+fn by_a_checkpoint(c: &Cell) -> bool {
+    match c.workload.as_str() {
+        "load" | "load-shuffled" => c.quantity == "ops_per_s",
+        "scan-lag" | "beside-rewrite" => c.quantity.starts_with("updates_per_s"),
+        _ => false,
+    }
 }
 
 /// How many times behind a rate or a latency is named by itself.
@@ -4281,6 +4303,29 @@ mod tests {
                 && said.contains("behind in 1 of them"),
             "{said}"
         );
+    }
+
+    /// The cells of FASTER's that its checkpoint after a load holds down are
+    /// said: the loads' rates and the updates' of the passes after, no other
+    /// quantity of theirs, no other pass and no other engine's.
+    #[test]
+    fn the_cells_fasters_checkpoint_holds_down_are_counted() {
+        let of = |arm| {
+            [
+                ("load", "ops_per_s"),
+                ("load-shuffled", "ops_per_s"),
+                ("scan-lag", "updates_per_s_lag10pct"),
+                ("beside-rewrite", "updates_per_s"),
+                ("load", "bytes_on_disk_per_byte"),
+                ("read", "reads_per_s"),
+            ]
+            .map(|(w, q)| (arm, Guarantee::Buffered, w, q, 10_000, 1.0))
+        };
+        let own = of("supdb-heldnoframes");
+        let said = |other| table(&cells_of(&[row(&[own, of(other)].concat())]));
+        let text = said("faster");
+        assert!(text.contains(": 4 of the cells are loads"), "{text}");
+        assert!(!said("rocksdb-tuned-nosync").contains("checkpoint"));
     }
 
     /// The better of RocksDB's two arms costs the cells that the one beside
