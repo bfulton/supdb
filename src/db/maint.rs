@@ -3017,7 +3017,8 @@ impl Maint {
     }
 
     /// The most files the merges and the form files' builds may write at
-    /// once (`zselect::outputs_most`): under a cipher each is memory the
+    /// once (`zselect::outputs_most`), but for a build a merge's start has
+    /// told to stop (`z_give_way`), until it looks: under a cipher each is memory the
     /// kernel cannot take back until it is durable. A store in the clear
     /// has no such bound, nor one whose memory has none.
     #[inline]

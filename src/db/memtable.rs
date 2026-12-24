@@ -143,7 +143,7 @@ pub(super) struct StoreBytes {
     pub(super) cache_floor: AtomicUsize,
     /// Of a memory stated, what each of the two caches may hold of its floor
     /// as the room was last read (`StoreBytes::grant`), the writer's and the
-    /// handles'.
+    /// handles'; no bound where none is.
     pub(super) cache_grants: [AtomicUsize; 2],
     /// What the callers' handles were granted past the caches' own budget
     /// and have not filled, together (`Reader::grant_to`), and the writer's
@@ -154,10 +154,10 @@ pub(super) struct StoreBytes {
     /// The bytes of the canonical forms the writer replaced that wait for a
     /// pin (`Shared::retired_forms`).
     pub(super) forms_kept: std::sync::Arc<AtomicUsize>,
-    /// Of `forms_kept`, what the last sweep left waiting, and so what a pin
-    /// held: what was retired since goes at the next sweep, or is held and
-    /// found so.
-    pub(super) forms_held: AtomicUsize,
+    /// Of `forms_kept`, what two sweeps have left waiting, and so what a
+    /// pin holds: what one leaves the first time may be held by the
+    /// operation the sweep is made in (`RetireList::sweep`).
+    pub(super) forms_held: std::sync::Arc<AtomicUsize>,
     /// The bytes of the published forms the writer's table has replaced
     /// with copies of its own and no publish has retired yet: what a pass
     /// has made beside what stands, counted with the retired ones against
@@ -290,8 +290,14 @@ impl StoreBytes {
         self.cache_floor.store(floor, AtomicOrdering::Relaxed);
         let memos = opts.memory_budget.map_or(0, zselect::stated_memos);
         self.memos_most.store(memos, AtomicOrdering::Relaxed);
-        // A store that keeps no room grants nothing by its readings.
-        let first = if opts.seal_room { floor / 16 } else { floor };
+        // A store that keeps no room grants nothing by its readings, and one
+        // with no memory stated, or a budget given, nothing at all.
+        let granted = opts.memory_budget.is_some() && opts.scan_cache_bytes == 0;
+        let first = match granted {
+            true if opts.seal_room => floor / 16,
+            true => floor,
+            false => usize::MAX,
+        };
         for grant in &self.cache_grants {
             grant.store(first, AtomicOrdering::Relaxed);
         }
@@ -331,14 +337,25 @@ impl StoreBytes {
     }
 
     /// What the canonical forms beside the writer's cache take of its
-    /// budget: the ones a sweep found held by pins, up to the quarter of
-    /// `own` that `Reader::held_forms_past` holds those to, and the ones
-    /// being made. Not the ones that wait for a sweep: a form the cache has
-    /// shed is one of them until it comes, and counted, each shed would ask
-    /// for another.
+    /// budget: the ones pins hold, up to the quarter of `own` that
+    /// `Reader::held_forms_past` holds those to, or of what a stated memory
+    /// has granted of it, and the ones being made. Not the ones that wait
+    /// for a sweep: a form the cache has shed is one of them until it comes,
+    /// and counted, each shed would ask for another.
+    #[inline]
     pub(super) fn forms_beside(&self, own: usize) -> usize {
-        self.forms_held.load(AtomicOrdering::Relaxed).min(own / 4)
-            + self.forms_made.load(AtomicOrdering::Relaxed)
+        let held = match self.forms_held.load(AtomicOrdering::Relaxed) {
+            0 => 0,
+            held => self.held_beside(held, own),
+        };
+        held + self.forms_made.load(AtomicOrdering::Relaxed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn held_beside(&self, held: usize, own: usize) -> usize {
+        let grant = self.cache_grants[0].load(AtomicOrdering::Relaxed);
+        held.min(own.min(grant) / 4)
     }
 
     /// What the block caches were granted and have not filled: memory no

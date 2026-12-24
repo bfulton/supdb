@@ -1269,7 +1269,7 @@ fn a_grown_budget_gives_way_to_what_the_others_come_to_hold() {
     // held by pins, up to a quarter of the store's own.
     let own = db.shared.own();
     for (n, beside, most) in [
-        (0, &own.forms_held, 25 * MIB),
+        (0, &*own.forms_held, 25 * MIB),
         (1, &own.forms_made, 300 * MIB),
     ] {
         beside.store(20 * MIB, at);
@@ -1283,10 +1283,12 @@ fn a_grown_budget_gives_way_to_what_the_others_come_to_hold() {
         assert_eq!(r.cache_budget(), (300 * MIB - most).max(1), "{n}");
         beside.store(0, at);
     }
-    // Nothing waits, whoever swept it: nothing is held.
+    // Of what a stated memory has granted, a quarter of that.
     own.forms_held.store(20 * MIB, at);
-    r.sweep_retired_forms();
-    assert_eq!(own.forms_held.load(at), 0);
+    let grant = own.cache_grants[0].swap(40 * MIB, at);
+    assert_eq!(own.forms_beside(100 * MIB), 10 * MIB);
+    own.cache_grants[0].store(grant, at);
+    own.forms_held.store(0, at);
     // And not the ones that wait for a sweep or a publish.
     own.forms_over.store(400 * MIB, at);
     own.forms_kept.store(400 * MIB, at);
@@ -1360,7 +1362,11 @@ fn a_budget_grown_beside_forms_made_is_promised_whole() {
     r.set_cache_bytes(0);
     assert_eq!(own.unfilled(), whole + theirs);
     let room = r.grant_page_budget();
-    assert_eq!(room, Some((170 * MIB - theirs) as u64), "its own is its room");
+    assert_eq!(
+        room,
+        Some((170 * MIB - theirs) as u64),
+        "its own is its room"
+    );
     a.set_cache_bytes(0);
     drop(_in);
     r.grant_to(0);
@@ -1506,14 +1512,152 @@ fn a_shed_that_frees_nothing_yet_asks_for_no_other() {
         );
     })
     .unwrap();
-    // The scan over, a sweep finds nothing held,
-    // but what the last commit replaced.
-    db.put(&key(0), b"last");
-    db.commit().unwrap();
-    db.settle().unwrap();
-    let after = of(&own.forms_held);
-    assert!(after < budget / 32, "{after} B held by nobody");
+    // The scan over, nothing is held once a sweep has freed what it held,
+    // whoever's; nor what a commit replaces under its own pin alone.
+    crate::bytes::wait_for("the scan's forms freed", || {
+        db.r.sweep_retired_forms();
+        of(&own.forms_kept) < budget / 4
+    });
+    assert_eq!(of(&own.forms_held), 0, "held by nobody");
+    let mut waited = 0;
+    for i in 0..8u32 {
+        scan(&mut db, i * 97, 100);
+        db.put(&key(i * 97 + 1), b"last");
+        db.commit().unwrap();
+        waited = waited.max(of(&own.forms_kept));
+        assert_eq!(of(&own.forms_held), 0, "commit {i}: its own pin's");
+    }
+    assert!(waited > 0, "the premise: some a sweep left");
     drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The writer's cache, within its budget, is bound by the forms a pin holds
+/// beside it for as long as the pin holds them: it is filled again after.
+#[test]
+fn a_cache_bound_by_what_stood_beside_it_is_free_when_that_goes() {
+    let d = std::env::temp_dir().join(format!("supdb-next-bound-beside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = |auto| Options {
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 64,
+        scan_cache_ahead: false,
+        scan_cache_auto_bytes: auto,
+        zpages: ZPages::Off,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let key = |k: u32| format!("key-{k:06}").into_bytes();
+    const KEYS: u32 = 20_000;
+    {
+        let mut db = Db::create(&d, opts(1 << 30)).unwrap();
+        for step in [1, 3] {
+            for k in (0..KEYS).step_by(step) {
+                db.put(&key(k), &[7u8; 100]);
+            }
+            db.commit().unwrap();
+            if step == 1 {
+                db.flush().unwrap();
+            } else {
+                db.seal().unwrap();
+            }
+        }
+        db.settle().unwrap();
+    }
+    let fill = |db: &mut Db| {
+        for i in 0..3u32 {
+            assert_eq!(
+                db.scan(&key(0), KEYS as usize, |_, _| {}).unwrap(),
+                KEYS as usize
+            );
+            db.put(&key(i), b"again");
+            db.commit().unwrap();
+        }
+        assert!(db.r.fs().tables_complete.get(), "the premise: complete");
+        db.r.fs().cache_bytes.get()
+    };
+    let all = {
+        let mut db = Db::open(&d, opts(1 << 30)).unwrap();
+        let r = db.reader().unwrap();
+        r.scan(&key(0), 10, |_, _| {}).unwrap();
+        fill(&mut db)
+    };
+    // A budget that holds it all, and not the forms of a scan beside it.
+    let mut db = Db::open(&d, opts(all + all / 10)).unwrap();
+    let r = db.reader().unwrap();
+    r.scan(&key(0), 10, |_, _| {}).unwrap();
+    fill(&mut db);
+    let shared = db.shared.clone();
+    let any = || shared.cache_bound_any.load(AtomicOrdering::Acquire);
+    assert!(!db.r.fs().cache_bound.get() && !any(), "the premise: free");
+    let mut begun = false;
+    r.scan(&key(0), 10, |_, _| {
+        if std::mem::replace(&mut begun, true) {
+            return;
+        }
+        for i in 0..200u32 {
+            db.put(&key((i * 397) % KEYS), b"once more");
+            db.commit().unwrap();
+        }
+        assert!(db.r.fs().cache_bound.get() && any(), "bound beside it");
+        assert!(db.r.fs().cache_bytes.get() < all, "the premise: shed");
+    })
+    .unwrap();
+    for i in 0..3u32 {
+        db.put(&key(i), b"after");
+        db.commit().unwrap();
+    }
+    assert!(!db.r.fs().cache_bound.get() && !any(), "nothing beside it");
+    assert!(db.r.fs().tables_complete.get(), "filled again");
+    // Past the budget with nothing beside it is bound for good.
+    let budget = db.r.whole_budget();
+    db.shared
+        .auto_cache_bytes
+        .store(budget / 4, AtomicOrdering::Relaxed);
+    for i in 0..4u32 {
+        assert_eq!(db.scan(&key(0), 5000, |_, _| {}).unwrap(), 5000);
+        db.put(&key(i), b"at last");
+        db.commit().unwrap();
+        if i > 0 {
+            assert!(db.r.fs().cache_bound.get() && any(), "commit {i}");
+            assert!(!db.r.fs().bound_beside.get(), "commit {i}");
+        }
+    }
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Under a stated memory a pin's forms take a quarter of what the writer's
+/// cache was granted of it and not of what it may be granted, and a cache
+/// that comes to the rest asks for more.
+#[test]
+fn a_pins_forms_leave_a_stated_grant_most_of_itself() {
+    const MIB: usize = 1 << 20;
+    let d = std::env::temp_dir().join(format!("supdb-next-grant-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        memory_budget: Some(256 * MIB as u64),
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let op = db.op();
+    let (r, own, at) = (&db.r, db.shared.own(), AtomicOrdering::Relaxed);
+    assert_eq!(r.cache_own(), 32 * MIB, "the premise: an eighth");
+    own.cache_grants[0].store(10 * MIB, at);
+    r.set_cache_bytes(5 * MIB);
+    own.forms_held.store(8 * MIB, at);
+    assert_eq!(r.cache_budget(), 7 * MIB + MIB / 2, "three quarters");
+    r.set_cache_bytes(7 * MIB);
+    assert!(r.cache_budget() > 8 * MIB, "{} B", r.cache_budget());
+    own.forms_held.store(0, at);
+    r.set_cache_bytes(0);
+    drop(op);
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1600,7 +1744,8 @@ fn a_builders_forms_are_counted_until_they_are_taken() {
     assert_eq!((made(&db), db.r.fs().sheds.get()), (0, 0));
     drop(db);
 
-    // Under a budget most of which a pin's forms take, or the cache.
+    // Under a budget a quarter of which a pin's forms take, or most the
+    // cache.
     let budget = all / 2;
     for cached in [false, true] {
         let mut db = Db::open(&d, opts(budget)).unwrap();
@@ -1615,7 +1760,9 @@ fn a_builders_forms_are_counted_until_they_are_taken() {
         scan(&mut db);
         ended(&db);
         let own = db.shared.own();
-        let pins = own.forms_held.load(at).min(budget / 4);
+        let pins = own.forms_held.load(at);
+        assert_eq!(pins, if cached { 0 } else { kept }, "the premise: held");
+        let pins = pins.min(budget / 4);
         let sum = made(&db) + pins + own.writers.load(at);
         assert!(made(&db) > 0, "the premise: some made");
         assert!(

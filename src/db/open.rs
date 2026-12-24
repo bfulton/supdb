@@ -587,7 +587,7 @@ impl Db {
                     0
                 }),
                 near: Default::default(),
-                retired_forms: RetireList::of_forms(own.forms_kept.clone()),
+                retired_forms: RetireList::of_forms(&own),
                 retired_snaps: RetireList::new(),
                 snap_builds: AtomicU64::new(0),
                 snap_stood: AtomicU64::new(0),
@@ -2772,7 +2772,7 @@ impl Db {
             raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
             advice: std::sync::atomic::AtomicU8::new(if starts_random { ADVICE_FAR } else { 0 }),
             near: Default::default(),
-            retired_forms: RetireList::of_forms(own.forms_kept.clone()),
+            retired_forms: RetireList::of_forms(&own),
             retired_snaps: RetireList::new(),
             snap_builds: AtomicU64::new(0),
             snap_stood: AtomicU64::new(0),

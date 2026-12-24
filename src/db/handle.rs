@@ -804,7 +804,11 @@ pub(super) struct FormsState {
     /// The automatic budget (`Options::scan_cache_auto`) has bound: the
     /// cache passed it once, and from then on this handle keeps it as a
     /// budget it was given keeps it.
+    /// But not where `bound_beside` says the forms beside the writer's
+    /// cache bound it, whose own were within the budget: then until none
+    /// stand (`Reader::unbind_cache`).
     pub(super) cache_bound: std::cell::Cell<bool>,
+    pub(super) bound_beside: std::cell::Cell<bool>,
     /// The automatic budget as this handle has grown it into the room the
     /// partitions leave (`Options::scan_cache_auto_room`), zero until it
     /// has: a handle's own, since each handle's cache is its own and the
@@ -1071,6 +1075,7 @@ impl FormsState {
             reuse: std::cell::Cell::new((0, 0)),
             forms_off: std::cell::Cell::new(false),
             cache_bound: std::cell::Cell::new(false),
+            bound_beside: std::cell::Cell::new(false),
             auto_grown: std::cell::Cell::new(0),
             auto_cut: std::cell::Cell::new(0),
             auto_own: std::cell::Cell::new(0),

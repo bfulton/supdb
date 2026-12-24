@@ -2482,6 +2482,10 @@ pub(super) struct RetireList<T> {
     /// at the push and taken off as each goes.
     pub(super) weight: fn(&T) -> usize,
     pub(super) bytes: std::sync::Arc<AtomicUsize>,
+    /// The bytes the last sweep left, and of them the ones the sweep before
+    /// it had left too.
+    pub(super) left: AtomicUsize,
+    pub(super) twice: std::sync::Arc<AtomicUsize>,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2541,12 +2545,14 @@ impl RetireList<Box<State>> {
 impl RetireList<RetiredForm> {
     /// The replaced forms' list, which counts their bytes for the writer to
     /// hold them to (`Reader::held_forms_past`).
-    /// `bytes` is the store's count of them (`StoreBytes::forms_kept`).
-    pub(super) fn of_forms(bytes: std::sync::Arc<AtomicUsize>) -> RetireList<RetiredForm> {
+    /// `own` has the store's counts of them (`StoreBytes::forms_kept`,
+    /// `StoreBytes::forms_held`).
+    pub(super) fn of_forms(own: &StoreBytes) -> RetireList<RetiredForm> {
         let mut l: RetireList<RetiredForm> = RetireList::new();
         // SAFETY: the list's own until it drops it.
         l.weight = |f| unsafe { &*f.0 }.bytes;
-        l.bytes = bytes;
+        l.bytes = own.forms_kept.clone();
+        l.twice = own.forms_held.clone();
         l
     }
 }
@@ -2557,6 +2563,8 @@ impl<T> RetireList<T> {
             alone: |_| {},
             weight: |_| 0,
             bytes: Default::default(),
+            left: AtomicUsize::new(0),
+            twice: Default::default(),
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
@@ -2767,17 +2775,36 @@ impl<T> RetireList<T> {
     }
 
     /// The sweep, which takes the list whatever holds it where it is to be
-    /// asked of (`asked`).
+    /// asked of (`asked`), and what it leaves (`RetireList::twice`).
     fn sweep_taking(
         &self,
         pins: &impl PinTable,
-        mut holds: impl FnMut(&T) -> bool,
+        holds: impl FnMut(&T) -> bool,
         asked: bool,
     ) -> bool {
         // Nothing retired, in the list or in a sweep's hands.
         if self.len.load(AtomicOrdering::Relaxed) == 0 {
             return false;
         }
+        let bytes = || self.bytes.load(AtomicOrdering::Relaxed);
+        let was = bytes();
+        let held = self.sweep_list(pins, holds, asked);
+        if was > 0 {
+            let now = bytes();
+            let left = self.left.swap(now, AtomicOrdering::Relaxed);
+            let since = was.saturating_sub(left);
+            self.twice
+                .store(now.saturating_sub(since), AtomicOrdering::Relaxed);
+        }
+        held
+    }
+
+    fn sweep_list(
+        &self,
+        pins: &impl PinTable,
+        mut holds: impl FnMut(&T) -> bool,
+        asked: bool,
+    ) -> bool {
         // Said before the list is taken, and so after the unpin this sweep
         // follows (`asks`).
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;

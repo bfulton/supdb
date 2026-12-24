@@ -1569,11 +1569,7 @@ impl Reader {
     pub(super) fn sweep_retired_forms(&self) {
         self.sweep_retired_snaps();
         self.sweep_retired_z();
-        let held = &self.shared.own().forms_held;
         if self.shared.retired_forms.len() == 0 {
-            if held.load(AtomicOrdering::Relaxed) != 0 {
-                held.store(0, AtomicOrdering::Relaxed);
-            }
             self.shared.trim_swept();
             return;
         }
@@ -1581,8 +1577,6 @@ impl Reader {
         // Replaced by the writer and unreachable since; one is dropped,
         // and so freed, once every reader that could hold it has left.
         self.shared.retired_forms.sweep(&self.shared.readers);
-        let kept = self.shared.own().forms_kept.load(AtomicOrdering::Relaxed);
-        held.store(kept, AtomicOrdering::Relaxed);
         self.shared.trim_swept();
     }
 
@@ -3903,7 +3897,13 @@ impl Reader {
         let grant = || grant.load(AtomicOrdering::Relaxed);
         // At half a step: a reading leaves a whole one, and asked at that the
         // room was read at every block built.
-        let near = held.load(AtomicOrdering::Relaxed) + bytes.cache_seed() as usize / 2 > grant();
+        // The forms beside the writer's cache are of its grant too.
+        let beside = match self.counted {
+            true => 0,
+            false => bytes.forms_beside(own),
+        };
+        let held = held.load(AtomicOrdering::Relaxed) + beside;
+        let near = held + bytes.cache_seed() as usize / 2 > grant();
         if own > 0 && near && grant() < own {
             let left = self.shared.budget(&self.opts).map_or(0, |b| b.budget);
             if left >= steps * bytes.cache_seed() {
@@ -4402,9 +4402,14 @@ impl Reader {
     /// where a test has set one, as the growth reads it. Either way a cache
     /// left over its budget is brought to it by the settle that follows the
     /// look, whose patches shed to the budget while it has not bound
-    /// (`patch_block`), and bind it there.
+    /// (`patch_block`), and bind it there. And a budget what stood beside
+    /// the cache bound is looked at for whether anything does
+    /// (`unbind_cache`).
     pub(super) fn hold_budget_look(&self) {
         let fs = self.fs();
+        if fs.bound_beside.get() {
+            self.unbind_cache();
+        }
         if !fs.auto_credit.get() {
             if fs.auto_grown.get() > 0 {
                 self.hold_grown_look();
@@ -4523,10 +4528,16 @@ impl Reader {
     /// The store's own budget bound, where the cache has passed it: the
     /// tables' claim to completeness dropped, since a shed leaves a block
     /// with no form, and kept from here on.
+    ///
+    /// The writer's bound within its whole budget, by the forms that stand
+    /// beside it, is bound for as long as any do (`unbind_cache`).
     pub(super) fn bind_cache(&self) {
-        if self.fs().cache_bound.replace(true) {
+        let fs = self.fs();
+        if fs.cache_bound.replace(true) {
             return;
         }
+        let within = !self.counted && fs.cache_bytes.get() <= self.whole_budget();
+        fs.bound_beside.set(within);
         self.fs().tables_complete.set(false);
         // The writer's tables hold no form for what they shed from here
         // (`Maint::forms_uncovered`); a handle's cache is
@@ -4539,6 +4550,23 @@ impl Reader {
         self.shared
             .cache_bindings
             .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// A budget bound by what stood beside the cache (`bind_cache`) free
+    /// again where nothing does: the next fill completes the tables.
+    #[cold]
+    #[inline(never)]
+    fn unbind_cache(&self) {
+        if self.others_bytes() > 0 {
+            return;
+        }
+        self.fs().bound_beside.set(false);
+        self.fs().cache_bound.set(false);
+        if self.slot.is_none() {
+            self.shared
+                .cache_bound_any
+                .store(false, AtomicOrdering::Release);
+        }
     }
 
     /// What the budget counts a form as: what it holds, or with
