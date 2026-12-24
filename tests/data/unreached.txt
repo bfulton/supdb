@@ -345,7 +345,7 @@ src/db.rs	impl Db::fn z_retire	2	untested
 src/db.rs	impl Maint::fn checkpoint_into	2	untested
 src/db.rs	impl Maint::fn idle_now	2	untested
 src/db.rs	impl Maint::fn key_check_step	2	untested
-src/db.rs	impl Maint::fn land_front	2	untested
+src/db.rs	impl Maint::fn land_front_whole	2	untested
 src/db.rs	impl Maint::fn plan_mark	2	untested
 src/db.rs	impl Maint::fn promote_unpartitioned	2	untested
 src/db.rs	impl Maint::fn promotion_names	2	untested

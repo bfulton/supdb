@@ -181,7 +181,7 @@ fn a_flush_ended_by_an_earlier_seals_decision_leaves_no_seal_behind() {
             "{what}: a seal behind the one whose landing failed"
         );
 
-        // Six seals more, which wait for the ones before them to land.
+        // Seals more, which wait for the ones before them to land.
         let (done, over) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
             for _ in 0..60 {
@@ -210,7 +210,8 @@ fn a_flush_ended_by_an_earlier_seals_decision_leaves_no_seal_behind() {
 
 /// What `Maint::join_seal` does about a failure that a landing's decisions
 /// answer, with a seal behind that landing. One that stops nothing is the
-/// answer once the seal behind has landed too. A failed sync is kept first:
+/// answer once the seal behind has landed too, whatever that landing's
+/// decisions meet. A failed sync is kept first:
 /// the seal behind does not land, and no slot is written after it.
 #[test]
 fn a_joins_answer_is_the_first_decisions_failure() {
@@ -223,9 +224,12 @@ fn a_joins_answer_is_the_first_decisions_failure() {
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             publish_in_background: false,
+            l0_trigger: 2,
+            adaptive_shape: false,
             ..Options::default()
         };
         let mut db = Db::create(&d, opts.clone()).unwrap();
+        let shared = db.shared.clone();
         // Inline each hand-over lands the seal before it, so the first is
         // kept aside while the second is handed.
         let mut first = std::collections::VecDeque::new();
@@ -239,11 +243,16 @@ fn a_joins_answer_is_the_first_decisions_failure() {
             })
             .unwrap();
         }
+        // What the promotion meets that is due at the second piece landed.
+        shared
+            .refuse_links
+            .0
+            .store(libc::EIO, AtomicOrdering::Release);
         let (queued, slot, e, left, after) = db
             .with_maint(|m| {
                 m.sealing.append(&mut first);
                 let queued = m.sealing.len();
-                let e = std::io::Error::from_raw_os_error(libc::EIO);
+                let e = std::io::Error::from_raw_os_error(libc::EPERM);
                 m.promotion_due = Some(if sync { vault::sync_failed(e) } else { e });
                 let slot = m.manifest_seq;
                 let e = m.join_seal(true).expect_err(&what);
@@ -252,12 +261,18 @@ fn a_joins_answer_is_the_first_decisions_failure() {
             .unwrap();
         assert_eq!(queued, 2, "{what}: premise, two seals in flight");
         assert_eq!(vault::is_sync_failure(&e), sync, "{what}: {e}");
-        assert_eq!(crate::error::raw_code(&e), Some(libc::EIO), "{what}: {e}");
+        assert_eq!(crate::error::raw_code(&e), Some(libc::EPERM), "{what}: {e}");
         assert_eq!(
             db.shared.seal_wedged.load(AtomicOrdering::Acquire),
             sync,
             "{what}: kept"
         );
+        assert_eq!(
+            shared.refuse_links.1.load(AtomicOrdering::Acquire),
+            u64::from(!sync),
+            "{what}: premise, the second landing's decision failed too"
+        );
+        shared.refuse_links.0.store(0, AtomicOrdering::Release);
         let landed = if sync { 1 } else { 2 };
         assert_eq!(
             (left, after),

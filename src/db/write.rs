@@ -1734,7 +1734,7 @@ impl Db {
     /// Whether the next key could start a direct run: ordered ingest on,
     /// the memtable empty, nothing of this batch staged before it. A seal
     /// in flight is no bar -- the run's keys lie above the frozen table's,
-    /// and the run's own close joins the seal first.
+    /// and seals land in the order handed.
     ///
     /// Never asked over a shared live table, whose writes go to it before
     /// this is reached (`append_pinned`): a run's ordered table takes the
@@ -2392,12 +2392,12 @@ impl Db {
     /// a failure of it does not fail the commit that came before it. It is
     /// answered elsewhere:
     ///
-    /// - By the next `commit`, once, which commits nothing: a seal that
-    ///   could not begin, or a merge that writes made due, or a promotion of
-    ///   pieces to partitions, that failed for anything but want of room. So
-    ///   a store with a damaged segment
-    ///   that is due to be merged, and nothing else due, refuses one commit
-    ///   for each seal that lands.
+    /// - By the next `commit`, once, which commits nothing: a seal refused
+    ///   before its table was handed over, for a fresh table or a log file
+    ///   that could not be made, or a merge that writes made due, or a
+    ///   promotion of pieces to partitions, that failed for anything but want
+    ///   of room. So a store with a damaged segment that is due to be merged,
+    ///   and nothing else due, refuses one commit for each seal that lands.
     /// - By no commit, and only by the `settle` or the `flush` that waits
     ///   for it: a merge, or a promotion of pieces to partitions, that
     ///   failed for want of room, which a `flush`, a `settle` or a later
