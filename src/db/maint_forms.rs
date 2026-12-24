@@ -675,18 +675,9 @@ impl Maint {
             }
             return None;
         }
-        let t_fault = inject
-            .as_ref()
-            .and_then(|i| i.fault_cost())
-            .map(|c| c.as_secs_f64())
-            .or_else(|| {
-                let ns = self.shared.z.census_costs[0].load(AtomicOrdering::Relaxed);
-                (ns > 0).then_some(ns as f64 * 1e-9)
-            })
-            .unwrap_or(zselect::PRIOR_T_F);
         let costs = zselect::FormCosts {
             t_decode: per_decode,
-            t_fault,
+            t_fault: self.z_fault_price(),
         };
         let (capacity, fill) = zselect::conversion_room(budget, other);
         let moves = zselect::conversions_priced(capacity, fill, &parts, costs);
@@ -3876,6 +3867,31 @@ impl Maint {
         }
     }
 
+    /// What a fault costs, seconds: a test's, the census's, or the prior.
+    fn z_fault_price(&self) -> f64 {
+        let set = self.opts.inject().and_then(|i| i.fault_cost());
+        set.map(|c| c.as_secs_f64())
+            .or_else(|| {
+                let ns = self.shared.z.census_costs[0].load(AtomicOrdering::Relaxed);
+                (ns > 0).then_some(ns as f64 * 1e-9)
+            })
+            .unwrap_or(zselect::PRIOR_T_F)
+    }
+
+    /// What `zselect::stride_fits` weighs. A read through the block form is
+    /// priced over one that hits as the selector prices it before it has
+    /// measured one: the census measures the form that serves, here mostly
+    /// the stride form.
+    fn z_stride_price(&self) -> zselect::FormCosts {
+        let decode = self.opts.inject().and_then(|i| i.decode_cost());
+        zselect::FormCosts {
+            t_decode: decode.map_or(zselect::PRIOR_T_Z - zselect::PRIOR_T_HIT, |c| {
+                c.as_secs_f64()
+            }),
+            t_fault: self.z_fault_price(),
+        }
+    }
+
     /// Whether the store in the stride form fits the room as it is now
     /// (`Options::zpages_stride_room`, `zselect::stride_fits`): every
     /// partition's values alone, a sparse form's keys' numbers with them
@@ -3896,7 +3912,7 @@ impl Maint {
                 }
             })
         };
-        let fits = zselect::stride_fits(budget, stride, pieces);
+        let fits = zselect::stride_fits(budget, stride, pieces, self.z_stride_price());
         if self.z_trace {
             eprintln!(
                 "zstrideroom t={:.1} fits {fits} budget_mb {} stride_mb {} pieces_mb {}",
@@ -4033,7 +4049,7 @@ impl Maint {
         if spans.is_empty() {
             return (zfile::StrideAsk::No, None);
         }
-        if budget.is_some_and(|b| held > b) {
+        if budget.is_some_and(|b| !zselect::stride_fits(b, held, 0, self.z_stride_price())) {
             // Every output of this plan is built in the block form, so
             // none of them is taken for the stride form at the next.
             zfile::ZEvents::add(&self.shared.z.stride_no_room, 1);

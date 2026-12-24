@@ -3095,7 +3095,8 @@ pub struct Options {
     /// (`zselect::stride_fits`): the partitions' values alone, which is the
     /// stride form's size, with the level-0 pieces' payload beside them,
     /// within the platform's budget, the limit less the process's memory
-    /// and the margin (`zfile::read_budget`; a test's injected one). Where
+    /// and the margin (`zfile::read_budget`; a test's injected one), or is
+    /// past it by no more than the block form's decodes are worth. Where
     /// it does not, the partition is built in the block form as a plan that
     /// asks nothing builds it, counted (`ZCounts::stride_no_room`) and with
     /// no reason kept on the segment, since none was found. With no budget

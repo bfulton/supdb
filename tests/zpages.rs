@@ -20960,11 +20960,10 @@ fn partitions_keep_why_the_stride_form_does_not_hold_them(background: bool) {
 /// under the forced stride form, so that every partition is built with the
 /// store whole and no piece beside it, against an injected budget. The
 /// stride form of the store is its values alone, six thousand of a hundred
-/// bytes: at a budget of exactly that every partition is asked and holds the
-/// stride form, and a byte under it none is asked, each is built in the
-/// block form with no reason kept, and the builds that asked nothing are
-/// counted. A budget of the payload's size would pass both, and a rule that
-/// counted the keys would refuse the first. A store the room moved under
+/// bytes: at a budget short of that by what its decodes are worth every
+/// partition is asked and holds the stride form, and a little under it none
+/// is asked, each is built in the block form with no reason kept, and the builds that asked nothing are
+/// counted. A rule that counted the keys would refuse the first. A store the room moved under
 /// between its builds is in two forms, the files on disk attached as they
 /// are.
 #[cfg(target_os = "linux")]
@@ -20981,6 +20980,8 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     let room = |budget: u64| {
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_budget(budget);
+        inject.set_decode_cost(std::time::Duration::from_micros(1));
+        inject.set_fault_cost(std::time::Duration::from_micros(10));
         let handle = inject.clone();
         let opts = stride_forced(move |o| {
             o.partition_bytes = Some(160 << 10);
@@ -20990,7 +20991,9 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
         });
         (opts, handle)
     };
-    for (budget, fits) in [(values, true), (values - 1, false)] {
+    // A tenth of the store out costs at these prices what its decodes do.
+    let short = values * 9 / 10;
+    for (budget, fits) in [(short + 100, true), (short - 100, false)] {
         let what = &format!("the stride form held to a room of {budget} bytes");
         let dir = scratch(&format!("stride-room-{fits}"));
         let model = {
@@ -21092,8 +21095,8 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
 
 /// Over values that do not compress the block form is no smaller than the
 /// stride form, so the room does not say which to build
-/// (`Maint::z_block_no_smaller`): at a budget a byte under the stride form of
-/// the store, every build asks for the stride form, the first by a sample.
+/// (`Maint::z_block_no_smaller`): at a budget of half the stride form of the
+/// store, every build asks for the stride form, the first by a sample.
 /// The store is the test above's, its values random.
 #[cfg(target_os = "linux")]
 #[test]
@@ -21116,7 +21119,7 @@ fn a_store_whose_values_do_not_compress_is_built_in_the_stride_form() {
         model
     };
     let inject = std::sync::Arc::new(supdb::ZInject::new());
-    inject.set_budget((KEYS * WIDTH) as u64 - 1);
+    inject.set_budget((KEYS * WIDTH) as u64 / 2);
     let mut db = Db::open(
         &dir,
         stride_forced(move |o| {

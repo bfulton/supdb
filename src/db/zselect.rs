@@ -528,8 +528,16 @@ pub fn choose_coding(budget: u64, raw_tails: FormSize) -> Coding {
 /// store's, and the budget as it is where the question is asked, since a
 /// rewriting burst's pieces and the process's own memory take from it what
 /// they hold then (`Options::zpages_stride_room`).
-pub fn stride_fits(budget: u64, stride: u64, other: u64) -> bool {
-    stride.saturating_add(other) <= budget
+///
+/// A store a little past the budget fits too: what of it is out faults, and
+/// it fits while those faults cost its reads no more than the block form's
+/// decodes cost every one of them. Held to the budget itself, a burst's
+/// memory a hundredth past it built every output of a merge in the form
+/// whose reads take several times as long.
+pub fn stride_fits(budget: u64, stride: u64, other: u64, costs: FormCosts) -> bool {
+    let need = stride.saturating_add(other);
+    let out = need.saturating_sub(budget);
+    out as f64 * costs.t_fault <= need as f64 * costs.t_decode
 }
 
 /// One partition a form file serves, as the choice between the block form
@@ -4159,15 +4167,42 @@ mod tests {
     fn the_stride_form_fits_with_what_stands_beside_it() {
         // The whole budget and no more, and the pieces beside the form are
         // counted against it as the form's own bytes are.
-        assert!(stride_fits(1000, 1000, 0));
-        assert!(!stride_fits(1000, 1001, 0));
-        assert!(stride_fits(1000, 700, 300));
-        assert!(!stride_fits(1000, 700, 301));
+        // Where a decode costs nothing.
+        let free = FormCosts {
+            t_decode: 0.0,
+            t_fault: 1.0,
+        };
+        assert!(stride_fits(1000, 1000, 0, free));
+        assert!(!stride_fits(1000, 1001, 0, free));
+        assert!(stride_fits(1000, 700, 300, free));
+        assert!(!stride_fits(1000, 700, 301, free));
         // No budget holds nothing but nothing, and a sum past the type's
         // range does not wrap into fitting.
-        assert!(stride_fits(0, 0, 0));
-        assert!(!stride_fits(0, 1, 0));
-        assert!(!stride_fits(u64::MAX - 1, u64::MAX, u64::MAX));
+        assert!(stride_fits(0, 0, 0, free));
+        assert!(!stride_fits(0, 1, 0, free));
+        assert!(!stride_fits(u64::MAX >> 1, u64::MAX, u64::MAX, free));
+    }
+
+    /// At a fault of eight decodes, a store with an eighth of it out costs
+    /// its reads in the stride form what they cost in the block form.
+    #[test]
+    fn a_stride_form_a_little_past_the_budget_fits_while_its_faults_cost_no_more_than_decodes() {
+        let costs = FormCosts {
+            t_decode: 0.125,
+            t_fault: 1.0,
+        };
+        assert!(stride_fits(700, 800, 0, costs));
+        assert!(!stride_fits(699, 800, 0, costs));
+        assert!(stride_fits(700, 500, 300, costs), "of all that is read");
+        assert!(!stride_fits(699, 500, 300, costs));
+        assert!(!stride_fits(0, 1, 0, costs));
+        // The priors' price is of a tenth of the store at most: a store a
+        // quarter short of its pages does not fit.
+        let prior = FormCosts {
+            t_decode: PRIOR_T_Z - PRIOR_T_HIT,
+            t_fault: PRIOR_T_F,
+        };
+        assert!(stride_fits(97, 100, 0, prior) && !stride_fits(90, 100, 0, prior));
     }
 
     /// The moves between the block form and the stride form
