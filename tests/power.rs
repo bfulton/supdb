@@ -4439,6 +4439,70 @@ fn a_held_segment_that_reads_otherwise_once_copied_is_refused() {
     }
 }
 
+/// A run whose file has a name the store did not give it is copied before an
+/// open finishes it. A copy that fails is not left behind; and a loss of the
+/// run's own pages told to another party before the copy stands is the open's
+/// to answer, which has a description from before it: the copy's sync says
+/// nothing of the file it was read from.
+#[test]
+fn a_run_copied_by_an_open_leaves_no_part_and_answers_a_loss_of_its_file() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    use std::sync::Arc;
+    for case in ["whole", "copy", "loss"] {
+        let root = scratch(&format!("run-copied-{case}"));
+        let (d, theirs) = (root.join("store"), root.join("theirs"));
+        std::fs::create_dir_all(&d).unwrap();
+        let opts = common::files(Options {
+            direct_puts: true,
+            ..every(u32::MAX)
+        });
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..17 {
+            db.put(format!("k{i:03}").as_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.crash();
+        let run = names(&d)
+            .into_iter()
+            .find(|n| n.starts_with("direct-") && std::fs::metadata(d.join(n)).unwrap().len() > 0)
+            .expect("premise: a run");
+        let run = d.join(run);
+        std::fs::hard_link(&run, &theirs).unwrap();
+        let mine = Arc::new(AtomicBool::new(false));
+        let party = mine.clone();
+        s.fault(Box::new(move |w: &str, p: &Path| {
+            let copy = case == "copy" && w.contains("sync") && named(p, "seal-");
+            let lost = party.load(SeqCst) && named(p, "direct-");
+            (copy || lost).then_some(libc::EIO)
+        }));
+        let told = Arc::new(AtomicU32::new(0));
+        let (heard, of) = (told.clone(), run.clone());
+        s.before_sync(Arc::new(move |_: &str, p: &Path| {
+            if case == "loss" && named(p, "seal-") && !mine.swap(true, SeqCst) {
+                let r = std::fs::File::open(&of).unwrap().sync_all();
+                heard.fetch_add(u32::from(r.is_err()), SeqCst);
+                mine.store(false, SeqCst);
+            }
+        }));
+        let opened = Db::open(&d, opts);
+        let copied = s.trail().iter().any(|t| t.contains("seal-"));
+        assert!(copied, "{case}: premise: a copy is made");
+        assert_eq!(told.load(SeqCst) > 0, case == "loss", "premise: told");
+        match opened {
+            Ok(db) => {
+                assert_eq!(case, "whole", "opened");
+                assert_eq!(read_vec(&db, b"k016"), [b"v".to_vec()]);
+            }
+            Err(e) => assert_ne!(case, "whole", "{e}"),
+        }
+        let left = names(&d).iter().any(|n| n.starts_with("seal-"));
+        assert!(!left, "{case}: {:?}", names(&d));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// The first sector of the log file at `p` zeroed, as a page no sync covered
 /// is lost, under later pages that name its commits as synced.
 fn lose_first_sector(p: &Path) {

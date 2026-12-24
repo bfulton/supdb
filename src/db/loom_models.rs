@@ -135,10 +135,10 @@ impl World {
     }
 
     /// An engine thread's operation's end (`Reader::leave_by`): the
-    /// unpin, and the gate with its sweep.
+    /// unpin, and the gates with their sweep (`Reader::sweep_retired_states`).
     fn leave(&self, slot: usize) {
         self.readers.unpin(slot);
-        if self.retired.len() > 0 {
+        if self.retired.len() > 0 && !self.readers.blocks(&self.retired) {
             self.retired.sweep(|low| {
                 let pre = self.readers.block_slot.load(Relaxed);
                 let o = self.readers.oldest_for(low);

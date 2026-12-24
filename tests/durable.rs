@@ -13199,6 +13199,7 @@ fn a_call_that_promises_durability_names_what_the_slot_covers() {
 /// opens whole, the run in it once.
 #[test]
 fn a_run_taken_by_an_open_is_taken_again_where_the_slot_taken_names_none_of_it() {
+    use std::os::unix::fs::MetadataExt;
     for one_file in [false, true] {
         for sync in [SyncPolicy::Always, SyncPolicy::EveryN(1000)] {
             for case in ["again", "gone", "swept", "short", "whole"] {
@@ -13232,22 +13233,22 @@ fn a_run_taken_by_an_open_is_taken_again_where_the_slot_taken_names_none_of_it()
                 let runs = of("direct-", ".tmp");
                 assert_eq!(runs.len(), 1, "{tag}: premise: {runs:?}");
                 let tmp = d.join(&runs[0]);
-                // Kept under a name of its own, one inode with what the open
-                // finishes and links, as the temp name is.
-                let kept = d.with_extension("kept");
-                let _ = std::fs::remove_file(&kept);
-                std::fs::hard_link(&tmp, &kept).unwrap();
+                let inode = std::fs::metadata(&tmp).unwrap().ino();
                 Db::open(&d, opts.clone()).unwrap().crash();
                 let covs = of("cov-", "");
                 assert_eq!(covs.len(), 1, "{tag}: premise: {covs:?}");
                 assert!(!tmp.exists(), "{tag}: premise: the open took it");
+                // The run's own file, finished: what the temp name whose
+                // unlink never landed is a name of.
+                let segs = of("seg-", ".sup");
+                assert_eq!(segs.len(), 1, "{tag}: premise: {segs:?}");
+                let now = std::fs::metadata(d.join(&segs[0])).unwrap().ino();
+                assert_eq!(now, inode, "{tag}: premise: finished where it lay");
                 if case == "swept" && !one_file {
-                    let segs = of("seg-", ".sup");
-                    assert_eq!(segs.len(), 1, "{tag}: premise: {segs:?}");
                     std::fs::remove_file(d.join(&segs[0])).unwrap();
                 }
                 if !["gone", "swept"].contains(&case) {
-                    std::fs::hard_link(&kept, &tmp).unwrap();
+                    std::fs::hard_link(d.join(&segs[0]), &tmp).unwrap();
                 }
                 if case == "short" {
                     let (a, b) = covs[0][4..].split_once('-').unwrap();
@@ -13274,7 +13275,6 @@ fn a_run_taken_by_an_open_is_taken_again_where_the_slot_taken_names_none_of_it()
                         }
                     }
                 }
-                let _ = std::fs::remove_file(&kept);
                 let _ = std::fs::remove_dir_all(&d);
             }
         }

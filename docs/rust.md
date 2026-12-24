@@ -254,7 +254,8 @@ A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
 the store's filesystem and that filesystem has hard links, so it costs a
 flush and takes no space until the live store's merges retire what the two
-share; elsewhere, and from a store kept in one file, they are copied.
+share; elsewhere they are copied, and so is what a store kept in one file
+holds in that file.
 A checkpoint is of a store in the clear: under either encryption it is
 refused.
 

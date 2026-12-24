@@ -122,7 +122,7 @@ A number in a name of a log, a spare, a run or a `cov-` range is written with ex
 | `zpg-<id>-<end>.zpg` | `zpg-{id:08}-{end:016}.zpg` | The form file of the segment with the same `id` and `end` (section 9). | extent |
 | `direct-<id>.tmp` | `direct-{id:08}.tmp` | A run of ordered ingest (section 7). An empty file of this name is the next run's spare. | directory |
 | `cov-<a>-<b>` | `cov-{a:016}-{b:016}` | A run that an open took holds the sequences `[a, b)`. Its bytes are in section 7.7. | directory |
-| `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename. The open removes it. | extent |
+| `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename, or an open's copy of a run whose file has another name (section 7.6). The open removes it. | extent |
 | `seal-held.tmp`, `x-held.tmp` | literal | An open's copy of a file whose pages the kernel keeps, before its rename; the second under a cipher. The open removes it. | directory |
 | `<name>.tmp` | any name above | A file before its rename. The open removes it. | as the name |
 | `zpg-dead-<n>.zpg` | `zpg-dead-{n:08}.zpg` | A retired form file awaiting removal. | extent |
@@ -892,7 +892,7 @@ A run's records take sequence numbers one each, from the note's `start`, in file
 
 ### 7.6 The run once it joins
 
-When a run closes, or an open resumes it, the file is cut at its last good marker and finished as a segment in place, with generation 1:
+When a run closes, or an open resumes it, the file is cut at its last good marker and finished as a segment in place, with generation 1. A file with another name than its own and its guard's, which may be a checkpoint's, is first copied under `seal-<id>.tmp`, synced and renamed over the run's name, and the copy is finished:
 
 - The superblock page is written whole: slots, extension, the note again at 2048 and 3072, and the word at 2560 where the file had it.
 - The section header is written at 4096. Its `recs_len` covers the whole stream, markers included.
