@@ -12,9 +12,10 @@ makes one call, again and again, and starts nothing twice.
 
 A row is taken whole on one machine, and no figure is a ratio between two
 rows. Two rows of one name, one over random ids (`-ids`), are read beside
-each other for what a key's shape changes, and are taken on one model of
-processor: `--cpu` is that model as `--machine` prints it, the one given for
-both, and a machine of another is refused, as is a tree with uncommitted
+each other for what a key's shape changes, and the rows under a limit are drawn
+in one figure, so each such set is taken on one model of processor
+(`together`, which `--list` prints): `--cpu` is that model as `--machine`
+prints it, the one given for the whole set, and a machine of another is refused, as is a tree with uncommitted
 changes, a compiler that is not `rust-toolchain.toml`'s and a machine busy
 with something else. A disk too small for a rung ends the run, whose log says
 what it needs.
@@ -108,6 +109,16 @@ def rows():
         all_[f"long-{w}-quarter"] = Long(w, quarter=True)
     all_["long-moves"] = Long("moves")
     return all_
+
+
+def together(name):
+    """The rows that share a model of processor with one, itself among them: a
+    row and its twin over ids, and every row under a limit, since the figure
+    of bounded reads is of one class of machine."""
+    if name.startswith("limit-"):
+        return [n for n in rows() if n.startswith("limit-")]
+    twin = name.removesuffix("-ids")
+    return [n for n in rows() if n in (twin, twin + "-ids")]
 
 
 def durable(arm):
@@ -211,6 +222,11 @@ def alive(pid):
         return False
 
 
+def processor():
+    with open("/proc/cpuinfo") as f:
+        return re.search(r"^model name\s*: (.*)$", f.read(), re.M)[1]
+
+
 def busy():
     """What else takes a processor, over two seconds."""
     def ticks():
@@ -277,7 +293,11 @@ def finish(name, row, arms, bench, dir_, code):
         said, stands, words = "", True, "no gate judges a long row"
         code = 0 if code == 137 else code
     else:
-        gate = subprocess.run([bench, "gate", path, "--runs", "runs"], cwd=HERE, capture_output=True, text=True)
+        # The first version's is held to be whole and against no series.
+        series = os.path.join(dir_, "no-series") if row.first else "runs"
+        gate = subprocess.run(
+            [bench, "gate", path, "--runs", series, "--cut"], cwd=HERE, capture_output=True, text=True
+        )
         said = gate.stdout
         stands, words = verdict(gate.returncode)
     if code or no or not stands:
@@ -292,6 +312,9 @@ def finish(name, row, arms, bench, dir_, code):
     os.makedirs(os.path.dirname(to), exist_ok=True)
     shutil.copyfile(path, to)
     print(f"{name}: stands: {words}\nrow: bench/runs/{under}\ncommit it and name it in your report")
+    others = [n for n in together(name) if n != name]
+    if others:
+        print(f"on {row_['machine']['cpu_model']!r}, as these must be: {', '.join(others)}")
     return 0
 
 
@@ -314,6 +337,10 @@ def take(name, cpu):
         roster = open(os.path.join(dir_, "arms")).read().split(",")
         with open(said) as f:
             return finish(name, row, [a for a in roster if a], bench, dir_, int(f.read()))
+    if processor() != cpu:
+        # Before a build of minutes; `refusals` holds the binary's word too.
+        print(f"{name}: refused: this machine's processor is {processor()!r}, and the row is of {cpu!r}")
+        return REFUSED
     # Nothing is built over a run that was cut: its binary is its ledger's.
     ledger = ledger_of(out)
     if not ledger:
@@ -385,6 +412,10 @@ def self_test():
     assert d == roster[:5] and o == roster[5:], (d, o)
     assert arms_of(all_["memory-to-1m"], roster) == []
     assert arms_of(all_["first-version"], roster)[-2:] == ["supdb-v0", "supdb-v0held"]
+    # A row and its twin are of one model, and so is all the bounded figure's.
+    assert together("memory-to-1m") == together("memory-to-1m-ids") == ["memory-to-1m", "memory-to-1m-ids"]
+    assert len(together("limit-1gib-30m")) == 9 and "limit-1.25gib-3m-ids" in together("limit-1gib-10m")
+    assert together("long-moves") == ["long-moves"]
     # A long sitting is taken up from its own row, and is whole with every
     # run of every arm, or its word on why an arm has none.
     w = all_["long-mix100s-E-quarter"]
@@ -462,13 +493,16 @@ def main(a):
     if a[:1] == ["--run"]:
         return run(a[1], a[2], a[3:])
     if a == ["--machine"]:
-        with open("/proc/cpuinfo") as f:
-            print(re.search(r"^model name\s*: (.*)$", f.read(), re.M)[1])
+        print(processor())
         return 0
     if a == ["--list"]:
         for n, r in rows().items():
             print(f"{n:<26} {' '.join(command(r, [], 'bench', 'OUT', None))}"
                   + ("" if r.arms == "all" else f" ({r.arms} arms)"))
+        sets = {tuple(together(n)) for n in rows()}
+        print("\nOn one model of processor, each line:")
+        for of in sorted(s for s in sets if len(s) > 1):
+            print("  " + " ".join(of))
         return 0
     if len(a) == 3 and a[0] in rows() and a[1] == "--cpu":
         return take(a[0], a[2])

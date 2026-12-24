@@ -1056,7 +1056,9 @@ none of whose engine cells has a band is *not judged*, and `bench gate` exits
 pass killed under its bound fails whatever its cells read, but for a kill in the
 `memory` pass, which is named and fails nothing. So does a row that
 lacks an engine cell all ten hold, unless the change that takes it away names
-it in `gate::TAKEN_AWAY`. A memory cell is not missed where a kill of that
+it in `gate::TAKEN_AWAY`. With `--cut`, for a row that is some of a run's sizes
+or arms by plan (`scripts/final_rows.py`), the cells of a size and an arm it
+holds nothing of are not looked for. A memory cell is not missed where a kill of that
 arm's `memory` pass left none of them at the rung, nor one of the page cache
 where the row reads it of no arm.
 
