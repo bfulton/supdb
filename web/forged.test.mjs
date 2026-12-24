@@ -23,6 +23,10 @@ if (!wasmPath || !dir) {
 const wasm = readFileSync(wasmPath);
 const names = readdirSync(dir).sort();
 const objects = names.map((f) => new Uint8Array(readFileSync(join(dir, f))));
+// The segments among them that open and hold a record that no walk hands out.
+const DAMAGED = ["no-bytes", "runs-on"];
+const sound = objects.filter((_, i) => !DAMAGED.includes(names[i]));
+if (sound.length !== objects.length - DAMAGED.length) throw new Error("a damaged segment is not there");
 
 // Splitmix64, from the case's number.
 let state = 0n;
@@ -251,12 +255,19 @@ async function readAll(bytes, keys, n) {
   }
 }
 
-// Each segment as it is opens every way and has its keys: a module whose
-// checksums are its own refuses them all, and would pass over every case.
+// Each segment as it is opens every way and has its keys, but for the damaged
+// ones, whose walk says so: a module whose checksums are its own refuses them
+// all, and would pass over every case.
 const keysOf = [];
 for (const [i, bytes] of objects.entries()) {
   const r = await openMemory(wasm, bytes);
-  const keys = [...r.scanCounts(NONE, 1e6)].map((row) => row.keyBytes);
+  let keys = [];
+  try {
+    keys = [...r.scanCounts(NONE, 1e6)].map((row) => row.keyBytes);
+    if (!sound.includes(bytes)) fail(`${names[i]} is damaged and is walked whole`, -1);
+  } catch (e) {
+    if (sound.includes(bytes) || e.kind !== "Damaged") throw e;
+  }
   r.close();
   for (const open of [openCached, openSparse]) (await open(wasm, cacheOf(bytes, -1))).close();
   keysOf.push(keys.length ? keys : [NONE]);
@@ -269,7 +280,7 @@ if (!keysOf.some((k) => k.length > 100)) fail("no segment holds a hundred keys",
 // bytes as the key's. Walked from every key, since a walk's loop for such
 // records is left at the first of another kind.
 let wrapped = 0;
-for (const bytes of objects) {
+for (const bytes of sound) {
   const v = new DataView(bytes.buffer);
   for (let at = 4096; at + 20 <= bytes.length && wrapped < 100; at += 4) {
     // One inline extent of values of one width: its block, its offset past
@@ -290,7 +301,8 @@ if (!wrapped) fail("no record to wrap", -1);
 
 // The header's word that every reader passes over (docs/layout.md, `bump`)
 // at a number no 32 bits hold: read as any other, by the module as natively.
-for (const [i, bytes] of objects.entries()) {
+for (const bytes of sound) {
+  const i = objects.indexOf(bytes);
   const b = bytes.slice();
   const v = new DataView(b.buffer);
   const at = Number(v.getBigUint64(24, true));
