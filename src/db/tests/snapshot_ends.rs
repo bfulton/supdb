@@ -1148,6 +1148,32 @@ fn a_quiet_sweep_beside_a_snapshots_looks_leaves_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A release that finds the list in a census's hands leaves nothing behind:
+/// the census makes the sweep the release could not, which in a store at rest
+/// is the last there is.
+#[test]
+fn a_release_beside_a_census_leaves_nothing() {
+    let (dir, mut db) = fixture("snapshot-ends-census", inline());
+    fill(&mut db, 1);
+    let r = db.reader().unwrap();
+    let sh = db.shared.clone();
+    r.snapshot();
+    fill(&mut db, 2);
+    sh.retired.sweep(&sh.readers);
+    assert_eq!(sh.retired.len(), 1, "premise: the snapshot's state waits");
+    let mut seen = 0;
+    sh.retired.census(&sh.readers, |_| {
+        seen += 1;
+        r.release();
+    });
+    assert_eq!(seen, 1, "premise: released inside the walk");
+    assert_eq!(sh.retired.len(), 0, "the state left behind");
+    sees(&r, 2);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A snapshot let go while an older one's handle looks at what is replaced
 /// in place leaves nothing: the look's pin is at the epoch as it stands,
 /// past what the later snapshot alone held, and its end sweeps nothing.

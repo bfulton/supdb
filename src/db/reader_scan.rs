@@ -198,7 +198,7 @@ impl Reader {
         }
         {
             let t = self.tick_start();
-            self.install_ahead(unsealed)?;
+            self.install_ahead(unsealed);
             self.scan_tick(5, t);
         }
         // A reader handle whose watermark is the commit the

@@ -1523,9 +1523,9 @@ pub(super) struct Shared {
     /// A test's (`Db::hold_upkeep_pass`): bit 1 holds the upkeep thread
     /// before it begins a pass, bit 2 holds it inside one, pinned, and bit
     /// 4 inside a settle's apply (`Db::hold_upkeep_applying`), and bit 16
-    /// inside a settle, between the keys whose blocks it finds, and bit 32
-    /// before the fill, each until the writer wants its upkeep; and whether
-    /// it is waiting at any.
+    /// inside a settle, between the keys whose blocks it finds, bit 32
+    /// before the fill and bit 64 before each block it would build, each
+    /// until the writer wants its upkeep; and whether it is waiting at any.
     pub(super) upkeep_hold_at: std::sync::atomic::AtomicU8,
     pub(super) upkeep_holding: std::sync::atomic::AtomicBool,
     /// A test's (`Db::hold_landing_swap`, `Db::look_after_a_landing`): bit
@@ -1967,26 +1967,30 @@ impl Trim {
     /// work's look, which tells the shared one what it saw (`saw`), waits
     /// for no trim; a peak it told meanwhile of what the last trim left is
     /// kept, where this look has not judged it, and so are the least a moved
-    /// limit set (`Db::limit_moved`), with what it took off `rest`, and what
-    /// handles have freed, which is the next look's.
+    /// limit set (`Db::limit_moved`) and what handles have freed, which is
+    /// the next look's. `most` is read under the lock, at the copy and as it
+    /// is put back: a limit that moves before either is held to there, and
+    /// one that moves after bounds `rest` itself.
     pub(super) fn look_of(
         shared: &std::sync::Mutex<Trim>,
         stride: usize,
-        most: usize,
+        most: &AtomicUsize,
         of: TrimFor,
         read: impl Fn() -> Option<(Resident, usize, std::time::Instant)>,
         trim: impl FnOnce(),
     ) -> Option<usize> {
         let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
-        let mut own = *lock();
-        let gave = own.look(stride, most, of, read, trim);
+        let most = || most.load(AtomicOrdering::Relaxed);
+        let (mut own, bound) = {
+            let shared = lock();
+            (*shared, most())
+        };
+        let gave = own.look(stride, bound, of, read, trim);
         let mut now = lock();
         if let (None, Some((_, _, seen)), Some(_)) = (gave, now.gave, own.gave) {
             own.saw(seen);
         }
-        if now.least < own.least {
-            own.rest = own.rest.min(now.rest);
-        }
+        own.rest = own.rest.min(most().max(stride));
         (own.least, own.freed) = (now.least, now.freed);
         *now = own;
         gave
@@ -2059,8 +2063,14 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
         r.anon = r.anon.saturating_sub(shared.pool_resident());
         Some((r, shared.heap_forms(), std::time::Instant::now()))
     };
-    let most = shared.trim_most.load(AtomicOrdering::Relaxed);
-    let gave = Trim::look_of(&shared.trim, stride, most, of, read, heap::trim);
+    let gave = Trim::look_of(
+        &shared.trim,
+        stride,
+        &shared.trim_most,
+        of,
+        read,
+        heap::trim,
+    );
     if let Some(gave) = gave {
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
         shared
@@ -2189,7 +2199,9 @@ pub(super) struct TrimSlot {
 /// the stride is zero: one thread for whoever frees forms to ask, and a
 /// request made before it starts is waiting for it (`Shared::trim_wanted`).
 pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
-    if opts.forms_trim_bytes == 0 {
+    // A forked child has none of the store's threads and takes none of its
+    // locks.
+    if opts.forms_trim_bytes == 0 || shared.forked.here() {
         return;
     }
     let mut slot = shared.trimmer.lock().unwrap_or_else(|e| e.into_inner());
@@ -2557,6 +2569,14 @@ impl RetireList<RetiredForm> {
 }
 
 impl<T> RetireList<T> {
+    /// The list emptied and nothing of it freed, by stores to its own words
+    /// alone: what a child is left with as it is forked.
+    pub(super) fn leave(&self) {
+        self.head
+            .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+        self.len.store(0, AtomicOrdering::Relaxed);
+    }
+
     pub(super) fn new() -> RetireList<T> {
         RetireList {
             alone: |_| {},
@@ -2831,7 +2851,7 @@ impl<T> RetireList<T> {
             #[cfg(feature = "testing")]
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let (mut freed, mut bytes, mut held) = (0, 0, false);
+            let (mut kept, mut freed, mut bytes, mut held) = (0, 0, 0, false);
             // Of what is kept, the lowest tag, and the pin of the lowest
             // epoch that has no end, with the pin asked of last.
             let (mut low, mut open) = (u64::MAX, (usize::MAX, u64::MAX));
@@ -2861,6 +2881,7 @@ impl<T> RetireList<T> {
                         freed += 1;
                     }
                     Some(by) => {
+                        kept += 1;
                         held |= holds(&n._item);
                         low = low.min(n.epoch);
                         if by != asked_of {
@@ -2879,12 +2900,14 @@ impl<T> RetireList<T> {
                 }
                 p = next;
             }
-            self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
+            // What this sweep did not take, another has in its hands or a
+            // push is about to put here.
+            held |= self.len.fetch_sub(freed, AtomicOrdering::Relaxed) - freed > kept;
             if bytes > 0 {
                 self.bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
             }
             if first.is_null() {
-                return false;
+                return held;
             }
             if open.1 < low {
                 self.kept_by.store(open.0, AtomicOrdering::Relaxed);

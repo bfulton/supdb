@@ -235,7 +235,7 @@ pub struct Options {
     pub seal_max_pct: usize,
     /// Ordered ingest goes straight into a segment. Keys arriving above the
     /// store's greatest, with values the record holds inline
-    /// (`inline_bytes`), while the memtable is empty, fill an ordered
+    /// (`inline_bytes`), while the memtable holds nothing, fill an ordered
     /// memtable -- appended in key order and searched by binary search,
     /// never hashed -- and each commit streams them to a segment open for
     /// append: one fdatasync on it instead of the WAL, and no seal or
@@ -1729,7 +1729,8 @@ pub struct Options {
     /// share of the store's keys in basis points, while the store is in
     /// core: the
     /// commit returns, after its fsync, once the upkeep thread trails by
-    /// at most the share or the batch, whichever is larger. A syncing
+    /// at most the share or the batch, whichever is larger, or by at most
+    /// four of these once it has waited fifty milliseconds. A syncing
     /// commit lends every batch, since the thread works through the
     /// fsync, and nothing bounded how far it trailed, so the first scan
     /// after the lag sweep's full rewrite at three million keys met the

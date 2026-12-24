@@ -1682,7 +1682,8 @@ pub(super) struct Maint {
     /// (`Maint::z_prebuild_next`).
     pub(super) z_retired: bool,
     /// The store has asked the kernel for form files since a settle last
-    /// waited for them.
+    /// waited for them: the next settle's to wait out, and no work that
+    /// keeps the thread awake (`Maint::idle_now`).
     pub(super) z_ask_pending: bool,
     /// The block builds collected: their form files' and ordered indexes'
     /// bytes, and what their partitions would take in the stride form. What

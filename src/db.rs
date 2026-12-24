@@ -646,6 +646,10 @@ mod snapshot_ends;
 mod finish_coding;
 
 #[cfg(test)]
+#[path = "db/tests/form_files.rs"]
+mod form_files;
+
+#[cfg(test)]
 #[path = "db/tests/wal_frames.rs"]
 mod wal_frames;
 

@@ -87,7 +87,7 @@ back while the scan is under way.
 - A durable commit is one log append and one `fdatasync`: the WAL's, or, for
   keys that arrive above the store's greatest, by `append` or by `put`, the
   segment they are written into, while the store is in the clear, the live
-  table is empty and their values are of at most `Options::inline_bytes`
+  table holds nothing and their values are of at most `Options::inline_bytes`
   (256 by default). Batches are atomic, and `Txn` builds one.
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size

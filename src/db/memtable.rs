@@ -6331,8 +6331,8 @@ impl MemTable {
     /// key finds it. What takes the table's entries for keys it holds asks
     /// `unwritten` (`entries_held`, `slots_in_key_order`).
     ///
-    /// The greatest key the batch brought, for the caller's own greatest;
-    /// `Err`, with nothing changed, where the log cannot be given room.
+    /// The greatest key the drop left with no chunk, made by this batch or
+    /// by one dropped before it, for the caller's own greatest; `Err`, with nothing changed, where the log cannot be given room.
     #[cold]
     #[inline(never)]
     pub(super) fn unlink_staged(&self, mut w: Writing<'_>) -> std::io::Result<Option<&[u8]>> {
@@ -6381,11 +6381,12 @@ impl MemTable {
             e.head.store(at.wrapping_add(1), AtomicOrdering::Release);
             #[cfg(test)]
             super::dirty::look(super::dirty::At::HeadBack);
+            if at == NO_CHUNK {
+                greatest = greatest.max(Some(self.key_of(Entry::fat(e))));
+            }
             if id >= len {
                 debug_assert_eq!(at, NO_CHUNK, "a key no commit wrote");
-                let key = self.key_of(Entry::fat(e));
-                hole += ENTRY_LAID + key.len();
-                greatest = greatest.max(Some(key));
+                hole += ENTRY_LAID + self.key_of(Entry::fat(e)).len();
                 self.unwritten.fetch_add(1, AtomicOrdering::Release);
             }
             self.log_write(w.by_ref(), id, false);
