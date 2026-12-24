@@ -71,8 +71,19 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
         assert_eq!(s.mem_limit.load(AtomicOrdering::Relaxed), limit);
         assert_eq!(let_stand(), (limit / 16, limit / 64));
     }
+    // And what trims let stand by now, under the limit that was.
+    let rest = |of: usize| {
+        let mut t = s.trim.lock().unwrap();
+        std::mem::replace(&mut t.rest, of) as u64
+    };
+    rest(1 << 30);
+    Db::limit_moved(&opts, s, 2 << 30);
+    assert_eq!(rest(1 << 30), 128 << 20);
+    Db::limit_moved(&opts, s, 1 << 40);
+    assert_eq!(rest(1 << 30), 1 << 30, "no more than it was");
     Db::limit_moved(&opts, s, u64::MAX);
     assert_eq!(let_stand(), (0, 0), "no more than the stride unbounded");
+    assert_eq!(rest(0), opts.forms_trim_bytes as u64);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }

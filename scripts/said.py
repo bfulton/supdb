@@ -21,7 +21,7 @@ WIDTH = 300
 # The last line of a sanitizer's report, and of Miri's.
 END = re.compile(r"^SUMMARY: |^error: aborting due to ")
 FAILED = re.compile(r"^test (\S.*) \.\.\. FAILED")
-PANIC = re.compile(r"panicked at |^PANIC on ")
+PANIC = re.compile(r"panicked at |^PANIC on |^watchdog: ")
 # An error's first line: at its start, or after the test's name, which libtest
 # writes with no newline before the test runs on its own thread.
 ERROR = re.compile(r"^(test \S.* \.\.\. )?error(\[|:)")
@@ -101,6 +101,9 @@ def self_test():
     words = ["test b ... FAILED", *panic.splitlines()[:3]]
     assert go(fail) == words and go(fail, red) == words
     assert go("a\nPANIC on the store's thread x: y\n") == ["PANIC on the store's thread x: y"]
+    # A watchdog that ended the run after a test failed.
+    hung = "watchdog: c never ended"
+    assert go(f"{fail}{hung}\n") == [*words, hung]
     # No test: the build's error, or the log's end.
     assert go("a\nerror[E1]: x\n --> y\n") == ["error[E1]: x", " --> y"]
     stopped = "test a ... error: unsupported operation: x\n --> f\nerror: aborting due to 1 previous error\n"

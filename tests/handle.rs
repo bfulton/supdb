@@ -1699,8 +1699,7 @@ fn shared() -> Options {
 /// A handle that writes, called from inside its own callbacks: a write
 /// from inside a read's callback lands and is read by the reads after it,
 /// inside the callback and out; and a read-modify-write's closure is
-/// served its reads, the key's own among them, and refused its writes, by
-/// the words the method's documentation gives.
+/// served its reads, the key's own among them, and its writes land.
 #[test]
 fn a_handle_that_writes_is_called_from_inside_its_callbacks() {
     let dir = common::scratch("handle-writes");
