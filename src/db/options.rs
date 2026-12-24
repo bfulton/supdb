@@ -235,7 +235,7 @@ pub struct Options {
     pub seal_max_pct: usize,
     /// Ordered ingest goes straight into a segment. Keys arriving above the
     /// store's greatest, with values the record holds inline
-    /// (`inline_bytes`), while the memtable is empty, fill an ordered
+    /// (`inline_bytes`), while the memtable holds nothing, fill an ordered
     /// memtable -- appended in key order and searched by binary search,
     /// never hashed -- and each commit streams them to a segment open for
     /// append: one fdatasync on it instead of the WAL, and no seal or

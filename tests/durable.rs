@@ -22362,6 +22362,10 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
                 remade,
                 "premise: dropped where it lay"
             );
+            // The same batch once more, its keys' entries in the table by now.
+            if round == 2 {
+                drop_one(&mut db, want.len(), round);
+            }
             // Nothing to seal in it: a sync leaves it, and a drain replaces
             // it with an empty one, which the run of one round opens over.
             let before = db.seal_waits().publishes;
@@ -22390,6 +22394,8 @@ fn a_table_of_dropped_batches_alone_takes_a_run_and_no_seal() {
                 db.append(key, b"run");
                 assert!(db.live_ordered(), "no run opened, round {round}");
             }
+            let charged: usize = keys.iter().map(|k| k.len() + b"run".len()).sum();
+            assert_eq!(db.live_table_bytes(), charged, "of the run alone");
             // The forms published over the dropped entries are at a place
             // in their log, not in the run's: read before the upkeep has
             // published into the run's state.
