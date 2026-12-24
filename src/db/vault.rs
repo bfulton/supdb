@@ -2072,12 +2072,13 @@ fn trace_room(slack: i64) {
     for v in door_lock(&REGISTRY, "the door's stores under a cipher").iter() {
         let c = v.pager().counts();
         line.push_str(&format!(
-            " | held {} unbacked {} budget {} passes {} stalls {} waited_ms {}",
+            " | held {} unbacked {} budget {} passes {} stalls {} kept {} waited_ms {}",
             mib(c.held),
             mib(v.pager().unbacked()),
             mib(c.budget),
             c.passes,
             c.stalls,
+            c.kept,
             c.waited_us / 1000
         ));
         // Each memory file once, by the name it was first met under.
