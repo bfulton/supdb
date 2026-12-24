@@ -361,7 +361,7 @@ scan_at_probe::scans
 # them; an open of a segment its writer gave the facts of, 1,821 in the run,
 # stores the count of its records with no value and asks whether there is one,
 # an instruction each; and a join's start and landing.
-+land_many: supdb::db::Maint::join_ranges 1.98
++land_many: supdb::db::Maint::join_ranges 1.6
 +land_many: supdb::db::Reader::merge_due_in 1.59
 +land_many: supdb::db::Seg::open_full 0.146
 +land_many: supdb::db::Maint::join_merge 0.0368
