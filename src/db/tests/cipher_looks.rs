@@ -2733,3 +2733,97 @@ fn a_settle_and_a_close_end_with_builds_left_beside_a_merge() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A store ends on the thread that lets go of it last, and never on its
+/// cache's evictor: here the store's only owner drops it while the evictor
+/// is inside a question of the reader table.
+#[test]
+fn a_store_does_not_end_on_its_caches_evictor() {
+    for handle in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-grace-ends-{handle}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(3)),
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        for i in 0..20_000u32 {
+            db.put(&i.to_be_bytes(), &[7; 100]);
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let r = handle.then(|| db.reader().unwrap());
+        let segs = {
+            let _op = db.op();
+            db.segs().to_vec()
+        };
+        let pager = db.shared.pager.clone().unwrap();
+        let hold = db.shared.grace_hold.clone();
+        hold.held.store(GRACE_HOLD, AtomicOrdering::Release);
+        crate::bytes::wait_for("the evictor held", || {
+            db.read_all(&7u32.to_be_bytes(), |_| {}).unwrap();
+            segs.iter().for_each(|s| s.raw().advise_dontneed());
+            hold.held.load(AtomicOrdering::Acquire) == GRACE_HELD
+        });
+        drop(segs);
+        let closer = std::thread::Builder::new()
+            .name("closer".into())
+            .spawn(move || {
+                drop(db);
+                drop(r);
+            })
+            .unwrap();
+        // Told to stop by the last user of the cache: the store's own share
+        // has gone.
+        crate::bytes::wait_for("the evictor told to stop", || pager.ended());
+        hold.held.store(0, AtomicOrdering::Release);
+        closer.join().unwrap();
+        let on = hold.ended_on.lock().unwrap().clone();
+        assert_eq!(on.as_deref(), Some("closer"), "a handle: {handle}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// And in a child the process forked, whose locks are as the fork found
+/// them and which has no evictor, the last handle's drop ends it too.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_store_ends_with_its_last_handle_in_a_forked_child() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-grace-child-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(3)),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"k", b"v");
+    db.flush().unwrap();
+    let r = db.reader().unwrap();
+    let hold = db.shared.grace_hold.clone();
+    drop(db);
+    assert!(hold.ended_on.lock().unwrap().is_none());
+    // SAFETY: the child drops one value and leaves by `_exit`, or by the
+    // alarm's signal where the drop does not end.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: as above.
+        unsafe { libc::alarm(20) };
+        let drops = std::panic::AssertUnwindSafe(|| drop(r));
+        let ok = std::panic::catch_unwind(drops).is_ok();
+        let ended = hold.ended_on.try_lock().is_ok_and(|on| on.is_some());
+        // SAFETY: as above.
+        unsafe { libc::_exit(i32::from(!(ok && ended))) };
+    }
+    assert!(pid > 0, "no child");
+    let mut status = 0;
+    // SAFETY: a wait for the child just made.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(status, 0, "the child's store did not end");
+    assert!(hold.ended_on.lock().unwrap().is_none());
+    drop(r);
+    assert!(hold.ended_on.lock().unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

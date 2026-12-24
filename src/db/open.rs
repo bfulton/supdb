@@ -669,6 +669,8 @@ impl Db {
                 ahead_gate: Default::default(),
                 #[cfg(test)]
                 joins_begun: AtomicUsize::new(0),
+                #[cfg(all(test, feature = "cipher"))]
+                grace_hold: Default::default(),
                 #[cfg(test)]
                 trim_gate: Default::default(),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
@@ -882,9 +884,7 @@ impl Db {
             // under a pin nobody waited for.
             #[cfg(feature = "cipher")]
             if let Some(p) = &shared.pager {
-                p.set_grace(Some(std::sync::Arc::new(PagerGrace(
-                    std::sync::Arc::downgrade(&shared),
-                ))));
+                p.set_grace(Some(std::sync::Arc::new(PagerGrace(shared.clone()))));
             }
             let writer_pin = shared
                 .readers
@@ -2852,6 +2852,8 @@ impl Db {
             ahead_gate: Default::default(),
             #[cfg(test)]
             joins_begun: AtomicUsize::new(0),
+            #[cfg(all(test, feature = "cipher"))]
+            grace_hold: Default::default(),
             #[cfg(test)]
             trim_gate: Default::default(),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
@@ -3069,9 +3071,7 @@ impl Db {
         // under a pin nobody waited for.
         #[cfg(feature = "cipher")]
         if let Some(p) = &shared.pager {
-            p.set_grace(Some(std::sync::Arc::new(PagerGrace(
-                std::sync::Arc::downgrade(&shared),
-            ))));
+            p.set_grace(Some(std::sync::Arc::new(PagerGrace(shared.clone()))));
         }
         let writer_pin = shared
             .readers

@@ -917,6 +917,8 @@ pub(super) struct Shared {
     /// A test's: the merges the segment work has gone to join (`join_merge`).
     #[cfg(test)]
     pub(super) joins_begun: AtomicUsize,
+    #[cfg(all(test, feature = "cipher"))]
+    pub(super) grace_hold: std::sync::Arc<GraceHold>,
     /// A test's: the trim's thread passes this as it ends.
     #[cfg(test)]
     pub(super) trim_gate: std::sync::Arc<std::sync::Mutex<()>>,
@@ -2929,6 +2931,11 @@ unsafe impl Send for RetiredZ {}
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        #[cfg(all(test, feature = "cipher"))]
+        {
+            let on = std::thread::current().name().map(String::from);
+            *self.grace_hold.ended_on.lock().unwrap() = Some(on.unwrap_or_default());
+        }
         self.unlist();
         let p = self.state.load(AtomicOrdering::Relaxed);
         if !p.is_null() {

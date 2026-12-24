@@ -3871,20 +3871,51 @@ impl<T> Drop for Slab<T> {
 /// A store's reader table as its cache of plaintext asks of it
 /// (`pager::Grace`): the cache marks what it means to give back, moves the
 /// epoch on, and gives back once no reader is pinned before the move,
-/// whatever end its pin has. Weak, since the cache is held by
-/// the segments the shared state holds.
+/// whatever end its pin has. A share of the store for as long as the evictor
+/// runs, so that the evictor is never the last to let go of it: the store
+/// would end on the evictor's thread, which no crash waits for and which
+/// the store's closer may be joining. The cache is itself held by the
+/// store, and the round is broken by the last user of the cache once the
+/// evictor is joined (`Pager::leave`).
 #[cfg(feature = "cipher")]
-pub(super) struct PagerGrace(pub(super) std::sync::Weak<Shared>);
+pub(super) struct PagerGrace(pub(super) std::sync::Arc<Shared>);
+
+/// A test's hold on the evictor inside a question of the reader table, and
+/// the thread the store ended on.
+#[cfg(all(test, feature = "cipher"))]
+#[derive(Default)]
+pub(super) struct GraceHold {
+    pub(super) held: std::sync::atomic::AtomicU8,
+    pub(super) ended_on: std::sync::Mutex<Option<String>>,
+}
+
+/// `GraceHold::held`: asked, and the evictor held.
+#[cfg(all(test, feature = "cipher"))]
+pub(super) const GRACE_HOLD: u8 = 1;
+#[cfg(all(test, feature = "cipher"))]
+pub(super) const GRACE_HELD: u8 = 2;
+
+#[cfg(all(test, feature = "cipher"))]
+impl GraceHold {
+    fn wait(&self) {
+        let (from, to) = (GRACE_HOLD, GRACE_HELD);
+        let (won, lost) = (AtomicOrdering::AcqRel, AtomicOrdering::Relaxed);
+        let _ = self.held.compare_exchange(from, to, won, lost);
+        while self.held.load(AtomicOrdering::Acquire) == GRACE_HELD {
+            std::thread::yield_now();
+        }
+    }
+}
 
 #[cfg(feature = "cipher")]
 impl pager::Grace for PagerGrace {
     fn bump(&self) -> u64 {
-        self.0.upgrade().map_or(0, |s| s.readers.bump())
+        self.0.readers.bump()
     }
     fn oldest(&self) -> u64 {
-        self.0
-            .upgrade()
-            .map_or(u64::MAX, |s| s.readers.oldest_lent())
+        #[cfg(test)]
+        self.0.grace_hold.wait();
+        self.0.readers.oldest_lent()
     }
 }
 
