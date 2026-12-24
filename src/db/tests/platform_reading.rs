@@ -1059,3 +1059,112 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
     }
     assert!(ahead > 0, "a seal ahead of a doubling");
 }
+
+/// A table is frozen, under a memory stated that holds no third one, once the
+/// one a landing replaced is gone: waited for while a thread of the store's
+/// holds it and no longer than `LET_GO_MOST`, and not where a caller does, where
+/// the memory holds a third, or where no landed table stands.
+#[test]
+fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Held {
+        UntilWaitedFor,
+        Throughout,
+        ByACaller,
+        WithRoom,
+        Nothing,
+    }
+    for (held, stated) in [
+        (Held::UntilWaitedFor, 28 << 20),
+        (Held::Throughout, 28 << 20),
+        (Held::ByACaller, 28 << 20),
+        (Held::WithRoom, 256 << 20),
+        (Held::Nothing, 16 << 20),
+    ] {
+        let dir = fresh(&format!("let-go-{held:?}"));
+        let opts = Options {
+            memory_budget: Some(stated),
+            seal_bytes: 4 << 20,
+            seal_room: true,
+            scan_block_cache: false,
+            sync: SyncPolicy::EveryN(u32::MAX),
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut i = 0u64;
+        let mut commit = |db: &mut Db| {
+            for _ in 0..64 {
+                i += 1;
+                db.append(&i.to_be_bytes(), &[7u8; 1000]);
+            }
+            db.commit().unwrap();
+        };
+        let lives = |db: &Db| {
+            let _e = db.entered();
+            db.state().lives
+        };
+        commit(&mut db);
+        let shared = db.shared.clone();
+        let waits = || {
+            let c = &shared.seal_counts;
+            c.frozen_byte_waits.load(AtomicOrdering::Relaxed)
+        };
+        let reader = match held {
+            Held::ByACaller => db.reader().unwrap(),
+            _ => db.maint_reader().unwrap(),
+        };
+        let [pinned, over] = [(); 2].map(|_| std::sync::atomic::AtomicBool::new(false));
+        let up = |b: &std::sync::atomic::AtomicBool| b.load(AtomicOrdering::Acquire);
+        std::thread::scope(|s| {
+            let (pinned, over, waits) = (&pinned, &over, &waits);
+            s.spawn(move || {
+                // The first table's, taken before its seal.
+                let pin = (held != Held::Nothing).then(|| reader.enter());
+                pinned.store(true, AtomicOrdering::Release);
+                crate::bytes::wait_for("the freeze's wait, or the end", || {
+                    up(over) || held == Held::UntilWaitedFor && waits() > 0
+                });
+                drop(pin);
+            });
+            crate::bytes::wait_for("the pin", || up(pinned));
+            let first = lives(&db);
+            while lives(&db) == first {
+                commit(&mut db);
+            }
+            assert_eq!(waits(), 0, "{held:?}: nothing has landed");
+            if held == Held::Nothing {
+                over.store(true, AtomicOrdering::Release);
+                return;
+            }
+            db.settle().unwrap();
+            let tables = shared.own().tables.load(AtomicOrdering::Relaxed);
+            let named = {
+                let _e = db.entered();
+                Shared::named(db.state()).0
+            };
+            assert!(tables > named, "{held:?}: the first table stands, landed");
+            while lives(&db) == first + 1 {
+                commit(&mut db);
+            }
+            commit(&mut db);
+            let total = shared.own().total();
+            match held {
+                Held::UntilWaitedFor => {
+                    assert_eq!(waits(), 1);
+                    assert!(total <= stated, "{total} under {stated}");
+                }
+                Held::Throughout => {
+                    assert_eq!(waits(), 1);
+                    let c = &shared.seal_counts;
+                    let ns = c.frozen_byte_wait_ns.load(AtomicOrdering::Relaxed);
+                    assert!(u128::from(ns) >= LET_GO_MOST.as_nanos());
+                    assert!(total > stated, "three tables stand: {total}");
+                }
+                _ => assert_eq!(waits(), 0, "{held:?}"),
+            }
+            over.store(true, AtomicOrdering::Release);
+        });
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

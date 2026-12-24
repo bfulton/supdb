@@ -228,6 +228,9 @@ impl Db {
             return Ok(());
         }
         self.land_seal()?;
+        if let Some(memory) = self.opts.memory_budget {
+            self.landed_let_go(memory);
+        }
         let frozen = self.freeze()?;
         self.mem_bytes = 0;
         if frozen.is_empty() {

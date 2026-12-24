@@ -1007,6 +1007,48 @@ impl Db {
         Ok(())
     }
 
+    /// Before a freeze under a `memory` stated that does not hold a seal's
+    /// copy and a fresh table, each taken at what the live one shows: a table
+    /// a landing has replaced, waited for until it is gone. It is in no
+    /// reading of the room (`Shared::standing`), and a freeze before then
+    /// stands a third table beside it, past the statement. It goes once the
+    /// store's own threads are past it, which nothing here holds up; for
+    /// `LET_GO_MOST` and no longer, so that no commit hangs on one of them.
+    /// Not one a caller may hold: it is in the reading, and stands as long as
+    /// the caller likes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn landed_let_go(&mut self, memory: u64) {
+        let t = std::time::Instant::now();
+        let c = self.shared.clone();
+        let c = &c.seal_counts;
+        let mut waited = false;
+        loop {
+            self.rehold();
+            let (own, st) = (self.shared.own(), self.state());
+            let next = (st.mem.charge.bytes() + 2 * self.mem_bytes) as u64;
+            if own.total().saturating_add(next) <= memory
+                || own.tables.load(AtomicOrdering::Relaxed) <= Shared::named(st).0
+                || self.shared.readers.a_caller_holds()
+                || t.elapsed() >= LET_GO_MOST
+            {
+                break;
+            }
+            if !waited {
+                waited = true;
+                SealCounts::add(&c.blocked_joins, 1);
+                SealCounts::add(&c.frozen_byte_waits, 1);
+            }
+            // No publish says that a table has gone: looked for again.
+            self.r.unpinned(|| std::thread::park_timeout(LET_GO_LOOK));
+        }
+        if waited {
+            let ns = t.elapsed().as_nanos() as u64;
+            SealCounts::add(&c.join_wait_ns, ns);
+            SealCounts::add(&c.frozen_byte_wait_ns, ns);
+        }
+    }
+
     /// The tables frozen in the state the writer holds, and what the list is
     /// short of for the live one, none where it has room: fewer than
     /// `FROZEN_CAP` frozen, no more pieces than may stand (`pieces_over`),

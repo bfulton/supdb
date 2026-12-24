@@ -3439,6 +3439,15 @@ impl Shared {
         if !self.readers.a_caller_holds() {
             return Standing::segs(&st.segs);
         }
+        Standing {
+            segs: &st.segs,
+            tables: Some(Shared::named(st)),
+        }
+    }
+
+    /// What the tables `st` names hold, each once, and of that their seals'
+    /// copies.
+    pub(super) fn named(st: &State) -> (usize, usize) {
         let kept = st.replaced();
         let mut named: Vec<&std::sync::Arc<MemTable>> = vec![&st.mem];
         for t in st.frozen.iter().chain(kept.iter()) {
@@ -3447,10 +3456,7 @@ impl Shared {
             }
         }
         let sum = |of: fn(&blocks::Charge) -> usize| named.iter().map(|t| of(&t.charge)).sum();
-        Standing {
-            segs: &st.segs,
-            tables: Some((sum(blocks::Charge::bytes), sum(blocks::Charge::copy_held))),
-        }
+        (sum(blocks::Charge::bytes), sum(blocks::Charge::copy_held))
     }
 
     /// What the store's files hold of the memory where they are memory
