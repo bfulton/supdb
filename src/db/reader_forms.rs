@@ -5569,6 +5569,12 @@ impl Reader {
         if matches!(table.slots[b].as_deref(), None | Some(Cached::Wide(_))) {
             return Ok(());
         }
+        // The record the key falls at does not read, and neither does what a
+        // form of the block would hold: the walks build it, and answer that.
+        if cut == LAZY_CUT {
+            self.unlist(at, b, table);
+            return Ok(());
+        }
         if self.opts.commit_forms() && self.slot.is_none() {
             self.mark_dirty(at, b, table);
         }
@@ -5718,8 +5724,16 @@ impl Reader {
             for &(j, _) in &table.pieces {
                 let p = &l0[j];
                 let r = p.ord.seek(key, |i| p.raw().key_at(i));
-                if r < p.blob.keys() && p.raw().key_at(r) == Some(key) {
-                    held.push((key, j, r, u32::MAX));
+                if r < p.blob.keys() {
+                    match p.raw().key_at(r) {
+                        Some(k) if k == key => held.push((key, j, r, u32::MAX)),
+                        Some(_) => {}
+                        // The lost record may be the key's.
+                        None => {
+                            self.unlist(at, b, table);
+                            return Ok(());
+                        }
+                    }
                 }
             }
             let slot_in =

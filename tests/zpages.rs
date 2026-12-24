@@ -26903,6 +26903,162 @@ fn scan_or_damage(r: &Reader, from: &[u8], most: usize) -> Option<Pairs> {
     }
 }
 
+/// A key a handle's tables file after its first scan is placed by no record
+/// that does not read: a new key past the lost one, one whose head every key
+/// shares, and the lost key written again.
+#[test]
+fn a_key_filed_past_a_lost_record_is_not_handed_over_in_its_place() {
+    const LOST: usize = 2000;
+    let mut refused = 0;
+    for head in ["key", "a/"] {
+        let mut keys = keys_round(head, 4000, LOST);
+        // Beside it no key shares a first byte, and no head tells two apart.
+        if head == "a/" {
+            keys.push(b"b".to_vec());
+        }
+        for zpages in [ZPages::Always, ZPages::Off] {
+            let past = [keys[LOST].as_slice(), b"~"].concat();
+            let far = [keys[3000].as_slice(), b"x"].concat();
+            let news = [(past, LOST), (keys[LOST].clone(), LOST), (far, 3000)];
+            // Lost behind the write, and before it, where the store's own
+            // thread files the key over the damage as well.
+            for ((before, forms), (new, at)) in
+                [(false, false), (false, true), (true, false), (true, true)]
+                    .into_iter()
+                    .flat_map(|b| news.clone().map(|n| (b, n)))
+            {
+                let what = format!(
+                    "{head} {zpages:?} before {before} forms {forms} at {at} of {} bytes",
+                    new.len()
+                );
+                let (dir, mut db) = cached_store("lost-filed", &keys, zpages, forms);
+                let r = db.reader().unwrap();
+                assert_eq!(scan_or_damage(&r, &keys[0], 1).unwrap().len(), 1);
+                // A form of the far key's block, for the write to patch.
+                assert_eq!(scan_or_damage(&r, &keys[2991], 2).unwrap().len(), 2);
+                let lose = || lose_record(&segment_with(&dir, true, &keys[LOST]), &keys, LOST);
+                if before {
+                    lose();
+                }
+                db.append(&new, b"new");
+                db.commit().unwrap();
+                if !before {
+                    lose();
+                }
+                // What the store holds, by which a scan answers or is refused:
+                // a form made before the loss may hold the lost record.
+                let mut held: Pairs = keys.iter().map(|k| (k.clone(), b"old".to_vec())).collect();
+                let put = held.partition_point(|(k, _)| *k <= new);
+                held.insert(put, (new.clone(), b"new".to_vec()));
+                for turn in 0..4 {
+                    for (from, most) in [(LOST - 2, 3), (LOST - 2, 4), (LOST, 2), (2990, 20)] {
+                        let Some(got) = scan_or_damage(&r, &keys[from], most) else {
+                            refused += usize::from(from != 2990);
+                            continue;
+                        };
+                        let first = held.partition_point(|(k, _)| *k < keys[from]);
+                        assert!(
+                            held[first..].starts_with(&got) && got.len() >= most,
+                            "{what}, turn {turn}, from {from}: {} pairs, not the store's",
+                            got.len()
+                        );
+                    }
+                }
+                drop(r);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    assert!(refused > 0, "premise: a scan came to the lost record");
+}
+
+/// A piece's record that does not read hides none of the piece's keys past
+/// it: where every head is alike, the walk that lays the piece against the
+/// partition's blocks stops at no such record.
+#[test]
+fn a_lost_record_of_a_piece_hides_no_key_past_it() {
+    const LOST: usize = 2000;
+    let mut keys = keys_round("a/", 8000, LOST);
+    keys.push(b"b".to_vec());
+    for zpages in [ZPages::Always, ZPages::Off] {
+        let (dir, mut db) = cached_store("lost-bounds", &keys, zpages, true);
+        for k in keys.iter().step_by(2) {
+            db.put(k, b"new");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (1, 1), "premise");
+        let held: Vec<Vec<u8>> = keys.iter().step_by(2).cloned().collect();
+        lose_record(&segment_with(&dir, false, &keys[LOST]), &held, LOST / 2);
+        let r = db.reader().unwrap();
+        for turn in 0..3 {
+            for from in [LOST - 2, LOST + 48, 5000, 7990] {
+                let Some(got) = scan_or_damage(&r, &keys[from], 4) else {
+                    continue;
+                };
+                assert!(from != LOST - 2, "{zpages:?}: over the lost record");
+                for (i, (k, v)) in got.iter().enumerate() {
+                    let want: &[u8] = if (from + i) % 2 == 0 { b"new" } else { b"old" };
+                    assert!(
+                        *k == keys[from + i] && v == want,
+                        "{zpages:?}, turn {turn}: key {} answers {:?}",
+                        from + i,
+                        String::from_utf8_lossy(v)
+                    );
+                }
+            }
+        }
+        // A seal that lands beside the damaged piece is not refused by it.
+        db.append(b"c", b"new");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        db.commit().unwrap();
+        assert_eq!(db.levels(), (1, 2), "premise");
+        assert_eq!(scan_or_damage(&r, b"c", 4).map(|g| g.len()), None);
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A write settled into a form of a block is not taken for the key's only
+/// value where a piece's record of the key does not read.
+#[test]
+fn a_write_over_a_lost_record_of_a_piece_is_not_its_only_value() {
+    const LOST: usize = 2000;
+    let keys = keys_round("key", 4000, LOST);
+    let (dir, mut db) = cached_store("lost-patch", &keys, ZPages::Off, false);
+    for k in keys.iter().step_by(40) {
+        db.append(k, b"piece");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (1, 1), "premise");
+    let r = db.reader().unwrap();
+    for _ in 0..4 {
+        let got = scan_or_damage(&r, &keys[LOST], 1).unwrap();
+        assert_eq!(got.len(), 2, "premise: the partition's and the piece's");
+    }
+    db.append(&keys[LOST], b"new");
+    db.commit().unwrap();
+    let held: Vec<Vec<u8>> = keys.iter().step_by(40).cloned().collect();
+    lose_record(&segment_with(&dir, false, &keys[LOST]), &held, LOST / 40);
+    for turn in 0..3 {
+        // The form may hold the piece's value from before.
+        if let Some(got) = scan_or_damage(&r, &keys[LOST], 1) {
+            let v: Vec<&[u8]> = got.iter().map(|(_, v)| &v[..]).collect();
+            assert_eq!(v, [&b"old"[..], b"piece", b"new"], "turn {turn}");
+        }
+    }
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A scan that ends before a lost record is whole: one whose limit is the key
 /// before it, over a piece alone, and one of a block where an unsealed key
 /// stands just before it.
@@ -26953,6 +27109,55 @@ fn a_scan_that_ends_before_a_lost_record_is_whole() {
             let got = got.unwrap_or_else(|| panic!("filed {filed}, turn {turn}"));
             assert!(got[2].0 == near, "filed {filed}, turn {turn}");
             assert!(scan_or_damage(&r, &keys[LOST - 2], 4).is_none());
+        }
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Where a copy of the lost record's block was made before the loss, a scan
+/// goes on over it, and comes to every key written since in its place: one
+/// far past the lost record among keys no head tells apart, and the lost key
+/// itself.
+#[test]
+fn a_key_filed_past_a_lost_record_stands_in_its_own_block() {
+    // The search for the far key asks for the lost record, and the search for
+    // the scan's start does not.
+    const LOST: usize = 2500;
+    const FROM: usize = 2400;
+    let mut keys = keys_round("a/", 4000, LOST);
+    keys.push(b"b".to_vec());
+    let far = [keys[2700].as_slice(), b"x"].concat();
+    for new in [far, keys[LOST].clone()] {
+        let (dir, mut db) = cached_store("lost-far", &keys, ZPages::Off, false);
+        for k in &keys {
+            db.append(k, b"more");
+        }
+        db.commit().unwrap();
+        let r = db.reader().unwrap();
+        for _ in 0..3 {
+            let got = scan_or_damage(&r, &keys[FROM], 400).unwrap();
+            assert_eq!(got.len(), 800);
+        }
+        lose_record(&segment_with(&dir, true, &keys[LOST]), &keys, LOST);
+        let got = scan_or_damage(&r, &keys[FROM], 400).map(|g| g.len());
+        assert_eq!(got, Some(800), "premise: the copies stand");
+        db.append(&new, b"new");
+        db.commit().unwrap();
+        let mut held: Pairs = keys[FROM..]
+            .iter()
+            .flat_map(|k| [b"old".to_vec(), b"more".to_vec()].map(|v| (k.clone(), v)))
+            .collect();
+        let put = held.partition_point(|(k, _)| *k <= new);
+        held.insert(put, (new.clone(), b"new".to_vec()));
+        for turn in 0..3 {
+            let got = scan_or_damage(&r, &keys[FROM], 400);
+            // The lost key's own block is made anew, over the lost record.
+            assert_eq!(got.is_none(), new == keys[LOST], "turn {turn}");
+            if let Some(got) = got {
+                assert!(held.starts_with(&got), "turn {turn}: not the store's");
+            }
         }
         drop(r);
         drop(db);

@@ -118,11 +118,18 @@ pub(super) fn ask_bounds_heads(shared: &Shared, seg: &Seg, p: &Seg) {
 /// memory from the first seek on, so that a step reads a stride of them and
 /// the keys that tie however far it goes, with a rest before each key
 /// (`Reader::bounds_rest`).
-pub(super) fn advance_piece(p: &Seg, from: usize, end: usize, bound: &[u8], rd: &Reader) -> usize {
+pub(super) fn advance_piece(
+    p: &Seg,
+    from: usize,
+    end: usize,
+    bound: &[u8],
+    rd: &Reader,
+    lost: &Cell<Option<usize>>,
+) -> usize {
     let from = p.ord.stride_window(bound).map_or(from, |w| from.max(w.0));
     p.ord.advance_below_to(from, end, bound, |r| {
         rd.bounds_rest();
-        p.raw().key_at(r)
+        key_or_lost(p, r, lost)
     })
 }
 
@@ -140,18 +147,21 @@ pub(super) fn piece_bounds_rested(
     rd: &Reader,
     key_at: &dyn Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
-    block_bounds_of(
+    let lost = Cell::new(None);
+    let at = block_bounds_of(
         seg,
         seg.blocks(),
         p.blob.keys(),
         by_heads,
-        |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-        |i, end, bound| advance_piece(p, i, end, bound, rd),
+        |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
+        |i, end, bound| advance_piece(p, i, end, bound, rd, &lost),
         |r, out| {
             rd.bounds_rest();
             key_at(r, out)
         },
-    )
+    )?;
+    bounds_read(p, &lost)?;
+    Ok(at)
 }
 
 /// `piece_bounds_rested` for the snapshot's keys (`BuildCtx::snap_bounds`),
@@ -200,20 +210,31 @@ pub(super) fn bound_pieces_of(
                 ask_bounds_heads(shared, seg, p);
             }
             walks.fetch_add(1, AtomicOrdering::Relaxed);
+            let lost = Cell::new(None);
             let at = if rd.shared.pager.is_some() {
-                piece_bounds_rested(seg, p, by_heads, rd, &|r, out| raw_key_into(seg, r, out))?
+                piece_bounds_rested(seg, p, by_heads, rd, &|r, out| raw_key_into(seg, r, out))
             } else {
                 block_bounds_of(
                     seg,
                     nblocks,
                     p.blob.keys(),
                     by_heads,
-                    |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
-                    |i, end, bound| p.ord.advance_below_to(i, end, bound, |r| p.raw().key_at(r)),
+                    |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
+                    |i, end, bound| {
+                        p.ord
+                            .advance_below_to(i, end, bound, |r| key_or_lost(p, r, &lost))
+                    },
                     |r, out| raw_key_into(seg, r, out),
-                )?
+                )
             };
-            p.bounds.put(against, std::sync::Arc::new(at));
+            match at {
+                Ok(at) if lost.get().is_none() => p.bounds.put(against, std::sync::Arc::new(at)),
+                Ok(_) => {}
+                // A landing is not refused over a standing piece's damage:
+                // the scan that needs the bounds takes them, and answers it.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
@@ -361,17 +382,21 @@ impl<'s> BuildCtx<'s> {
                         let key_at = |r, out: &mut _| self.rd.cache_key_at(seg, r, out);
                         piece_bounds_rested(seg, p, by_heads, self.rd, &key_at)?
                     } else {
-                        block_bounds_of(
+                        let lost = Cell::new(None);
+                        let at = block_bounds_of(
                             seg,
                             nblocks,
                             p.blob.keys(),
                             by_heads,
-                            |k| p.ord.seek(p.cursor_from(k), |i| p.raw().key_at(i)),
+                            |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
                             |i, end, bound| {
-                                p.ord.advance_below_to(i, end, bound, |r| p.raw().key_at(r))
+                                p.ord
+                                    .advance_below_to(i, end, bound, |r| key_or_lost(p, r, &lost))
                             },
                             |r, out| self.rd.cache_key_at(seg, r, out),
-                        )?
+                        )?;
+                        bounds_read(p, &lost)?;
+                        at
                     });
                     p.bounds.put(against, at.clone());
                     at
@@ -1018,7 +1043,10 @@ impl<'s> BuildCtx<'s> {
                 n += 1;
                 let key = self.mem.key_of(self.mem.entry(slot as usize));
                 let (bb, cut) = self.rd.cache_owner_of(src.seg, key, 0);
-                debug_assert_eq!(bb, b, "a key filed by its span resolved to another block");
+                debug_assert!(
+                    bb == b || cut == LAZY_CUT,
+                    "a key filed by its span resolved to another block"
+                );
                 (slot, cut)
             })
             .collect();

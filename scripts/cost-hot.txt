@@ -913,3 +913,16 @@ scan_at_probe::scans
 +land_many: supdb::db::SnapBounds::cuts_of 0.0915
 +scan,scan_long: supdb::db::Reader::scan 7.01
 +work: supdb::db::Reader::scan 0.295
+# A write filed in a block's form, and a piece laid against a partition's
+# blocks, ask whether the record they stop at reads: two instructions a write a
+# settle files, and a look at the walk's word a piece.
++land: supdb::db::Reader::settle_each 1.76
++land_many: supdb::db::Reader::settle_each 1.51
++land: supdb::db::Maint::rank_before_publish 0.166
++land_many: supdb::db::Maint::rank_before_publish 0.893
++land: supdb::db::bound_pieces_of 0.055
++land_many: supdb::db::bound_pieces_of 0.11
++land: supdb::db::BuildCtx::table_bounds 0.00785
++land_many: supdb::db::BuildCtx::table_bounds 0.0365
++land: supdb::db::Reader::make_table 0.00785
++land_many: supdb::db::Reader::make_table 0.11

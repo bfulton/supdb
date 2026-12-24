@@ -780,3 +780,87 @@ fn a_wide_form_is_listed_once_a_key_is_filed_in_it() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The bounds of a piece with a record that does not read are none: a landing
+/// goes on without them, and a walk for a table answers the damage, in the
+/// clear and with a cipher's rests.
+#[test]
+fn bounds_over_a_lost_record_are_not_kept() {
+    use std::os::unix::fs::FileExt;
+    const LOST: usize = 300;
+    let opts = Options {
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        l0_trigger: 1000,
+        zpages: ZPages::Off,
+        one_file: false,
+        ..Options::default()
+    };
+    let d = std::env::temp_dir().join(format!("supdb-next-lost-bounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, opts).unwrap();
+    // No head tells two of the keys apart, and one is of a length of its own.
+    let mut keys: Vec<Vec<u8>> = (0..1000).map(|i| format!("a/{i:012}").into()).collect();
+    keys[LOST].extend([b'x'; 500]);
+    keys.push(b"b".to_vec());
+    for sealed in [false, true] {
+        for k in &keys {
+            db.append(k, b"v");
+        }
+        db.commit().unwrap();
+        if sealed {
+            db.seal().unwrap();
+        } else {
+            db.flush().unwrap();
+        }
+        db.settle().unwrap();
+    }
+    let piece = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            let held = std::fs::read(p).unwrap();
+            let key = &keys[LOST][..];
+            n.ends_with(".sup")
+                && !n.starts_with("par-")
+                && held.windows(key.len()).any(|w| w == key)
+        })
+        .expect("premise: a piece");
+    // The lost record's word of the directory, found by its neighbours'.
+    let bytes = std::fs::read(&piece).unwrap();
+    let place = |k: &Vec<u8>| bytes.windows(k.len()).position(|w| w == k).unwrap() as u32;
+    let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    let [a, b, c] = [LOST - 1, LOST, LOST + 1].map(|r| place(&keys[r]));
+    let slot = (4..bytes.len() - 8)
+        .step_by(4)
+        .find(|&i| {
+            word(i).wrapping_sub(word(i - 4)) == b - a && word(i + 4).wrapping_sub(word(i)) == c - b
+        })
+        .expect("premise: the directory");
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&piece)
+        .unwrap();
+    f.write_all_at(&0xffff_fff0u32.to_le_bytes(), slot as u64)
+        .unwrap();
+    in_op(&db, |st| {
+        let [seg, p] = &st.segs[..] else {
+            panic!("premise: a piece over a partition")
+        };
+        assert!(
+            p.raw().key_at(LOST).is_none(),
+            "premise: the record is lost"
+        );
+        assert!(p.bounds.get(seg.blob.id()).is_none(), "premise");
+        let (walks, by_heads) = (AtomicU64::new(0), db.r.bounds_by_heads());
+        bound_pieces_of(&st.segs, None, by_heads, &walks, &db.r).unwrap();
+        assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "premise");
+        assert!(p.bounds.get(seg.blob.id()).is_none(), "kept");
+        let rested =
+            piece_bounds_rested(seg, p, by_heads, &db.r, &|r, out| raw_key_into(seg, r, out));
+        assert!(rested.is_err(), "{rested:?}");
+    });
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -1567,14 +1567,19 @@ impl Reader {
 
     /// `OrdIndex::seek_exact` for the block cache: the rank of the first
     /// key at or after `key`, the key count past every key, and whether
-    /// the key there is `key`. Through the form file's fence and one group
+    /// the key there is `key`, `None` where its record does not read. Through the form file's fence and one group
     /// where `zc` says so (`ZFile::seek`, a group decoded counted on this
     /// handle's line, a check that failed a fallback to the heads), the
     /// heads and the raw records otherwise. The fence seek answers for the
     /// whole partition and takes no floor; `floor` is the heads' gallop
     /// hint, the rank the key before this one resolved to
     /// (`OrdIndex::seek_exact_from`).
-    pub(super) fn cache_seek_exact(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, bool) {
+    pub(super) fn cache_seek_exact(
+        &self,
+        seg: &Seg,
+        key: &[u8],
+        floor: usize,
+    ) -> (usize, Option<bool>) {
         let keys = seg.blob.keys();
         if let Some(z) = self.zc(seg) {
             let r = z.seek(&self.zmemo, key);
@@ -1585,15 +1590,14 @@ impl Reader {
                         self.zbump(|s| &s.zscangroups);
                     }
                     let rank = rank.min(keys);
-                    return (rank, rank < keys && at == Ordering::Equal);
+                    return (rank, Some(rank < keys && at == Ordering::Equal));
                 }
                 zfile::ZSeek::Fallback => self.zbump(|s| &s.zfallbacks),
                 zfile::ZSeek::Out | zfile::ZSeek::NoPage => {}
             }
         }
         let (rank, exact) = seg.ord.seek_exact_from(floor, key, |r| seg.raw().key_at(r));
-        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
-        (rank, same)
+        (rank, same_at(seg, key, rank, exact))
     }
 
     /// The rank of the first of `seg`'s keys not below `cursor`, and
@@ -1609,11 +1613,10 @@ impl Reader {
     /// function holds the scan to the shape it was counted in (`cost`, the
     /// `scan` probe).
     #[inline(never)]
-    pub(super) fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, bool) {
+    pub(super) fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, Option<bool>) {
         if self.zc(seg).is_some() {
             return self.cache_seek_exact(seg, cursor, 0);
         }
-        let keys = seg.blob.keys();
         let (rank, exact) = seg.ord.seek_exact_hint(
             cursor,
             |r| seg.raw().key_at(r),
@@ -1623,8 +1626,7 @@ impl Reader {
                 fs.dir_prefetches.set(fs.dir_prefetches.get() + 1);
             },
         );
-        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(cursor));
-        (rank, same)
+        (rank, same_at(seg, cursor, rank, exact))
     }
 
     /// The block whose key range holds `key`, and the key's cut as the
@@ -1713,7 +1715,9 @@ impl Reader {
         for e in sb.ents.iter_mut() {
             let (at, len) = e.key;
             let key = &keys[at as usize..(at + len) as usize];
-            let (rank, same) = self.cache_seek_exact(seg, key, floor);
+            let (rank, Some(same)) = self.cache_seek_exact(seg, key, floor) else {
+                return false;
+            };
             let owner = if same { rank } else { rank.saturating_sub(1) };
             if owner / CACHE_BLOCK != b || rank < floor {
                 return false;
@@ -1742,8 +1746,7 @@ impl Reader {
 
     pub(super) fn cache_owner_of(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, u32) {
         let (rank, same) = self.cache_seek_exact(seg, key, floor);
-        let owner = if same { rank } else { rank.saturating_sub(1) };
-        (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
+        owner_at(seg, key, rank, same)
     }
 
     /// `cache_owner_of` over the raw form's heads for a key whose stride
@@ -1756,13 +1759,10 @@ impl Reader {
         key: &[u8],
         plan: crate::ordindex::SeekPlan,
     ) -> (usize, u32) {
-        let keys = seg.blob.keys();
         let (rank, exact) = seg
             .ord
             .seek_exact_planned(plan, key, |r| seg.raw().key_at(r));
-        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
-        let owner = if same { rank } else { rank.saturating_sub(1) };
-        (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
+        owner_at(seg, key, rank, same_at(seg, key, rank, exact))
     }
 
     /// `Blob::key_at` for the block cache, the key copied into `out`:
@@ -4410,5 +4410,50 @@ impl Reader {
         self.shared.snap_stood.fetch_add(1, AtomicOrdering::Relaxed);
         self.publish_snapshot(&kept);
         true
+    }
+}
+
+/// Whether the key at `rank` of `seg`, the first not below `key` by a seek's
+/// answer, is `key`: by the heads where they said (`exact`) and by the record
+/// otherwise, `None` where that does not read.
+#[inline(always)]
+fn same_at(seg: &Seg, key: &[u8], rank: usize, exact: Option<bool>) -> Option<bool> {
+    if rank >= seg.blob.keys() {
+        return Some(false);
+    }
+    exact.or_else(|| seg.raw().key_at(rank).map(|k| k == key))
+}
+
+/// The block that owns `key` by the seek's answer, and its cut as the forms
+/// carry it (`BuildCtx::cut_known`).
+#[inline(always)]
+fn owner_at(seg: &Seg, key: &[u8], rank: usize, same: Option<bool>) -> (usize, u32) {
+    let Some(same) = same else {
+        return owner_past_lost(seg, key);
+    };
+    let owner = if same { rank } else { rank.saturating_sub(1) };
+    (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
+}
+
+/// `owner_at` for a key whose seek stopped at a record that does not read,
+/// by the records about it that do: they place every key but one that falls
+/// where the lost record is. That one is filed in the lost record's block
+/// with its cut unresolved, which no form is patched by (`Reader::patch_block`)
+/// and a build of the block answers as damage.
+#[cold]
+#[inline(never)]
+fn owner_past_lost(seg: &Seg, key: &[u8]) -> (usize, u32) {
+    let keys = seg.blob.keys();
+    let (mut a, mut b) = (0, keys);
+    while a < b {
+        let m = a + (b - a) / 2;
+        match (m..b).find_map(|r| seg.raw().key_at(r).map(|k| (r, k))) {
+            Some((r, k)) if k < key => a = r + 1,
+            _ => b = m,
+        }
+    }
+    match same_at(seg, key, a, None) {
+        None => (a / CACHE_BLOCK, LAZY_CUT),
+        same => owner_at(seg, key, a, same),
     }
 }

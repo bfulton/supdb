@@ -285,6 +285,8 @@ impl Reader {
             // walked as the overlay alone.
             let keys = seg.blob.keys();
             let (rank, same) = self.scan_seek(seg, cursor);
+            // A record that does not read is met by the walk from it.
+            let same = same == Some(true);
             let owner = if same { rank } else { rank.saturating_sub(1) };
             let nblocks = seg.blocks();
             let tables = self.fs().tables.borrow();
