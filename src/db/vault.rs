@@ -1393,11 +1393,6 @@ impl Disk {
         disk_name(&self.token, self.kind)
     }
 
-    #[cfg(feature = "cipher")]
-    fn same(&self, other: &Disk) -> bool {
-        self.token == other.token && self.kind == other.kind
-    }
-
     /// What the envelope is bound to beside its own bytes
     /// (`crypt::encrypt_for`): which file of the store it is, its kind and
     /// its token. A segment, its ordered index and its form file are under
@@ -1473,6 +1468,126 @@ pub(crate) struct Entry {
     mem: Option<Arc<Descriptor>>,
     page: Option<Arc<Paged>>,
     disk: Option<Disk>,
+}
+
+#[cfg(feature = "cipher")]
+impl Entry {
+    /// Whether the file is still the memory file `mem`.
+    fn over_mem(&self, mem: &Arc<Descriptor>) -> bool {
+        self.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem))
+    }
+}
+
+/// The store's files by the engine's names for them, and those names again
+/// by the envelope each file is in: an open asks after the envelope of every
+/// segment it reads and of every file in the directory, and a walk of the
+/// table for each is the square of the store's segments. A walk (`iter`,
+/// `each`) is for what comes once a file written, and counts itself.
+#[cfg(feature = "cipher")]
+#[derive(Default)]
+struct Table {
+    names: HashMap<String, Entry>,
+    /// The names over each envelope, by its token and its kind's byte. Every
+    /// entry's `disk` is set through `insert` and `kept`, which keep this.
+    over: HashMap<(Token, u8), Vec<String>>,
+    /// The entries looked at past the one a name gives.
+    looked: std::cell::Cell<u64>,
+}
+
+#[cfg(feature = "cipher")]
+impl Table {
+    fn get(&self, name: &str) -> Option<&Entry> {
+        self.names.get(name)
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
+    fn insert(&mut self, name: String, e: Entry) {
+        self.remove(&name);
+        if let Some(d) = &e.disk {
+            let over = self.over.entry((d.token, d.kind.byte())).or_default();
+            over.push(name.clone());
+        }
+        self.names.insert(name, e);
+    }
+
+    fn remove(&mut self, name: &str) -> Option<Entry> {
+        let e = self.names.remove(name)?;
+        if let Some(d) = &e.disk {
+            let at = (d.token, d.kind.byte());
+            if let Some(over) = self.over.get_mut(&at) {
+                over.retain(|n| n != name);
+                if over.is_empty() {
+                    self.over.remove(&at);
+                }
+            }
+        }
+        Some(e)
+    }
+
+    /// The file `name` names, still the memory file `mem`, in the envelope
+    /// `disk` from here on. Whether it is still that file.
+    fn kept(&mut self, name: &str, mem: &Arc<Descriptor>, disk: &Disk) -> bool {
+        let still = self.names.get(name).filter(|e| e.over_mem(mem));
+        let Some(mut e) = still.cloned() else {
+            return false;
+        };
+        e.disk = Some(disk.clone());
+        self.insert(name.to_string(), e);
+        true
+    }
+
+    /// The names over the envelope `disk` names.
+    fn over(&self, disk: &Disk) -> &[String] {
+        let names = self
+            .over
+            .get(&(disk.token, disk.kind.byte()))
+            .map_or(&[][..], Vec::as_slice);
+        self.looked.set(self.looked.get() + names.len() as u64);
+        names
+    }
+
+    /// The view one of those names has already.
+    fn view_over(&self, disk: &Disk) -> Option<Arc<Paged>> {
+        let mut names = self.over(disk).iter();
+        names.find_map(|n| self.names.get(n)?.page.clone())
+    }
+
+    /// `page` given to each of those names that has neither a view nor a
+    /// memory file.
+    fn view(&mut self, disk: &Disk, page: &Arc<Paged>) {
+        for n in self.over(disk).to_vec() {
+            let e = self.names.get_mut(&n);
+            if let Some(e) = e.filter(|e| e.mem.is_none() && e.page.is_none()) {
+                e.page = Some(page.clone());
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&String, &Entry)> {
+        self.looked.set(self.looked.get() + self.names.len() as u64);
+        self.names.iter()
+    }
+
+    /// Whether `over` says what a walk of the entries does.
+    fn indexed(&self) -> bool {
+        let held = |(n, e): (&String, &Entry)| {
+            e.disk.as_ref().is_none_or(|d| {
+                let over = self.over.get(&(d.token, d.kind.byte()));
+                over.is_some_and(|o| o.iter().filter(|x| *x == n).count() == 1)
+            })
+        };
+        let kept = self.names.values().filter(|e| e.disk.is_some()).count();
+        self.names.iter().all(held) && self.over.values().map(Vec::len).sum::<usize>() == kept
+    }
+
+    /// `f` over every entry, whose `disk` it leaves alone.
+    fn each(&mut self, f: impl FnMut(&mut Entry)) {
+        self.looked.set(self.looked.get() + self.names.len() as u64);
+        self.names.values_mut().for_each(f);
+    }
 }
 
 /// The names of the envelopes kept beside the segment's under `token`,
@@ -1589,7 +1704,7 @@ pub(crate) struct Vault {
     /// (`seal_manifest`).
     places: Mutex<Places>,
     data: Arc<Maker>,
-    files: Mutex<HashMap<String, Entry>>,
+    files: Mutex<Table>,
     /// One persist at a time: two would write one file twice.
     persisting: Mutex<()>,
     /// Form files built while their segment was still a memory file, whose
@@ -2343,8 +2458,11 @@ pub(crate) fn crash(dir: &Path) {
         // reads on. Each is closed through its one description, so every
         // party holding it finds it closed; and outside the table's lock,
         // which a job reading through one may wait for.
-        let mut mems: Vec<Arc<Descriptor>> =
-            v.files().values().filter_map(|e| e.mem.clone()).collect();
+        let mut mems: Vec<Arc<Descriptor>> = v
+            .files()
+            .iter()
+            .filter_map(|(_, e)| e.mem.clone())
+            .collect();
         mems.extend(lock(v.mapped()).iter().map(|m| m.mem.clone()));
         for m in mems {
             m.close();
@@ -2780,7 +2898,7 @@ impl Vault {
     /// The table of the store's files, taken by a thread of the normal
     /// scheduling class (`onefile::idle_class_refused`): every open, persist
     /// and read of the store's files waits on it.
-    fn files(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+    fn files(&self) -> MutexGuard<'_, Table> {
         door_lock(&self.files, "a vault's table of files")
     }
 
@@ -2802,7 +2920,7 @@ impl Vault {
             bound: AtomicU64::new(u64::MAX),
             places: Mutex::new(Places::default()),
             data: cipher.data.clone(),
-            files: Mutex::new(HashMap::new()),
+            files: Mutex::new(Table::default()),
             persisting: Mutex::new(()),
             forms_owed: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -3133,9 +3251,15 @@ impl Vault {
         Counts::add(&self.counts.looked_past, 1);
     }
 
+    /// The entries of the table looked at so far (`Table::looked`).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn looked(&self) -> u64 {
+        self.files().looked.get()
+    }
+
     /// What the store has done with its cipher, and what it holds.
     pub(crate) fn counts(&self) -> CipherCounts {
-        let files = self.files().values().filter(|e| e.mem.is_some()).count();
+        let files = self.files().iter().filter(|(_, e)| e.mem.is_some()).count();
         self.counts.read(files as u64, self.pager.counts())
     }
 
@@ -3314,20 +3438,19 @@ impl Vault {
             (None, None) => return Err(Error::from(ErrorKind::NotFound)),
         };
         let backed = page.backed();
-        for o in files.values_mut() {
-            let same = match (&e.mem, &e.disk) {
-                (Some(mem), _) => o.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)),
-                (None, Some(d)) => o.mem.is_none() && o.disk.as_ref().is_some_and(|x| x.same(d)),
-                (None, None) => false,
-            };
-            if same && o.page.is_none() {
-                o.page = Some(page.clone());
-                if backed {
-                    // The memory file's descriptor: the view's mapping
-                    // keeps the file, and nothing else reads it.
-                    o.mem = None;
+        match (&e.mem, &e.disk) {
+            (Some(mem), _) => files.each(|o| {
+                if o.over_mem(mem) && o.page.is_none() {
+                    o.page = Some(page.clone());
+                    if backed {
+                        // The memory file's descriptor: the view's mapping
+                        // keeps the file, and nothing else reads it.
+                        o.mem = None;
+                    }
                 }
-            }
+            }),
+            (None, Some(d)) => files.view(d, &page),
+            (None, None) => {}
         }
         Ok(page)
     }
@@ -3382,10 +3505,7 @@ impl Vault {
             .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
         if let Some(d) = e.disk {
             // The envelope goes with the last name over it.
-            let shared = files
-                .values()
-                .any(|o| o.disk.as_ref().is_some_and(|x| x.same(&d)));
-            if !shared {
+            if files.over(&d).is_empty() {
                 self.env_remove(&d.name());
                 if d.kind == Kind::Seg {
                     // The form file beside a segment goes with it where no
@@ -3395,10 +3515,7 @@ impl Vault {
                         kind: Kind::Form,
                         ..d
                     };
-                    let held = files
-                        .values()
-                        .any(|o| o.disk.as_ref().is_some_and(|x| x.same(&z)));
-                    if !held {
+                    if files.over(&z).is_empty() {
                         self.env_remove(&z.name());
                     }
                 }
@@ -3527,7 +3644,7 @@ impl Vault {
     /// The kept names, and the names in the directory the engine seals
     /// itself.
     fn names(&self) -> Result<Vec<String>> {
-        let mut out: Vec<String> = self.files().keys().cloned().collect();
+        let mut out: Vec<String> = self.files().names.keys().cloned().collect();
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if passes(&name) {
@@ -3660,8 +3777,8 @@ impl Vault {
     fn keeps(&self, mem: &Arc<Descriptor>) -> bool {
         let viewed = self
             .files()
-            .values()
-            .any(|e| e.page.is_some() && e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)));
+            .iter()
+            .any(|(_, e)| e.page.is_some() && e.over_mem(mem));
         viewed || mem.metadata().is_ok_and(|m| self.pager.room_for(m.len()))
     }
 
@@ -3684,17 +3801,16 @@ impl Vault {
     /// seed in two hundred of the fuzz under a cache of sixteen kilobytes.
     fn settled(
         &self,
-        files: &mut HashMap<String, Entry>,
+        files: &mut Table,
         name: &str,
         mem: &Arc<Descriptor>,
         disk: &Disk,
         keep: bool,
     ) -> Result<()> {
-        let over = |e: &Entry| e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem));
         let viewed = files
-            .values()
-            .filter(|e| over(e))
-            .find_map(|e| e.page.clone());
+            .iter()
+            .filter(|(_, e)| e.over_mem(mem))
+            .find_map(|(_, e)| e.page.clone());
         // A file its writer still maps is not the cache's to give back
         // yet: its view, the one a reader made or the one made here,
         // waits for its envelope until the mapping has gone (`unmapped`).
@@ -3727,12 +3843,12 @@ impl Vault {
                 None
             }
         };
-        for e in files.values_mut() {
-            if over(e) {
+        files.each(|e| {
+            if e.over_mem(mem) {
                 e.page = page.clone();
                 e.mem = None;
             }
-        }
+        });
         Ok(())
     }
 
@@ -3847,14 +3963,15 @@ impl Vault {
                     let mut files = self.files();
                     // Every name over the same memory file: a link made
                     // before the envelope was.
-                    let mut held = false;
-                    for e in files.values_mut() {
-                        if e.disk.is_none() && e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mem))
-                        {
-                            e.disk = Some(disk.clone());
-                            held = true;
-                        }
+                    let over: Vec<String> = files
+                        .iter()
+                        .filter(|(_, e)| e.disk.is_none() && e.over_mem(&mem))
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    for n in &over {
+                        files.kept(n, &mem, &disk);
                     }
+                    let held = !over.is_empty();
                     if held {
                         // Under the one lock with the naming above.
                         self.settled(&mut files, seg, &mem, &disk, keep)?;
@@ -3971,14 +4088,7 @@ impl Vault {
         keep: bool,
     ) -> Result<()> {
         let mut files = self.files();
-        let mut held = false;
-        if let Some(e) = files.get_mut(ord) {
-            if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)) {
-                e.disk = Some(odisk.clone());
-                held = true;
-            }
-        }
-        if held {
+        if files.kept(ord, mem, odisk) {
             self.settled(&mut files, ord, mem, odisk, keep)?;
         } else {
             // Removed while its envelope was written: nobody's.
@@ -4092,16 +4202,15 @@ impl Vault {
             self.env_remove(&tmp);
         })?;
         let mut files = self.files();
-        let held = match files.get_mut(form) {
-            Some(e) if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mem)) => {
-                e.disk = Some(zdisk.clone());
-                true
-            }
-            _ => false,
-        };
+        let held = files.kept(form, &mem, &zdisk);
         if held {
             // Under the one lock with the naming above, as a segment's is.
             self.settled(&mut files, form, &mem, &zdisk, keep)?;
+            // A build that read its file back made the view, whole.
+            let viewed = files.get(form).and_then(|e| e.page.clone());
+            if let (true, Some(p)) = (cold.is_some(), viewed) {
+                p.forget(0, usize::try_from(p.size()).unwrap_or(usize::MAX));
+            }
         } else {
             // Removed while its envelope was written: nobody's.
             self.env_remove(&name);
@@ -4123,7 +4232,7 @@ impl Vault {
     /// back.
     /// The vault counts each look that found the name gone
     /// (`Counts::forms_renamed`).
-    fn standing_disk(&self, files: &HashMap<String, Entry>, name: &str) -> Option<Disk> {
+    fn standing_disk(&self, files: &Table, name: &str) -> Option<Disk> {
         let disk = |e: &Entry| e.disk.clone().filter(|d| d.kind == Kind::Seg);
         if let Some(e) = files.get(name) {
             return disk(e);
@@ -4139,7 +4248,7 @@ impl Vault {
     /// The identity of `seg` where the store holds it, under its name or
     /// another a promotion gave it, as a memory file with no envelope yet:
     /// a segment whose persist is still to come.
-    fn waiting_segment(&self, files: &HashMap<String, Entry>, seg: &str) -> Option<String> {
+    fn waiting_segment(&self, files: &Table, seg: &str) -> Option<String> {
         let ident = seg_ident(seg)?;
         let waits = |e: &Entry| e.disk.is_none() && e.mem.is_some();
         let held = files.get(seg).is_some_and(waits)
@@ -4188,10 +4297,7 @@ impl Vault {
             return false;
         }
         // The view another name over the same envelope has already.
-        let page = files
-            .values()
-            .find(|e| e.page.is_some() && e.disk.as_ref().is_some_and(|x| x.same(&zdisk)))
-            .and_then(|e| e.page.clone());
+        let page = files.view_over(&zdisk);
         files.insert(
             form.to_string(),
             Entry {
@@ -4213,15 +4319,9 @@ impl Vault {
             wrapped,
             kind: Kind::Seg,
         };
-        // The view another name over the same envelope has already.
-        let page_of = |files: &HashMap<String, Entry>, d: &Disk| {
-            files
-                .values()
-                .find(|e| e.page.is_some() && e.disk.as_ref().is_some_and(|x| x.same(d)))
-                .and_then(|e| e.page.clone())
-        };
         if !files.contains_key(seg) {
-            let page = page_of(&files, &disk);
+            // The view another name over the same envelope has already.
+            let page = files.view_over(&disk);
             files.insert(
                 seg.to_string(),
                 Entry {
@@ -4237,7 +4337,7 @@ impl Vault {
                 ..disk
             };
             if !files.contains_key(ord) && self.env_exists(&odisk.name()) {
-                let page = page_of(&files, &odisk);
+                let page = files.view_over(&odisk);
                 files.insert(
                     ord.to_string(),
                     Entry {
@@ -4417,6 +4517,7 @@ impl Vault {
             due += usize::from(gone(&self.real.join(onefile::NAME)));
         }
         let files = self.files();
+        debug_assert!(files.indexed(), "a file missing from the table's index");
         let mut swept = 0;
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
@@ -4434,13 +4535,10 @@ impl Vault {
             // A form file is held by its segment as well as by its own
             // name: the store learns of it where it is first attached
             // (`companion`), which is after this.
-            let held = files.values().any(|e| {
-                e.disk.as_ref().is_some_and(|d| {
-                    d.token == token
-                        && (d.kind == kind || (kind == Kind::Form && d.kind == Kind::Seg))
-                })
-            });
-            if !held && gone(&self.real.join(&name)) {
+            let held = |kind: Kind| files.over.contains_key(&(token, kind.byte()));
+            if !(held(kind) || kind == Kind::Form && held(Kind::Seg))
+                && gone(&self.real.join(&name))
+            {
                 swept += 1;
             }
         }
@@ -9079,10 +9177,8 @@ pub(crate) mod tests {
         assert_eq!(v.counts().files, 0, "no memory file left");
         // The envelope is the segment's own form file: a reopen finds it
         // beside the segment under its new name.
-        assert!(e.disk.unwrap().same(&Disk {
-            kind: Kind::Form,
-            ..v.files().get(fenced).unwrap().disk.clone().unwrap()
-        }));
+        let (env, of) = (e.disk.unwrap(), v.files().get(fenced).cloned().unwrap());
+        assert!(env.token == of.disk.unwrap().token && env.kind == Kind::Form);
         // Retired, under no name: nobody's, and no envelope.
         let gone = "zpg-00000024-0000000000190000.zpg";
         put(&d.join(gone), &b"a form file ".repeat(2000));
@@ -9094,6 +9190,42 @@ pub(crate) mod tests {
         assert_eq!(renamed(v), 2);
         assert!(v.files().get(gone).is_some_and(|e| e.disk.is_none()));
         let _ = std::fs::remove_dir_all(&real);
+    }
+
+    /// A form file built cold, read back whole by its build through the
+    /// cache's view of it, holds nothing of the cache once it has its
+    /// envelope: a build no reader waits for takes no room from what they
+    /// read. One not built cold stays as its build left it.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_cold_forms_view_holds_nothing_once_it_has_its_envelope() {
+        for cold in [true, false] {
+            let real = dir("coldview");
+            let held = Vault::create(&real, &cipher(4)).unwrap();
+            let (d, v) = (held.dir(), held.vault());
+            let seg = "par-00000023-0000000000185871-6b30-.sup";
+            let form = "zpg-00000023-0000000000185871.zpg";
+            put(&d.join(seg), &b"a segment ".repeat(100));
+            v.persist(&pair(seg, None), false).unwrap();
+            let bytes = b"a form file ".repeat(200_000);
+            put(&d.join(form), &bytes);
+            let view = v.page_of(form).unwrap();
+            let share = || view.resident(0, bytes.len());
+            assert_eq!(share(), 1.0, "premise: the build's view, whole");
+            let skip = || false;
+            let ask: Option<&dyn Fn() -> bool> = cold.then_some(&skip);
+            v.pager.hold_evictor(true);
+            assert!(v.persist_form(seg, form, false, ask).unwrap().0);
+            assert_eq!(v.pager.asked_back() > 0, cold);
+            v.pager.hold_evictor(false);
+            if cold {
+                crate::bytes::wait_for("the view given back", || view.present_chunks() == 0);
+            }
+            let hold = v.pager.hold();
+            assert!(view.ensure(0, 1), "read again from its envelope");
+            drop((hold, view));
+            let _ = std::fs::remove_dir_all(&real);
+        }
     }
 
     /// An envelope whose write fails, a segment's, its index's or a form

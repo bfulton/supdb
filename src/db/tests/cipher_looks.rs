@@ -2782,3 +2782,42 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
     }
     assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
 }
+
+/// An open looks at the files of the store by the envelope each is in, a
+/// few a segment however many segments there are: a walk of them all for
+/// each would grow by the square of the segments.
+#[test]
+fn an_open_looks_at_a_few_files_a_segment() {
+    let looks = |n: u32| {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-cipher-many-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(9)),
+            partition_bytes: Some(16 << 10),
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for i in 0..n {
+            db.put(format!("k{i:08}").as_bytes(), &[i as u8; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.close().unwrap();
+        let db = Db::open(&dir, opts()).unwrap();
+        let segs = db.segments() as u64;
+        let looked = db.vault.as_ref().unwrap().vault().looked();
+        let mut seen = 0;
+        db.scan(b"", usize::MAX, |_, _| seen += 1).unwrap();
+        assert_eq!(seen, n, "the sweep took a file of the store's");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        (segs, looked)
+    };
+    for n in [8_000, 16_000] {
+        let (segs, looked) = looks(n);
+        assert!(segs >= u64::from(n) / 400, "premise: {segs} segments");
+        assert!(looked <= 16 * segs, "{looked} looks at {segs} segments");
+    }
+}

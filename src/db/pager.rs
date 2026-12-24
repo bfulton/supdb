@@ -984,6 +984,12 @@ impl Pager {
             && self.could_give().saturating_add(FULL) >= self.budget()
     }
 
+    /// A test's: the units a drop asked for and the evictor has not taken.
+    #[cfg(all(test, feature = "cipher"))]
+    pub(crate) fn asked_back(&self) -> usize {
+        self.dropped.load(Ordering::Acquire)
+    }
+
     /// A test's: the cache full at its floor from here on.
     #[cfg(all(test, feature = "cipher"))]
     pub(crate) fn press(&self) {
