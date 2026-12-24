@@ -177,11 +177,6 @@ supdb::db::zlz4::
 ~scan_long_z: unlink_chunk.isra.0 44
 ~scan_long_z: _int_malloc 281
 ~read_s,scan_s,scan_long_s: __memcmp_avx2_movbe 12
-# And 26 listings of one binary, its environment's length alone moved: libc's
-# compare in read_z at 7,304,799 to 7,345,452 instructions over the run's
-# 200,000 reads or at 7,922,462 to 7,925,496, 3.1 an op between the least and
-# the most, by the same 564,117 calls from the same six callers.
-~read_z: __memcmp_avx2_movbe 9.3
 # And 42 listings of one tree: scan_z's `_int_malloc` at 454,286 to 495,402
 # over the run, 41 an op, and its unlink at 3,354 to 9,819, 6.5 an op; land's
 # `_int_malloc` at 2,029,236 to 2,475,419, 4.5 an op, and its copy at
