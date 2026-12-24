@@ -741,3 +741,4 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/onefile.rs` | a store's segments in one file |
 | `src/db/blocks.rs` | where the engine's large memory blocks come from |
 | `src/db/loom_models.rs` | the models of the lock-free protocols |
+| `src/db/guided.rs` | the parsers the fuzzers under `fuzz/` call alone |

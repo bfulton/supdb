@@ -146,7 +146,7 @@ fn a_read_hands_each_piece_its_own_word() {
                 Some(w) => {
                     passed += 1;
                     assert_eq!(
-                        seg.raw().lookup_hashed(p, seg.bits(w)).is_some(),
+                        seg.raw().tomb_hashed(p, seg.bits(w)).is_some(),
                         has,
                         "piece {s}, {p:?}: the lookup by the word handed"
                     );
@@ -180,9 +180,9 @@ fn a_read_hands_each_piece_its_own_word() {
     assert!(both.len() > 20, "keys the two open pieces both hold");
     for &k in &both {
         let p = key(k);
-        assert!(b.raw().lookup_hashed(&p, b.key_hash.hash(&p)).is_some());
+        assert!(b.raw().tomb_hashed(&p, b.key_hash.hash(&p)).is_some());
         assert!(
-            b.raw().lookup_hashed(&p, a.key_hash.hash(&p)).is_none(),
+            b.raw().tomb_hashed(&p, a.key_hash.hash(&p)).is_none(),
             "key {k} found by another piece's word"
         );
     }
@@ -358,7 +358,7 @@ fn each_read_over_pieces_answers_as_the_model() {
         assert_eq!(seen.len(), 5, "a seed a piece");
         assert!(
             l0.iter()
-                .all(|s| s.raw().lookup_hashed(&one, s.key_hash.hash(&one)).is_some()),
+                .all(|s| s.raw().tomb_hashed(&one, s.key_hash.hash(&one)).is_some()),
             "key 700 in every piece"
         );
         assert!(!st.has_tombstones(), "no tombstone yet");

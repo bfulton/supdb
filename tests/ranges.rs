@@ -13,10 +13,10 @@
 //! Four traps this file is built around, all found by design rather than by
 //! accident:
 //!
-//! * **Granularity.** The read path reads a whole stored block per extent --
-//!   verification and decompression want the enclosing bytes -- so the plan
-//!   must be block-granular. A plan at extent granularity would be a subset
-//!   of what is read and this test would fail it.
+//! * **Granularity.** The read path reads what it checks: the 4 KiB chunks
+//!   the run spans of a plain block with a checksum a chunk, and any other
+//!   stored block whole. A plan at extent granularity would be a subset of
+//!   what is read and this test would fail it.
 //! * **The open boundary.** `open` reads the superblock probe, the key index
 //!   and the block table, and those are resident afterwards; the plan covers
 //!   only reads after open. So every comparison here snapshots the log after

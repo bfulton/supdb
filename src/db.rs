@@ -74,6 +74,10 @@ pub(crate) mod blocks;
 // loom`).
 #[cfg(all(test, loom))]
 mod loom_models;
+// The parsers no public function reaches alone, for the fuzzers under fuzz/
+// (`sh scripts/check.sh guided`).
+#[cfg(supdb_guided)]
+pub mod guided;
 mod zfile;
 /// The stride form's token for `MmapBytes::lend_whole_map`, named here for
 /// the seam, which cannot reach into this private module; made in `zfile`

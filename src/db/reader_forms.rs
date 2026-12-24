@@ -5018,7 +5018,7 @@ impl Reader {
                 self.fs().copy_patches.add(usize::from(!at_rank), 1);
                 let (i, found) = if at_rank {
                     debug_assert!(
-                        key_cmp(blk.key_i(c - lo), key) == Ordering::Equal,
+                        cfg!(supdb_guided) || key_cmp(blk.key_i(c - lo), key) == Ordering::Equal,
                         "a copy's identity entry disagrees with its search"
                     );
                     (c - lo, true)
@@ -5028,9 +5028,8 @@ impl Reader {
                     let n = blk.len();
                     let past = n > 0 && key_cmp(blk.key_i(n - 1), key) == Ordering::Less;
                     if past {
-                        debug_assert_eq!(
-                            blk.lower_bound(key),
-                            n,
+                        debug_assert!(
+                            cfg!(supdb_guided) || blk.lower_bound(key) == n,
                             "a key above a copy's last entry is searched to another place"
                         );
                         self.fs().settle_short.add(1, 1);

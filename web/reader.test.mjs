@@ -478,6 +478,10 @@ function forged(change, of = bare) {
   assert.match(e.message, /2147483648 bytes is too long/);
 }
 
+// A key's text keeps a byte order mark it begins with: it is another key's
+// without.
+assert.equal(new Module({ exports: {} }, "none").dec.decode(Uint8Array.of(0xef, 0xbb, 0xbf, 0x61)), "\ufeffa");
+
 // ---- the worker ------------------------------------------------------------------
 
 // Its `self`, `fetch` and OPFS stood in for, as Node has none of a worker's.
@@ -492,7 +496,11 @@ function forged(change, of = bare) {
     value: {
       storage: {
         getDirectory: async () => ({
-          getFileHandle: async (name) => ({
+          removeEntry: async (name) => {
+            if (files.delete(name)) return;
+            throw Object.assign(new Error(`no ${name}`), { name: "NotFoundError" });
+          },
+          getFileHandle: async (name, { create } = {}) => (create || files.has(name) || absent(name)) && ({
             createSyncAccessHandle: async () => {
               assert.match(name, /^(?!\.\.?$)[^/]+$/, "a name OPFS refuses");
               if (locked.has(name)) throw new Error(`${name} is open`);
@@ -525,6 +533,9 @@ function forged(change, of = bare) {
       },
     },
   });
+  const absent = (name) => {
+    throw Object.assign(new Error(`no ${name}`), { name: "NotFoundError" });
+  };
   let object = segment;
   let gate = null;
   let etag = () => null;
@@ -679,6 +690,75 @@ function forged(change, of = bare) {
     assert.equal((await ask("close")).ok, true);
     object = segment;
     etag = () => null;
+  }
+
+  // A name left out is refused, and no file made for it.
+  files.clear();
+  for (const source of ["cached", "sparse", "opfs"]) {
+    const r = await ask("open", { wasmUrl: "wasm", indexUrl: "object", source, budgetBytes: 1 << 20 });
+    assert.equal(r.name, "TypeError", `${source}: ${r.error ?? "opened"}`);
+    assert.deepEqual([...files.keys()], [], source);
+  }
+
+  // The worker's listings give each key's bytes, by which it is found; its
+  // text does not name one that is no text. Two askers at once over a cache
+  // of a few pages, each message sent some time after the last one's answer:
+  // a read plans and reads in one message, so none misses.
+  {
+    object = new Uint8Array(readFileSync(join(root, "seal.sup")));
+    const whole = await openMemory(wasm, object);
+    const rows = whole.scanCounts("", Infinity);
+    const odd = rows.filter((r) => !Buffer.from(r.key).equals(Buffer.from(r.keyBytes)));
+    assert.ok(odd.length > 0, "the premise, a key that is no text");
+    const hex = (b) => Buffer.from(b).toString("hex");
+    const flat = (rows) => rows.map((r) => [hex(r.keyBytes), r.key, r.count]);
+    const inBlocks = rows.filter((r) => whole.planRanges([r.keyBytes]).length > 0);
+    assert.ok(inBlocks.length >= 2, "the premise, values in blocks");
+    const args = { wasmUrl: "wasm", indexUrl: "object", name: "seal", pageSize: 1024 };
+    const asked = async (op, a) => {
+      const r = await ask(op, a);
+      assert.equal(r.error, undefined, `${op}: ${r.error}`);
+      return r.ok;
+    };
+
+    await asked("open", { ...args, source: "cached", budgetBytes: 1 << 20 });
+    assert.deepEqual(flat(await asked("scanCounts", { from: "", limit: Infinity })), flat(rows));
+    assert.equal((await asked("scanCountsFixed", { from: "", limit: 1, width: 1 }))[0].keyBytes.length, rows[0].keyBytes.length);
+    for (const { keyBytes, count } of [...odd, ...inBlocks]) {
+      const want = whole.readConcat(keyBytes);
+      assert.equal((await asked("lookup", { key: keyBytes })).length, count);
+      const got = await asked("readConcat", { key: keyBytes });
+      assert.deepEqual([got.count, hex(got.bytes)], [want.count, hex(want.bytes)]);
+    }
+    await asked("close");
+    files.clear();
+
+    await asked("open", { ...args, source: "sparse", budgetBytes: 48 << 10 });
+    const from = Uint8Array.of(0xff);
+    assert.deepEqual(flat(await asked("dictCounts", { lo: from })), flat(rows.filter((r) => r.keyBytes[0] === 0xff)));
+    for (const at of [300, 900, 1500]) {
+      const range = { lo: rows[at].keyBytes, hi: rows[at + 50].keyBytes };
+      assert.deepEqual(flat(await asked("dictCounts", range)), flat(rows.slice(at, at + 50)));
+    }
+    const flow = async (mine) => {
+      for (let i = 0; i < 40; i++) {
+        const { keyBytes } = mine[(i * 37) % mine.length];
+        const want = whole.readConcat(keyBytes);
+        const got = await asked("dictReadConcat", { key: keyBytes });
+        assert.deepEqual([got.count, hex(got.bytes)], [want.count, hex(want.bytes)]);
+        await new Promise((r) => setTimeout(r, i % 3));
+      }
+    };
+    await Promise.all([flow(rows.slice(0, 900)), flow(rows.slice(900))]);
+    assert.ok((await asked("cacheStats")).evicted > 0, "the premise, a full cache");
+    // Open, it is taken out by nobody; closed, by its name alone.
+    await asked("close");
+    assert.deepEqual([...files.keys()].sort(), ["seal.meta", "seal.pages"]);
+    assert.equal(await asked("remove", { name: "sea" }), false);
+    assert.equal(await asked("remove", { name: "seal" }), true);
+    assert.deepEqual([...files.keys()], []);
+    whole.close();
+    object = segment;
   }
 
   // Any string names a file of its own, none of them a cache's.

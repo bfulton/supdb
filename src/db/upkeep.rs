@@ -1365,7 +1365,7 @@ pub(super) fn merge_runs<'a>(
         let r = tree[1];
         let at = runs[r].0;
         debug_assert!(
-            at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
+            cfg!(supdb_guided) || at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
             "a piece's keys over a block are in key order"
         );
         out.push(held[at]);

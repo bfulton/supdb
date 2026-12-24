@@ -590,3 +590,172 @@ fn todays_seal_writes_the_checked_in_segment_byte_for_byte() {
     let b = Blob::open(VecBytes(want)).unwrap();
     assert_eq!(b.keys(), e.keys.len() + 40);
 }
+
+/// The rows of a plain slot's table of places (docs/layout.md 3.4), each as
+/// its name, base, length and the offset of its `head_crc`, and the offset of
+/// the table, which a slot of a store of files has not.
+fn places(slot: &[u8]) -> (usize, Vec<(String, u64, u64, usize)>) {
+    let four = |at: usize| u32::from_le_bytes(slot[at..at + 4].try_into().unwrap()) as usize;
+    let eight = |at: usize| u64::from_le_bytes(slot[at..at + 8].try_into().unwrap());
+    let table = 25 + four(17);
+    if slot.get(table..table + 8) != Some(b"SUPDBEX4") {
+        return (table, Vec::new());
+    }
+    let mut at = table + 28;
+    let rows = (0..four(table + 24)).map(|_| {
+        let n = four(at);
+        let name = String::from_utf8(slot[at + 4..at + 4 + n].to_vec()).unwrap();
+        at += 4 + n + 20;
+        (name, eight(at - 20), eight(at - 12), at - 4)
+    });
+    (table, rows.collect())
+}
+
+/// `field` of `d`'s files, which section 10 of docs/layout.md calls ignored,
+/// set to what no writer writes, under checksums made again; the bytes set.
+fn set_ignored(d: &Path, file: &str, field: &str) -> usize {
+    let mut set = 0;
+    let slots = ["manifest", "manifest.alt"].map(|n| d.join(n));
+    let slots = slots.iter().filter(|p| p.exists());
+    let rows = || {
+        slots
+            .clone()
+            .flat_map(|p| places(&std::fs::read(p).unwrap()).1)
+    };
+    if file == "manifest" {
+        for path in slots {
+            let mut b = std::fs::read(path).unwrap();
+            let (mut table, rows) = places(&b);
+            let has_table = !rows.is_empty();
+            let four = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            match field {
+                "Body bytes past `checks`, inside `body_len`" => {
+                    b.splice(table..table, *b"later");
+                    table += 5;
+                    b[17..21].copy_from_slice(&(table as u32 - 25).to_le_bytes());
+                    set += 5;
+                }
+                "`checks` bits 2-31" => {
+                    let checks = four(&b, table - 4) | !3;
+                    b[table - 4..table].copy_from_slice(&checks.to_le_bytes());
+                    set += 4;
+                }
+                "Bytes past the image (or past the table)" => {
+                    let end = if has_table {
+                        table + 16 + four(&b, table + 8) as usize
+                    } else {
+                        table
+                    };
+                    b.truncate(end);
+                    b.extend_from_slice(&[0xa5; 100]);
+                    set += 100;
+                }
+                "Table `end`" if has_table => {
+                    b[table + 16..table + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+                    set += 8;
+                }
+                "Table bytes past the last row, inside `tbody_len`" if has_table => {
+                    let n = four(&b, table + 8) as usize;
+                    b.splice(table + 16 + n..table + 16 + n, *b"later");
+                    b[table + 8..table + 12].copy_from_slice(&(n as u32 + 5).to_le_bytes());
+                    set += 5;
+                }
+                "`head_crc` of an `ord-` or `zpg-` row" => {
+                    for (name, _, _, at) in rows {
+                        if name.starts_with("ord-") || name.starts_with("zpg-") {
+                            b[at] ^= 0xa5;
+                            set += 1;
+                        }
+                    }
+                }
+                _ => assert!(!has_table, "section 10 has a row no test sets: {field}"),
+            }
+            let seq = common::crc32c_from(0, &b[9..17]);
+            let body = common::crc32c_from(seq, &b[25..table]);
+            b[21..25].copy_from_slice(&body.to_le_bytes());
+            if has_table {
+                let n = four(&b, table + 8) as usize;
+                let sum = common::crc32c_from(seq, &b[table + 16..table + 16 + n]);
+                b[table + 12..table + 16].copy_from_slice(&sum.to_le_bytes());
+            }
+            std::fs::write(path, &b).unwrap();
+        }
+        return set;
+    }
+    let path = d.join(file);
+    let Ok(mut b) = std::fs::read(&path) else {
+        return 0;
+    };
+    match (file, field) {
+        ("LOCK", "Whole file") => {
+            b = vec![0xa5; 10];
+            set = 10;
+        }
+        ("store.one", "`version` (offset 8)") => {
+            b[8] = 9;
+            let sum = common::crc32c_from(0, &b[..12]);
+            b[12..16].copy_from_slice(&sum.to_le_bytes());
+            set = 4;
+        }
+        ("store.one", "Bytes 16..1 MiB") => {
+            b[16..1 << 20].fill(0xa5);
+            set = (1 << 20) - 16;
+        }
+        ("store.one", "Room past an extent's `len`; free space") => {
+            let mut held: Vec<(u64, u64)> = rows().map(|(_, at, n, _)| (at, at + n)).collect();
+            held.sort_unstable();
+            held.push((b.len() as u64, u64::MAX));
+            let mut at = 1 << 20;
+            for (from, to) in held {
+                if at < from {
+                    b[at as usize..from as usize].fill(0xa5);
+                    set += (from - at) as usize;
+                }
+                at = at.max(to);
+            }
+        }
+        _ => panic!("section 10 has a row no test sets: {file}, {field}"),
+    }
+    std::fs::write(&path, &b).unwrap();
+    set
+}
+
+/// Every field of a slot, of the data file and of `LOCK` that section 10 of
+/// docs/layout.md calls ignored, set in a written store of files and in one of
+/// one file: the store opens and holds every key.
+#[test]
+fn a_stores_ignored_fields_are_read_by_nobody() {
+    let doc = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/layout.md");
+    let doc = std::fs::read_to_string(doc).unwrap();
+    let from = doc.find("## 10. Spare fields").unwrap();
+    let rows = doc[from..].lines().take_while(|l| !l.starts_with("## 11"));
+    let mut seen = 0;
+    for row in rows {
+        let c: Vec<&str> = row.split('|').map(str::trim).collect();
+        let [_, file, field, _, rule, _] = c[..] else {
+            continue;
+        };
+        let file = file.trim_matches('`');
+        if !rule.starts_with("ignored") || !["manifest", "store.one", "LOCK"].contains(&file) {
+            continue;
+        }
+        let mut set = 0;
+        for (name, one_file) in [("files-clean", false), ("onefile-clean", true)] {
+            let e = expected(name);
+            let d = copy_as(name, "spare");
+            set += set_ignored(&d, file, field);
+            let what = format!("{file}, {field}, {name}");
+            let db = Db::open(&d, options(one_file)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let mut want = e.keys.clone();
+            for (_, kvs) in e.batches {
+                want.extend(kvs.into_iter().map(|(k, v)| (k, vec![v])));
+            }
+            hold_to(&db, &want, &what);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        assert!(set > 0, "{file}, {field}: neither store has it");
+        seen += 1;
+    }
+    assert!(seen >= 10, "the premise, section 10's rows: {seen}");
+}

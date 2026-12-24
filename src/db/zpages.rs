@@ -179,7 +179,7 @@ pub const ZFILL_TURNS: u32 = 12;
 pub const ZGROW_ROUNDS: u32 = 1;
 
 // The page header's fields.
-const P_CRC: usize = 0;
+pub(super) const P_CRC: usize = 0;
 const P_TAG: usize = 4;
 const P_FIRST: usize = 8;
 const P_COUNT: usize = 12;

@@ -41,9 +41,9 @@
 //
 // ## Persistence
 //
-// Backed by OPFS so it survives reloads: a data file of `slots * pageSize`
-// bytes -- the budget is a real file size, not an accounting fiction -- and a
-// small map file saying which page each slot holds. Reference bits are not
+// Backed by OPFS so it survives reloads: a data file of a page for each slot
+// the object has a page for -- the budget is a real file size, not an
+// accounting fiction -- and a small map file saying which page each slot holds. Reference bits are not
 // persisted; they are an eviction hint, not state.
 //
 // A worker can be killed between any two writes, and the machine can fail
@@ -73,6 +73,11 @@
 // missing, though: under a reused name, an object replaced since the session
 // before is answered from the old one's pages until then. Only inside a Web
 // Worker, like every sync access handle.
+//
+// A version's cache stays in the origin's storage until `CachedBytes.remove`
+// is given its name. The two files are held open from the open to `close()`,
+// and a handle is exclusive: a name is open once in an origin, over all its
+// tabs and workers, and a second open of it throws `SupdbInUse`.
 
 const PAGE = 1 << 16;
 
@@ -116,13 +121,92 @@ function short(want, off, got) {
   return new Error(`supdb cache: asked ${want} bytes at ${off}, got ${got}`);
 }
 
+/// The name of the file in OPFS that holds the `kind` of what `name` names. A
+/// name that is no string is refused: left out of a call, it would be one
+/// file for every object opened so.
+function fileOf(name, kind) {
+  if (typeof name !== "string") {
+    throw new TypeError(`supdb: a name for what OPFS keeps is a string, not ${name === null ? "null" : typeof name}`);
+  }
+  try {
+    return `${encodeURIComponent(name)}.${kind}`;
+  } catch (cause) {
+    throw new TypeError(`supdb: the name ${JSON.stringify(name)} holds half of a character`, { cause });
+  }
+}
+
+/// The one handle there may be on `file`, which `name` names. Another tab,
+/// worker or open that holds it is told as `SupdbInUse`.
+export async function handleOf(file, name) {
+  try {
+    return await file.createSyncAccessHandle();
+  } catch (cause) {
+    if (!["NoModificationAllowedError", "InvalidStateError"].includes(cause?.name)) throw cause;
+    const e = new Error(
+      `supdb: ${JSON.stringify(name)} is open already, in this worker or in another tab or worker of ` +
+        `this origin: a name is open once until its close() (${cause.message})`,
+      { cause },
+    );
+    e.name = "SupdbInUse";
+    throw e;
+  }
+}
+
+/// The files of the `kinds` of what `name` names taken out of OPFS, in that
+/// order; whether there was one. One that is open is refused, as
+/// `SupdbInUse`.
+export async function removeNamed(name, kinds) {
+  const files = kinds.map((kind) => fileOf(name, kind));
+  const root = await navigator.storage.getDirectory();
+  let any = false;
+  // Every one of them free first: a cache is not taken out by half.
+  for (const file of files) {
+    let there;
+    try {
+      there = await root.getFileHandle(file);
+    } catch (e) {
+      if (e?.name === "NotFoundError") continue;
+      throw e;
+    }
+    (await handleOf(there, name)).close();
+  }
+  for (const file of files) {
+    try {
+      await root.removeEntry(file);
+      any = true;
+    } catch (e) {
+      if (e?.name !== "NotFoundError") throw e;
+    }
+  }
+  return any;
+}
+
+// What runs `f` in a task of its own, soon: a timer's least wait is
+// milliseconds once timers nest, and a message has none.
+let channel = null;
+const later = [];
+function inALaterTask(f) {
+  if (!channel) {
+    channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      // Node alone has these: the port keeps the process for as long as
+      // something waits on it.
+      if (later.length === 1) channel.port1.unref?.();
+      later.shift()();
+    };
+  }
+  later.push(f);
+  channel.port1.ref?.();
+  channel.port2.postMessage(0);
+}
+
 /// The file in OPFS that holds the `kind` of what `name` names, made where it
 /// is not there. A URL and a weak ETag hold characters no file's name may, so
 /// the name is escaped. A browser may refuse a name for its length, in words
 /// that do not say which: these do, under the error's own `name`.
 export async function fileNamed(name, kind) {
+  const file = fileOf(name, kind);
   const root = await navigator.storage.getDirectory();
-  const file = `${encodeURIComponent(name)}.${kind}`;
   try {
     return await root.getFileHandle(file, { create: true });
   } catch (cause) {
@@ -205,8 +289,13 @@ export function httpRangeFetcher(url, init = {}, { versions = true } = {}) {
 
 export class CachedBytes {
   /// Open (or resume) a cache. `fetcher` is `(off, len) -> {bytes, total}`;
-  /// `budgetBytes` is rounded down to whole pages, minimum one.
+  /// `budgetBytes` is rounded down to whole pages, minimum one. The cache is
+  /// the caller's to `close()`, as closing a reader over it does not: until
+  /// then every other open of `name` in the origin throws `SupdbInUse`.
   static async open({ name, fetcher, budgetBytes, pageSize = PAGE }) {
+    if (!Number.isFinite(budgetBytes)) {
+      throw new TypeError(`supdb cache: a budget is a number of bytes, not ${budgetBytes}`);
+    }
     const c = new CachedBytes();
     c.ps = pageSize;
     c.slots = Math.max(1, Math.floor(budgetBytes / pageSize));
@@ -242,8 +331,8 @@ export class CachedBytes {
     const dataFile = await fileNamed(name, "pages");
     const metaFile = await fileNamed(name, "meta");
     try {
-      c.data = await dataFile.createSyncAccessHandle();
-      c.meta = await metaFile.createSyncAccessHandle();
+      c.data = await handleOf(dataFile, name);
+      c.meta = await handleOf(metaFile, name);
       await c.start();
     } catch (e) {
       // Each handle is exclusive while it is open, and nobody else has
@@ -253,6 +342,20 @@ export class CachedBytes {
       throw e;
     }
     return c;
+  }
+
+  /// The cache `name` names, taken out of the origin's storage: an object's
+  /// next version is another name, and the one before stays until this is
+  /// called with it. Whether there was one. Throws `SupdbInUse` where it is
+  /// open.
+  static remove(name) {
+    // The map first: a map without its pages would name what is not there.
+    return removeNamed(name, ["meta", "pages"]);
+  }
+
+  /// The slots that can come to hold a page: no more than the object has.
+  get used() {
+    return Math.min(this.slots, Math.ceil(this.length / this.ps));
   }
 
   /// Resume the cache its files hold, or start one with the object's first
@@ -266,13 +369,13 @@ export class CachedBytes {
       // the object's length comes from.
       this.meta.truncate(0);
       this.meta.flush();
-      this.data.truncate(this.slots * this.ps);
-      for (let s = this.slots - 1; s >= 0; s--) this.free.push(s);
       const r = await this.fetch(0, this.ps); // clamped inside once total is known
       if (r.total === 0) throw new Error(`supdb cache: "${this.name}" names an object of no bytes`);
       const want = Math.min(this.ps, r.total);
       if (r.bytes.length < want) throw short(want, 0, r.bytes.length);
       this.length = r.total;
+      this.data.truncate(this.used * this.ps);
+      for (let s = this.used - 1; s >= 0; s--) this.free.push(s);
       this.install(0, 1, r.bytes.subarray(0, want), new Set([0]));
       this.persist();
     }
@@ -290,7 +393,7 @@ export class CachedBytes {
       this.words.set(w);
       this.length = w[2] + w[3] * 2 ** 32;
       this.held = true;
-      for (let s = this.slots - 1; s >= 0; s--) {
+      for (let s = this.used - 1; s >= 0; s--) {
         const p = this.slotPage[s];
         if (p > 0) {
           this.slotOf.set(p - 1, s);
@@ -430,22 +533,40 @@ export class CachedBytes {
   ///
   /// One plan runs at a time, in the order asked: a second one evicting
   /// while the first fetches would take the pages the first has made
-  /// resident. The next one starts in a task of its own, so that what the
-  /// caller reads as its `await` returns is read before a later plan evicts.
+  /// resident. The next one starts in a task of its own, whether it waited
+  /// or is asked for after, so that what the caller reads as its `await`
+  /// returns, before it awaits anything but promises already settled, is read
+  /// before a later plan evicts. One that has nothing to fetch waits for no
+  /// turn, and holds the next one off in the same way.
   async ensure(ranges) {
+    if (this.stale) throw this.stale;
+    const needed = this.pagesOf(ranges);
+    if (this.touch(needed)) {
+      if (!this.busy) this.endTurn();
+      return;
+    }
     if (this.busy) await new Promise((go) => this.waiting.push(go));
     this.busy = true;
     try {
-      await this.plan(ranges);
+      await this.plan(needed);
     } finally {
-      const go = this.waiting.shift();
-      if (go) setTimeout(go, 0);
-      else this.busy = false;
+      this.endTurn();
     }
   }
 
-  async plan(ranges) {
-    if (this.stale) throw this.stale;
+  /// The turn given up in a later task: to the plan that waited longest, or
+  /// to whoever asks next.
+  endTurn() {
+    this.busy = true;
+    inALaterTask(() => {
+      const go = this.waiting.shift();
+      if (go) go();
+      else this.busy = false;
+    });
+  }
+
+  /// The pages `ranges` lie in.
+  pagesOf(ranges) {
     const needed = new Set();
     for (const [off, len] of ranges) {
       if (len === 0) continue;
@@ -454,6 +575,24 @@ export class CachedBytes {
         needed.add(p);
       }
     }
+    return needed;
+  }
+
+  /// Whether every page of `needed` is resident, each that is marked as read:
+  /// what a plan names is about to be, and is not what the next one evicts
+  /// first.
+  touch(needed) {
+    let all = true;
+    for (const p of needed) {
+      const s = this.slotOf.get(p);
+      if (s === undefined) all = false;
+      else this.ref[s] = 1;
+    }
+    return all;
+  }
+
+  async plan(needed) {
+    if (this.stale) throw this.stale;
     if (needed.size > this.slots) {
       const e = new Error(
         `supdb cache: this plan needs ${needed.size} pages resident at once and the ` +
@@ -463,6 +602,7 @@ export class CachedBytes {
       throw e;
     }
     const missing = [...needed].filter((p) => !this.slotOf.has(p)).sort((a, b) => a - b);
+    this.touch(needed);
     if (missing.length === 0) return;
 
     // Coalesce consecutive missing pages into one ranged request each.
@@ -608,6 +748,7 @@ export class CachedBytes {
       this.slotOf.set(p0 + i, s);
       this.ref[s] = 1;
     }
+    this.stats.pageFetches += slots.length;
   }
 
   /// Synchronous read into `out` (a Uint8Array sized to the read). Never

@@ -28,7 +28,7 @@
 // runs synchronously and cannot miss. The await lives out here; nothing
 // inside the module ever suspends, so no Asyncify, no JSPI, no size cost.
 
-import { fileNamed, writeWhole } from "./cache.mjs";
+import { fileNamed, handleOf, removeNamed, writeWhole } from "./cache.mjs";
 
 const NO_HANDLE = -1;
 
@@ -68,7 +68,8 @@ export class Module {
     this.instance = instance;
     this.source = source;
     this.enc = new TextEncoder();
-    this.dec = new TextDecoder();
+    // A key that begins with a byte order mark is another than the one without.
+    this.dec = new TextDecoder("utf-8", { ignoreBOM: true });
     // What the host's last refused read threw.
     this.readError = null;
   }
@@ -574,14 +575,19 @@ export async function openCached(wasm, cache) {
 /// `decrypt`, for an encrypted object, is what turns the downloaded bytes
 /// into the file's: `(bytes) => decryptObject(bytes, key)` from `crypt.mjs`.
 /// The file in OPFS is then the plaintext.
+///
+/// The handle is the caller's to `close()`, as closing a reader over it does
+/// not: until then every other open of `name` in the origin throws
+/// `SupdbInUse`, before it downloads anything. The file stays until
+/// `removeFromOpfs(name)`.
 export async function fetchIntoOpfs(url, name, { decrypt } = {}) {
   const file = await fileNamed(name, "object");
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
-  let bytes = new Uint8Array(await res.arrayBuffer());
-  if (decrypt) bytes = await decrypt(bytes);
-  const handle = await file.createSyncAccessHandle();
+  const handle = await handleOf(file, name);
   try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
+    let bytes = new Uint8Array(await res.arrayBuffer());
+    if (decrypt) bytes = await decrypt(bytes);
     handle.truncate(0);
     writeWhole(handle, bytes, 0);
     handle.flush();
@@ -593,6 +599,12 @@ export async function fetchIntoOpfs(url, name, { decrypt } = {}) {
   return handle;
 }
 
+/// The object `fetchIntoOpfs` downloaded under `name`, taken out of the
+/// origin's storage. Whether there was one. Throws `SupdbInUse` where it is
+/// open.
+export function removeFromOpfs(name) {
+  return removeNamed(name, ["object"]);
+}
 
 /// The dictionary read by range, for an index too large to fetch
 /// whole. The reader holds the key section's header and fence (kilobytes)

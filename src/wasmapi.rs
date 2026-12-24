@@ -686,11 +686,23 @@ pub unsafe extern "C" fn supdb_scan_counts(h: u32, fptr: *const u8, flen: u32, l
     })
 }
 
+/// The values of the key at `rank` by a walk that starts at it
+/// (`Blob::scan_at`), their number or `u32::MAX`: a walk the module leaves to
+/// other builds for this target, in the one web/forged.test.mjs is run over.
+#[cfg(supdb_guided)]
+#[no_mangle]
+pub extern "C" fn supdb_guided_scan(h: u32, rank: u32) -> u32 {
+    with_blob(h, u32::MAX, |b, _| {
+        let n = on!(b, scan_at, rank as usize, 1, |_: &[u8], _: &[u8]| {})?;
+        Ok(n as u32)
+    })
+}
+
 /// The same scan, counting in O(extents) for a fixed-width posting list.
 ///
-/// The one a breakdown panel wants: `supdb_scan_counts` costs a walk over
-/// every posting in the range, and this is bounded by the dictionary instead.
-/// A key whose values are not all `width` bytes is framed with a count of
+/// It costs what `supdb_scan_counts` does, both being linear in the extents
+/// with no block touched, and says of each key whether its values are of one
+/// width. A key whose values are not all `width` bytes is framed with a count of
 /// `u32::MAX` in both halves, so the caller can retry that key with
 /// `supdb_count` rather than abandon the scan. Same framing otherwise.
 ///
