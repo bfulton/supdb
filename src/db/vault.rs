@@ -1694,7 +1694,6 @@ impl Vault {
         &self,
         _seg: &str,
         _form: &str,
-        _sync: bool,
         _cold: Option<&dyn Fn() -> bool>,
     ) -> Result<(bool, Dropped)> {
         match *self {}
@@ -3932,7 +3931,6 @@ impl Vault {
         &self,
         seg: &str,
         form: &str,
-        sync: bool,
         cold: Option<&dyn Fn() -> bool>,
     ) -> Result<(bool, Dropped)> {
         // Outside the lock a segment's persist takes: a form file is one
@@ -3964,7 +3962,7 @@ impl Vault {
         let keep = cold.is_none() && self.keeps(&mem);
         let name = zdisk.name();
         let tmp = format!("{name}{ENVELOPE_TMP}");
-        mem.with(|f| self.write_envelope_at(f, &tmp, &zdisk, &key, sync))?;
+        mem.with(|f| self.write_envelope_at(f, &tmp, &zdisk, &key, true))?;
         let mut dropped = Dropped::default();
         if let Some(skip) = cold {
             if let Ok(f) = self.env_open(&tmp) {
@@ -8041,7 +8039,7 @@ pub(crate) fn persist_one(dir: impl AsRef<Path>, seg: &str) -> Result<()> {
 }
 
 /// `seg`'s compact form, written as `form`, given its envelope beside the
-/// segment's (`Vault::persist_form`), synced where `sync` says: for a
+/// segment's (`Vault::persist_form`), synced before it has its name: for a
 /// store under a cipher, where a form file is otherwise a memory file the
 /// store's cache can give nothing back of and the close loses. Nothing
 /// for a plain store, whose form file is in its directory as it is
@@ -8055,11 +8053,10 @@ pub(crate) fn persist_form(
     dir: impl AsRef<Path>,
     seg: &str,
     form: &str,
-    sync: bool,
     cold: Option<&dyn Fn() -> bool>,
 ) -> Result<Dropped> {
     match under(dir.as_ref()) {
-        Some(v) => v.persist_form(seg, form, sync, cold).map(|(_, d)| d),
+        Some(v) => v.persist_form(seg, form, cold).map(|(_, d)| d),
         None => Ok(Dropped::default()),
     }
 }
@@ -8091,16 +8088,6 @@ pub(crate) fn announces(dir: impl AsRef<Path>) -> bool {
     }
     let dir = dir.as_ref();
     one_under(dir).is_some() || under(dir).is_some()
-}
-
-/// The file at `path`, whose bytes are all written, asks for no sync of
-/// its own (`File::ride`): nothing for a file of a directory's own, and
-/// for a file of a store's data file the mark that the next sync of the
-/// store covers it. By its path, for a caller that has closed the file.
-pub(crate) fn ride(path: impl AsRef<Path>) {
-    if let Behind::One(o, name) = behind(path.as_ref()) {
-        o.ride(&name);
-    }
 }
 
 /// `Path::is_file` for a file of a store in the clear: its own file in its
@@ -8867,7 +8854,7 @@ pub(crate) mod tests {
             );
         }
         let renamed = |v: &Vault| v.counts.forms_renamed.load(Ordering::Relaxed);
-        assert!(v.persist_form(open, form, false, None).unwrap().0);
+        assert!(v.persist_form(open, form, None).unwrap().0);
         assert_eq!(renamed(v), 1);
         let e = v.files().get(form).cloned().unwrap();
         assert!(
@@ -8885,7 +8872,7 @@ pub(crate) mod tests {
         let gone = "zpg-00000024-0000000000190000.zpg";
         put(&d.join(gone), &b"a form file ".repeat(2000));
         assert!(
-            !v.persist_form("par-00000024-0000000000190000-6b31-.sup", gone, false, None)
+            !v.persist_form("par-00000024-0000000000190000-6b31-.sup", gone, None)
                 .unwrap()
                 .0
         );
@@ -8952,7 +8939,7 @@ pub(crate) mod tests {
                 }
                 let persist = || match form {
                     true => v
-                        .persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                        .persist_form("par-1.sup", "zpg-1.zpg", None)
                         .map(|(made, _)| assert!(made)),
                     false => v.persist(&pairs, false).map(drop),
                 };
@@ -9005,11 +8992,7 @@ pub(crate) mod tests {
         let first = b"the first coding of the form, ".repeat(2000);
         let second = b"another coding of it, and a longer file, ".repeat(3000);
         put(&d.join("zpg-1.zpg"), &first);
-        assert!(
-            v.persist_form("par-1.sup", "zpg-1.zpg", false, None)
-                .unwrap()
-                .0
-        );
+        assert!(v.persist_form("par-1.sup", "zpg-1.zpg", None).unwrap().0);
         let forms = |real: &Path| {
             on_disk(real)
                 .into_iter()
@@ -9021,11 +9004,7 @@ pub(crate) mod tests {
         let old = map(d.join("zpg-1.zpg")).unwrap();
         rename(d.join("zpg-1.zpg"), d.join("dead-1")).unwrap();
         put(&d.join("zpg-1.zpg"), &second);
-        assert!(
-            v.persist_form("par-1.sup", "zpg-1.zpg", false, None)
-                .unwrap()
-                .0
-        );
+        assert!(v.persist_form("par-1.sup", "zpg-1.zpg", None).unwrap().0);
         assert_eq!(forms(&real), 1, "one envelope a segment's form");
         {
             let _held = v.pager().hold();

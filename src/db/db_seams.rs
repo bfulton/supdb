@@ -3016,8 +3016,6 @@ impl Db {
                     self.opts.zpages_min_bytes(),
                     self.opts.zpages_drop_behind,
                 );
-                plan.rides = self.opts.one_file;
-                plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
                 plan.verify = seg.build_verify(&self.shared.store_checks);
                 plan.group_bytes = zpages::ZGROUP_BYTES;

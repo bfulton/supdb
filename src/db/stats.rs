@@ -267,7 +267,7 @@ pub struct ZCounts {
     /// a walk of the partition's records by the kernel's count, or the
     /// test's seam in its place.
     pub cover_looks: u64,
-    /// Form files synced once named, on their build's thread.
+    /// Form files synced before they were named, on their build's thread.
     pub build_synced: u64,
     /// Drops of a build's own output held to the kernel's count and asked
     /// again because the count after found pages left: a cold envelope's
