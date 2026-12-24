@@ -342,7 +342,7 @@ def selftest_chunks():
     """Section 6.11's chunked blocks and section 6.1's chunk size, which no
     checked-in store has."""
     sizes = [file_chunk(k << 8) for k in range(256)]
-    assert sizes == [4096] + [0] * 8 + [1 << k for k in range(9, 17)] + [0] * 239
+    assert sizes == [4096] + [0] * 8 + [0 if k == 12 else 1 << k for k in range(9, 17)] + [0] * 239
     assert file_chunk(1) == 4096 and file_chunk(0x901) == 512
     assert not any(file_chunk(1 << b) for b in list(range(1, 8)) + list(range(16, 64)))
 
@@ -762,7 +762,7 @@ def file_chunk(flags):
     """Section 6.1, field 9: the chunk size a segment's superblock flags name,
     0 where they hold a bit or a size this document does not give."""
     k = flags >> 8
-    if flags & 0xFE or not (k == 0 or 9 <= k <= 16):
+    if flags & 0xFE or not (k == 0 or 9 <= k <= 16 and k != 12):
         return 0
     return 1 << (k or 12)
 
