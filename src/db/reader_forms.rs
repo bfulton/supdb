@@ -1064,9 +1064,6 @@ impl Reader {
 
     /// The writer installs `form` as block `b` of partition
     /// `p`'s canonical form, retiring the one it replaces.
-    /// This state's published snapshot, cloned. Called under
-    /// a pin, which is what holds the pointee across the clone: a swap
-    /// beside it retires the old reference rather than dropping it.
     /// A snapshot of the live memtable up to `to`, over this
     /// state, got the cheapest way that is correct: carried forward from
     /// `have` when it is a run of the same state that stops short of
@@ -1182,6 +1179,11 @@ impl Reader {
         }
     }
 
+    /// This state's published snapshot, cloned. Called under
+    /// a pin, which is what holds the pointee across the clone: a swap
+    /// beside it retires the old reference rather than dropping it. None
+    /// with keys filed into it, whatever it says it covers: they may be of
+    /// no commit (`publish_snapshot`).
     pub(super) fn adopt_snapshot(&self) -> Option<std::sync::Arc<Snapshot>> {
         if !self.opts.share_snapshot {
             return None;
@@ -1192,10 +1194,11 @@ impl Reader {
         }
         // SAFETY: published into the state this handle has pinned, and a
         // swap frees what it replaces only past every reader pinned then.
-        Some(unsafe {
+        let s = unsafe {
             std::sync::Arc::increment_strong_count(p);
             std::sync::Arc::from_raw(p as *const Snapshot)
-        })
+        };
+        Some(s).filter(|s| s.filed == 0)
     }
 
     /// Offer a snapshot to the state for the handles that
@@ -1205,8 +1208,14 @@ impl Reader {
     /// its runs copied at a later log position, so the pointer only moves
     /// forward and two handles racing cannot leave the shorter one
     /// published.
+    ///
+    /// Never one with keys filed into it, which are its handle's alone: a
+    /// handle under `Isolation::Dirty`, and the writer, file staged keys,
+    /// and nothing in an ordered run says of its entry that it is staged but
+    /// the count a reader is held to, which `live_len` answers for the
+    /// built run and not for what is filed beside it.
     pub(super) fn publish_snapshot(&self, snap: &std::sync::Arc<Snapshot>) -> bool {
-        if !self.opts.share_snapshot {
+        if !self.opts.share_snapshot || snap.filed > 0 {
             return false;
         }
         let st = self.state();

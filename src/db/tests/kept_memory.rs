@@ -663,3 +663,241 @@ fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Whose scans file staged keys into a list of theirs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Files {
+    /// A handle under `Isolation::Dirty`.
+    Dirty,
+    /// The writer's own, amid a batch.
+    Writer,
+}
+
+fn listed_keys(r: &Reader) -> usize {
+    r.scan(b"", usize::MAX, |_, _| {}).unwrap()
+}
+
+/// The entries of the live table `r`'s list was built over and the keys
+/// filed into it since.
+fn built_and_filed(r: &Reader) -> Option<(usize, usize)> {
+    let kept = r.fs().scan_keys.borrow();
+    kept.as_ref().map(|(_, s)| (s.live_len, s.filed))
+}
+
+/// What `land` publishes, over a store of `below` keys, `gone` of them
+/// deleted, beneath a live run of
+/// a hundred committed ones, while five more are staged and filed into a
+/// list `files` keeps: no read of a commit is handed one of the five, before
+/// the batch is dropped or after, and the one who filed them reads them.
+fn staged_keys_stay_with_who_filed_them(
+    mut db: Db,
+    files: Files,
+    (below, gone): (usize, usize),
+    key: impl Fn(usize) -> Vec<u8>,
+    land: impl FnOnce(&mut Db),
+) {
+    let what = format!("{files:?}");
+    let (first, held) = (below + 100, below - gone + 100);
+    let (of_commit, staged) = (held, held + 5);
+    let (dirty, latest, snap) = (
+        db.reader().unwrap(),
+        db.reader().unwrap(),
+        db.reader().unwrap(),
+    );
+    dirty.set_isolation(Isolation::Dirty);
+    for i in below..first {
+        db.put(&key(i), b"committed");
+    }
+    db.commit().unwrap();
+    let scans = |db: &Db| match files {
+        Files::Dirty => listed_keys(&dirty),
+        Files::Writer => db.scan(b"", usize::MAX, |_, _| {}).unwrap(),
+    };
+    assert_eq!(scans(&db), of_commit, "{what}");
+    for i in first..first + 5 {
+        db.put(&key(i), b"staged");
+    }
+    assert_eq!(scans(&db), staged, "{what}: its own");
+    let filed = |db: &Db| match files {
+        Files::Dirty => built_and_filed(&dirty),
+        Files::Writer => {
+            let _op = db.op();
+            built_and_filed(&db.r)
+        }
+    };
+    assert_eq!(filed(&db), Some((100, 5)), "{what}, premise: filed");
+    let gen = |db: &Db| {
+        let _op = db.op();
+        assert!(db.r.mem().ordered, "{what}, premise: a run is live");
+        assert_eq!(db.r.mem_len(), 105, "{what}, premise: staged still");
+        db.r.state().gen
+    };
+    let (was, stood) = (gen(&db), db.snapshots_stood());
+    land(&mut db);
+    assert!(gen(&db) > was, "{what}, premise: a landing");
+    // The next look of whoever filed them carries the list over.
+    match files {
+        Files::Dirty => assert_eq!(dirty.count(&key(7)).unwrap(), 1),
+        Files::Writer => assert_eq!(scans(&db), staged),
+    }
+    assert!(db.snapshots_stood() > stood, "{what}, premise: it stood");
+    assert_eq!(
+        filed(&db).map(|f| f.1),
+        Some(5),
+        "{what}, premise: with them"
+    );
+    {
+        let _op = db.op();
+        // Of the state itself: an adopter would pass one over.
+        let p = db.r.state().snap.load(AtomicOrdering::Acquire);
+        // SAFETY: published into the state this operation holds pinned.
+        let offered = unsafe { p.as_ref() };
+        assert!(
+            offered.is_none_or(|s| s.filed == 0),
+            "{what}: a list with staged keys is offered"
+        );
+    }
+    snap.snapshot();
+    for (name, r) in [("latest", &latest), ("a snapshot", &snap)] {
+        assert_eq!(r.count(&key(first + 2)).unwrap(), 0, "{what}, {name}");
+        assert_eq!(listed_keys(r), of_commit, "{what}, {name}");
+        let mut c = r.cursor(&key(first), usize::MAX);
+        assert_eq!(c.next_value().unwrap(), None, "{what}, {name}: a cursor");
+    }
+    assert_eq!(scans(&db), staged, "{what}: its own after the landing");
+    dirty.set_isolation(Isolation::Latest);
+    assert_eq!(listed_keys(&dirty), of_commit, "{what}: set back");
+    db.rollback().unwrap();
+    assert_eq!(listed_keys(&snap), of_commit, "{what}: dropped, a snapshot");
+    assert_eq!(listed_keys(&latest), of_commit, "{what}: dropped, latest");
+    assert_eq!(scans(&db), of_commit, "{what}: dropped, its own");
+}
+
+/// A list of the unsealed keys that holds staged ones is its handle's own
+/// when a seal lands under it.
+#[test]
+fn staged_keys_in_a_list_a_seals_landing_leaves_are_read_by_no_commit() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    for files in [Files::Dirty, Files::Writer] {
+        let opts = Options {
+            memory_budget: Some(table_ends::ROOM),
+            ..Options::default()
+        };
+        let dir = scratch(&format!("kept-filed-{files:?}"));
+        let mut db = Db::create(&dir, opts).unwrap();
+        for i in 0..3_000 {
+            db.put(&key(i), b"sealed");
+        }
+        db.commit().unwrap();
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        crate::bytes::wait_for("a seal held", || db.seals_at_landing_hold() > 0);
+        staged_keys_stay_with_who_filed_them(db, files, (3_000, 0), key, |db| {
+            db.hold_seal_landing(false);
+            db.settle().unwrap();
+            let _op = db.op();
+            assert_eq!(db.r.frozen().len(), 0, "premise: the table landed");
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// And when a merge does, which leaves every table: in a store whose scans
+/// walk no block of the cache's, and in one under a cipher, whose scans walk
+/// none where they may pass any number of deleted keys.
+#[test]
+fn staged_keys_in_a_list_a_merges_landing_leaves_are_read_by_no_commit() {
+    let opts = |scan_block_cache| Options {
+        partition_bytes: Some(1 << 20),
+        l0_trigger: 2,
+        publish_in_background: false,
+        zpages: ZPages::Off,
+        scan_block_cache,
+        ..Options::default()
+    };
+    beneath_a_merge("cache-off", opts(false));
+    #[cfg(all(feature = "cipher", target_os = "linux"))]
+    beneath_a_merge(
+        "cipher",
+        Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(7)),
+            ..opts(true)
+        },
+    );
+}
+
+fn beneath_a_merge(name: &str, opts: Options) {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let dir = scratch(&format!("kept-filed-{name}"));
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..3_000 {
+        db.put(&key(i), &[b'v'; 2000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.levels().0 >= 2, "{name}, premise: partitions");
+    db.hold_merge_landing(true);
+    let landed = |db: &mut Db| {
+        db.commit().unwrap();
+        db.seal().unwrap();
+        crate::bytes::wait_for("the seal's landing", || {
+            db.commit().unwrap();
+            !db.in_flight().0
+        });
+    };
+    for _ in 0..2 {
+        for i in (0..3_000).step_by(10) {
+            db.put(&key(i), b"again");
+        }
+        landed(&mut db);
+    }
+    crate::bytes::wait_for("the merge at its landing", || db.merge_waits_at_landing());
+    // A piece the merge has no part in, which stands past its landing.
+    for i in 10..2_990 {
+        db.delete(&key(i));
+    }
+    landed(&mut db);
+    staged_keys_stay_with_who_filed_them(db, Files::Dirty, (3_000, 2_980), key, |db| {
+        db.hold_merge_landing(false);
+        db.with_maint(|m| m.join_compact()).unwrap();
+        assert!(db.levels().1 > 0, "premise: the deletes' piece stands");
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A list with keys filed into it is taken by no handle, though the state
+/// had one: put there past the publish, which offers none.
+#[test]
+fn a_published_list_with_keys_filed_is_adopted_by_nobody() {
+    let dir = scratch("kept-filed-taken");
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    db.put(b"a", b"v");
+    db.commit().unwrap();
+    let rd = db.reader().unwrap();
+    rd.set_isolation(Isolation::Dirty);
+    assert_eq!(listed_keys(&rd), 1);
+    {
+        let _op = rd.entered();
+        assert!(rd.adopt_snapshot().is_some(), "premise: one is offered");
+    }
+    db.put(b"b", b"staged");
+    assert_eq!(listed_keys(&rd), 2);
+    assert_eq!(built_and_filed(&rd), Some((1, 1)), "premise: filed");
+    let filed = {
+        let kept = rd.fs().scan_keys.borrow();
+        kept.as_ref().unwrap().1.clone()
+    };
+    let _op = rd.entered();
+    assert!(!rd.publish_snapshot(&filed), "offered");
+    let mine = std::sync::Arc::into_raw(filed) as *mut Snapshot;
+    let snap = &rd.state().snap;
+    let was = snap.swap(mine, AtomicOrdering::AcqRel);
+    assert!(rd.adopt_snapshot().is_none(), "taken");
+    let mine = snap.swap(was, AtomicOrdering::AcqRel);
+    // SAFETY: made by `into_raw` above, and the state's no more.
+    drop(unsafe { std::sync::Arc::from_raw(mine) });
+    drop(_op);
+    drop(rd);
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -1861,3 +1861,140 @@ fn a_dirty_read_walked_on_past_the_writers_work_leaves_the_move_right() {
     // The premise: walks went on building blocks after their callbacks.
     assert!(built_past > 0, "no read built a block after its callback");
 }
+
+/// Handles under each isolation over a store loaded in key order, walked at
+/// random beside the writer: keys above every other put and left staged,
+/// committed or dropped, a seal held at its landing and let go, and a scan or
+/// a count by any handle, or the writer's own scan, between any two of these.
+/// Each is held to the keys the walk itself has written, by whether their
+/// commit was made, and not to another handle, which would share what one
+/// keeps of the store. A few walks here, and more where
+/// `SUPDB_HANDLE_WALKS` says how many.
+#[test]
+fn handles_beside_an_ordered_load_read_their_own_commit() {
+    let walks: u64 = std::env::var("SUPDB_HANDLE_WALKS")
+        .map(|n| n.parse().expect("SUPDB_HANDLE_WALKS is a number"))
+        .unwrap_or(24);
+    let rows = |keys: &[usize]| -> Rows {
+        keys.iter()
+            .map(|&i| (key(i), format!("v{i}").into_bytes()))
+            .collect()
+    };
+    let scanned = |r: &Reader| match Call::Scan(b"".to_vec(), usize::MAX).plain(r) {
+        Answer::Scan(_, rows) => rows,
+        _ => unreachable!(),
+    };
+    // The landings with a batch staged that a scan had read.
+    let mut across = 0;
+    for seed in 0..walks {
+        let what = format!("walk {seed}");
+        let dir = common::scratch("handle-ordered-load");
+        let opts = Options {
+            // So that a second table waits for the held one, and a third
+            // is never asked for.
+            memory_budget: Some(64 << 20),
+            scan_block_cache: seed % 2 == 0,
+            ..common::options()
+        };
+        let mut db = Db::create(&dir, opts).expect("create");
+        let mut rng = (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut draw = |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) as usize % n
+        };
+        let mut next = 0;
+        let mut committed: Vec<usize> = Vec::new();
+        let mut staged: Vec<usize> = Vec::new();
+        let hs: Vec<Reader> = (0..4).map(|_| db.reader().expect("a handle")).collect();
+        // What each handle is to read: a snapshot's keys, or none for the
+        // store's as it stands.
+        let mut held: Vec<Option<Vec<usize>>> = vec![None; hs.len()];
+        hs[0].set_isolation(Isolation::Dirty);
+        let (mut landing, mut read) = (false, false);
+        for step in 0..150 {
+            let what = format!("{what}, step {step}");
+            match draw(16) {
+                0..=2 => {
+                    for _ in 0..=draw(4) {
+                        db.put(&key(next), format!("v{next}").as_bytes());
+                        staged.push(next);
+                        next += 1;
+                    }
+                    read = false;
+                }
+                3 => {
+                    db.commit().expect("commit");
+                    committed.append(&mut staged);
+                }
+                4 if !landing => {
+                    db.rollback().expect("rollback");
+                    staged.clear();
+                }
+                5 | 6 if !landing && !committed.is_empty() => {
+                    db.commit().expect("commit");
+                    committed.append(&mut staged);
+                    db.hold_seal_landing(true);
+                    db.seal().expect("seal");
+                    landing = true;
+                }
+                7 if landing => {
+                    db.hold_seal_landing(false);
+                    db.settle().expect("settle");
+                    landing = false;
+                    across += u32::from(read && !staged.is_empty());
+                }
+                8 => {
+                    let i = 1 + draw(hs.len() - 1);
+                    if held[i].take().is_some() {
+                        hs[i].release();
+                    } else {
+                        hs[i].snapshot();
+                        held[i] = Some(committed.clone());
+                    }
+                }
+                9 => {
+                    let to = [Isolation::Latest, Isolation::Dirty][draw(2)];
+                    hs[0].set_isolation(to);
+                }
+                10 => {
+                    let mut got = Rows::new();
+                    db.scan(
+                        b"",
+                        usize::MAX,
+                        kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+                    )
+                    .expect("scan");
+                    assert!(
+                        got == rows(&[&committed[..], &staged].concat()),
+                        "{what}: the writer's own"
+                    );
+                    read = true;
+                }
+                n => {
+                    let i = draw(hs.len());
+                    let dirty = hs[i].isolation() == Isolation::Dirty;
+                    let want = match &held[i] {
+                        Some(keys) => keys.clone(),
+                        None if dirty => [&committed[..], &staged].concat(),
+                        None => committed.clone(),
+                    };
+                    if n == 11 && next > 0 {
+                        let k = next - 1 - draw(next.min(8));
+                        let count = hs[i].count(&key(k)).expect("count");
+                        assert_eq!(count, u64::from(want.contains(&k)), "{what}: {k}");
+                    } else {
+                        assert!(scanned(&hs[i]) == rows(&want), "{what}: handle {i}");
+                        read |= dirty;
+                    }
+                }
+            }
+        }
+        db.hold_seal_landing(false);
+        drop(hs);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(across > 0, "premise: a landing beside a staged batch read");
+}

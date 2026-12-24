@@ -154,6 +154,11 @@ the open, and refuses a newer one by its version.
   knew was durable.
 - A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
   far as it had come, also where the writer leaves an ordered load meanwhile.
+- A scan at a commit no longer hands over keys of an ordered load that were
+  staged and not committed. One could, by a handle under `Isolation::Latest` or a
+  snapshot, once a seal or a merge landed after the writer, or a handle under
+  `Isolation::Dirty`, had scanned the batch, and also after the batch was rolled
+  back; `read_all` and `count` were right.
 - Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer
