@@ -102,6 +102,8 @@ fn build(d: &Path, shape: usize) {
 
 type Files = Vec<(PathBuf, Vec<u8>)>;
 
+/// Every file under `at`, by its path from `root`: one a store open there
+/// takes away meanwhile is left out.
 fn walk(root: &Path, at: &Path, out: &mut Files) {
     let mut names: Vec<_> = std::fs::read_dir(at)
         .unwrap()
@@ -112,11 +114,25 @@ fn walk(root: &Path, at: &Path, out: &mut Files) {
         if p.is_dir() {
             walk(root, &p, out);
         } else {
-            out.push((
-                p.strip_prefix(root).unwrap().to_path_buf(),
-                std::fs::read(&p).unwrap(),
-            ));
+            match std::fs::read(&p) {
+                Ok(b) => out.push((p.strip_prefix(root).unwrap().to_path_buf(), b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{}: {e}", p.display()),
+            }
         }
+    }
+}
+
+/// The directory `d` made of `files` and nothing else.
+fn lay(d: &Path, files: &Files) {
+    let _ = std::fs::remove_dir_all(d);
+    std::fs::create_dir_all(d).unwrap();
+    for (n, b) in files {
+        let p = d.join(n);
+        if let Some(up) = p.parent() {
+            std::fs::create_dir_all(up).unwrap();
+        }
+        std::fs::write(p, b).unwrap();
     }
 }
 
@@ -282,15 +298,7 @@ fuzz_target!(
         let mut f = pristine()[shape].clone();
         edit(&mut f, &mut r);
         let d = root().join("s");
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        for (n, b) in &f {
-            let p = d.join(n);
-            if let Some(up) = p.parent() {
-                std::fs::create_dir_all(up).unwrap();
-            }
-            std::fs::write(p, b).unwrap();
-        }
+        lay(&d, &f);
         let mut o = options(shape);
         if how & 1 != 0 {
             o.key_check = KeyCheck::AtFirstRead;
@@ -325,7 +333,14 @@ fuzz_target!(
             reads(&db);
         }
         if how & 16 != 0 {
-            db.crash();
+            // As a kill leaves it: the files as they stand while the store is
+            // open, laid again once it has closed. `Db::crash` keeps its
+            // store's memory for good, which a process of this many stores
+            // has not got.
+            let mut left = Files::new();
+            walk(&d, &d, &mut left);
+            let _ = db.close();
+            lay(&d, &left);
         } else {
             let _ = db.close();
         }
