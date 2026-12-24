@@ -3119,6 +3119,10 @@ pub(super) struct Slab<T> {
     /// written in any order by their claimants, and a number read through
     /// the index before the length covers it.
     pub(super) shared: bool,
+    /// The blocks the one writer has made, each for an entry to follow: a
+    /// word in place, as the length is, for a read that asks whether there
+    /// was ever an entry (`MemTable::holds_none`).
+    pub(super) made: AtomicUsize,
     /// The most entries ever published, which a truncation leaves where
     /// it was: a reader that loaded the length before a truncation may
     /// still read any entry below it (`truncate`), so that is what `get`
@@ -3145,6 +3149,7 @@ impl<T> Slab<T> {
             src,
             len: AtomicUsize::new(0),
             shared,
+            made: AtomicUsize::new(0),
             #[cfg(debug_assertions)]
             pushed: AtomicUsize::new(0),
         }
@@ -3259,6 +3264,7 @@ impl<T> Slab<T> {
     pub(super) fn grow(&self, b: usize) -> std::io::Result<()> {
         let p = self.src.alloc(Self::block_bytes(), false)? as *mut T;
         self.blocks[b].store(p, AtomicOrdering::Release);
+        self.made.store(b + 1, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -3304,12 +3310,6 @@ impl<T> Slab<T> {
         // SAFETY: a published entry in a block that lives as long as the
         // slab.
         unsafe { &*p.add(id & (SLAB_BLOCK - 1)) }
-    }
-
-    /// Whether the slab has made no block, and so holds no entry.
-    #[inline(always)]
-    pub(super) fn is_unmade(&self) -> bool {
-        self.blocks[0].load(AtomicOrdering::Acquire).is_null()
     }
 
     /// Writer: forget the entries from `n` on. Only for a table that will
@@ -4849,7 +4849,14 @@ impl MemTable {
         debug_assert!(self.slim_entries, "an ordered table's entries");
         match bound {
             MemTable::ALL => self.slim.len(),
-            n => n,
+            n => {
+                #[cfg(debug_assertions)]
+                assert!(
+                    n <= self.slim.pushed.load(AtomicOrdering::Acquire),
+                    "a read held to more entries than its table ever had"
+                );
+                n
+            }
         }
     }
 
@@ -4858,7 +4865,7 @@ impl MemTable {
     #[inline(always)]
     pub(super) fn holds_none(&self) -> bool {
         if self.slim_entries {
-            return self.slim.is_unmade();
+            return self.slim.made.load(AtomicOrdering::Acquire) == 0;
         }
         self.is_empty()
     }
