@@ -238,6 +238,12 @@ def short_of(found, arms, rungs, passes, limit):
             names = [names[0] + " on threads"]
         at = m["arm"], m["size"], names[0]
         reps[at] = max(reps.get(at, 0), len(m["samples"]))
+    # The first version's own arms run what they can, which no plan says: each
+    # is held to what it holds at any rung.
+    of = {a: written(a, passes, limit) for a in arms if not a.startswith("supdb-v0")}
+    for a, _, w in reps:
+        if a.startswith("supdb-v0"):
+            of.setdefault(a, set()).add(w)
     dead = {(k["arm"], k["size"]) for k in found.get("killed", []) if not k.get("retaken")}
     said = {(k["arm"], k["size"], "memory") for k in found.get("memory_killed", [])}
     said |= {(k["arm"], k["size"], "read-cold") for k in found.get("cold_refused", [])}
@@ -246,7 +252,7 @@ def short_of(found, arms, rungs, passes, limit):
         for a in arms
         for z in rungs
         if (a, z) not in dead
-        for w in sorted(written(a, passes, limit))
+        for w in sorted(of.get(a, ()))
         if reps.get((a, z, w), 0) < asked and (a, z, w) not in said
     ]
 
@@ -296,9 +302,7 @@ def wrong(row, arms, rungs, passes, found):
     # Without it a row in memory is counted against the RocksDB that flushes.
     if not found.get("rocksdb_keeps"):
         no.append("it does not say that its build has the RocksDB that keeps its memtable")
-    # The first version's own arms run what they can, which no plan says.
-    own = [a for a in arms if not a.startswith("supdb-v0") and a not in missing]
-    no += short_of(found, own, rungs, passes, row.limit)
+    no += short_of(found, [a for a in arms if a not in missing], rungs, passes, row.limit)
     if found.get("pass_limit_secs") != row.pass_limit():
         no.append(f"its pass limit is {found.get('pass_limit_secs')}")
     return no
@@ -631,6 +635,12 @@ def self_test_whole(name):
             os.environ["PATH"] = f"{t}/bin:" + was[2]
             with contextlib.redirect_stdout(said):
                 codes = []
+                if isinstance(rows()[name], Row):
+                    # A pass it has no words for starts no run.
+                    load = WRITES.pop("load")
+                    refused = take(name, processor()), os.path.exists(f"{t}/built/final/{name}/pid")
+                    WRITES["load"] = load
+                    assert refused == (REFUSED, False), refused
                 for _ in range(3):
                     codes.append(take(name, processor()))
                     with open(f"{t}/built/final/{name}/pid") as f:
@@ -640,6 +650,7 @@ def self_test_whole(name):
         finally:
             HERE, busy, os.environ["PATH"] = was
         said = said.getvalue()
+        assert ("what a pass writes: load\n" in said) == isinstance(rows()[name], Row), said
         assert codes == [RUNS, RUNS, 0] and "taken up from" in said, (name, codes, said)
         long_ = isinstance(rows()[name], Long)
         assert ("the gate's reason" in said) != long_, (name, said)
@@ -733,6 +744,12 @@ def self_test():
         assert one(lambda ms: ms.insert(n, {**ms[1], "samples": [1.0]})) == []
     kill = {"arm": "lmdb", "size": at}
     assert one(reps(2), killed=[kill]) == [] and len(one(reps(2), killed=[{**kill, "retaken": True}])) == 1
+    # The first version's arms are held to what they hold at any rung.
+    cell = {"arm": "supdb-v0", "size": 1, "workload": "read", "quantity": "ops_1t", "samples": [1.0] * 3}
+    v0 = lambda *ms: short_of({"asked": {"reps": 3}, "measurements": ms}, ["supdb-v0"], [1, 2], ["load"], None)
+    assert v0() == [] and v0(cell, {**cell, "size": 2}) == []
+    assert v0(cell) == ["it has 0 of 3 reps of read of supdb-v0 at 2"]
+    assert v0(cell, {**cell, "size": 2, "samples": [1.0]}) == ["it has 1 of 3 reps of read of supdb-v0 at 2"]
     # What each arm writes of a plan, as a run of every arm wrote it.
     every = list(WRITES)
     lacks = lambda a, limit=None: set(written("supdb-heldnoframes", every, None)) - written(a, every, limit)

@@ -397,8 +397,8 @@ fn table(cells: &[Cell]) -> String {
             s,
             " FASTER's checkpoint, the one its release takes, is part of what was measured: {} of \
              the cells are loads that wait for it or updates that follow it, each key's first \
-             copying its record, and a FASTER that takes none is faster in most such cells \
-             ([by how much](bench/ARMS.md#faster)).",
+             copying its record, and a FASTER that takes none is faster in most of those it was \
+             paired in ([by how much](bench/ARMS.md#faster)).",
             count(after)
         );
     }
@@ -3548,9 +3548,11 @@ impl Band {
 }
 
 /// The rows a README names, by the comment that names each, with each one's
-/// path from the suite's directory. A row that counts nothing against RocksDB
-/// in a guarantee where it holds another comparator, or that holds less than
-/// its run was asked for, is refused by name, whatever the others hold. `dir`
+/// path from the suite's directory. Refused by name, whatever the others
+/// hold, is a row that counts nothing against RocksDB in a guarantee where it
+/// holds another comparator, that holds no LMDB where another syncs, that
+/// holds less than its run was asked for, or a kill, or that was run with a
+/// limit on a pass's length, which the first version's row alone may be. `dir`
 /// is the README's, from which its paths are read.
 fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
     let mut out = Named::new();
@@ -3567,6 +3569,22 @@ fn read_named(text: &str, dir: &Path) -> Result<Named, String> {
                 }
                 if let Some(short) = r.falls_short().into_iter().next() {
                     return Err(format!("{} falls short: {short}", r.file_name()));
+                }
+                let synced: BTreeSet<_> = (r.measurements.iter())
+                    .filter(|m| m.guarantee == Guarantee::Durable)
+                    .filter_map(|m| engine_in(&r, &m.arm))
+                    .collect();
+                if !synced.is_empty() && !synced.contains("LMDB") {
+                    return Err(format!("{} holds no LMDB that syncs", r.file_name()));
+                }
+                if let Some(k) = r.killed.first() {
+                    return Err(format!("{} holds a kill: {}", r.file_name(), k.describe()));
+                }
+                if let Some(l) = r.pass_limit_secs.filter(|_| key != "first-version") {
+                    return Err(format!(
+                        "{} was run with a pass limit of {l} s",
+                        r.file_name()
+                    ));
                 }
                 Ok((p.trim_start_matches("bench/").to_string(), r))
             })
@@ -4632,8 +4650,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("supdb-readme-unstood-{}", std::process::id()));
         let reads = |arm| (arm, Durable, "read", "reads_per_s", 10_000, 1.0);
         let named = |arm| {
-            let mut r = row(&[reads("supdb"), reads("rocksdb-tuned"), reads(arm)]);
+            let mut r = row(&[reads("lmdb"), reads("rocksdb-tuned"), reads(arm)]);
             r.rocksdb_keeps = true;
+            r.pass_limit_secs = None;
             let path = r.write(&dir).unwrap();
             let path = path.strip_prefix(&dir).unwrap().display().to_string();
             let text: String = ["rows", "ids", "numbered", "first-version", "band"]
@@ -4643,7 +4662,7 @@ mod tests {
             read_named(&text, &dir).map(|n| n.len())
         };
         std::fs::create_dir_all(&dir).unwrap();
-        let (whole, without) = (named("rocksdb-tuned-memtable"), named("lmdb"));
+        let (whole, without) = (named("rocksdb-tuned-memtable"), named("supdb"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(whole, Ok(5));
         let why = without.unwrap_err();
@@ -5850,6 +5869,17 @@ mod tests {
             limit,
             &[(tuned, one), (lz4, "a=2; recycle_log_file_num=16")]
         ));
+        // One that syncs nothing keeps none by design (`engines::rocks_said`).
+        let mut r = row(&[(
+            "rocksdb-tuned-nosync",
+            Guarantee::Buffered,
+            "load",
+            "ops_per_s",
+            10_000,
+            1.0,
+        )]);
+        r.machine.mem_limit_bytes = limit;
+        assert!(!new_logs_under_a_limit(&r));
     }
 
     /// A row from before every store was read through says so of FASTER's
@@ -5933,9 +5963,14 @@ mod tests {
     fn a_named_row_that_lacks_what_it_should_hold_is_refused() {
         let dir = std::env::temp_dir().join(format!("supdb-readme-named-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let cell = |arm, g| (arm, g, "read", "reads_per_s", 10_000, 1.0);
-        let whole = row(&[cell("lmdb", Durable), cell("rocksdb-tuned", Durable)]);
-        let without = row(&[cell("lmdb", Durable)]);
+        let of = |arms: &[&'static str]| {
+            let cell = |a: &&'static str| (*a, Durable, "read", "reads_per_s", 10_000, 1.0);
+            let mut r = row(&arms.iter().map(cell).collect::<Vec<_>>());
+            r.pass_limit_secs = None;
+            r
+        };
+        let whole = of(&["lmdb", "rocksdb-tuned"]);
+        let without = of(&["lmdb"]);
         let mut short = whole.clone();
         let mut asked = crate::row::Asked {
             bottom: 10_000,
@@ -5967,6 +6002,37 @@ mod tests {
         short.asked = Some(asked);
         let why = named(&short).unwrap_err();
         assert!(why.contains("falls short: 10000 keys: 3 of the 4"), "{why}");
+        let why = named(&of(&["rocksdb-tuned"])).unwrap_err();
+        assert!(why.contains("holds no LMDB that syncs"), "{why}");
+        let mut killed = whole.clone();
+        killed.killed = vec![crate::row::Kill {
+            arm: "lmdb".into(),
+            size: 10_000,
+            rep: 1,
+            after_phase: None,
+            rss_bytes: None,
+            cache_bytes: None,
+            shared_bytes: None,
+            utc: String::new(),
+            retaken: true,
+            memory: false,
+        }];
+        let why = named(&killed).unwrap_err();
+        assert!(
+            why.contains("holds a kill: lmdb at rep 1 of 10000"),
+            "{why}"
+        );
+        // The first version's row alone may have been run with a limit.
+        let mut limited = whole.clone();
+        limited.pass_limit_secs = Some(5.0);
+        let why = named(&limited).unwrap_err();
+        assert!(why.contains("a pass limit of 5 s"), "{why}");
+        std::fs::write(dir.join("2.json"), serde_json::to_string(&limited).unwrap()).unwrap();
+        let text = ["rows", "ids", "numbered", "first-version", "band"].map(|key| {
+            let of = if key == "first-version" { "2" } else { "0" };
+            format!("<!-- {key}: {of}.json -->\n")
+        });
+        assert!(read_named(&text.concat(), &dir).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

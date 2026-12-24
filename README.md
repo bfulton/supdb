@@ -133,7 +133,7 @@ Over random ids, in rows of the same commits near the memory limit, its factors 
 | [LMDB](https://github.com/LMDB/lmdb) | its process's death | 216 | 26 | 9 | 10 | 53 | 2.2x | 3.5x |
 | [FASTER](https://github.com/microsoft/FASTER) | nothing until a checkpoint | 145 | 55 | 82 | 40 | 124 | 1.9x | 2.0x |
 
-Against FASTER nothing of Supdb's is durable until a `sync`. Of those 446 cells 250 are of a store that builds no log frames, by an option its documentation hides; and 72 are of threads that write through handles of their own, a mode the crate marks as an experiment. FASTER's checkpoint, the one its release takes, is part of what was measured: 50 of the cells are loads that wait for it or updates that follow it, each key's first copying its record, and a FASTER that takes none is faster in most such cells ([by how much](bench/ARMS.md#faster)).
+Against FASTER nothing of Supdb's is durable until a `sync`. Of those 446 cells 250 are of a store that builds no log frames, by an option its documentation hides; and 72 are of threads that write through handles of their own, a mode the crate marks as an experiment. FASTER's checkpoint, the one its release takes, is part of what was measured: 50 of the cells are loads that wait for it or updates that follow it, each key's first copying its record, and a FASTER that takes none is faster in most of those it was paired in ([by how much](bench/ARMS.md#faster)).
 
 Under a memory limit 304 of RocksDB's cells are against it uncompressed, where Supdb wins 198; of its 304 against RocksDB with LZ4 it wins 182.
 
