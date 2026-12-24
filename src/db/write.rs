@@ -882,7 +882,8 @@ impl Db {
             let read = Db::reads_whole(dir, name).map_err(|e| {
                 // A segment another release made, of flags or of a format
                 // version this reader does not know: not a torn seal, and
-                // not this release's to sweep. The store is refused before anything is removed.
+                // not this release's to sweep. The store is refused before
+                // anything is removed.
                 vault::reworded(
                     &e,
                     format!(
