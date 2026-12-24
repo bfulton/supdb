@@ -551,7 +551,7 @@ def self_test_whole(name):
         assert codes == [RUNS, RUNS, 0] and "taken up from" in said, (name, codes, said)
         long_ = isinstance(rows()[name], Long)
         assert ("the gate's reason" in said) != long_, (name, said)
-        assert os.path.exists(f"{t}/room") == (long_ and name.endswith("-quarter")), name
+        assert os.path.exists(f"{t}/room") == (long_ and "--quarter" in rows()[name].extra), name
         banked = re.search(r"^row: (.*)$", said, re.M)[1]
         assert os.path.exists(f"{t}/{banked}"), (name, banked)
         return banked

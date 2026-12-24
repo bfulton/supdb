@@ -955,11 +955,12 @@ Work on what holds the engine, not on the engine itself.
   block table, a block's chunks, the superblock's slots, a form file, and all
   of it through the wasm ABI. Done when each is, with a known-red run, and the
   long ranges run under AddressSanitizer.
-- **Formal checks beyond the loom models.** Done when a loom model holds the
-  upkeep word's hand-over; Kani harnesses hold that no decode panics or reads
-  out of range and no flipped byte is an answer; and a model of the commit,
-  the seal and the manifest runs over the kernel's crash states. Each fails on
-  a planted defect. They stand in the order of their cost.
+- **Formal checks beyond the loom models.** Models for the upkeep's lend and for
+  the cipher cache's unit states, which only forced orders hold today. Done when
+  a loom model holds the upkeep word's hand-over; Kani harnesses hold that no
+  decode panics or reads out of range and no flipped byte is an answer; and a
+  model of the commit, the seal and the manifest runs over the kernel's crash
+  states. Each fails on a planted defect. They stand in the order of their cost.
 - **A cover job every change runs.** The `cover` group runs by hand, since three
   whole runs on one tree do not agree, and `tests/data/unreached.txt` is behind
   the tree. Done when the list is made again from a run of `main`, with every
