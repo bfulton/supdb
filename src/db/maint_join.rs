@@ -489,6 +489,7 @@ impl Maint {
             taken,
             ended,
         });
+        self.z_give_way();
         self.publish_in_merge();
         Ok(())
     }

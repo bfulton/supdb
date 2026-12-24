@@ -2512,6 +2512,45 @@ fn a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store at `dir` of partitions of 2 MiB each with a form file, a merge
+/// over them due and held at its start, its files in memory or not.
+fn a_merge_due(dir: &std::path::Path, in_memory: bool, memory: u64) -> Db {
+    let _ = std::fs::remove_dir_all(dir);
+    let mut opts = Options {
+        partition_bytes: Some(2 << 20),
+        partition_on_flush: true,
+        zpages: ZPages::Always,
+        zpages_min_bytes: 0,
+        memory_budget: Some(memory),
+        merge_parallel: 2,
+        merge_parallel_quiet: 2,
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    if in_memory {
+        opts.encryption = Encryption::Cipher(vault::tests::cipher(31));
+    }
+    let mut db = Db::create(dir, opts).unwrap();
+    let load = |db: &mut Db| {
+        for i in 0..50_000u32 {
+            db.put(
+                format!("k{:06}", (i * 7919) % 50_000).as_bytes(),
+                &[b'v'; 100],
+            );
+        }
+        db.commit().unwrap();
+    };
+    load(&mut db);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.hold_merge_start(true);
+    load(&mut db);
+    db.seal().unwrap();
+    db.settle().unwrap();
+    db
+}
+
 /// Under a cipher the files the merges and the form files' builds write are
 /// memory until they are durable, and as many are written at once as an
 /// eighth of the memory holds: a merge starts beside another and a form
@@ -2531,39 +2570,7 @@ fn merges_and_form_builds_write_what_the_memory_holds_at_once() {
             "supdb-next-outputs-room-{in_memory}-{most}-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut opts = Options {
-            partition_bytes: Some(2 << 20),
-            partition_on_flush: true,
-            zpages: ZPages::Always,
-            zpages_min_bytes: 0,
-            memory_budget: Some(memory),
-            merge_parallel: 2,
-            merge_parallel_quiet: 2,
-            publish_in_background: false,
-            upkeep: Upkeep::Inline,
-            ..Options::default()
-        };
-        if in_memory {
-            opts.encryption = Encryption::Cipher(vault::tests::cipher(31));
-        }
-        let mut db = Db::create(&dir, opts).unwrap();
-        let load = |db: &mut Db| {
-            for i in 0..50_000u32 {
-                db.put(
-                    format!("k{:06}", (i * 7919) % 50_000).as_bytes(),
-                    &[b'v'; 100],
-                );
-            }
-            db.commit().unwrap();
-        };
-        load(&mut db);
-        db.flush().unwrap();
-        db.settle().unwrap();
-        db.hold_merge_start(true);
-        load(&mut db);
-        db.seal().unwrap();
-        db.settle().unwrap();
+        let mut db = a_merge_due(&dir, in_memory, memory);
         let shared = db.shared.clone();
         let starts = || shared.z.build_starts.load(AtomicOrdering::Relaxed);
         let was = starts();
@@ -2632,6 +2639,71 @@ fn merges_and_form_builds_write_what_the_memory_holds_at_once() {
             m.z_collect(b);
         }
         m.z_auto = false;
+        drop(_op);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A merge that begins past what the memory holds has the builds in flight
+/// stop, the one ahead first and no more of them than it needs.
+#[test]
+fn a_merge_that_begins_has_a_build_past_the_room_stop() {
+    for (in_memory, memory, slot_ahead, stops) in [
+        (true, 16 << 20, false, [true, false]),
+        (true, 16 << 20, true, [false, true]),
+        (true, 32 << 20, false, [false, true]),
+        (true, 48 << 20, false, [false, false]),
+        (false, 16 << 20, false, [false, false]),
+    ] {
+        let what = format!("memory files {in_memory} of {memory}, ahead {slot_ahead}");
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-builds-stop-{in_memory}-{memory}-{slot_ahead}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = a_merge_due(&dir, in_memory, memory);
+        let shared = db.shared.clone();
+        let MaintHome::Here(m) = &mut db.maint else {
+            panic!("the premise: segment work done inline")
+        };
+        let _op = m.op();
+        let segs = m.segs().iter().filter(|s| s.level > 0).take(2);
+        let segs: Vec<_> = segs.cloned().collect();
+        m.z_settling = true;
+        m.z_start(segs[0].clone(), ZKind::Build, false);
+        if memory > 16 << 20 || slot_ahead {
+            m.zahead = m.zbuild.take();
+        }
+        if memory > 16 << 20 {
+            m.z_start(segs[1].clone(), ZKind::Build, false);
+        }
+        m.z_settling = false;
+        let begun = [m.zbuild.is_some(), m.zahead.is_some()];
+        let both = memory > 16 << 20;
+        assert_eq!(begun, [both || !slot_ahead, both || slot_ahead], "{what}");
+        let stopped = |b: &Option<ZBuild>| {
+            let b = b.as_ref();
+            b.is_some_and(|b| b.cancel.load(AtomicOrdering::Acquire))
+        };
+        assert!(!stopped(&m.zbuild) && !stopped(&m.zahead), "{what}");
+        m.start_compact(None).unwrap();
+        assert_eq!(m.compacting.len(), 1, "the premise: a merge, held");
+        assert_eq!([stopped(&m.zbuild), stopped(&m.zahead)], stops, "{what}");
+        shared
+            .merge_hold
+            .fetch_and(!MERGE_HOLD_START, AtomicOrdering::AcqRel);
+        m.join_compact().unwrap();
+        for b in [m.zbuild.take(), m.zahead.take()].into_iter().flatten() {
+            m.z_collect(b);
+        }
+        // What stopped is built again.
+        drop(_op);
+        db.zpages_settle().unwrap();
+        let _op = db.op();
+        let parts = || db.segs().iter().filter(|s| s.level > 0);
+        let without = parts().filter(|s| s.z.get().is_none()).count();
+        assert_eq!(without, 0, "{what}: of {}", parts().count());
         drop(_op);
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

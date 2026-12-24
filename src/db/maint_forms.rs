@@ -4612,15 +4612,36 @@ impl Maint {
     /// builds give way to the merges, no merge to a build, and nothing
     /// waits.
     pub(super) fn z_build_room(&self) -> bool {
+        let writing = self.z_writing();
+        writing == 0 || writing < self.outputs_room()
+    }
+
+    /// The files the merges and the form files' builds have in the writing,
+    /// one of each at a time.
+    fn z_writing(&self) -> usize {
         let building = |b: &Option<ZBuild>| {
             let b = b.as_ref();
             usize::from(b.is_some_and(|b| matches!(b.job, ZJob::Build(_))))
         };
-        let writing = self.compacting.len()
+        self.compacting.len()
             + building(&self.zbuild)
             + building(&self.zahead)
-            + self.shared.z_finish_live.load(AtomicOrdering::Acquire);
-        writing == 0 || writing < self.outputs_room()
+            + self.shared.z_finish_live.load(AtomicOrdering::Acquire)
+    }
+
+    /// A merge has begun: the builds in flight that take what is written at
+    /// once past `outputs_room` are stopped, the one ahead first, and asked
+    /// for again as one that found no room is (`z_build_room`). A build that
+    /// began in the gap before a merge had its file beside the merge's
+    /// output to the end of both.
+    pub(super) fn z_give_way(&self) {
+        let mut over = self.z_writing().saturating_sub(self.outputs_room());
+        for b in [&self.zahead, &self.zbuild].into_iter().flatten() {
+            if over > 0 && matches!(b.job, ZJob::Build(_)) {
+                b.cancel.store(true, AtomicOrdering::Release);
+                over -= 1;
+            }
+        }
     }
 
     /// One build ahead started where one is due and the builder is free.
