@@ -106,6 +106,69 @@ fn a_read_of_a_changed_byte_is_damage_with_the_refusal_under_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A failed point read names the partition its key lies in, in a store of
+/// several: the read finds the segment again by the key once it has failed
+/// (`State::part_read_failed`), so a finding that went wrong would name
+/// another's file. Each partition's file is damaged in turn, and read with
+/// nothing above it and under a live table that holds every key.
+#[test]
+fn a_failed_point_read_names_the_partition_of_its_key() {
+    let dir = scratch("named");
+    let opts = || Options {
+        partition_bytes: Some(2 << 20),
+        zpages: supdb::ZPages::Off,
+        ..plain()
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for i in 0..4_000u32 {
+        db.append(&k(i), &vec![(i % 251) as u8; 5_000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let parts = segments(&dir);
+    assert!(
+        parts.len() > 4,
+        "the premise: several partitions: {parts:?}"
+    );
+    let failed = |db: &Db| {
+        (0..4_000u32)
+            .find_map(|i| db.read_all(&k(i), vf(&mut |_| {})).err())
+            .map(|e| e.to_string())
+    };
+    for (len, name) in &parts {
+        let path = dir.join(name);
+        let pristine = std::fs::read(&path).unwrap();
+        // The first byte, of a walk through the file, that a read refuses
+        // and the open does not.
+        let mut found = false;
+        for at in (*len as usize / 3..*len as usize).step_by(*len as usize / 16) {
+            let mut bytes = pristine.clone();
+            bytes[at] ^= 0x5a;
+            std::fs::write(&path, &bytes).unwrap();
+            let Ok(mut db) = Db::open(&dir, opts()) else {
+                continue;
+            };
+            let Some(alone) = failed(&db) else {
+                continue;
+            };
+            assert!(alone.contains(name.as_str()), "{name} damaged: {alone}");
+            for i in 0..4_000u32 {
+                db.append(&k(i), b"above");
+            }
+            db.commit().unwrap();
+            let under = failed(&db).expect("the same byte, read under a live table");
+            assert!(under.contains(name.as_str()), "{name} damaged: {under}");
+            found = true;
+            break;
+        }
+        assert!(found, "the premise: a byte of {name} a point read refuses");
+        std::fs::write(&path, &pristine).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A settled store of one partition, closed: its directory and the
 /// partition's file name.
 fn settled(name: &str) -> (PathBuf, String) {
