@@ -3715,7 +3715,8 @@ fn a_log_of_several_files_is_read_as_the_device_holds_it() {
 /// of ordered ingest the open finishes: a sync of the store's that answers
 /// `Ok`, the open's or the one after, covers what the open read of it, and
 /// one that cannot says so. The loss comes once the open has returned, or inside it,
-/// at its first sync.
+/// at its first sync, with nothing for the open to remove and with a temp
+/// name that is, before which it makes what it read durable.
 #[test]
 fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -3728,6 +3729,7 @@ fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
                 ("older", true),
                 ("live", true),
                 ("all", true),
+                ("all and a temp name", true),
                 ("torn", true),
                 ("run", true),
                 ("run copied", false),
@@ -3792,6 +3794,9 @@ fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
                         .open(d.join(&logs[0]))
                         .unwrap();
                     std::io::Write::write_all(&mut f, &[7; 40]).unwrap();
+                }
+                if lost.ends_with("temp name") {
+                    std::fs::write(d.join("seal-00009999.tmp"), b"").unwrap();
                 }
                 // Another party's sync, told the failure.
                 let mine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
