@@ -118,6 +118,12 @@ the open, and refuses a newer one by its version.
   one crate fewer.
 - An open makes the commits it replays durable before it returns, under every
   sync policy. An open after a killed buffered store takes longer by that write.
+- `Blob::read_all_hashed`, `read_all_fixed_hashed` and `count_hashed`, and
+  `FlatIndex::with_lookup_hashed`, `read_fixed_hashed` and `lookup_full_hashed`,
+  take the key's hash as a `flatindex::IndexHash`, which `blob.key_hash()` gives:
+  `blob.key_hash().map(|h| h.hash(key))`. A segment written now is hashed under a
+  seed of its own, so the number `flatindex::key_hash` gives finds none of its
+  keys; passing one no longer compiles.
 
 ### Removed or renamed
 
@@ -130,6 +136,15 @@ the open, and refuses a newer one by its version.
   `Reader::form_choices` are gone.
 - `ordindex::OrdIndex::open` is no longer public: open a store, or map a file with
   `MmapBytes::open`.
+- `Blob::lookup_hashed` is gone: call `Blob::lookup` or `Blob::with_lookup`.
+- `ordindex::Builder::finish_from`, `OrdIndex::seek_in`, `OrdIndex::top_key_at`
+  and `OrdIndex::heads_all_resident` are no longer public: call
+  `Builder::finish` and `OrdIndex::seek`.
+- `FlatIndex::decode_record`, `rank_for`, `dir_entries`, `dir_slot_of`,
+  `spare_dir`, `slot_for_insert`, `slot_value` and `set_bump`,
+  `FenceView::region_len`, `flatindex::is_block_section` and
+  `flatindex::decode_blocks` are no longer public: read a key section through
+  `Blob`, or by `FlatIndex::lookup` and `FlatIndex::with_lookup`.
 
 ### Fixed
 

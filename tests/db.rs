@@ -31311,7 +31311,7 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
         let blob = supdb::Blob::open(supdb::VecBytes(b.clone())).unwrap();
         let key_off = blob.index_offset() as usize;
         let hdr = supdb::flatindex::Header::parse(&b[key_off..]).unwrap();
-        let tag = ((blob.key_hash().unwrap().hash(key) >> 56) | 1) << 56;
+        let tag = ((blob.key_hash().unwrap().hash(key).bits() >> 56) | 1) << 56;
         assert_eq!(blob.count(key).unwrap(), 1, "premise: the piece holds it");
         for s in b[key_off + hdr.hash_off..][..hdr.hash_cap * 8]
             .as_chunks_mut::<8>()

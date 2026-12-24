@@ -3102,7 +3102,12 @@ impl<B: Bytes> Blob<B> {
     /// `read_all` for a key whose index hash (`Blob::key_hash`) the
     /// caller has taken: a point read over a partition and its pieces
     /// hashes the key once for all of them.
-    pub fn read_all_hashed<F: FnMut(&[u8])>(&self, key: &[u8], h: u64, f: F) -> crate::Result<u64> {
+    pub fn read_all_hashed<F: FnMut(&[u8])>(
+        &self,
+        key: &[u8],
+        h: flatindex::IndexHash,
+        f: F,
+    ) -> crate::Result<u64> {
         let Some((sec, idx)) = self.flat() else {
             return self.read_all(key, f);
         };
@@ -3120,7 +3125,7 @@ impl<B: Bytes> Blob<B> {
     pub fn read_all_fixed_hashed<F: FnMut(&[u8])>(
         &self,
         key: &[u8],
-        h: u64,
+        h: flatindex::IndexHash,
         f: &mut F,
     ) -> crate::Result<u64> {
         if let Some((sec, idx)) = self.flat() {
@@ -3142,7 +3147,7 @@ impl<B: Bytes> Blob<B> {
     pub(crate) fn find_fixed_hashed(
         &self,
         key: &[u8],
-        h: u64,
+        h: flatindex::IndexHash,
     ) -> Option<Option<crate::flatindex::CompactFixed<'_>>> {
         let (sec, idx) = self.flat()?;
         idx.find_fixed_hashed(sec, key, h)
@@ -3151,14 +3156,38 @@ impl<B: Bytes> Blob<B> {
     /// `read_all_hashed`, never inlined (`read_all_fixed_hashed`).
     #[cold]
     #[inline(never)]
-    fn read_all_hashed_apart<F: FnMut(&[u8])>(&self, key: &[u8], h: u64, f: &mut F) -> Result<u64> {
+    fn read_all_hashed_apart<F: FnMut(&[u8])>(
+        &self,
+        key: &[u8],
+        h: flatindex::IndexHash,
+        f: &mut F,
+    ) -> Result<u64> {
         self.read_all_hashed(key, h, f)
             .map_err(std::io::Error::from)
     }
 
-    /// How the key index hashes a key (`flatindex::KeyHash`): the hash a
-    /// caller of the `_hashed` reads takes, under this file's seed. `None`
-    /// for a file with no key index.
+    /// How the key index hashes a key (`flatindex::KeyHash`): what gives the
+    /// `_hashed` reads their word, under this file's seed. `None` for a file
+    /// with no key index.
+    ///
+    /// ```no_run
+    /// fn twice<B: supdb::Bytes>(b: &supdb::Blob<B>, key: &[u8]) -> supdb::Result<u64> {
+    ///     let Some(kh) = b.key_hash() else {
+    ///         return b.count(key);
+    ///     };
+    ///     let h = kh.hash(key);
+    ///     Ok(b.count_hashed(key, h)? + b.read_all_hashed(key, h, |_| {})?)
+    /// }
+    /// ```
+    ///
+    /// A number is no such word, and the hash of a file from before seeds is
+    /// one in no other file:
+    ///
+    /// ```compile_fail
+    /// fn bare<B: supdb::Bytes>(b: &supdb::Blob<B>, key: &[u8]) -> supdb::Result<u64> {
+    ///     b.count_hashed(key, supdb::flatindex::key_hash(key))
+    /// }
+    /// ```
     #[inline]
     pub fn key_hash(&self) -> Option<flatindex::KeyHash> {
         indexed!(self, |_sec, idx| Some(idx.key_hash()), None)
@@ -3170,7 +3199,7 @@ impl<B: Bytes> Blob<B> {
     /// its values answers as damage.
     #[cfg(not(target_family = "wasm"))]
     #[inline]
-    pub(crate) fn tomb_hashed(&self, key: &[u8], h: u64) -> Option<bool> {
+    pub(crate) fn tomb_hashed(&self, key: &[u8], h: flatindex::IndexHash) -> Option<bool> {
         let tomb = |exts: &[Ext], _: &[u8]| exts.iter().any(|e| e.is_tombstone());
         indexed!(
             self,
@@ -3434,7 +3463,7 @@ impl<B: Bytes> Blob<B> {
 
     /// `count` for a key whose index hash (`Blob::key_hash`) the
     /// caller has taken.
-    pub fn count_hashed(&self, key: &[u8], h: u64) -> crate::Result<u64> {
+    pub fn count_hashed(&self, key: &[u8], h: flatindex::IndexHash) -> crate::Result<u64> {
         let Some((sec, idx)) = self.flat() else {
             return self.count(key);
         };

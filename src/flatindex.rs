@@ -2785,11 +2785,11 @@ pub enum KeyHash {
 impl KeyHash {
     /// `key`'s hash in a section of this kind.
     #[inline(always)]
-    pub fn hash(&self, key: &[u8]) -> u64 {
-        match self {
+    pub fn hash(&self, key: &[u8]) -> IndexHash {
+        IndexHash(match self {
             KeyHash::Fnv => key_hash(key),
             KeyHash::Seeded(s) => s.hash(key),
-        }
+        })
     }
 
     /// The seed, where the hash is keyed.
@@ -2798,6 +2798,24 @@ impl KeyHash {
             KeyHash::Fnv => None,
             KeyHash::Seeded(s) => Some(*s),
         }
+    }
+}
+
+/// A key's hash in one file's key index, as the reads that take it want it
+/// (`Blob::read_all_hashed`). `KeyHash::hash` alone makes one, since a hash
+/// taken any other way, `key_hash` of a file with a seed among them, finds
+/// no key. It is of the file whose `Blob::key_hash` took it, and in another
+/// file it finds none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct IndexHash(u64);
+
+impl IndexHash {
+    /// The hash as the index's slots use it: the tag from the top byte, the
+    /// first slot from the rest.
+    #[inline(always)]
+    pub fn bits(self) -> u64 {
+        self.0
     }
 }
 
@@ -3166,7 +3184,7 @@ impl FlatIndex {
         &self,
         sec: S,
         key: &[u8],
-        h: u64,
+        h: IndexHash,
         f: impl FnOnce(&[Ext], &'a [u8]) -> R,
     ) -> Option<R> {
         self.with_lookup_or(sec, key, h, f, || None)
@@ -3182,12 +3200,13 @@ impl FlatIndex {
         &self,
         sec: S,
         key: &[u8],
-        h: u64,
+        h: IndexHash,
         f: impl FnOnce(&[Ext], &'a [u8]) -> R,
         unread: impl Fn() -> Option<R>,
     ) -> Option<R> {
         let hash = sec.part(self.hash.0, self.hash.1)?;
         let recs = sec.part(self.recs.0, self.recs.1)?;
+        let h = h.bits();
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = first_slot(h, self.mask);
         for _ in 0..self.hash_cap {
@@ -3239,10 +3258,11 @@ impl FlatIndex {
         &self,
         sec: &'a [u8],
         key: &[u8],
-        h: u64,
+        h: IndexHash,
     ) -> Option<Option<CompactFixed<'a>>> {
         let hash = sec.get(self.hash.0..self.hash.1)?;
         let recs = sec.get(self.recs.0..self.recs.1)?;
+        let h = h.bits();
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = first_slot(h, self.mask);
         for _ in 0..self.hash_cap {
@@ -3277,7 +3297,7 @@ impl FlatIndex {
         &self,
         sec: &[u8],
         key: &[u8],
-        h: u64,
+        h: IndexHash,
         f: &mut impl FnMut(&[u8]),
     ) -> Option<u64> {
         Some(match self.find_fixed_hashed(sec, key, h)? {
@@ -3296,9 +3316,10 @@ impl FlatIndex {
         &self,
         sec: S,
         key: &[u8],
-        h: u64,
+        h: IndexHash,
     ) -> Option<(Exts<'a>, &'a [u8])> {
         let hash = sec.part(self.hash.0, self.hash.1)?;
+        let h = h.bits();
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = first_slot(h, self.mask);
         // Bounded by the table size: a full table would otherwise spin here,
@@ -3497,7 +3518,7 @@ impl FlatIndex {
     /// store into. Returns the slot's byte offset within the section.
     pub fn slot_of(&self, sec: &[u8], key: &[u8]) -> Option<usize> {
         let hash = sec.get(self.hash.0..self.hash.1)?;
-        let h = self.key_hash.hash(key);
+        let h = self.key_hash.hash(key).bits();
         let tag = ((h >> 56) | 1) & 0xff;
         let mut s = first_slot(h, self.mask);
         for _ in 0..self.hash_cap {

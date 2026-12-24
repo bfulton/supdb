@@ -3721,7 +3721,7 @@ fn a_slot_that_is_not_lent_is_damage_and_not_no_key() {
         .iter()
         .position(|s| {
             let s = u64::from_le_bytes(*s);
-            s != 0 && s >> 56 == ((h >> 56) | 1) && (s & ((1 << 56) - 1)) == rec
+            s != 0 && s >> 56 == ((h.bits() >> 56) | 1) && (s & ((1 << 56) - 1)) == rec
         })
         .expect("the key's slot");
     let opts = BlobOptions {
@@ -3781,5 +3781,58 @@ fn a_row_outside_its_section_is_named_and_not_a_piece() {
             said.contains("a checksum row outside its section"),
             "{said}"
         );
+    }
+}
+
+/// A file from before seeds and one written now, each read through the word
+/// its own `Blob::key_hash` gives: every key answers what the read that hashes
+/// for itself does. The other file's hash is another word and finds none.
+#[test]
+fn the_word_of_a_files_own_hash_finds_its_keys() {
+    use supdb::flatindex::KeyHash;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    for (store, seeded) in [("v0.1.0/files-clear", false), ("v4/files-clean", true)] {
+        let mut keys = 0;
+        for f in std::fs::read_dir(root.join(store).join("store")).unwrap() {
+            let path = f.unwrap().path();
+            if path.extension().is_none_or(|e| e != "sup") {
+                continue;
+            }
+            let blob = Blob::open(VecBytes(std::fs::read(&path).unwrap())).unwrap();
+            let own = blob.key_hash().expect("a key index");
+            assert_eq!(own.seed().is_some(), seeded, "{}", path.display());
+            let other = match own {
+                KeyHash::Fnv => KeyHash::Seeded(supdb::flatindex::Seed::from_words([1, 2])),
+                KeyHash::Seeded(_) => KeyHash::Fnv,
+            };
+            let mut all = Vec::new();
+            blob.scan_counts(b"", usize::MAX, |k, _| {
+                all.push(k.to_vec());
+                true
+            })
+            .unwrap();
+            for k in &all {
+                let (mut want, mut got) = (Vec::new(), Vec::new());
+                let n = blob
+                    .read_all(k, common::vf(&mut |v| want.push(v.to_vec())))
+                    .unwrap();
+                let h = own.hash(k);
+                assert_eq!(
+                    blob.read_all_hashed(k, h, common::vf(&mut |v| got.push(v.to_vec())))
+                        .unwrap(),
+                    n
+                );
+                assert_eq!(got, want);
+                assert_eq!(
+                    blob.read_all_fixed_hashed(k, h, &mut |_: &[u8]| {})
+                        .unwrap(),
+                    n
+                );
+                assert_eq!(blob.count_hashed(k, h).unwrap(), n);
+                assert_eq!(blob.count_hashed(k, other.hash(k)).unwrap(), 0);
+                keys += usize::from(n > 0);
+            }
+        }
+        assert!(keys > 100, "the premise, {store}'s keys: {keys}");
     }
 }
