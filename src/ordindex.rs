@@ -819,6 +819,9 @@ impl OrdIndex {
         if heads_at != HEADER || heads_at.checked_add(want) != Some(body) {
             facts_fill(heads_at, want, body, rd(FACTS_AT), rd(FACTS_LEN_AT))?;
         }
+        if !paged && !in_order(&whole[HEADER..HEADER + want], uniform_len.is_some()) {
+            return Err(bad("its heads are out of order"));
+        }
         let top = if paged {
             Vec::new()
         } else {
@@ -2002,6 +2005,20 @@ pub(crate) enum Stands {
     At(usize, bool),
     /// At one of these ranks, none of whose records reads, or just past them.
     Among(std::ops::Range<usize>),
+}
+
+/// Whether `heads` are in the order every search takes them to be in: none
+/// below the one before it, and none its equal where each is a whole key. A
+/// pass with no branch a head, over bytes the checksum has just read.
+fn in_order(heads: &[u8], whole: bool) -> bool {
+    let (mut last, mut falls, mut ties) = (0, false, false);
+    for (i, h) in heads.as_chunks::<HEAD>().0.iter().enumerate() {
+        let h = u64::from_be_bytes(*h);
+        falls |= h < last;
+        ties |= h == last && i > 0;
+        last = h;
+    }
+    !falls && !(whole && ties)
 }
 
 /// Two slices of one short length compared in place, a word at a time
