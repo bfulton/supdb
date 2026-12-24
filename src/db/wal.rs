@@ -1410,6 +1410,17 @@ impl Wal {
         }
     }
 
+    /// Whether the log file at `path` begins with a header that says it is
+    /// laid in pages (`WAL_PAGED`), as this release and v0.1.0 write one and
+    /// no store of format version 1 has: a log of a store with slots.
+    pub(super) fn of_slots(path: &Path) -> Result<bool> {
+        let mut head = Vec::new();
+        vault::open(path)?
+            .take(WAL_MAGIC.len() as u64)
+            .read_to_end(&mut head)?;
+        Ok(Wal::head_len(&head).is_some() && wal_paged(&head))
+    }
+
     /// Take a retired file as the new WAL: write a fresh header over its
     /// old one and rename it into place, in that order, so that a process
     /// that dies between the two leaves no log file under a header of

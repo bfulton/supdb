@@ -789,9 +789,8 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
     assert_eq!(listing(&d), before);
     // A store whose creation wrote its data file and whose slots are
     // emptied since -- a creation writes its first slot before it returns,
-    // so no crash leaves this -- has no slot to read, and nothing beside it
-    // that only a slot names: refused as a store from before manifests,
-    // format version 1, which this release does not read, and left as
+    // so no crash leaves this -- has no slot to read: refused by the name of
+    // its log file, laid in pages as a store with slots has it, and left as
     // found.
     let d = scratch(&format!("{tag}no-slot-new"));
     let d = kill(Db::create(&d, small(true)).unwrap(), &d);
@@ -802,6 +801,19 @@ fn a_data_file_beside_no_slot_is_refused_and_a_creations_alone_is_swept_in(
     let e = Db::open(&d, small(true))
         .err()
         .expect("no slot beside an empty data file");
+    assert!(
+        e.to_string().contains("no manifest slot can be read")
+            && e.to_string().contains("wal-00000000"),
+        "{e}"
+    );
+    assert_eq!(listing(&d), before);
+    // With a log not laid in pages it is a store from before manifests, of
+    // format version 1, which this release does not read.
+    let log = d.join("wal-00000000");
+    assert!(log.exists());
+    std::fs::write(log, b"SUPDBWL\x04").unwrap();
+    let before = listing(&d);
+    let e = Db::open(&d, small(true)).err().expect("an older log");
     assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
     assert!(
         e.to_string().starts_with(&format!(

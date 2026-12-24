@@ -9242,7 +9242,8 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
 /// open and the creation are refused and the directory left as found, with
 /// the log's commits in it, of files and in one file, in the clear and under a
 /// cipher, before a flush and after one; and the slots put back, every commit
-/// reads.
+/// reads. The open names the log file that stands, where nothing else says
+/// that a slot did.
 #[test]
 fn a_store_whose_slots_are_gone_is_no_unfinished_creation() {
     for (name, opts) in [("slots-gone", base()), ("slots-gone-one", one(base()))]
@@ -9287,6 +9288,13 @@ fn a_store_whose_slots_are_gone_is_no_unfinished_creation() {
             let before = listing(&d);
             let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
             assert_ne!(e.kind(), supdb::ErrorKind::NoStore, "{tag}: {e}");
+            assert!(
+                e.to_string().contains("no manifest slot can be read"),
+                "{tag}: {e}"
+            );
+            if !flushed {
+                assert!(e.to_string().contains("wal-00000000"), "{tag}: {e}");
+            }
             let e = Db::create(&d, opts.clone()).map(drop).unwrap_err();
             assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{tag}: {e}");
             assert!(listing(&d) == before, "{tag}: the directory changed");

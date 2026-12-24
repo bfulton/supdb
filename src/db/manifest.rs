@@ -3135,6 +3135,12 @@ mod store_format {
                 for n in &m.names {
                     let _ = std::fs::remove_file(d.join(n));
                 }
+                // Nor a log laid in pages, which is one's too.
+                for n in vault::names(&d).unwrap() {
+                    if Db::log_id(&n).is_some() {
+                        std::fs::write(d.join(n), WAL_MAGIC).unwrap();
+                    }
+                }
             }
             let before = the_directory(&d);
             let e = Db::open(&d, Options::default())
