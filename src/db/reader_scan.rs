@@ -1554,9 +1554,7 @@ impl Reader {
             .census(rd, |f| of_state(&mut seen, &f.forms.0));
         self.shared.retired.census(rd, |b| {
             rets_n += 1;
-            if !b.forms_moved.load(AtomicOrdering::Relaxed) {
-                of_state(&mut seen, &b.forms);
-            }
+            of_state(&mut seen, &b.forms);
             let sp = b.snap.load(AtomicOrdering::Relaxed);
             if !sp.is_null() && seen.snaps.insert(sp as usize) {
                 // SAFETY: as the state's forms above.

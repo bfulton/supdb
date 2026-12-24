@@ -530,7 +530,6 @@ impl Db {
                 .collect();
             let state = State {
                 forms: Reader::forms_for(&segs),
-                forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(0),
                 forms_at: AtomicUsize::new(FORMS_AT_NONE),
@@ -2733,7 +2732,6 @@ impl Db {
             .collect();
         let state = State {
             forms: Reader::forms_for(&segs),
-            forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(0),
             forms_at: AtomicUsize::new(FORMS_AT_NONE),

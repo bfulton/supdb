@@ -260,10 +260,6 @@ pub(super) struct State {
     /// start, and takes a null slot after it for a block with no unsealed
     /// key. What is taken back leaves a mark (`Reader::publish_marker`).
     pub(super) forms: Vec<Box<[AtomicPtr<CanonicalForm>]>>,
-    /// Whether the forms were carried into the state that
-    /// replaced this one, which owns them from then on: a retired state
-    /// whose forms moved frees none of them.
-    pub(super) forms_moved: std::sync::atomic::AtomicBool,
     /// This state's sorted unsealed keys, built by whichever
     /// handle wanted them first and adopted by the rest. A handle that
     /// builds its own sorts every unsealed key: at a hundred thousand
@@ -492,11 +488,7 @@ pub(super) struct StateParts {
 impl Drop for State {
     fn drop(&mut self) {
         // A state is freed past every pin that reaches it
-        // (`Pins::holds`), so nothing walks its forms now. Carried into the
-        // next state, they are its to free.
-        if self.forms_moved.load(AtomicOrdering::Relaxed) {
-            self.forms.clear();
-        }
+        // (`Pins::holds`), so nothing walks its forms now.
         drop(StateForms(std::mem::take(&mut self.forms)));
         let p = self.snap.load(AtomicOrdering::Relaxed);
         if !p.is_null() {
