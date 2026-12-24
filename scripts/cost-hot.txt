@@ -768,11 +768,9 @@ scan_at_probe::scans
 +land_many: supdb::db::Maint::join_z_finishes 0.00445
 +land_many: supdb::db::Maint::may_join 0.00376
 +land_many: supdb::db::Maint::merge_opts 0.0032
-+land_many: supdb::db::Maint::under_pieces 2.34
 +land_many: supdb::db::Reader::range_behind 35.8
 +land_many: supdb::db::Reader::whole_dead 0.00687
 +land: supdb::db::Maint::join_z_finishes 0.002
-+land: supdb::db::Maint::under_pieces 0.00695
 +land: supdb::db::Maint::write_slot 0.000707
 # An open checks what it trusts as it reads it: the key section's pieces, the
 # names of the directory by the kinds the store writes, and what the cache holds
