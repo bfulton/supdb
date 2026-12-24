@@ -1503,6 +1503,12 @@ such citation to its commit.
   sampler samples for a purchase no read is near. Done when the burst takes
   the faults of its fast reps in every rep, with the pass after it no
   slower.
+- [ ] **A cache's fill where the kernel has no page to give.** A fill of the
+  cipher's cache writes into a page of a memory file the kernel has yet to
+  give, so where it has none to give (strict overcommit) the process gets a
+  SIGBUS and not an error. Asking first with `MADV_POPULATE_WRITE` answers an
+  error, at a price a fill that is not measured in the suite. Done when the
+  read answers an error there, and a miss's price is read with the ask in.
 - [ ] **An ordered index in memory counted against the budget.** An open
   with no room to write an index keeps it in memory, about 8 bytes a key, for
   as long as the segment lives, and no line of the store's memory counts it.
