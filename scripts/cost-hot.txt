@@ -551,3 +551,4 @@ scan_at_probe::scans
 +land_many: supdb::blob::ReaderId::drop 3.92
 +land_many: supdb::blob::Sec::read 0.55
 +land_many: supdb::db::Seg::open_full 0.21
++land_many: core::ptr::drop_glue (over the engine) 0.092
