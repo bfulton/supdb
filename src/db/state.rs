@@ -2828,7 +2828,7 @@ impl<T> RetireList<T> {
             #[cfg(feature = "testing")]
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let (mut freed, mut bytes, mut held) = (0, 0, false);
+            let (mut kept, mut freed, mut bytes, mut held) = (0, 0, 0, false);
             // Of what is kept, the lowest tag, and the pin of the lowest
             // epoch that has no end, with the pin asked of last.
             let (mut low, mut open) = (u64::MAX, (usize::MAX, u64::MAX));
@@ -2858,6 +2858,7 @@ impl<T> RetireList<T> {
                         freed += 1;
                     }
                     Some(by) => {
+                        kept += 1;
                         held |= holds(&n._item);
                         low = low.min(n.epoch);
                         if by != asked_of {
@@ -2876,12 +2877,14 @@ impl<T> RetireList<T> {
                 }
                 p = next;
             }
-            self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
+            // What this sweep did not take, another has in its hands or a
+            // push is about to put here.
+            held |= self.len.fetch_sub(freed, AtomicOrdering::Relaxed) - freed > kept;
             if bytes > 0 {
                 self.bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
             }
             if first.is_null() {
-                return false;
+                return held;
             }
             if open.1 < low {
                 self.kept_by.store(open.0, AtomicOrdering::Relaxed);

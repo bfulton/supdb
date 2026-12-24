@@ -173,6 +173,34 @@ fn a_sweep_looks_again_where_another_came_while_it_held_the_list() {
     );
 }
 
+/// A sweep that takes what was pushed while another has the rest in its
+/// hands says that an item it asks of may be left: the other's are in the
+/// list as much as its own, whether it kept what it took or freed it.
+#[test]
+fn a_sweep_answers_for_what_another_has_in_its_hands() {
+    for (pin, what) in [(4, "kept"), (u64::MAX, "freed")] {
+        let drops: Arc<Vec<AtomicU8>> = Arc::new((0..2).map(|_| AtomicU8::new(0)).collect());
+        let list = super::RetireList::<Tracked>::new();
+        list.push(0, 5, Tracked(drops.clone(), 0));
+        let (looks, first) = (AtomicU8::new(0), |t: &Tracked| t.1 == 0);
+        list.sweep(&Oldest(|| {
+            // The first item in this sweep's hands, at its first look.
+            if looks.fetch_add(1, SeqCst) == 0 {
+                list.push(0, 5, Tracked(drops.clone(), 1));
+                assert!(
+                    list.sweep_holding(&Oldest(|| pin), first),
+                    "the second item {what}, the first in another's hands"
+                );
+                assert_eq!(drops[1].load(SeqCst), u8::from(pin > 5), "premise: {what}");
+            }
+            4
+        }));
+        assert_eq!(drops[0].load(SeqCst), 0, "premise: the first is held");
+        assert!(list.sweep_holding(&Oldest(|| 4), first), "in the list");
+        assert!(!list.sweep_holding(&Oldest(|| u64::MAX), first), "freed");
+    }
+}
+
 /// Four threads look up and fill the same ids at once: every lookup
 /// that finds an entry finds that id's value, and the cache's drop
 /// frees every entry, the duplicates two misses made included.
