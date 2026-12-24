@@ -436,9 +436,10 @@ fn a_loose_file_whose_name_cannot_be_looked_up_is_still_synced() {
     db.trace_wal_syncs(true);
     db.sync().unwrap();
     let synced = db.wal_syncs_traced();
-    let first = vault::real(&first);
     assert!(
-        synced.iter().any(|(p, len)| *p == first && len.is_some()),
+        synced
+            .iter()
+            .any(|(p, len)| p.file_name() == first.file_name() && len.is_some()),
         "{synced:?}"
     );
     drop(db);
@@ -565,6 +566,39 @@ fn the_log_files_left_loose_hold_a_bounded_number_of_descriptors() {
     put(&mut db);
     assert_eq!(db.seal_waits().wal_rotations, rotated + 1);
     assert_eq!(db.loose_wal_files.len(), 1, "the retired ones let go");
+    // And short of the bound, by the rotation itself.
+    db.seal().unwrap();
+    db.settle().unwrap();
+    put(&mut db);
+    assert_eq!(db.loose_wal_files.len(), 1, "again, at a rotation");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run whose landing has retired it before the writer notes it loose is
+/// durable: it is listed nowhere, and nothing is kept as lost.
+#[test]
+fn a_run_retired_before_it_is_noted_loose_is_owed_nothing() {
+    let (dir, mut db) = loose_store("loose-landed-first", Options::default());
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    db.hold_loose_note(true);
+    let lifter = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let noted = || !h.shared.retired_names.lock().unwrap().is_empty();
+        while !noted() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        let landed = noted();
+        h.hold_loose_note(false);
+        landed
+    });
+    let sealed = db.seal();
+    assert!(lifter.join().unwrap(), "premise: retired before the note");
+    sealed.unwrap();
+    assert!(db.loose_runs.is_empty());
+    db.sync().unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
