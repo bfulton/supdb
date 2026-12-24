@@ -25,20 +25,6 @@ such citation to its commit.
   the cap of `ZREBUILDS` rebuilds is not held across the return. Done when
   that state is carried or the return waits for it, and the form tests of
   `tests/zpages.rs` pass with the check at first read as the default.
-- [ ] **A store's thread that gives up its count before the store.** The
-  finish build's thread (`ZFinish::build`) makes its count (`Life`), the one
-  a crash and a drop wait for, as a local of its closure and holds the
-  store's `Shared` as a capture, so the count is given up first. Where the
-  store's own drop comes between the two the thread holds the last `Shared`
-  and tears the store down uncounted, at files past the return of whoever
-  waited for it: under a cipher the teardown opens an envelope (a run's
-  memory file unmapped, `vault::Mapped`) and the door's question panics the
-  thread, three times in the 200 seeds of `concurrent_range` under
-  `ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1
-  ZFUZZ_SYNCVARY=1` at `9bb9bcb0`; in the clear the same teardown asks
-  nothing. Done when the store's state goes while the thread is counted, at
-  every spawned closure that holds a `Shared` beside a `Life`, held by a
-  seam that parks a thread between the two drops.
 
 ### Encryption
 
@@ -1325,30 +1311,6 @@ such citation to its commit.
   the same. The spill is in a function the change reaches that is inlined
   into `scan`. Done when that function is named, the spill is taken out,
   `lag0_probe`'s `scan` reads 414,979 or less, and the bound is gone.
-- [ ] **Readers beside writers that no writer waits for.** Five tests in
-  `tests/db.rs` start readers that loop until a stop the writer sets when
-  its rounds are done, wait for none of them, and hold the sum of their
-  reads to a threshold:
-  `readers_on_threads_keep_answering_through_the_ordered_index`,
-  `readers_through_seals_and_merges`, `reader_threads_over_blocks_tuned`
-  (its lending arms wait once, mid-run, for a scan of each reader's),
-  `reader_handles_across_seals_see_every_value_once_and_in_order` and
-  `readers_on_threads_keep_answering_beside_three_frozen_tables`. A reader
-  given no core passes them where the others read enough, and all of them
-  starved fails them with nothing wrong. Five more cannot fail so and hold
-  nothing beside the writes: `a_retire_list_frees_each_item_once_and_never_early`
-  (`src/db.rs`), whose "never early" is checked in its sweepers' loop
-  alone; the fuzz's `run_concurrent`, whose every value check is its
-  readers'; and
-  `handles_share_the_table_and_the_writer_takes_it_back_round_after_round`
-  (`tests/share.rs`),
-  `handles_on_threads_write_one_live_table_and_every_write_lands` and
-  `handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole`
-  (`tests/shared.rs`), which wait for the watcher's first read after the
-  writers are joined. Each is read off its source; none has been run with
-  its readers starved. Done when each holds its readers' reads beside its
-  writes by a count the writer waits on, as `shared_table::Beside` does,
-  and fails with the wait taken out.
 - [ ] **A keyed read's cost a source.** Every hash of a key is under a
   seed, a table's its own and a file's drawn when the file is written
   (`docs/design.md`, "The segment"). A point read with
@@ -1676,12 +1638,12 @@ such citation to its commit.
   crash` beside `hostile leak 0 501 close`). Done when a crash frees the
   store's anonymous memory once its threads have ended, or its doc says what
   it keeps.
-- [ ] **The store's threads joined at close.** ThreadSanitizer reports the
-  `go_away` thread and the upkeep thread running after a test's store is
-  dropped (`tests/share.rs`, `tests/jobs_mapped.rs`;
-  `release/findings/unsafe.md` at `07dec03b`, US-9); `scripts/tsan.sh` reads
-  data races, so nothing fails. Done when `close` and `Drop` join both, or
-  each is said detached where it is spawned.
+- [ ] **The store's threads joined at close.** `scripts/tsan.sh` runs with
+  `report_thread_leaks=0`, for threads of a store that outlive its test. That
+  none runs past `close` or the drop is held in the library's own tests
+  (`no_thread_of_a_store_runs_past_its_close_or_its_drop`). Done when the
+  sanitizer reports thread leaks and the `tsan` group passes, or the script
+  says which thread it still leaves out and why.
 - [ ] **What a publish ships.** `publish = false` stands until the owner
   says otherwise. A publish with no `include` ships the suite, the documents
   and the web reader with the crate; `crate-type` names `cdylib`, so every
@@ -1702,17 +1664,6 @@ such citation to its commit.
   caller's to turn on or is held to the store's own memory, and a file cut
   short is an error at the read that reaches it, or stays `docs/rust.md`'s
   contract with the reason it costs a read to answer.
-- [ ] **A stopped store that cannot sleep.** Two shapes, found by reading
-  at `98277838` and not counted, keep the segment work's loop polling for
-  the life of the open once the seal queue is stopped (`Shared::wedge`):
-  under `Options::adaptive_shape`, `Maint::shape_if_read` returns early
-  under the stop and leaves `unshaped_wake` set, so a read after the stop
-  holds `Maint::idle_now` false; and a merge that finishes under the stop
-  is held at its landing (`seal_between_phases` reads `seals_stopped`), so
-  `compacting` stays non-empty until the close joins it. Neither gives a
-  wrong answer: only the sleep is lost. Done when a count says whether each
-  shape keeps the loop awake, and a stopped store in either sleeps, each
-  held by a test red without its fix.
 
 ### Tests, checks and tools
 
@@ -1869,28 +1820,6 @@ such citation to its commit.
   open's syncs with nothing failed, and fails each in turn: the open
   answers it, or the store opened keeps it, and the directory reopens to
   what the first store's calls returned.
-- [ ] **The owed slot after a kept failure, held by a test.** A slot a drain
-  wrote and left unsynced is synced after a failure is kept, at the drain's
-  answer, a settle's and the close, and the logs it covers are retired
-  behind it (`Maint::sync_owed_slot`; `docs/design.md`, "Crashes"). No test
-  builds that state. Done when one holds a slot owed (`Db::hold_owed_slot`),
-  keeps a failure of another seal's, and reads the
-  slot synced, its logs retired and the store reopened whole, with the
-  slot's own failed sync beside it retiring nothing.
-- [ ] **The wait for forced forms under a kept failure.** `Db::zpages_settle`
-  answers `Ok` under any form option but `ZPages::Always`, a failure kept
-  or not, where under `Always` it answers the kept failure as the settle
-  inside it does. Done when it answers one whatever the option, or is said
-  not to be among the calls that do.
-- [ ] **A creation's steps that are not syncs failed by a test.** A
-  creation refused at any step after its lock puts back what it made
-  (`put_back`), and `tests/power.rs` fails each of its syncs in turn. Its
-  other steps -- the names it makes and the rename of its first slot, and
-  after the store is made the cache's check and the upkeep thread's start
-  -- are put back by the same code, but nothing fails them: the power-cut
-  layer (`tests/cutfs`) fails syncs alone. Done when the layer fails a name
-  change by a rule as it fails a sync, and the test fails every step of a
-  creation, those after the store is made included.
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
   CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
   not print, so every ARM Linux row reads `unknown` and two machines share
@@ -1916,12 +1845,9 @@ such citation to its commit.
   them in flight at a crash, and the wake of the threads that park between
   turns survives its mutant. Done when each mutant fails.
 - [ ] **Two states of the settle no test builds.** A frozen batch cut by a
-  budget, and the cache's bind at the fill's check. Beside them, no test
-  fails a `State::keeps_short` that reads the position before the kept list:
-  in the seam that holds a freeze beside a look (`Db::look_inside_a_freeze`)
-  the look trims before the publish, where the order makes no difference.
-  Done when a test builds each and its mutant fails, or the path is shown
-  unreachable and removed.
+  budget, and the cache's bind at the fill's check. Done when a test
+  builds each and its mutant fails, or the path is shown unreachable and
+  removed.
 - [ ] **The hosted gates green on main.** Two hosted failures have a
   mechanism forced and fixed here and a hosted cause not named:
   `a_build_ahead_bought_while_in_flight_is_trusted_at_once_where_its_read_back_read_the_device`
