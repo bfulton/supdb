@@ -141,7 +141,7 @@ def foreign_file(f):
     return f.startswith(("./", "/usr/", "???"))
 
 
-# The heap a probe brings in glibc's place (bench/examples/heap), by the probe.
+# The heap a probe brings in glibc's place (bench/examples/probe_heap), by the probe.
 PROBE_HEAP = ("lag0_probe::heap::", "land_probe::heap::", "read_only::heap::")
 
 

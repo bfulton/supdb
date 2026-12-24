@@ -498,9 +498,9 @@ printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 5" "+a51: $of 2" "+a50: $
 [ "$(diffs a50 toggle "$OWN")" = 0 ] || fail "A: a line of another probe or function was taken for a second one"
 # The heap a landing probe brings is held as a library is, and another
 # function of the probe's as the engine is.
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 land_probe::heap::free bench/examples/heap/mod.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/base"
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,040,000 land_probe::heap::free bench/examples/heap/mod.rs; row 1,040,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a53"
-{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,300,000 land_probe::heap::free bench/examples/heap/mod.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a54"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 land_probe::heap::free bench/examples/probe_heap/mod.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/base"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,040,000 land_probe::heap::free bench/examples/probe_heap/mod.rs; row 1,040,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a53"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,300,000 land_probe::heap::free bench/examples/probe_heap/mod.rs; row 1,000,000 land_probe::rounds bench/examples/land_probe.rs; } >"$R/fx/a54"
 printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
 [ "$(diffs a53 toggle "$OWN")" = 1 ] && [ "$(grep 'GAINED: ' "$R/fx/a53.out" | cut -d' ' -f3-5)" = 'HOT GAINED: land_probe::rounds' ] ||
     fail "A: the probe's heap was not held as a library: $(cat "$R/fx/a53.out")"

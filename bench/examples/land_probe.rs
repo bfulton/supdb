@@ -27,7 +27,7 @@ use supdb::{Db, Options, Upkeep, ZPages};
 
 /// The probe's own heap, in glibc's place.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[path = "heap/mod.rs"]
+#[path = "probe_heap/mod.rs"]
 mod heap;
 /// Blocks of every power of two: `land_many` keeps too many for a page each.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -18,7 +18,7 @@ use supdb_bench::workload::{db_key_into, KeyDist, KeyGen, Payload, Permutation, 
 
 /// The probe's own heap, in glibc's place, with every block at a page's start.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[path = "heap/mod.rs"]
+#[path = "probe_heap/mod.rs"]
 mod heap;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const HEAP_LEAST: usize = 4096;
