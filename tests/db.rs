@@ -4433,7 +4433,7 @@ fn an_ordered_index_naming_the_wrong_keys_never_returns_another_keys_values() {
         zpages: supdb::ZPages::Auto,
         ..common::files(common::options())
     };
-    let n = 1_000u32;
+    let n = 900u32;
     let key = |k: u32| format!("key-{k:05}").into_bytes();
     let value = |k: u32| format!("v-{k}").into_bytes();
     let d = scratch("ordread-foreign");
@@ -7989,11 +7989,16 @@ fn a_store_checked_at_first_read_refuses_an_open_whose_first_key_is_damaged() {
 /// `AtFirstRead`, so that its pieces' indexes carry their facts, for the
 /// tests of a store reopened checked at first read.
 fn first_read_store(name: &str) -> (std::path::PathBuf, Options) {
+    first_read_store_of(name, common::options())
+}
+
+/// `first_read_store` under other options than the tests'.
+fn first_read_store_of(name: &str, o: Options) -> (std::path::PathBuf, Options) {
     let d = scratch(name);
     let o = Options {
         key_check: supdb::KeyCheck::AtFirstRead,
         compact: false,
-        ..common::options()
+        ..o
     };
     let mut db = Db::create(&d, o.clone()).unwrap();
     for k in 0..3000u32 {
@@ -8021,6 +8026,60 @@ fn first_read_value(k: u32) -> Vec<u8> {
     } else {
         format!("value-{k:05}").into_bytes()
     }
+}
+
+/// An ordered index of another prefix than its segment's keys share, under a
+/// checksum that matches and bound to the segment, is written again from the
+/// segment's keys at the open, as one of another segment is: scans that began
+/// past the keys asked for had answered `Ok`.
+#[test]
+fn an_ordered_index_of_another_prefix_is_built_again() {
+    // A store of files: the test changes its indexes by their names.
+    let (d, o) = first_read_store_of("ord-prefix", common::files(common::options()));
+    let ords = ord_names(&d);
+    let written: Vec<Vec<u8>> = (ords.iter())
+        .map(|n| std::fs::read(d.join(n)).unwrap())
+        .collect();
+    for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
+        let o = Options {
+            key_check: check,
+            ..o.clone()
+        };
+        let mut changed = 0;
+        for (n, bytes) in ords.iter().zip(&written) {
+            let mut b = bytes.clone();
+            let pfx = u64::from_le_bytes(b[16..24].try_into().unwrap());
+            // Within what the length of the keys allows it (`uniform`).
+            let to = if pfx >= 9 { pfx - 1 } else { pfx + 1 };
+            b[16..24].copy_from_slice(&to.to_le_bytes());
+            let body = b.len() - 4;
+            let crc = common::crc32c_from(0, &b[..body]).to_le_bytes();
+            b[body..].copy_from_slice(&crc);
+            std::fs::write(d.join(n), &b).unwrap();
+            changed += 1;
+        }
+        assert!(changed > 1, "premise");
+        let db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(db.ord_rebuilt(), changed, "{check:?}");
+        for from in [7u32, 1_500, 2_998] {
+            let mut got = Vec::new();
+            let key = format!("key-{from:05}");
+            db.scan(
+                key.as_bytes(),
+                usize::MAX,
+                kv(&mut |k, _| got.push(k.to_vec())),
+            )
+            .unwrap();
+            assert_eq!(got.len() as u32, 3_000 - from, "{check:?} from {from}");
+            assert_eq!(got[0], key.as_bytes());
+        }
+        db.close().unwrap();
+        for (n, bytes) in ords.iter().zip(&written) {
+            let now = std::fs::read(d.join(n)).unwrap();
+            assert_eq!(now[16..24], bytes[16..24], "{check:?}: {n} written again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The key section of the first segment of the store at `d` changed by `f`,

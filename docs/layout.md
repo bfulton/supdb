@@ -916,7 +916,7 @@ The finished file is linked under a `seg-`, `pcs-` or `par-` name, and gets its 
 |---|---|---|---|---|---|
 | 0 | 8 | u64 | magic | `0x3244524F44505553`; bytes `"SUPDORD2"` | Must equal it. |
 | 8 | 8 | u64 | `n` | Key count | Must equal the segment's `nkeys`. |
-| 16 | 8 | u64 | `pfx` | Common prefix length of the first and last key; 0 when `n` is 0 | Used. |
+| 16 | 8 | u64 | `pfx` | Common prefix length of the first and last key; 0 when `n` is 0 | Must be that of the segment's first and last key. |
 | 24 | 8 | u64 | `heads_at` | 64 | Must be 64. |
 | 32 | 8 | u64 | `uniform` | `L + 1` when every key has one length `L` and `L ≤ pfx + 8`; else 0 | 0 = none. Otherwise `pfx ≤ uniform − 1 ≤ pfx + 8`. |
 | 40 | 8 | u64 | `facts_at` | 0, or `64 + 8n` when facts follow | Both facts words 0: no facts. |
