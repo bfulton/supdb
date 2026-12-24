@@ -22964,6 +22964,7 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
             );
         }
         let waits = census(db, "room_piece_waits_n");
+        let by_bytes = db.seal_waits().frozen_byte_waits;
         // The plan let go once the writer is parked for it: the pieces
         // stand past the allowance before the load, and nothing lands
         // until then, so its first park is the pieces'.
@@ -22987,6 +22988,11 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
         assert!(
             census(db, "room_piece_waits_n") > waits,
             "{what}: the wait was the pieces'"
+        );
+        assert_eq!(
+            db.seal_waits().frozen_byte_waits,
+            by_bytes,
+            "{what}: and none for the frozen tables' bytes, of which there are none"
         );
     };
 
