@@ -2285,6 +2285,15 @@ impl<B: Bytes> Blob<B> {
         Ok(0)
     }
 
+    /// Whether a walk that found no key at `rank` is past the last one: damage
+    /// at a key's rank (`no_record`), which is never the walk's end.
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ends_at(&self, rank: usize) -> Result<()> {
+        self.no_record(rank).map(|_| ())
+    }
+
     /// What a walk that handed over `seen` keys answers at `rank`, where no
     /// record was read (`no_record`).
     #[cold]

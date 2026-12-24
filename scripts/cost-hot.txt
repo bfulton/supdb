@@ -901,3 +901,15 @@ scan_at_probe::scans
 +land_many: supdb::ordindex::OrdIndex::advise_random 0.0915
 +land_many: supdb::ordindex::OrdIndex::over 0.274
 +land_many: unlink_chunk.isra.0 7.37
+# A cut or a seek that stops at a record that does not read says so, and its
+# caller answers the damage: a test a cut of a copied block. The start of a scan
+# through the block cache is laid otherwise for it, 8 fewer an operation in
+# `scan_blocks`, and the scan costs one less in all.
++land: supdb::db::BuildCtx::copy_block 0.625
++land_many: supdb::db::BuildCtx::copy_block 1.24
++land: supdb::db::BuildCtx::materialize 0.032
++land_many: supdb::db::BuildCtx::materialize 0.074
++land: supdb::db::SnapBounds::cuts_of 0.04
++land_many: supdb::db::SnapBounds::cuts_of 0.0915
++scan,scan_long: supdb::db::Reader::scan 7.01
++work: supdb::db::Reader::scan 0.295

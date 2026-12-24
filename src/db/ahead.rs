@@ -172,6 +172,7 @@ impl SnapBounds {
         let keys = seg.blob.keys();
         let mut r = (b * CACHE_BLOCK).min(keys);
         let mut kbuf = Vec::new();
+        let lost = std::cell::Cell::new(None);
         // Through the form file where the handle reads it: each key's cut
         // by the fence and one group, the group the memo holds after the
         // first; over the heads and the raw records otherwise, each from
@@ -182,15 +183,23 @@ impl SnapBounds {
                 .get(i)
                 .ok_or_else(|| err("block cache: a snapshot bound did not resolve"))?;
             let same = if via_z {
-                let (c, at) = rd.cache_cut(seg, r, keys, k);
+                let (c, at) = cut_reads(seg, rd.cache_cut(seg, r, keys, k))?;
                 r = c;
                 r < keys && at == Ordering::Equal
             } else {
-                r = seg.ord.advance_below(r, k, |j| seg.raw().key_at(j));
+                r = seg.ord.advance_below(r, k, |j| key_or_lost(seg, j, &lost));
                 r < keys
                     && match seg.ord.whole_key_at(r, &mut kbuf) {
                         Some(w) => w == k,
-                        None => seg.raw().key_at(r) == Some(k),
+                        None => match seg.raw().key_at(r) {
+                            Some(at) => at == k,
+                            // Where the walk did not ask, its head is
+                            // already past the key's.
+                            None => {
+                                bounds_read(seg, &lost)?;
+                                false
+                            }
+                        },
                     }
             };
             self.cuts[i].store(((r as u32) << 1) | same as u32, AtomicOrdering::Relaxed);

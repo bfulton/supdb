@@ -1764,7 +1764,7 @@ impl Reader {
                 // The walk reaches the limit or the partition's end, cut
                 // where the next unsealed key falls inside it. A rank that
                 // does not resolve sorts as "not less", the rule the seek
-                // uses, so damage widens the cut rather than moving it.
+                // uses, and the cut that lands on one is the damage.
                 let end = rank.saturating_add(limit - seen).min(keys);
                 let next = unsealed.peek(mc);
                 let (bound, at_bound) = match next {
@@ -1797,6 +1797,11 @@ impl Reader {
                 let Some((uk, sk)) = next else { break };
                 let same = rank < keys && at_bound == Ordering::Equal;
                 if !same {
+                    // Ahead of the fence's word: the keys past a record that
+                    // does not read are this partition's, whatever `uk` is.
+                    if at_bound == Ordering::Less {
+                        lost_at(seg, rank)?;
+                    }
                     if seg.hi.as_ref().is_some_and(|h| uk >= h.as_slice()) {
                         break;
                     }
@@ -2026,6 +2031,13 @@ impl Reader {
             rank: usize,
             key: Option<&'a [u8]>,
         }
+        impl Cur<'_> {
+            /// Whether the piece has no key left: one whose record does not
+            /// read is none that is spent.
+            fn spent(&self) -> bool {
+                self.key.is_none() && self.rank >= self.seg.blob.keys()
+            }
+        }
         // The level-0 cursors. With every piece aligned to a partition
         // they are the pieces over the range the walk is in, seeked to
         // its start there and re-seeked when it crosses into the next
@@ -2067,6 +2079,7 @@ impl Reader {
         while pi < np {
             let s = &parts[pi];
             let w = self.pwalk_seek(s, s.cursor_from(from));
+            w.stands()?;
             let has = w.key().is_some();
             pw = Some(w);
             if has || routed {
@@ -2089,24 +2102,28 @@ impl Reader {
             if padv {
                 padv = false;
                 if let Some(w) = pw.as_mut() {
-                    w.advance();
+                    w.advance()?;
                 }
                 while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
                     pi += 1;
                     self.scan_enter(pi);
                     self.pwalk_close(pw.take());
-                    pw = Some(self.pwalk_at(&parts[pi], 0));
+                    let w = self.pwalk_at(&parts[pi], 0);
+                    w.stands()?;
+                    pw = Some(w);
                 }
             }
             if routed {
                 while pw.as_ref().is_none_or(|w| w.key().is_none())
-                    && l0.iter().all(|c| c.key.is_none())
+                    && l0.iter().all(Cur::spent)
                     && pi + 1 < np
                 {
                     pi += 1;
                     self.scan_enter(pi);
                     self.pwalk_close(pw.take());
-                    pw = Some(self.pwalk_at(&parts[pi], 0));
+                    let w = self.pwalk_at(&parts[pi], 0);
+                    w.stands()?;
+                    pw = Some(w);
                     l0 = seek_l0(pi, parts[pi].lo.as_slice());
                 }
             }
@@ -2118,6 +2135,10 @@ impl Reader {
                     if next.is_none_or(|n| k < n) {
                         next = Some(k);
                     }
+                } else if !c.spent() {
+                    // Asked at the turn that needs the record: the scan whose
+                    // limit the key before it reached is whole.
+                    lost_at(c.seg, c.rank)?;
                 }
             }
             let snap = unsealed.peek(mc);
