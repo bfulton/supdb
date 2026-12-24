@@ -596,6 +596,7 @@ fn cmd_machine() -> i32 {
         cold_refused: vec![],
         cut: vec![],
         pass_limit_secs: None,
+        min_pass_secs: None,
         resumptions: vec![],
         keys: Default::default(),
         value_size: run::VALUE_SIZE,

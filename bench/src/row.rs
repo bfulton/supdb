@@ -367,6 +367,11 @@ pub struct Row {
     /// series. A row with one is no row of the series (`bench gate`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass_limit_secs: Option<f64>,
+    /// The least a pass of the run lasted, in seconds (`run::Plan::
+    /// min_pass_secs`): absent for a row from before rows said it, whose
+    /// passes had none or the first one (`gate::minimum`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pass_secs: Option<f64>,
     /// The sittings after the first of a resumed run (`Resumption`):
     /// empty, and absent, for a run in one sitting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -785,6 +790,7 @@ mod tests {
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
+            min_pass_secs: None,
             resumptions: vec![],
             keys: KeyShape::Numbered,
             value_size: crate::run::VALUE_SIZE,

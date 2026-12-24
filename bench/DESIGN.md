@@ -937,7 +937,7 @@ machine:
   virtualised, filesystem, device, read_ahead_kb, rotational, write_cache,
   mem_limit_bytes
 keys, value_size, compress, commits, fresh_process, opened
-asked, pass_limit_secs, cut, left_out, resumptions
+asked, min_pass_secs, pass_limit_secs, cut, left_out, resumptions
 killed, memory_killed, cold_refused
 measurements[]:
   workload, arm, guarantee, size, quantity, unit, samples[]
@@ -1134,7 +1134,7 @@ measurement, and a person should know which. It sees large drift and not a
 tenth ([what it can see](EVIDENCE.md#what-the-series-gate-can-see)).
 
 A row is history to another only where the passes of both were held to the
-[minimum](#the-minimum-pass), or of neither: a longer pass writes more, and
+same [minimum](#the-minimum-pass), or of neither to one: a longer pass writes more, and
 every pass after it on that store reads what it wrote. A cell with fewer than
 ten such rows of its class behind it has no band. A row none
 of whose engine cells has a band is *not judged*, and `bench gate` says how many

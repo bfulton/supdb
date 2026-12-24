@@ -46,6 +46,8 @@ GIB = 1 << 30
 RUNS, RED, REFUSED = 75, 1, 2
 # The rows of a class behind a cell before it is judged (`gate::WINDOW`).
 WINDOW = 10
+# The least a pass lasts, in seconds (`run::MIN_PASS_SECS`).
+MINIMUM = 0.1
 
 
 class Row:
@@ -325,7 +327,8 @@ def told(said):
 def of_its_class(row, runs):
     """The most rows of the series that could judge a row on one machine: of
     its scale, limit and keys, on one model of processor, and with their
-    passes held to the minimum, as a row that records seconds has them. The
+    passes held to the plan's minimum, which a row says, or records seconds
+    where it is from before rows said it (`gate::minimum`). The
     gate's class is narrower, so this many or fewer."""
     count = {}
     of = os.path.join(runs, row.scale)
@@ -335,9 +338,10 @@ def of_its_class(row, runs):
         with open(os.path.join(of, f)) as at:
             r = json.load(at)
         keys = "Ids" if row.asked("--keys") == "ids" else "Numbered"
-        if (r["machine"].get("mem_limit_bytes") or None, r.get("keys") or "Numbered") == (row.limit, keys) and any(
-            re.match(r"secs(_|$)", m["quantity"]) for m in r["measurements"]
-        ):
+        secs = any(re.match(r"secs(_|$)", m["quantity"]) for m in r["measurements"])
+        minimum = r.get("min_pass_secs", MINIMUM if secs else None)
+        of_row = r["machine"].get("mem_limit_bytes") or None, r.get("keys") or "Numbered", minimum
+        if of_row == (row.limit, keys, MINIMUM):
             on = r["machine"].get("cpu_model"), r["machine"].get("cpus")
             count[on] = count.get(on, 0) + 1
     return max(count.values(), default=0)
@@ -833,28 +837,30 @@ def self_test():
     # held to the minimum, stand on one machine.
     with tempfile.TemporaryDirectory() as t:
         n = 0
-        def bank(times, scale="quick", held="secs", cpu="A", limit=None, keys=None):
+        def bank(times, scale="quick", held="secs", cpu="A", limit=None, keys=None, says=None):
             nonlocal n
             os.makedirs(os.path.join(t, scale), exist_ok=True)
             for _ in range(times):
                 n += 1
                 with open(os.path.join(t, scale, f"{n}.json"), "w") as f:
                     json.dump({"machine": {"cpu_model": cpu, "cpus": 4, "mem_limit_bytes": limit},
-                               "keys": keys, "measurements": [{"quantity": held}]}, f)
+                               **({} if says is None else {"min_pass_secs": says}), "keys": keys, "measurements": [{"quantity": held}]}, f)
         w = all_["held-out"]
         nobody = lambda r: "nobody judges its cells" in judged_by(r, t)
         assert nobody(w) and of_its_class(w, t) == 0
-        for other in ({"held": "ops"}, {"scale": "full"}, {"limit": GIB}, {"keys": "Ids"}):
+        for other in ({"held": "ops"}, {"scale": "full"}, {"limit": GIB}, {"keys": "Ids"}, {"says": 0.2}, {"says": 0.0}):
             bank(WINDOW, **other)
             assert of_its_class(w, t) == 0, other
         assert of_its_class(all_["memory-to-1m"], t) == WINDOW and not nobody(all_["memory-to-1m"])
         bank(WINDOW - 1)
         bank(WINDOW - 1, cpu="B")
         assert of_its_class(w, t) == WINDOW - 1 and nobody(w)
-        bank(1, held="secs_3t")
+        bank(1, held="secs_3t", says=MINIMUM)
         assert of_its_class(w, t) == WINDOW and not nobody(w) and nobody(all_["first-version"])
     with open(os.path.join(HERE, "src", "gate.rs")) as f:
         assert f"pub const WINDOW: usize = {WINDOW};" in f.read()
+    with open(os.path.join(HERE, "src", "run.rs")) as f:
+        assert f"pub const MIN_PASS_SECS: f64 = {MINIMUM};" in f.read()
     assert [verdict(c)[0] for c in (0, 3, 1, 4, 2, 137)] == [True, True] + [False] * 4
     # A run's exit is written once it ended, and not where a signal cut it.
     with tempfile.TemporaryDirectory() as t:

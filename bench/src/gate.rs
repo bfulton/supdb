@@ -19,8 +19,8 @@
 //! either a win or a broken measurement, and a person should know which.
 //! Fewer than `MIN_HISTORY` prior rows, a full window: no band, the row is
 //! not judged, and the gate's last line says so (`Report::not_judged`),
-//! which is not a pass. A row whose passes were not held to the minimum
-//! length its own were (`minimum_kept`) is none of its history.
+//! which is not a pass. A row whose passes were held to another minimum
+//! length than its own, or to none, is none of its history (`minimum`).
 //!
 //! One thing stands between that rule and a verdict: the machine. A row
 //! is compared to rows of its class, and the class is the CPU model, the
@@ -354,7 +354,7 @@ pub struct Report {
     /// Prior rows found for this class and scale, after the window.
     pub prior_rows: usize,
     /// The rows of the class and scale that are no history of this one, their
-    /// passes held to a minimum and its own not, or the reverse (`history`).
+    /// passes held to another minimum than its own (`history`).
     pub other_minimum: usize,
     pub findings: Vec<Finding>,
     /// The row's kills, a retaken rep's among them: any one fails it.
@@ -949,20 +949,23 @@ pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
 /// The rows of a row's class, its history first and then those of the other
 /// minimum.
 fn by_minimum(row: &Row, runs: &Path) -> io::Result<(Vec<Row>, Vec<Row>)> {
-    let kept = minimum_kept(row);
+    let of = minimum(row);
     let all = of_class(row, runs)?;
-    Ok(all.into_iter().partition(|r| minimum_kept(r) == kept))
+    Ok(all.into_iter().partition(|r| minimum(r) == of))
 }
 
-/// Whether a row's passes were held to the minimum length
-/// (`run::MIN_PASS_SECS`): a row that holds them to it records their seconds,
-/// and one from before records none. A pass past its count writes more, which
-/// every pass after it on that store meets, so the two kinds of row read
-/// different stores at a small rung.
-pub fn minimum_kept(row: &Row) -> bool {
-    row.measurements
-        .iter()
-        .any(|m| crate::run::is_secs(&m.quantity))
+/// The minimum length the first rows held to one had, in seconds: they record
+/// their passes' seconds and not the minimum.
+const FIRST_MINIMUM: f64 = 0.1;
+
+/// The least a row's passes lasted, in seconds, or none for a row from before
+/// there was a minimum, which records no pass's seconds. A pass past its count
+/// writes more, which every pass after it on that store meets, so rows of two
+/// minimums read different stores at a small rung.
+pub fn minimum(row: &Row) -> Option<f64> {
+    let secs = |m: &crate::row::Measurement| crate::run::is_secs(&m.quantity);
+    let first = || row.measurements.iter().any(secs).then_some(FIRST_MINIMUM);
+    row.min_pass_secs.or_else(first)
 }
 
 /// Every row under `runs/<scale>/` in the same class as `row`, except `row`
@@ -1453,6 +1456,7 @@ mod tests {
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
+            min_pass_secs: None,
             resumptions: vec![],
             keys: Default::default(),
             value_size: crate::run::VALUE_SIZE,
@@ -1825,6 +1829,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -1934,6 +1939,7 @@ mod tests {
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
+                min_pass_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -2863,34 +2869,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A row whose passes were held to the minimum is judged by such rows
-    /// alone, and one from before it by those from before: ten of the other
-    /// kind are no window, however bad the row, and the gate says so, how
-    /// many it wants, and neither passes nor fails it.
+    /// A row is judged by the rows of its own minimum alone: ten of another
+    /// are no window, however bad the row, and the gate says so, how many it
+    /// wants, and neither passes nor fails it. A row that records seconds and
+    /// no minimum had the first one, and one that records neither had none.
     #[test]
     fn a_row_of_another_minimum_is_not_history() {
-        let kept = |mut r: Row| {
+        let held = |mut r: Row, said: Option<f64>| {
             let mut m = r.measurements[0].clone();
             (m.quantity, m.unit) = ("secs".into(), "s".into());
             m.samples = vec![crate::run::MIN_PASS_SECS; 5];
             r.measurements.push(m);
+            r.min_pass_secs = said;
             r
         };
+        // By what the row says, or by what it is read as.
+        const LONGER: Option<f64> = Some(0.2);
+        let of = |r: Row, min: Option<f64>| match min {
+            None => r,
+            Some(m) if m == FIRST_MINIMUM => held(r, None),
+            _ => held(r, min),
+        };
         let bad = row("20260201T000000Z", 4, [10.0; 5], [50.0; 5]);
-        for held in [true, false] {
-            let of = |r: Row, held: bool| if held { kept(r) } else { r };
-            let new = of(bad.clone(), held);
-            assert_eq!(minimum_kept(&new), held);
+        assert_eq!(minimum(&held(bad.clone(), Some(0.0))), Some(0.0));
+        let now = Some(crate::run::MIN_PASS_SECS);
+        assert_eq!(minimum(&held(bad.clone(), now)), now);
+        assert_eq!(now, Some(FIRST_MINIMUM));
+        let first = Some(FIRST_MINIMUM);
+        for (own, other) in [
+            (first, None),
+            (None, first),
+            (first, LONGER),
+            (LONGER, first),
+        ] {
+            let new = of(bad.clone(), own);
+            assert_eq!(minimum(&new), own);
             let (dir, rows) = fixture(0);
             assert!(rows.is_empty());
-            let write = |held: bool, n: usize, month: u32| {
+            let write = |min: Option<f64>, n: usize, month: u32| {
                 for i in 0..n {
                     let utc = format!("2026{month:02}10T{i:02}0000Z");
                     let good = row(&utc, 4, [100.0, 101.0, 99.0, 100.5, 100.0], [5.0; 5]);
-                    of(good, held).write(&dir).unwrap();
+                    of(good, min).write(&dir).unwrap();
                 }
             };
-            write(!held, WINDOW, 1);
+            write(other, WINDOW, 1);
             let judge = || {
                 [gate(&new, &dir), gate_cut(&new, &dir, None)]
                     .map(|r| r.unwrap())
@@ -2907,12 +2930,12 @@ mod tests {
                 assert!(!text.contains("ok:"), "{text}");
             }
             // One short of a window of its own, and then a window.
-            write(held, WINDOW - 1, 2);
+            write(own, WINDOW - 1, 2);
             for (code, prior, _, text) in judge() {
                 assert_eq!((code, prior), (3, WINDOW - 1), "{text}");
                 assert!(text.ends_with("for want of 1 more\n"), "{text}");
             }
-            of(row("20260301T000000Z", 4, [100.0; 5], [5.0; 5]), held)
+            of(row("20260301T000000Z", 4, [100.0; 5], [5.0; 5]), own)
                 .write(&dir)
                 .unwrap();
             for (code, prior, other, text) in judge() {
