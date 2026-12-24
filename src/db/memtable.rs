@@ -4863,10 +4863,11 @@ impl MemTable {
     /// a run cut to no entry, which a read from before the cut reads on.
     #[inline(always)]
     pub(super) fn holds_none(&self) -> bool {
-        if self.slim_entries {
-            return self.slim.made.load(AtomicOrdering::Acquire) == 0;
+        match self.shared.as_deref() {
+            Some(st) => st.claimed.load(AtomicOrdering::Acquire) == 0,
+            None if self.slim_entries => self.slim.made.load(AtomicOrdering::Acquire) == 0,
+            None => self.entries.len() == 0,
         }
-        self.is_empty()
     }
 
     /// The `i`th write: the entry it wrote and whether it made it.
