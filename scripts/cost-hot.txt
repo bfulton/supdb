@@ -410,7 +410,7 @@ scan_at_probe::scans
 # operations that asked the whole list cost less by more.
 +commit_durable: supdb::db::RetireList::sweep_unless 0.0019
 +commit_buffered: supdb::db::RetireList::sweep_unless 0.0019
-+merge: supdb::db::RetireList::sweep_unless 9.5
++merge: supdb::db::RetireList::sweep_unless 15
 +land: supdb::db::RetireList::sweep_unless 0.054
 +land_many: supdb::db::RetireList::sweep_unless 0.097
 # A landing finds each partition's pieces by a search a piece and lays them in

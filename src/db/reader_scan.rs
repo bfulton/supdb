@@ -400,8 +400,10 @@ impl Reader {
                         w.seen = filed.len();
                     }
                 }
-                if grew > 0 {
-                    self.count_listed(pi, b, table, grew);
+                if grew > 0 && table.listed[b] == u32::MAX {
+                    self.list_built_bytes(pi, b, table, grew);
+                } else if grew > 0 {
+                    self.set_cache_bytes(self.fs().cache_bytes.get() + grew);
                 }
                 // This block's cold lines, and the next block's when the
                 // scan will cross into it, fetched while this one walks.

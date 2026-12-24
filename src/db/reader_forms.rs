@@ -3858,7 +3858,11 @@ impl Reader {
         self.list_built_bytes(p, b, table, bytes);
     }
 
-    /// `list_built` for a form whose size is known already.
+    /// `list_built` for a form whose size is known already. One that holds
+    /// nothing yet, a wide one made with no key filed, is on the list once
+    /// a scan sorts a key into it (`scan_blocks`): the list is what a form
+    /// is let go from, and what a carry of the tables counts by
+    /// (`carry_tables`).
     pub(super) fn list_built_bytes(
         &self,
         p: usize,
@@ -3869,16 +3873,8 @@ impl Reader {
         if self.opts.commit_forms() && self.slot.is_none() {
             self.mark_dirty(p, b, table);
         }
-        self.count_listed(p, b, table, bytes);
-    }
-
-    /// `bytes` more counted for a block's form, which is on the list from
-    /// its first: a wide form made with no key filed holds none, and is
-    /// listed once a scan sorts one in. The list is what a form is let go
-    /// from, and what a carry of the tables counts by (`carry_tables`).
-    pub(super) fn count_listed(&self, p: usize, b: usize, table: &mut BlockTable, bytes: usize) {
         self.set_cache_bytes(self.fs().cache_bytes.get() + bytes);
-        if bytes > 0 && table.listed[b] == u32::MAX {
+        if bytes > 0 {
             let mut built = self.fs().built.borrow_mut();
             table.listed[b] = built.len() as u32;
             built.push((p as u32, b as u32));
