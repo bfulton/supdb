@@ -8968,8 +8968,8 @@ fn a_loose_run_the_log_cannot_say_yet_is_answered_once_and_said() {
                 .find(|p| p.to_string_lossy().contains("direct"))
                 .expect("premise: the run's file");
             db.hold_seal_landing(true);
-            // Refused: a directory under the next file's name, or the live
-            // file away from its own.
+            // Refused: a directory under the next file's name, or the write
+            // of the live file's header.
             let (log, _, _) = db.wal_durable();
             let id: u64 = log
                 .to_string_lossy()
@@ -8979,11 +8979,10 @@ fn a_loose_run_the_log_cannot_say_yet_is_answered_once_and_said() {
                 .parse()
                 .unwrap();
             let next = d.join(format!("wal-{:08}", id + 1));
-            let aside = d.with_extension("aside");
             if frames {
                 std::fs::create_dir(&next).unwrap();
             } else {
-                std::fs::rename(&log, &aside).unwrap();
+                db.fail_next_wal_write(0);
             }
             if by_commit {
                 // Past the table's bytes, in values a run holds.
@@ -9000,12 +8999,13 @@ fn a_loose_run_the_log_cannot_say_yet_is_answered_once_and_said() {
                 assert!(!e.to_string().contains(KEPT), "{what}: {at}: {e}");
             };
             // The seal's refusal, and that of the step made behind it.
+            if !frames {
+                db.fail_next_wal_write(0);
+            }
             db.append(b"c", b"dropped-1");
             refused(answer(&mut db), "the first");
             if frames {
                 std::fs::remove_dir(&next).unwrap();
-            } else {
-                std::fs::rename(&aside, &log).unwrap();
             }
             db.append(b"c", b"dropped-2");
             refused(answer(&mut db), "the second");

@@ -2228,16 +2228,14 @@ impl Wal {
 
     /// A test's (`Db::fail_next_wal_sync`): the bytes no sync has covered
     /// made what a device that failed their writeback holds -- zeros in a
-    /// fresh file -- through a handle of its own, as `chain` writes, since
-    /// this one may be in append mode.
+    /// fresh file.
     #[cold]
     #[inline(never)]
     pub(super) fn lose_unsynced(&mut self) -> Result<()> {
         let from = self.synced.max(self.head);
         if self.written > from {
-            let mut f = vault::open_write(&self.path)?;
-            f.seek(SeekFrom::Start(from))?;
-            f.write_all(&vec![0u8; (self.written - from) as usize])?;
+            self.file
+                .write_all_at(&vec![0u8; (self.written - from) as usize], from)?;
         }
         Ok(())
     }
@@ -2714,18 +2712,6 @@ impl Wal {
         self.batch_at > self.held_from || self.written > self.synced.max(self.head)
     }
 
-    /// The header rewritten chained once no file before this one is
-    /// loose: through a handle of its own, since this one may be in append
-    /// mode, where a write lands at the end whatever the offset. The byte
-    /// reaches the device with the file's next sync, which is what follows
-    /// it (`Db::sync_wal`).
-    ///
-    /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite.
-    ///
-    /// Under a cipher the key is wrapped as of the kind, and the header is
-    /// written whole from the kind on, in one write inside its first
-    /// sector: a power loss before the sync leaves the loose header or the
-    /// chained one, each opening as itself (`Wal::sealed`).
     /// The link of the log file begun after this one (`vault::Link`):
     /// zeroes for a store in the clear, whose files hold none.
     pub(super) fn next_link(&self) -> vault::Link {
@@ -2734,6 +2720,17 @@ impl Wal {
             .map_or([0; vault::TAG_LEN], |e| e.next_link())
     }
 
+    /// The header rewritten chained once no file before this one is
+    /// loose: through the file's own handle, so that a store with no
+    /// descriptor to spare can sync. The byte reaches the device with the
+    /// file's next sync, which is what follows it (`Db::sync_wal`).
+    ///
+    /// `trace` is a test's (`Db::trace_wal_syncs`), told of the rewrite.
+    ///
+    /// Under a cipher the key is wrapped as of the kind, and the header is
+    /// written whole from the kind on, in one write inside its first
+    /// sector: a power loss before the sync leaves the loose header or the
+    /// chained one, each opening as itself (`Wal::sealed`).
     pub(super) fn chain(&mut self, trace: &mut Option<Vec<(PathBuf, Option<u64>)>>) -> Result<()> {
         if !self.loose {
             return Ok(());
@@ -2766,9 +2763,7 @@ impl Wal {
                 at + w.len()
             }
         };
-        let mut f = vault::open_write(&self.path)?;
-        f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
-        f.write_all(&head[..n])?;
+        self.file.write_all_at(&head[..n], WAL_HEAD.len() as u64)?;
         // The next write into page 0 names no less (`ride`).
         if self.enc.is_none() && self.run_end > 0 && self.paged {
             self.durable = known;
@@ -2798,8 +2793,8 @@ impl Wal {
     /// of ordered ingest closed before its first frame with records no
     /// sync had covered (`WAL_LOOSE_RUN`): the frames to come begin past
     /// the run's sequence numbers, and a replay that finds the run short
-    /// of them ends the log at this file's start. Through a handle of its
-    /// own, as `chain` rewrites it; it reaches the device no later than
+    /// of them ends the log at this file's start. Through the file's own
+    /// handle, as `chain` rewrites it; it reaches the device no later than
     /// the first frame's sync, and a header that never does is a file with
     /// no frame the device holds either.
     ///
@@ -2814,9 +2809,12 @@ impl Wal {
         if self.after_run {
             return Ok(());
         }
-        let mut f = vault::open_write(&self.path)?;
-        f.seek(SeekFrom::Start(WAL_HEAD.len() as u64))?;
-        f.write_all(&[WAL_LOOSE_RUN | if self.paged { WAL_PAGED } else { 0 }])?;
+        let kind = [WAL_LOOSE_RUN | if self.paged { WAL_PAGED } else { 0 }];
+        let at = WAL_HEAD.len() as u64;
+        if self.fail_next.is_some() {
+            return Err(self.fail_injected(at, &[], 0));
+        }
+        self.file.write_all_at(&kind, at)?;
         self.loose = true;
         self.after_run = true;
         Ok(())

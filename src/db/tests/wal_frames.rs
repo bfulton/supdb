@@ -496,6 +496,42 @@ fn a_file_begun_past_a_loose_run_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The first sync over a log file begun loose, and a run that closes loose
+/// before a file's first frame, write the file's header through the handle
+/// the log holds: neither looks the file up by its name, so neither asks
+/// for a descriptor.
+#[test]
+fn a_header_is_written_again_with_no_file_opened() {
+    for run in [false, true] {
+        let opts = Options {
+            direct_ingest: run,
+            ..Options::default()
+        };
+        let (dir, mut db) = loose_store(&format!("head-handle-{run}"), opts);
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        if !run {
+            db.rotate_wal().unwrap();
+        }
+        let path = db.wal_durable().0;
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        let kind = || std::fs::read(&away).unwrap()[WAL_MAGIC.len() - 1];
+        db.hold_seal_landing(true);
+        let sealed = if run { db.seal() } else { Ok(()) };
+        let said = kind();
+        db.hold_seal_landing(false);
+        sealed.unwrap();
+        let loose = if run { WAL_LOOSE_RUN } else { WAL_LOOSE };
+        assert_eq!(said, loose | WAL_PAGED, "run {run}");
+        db.sync().unwrap();
+        assert_eq!(kind(), WAL_CHAINED | WAL_PAGED, "run {run}");
+        std::fs::rename(&away, &path).unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// An open of v0.1.0's sealed log cuts the frames it holds back to their
 /// last whole batch (`wal_whole_end`), a pass of checksums over every one
 /// of them, only where a record may stand past where the log's records
