@@ -145,6 +145,10 @@ pub(super) struct StoreBytes {
     /// as the room was last read (`StoreBytes::grant`), the writer's and the
     /// handles'.
     pub(super) cache_grants: [AtomicUsize; 2],
+    /// What the block caches were granted past their own budget and have
+    /// not filled, together (`Reader::grant_to`): memory no reading of the
+    /// process sees and that a cache takes without asking.
+    pub(super) unfilled: OwnLine,
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -791,7 +795,7 @@ pub(super) fn room_reread(
     let Some(room) = shared.table_pool.2.as_ref() else {
         return;
     };
-    let reserve = merge_reserve(segs);
+    let reserve = merge_reserve(segs, opts.partition_limit(), opts.merges_most());
     room.ordered(&mut || {
         let top = opts.room_top(
             &shared.table_pool,

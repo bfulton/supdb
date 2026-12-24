@@ -1000,6 +1000,80 @@ fn a_grant_held_or_given_back_is_of_the_whole_budget() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A cache's own budget grows by steps of an eighth of what there is, and
+/// what one cache was granted and has not filled is out of every other's
+/// room, once: filled it is the reading's, and given back it is nobody's.
+#[test]
+fn a_cache_grows_by_steps_and_leaves_out_what_another_was_granted() {
+    let d = std::env::temp_dir().join(format!("supdb-next-steps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    const PAGE: u64 = 64 << 20;
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_budget(PAGE);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_auto_bytes: 1 << 20,
+        zpages: ZPages::Off,
+        zpages_inject: Some(inject.clone()),
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let unfilled = |db: &Db| db.shared.own().unfilled.load(AtomicOrdering::Acquire);
+    let step = (PAGE / 8) as usize;
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    let (in_a, in_b) = (a.entered(), b.entered());
+    let over = (1 << 20) + 1;
+    let op = db.op();
+    db.r.set_cache_bytes(over);
+    assert!(db.r.grow_auto_budget());
+    assert_eq!(db.r.cache_budget(), over + step, "a step and not the room");
+    assert_eq!(unfilled(&db), step);
+    // Half of it filled is half of it out of the next one's room, which the
+    // budget left holds nothing but.
+    db.r.set_cache_bytes(over + step / 2);
+    assert_eq!(unfilled(&db), step - step / 2);
+    inject.set_budget((step - step / 2) as u64);
+    a.set_cache_bytes(over);
+    assert!(!a.grow_auto_budget(), "room another cache was granted");
+    inject.set_budget(PAGE);
+    assert!(a.grow_auto_budget());
+    let left = (PAGE as usize - (step - step / 2)) / 8;
+    assert_eq!(a.cache_budget(), over + left, "a step of what is left");
+    assert_eq!(unfilled(&db), step - step / 2 + left);
+    // A fall of a cache's bytes is its to fill again; another handle's is
+    // counted beside it; a handle dropped lacks nothing.
+    a.set_cache_bytes(over + left);
+    assert_eq!(unfilled(&db), step - step / 2);
+    a.set_cache_bytes(over);
+    assert_eq!(unfilled(&db), step - step / 2 + left);
+    b.set_cache_bytes(over);
+    drop(in_a);
+    drop(a);
+    assert_eq!(unfilled(&db), step - step / 2);
+    assert!(b.grow_auto_budget());
+    drop(in_b);
+    drop(b);
+    assert_eq!(unfilled(&db), step - step / 2);
+    // What the store's room loses is off the grant, what another program
+    // came to hold with it, and back when the room is.
+    let own = |n: usize| db.shared.auto_cache_bytes.store(n, AtomicOrdering::Relaxed);
+    own(1 << 19);
+    assert_eq!(db.r.cache_budget(), over + step - (4 << 20));
+    db.r.set_cache_bytes(over);
+    assert_eq!(unfilled(&db), step - (4 << 20));
+    own(1 << 20);
+    assert_eq!(db.r.cache_budget(), over + step);
+    db.r.set_cache_bytes(over + 1);
+    assert_eq!(unfilled(&db), step - 1);
+    db.r.set_cache_bytes(0);
+    drop(op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A freeze carries no claim the forms were not published for: with no handle
 /// to publish for the writer leaves its blocks unpublished, and a state that
 /// called itself whole over them would have a reader take each for clean.

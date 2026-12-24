@@ -515,6 +515,18 @@ such citation to its commit.
   the key section's headers and leaves the rest to a verify paced behind the
   reads. Done when the open is level with the comparators with the passes
   after it no slower.
+- [ ] **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one
+  run in twenty-eight of three million keys is killed in `beside-rewrite`,
+  the group's anonymous memory going from 83 to 252 MB in 0.58 s (`sh
+  bench/scripts/ooc.sh 268435456 --arms supdb --top 3000000 --bottom
+  3000000 --reps 1` at `bfec7abd5`). No segment writer held a byte of
+  records or blocks there, over the 328 outputs of one run that finished.
+  The pass alone is not killed, in twenty-five runs. The kill at thirty
+  million keys under 332 MiB (*The bounded figure across what it turns
+  on*) is in the same pass. Candidates: the tables standing frozen; the
+  cached blocks an upkeep pass copies under a reader's pin, counted once it
+  publishes. Done when the owner is named by count and fifty runs in a row
+  end.
 - [ ] **The first read pass past memory beside the load's builds.** At 4.3
   times the bound the first pass of reads runs while the store finishes the
   form builds its load left, reading 260 to 900 MB in the background: its

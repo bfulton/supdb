@@ -2494,18 +2494,42 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// piece that meets two partitions is counted in each, and keys two
 /// inputs share are counted twice: the most, never less. Read with the
 /// room, once a table (`Options::room_top`).
+///
+/// And what the merges' writers hold of their outputs, `merges` of them at
+/// once (`Options::merges_most`): the smaller of an output's blocks and its records
+/// (`SegmentWriter::hold_records`), so of a range's the smaller of what its
+/// inputs have, and half an output, `limit` bytes, at the most.
+///
+/// It leaves out inputs with no block whose runs join into runs a block
+/// takes: the output's records are held then, with every run still inline
+/// among them. Where all join that is a key and an extent each, about three
+/// megabytes of a full partition of eight hundred bytes a key; where some
+/// join and the others stay inline, half an output at the most. Nothing
+/// known before the merge tells such inputs from those of any shuffled
+/// load, whose merges hold nothing. What a writer holds is counted from
+/// then on all the same: a reading of the platform taken while it stands
+/// has it among the others' anonymous bytes (`Options::room_top`), and
+/// what it grew by between two readings in the step (`Room::stepped`).
 #[cold]
 #[inline(never)]
-pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>]) -> u64 {
+pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize, merges: usize) -> u64 {
     let np = segs.partition_point(|s| s.level > 0);
     let (parts, pieces) = segs.split_at(np);
-    let keys = if parts.is_empty() {
-        pieces.iter().map(|q| q.blob.keys() as u64).sum()
+    let of = |q: &std::sync::Arc<Seg>| {
+        let blocks = q.blob.block_region_most();
+        let recs = if blocks > 0 { q.blob.index_bytes() } else { 0 };
+        (q.blob.keys() as u64, blocks, recs as u64)
+    };
+    let sum = |a: (u64, u64, u64), b: (u64, u64, u64)| (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+    let held = |(_, blocks, recs): (u64, u64, u64)| blocks.min(recs).min(limit as u64 / 2);
+    let (keys, held) = if parts.is_empty() {
+        let all = pieces.iter().map(of).fold((0, 0, 0), sum);
+        (all.0, held(all))
     } else {
         parts
             .iter()
             .map(|p| {
-                let met: u64 = pieces
+                let all = pieces
                     .iter()
                     .filter(|q| {
                         !(!p.lo.is_empty()
@@ -2516,14 +2540,14 @@ pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>]) -> u64 {
                                 !q.lo.is_empty() && q.lo.as_slice() >= h.as_slice()
                             })
                     })
-                    .map(|q| q.blob.keys() as u64)
-                    .sum();
-                p.blob.keys() as u64 + met
+                    .map(of)
+                    .fold(of(p), sum);
+                (all.0, held(all))
             })
-            .max()
-            .unwrap_or(0)
+            .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
     };
     keys.saturating_mul((FENCE_MAX + std::mem::size_of::<usize>()) as u64)
+        .saturating_add(held * merges as u64)
 }
 
 /// The writer's tables that stand whatever the bounds on them

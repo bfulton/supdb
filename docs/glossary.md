@@ -65,8 +65,10 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   own index (`Blob` reads one, `SegmentWriter` writes one).
 - **superblock.** A segment's first 4,096 bytes: a header, written twice,
   and an extension that says where every region lies (`format::SUPER`).
-- **records first.** The order of a segment a store writes: superblock, key
-  section, blocks, block table (`Layout::RecordsFirst`).
+- **records first.** The order of a segment whose runs lie mostly in its
+  records: superblock, key section, blocks, block table
+  (`Layout::RecordsFirst`). A seal and a merge write the blocks ahead of the
+  key section where they outweigh its records (`Layout::RecordsHeld`).
 - **magic.** The bytes at the head of a file that say what it is and at
   which version (`format::MAGIC`).
 - **key section.** The index: header, records, fence, directory, hash table

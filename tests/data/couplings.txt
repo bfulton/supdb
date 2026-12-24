@@ -241,6 +241,7 @@ src/db.rs	Seg::open_full	vault::shown	code	1	stays	a segment the manifest names 
 src/db.rs	Seg::refused	vault::check	code	1	stays	a segment's failed open answers the cache's tag failure first: a chunk that failed reads as bytes not there
 src/db.rs	Seg::refused	vault::shown	code	1	stays	and names the segment by its label under a cipher
 src/db.rs	Shared::<item>	pager	code	3	stays	Shared.pager: the cache the read path pins
+src/db.rs	Shared::mem_files	pager	code	1	stays	what a store's own memory files hold is out of what its block caches may grow into, asked of the cache at one place
 src/db.rs	Unlent::<item>	unlent/unlend	code	1	S1	pin::idle guard
 src/db.rs	Wal::<item>	cipher	code	1	S6	Wal.enc: Option<vault::LogCipher>
 src/db.rs	Wal::<item>	vault::LogCipher	code	1	S6	Wal.enc: Option<vault::LogCipher>

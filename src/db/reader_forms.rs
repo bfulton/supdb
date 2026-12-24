@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// A cache's budget `grown` past the store's own when that was `was`, now
+/// that it is `own`: less by what the memory the store may have has come
+/// down by since (`Db::limit_moved`), and back when that is. The growth is
+/// kept, since a cache that has bound asks for none again.
+fn grown_under(own: usize, was: usize, grown: usize) -> usize {
+    grown.saturating_sub(lost_since(own, was))
+}
+
+/// What the store's room has lost since its cache's own budget was `was`,
+/// now that it is `own`: eight times it (`Db::resolve_auto_cache`).
+fn lost_since(own: usize, was: usize) -> usize {
+    was.saturating_sub(own).saturating_mul(8)
+}
+
 impl Reader {
     /// The memtables of `st` noted as the ones this handle's upkeep is
     /// now current over; see `FormsState::over`.
@@ -3251,7 +3265,10 @@ impl Reader {
                 need += s.blob.index_bytes() as u64 + s.ord.file_bytes();
             }
         }
-        budget as i64 - need as i64
+        // The most a budget comes to is every bit of its type.
+        i64::try_from(budget)
+            .unwrap_or(i64::MAX)
+            .saturating_sub_unsigned(need)
     }
 
     /// The forms the fills built that no scan has walked since, shed: the
@@ -3576,14 +3593,13 @@ impl Reader {
             return self.opts.scan_cache_bytes;
         }
         let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
-        if own < self.fs().auto_own.get() {
-            self.auto_shrunk(own);
-        }
+        let fs = self.fs();
+        let grown = grown_under(own, fs.auto_own.get(), fs.auto_grown.get());
         let own = match self.opts.memory_budget {
             Some(_) => self.granted(own),
             None => own,
         };
-        own.max(self.fs().auto_grown.get())
+        own.max(grown)
     }
 
     /// Of the store's own budget `own`, what a stated memory grants this
@@ -3604,7 +3620,9 @@ impl Reader {
         let near = held.load(AtomicOrdering::Relaxed) + bytes.cache_seed() as usize > grant();
         if own > 0 && near && grant() < own {
             let left = self.shared.budget(&self.opts).map_or(0, |b| b.budget);
-            if left >= bytes.cache_seed() {
+            // Half of what is left is granted: under two steps a reading would
+            // leave the grant as near as it was, and be asked at every call.
+            if left >= 2 * bytes.cache_seed() {
                 let st = self.state();
                 room_regrant(&self.opts, &self.shared, &st.mem, &st.segs);
             }
@@ -3723,19 +3741,6 @@ impl Reader {
         !self.counted && self.fs().cache_bytes.get() <= own && self.opts.memory_budget.is_none()
     }
 
-    /// The store's own budget is under what this handle's grew from, the
-    /// memory limit having come down (`Db::limit_moved`): what it grew into
-    /// was room of the old limit, and goes with the grant taken from it.
-    #[cold]
-    #[inline(never)]
-    fn auto_shrunk(&self, own: usize) {
-        self.give_copies_back();
-        let fs = self.fs();
-        fs.auto_own.set(own);
-        fs.auto_grown.set(0);
-        fs.auto_base.set(0);
-    }
-
     /// What the other callers' handles hold in built blocks, bytes; none
     /// to a handle of the engine's, whose forms are the ones the callers'
     /// share and are not shed on their account.
@@ -3766,7 +3771,51 @@ impl Reader {
             };
             // One add of the difference, which wraps where it is a loss.
             of.fetch_add(now.wrapping_sub(was), AtomicOrdering::Relaxed);
+            if self.fs().granted_to.get() > 0 {
+                self.unfilled_moved();
+            }
         }
+    }
+
+    /// This cache granted to hold `bytes`, or with zero no more than the
+    /// store's own budget: what it lacks of them is out of every other
+    /// cache's room until it holds them or is granted less.
+    pub(super) fn grant_to(&self, bytes: usize) {
+        self.fs().granted_to.set(bytes);
+        self.unfilled_moved();
+    }
+
+    /// The store's sum brought to what this cache lacks of its grant.
+    #[cold]
+    #[inline(never)]
+    fn unfilled_moved(&self) {
+        let fs = self.fs();
+        let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        let to = grown_under(own, fs.auto_own.get(), fs.granted_to.get());
+        let now = to.saturating_sub(fs.cache_bytes.get());
+        let was = fs.unfilled.replace(now);
+        if now != was {
+            // One add of the difference, which wraps where it is a loss.
+            self.shared
+                .own()
+                .unfilled
+                .fetch_add(now.wrapping_sub(was), AtomicOrdering::AcqRel);
+        }
+    }
+
+    /// The page cache's budget a block cache's grants are made from
+    /// (`cache_page_budget`), less what the other caches were granted and
+    /// have not filled: read first, so that what is filled between the two
+    /// readings is in both and never in neither. Two caches that ask at one
+    /// time miss each other's step and no more, since the next step of
+    /// either reads it.
+    #[cold]
+    #[inline(never)]
+    fn grant_page_budget(&self) -> Option<u64> {
+        let all = self.shared.own().unfilled.load(AtomicOrdering::Acquire);
+        let others = all.saturating_sub(self.fs().unfilled.get());
+        let page = self.cache_page_budget()?;
+        Some(page.saturating_sub(others as u64))
     }
 
     /// The page cache's budget as the cache's room is reckoned from it: a
@@ -3813,13 +3862,18 @@ impl Reader {
     /// grew (`Options::scan_cache_auto_room`). The page cache's budget
     /// counts the process's anonymous memory, or of memory the caller
     /// stated what the store holds (`cache_page_budget`), this cache with
-    /// it, so the room shrinks as the cache takes it; under an eighth of the budget
+    /// it, so the room shrinks as the cache takes it, and it is taken by
+    /// steps (`grow_step`), the room read again at each: a fill builds a
+    /// cache's forms within one commit, faster than any other owner is
+    /// read, and a whole room given at once was spent beside whatever came
+    /// to stand in it meanwhile. Under an eighth of the budget
     /// it already allows, the budget binds as it did, since a smaller step
     /// would read the group's files at every few builds.
     pub(super) fn grow_auto_budget(&self) -> bool {
+        let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
         if !self.opts.scan_cache_auto_room()
             || self.opts.scan_cache_bytes > 0
-            || self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) == 0
+            || own == 0
             || self.cache_binds()
         {
             return false;
@@ -3828,7 +3882,7 @@ impl Reader {
         if seam.is_none() && self.opts.scan_cache_auto_bytes() > 0 {
             return false;
         }
-        let Some(page_cache) = self.cache_page_budget() else {
+        let Some(page_cache) = self.grant_page_budget() else {
             return false;
         };
         let room = self.settle_room_bytes(page_cache);
@@ -3836,10 +3890,16 @@ impl Reader {
         if room <= 0 || (room as u64) < (now as u64) / 8 {
             return self.grant_copies(page_cache, now);
         }
-        let grown = self.fs().cache_bytes.get().saturating_add(room as usize);
+        let step = zselect::grow_step(page_cache, own as u64).min(room as u64);
+        let grown = self
+            .fs()
+            .cache_bytes
+            .get()
+            .saturating_add(usize::try_from(step).unwrap_or(usize::MAX));
         if grown <= now {
             return false;
         }
+        self.grant_to(grown);
         // The store's budget, of which this handle has what the others
         // leave (`cache_budget`).
         let grown = grown.saturating_add(self.others_bytes());
@@ -3870,7 +3930,9 @@ impl Reader {
     /// not hold no page for their records. `now` is the budget crossed,
     /// which a grant taken back returns to.
     pub(super) fn grant_copies(&self, page_cache: u64, now: usize) -> bool {
+        // Memory files' pages are no place: the kernel takes none back.
         if !self.opts.scan_cache_copies_fit()
+            || self.shared.mem_files().is_some()
             || !self.shared.points_far.load(AtomicOrdering::Acquire)
         {
             return false;
@@ -3882,26 +3944,35 @@ impl Reader {
         let Ok(place) = usize::try_from(place) else {
             return false;
         };
+        // By steps, as the room is given (`grow_auto_budget`).
+        let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        let step = zselect::grow_step(page_cache, own as u64);
+        let step = usize::try_from(step).unwrap_or(usize::MAX);
+        let cache = self.fs().cache_bytes.get().max(now);
+        let place = place.min(cache.saturating_add(step));
+        self.grant_to(place);
         // The store's budget, of which this handle has what the others
         // leave (`share_of`).
         let place = place.saturating_add(self.others_bytes());
         let fs = self.fs();
-        // The whole budget, as the grant is: a share is of it. Read before
-        // the grant is marked, since the read gives a standing one back where
-        // the store's own budget shrank (`auto_shrunk`).
-        let base = self.whole_budget();
+        // The whole budget, as the grant is: a share is of it.
+        let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        let base = if fs.auto_credit.get() {
+            grown_under(own, fs.auto_own.get(), fs.auto_base.get())
+        } else {
+            self.whole_budget()
+        };
         if !fs.auto_credit.replace(true) {
-            fs.auto_base.set(base);
             self.shared
                 .copies_stand
                 .fetch_add(1, AtomicOrdering::Release);
+            self.shared
+                .cache_copies_grants
+                .fetch_add(1, AtomicOrdering::Relaxed);
         }
+        fs.auto_base.set(base);
         fs.auto_grown.set(place);
-        fs.auto_own
-            .set(self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed));
-        self.shared
-            .cache_copies_grants
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        fs.auto_own.set(own);
         true
     }
 
@@ -3913,6 +3984,8 @@ impl Reader {
         let had = fs.auto_credit.replace(false);
         if had {
             fs.auto_grown.set(fs.auto_base.get());
+            let base = fs.auto_base.get().saturating_sub(self.others_bytes());
+            self.grant_to(base.min(fs.granted_to.get()));
             self.shared
                 .copies_stand
                 .fetch_sub(1, AtomicOrdering::Release);
@@ -3949,7 +4022,7 @@ impl Reader {
                 .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
             {
                 fs.credit_looked.set(Some(now));
-                if let Some(b) = self.cache_page_budget() {
+                if let Some(b) = self.grant_page_budget() {
                     self.hold_copies_place(b);
                 }
             }
@@ -3972,16 +4045,26 @@ impl Reader {
         }
         let (place, _) = self.copies_place(page_cache);
         // And what the other handles hold, which this one's share leaves
-        // out, as where it was granted.
+        // out, as where it was granted. The place is read of the room as it
+        // is, and kept as of the one the grant was made in, which it is
+        // answered under (`grown_under`).
+        let own = self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed);
+        let was = fs.auto_own.get();
         let place = usize::try_from(place)
             .unwrap_or(usize::MAX)
             .saturating_add(self.others_bytes())
-            .max(fs.auto_base.get());
-        if place != fs.auto_grown.get() {
-            fs.auto_grown.set(place);
-            fs.auto_own
-                .set(self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed));
-        }
+            .max(grown_under(own, was, fs.auto_base.get()));
+        // Up to it by a step of what the cache holds, as it was granted, and
+        // down to it at once.
+        let step = zselect::grow_step(page_cache, own as u64);
+        let step = usize::try_from(step).unwrap_or(usize::MAX);
+        let mine = fs.cache_bytes.get().saturating_add(step);
+        let next = mine.saturating_add(self.others_bytes());
+        let place = place.min(next.max(grown_under(own, was, fs.auto_grown.get())));
+        let lost = lost_since(own, was);
+        fs.auto_grown.set(place.saturating_add(lost));
+        let mine = place.saturating_sub(self.others_bytes());
+        self.grant_to(mine.saturating_add(lost));
     }
 
     /// What the bound leaves the block cache once the raw records are

@@ -592,3 +592,4 @@ tests/data/couplings.txt	src/db.rs crypt code	16	18	what others hold of a store'
 tests/data/couplings.txt	src/db.rs unlent/unlend code	27	29	a settle waits for the joins it asked ahead, and the segment work for the builds at its merges' finishes and the crossing's rewarm, which read through the cache: each wait holds no pin
 tests/data/couplings.txt	src/db.rs cipher code	33	34	a test's hold on the thread that gives the cache's units back (Db::hold_cipher_evictor), beside Db::restart_cipher_peak
 tests/data/couplings.txt	src/db.rs paged code	8	9	a cursor's page in a store under a cipher waits a little for a cache far past its budget, as a scan does between two walks (PageHold::of)
+tests/data/couplings.txt	src/db.rs pager code	50	51	what a store's own memory files hold, which no page cache is made of, is out of what its block caches may grow into: asked of the cache at one place (Shared::mem_files)

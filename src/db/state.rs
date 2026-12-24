@@ -1026,6 +1026,11 @@ pub(super) struct Shared {
     pub(super) merge_ahead_bytes: AtomicU64,
     /// The syncs merge writers made behind them (`SegmentOptions::sync_ahead`).
     pub(super) merge_syncs: AtomicU64,
+    /// The most bytes of blocks or records one seal's or merge's writer
+    /// held in memory at once (`SegmentWriter::held_most`), and the times
+    /// they went from holding the one to the other.
+    pub(super) writer_held: AtomicU64,
+    pub(super) writer_turns: AtomicU64,
     /// The outputs a merge ended ahead of a key whose record could take
     /// them past the key section's limit (`Emitter::cut`).
     pub(super) merge_cap_cuts: AtomicU64,
@@ -2835,9 +2840,26 @@ pub(super) const PANIC_SETTLE: u8 = 2;
 pub(super) const PANIC_AHEAD: u8 = 4;
 
 impl Shared {
-    /// The memory as the store reads it now (`StoreBytes::budget`).
+    /// The memory as the store reads it now (`StoreBytes::budget`), with
+    /// its own memory files out of the budget (`zselect::Budget::beside`).
     pub(super) fn budget(&self, opts: &Options) -> Option<zselect::Budget> {
-        self.table_pool.3.budget(opts, zfile::Usage::Left)
+        // What is written between the two readings is in both.
+        let files = self.mem_files();
+        let b = self.table_pool.3.budget(opts, zfile::Usage::Left)?;
+        Some(files.map_or(b, |f| b.beside(f)))
+    }
+
+    /// What the store's files hold of the memory where they are memory
+    /// files, and none where they are the page cache's.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mem_files(&self) -> Option<zselect::MemFiles> {
+        let [held, announced, coming] = self.pager.as_ref()?.mem_files();
+        Some(zselect::MemFiles {
+            held,
+            announced,
+            coming,
+        })
     }
 
     /// What the store holds of the memory, by owner.

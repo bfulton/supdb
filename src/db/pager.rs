@@ -598,6 +598,9 @@ impl NoPager {
     pub(crate) fn budget(&self) -> u64 {
         match *self {}
     }
+    pub(crate) fn mem_files(&self) -> [u64; 3] {
+        match *self {}
+    }
     pub(crate) fn check(&self) -> Result<()> {
         match *self {}
     }
@@ -711,10 +714,28 @@ pub(crate) struct Pager {
     /// Linux.
     tid: AtomicI64,
     counts: Counts,
+    /// What the store's writers have said is coming (`mem_files`).
+    coming: std::sync::OnceLock<Arc<super::vault::Coming>>,
 }
 
 #[cfg(feature = "cipher")]
 impl Pager {
+    /// The store's writers say what is coming to `coming`: once, as the
+    /// store's vault is made.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn hears(&self, coming: Arc<super::vault::Coming>) {
+        let _ = self.coming.set(coming);
+    }
+
+    /// What the store's files hold of the memory now, bytes: the cache,
+    /// what the files its writers have in hand are to hold, and the part
+    /// of that still to come.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn mem_files(&self) -> [u64; 3] {
+        let (announced, coming) = self.coming.get().map_or((0, 0), |c| c.sums());
+        [self.held(), announced, coming]
+    }
+
     /// A cache that may hold `limit` bytes of plaintext, with its evictor
     /// started.
     #[cfg(feature = "cipher")]
@@ -797,6 +818,7 @@ impl Pager {
             pid: std::process::id(),
             forks: super::forked::forks_now(),
             tid: AtomicI64::new(0),
+            coming: std::sync::OnceLock::new(),
             counts: Counts::default(),
         });
         p.set_budget(limit);

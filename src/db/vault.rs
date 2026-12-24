@@ -1907,14 +1907,20 @@ impl Coming {
     /// last writer's handle from here.
     #[cfg(feature = "cipher")]
     fn bytes(&self) -> u64 {
+        self.sums().1
+    }
+
+    /// What the files still in a writer's hands are to hold, and the part
+    /// of it still to come (`bytes`).
+    pub(crate) fn sums(&self) -> (u64, u64) {
         let mut c = lock(&self.files);
         c.retain(|(f, _)| f.strong_count() > 0);
         c.iter()
             .filter_map(|(f, want)| {
                 let len = f.upgrade()?.metadata().ok()?.len();
-                Some(want.saturating_sub(len))
+                Some((len.max(*want), want.saturating_sub(len)))
             })
-            .sum()
+            .fold((0, 0), |(a, c), (all, left)| (a + all, c + left))
     }
 }
 
@@ -2809,6 +2815,7 @@ impl Vault {
                     ))),
                 };
                 pager.started()?;
+                pager.hears(coming.clone());
                 pager.merge_beside(cipher.beside);
                 pager.drops_keep(cipher.drops_keep);
                 pager

@@ -704,6 +704,11 @@ pub(super) struct FormsState {
     /// PROTOTYPE: bytes the built blocks hold, kept exact at every build,
     /// eviction and drop, for the budget.
     pub(super) cache_bytes: std::cell::Cell<usize>,
+    /// The bytes this cache was last granted to hold, zero for none past the
+    /// store's own budget, and what it lacks of them, which is its part of
+    /// `StoreBytes::unfilled`.
+    pub(super) granted_to: std::cell::Cell<usize>,
+    pub(super) unfilled: std::cell::Cell<usize>,
     /// Bytes of forms this handle has freed since the segment work's
     /// thread was last asked to look at the allocator
     /// (`Options::forms_trim_bytes`).
@@ -796,7 +801,7 @@ pub(super) struct FormsState {
     /// room is read with every cache in it.
     pub(super) auto_grown: std::cell::Cell<usize>,
     /// The store's own budget `auto_grown` was grown from: one under it is
-    /// a memory limit come down (`Reader::auto_shrunk`).
+    /// a memory limit come down (`grown_under`).
     pub(super) auto_own: std::cell::Cell<usize>,
     /// Whether `auto_grown` is a grant of the raw records' place
     /// (`Options::scan_cache_copies_fit`), and the budget from before the
@@ -1019,6 +1024,8 @@ impl FormsState {
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
             cache_bytes: std::cell::Cell::new(0),
+            granted_to: std::cell::Cell::new(0),
+            unfilled: std::cell::Cell::new(0),
             freed: std::cell::Cell::new(0),
             scan_tick: std::cell::Cell::new(0),
             shed_seed: std::cell::Cell::new(0x9E37_79B9_7F4A_7C15),
@@ -2320,6 +2327,7 @@ impl Drop for Reader {
         if self.counted {
             self.give_copies_back();
             self.leave_forms();
+            self.grant_to(0);
         }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
@@ -3189,6 +3197,16 @@ impl Reader {
                 .copies_stand
                 .fetch_sub(1, AtomicOrdering::Release);
         }
+        // Its forms go uncounted one by one: the store's count of them whole.
+        let gone = half.cache_bytes.get();
+        self.shared
+            .own()
+            .writers
+            .fetch_sub(gone, AtomicOrdering::Relaxed);
+        self.shared
+            .own()
+            .unfilled
+            .fetch_sub(half.unfilled.get(), AtomicOrdering::Relaxed);
         drop(half);
         let _e = self.entered();
         self.forms_drop_all(false);

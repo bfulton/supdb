@@ -772,37 +772,24 @@ impl Maint {
             .as_ref()
             .filter(|b| b.convert)
             .map(|b| b.seg.name.clone());
-        // What stands in the cache beside the forms: the raw form of a
-        // partition no form file serves, and the level-0 pieces' payload,
-        // which is kept by the partition it lies over (`over`, with the
-        // partition's place in `rows`) where the pieces are aligned, to be
-        // charged as that one is read.
-        type Over = Vec<(usize, u64)>;
-        let (rows, mut other, over): (Vec<Row>, u64, Over) = {
+        // What stands in the cache beside the forms: the level-0 pieces'
+        // payload, and the raw form of a partition no form file serves.
+        let (rows, other): (Vec<Row>, u64) = {
             let _op = self.op();
             let mut other = 0u64;
             let mut rows = Vec::new();
-            let mut over = Vec::new();
-            let st = self.state();
-            for (at, s) in st.segs.iter().enumerate() {
+            for s in self.segs().iter() {
                 if s.level == 0 {
-                    if st.piece_runs.is_empty() {
-                        other = other.saturating_add(s.data);
-                    }
+                    other = other.saturating_add(s.data);
                     continue;
                 }
-                let pieces = match st.piece_runs.get(at) {
-                    Some(_) => st.pieces_placed(at).iter().map(|p| p.data).sum(),
-                    None => 0u64,
-                };
-                let row = rows.len();
                 match s.z.get().filter(|z| !z.damaged()) {
                     Some(z) => {
                         if self.in_flight_input(&s.name)
                             || self.z_finishing(&s.name)
                             || self.z_ahead_holds(&s.name)
                         {
-                            other = other.saturating_add(z.file_bytes() + pieces);
+                            other = other.saturating_add(z.file_bytes());
                             continue;
                         }
                         // A stride file counts its reads from the first
@@ -827,12 +814,11 @@ impl Maint {
                             deferred: s.z_stride_no.load(AtomicOrdering::Relaxed)
                                 == zfile::StrideNo::Deferred.code(),
                         });
-                        over.push((row, pieces));
                     }
-                    None => other = other.saturating_add(s.raw_bytes() + pieces),
+                    None => other = other.saturating_add(s.raw_bytes()),
                 }
             }
-            (rows, other, over)
+            (rows, other)
         };
         // What a decode costs: the seam's price where a test set one, else
         // the least mean a period's timed decodes have come to over the
@@ -923,9 +909,6 @@ impl Maint {
         }
         self.z_conv_seen = seen;
         self.z_conv_heat = heats;
-        for (row, pieces) in over {
-            other = other.saturating_add(zselect::beside(pieces, row, &parts));
-        }
         let rewriting = !self.compacting.is_empty() || !self.sealing.is_empty();
         let (Some(budget), Some(dt)) = (budget, dt) else {
             return None;

@@ -623,24 +623,17 @@ impl Db {
         let mut used = 0usize;
         let mut from = 0usize;
         let mut payload = 0u64;
-        let mut last_rec = (0usize, 0usize, 0u32);
         let mut section = 0usize;
-        let put = |w: &mut PieceWriter,
-                   buf: &[u8],
-                   from: usize,
-                   to: usize,
-                   payload: u64,
-                   last_rec: (usize, usize, u32)|
-         -> Result<()> {
-            w.put_laid_run(
-                buf,
-                view.key_of(&ents[from]),
-                view.key_of(&ents[to - 1]),
-                to - from,
-                payload,
-                last_rec,
-            )
-        };
+        let put =
+            |w: &mut PieceWriter, buf: &[u8], from: usize, to: usize, payload: u64| -> Result<()> {
+                w.put_laid_run(
+                    buf,
+                    view.key_of(&ents[from]),
+                    view.key_of(&ents[to - 1]),
+                    to - from,
+                    payload,
+                )
+            };
         for (i, e) in ents.iter().enumerate() {
             let key = view.key_of(e);
             let v = one(e).expect("checked above");
@@ -651,7 +644,7 @@ impl Db {
             );
             if used + len > buf.len() {
                 if used > 0 {
-                    put(w, &buf[..used], from, i, payload, last_rec)?;
+                    put(w, &buf[..used], from, i, payload)?;
                     used = 0;
                     payload = 0;
                     from = i;
@@ -660,7 +653,7 @@ impl Db {
                     buf.resize(len, 0);
                 }
             }
-            let tail = w.lay_one(&mut buf[used..used + len], key, v);
+            w.lay_one(&mut buf[used..used + len], key, v);
             offs.push(
                 u32::try_from(section).map_err(|_| {
                     err("segment writer: key section exceeds the flat index's limits")
@@ -669,9 +662,8 @@ impl Db {
             section += len;
             used += len;
             payload += (key.len() + v.len()) as u64;
-            last_rec = (len, tail, v.len() as u32);
         }
-        put(w, &buf[..used], from, ents.len(), payload, last_rec)?;
+        put(w, &buf[..used], from, ents.len(), payload)?;
         Ok(true)
     }
 
@@ -1213,6 +1205,7 @@ impl Db {
                     }
                     SealCounts::add(&counts.seal_records_ns, t_recs.elapsed().as_nanos() as u64);
                     tombs = w.tombs();
+                    w.count_held_in(&shared);
                     // Named the store's first partition before the finish,
                     // by an upper bound on the finished file's length, a
                     // seal composes no Bloom, which a partition's open

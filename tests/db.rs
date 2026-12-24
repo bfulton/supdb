@@ -9868,8 +9868,17 @@ fn a_handles_grant_of_the_records_place_is_beside_the_others_forms() {
     for (i, h) in handles.iter().enumerate() {
         let was = grants();
         let others = handles[0].block_cache_bytes() * i;
+        // The first has its grant, and what it has not filled of it is
+        // out of the second's place.
+        let lack = (handles[0].cache_place(raw).3 - others) * i;
+        inject.set_budget(raw + lack as u64);
         h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
         assert!(grants() > was, "handle {i} took the place");
+        eprintln!(
+            "DBG {i} {:?} own {} others {others}",
+            h.cache_place(raw),
+            h.block_cache_bytes()
+        );
         let (place, _, _, budget) = h.cache_place(raw);
         let own = h.block_cache_bytes();
         assert!(own > 256 << 10, "handle {i} built: {own}");
@@ -22358,8 +22367,8 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     // table takes the top last read, whatever the others did since
     // (`a_landing_out_of_reach_of_the_room_reads_nothing`).
     let (limit, others, kernel) = (mb(60), mb(18), mb(6));
-    let at = |name: &str, l: u64, o: u64, k: u64| {
-        let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, 400);
+    let tops_of = |name: &str, (l, o, k): (u64, u64, u64), value: usize| {
+        let (seals, _, tops) = room_load(name, Some(Some((l, o, k))), 1 << 20, 20_000, value);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
         assert!(!tops.is_empty(), "{name}: no table read a top");
         for &(t, r) in &tops {
@@ -22379,6 +22388,12 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
             tops.iter().any(|&(_, r)| r > 0),
             "{name}: no table read a merge's keys"
         );
+        tops
+    };
+    let at = |name: &str, l: u64, o: u64, k: u64| {
+        let tops = tops_of(name, (l, o, k), 200);
+        // The values lie in their records, so no merge's writer holds a
+        // part of its output, and the reserve is the cuts' alone.
         // A merge holds at most `FENCE_MAX` bytes of a key beside its
         // offset, 24 a key, and no more keys than the load wrote.
         for &(_, r) in &tops {
@@ -22387,6 +22402,18 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         }
         tops[0].0
     };
+    // Values past the inline limit lie in blocks, and the reserve is then
+    // what the merges' writers hold of their outputs as well: more than the
+    // cuts of every key, and no more than every record three times beside them.
+    let most = tops_of("room-top-blocks", (limit, others, kernel), 400)
+        .iter()
+        .map(|&(_, r)| r)
+        .max()
+        .unwrap();
+    assert!(
+        most > 20_000 * 24 && most <= 20_000 * (24 + 3 * 64),
+        "a reserve of {most} bytes"
+    );
     let base = at("room-top-base", limit, others, kernel);
     assert_eq!(base, mb(4));
     assert!(at("room-top-limit-up", limit + mb(3), others, kernel) > base);
