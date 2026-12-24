@@ -1319,8 +1319,6 @@ fn replace_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// A store opened with no cipher: refused where the directory is under
-/// one, since its files would read as damage, or as nothing.
 /// The words an open of a store under a cipher is refused with where it is
 /// given none: where the library has the cipher, the option to give; where
 /// it has not, the feature it was built without.
@@ -1332,6 +1330,8 @@ const MARKED_REFUSAL: &str =
     "the store is kept under a cipher, and this build of the library has no cipher: \
      build supdb with its `cipher` feature to open it";
 
+/// A store opened with no cipher: refused where the directory is under
+/// one, since its files would read as damage, or as nothing.
 pub(crate) fn refuse_marked(dir: &Path) -> Result<()> {
     if dir.join(MARKER).exists() {
         return Err(Error::new(ErrorKind::PermissionDenied, MARKED_REFUSAL));
@@ -1746,11 +1746,6 @@ pub(crate) type VaultArc = Vault;
 fn same_vault(a: &VaultArc, b: &VaultArc) -> bool {
     Arc::ptr_eq(a, b)
 }
-#[cfg(feature = "cipher")]
-#[cfg(not(feature = "cipher"))]
-fn same_vault(a: &VaultArc, _: &VaultArc) -> bool {
-    match *a {}
-}
 
 /// No build without the cipher has a vault (`cipher`).
 #[cfg(not(feature = "cipher"))]
@@ -1781,14 +1776,6 @@ impl Vault {
     pub(crate) fn store_id(&self) -> [u8; 16] {
         match *self {}
     }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn adopt_all(
-        &self,
-        _segs: &[(String, Option<String>)],
-        _files: Vec<FileKey>,
-    ) -> Result<()> {
-        match *self {}
-    }
     pub(crate) fn adopt_ords(&self, _segs: &[(String, Option<String>)]) {
         match *self {}
     }
@@ -1799,10 +1786,6 @@ impl Vault {
         match *self {}
     }
     pub(crate) fn counts(&self) -> CipherCounts {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn expect(&self, _name: &str, _bytes: u64) {
         match *self {}
     }
     pub(crate) fn finish_open(&self) -> Result<()> {
@@ -1820,27 +1803,7 @@ impl Vault {
     pub(crate) fn keep_in(&self, _one: Arc<One>) {
         match *self {}
     }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn len(&self, _name: &str) -> Result<u64> {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn link(&self, _from: &str, _to: &str) -> Result<()> {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn make(&self, _name: &str) -> Result<OsFile> {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn map_written(&self, _name: &str) -> Result<(OsFile, Arc<Descriptor>)> {
-        match *self {}
-    }
     pub(crate) fn names(&self) -> Result<Vec<String>> {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn on_device(&self, _name: &str) -> bool {
         match *self {}
     }
     pub(crate) fn one(&self) -> Option<&Arc<One>> {
@@ -1870,30 +1833,10 @@ impl Vault {
     ) -> Result<Vec<FileKey>> {
         match *self {}
     }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn places(&self, _seq: u64, _files: &[FileKey]) -> Result<Option<Vec<u8>>> {
-        match *self {}
-    }
     pub(crate) fn real_dir(&self) -> &Path {
         match *self {}
     }
     pub(crate) fn remove(&self, _name: &str) -> Result<()> {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn rename(&self, _from: &str, _to: &str) -> Result<()> {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn reopen_written(&self, _name: &str) -> Result<OsFile> {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn rewrite(&self, _name: &str, _append: bool) -> Result<OsFile> {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn store_id(&self) -> [u8; 16] {
         match *self {}
     }
     pub(crate) fn sweep(&self) -> Result<usize> {
@@ -1912,10 +1855,6 @@ impl Vault {
         match *self {}
     }
     pub(crate) fn pager(&self) -> &pager::PagerRef {
-        match *self {}
-    }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn follows(&self) -> bool {
         match *self {}
     }
     #[cfg(feature = "cipher")]
@@ -2511,10 +2450,12 @@ pub(crate) fn fitted(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// The bit of `VAULTS` that says a name past `NAME_FITS` has been made in
-/// this process, or read off a slot: set, never cleared. With it the
-/// door's one load (`behind`) is nonzero for every path, and the slow side
-/// gives a file of a directory's own whose name is past what the
-/// directory takes its short form (`Behind::Fitted`). A process that has
+/// this process, or read off a slot: set, and cleared only in a forked
+/// child, which holds none of its parent's stores
+/// (`Registered::left_to_parent`). With it the door's one load (`behind`)
+/// is nonzero for every path, and the slow side gives a file of a
+/// directory's own whose name is past what the directory takes its short
+/// form (`Behind::Fitted`). A process that has
 /// met no such name asks nothing of a path but that load, as before a
 /// name could be so long.
 const LONG_NAMES: usize = 1 << (usize::BITS - 1);
@@ -4476,10 +4417,9 @@ impl Vault {
     /// leaves and which holds nothing a marker does not: here, where the
     /// open holds the store's lock and has checked its slots, and not in
     /// `open`, which runs before the lock, so that an open refused beside
-    /// a live store writes nothing in its directory. A rewrap holds no lock
-    /// (`rewrap`), so one that runs in another process while a store opens
-    /// can have its temp name removed under it, and fails at its rename
-    /// with the marker as it was.
+    /// a live store writes nothing in its directory. The name is a rewrap's
+    /// while it holds the marker's exclusion (`marker_excl`), and is left to
+    /// the next open then.
     pub(crate) fn sweep(&self) -> Result<usize> {
         self.sweep_as(false)
     }
