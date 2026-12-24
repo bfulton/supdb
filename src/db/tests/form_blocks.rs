@@ -167,3 +167,47 @@ fn the_loop_keeps_its_clock_while_a_block_lies_idle() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// The readings of the process that a trim and the segment work take leave out
+/// the pages of the forms' blocks, whose growth is no taking back of what a
+/// trim gave. What is resident is the process's, so the test runs in one of
+/// its own.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(supdb_emulated)))]
+#[test]
+fn a_trims_readings_leave_the_forms_blocks_out() {
+    const ALONE: &str = "SUPDB_TEST_FORM_BLOCKS_ALONE";
+    const MB: usize = 1 << 20;
+    if std::env::var_os(ALONE).is_none() {
+        let name = "db::form_blocks::a_trims_readings_leave_the_forms_blocks_out";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "in a process of its own: {text}"
+        );
+        return;
+    }
+    let (db, d) = fixture("form-blocks-read", Upkeep::Inline, 0);
+    let own = db.shared.own();
+    let held: Vec<_> = (0..256)
+        .map(|_| {
+            let mut b = FormBuf::<u8>::with_capacity(256 << 10, own.form_pool());
+            b.extend_from_slice(&[1; 256 << 10]);
+            b
+        })
+        .collect();
+    trim_free_memory(&db.shared, usize::MAX, TrimFor::Stride);
+    let looked = db.shared.trim.lock().unwrap().looked.unwrap().0.anon;
+    let seen = db.shared.resident_anon().unwrap();
+    let all = heap::resident_anon().unwrap();
+    for read in [looked, seen] {
+        let out = all - read;
+        assert!((48 * MB..80 * MB).contains(&out), "{out} left out of {all}");
+    }
+    drop((held, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
