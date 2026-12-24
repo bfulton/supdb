@@ -2821,6 +2821,12 @@ fn a_look_begun_before_the_frees_leaves_their_refill_to_the_next() {
         sh.trim_begun.load(AtomicOrdering::Acquire) > looks
     });
     assert!(!is(&sh.trim_refills), "taken by it");
+    // Nor taken by a turn that only frees, its word still to come.
+    sh.trim_refills.store(true, AtomicOrdering::Release);
+    form_swept(&sh, FREED_HERE);
+    let bytes = &sh.retired_forms.bytes;
+    crate::bytes::wait_for("the frees", || bytes.load(AtomicOrdering::Relaxed) == 0);
+    assert!(is(&sh.trim_refills), "left for the look asked for");
     db.close().unwrap();
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
