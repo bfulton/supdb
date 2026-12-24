@@ -6788,19 +6788,21 @@ pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
     .map(File::os)
 }
 
-/// An exclusive `flock` on the store's directory `dir`, or none where its
-/// filesystem locks no directory, or where another program holds it shared,
-/// as no store does: the store's `LOCK`, which its taker holds, then excludes
-/// alone. One another holds exclusive is the refusal: a store's whose `LOCK`
-/// was removed, or a program's, which nothing here tells apart.
-pub(crate) fn lock_dir(dir: &Path) -> Result<Option<File>> {
+/// The store's directory `dir` open, and whether an exclusive `flock` on it
+/// is held; or none where its filesystem locks no directory. Not held where
+/// another program holds it shared, as no store does: the store's `LOCK`,
+/// which its taker holds, then excludes alone until the lock is had
+/// (`StoreLock::ask_dir`). One another holds exclusive is the refusal: a
+/// store's whose `LOCK` was removed, or a program's, which nothing here
+/// tells apart.
+pub(crate) fn lock_dir(dir: &Path) -> Result<Option<(File, bool)>> {
     door("opens a directory");
     // A directory this process may write and not read is one it cannot open.
     let Ok(d) = OsFile::open(dir) else {
         return Ok(None);
     };
     match d.try_lock() {
-        Ok(()) => Ok(Some(File::os(d))),
+        Ok(()) => Ok(Some((File::os(d), true))),
         Err(std::fs::TryLockError::Error(_)) => Ok(None),
         // Given up at once: a store that kept it shared would keep a second
         // one from being told from a program.
@@ -6813,7 +6815,17 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<Option<File>> {
                     dir.display()
                 ),
             )),
-            _ => Ok(None),
+            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+            // Asked once more, for an exclusive one given up in between.
+            // Linux gives the shared one up where that is refused, and no
+            // other system says so.
+            Ok(()) => {
+                let held = d.try_lock().is_ok();
+                if !held {
+                    let _ = d.unlock();
+                }
+                Ok(Some((File::os(d), held)))
+            }
         },
     }
 }

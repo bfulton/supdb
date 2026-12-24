@@ -3612,6 +3612,7 @@ impl Db {
 
     /// `close_direct` once the frozen list has room for the run's table.
     pub(super) fn close_direct_with_room(&mut self) -> Result<()> {
+        self.lock.ask_dir();
         // The fresh live table made first, so a block refused leaves the
         // run and its table as they stand.
         let fresh = std::sync::Arc::new(self.fresh_table()?);

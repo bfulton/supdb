@@ -153,7 +153,9 @@ or from the same one, fails at once while the first holds the store's
 `LOCK` and the lock on its directory, and both go with the process that holds
 them. The second keeps a second open out where `LOCK` was removed by hand; a
 program that holds the directory locked exclusive (`flock`) keeps the store
-from opening, and one that holds it shared does not. A filesystem that locks
+from opening, and one that holds it shared does not: the store then asks for
+that lock again at each log file or run it closes and at each flush, and has
+`LOCK` alone until it gets it. A filesystem that locks
 no directory, and a store under a cipher, have the first alone. A close gives them
 up at once, whether or not a child the process forked still holds a copy of
 its descriptors.

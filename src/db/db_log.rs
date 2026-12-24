@@ -327,6 +327,7 @@ impl Db {
     /// header says so (`WAL_LOOSE_RUN`), so that a replay which finds the
     /// run short ends the log at that file's start and nowhere inside one.
     pub(super) fn rotate_wal_as(&mut self, after_run: bool) -> Result<()> {
+        self.lock.ask_dir();
         // The store's first log file is named durably before there is a
         // second: a slot that names none needed reads the second with the
         // first gone as the first retired (`Db::log_refusal`). A creation

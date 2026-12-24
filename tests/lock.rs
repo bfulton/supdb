@@ -630,6 +630,79 @@ fn another_programs_lock_on_the_directory_is_not_said_to_be_the_stores() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store opened, or made, beside another program's shared lock on its
+/// directory takes the lock for itself once the program has given it up, at
+/// the next flush, log file or run closed: with `LOCK` removed by hand, no
+/// second open gets in. Before that, while the program still has it, each
+/// ask leaves the program's lock and the store as they were.
+#[test]
+fn a_store_opened_beside_a_shared_lock_lets_no_second_open_in_once_it_is_gone() {
+    let batch = |db: &mut Db, ordered: bool| {
+        for i in 0..200u32 {
+            let i = if ordered { 1_000 + i } else { 999 - i };
+            db.put(format!("k{i:06}").as_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+    };
+    for (made, by) in [
+        (false, "flush"),
+        (true, "flush"),
+        (false, "log"),
+        (false, "run"),
+    ] {
+        let d = common::scratch(&format!("dir-shared-{made}-{by}"));
+        let opts = supdb::Options {
+            direct_ingest: by == "run",
+            direct_puts: by == "run",
+            seal_rotates_wal: by == "log",
+            ..common::options()
+        };
+        std::fs::create_dir_all(&d).unwrap();
+        if !made {
+            Db::create(&d, opts.clone()).unwrap().close().unwrap();
+        }
+        let program = std::fs::File::open(&d).unwrap();
+        program.lock_shared().unwrap();
+        let mut db = match made {
+            true => Db::create(&d, opts.clone()).unwrap(),
+            false => Db::open(&d, opts.clone()).unwrap(),
+        };
+        db.put(b"a", b"1");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let beside = std::fs::File::open(&d).unwrap();
+        beside
+            .try_lock_shared()
+            .expect("the store keeps no lock it was not given");
+        drop(beside);
+        let closed = |db: &Db| {
+            (
+                db.seal_waits().wal_rotations,
+                db.runs_unsynced().0.is_some(),
+            )
+        };
+        batch(&mut db, by == "run");
+        drop(program);
+        let before = closed(&db);
+        match by {
+            "flush" => db.flush().unwrap(),
+            _ => db.seal().unwrap(),
+        }
+        match by {
+            "log" => assert!(closed(&db).0 > before.0, "premise: a log file closed"),
+            "run" => assert!(before.1, "premise: a run stands"),
+            _ => {}
+        }
+        std::fs::remove_file(d.join("LOCK")).unwrap();
+        let e = Db::open(&d, opts)
+            .err()
+            .expect("a second open beside the first");
+        assert!(e.to_string().contains("`LOCK` file was removed"), "{e}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// `LOCK` removed by hand under an open store: the next open makes the name
 /// again, and is refused by the lock on the directory, with the store left
 /// writing alone. Its close gives both up.
