@@ -55,11 +55,9 @@ fn dropped_mid_settle(name: &str, call: impl FnOnce(Db) -> Option<Db>) {
         db.put(&key(k * 7), b"written");
     }
     db.commit().unwrap();
-    let t = std::time::Instant::now();
-    while !shared.upkeep_holding.load(AtomicOrdering::Acquire) {
-        assert!(t.elapsed().as_secs() < 60, "premise: a pass held");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    crate::bytes::wait_for("a pass held inside its settle", || {
+        shared.upkeep_holding.load(AtomicOrdering::Acquire)
+    });
     let after = call(db);
     assert_eq!(count(&shared.abandons), before.1 + 1, "given up once");
     assert_eq!(
