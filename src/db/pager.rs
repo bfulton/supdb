@@ -4807,7 +4807,6 @@ mod tests {
             };
             whole();
             pager.set_budget(0);
-            let resident = || crate::db::blocks::resident_of(p.base, p.mapped);
             std::thread::scope(|s| {
                 s.spawn(|| {
                     KEPT.set(Some(code));
@@ -4817,7 +4816,7 @@ mod tests {
             });
             assert_eq!(pager.held(), bytes.len() as u64, "counted still");
             assert_eq!(p.present_bytes(), bytes.len() as u64);
-            assert_eq!(resident(), p.mapped, "the premise: the pages are there");
+            assert_eq!(resident(&p), p.mapped, "the premise: the pages are there");
             assert!(!has_flag(p.base, "lo"), "locked by the cache");
             let c = pager.counts();
             assert_eq!((c.evicted_units, c.stalls), (0, 1), "{c:?}");
@@ -4827,10 +4826,16 @@ mod tests {
             while pager.held() > 0 {
                 assert!(pager.pass());
             }
-            assert_eq!(resident(), 0);
+            assert_eq!(resident(&p), 0);
             whole();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bytes of a view's mapping that are in memory.
+    #[cfg(not(supdb_emulated))]
+    fn resident(p: &Paged) -> usize {
+        crate::db::blocks::resident_of(p.base, p.mapped)
     }
 
     /// Whether the kernel has `vm_flag` on the mapping that holds `at`.
@@ -4874,7 +4879,6 @@ mod tests {
         let bytes = plain(3 * unit_chunks() * CHUNK, 9);
         envelope(&dir.join("e"), &bytes, 27);
         let pager = Pager::new(1 << 40);
-        let resident = |p: &Paged| crate::db::blocks::resident_of(p.base, p.mapped);
         // SAFETY: a setting of the process's own.
         let rc = unsafe { libc::mlockall(libc::MCL_FUTURE) };
         assert_eq!(rc, 0, "{}", Error::last_os_error());
