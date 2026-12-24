@@ -2793,3 +2793,34 @@ fn an_insert_leaves_the_length_to_its_readers_where_the_table_says() {
         assert_eq!(m.entries.len(), 100, "lazy {lazy}: and leaves it carried");
     }
 }
+
+/// A read that waits at a held stripe as its thread ends, by a local that
+/// outlived the count of such waits, goes on: a panic in the drop of a
+/// thread's local ends the process.
+#[test]
+fn a_wait_at_a_stripe_at_its_threads_end_goes_on() {
+    /// The count found gone, and the wait returned.
+    type Said = std::sync::Arc<std::sync::Mutex<Option<(bool, bool)>>>;
+    struct Last(Said);
+    impl Drop for Last {
+        fn drop(&mut self) {
+            let gone = super::STRIPE_WAITS.try_with(|_| ()).is_err();
+            let went_on = std::panic::catch_unwind(super::stripe_waited).is_ok();
+            *self.0.lock().unwrap() = Some((gone, went_on));
+        }
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
+    }
+    let said = Said::default();
+    let to = said.clone();
+    // The thread's last local made first, and so dropped last.
+    std::thread::spawn(move || {
+        LAST.with(|l| *l.borrow_mut() = Some(Last(to)));
+        super::STRIPE_WAITS.with(|w| *w.borrow_mut() = Some(Default::default()));
+        super::stripe_waited();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(*said.lock().unwrap(), Some((true, true)));
+}
