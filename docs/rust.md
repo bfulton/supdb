@@ -13,7 +13,7 @@ layout at run time and encrypting a live store need Linux, and
 ## Building
 
 A program builds the engine under its own release profile, and cargo's default
-one links without whole-program optimization for a baseline machine, which is
+one links without whole-program optimization, which is
 [slower in every workload measured](measurements.md#the-engine-under-a-dependents-profile).
 The benchmark suite measures the engine built as below, so a program that wants
 the engine it measured sets the same, in its own `Cargo.toml`:
@@ -24,15 +24,16 @@ lto = true
 codegen-units = 1
 ```
 
-and, for a machine that has it, `RUSTFLAGS="-Ctarget-cpu=x86-64-v3"`. The engine
+and, for a machine that has them, `RUSTFLAGS="-Ctarget-cpu=x86-64-v3
+-Ctarget-feature=+pclmulqdq"`. The engine
 picks the instructions of its checksum and of its compressed form when it runs,
 whatever the target.
 
 ## A store
 
-`Db::create` makes a store in a directory that is absent or empty and
-refuses any other. `Db::open` opens a store and refuses a directory that
-holds none.
+`Db::create` makes a store in a directory that is absent, empty or left by a
+creation that never finished, and refuses any other. `Db::open` opens a store
+and refuses a directory that holds none.
 
 ```rust,no_run
 use supdb::{Db, Options};
@@ -60,10 +61,12 @@ fn write() -> supdb::Result<()> {
 }
 ```
 
-A key is up to 65,535 bytes and orders by its bytes. A key's values keep the
-order they were appended in.
+A key is up to 65,535 bytes and orders by its bytes. A value is up to a little
+under 4 GiB (`MAX_VALUE_LEN`), and a batch up to [what one memtable
+holds](design.md#the-data-model-and-the-api). A key's values keep the order they
+were appended in.
 
-A write is staged until the next commit. `sync`, `flush`, `close` and
+A write is staged until the next commit. `sync`, `flush`, `seal`, `close` and
 `checkpoint` each commit what is staged before they do anything else.
 `rollback` drops it, and so do a `commit` that answers `Err`, a transaction
 refused for a size, a `Db` dropped without `close`, and a crash. `settle` leaves
@@ -84,6 +87,9 @@ fn read(db: &Db) -> supdb::Result<()> {
 
     let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
     // page.next: where the next page starts; None once a page comes back short
+
+    let mut at = db.cursor(b"user:", 100);   // `scan` one value at a time, copied
+    while let Some((key, value)) = at.next_value()? { /* lent until the next call */ }
     Ok(())
 }
 ```
@@ -105,8 +111,9 @@ back while the read is under way.
 ### Commits
 
 - A durable commit is one log append and one `fdatasync`: the WAL's, or the
-  segment's that the batch is written into. The second is for keys that arrive
-  above the store's greatest, by `append` or by `put`, with values of at most
+  segment's that the batch is written into. One that begins a new log file also
+  syncs the directory. A batch goes into a segment where its keys arrive above
+  the store's greatest, by `append` or by `put`, with values of at most
   `Options::inline_bytes` (256 by default), while the live table is empty and
   the store is in the clear. Batches are atomic, and `Txn` builds one.
 - Beside scans, a commit may also wait for the store's own thread to file recent
@@ -117,11 +124,11 @@ back while the read is under way.
   staged. A failed sync is the exception: no read returns that batch again
   until the store is reopened, and only then is it known whether the device
   holds it.
-- A failed sync of any of the store's files, a seal that fails, and a
-  write that cannot be put back are kept: from then on the store refuses
-  every commit, `sync`, `flush` and `settle`, in the failure's own words,
-  until it is reopened, a commit before anything of its batch reaches the
-  log. Reads go on, and the reopen replays every log no manifest covers.
+- A failed sync of any of the store's files, a seal that fails, and a write that
+  cannot be put back are kept: from then on the store refuses every commit,
+  `sync`, `flush`, `settle` and `close`, in the failure's own words, until it is
+  reopened, a commit before anything of its batch reaches the log. Reads go on,
+  and the reopen replays every log no manifest covers.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
   a machine's crash takes at most the last `n - 1` that returned. `Explicit`
@@ -154,11 +161,11 @@ back while the read is under way.
   `Ok` without those commits, acknowledged ones among them, since nothing left on
   the disk says they were there.
 - Both hold for the log and for the file an ordered load writes.
-- The manifest's second slot is there for a slot torn by a crash, and is no second
-  copy against damage. Where the newer slot is damaged later, the open takes the
-  older one while every segment and log file it needs still stands. Once a merge
-  has folded one of those segments away, or the store has retired one of those
-  log files, the open is refused, with the directory as found.
+- The manifest's second slot is there for a slot torn by a crash, and is no
+  second copy against damage. Where the newer slot is damaged later, the open
+  takes the older one while every segment and log file it needs still stands.
+  Once a merge has folded one of those segments away, or the store has retired
+  one of those log files, the open is refused, with the directory as found.
 - A store's data blocks and key index are checksummed: a damaged key index fails
   the open, and a damaged block fails the read that reaches it.
 
@@ -269,19 +276,21 @@ refused until the store is reopened.
 ### What a store takes from the program
 
 - **Memory.** A table of unsealed writes, of `Options::seal_bytes` (32 MiB) at
-  first and [growing with the store](design.md#amplification), and up to three
-  more being sealed. A cache of merged scan results, the writer's, and as much
-  again for the handles that scan, or twice that while some sit idle
+  first, smaller once a store of up to 230 MiB has partitions and [growing with
+  the store](design.md#amplification) past that, and up to three more being
+  sealed. A cache of merged scan results, the writer's, and as much again for
+  the handles that scan, or twice that while some sit idle
   (`Options::scan_cache_bytes`). The tables being sealed and the cache each
   start from an eighth of the memory, and the cache grows into what the store's
   files leave free. The memory is the limit of the process's control group, or
   the machine's where it has none. State `Options::memory_budget` where the
-  process has other uses for its memory or opens several stores. The files are
-  read through mappings and are the kernel's page cache.
+  process has other uses for its memory or opens several stores. A store in the
+  clear reads its files through mappings, which are the kernel's page cache; one
+  under a cipher keeps [a cache of its own](encryption.md).
 - **Threads.** `supdb-maint` while it is open, `supdb-upkeep` from its first
   commits on, and a third under a cipher, `supdb-pager`; `supdb-trim` from the
-  first time memory is found short; others while a seal, a merge or a layout is made. Every name
-  starts with `supdb-`, and at rest all sleep.
+  first time memory is found short; others while a seal, a merge or a layout is
+  made. Every name starts with `supdb-`, and at rest all sleep.
 - **Signals.** It installs no handler and blocks no signal. Its threads take the
   signal mask of the thread that makes them: the one that opens the store, and
   later the one that writes to it. A program that handles signals on one thread
@@ -300,7 +309,7 @@ code, and the text may be the system's words alone, with no file named:
 |---|---|
 | `Io` | the system refused a step: a device error, a limit, a permission |
 | `Damaged` | the store's bytes fail a check |
-| `Exists`, `NoStore` | `create` over something, or `open` over nothing |
+| `Exists`, `NoStore` | `create` over a store or a directory that holds anything, or `open` of what holds no store |
 | `Locked` | the store is open elsewhere |
 | `Refused` | the call was wrong: a key too long, a write out of place |
 | `Unsupported` | a format, an option out of its bounds or a combination of options this release does not take |

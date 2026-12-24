@@ -138,19 +138,16 @@ mod litmus;
 /// the checksum row) has no caller, because `db` is not compiled there.
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod block;
+/// The library's error and the kinds a caller matches on.
+mod error;
 /// The extent types the index is built from. Public because a writer needs
 /// to name what it is writing; the format is otherwise reached through
 /// `Blob`.
 pub mod index;
-// On wasm its writer half (`plan`, `encode`, the slack and fence arithmetic)
-// has no caller, because there is no writer there. Allowed on that target
-// only, so the native build keeps telling the truth about dead code.
-/// The library's error and the kinds a caller matches on.
-mod error;
 pub use error::{Error, ErrorKind, Result};
 /// The read path, over any `Bytes` source. Compiles on every target.
 pub mod blob;
-/// Where a reader's bytes come from. The seam the wasm build needed.
+/// Where a reader's bytes come from: a mapping, a buffer or a host's calls.
 pub mod bytes;
 /// An encrypted object read as its plaintext, through the same seam: the
 /// envelope, and the hook a caller's cipher fits.
@@ -161,6 +158,9 @@ pub mod crypt;
 /// that carries over.
 #[cfg(not(target_family = "wasm"))]
 pub mod db;
+// On wasm its writer half (`plan`, `encode`, the slack and fence arithmetic)
+// has no caller, because there is no writer there. Allowed on that target
+// only, so that dead code is still reported in a native build.
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 /// The flat key index, including the builders a segment writer drives.
 /// Public for the same reason as `index`: a bulk writer for sorted,
@@ -177,7 +177,7 @@ pub mod flatindex;
 pub mod ordindex;
 pub mod reserve;
 /// The C ABI the browser calls. Hand-written rather than generated, because
-/// the size of what ships is budgeted.
+/// every byte of what ships is downloaded.
 #[cfg(target_family = "wasm")]
 pub mod wasmapi;
 
@@ -192,9 +192,7 @@ pub use bytes::MmapBytes;
 pub use bytes::{Bytes, SliceBytes, VecBytes};
 /// The engine's surface, at the crate root: `supdb::Db` rather than
 /// `supdb::db::Db`. `Options` configures the engine and `SegmentOptions` the
-/// segments it writes, which is the way round a caller meets them -- the
-/// names were the other way round while a second engine owned the shorter
-/// one.
+/// segments it writes.
 #[cfg(not(target_family = "wasm"))]
 pub use db::dirkey::{self, DirKey, DirState};
 /// A live store under a cipher the caller supplies (`Encryption::Cipher`): the

@@ -71,7 +71,8 @@ impl std::fmt::Debug for CreateSeam {
 /// section, four pieces hashed at a time (`block::crc32_x4`).
 ///
 /// What stays checked under each: a value in a block against its block's
-/// checksum at every read (`SegmentOptions::checksums`), the superblock,
+/// checksum at the first read of it through an open reader
+/// (`SegmentOptions::checksums`), the superblock,
 /// the manifest and the log; and a store under a cipher, whose envelopes
 /// are checked as they are read, verifies no key section under any of the
 /// three (`Bytes::authenticated`). A merge verifies its inputs' sections
@@ -175,6 +176,9 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
+/// What a store is made or opened with. `Options::default()` is what the
+/// documents describe, and `Db::create` and `Db::open` refuse a value out of
+/// its bounds by its name.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,

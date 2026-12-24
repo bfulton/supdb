@@ -1057,6 +1057,8 @@ impl FormsCell {
     }
 }
 
+/// A store, open for writing: the one writer, which also reads
+/// (`Db::reader` makes a handle for another thread).
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'

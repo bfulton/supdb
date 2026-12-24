@@ -3624,8 +3624,7 @@ fn open_syncs(d: &Path, opts: &Options, s: &cutfs::Session) -> (Vec<String>, Vec
 }
 
 /// A reopen with nothing to replay makes no fdatasync of the log's files
-/// or a run's (ROADMAP, "A reopen with nothing replayed held to no
-/// fdatasync at the syscall"), counted at the libc call the engine's every
+/// or a run's, counted at the libc call the engine's every
 /// sync goes through, with no seam the open's path must remember to call:
 /// after a close, and after a crash that a flush had left nothing to
 /// replay.
