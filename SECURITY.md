@@ -18,7 +18,9 @@ and what they get from it. A store or an input that shows it is best.
   damage in a store's files is answered with an error, but for damage to the
   last sync's commits, or to a commit and everything after it, which reads
   as a torn write, and for a media error under a mapped read, which ends the
-  process with `SIGBUS`.
+  process with `SIGBUS`. In a store in the clear, files altered by someone who
+  recomputes the checksums may be answered with other data, or without a key
+  the store holds and with no error, but never with undefined behaviour.
 - A store under a cipher that leaves plaintext on the device, reuses a
   nonce, or takes altered ciphertext as its own.
   [docs/encryption.md](docs/encryption.md) says what the envelope protects,

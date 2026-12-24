@@ -78,6 +78,11 @@ the open, and refuses a newer one by its version.
   done. `commit` no longer answers a merge or a promotion that only wanted room:
   `Stats::merges_put_off` and `Stats::merge_put_off_for` say so. An open begins
   what is due by deletes a second after it.
+- Small and empty partitions that lie side by side are made one, so a store
+  flushed in small batches, or emptied, keeps few files. Ranges are also merged
+  by their deletes, with no `flush` asked for.
+- A partition of large values is cut by its bytes, near
+  `Options::partition_bytes`.
 - An `open` of a large store checks its segments on several cores.
 - A `Db` lends its `Reader` to read through and not to change: it no longer
   implements `DerefMut`.
@@ -206,6 +211,11 @@ the open, and refuses a newer one by its version.
   more.
 - A scan or a seal over 4 GiB of unsealed keys answers an error, where it
   panicked.
+- A key of 2^30 values or more is written as several extents, where it was
+  refused, and with it every merge of its range.
+- A `SegmentWriter` that writes values into its index (`set_inline_max`) holds
+  its blocks to a bound in memory while it writes, and puts the rest in a file
+  beside the segment. It held them all.
 - A `flush` whose keys fall in many partitions holds a bounded number of files
   open. It held two or more for each, so a store of some five hundred
   partitions could fail with too many open files.

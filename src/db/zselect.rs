@@ -2659,7 +2659,7 @@ pub struct Budget {
     /// What the kernel holds charged to the group beside its anonymous and
     /// file pages -- its usage less the two -- `None` where the platform
     /// does not say: the kernel's own memory, which a bound kills on as it
-    /// does on the process's (`Reader::room_top`).
+    /// does on the process's (`Options::room_top`).
     pub kernel: Option<u64>,
 }
 

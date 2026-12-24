@@ -864,6 +864,13 @@ such citation to its commit.
   differential fuzz found the empty key and the long common prefix; the
   guarantee is stated nowhere. Done when the crate docs state it and the
   fuzz draws from the whole of the key and value space under it.
+- [ ] **An open on a full disk can refuse for room that files of nobody's
+  hold.** Temp names go ahead of an open's first step that needs room. A log
+  file kept as a spare goes only once both manifest slots stand, and segments
+  no manifest names only once the named ones check out, so an earlier step can
+  be refused for the room these hold. Done when an open refused for room has
+  first removed every such file no earlier step rests on, or names those it
+  left.
 - [ ] **An open past one damaged segment.** One segment whose key section
   fails its checksum refuses the whole store, and nothing says how the rest
   is reached. Done when an open sets a segment aside on the caller's word,
@@ -976,6 +983,17 @@ such citation to its commit.
   caller whose own memory grows beside the store is unpriced. Done when a
   test holds two stores to their shares and a caller that grows beside a
   store under a bound kills nothing.
+- [ ] **A chunk of plaintext on a page of its own.** The cache of plaintext
+  holds whole pages and counts them, and a chunk is 4,080 bytes laid end to
+  end with the next, so one read far from any other costs the two pages it
+  lies in. A cache smaller than what is read then holds about half the chunks
+  its size suggests: at 64 MiB under a store of 562 MB, counting the pages took
+  random point reads from 167,000 to 149,000 a second (medians of five
+  alternated runs of `cargo run --release --features cipher --example
+  cipher_store -- 2500000 64` at `d426a23f7` and `be772d29e`, one sitting).
+  Plaintext is lent as one range across chunks, so a page a chunk changes what
+  a read is lent. Done when it is paired against the layout as it is, on
+  scattered reads and on runs that cross chunks, and the better is kept.
 - [ ] **The heads' copy under a cipher.** The copy of a partition's
   ordered-index heads in the process's own memory (`Options::heads_owned`)
   is made from the index's mapping, which a store under a cipher does not
@@ -1278,6 +1296,10 @@ such citation to its commit.
   bounded or `bench/DESIGN.md` names it as the price of two levels; and the
   bytes written a byte stored are read past the store that fills a table,
   where a third level or a partition's own trigger is priced against two.
+- [ ] **A piece cut at fences that have moved waits for the next seal.** A
+  landing does not plan the merge for it, since doing so through a shuffled
+  load wrote more. Done when a store at rest merges it and a load writes the
+  bytes it writes now.
 - [ ] **An open that reads what it needs.** `Options::key_check` is
   `KeyCheck::AtOpen` by default, so an open reads every segment whole. Done when an open's
   time and the bytes it reads are quantities of a row at every rung, with
@@ -1564,6 +1586,9 @@ such citation to its commit.
 - [ ] **A full row with the held log's changes.** No `full` row since
   `a728c4c`, and none carries the held arm or FASTER. Done when one is
   banked and FASTER's group is read against the quick rows.
+- [ ] **LMDB's `MDB_DUPFIXED`, unpriced.** For keys of several values of one
+  length it packs the values, and no arm uses it. Done when an arm is paired
+  with `lmdb` on such keys, and is in the rosters where it wins.
 - [ ] **FASTER's rates between two bounded rows.** FASTER's point mixes
   read a third to a half higher at `33bc663` than at `001781d` with its
   configuration unchanged. Done when the move is laid to the host, and the
