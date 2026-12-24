@@ -3114,21 +3114,7 @@ impl Maint {
             return;
         };
         let (mut block, mut raw) = (ZSums::default(), ZSums::default());
-        let mut on_disk = 0usize;
-        // The keys of the sampled partitions with no form file on disk,
-        // which the build is priced over where some have one; and of those,
-        // where resident records count (`Options::zpages_cover_resident`),
-        // the keys of the partitions neither resident nor built ahead in
-        // flight. A build ahead past the line drops its records behind it as
-        // it reads them, so a partition resident when its build started is
-        // not by the reading's end, and its file is a fraction of a second
-        // away: counted as uncovered, the reading at ten million keys under
-        // 1.25 GiB priced two such builds, refused the attach, and was never
-        // taken again once their files had landed, since the partitions had
-        // not changed, so the store read the whole of C and B raw.
-        let mut missing_keys = 0u64;
-        let mut on_disk_keys = 0u64;
-        let mut missing: Vec<(std::sync::Arc<Seg>, u64)> = Vec::new();
+        let mut sampled: Vec<std::sync::Arc<Seg>> = Vec::new();
         for (seg, r, r2) in results {
             zfile::ZEvents::add(&ev.sampled, 1);
             let s = match r {
@@ -3149,21 +3135,8 @@ impl Maint {
                     raw.add(&s2);
                 }
             }
-            let on = Db::z_on_disk(&self.dir, &seg.name);
-            on_disk += usize::from(on);
-            let keys = seg.blob.keys() as u64;
-            if !on {
-                missing_keys = missing_keys.saturating_add(keys);
-                missing.push((seg, keys));
-            } else {
-                on_disk_keys = on_disk_keys.saturating_add(keys);
-            }
+            sampled.push(seg);
         }
-        // The stand-ins count beside a form mostly on disk, as the install
-        // counts them beside one mostly attached (`stands_in`).
-        let missing: Vec<(&std::sync::Arc<Seg>, u64)> =
-            missing.iter().map(|(seg, keys)| (seg, *keys)).collect();
-        let uncovered_keys = self.z_uncovered_keys(on_disk_keys, missing_keys, &missing);
         // The coding, where the selector chooses it: the raw tails where the
         // model predicts that form faults nothing against the fill share of
         // the budget, the block coding otherwise (`zselect::choose_coding`,
@@ -3193,6 +3166,41 @@ impl Maint {
             self.z_coding_pick = Some(c);
             self.z_pick_size = Some((raw.recs_len, raw.w_z, raw.resident, budget));
         }
+        // The files on disk, asked once the pick is made: one in the coding it
+        // refuses is given back at its attach, so it is a build to price
+        // (`z_file_refused`).
+        self.z_take_finish_codings();
+        let mut on_disk = 0usize;
+        // The keys of the sampled partitions with no form file on disk,
+        // which the build is priced over where some have one; and of those,
+        // where resident records count (`Options::zpages_cover_resident`),
+        // the keys of the partitions neither resident nor built ahead in
+        // flight. A build ahead past the line drops its records behind it as
+        // it reads them, so a partition resident when its build started is
+        // not by the reading's end, and its file is a fraction of a second
+        // away: counted as uncovered, the reading at ten million keys under
+        // 1.25 GiB priced two such builds, refused the attach, and was never
+        // taken again once their files had landed, since the partitions had
+        // not changed, so the store read the whole of C and B raw.
+        let mut missing_keys = 0u64;
+        let mut on_disk_keys = 0u64;
+        let mut missing: Vec<(&std::sync::Arc<Seg>, u64)> = Vec::new();
+        for seg in &sampled {
+            let gives_back = seg.z.get().is_none()
+                && zfile::zpg_name_for(&seg.name).is_some_and(|n| self.z_file_refused(&n));
+            let on = Db::z_on_disk(&self.dir, &seg.name) && !gives_back;
+            on_disk += usize::from(on);
+            let keys = seg.blob.keys() as u64;
+            if !on {
+                missing_keys = missing_keys.saturating_add(keys);
+                missing.push((seg, keys));
+            } else {
+                on_disk_keys = on_disk_keys.saturating_add(keys);
+            }
+        }
+        // The stand-ins count beside a form mostly on disk, as the install
+        // counts them beside one mostly attached (`stands_in`).
+        let uncovered_keys = self.z_uncovered_keys(on_disk_keys, missing_keys, &missing);
         let pick = pick.map(|(c, _)| c);
         ev.sample_w_z_raw.store(raw.w_z, AtomicOrdering::Relaxed);
         let sums = if pick == Some(zselect::Coding::RawTails) {
@@ -3402,6 +3410,7 @@ impl Maint {
         let mut sums = ZSums::default();
         let (mut on_disk, mut on_recs, mut missing_recs, mut timed) = (0usize, 0u64, 0u64, 0usize);
         let mut on_block = 0usize;
+        let mut found: Vec<String> = Vec::new();
         for seg in &segs {
             let blob = seg.blob.for_zfile();
             let Some(facts) = blob.z_source_facts() else {
@@ -3423,6 +3432,7 @@ impl Maint {
                 continue;
             };
             on_disk += 1;
+            found.push(zfile::zpg_name(id, end));
             on_recs = on_recs.saturating_add(facts.recs_len);
             sums.w_z = sums.w_z.saturating_add(f.bytes).saturating_add(f.heap);
             sums.resident = sums.resident.saturating_add(f.resident);
@@ -3506,8 +3516,22 @@ impl Maint {
             pick
         };
         let idx = usize::from(pick == zselect::Coding::RawTails);
+        // The files against the pick just made: one in the coding it refuses
+        // is given back at its attach (`z_file_refused`) and is priced as a
+        // build. Where those left do not cover, the form is not the one the
+        // files were read for: the sample sizes it, and picks for itself.
+        let before = self.z_coding_pick.replace(pick);
+        let (c, on_disk) = if before == Some(pick) {
+            (c, on_disk)
+        } else {
+            let left = found.iter().filter(|n| !self.z_file_refused(n)).count();
+            (self.z_files_cover(), left)
+        };
+        if !c.covers() {
+            self.z_coding_pick = before;
+            return false;
+        }
         zfile::ZEvents::add(&self.shared.z.coding_picks[idx], 1);
-        self.z_coding_pick = Some(pick);
         self.z_pick_size = Some((sums.recs_len, raw_w_z, sums.resident, budget));
         self.shared
             .z

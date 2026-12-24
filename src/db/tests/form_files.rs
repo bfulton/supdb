@@ -89,3 +89,76 @@ fn a_file_refused_as_its_build_starts_is_removed_where_the_build_declines() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A purchase is priced over the files its pick would attach. Where the
+/// reading from the files picks the coding they are not in, they cover
+/// nothing, so it hands no price and leaves the pick as it was; and the
+/// sample taken in its place prices the build, by the pick it makes
+/// itself, as a sample does that found the pick standing.
+#[test]
+fn a_reading_prices_no_attach_of_files_its_own_pick_refuses() {
+    let d = scratch("priced");
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_budget(1 << 30);
+    let mut db = store(&d, |o| {
+        o.zpages = ZPages::Auto;
+        o.zpages_land_pct = 0;
+        o.zpages_inject = Some(inject.clone());
+    });
+    let segs = partitions(&db);
+    let sampled = |m: &mut Maint| {
+        m.z_sample_start();
+        crate::bytes::wait_for("the sample ends", || {
+            m.z_sampling
+                .as_ref()
+                .is_some_and(|s| s.handle.is_finished())
+        });
+        m.z_sample_collect();
+        m.z_sample_ready.take().expect("premise: a reading")
+    };
+    db.with_maint(|m| {
+        for seg in &segs {
+            m.z_start(seg.clone(), ZKind::Build, true);
+            let b = m.zbuild.take().expect("premise: a build");
+            m.z_collect(b);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(forms(&db), segs.len(), "premise: a file each");
+    // With no reader yet the pick is the block coding, the files' own: the
+    // reading and the sample both offer the attach.
+    db.with_maint(|m| {
+        assert!(segs
+            .iter()
+            .all(|s| m.z_ahead_coding.get(&form(s)) == Some(&false)));
+        assert!(m.z_reading_from_files());
+        assert_eq!(m.z_coding_pick, Some(zselect::Coding::Block));
+        assert!(m.z_sample_ready.take().unwrap().attach);
+        assert!(sampled(m).attach);
+        m.z_coding_pick = None;
+        Ok(())
+    })
+    .unwrap();
+    // After one it is the raw tails, which fit the budget.
+    let mut seen = 0;
+    db.scan(b"", 10, |_, _| seen += 1).unwrap();
+    assert_eq!(seen, 10, "premise: a reader");
+    db.with_maint(|m| {
+        let stands = m.z_reading_from_files();
+        assert!(!stands, "{:?}", m.z_sample_ready);
+        assert!(m.z_sample_ready.is_none());
+        assert_eq!(m.z_coding_pick, None, "a reading not handed picks nothing");
+        let first = sampled(m);
+        assert_eq!(m.z_coding_pick, Some(zselect::Coding::RawTails));
+        assert!(!first.attach, "{first:?}");
+        // Nothing is on disk for the pick, before the sample or after.
+        assert_eq!(m.z_files_cover().on_disk, 0);
+        // A pick that stands makes no reading of the files at all.
+        assert!(!m.z_reading_from_files());
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
