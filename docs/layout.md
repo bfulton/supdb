@@ -786,7 +786,7 @@ Entry `i`, at `16 + 32i`:
 
 Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of at most 16 × 4096 bytes, with block CRCs on, word `j` is the CRC-32C of stored bytes `[4096j, min(4096(j + 1), stored))`, flag bit 2 is set, and unused words are 0. Otherwise bit 2 is clear, bit 3 is set, word 0 is the CRC-32C of the entry's 32 bytes and the other words are 0; a segment written by an earlier build may have bits 2 and 3 both clear and a row of zeros. A reader may verify a part of a plain block by the chunks it spans, or the whole block by `crc`.
 
-No block takes bytes of the key section. Where a block's row names such bytes, the reads of that block fail, whatever checksums hold there.
+No block takes bytes of the key section. Where a block's row names such bytes, the reads of that block fail, whatever checksums hold there. Where superblock flag bit 0 is set, no read verifies a block, and the open refuses the file.
 
 The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. Where superblock flag bit 0 is clear, an entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
 

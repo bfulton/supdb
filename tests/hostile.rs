@@ -1005,7 +1005,9 @@ fn forge_block_at(b: &mut [u8], i: usize, off: usize) {
 /// `b`, whose blocks `over` a reader is to refuse by their place: every
 /// reader opens it, whether or not its open verifies the key section; every
 /// key that names one of those blocks is refused by its read, its plan and
-/// a scan from it; and every other key is answered.
+/// a scan from it, the second time as the first; and every other key is
+/// answered. A file with no block checksums is refused at its open instead,
+/// since no read of its blocks asks anything of them.
 fn refused_by_place(name: &str, b: &[u8], m: &Model, over: impl Fn(usize) -> bool) {
     fn hold<B: Bytes>(name: &str, blob: &Blob<B>, m: &Model, over: &dyn Fn(usize) -> bool) {
         let mut refused = 0;
@@ -1022,6 +1024,8 @@ fn refused_by_place(name: &str, b: &[u8], m: &Model, over: impl Fn(usize) -> boo
                 assert!(says.contains("lies over the key index"), "{name}: {says}");
                 assert!(blob.ranges_for(k).is_err(), "{name}: the plan");
                 assert!(scan.is_err(), "{name}: a scan");
+                let again = blob.read_all(k, vf(&mut |_| ())).expect_err(name);
+                assert_eq!(again.to_string(), says, "{name}: again");
             } else {
                 read.unwrap_or_else(|e| panic!("{name}: {k:02x?}: {e}"));
                 assert_eq!(got, *want, "{name}");
@@ -1034,6 +1038,17 @@ fn refused_by_place(name: &str, b: &[u8], m: &Model, over: impl Fn(usize) -> boo
         verify_index,
         ..Default::default()
     };
+    if u64::from_le_bytes(b[9 * 8..10 * 8].try_into().unwrap()) & 1 != 0 {
+        for all in [true, false] {
+            let says = Blob::open_with(SliceBytes(b), opts(all)).map(|_| ());
+            let says = says.expect_err(name).to_string();
+            assert!(says.contains("lies over the key index"), "{name}: {says}");
+        }
+        let says = SparseBlob::open(SliceBytes(b)).map(|_| ());
+        let says = says.expect_err(name).to_string();
+        assert!(says.contains("lies over the key index"), "{name}: {says}");
+        return;
+    }
     for all in [true, false] {
         let lent = Blob::open_with(SliceBytes(b), opts(all)).unwrap();
         hold(&format!("{name}, lent, {all}"), &lent, m, &over);

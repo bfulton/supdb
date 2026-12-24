@@ -552,11 +552,12 @@ scan_at_probe::scans
 +land_many: supdb::blob::Sec::read 0.55
 +land_many: supdb::db::Seg::open_full 0.21
 +land_many: core::ptr::drop_glue (over the engine) 0.092
-# A block over the key section is refused by its place where it is looked up,
-# a run in a block that begins before the last one ended is refused where the
+# A run in a block that begins before the last one ended is refused where the
 # runs are walked, a run of bytes that counts no value where it is parsed, and
-# a record that ends past the next one's start in the walks. A read of a run
-# in a block pays the first, a merge all four a key.
+# a record that ends past the next one's start in the walks. All three are a
+# record's, and a merge pays them a record of each input: the row its open
+# verified says that the bytes are as they were written, and not that no two
+# records take the same ones.
 +read_z: supdb::blob::Blob::read_exts 2.01
 +scan_s,scan_long_s: supdb::db::zfile::ZCursor::walk_impl 1.01
 +scan_at: supdb::blob::Blob::scan_at_in 5.01

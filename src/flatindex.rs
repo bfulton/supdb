@@ -1001,7 +1001,6 @@ pub(crate) fn words_ascend(words: &[[u8; 4]]) -> bool {
 /// end, so a run that begins before the last one's end names bytes twice.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RunsApart {
-    block: u32,
     end: u64,
 }
 
@@ -1009,12 +1008,11 @@ impl RunsApart {
     /// Whether `e`, a run in a block, lies past every run taken before it.
     #[inline(always)]
     pub(crate) fn takes(&mut self, e: &Ext) -> bool {
-        let off = u64::from(e.off);
-        let past = e.block > self.block || e.block == self.block && off >= self.end;
-        *self = RunsApart {
-            block: e.block,
-            end: off + u64::from(e.len),
-        };
+        // A run's place among all the blocks' bytes, the block above and its
+        // offset below: one that ends past 4 GiB ends past every block.
+        let at = u64::from(e.block) << 32 | u64::from(e.off);
+        let past = at >= self.end;
+        self.end = at.saturating_add(u64::from(e.len));
         past
     }
 

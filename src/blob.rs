@@ -1734,13 +1734,39 @@ impl<B: Bytes> Blob<B> {
             #[cfg(debug_assertions)]
             advised_random: std::sync::atomic::AtomicBool::new(false),
         };
+        blob.blocks_apart()?;
         Ok(blob)
     }
 
-    /// Whether `[off, off + n)` takes bytes of the key section.
-    fn over_the_keys(&self, off: u64, n: u64) -> bool {
+    /// Refuses a block whose row names bytes of the key section, by its place
+    /// alone: those bytes would be two things, whatever checksums hold there.
+    /// Asked where a block is first read (`verify`, `entry_holds`) and where a
+    /// read of it is planned (`plan_exts`), so that a block read again pays
+    /// nothing for it.
+    #[cold]
+    #[inline(never)]
+    fn apart(&self, loc: &BlockLoc) -> Result<()> {
         let (key, len) = (self.index_offset(), self.index_bytes() as u64);
-        n != 0 && off < key.saturating_add(len) && off.saturating_add(n) > key
+        let (off, n) = (loc.off, u64::from(loc.stored));
+        if n != 0 && off < key.saturating_add(len) && off.saturating_add(n) > key {
+            return Err(corrupt("a block lies over the key index"));
+        }
+        Ok(())
+    }
+
+    /// `apart` of every row of a file with no block checksums, whose blocks no
+    /// read verifies: at its open, from the table alone.
+    fn blocks_apart(&self) -> Result<()> {
+        if self.block_sums {
+            return Ok(());
+        }
+        for i in 0..self.blocks.len() {
+            // A row that does not read costs its own block's reads.
+            if let Ok(loc) = self.loc_of(i as u32) {
+                self.apart(&loc)?;
+            }
+        }
+        Ok(())
     }
 
     /// The whole key index and its parsed form, or `None` for a sparse
@@ -2648,6 +2674,7 @@ impl<B: Bytes> Blob<B> {
                 continue;
             }
             let loc = self.loc_of(e.block)?;
+            self.apart(&loc)?;
             let (a, b) = chunk_span(&loc, e);
             // An empty span is dropped from the plan (`merge_ranges`), so
             // the place of a block never written is no matter.
@@ -2681,10 +2708,6 @@ impl<B: Bytes> Blob<B> {
             }
         };
         match found {
-            // By its place alone, whatever checksums hold there: such bytes
-            // would be two things, and to ask a checksum of each row at the
-            // open is to read the file once a row.
-            Some(loc) if self.over_the_keys(loc.off, loc.stored.into()) => over_keys(),
             Some(loc) => Ok(loc),
             None => self.no_block(id),
         }
@@ -2791,7 +2814,7 @@ impl<B: Bytes> Blob<B> {
             // to check, and its block may be one the table does not hold
             // (`no_block`).
             if lo == hi {
-                return Ok(());
+                return this.apart(&loc);
             }
             // Only a plain block is verified as chunked by its entry, and a
             // plain block is not chunked: its decoded length is damaged to
@@ -2806,6 +2829,7 @@ impl<B: Bytes> Blob<B> {
             if !FRESH && this.is_verified(id, 0) {
                 return Ok(());
             }
+            this.apart(&loc)?;
             if block::crc32(raw) != loc.crc {
                 return Err(corrupt("block checksum mismatch"));
             }
@@ -2844,6 +2868,7 @@ impl<B: Bytes> Blob<B> {
             if !FRESH && self.is_verified(id, j) {
                 continue;
             }
+            self.apart(&loc)?;
             if block::crc32(&raw[a - base..b - base]) != want {
                 return Err(corrupt("block checksum mismatch"));
             }
@@ -3032,6 +3057,7 @@ impl<B: Bytes> Blob<B> {
     #[cold]
     #[inline(never)]
     fn entry_holds(&self, id: u32, loc: BlockLoc) -> Result<()> {
+        self.apart(&loc)?;
         if !self.opts.verify_checksums {
             return Ok(());
         }
@@ -4464,13 +4490,6 @@ fn values_in(exts: &[Ext]) -> u64 {
     exts.iter().map(|e| u64::from(e.records())).sum()
 }
 
-/// The answer to a block whose row names bytes of the key section.
-#[cold]
-#[inline(never)]
-fn over_keys<R>() -> Result<R> {
-    Err(corrupt("a block lies over the key index"))
-}
-
 #[cold]
 #[inline(never)]
 fn fence_misnames() -> crate::Error {
@@ -4740,6 +4759,7 @@ impl<B: Bytes> SparseBlob<B> {
                 s.dir = dir;
             }
         }
+        sp.blob.blocks_apart()?;
         Ok(sp)
     }
 
