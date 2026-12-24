@@ -634,9 +634,10 @@ impl Reader {
                             0
                         } else if at_rank {
                             let i = (start - lo).min(blk.len());
-                            debug_assert_eq!(
-                                i,
-                                blk.lower_bound(cursor),
+                            // Of an index that is its segment's: one forged
+                            // under a good checksum may begin a scan anywhere.
+                            debug_assert!(
+                                i == blk.lower_bound(cursor) || seg.raw().seek(cursor) != rank,
                                 "a copy's identity start disagrees with its search"
                             );
                             i

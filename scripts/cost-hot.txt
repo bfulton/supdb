@@ -943,3 +943,7 @@ scan_at_probe::scans
 +land: supdb::db::Reader::rebase_tables 0.0705
 +land_many: supdb::db::Reader::rebase_tables 0.128
 +land_many: supdb::db::Reader::refresh_snapshot_to 0.0914
+# A store's open reads the order of the heads of each ordered index it reads
+# back: a pass of eight and a half instructions a key, on that open alone and on
+# no landing. Out of order, a scan would begin at another key than it was asked.
++merge: supdb::ordindex::OrdIndex::in_order 8.6
