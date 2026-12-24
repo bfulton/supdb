@@ -132,7 +132,7 @@ impl Maint {
     /// discard round trip here, paid where nobody waits.
     pub(super) fn sweep_spares(&mut self) {
         for p in std::mem::take(&mut self.spares) {
-            let _ = vault::remove_file(p);
+            self.unlink_retired(p);
         }
     }
 

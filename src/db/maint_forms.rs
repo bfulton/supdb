@@ -4819,7 +4819,7 @@ impl Maint {
                     if vault::rename(self.dir.join(&name), &dead).is_ok() {
                         self.spares.push(dead);
                     } else {
-                        let _ = vault::remove_file(self.dir.join(&name));
+                        self.unlink_retired(self.dir.join(&name));
                     }
                     zfile::ZEvents::add(&ev.ahead_recoded, 1);
                 }
@@ -5376,7 +5376,7 @@ impl Maint {
                     if vault::rename(&out, &dead).is_ok() {
                         self.spares.push(dead);
                     } else {
-                        let _ = vault::remove_file(&out);
+                        self.unlink_retired(out);
                     }
                     zfile::ZEvents::add(&ev.build_orphaned, 1);
                 }

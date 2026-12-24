@@ -2844,14 +2844,17 @@ impl Vault {
     }
 
     /// The envelope under `name` removed, if there is one.
-    fn env_remove(&self, name: &str) {
-        match self.one() {
-            Some(one) => {
-                one.remove(name);
-            }
-            None => {
-                let _ = std::fs::remove_file(self.real.join(name));
-            }
+    fn env_remove(&self, name: &str) -> Result<()> {
+        if let Some(one) = self.one() {
+            one.remove(name);
+            return Ok(());
+        }
+        let path = self.real.join(name);
+        #[cfg(all(test, target_os = "linux"))]
+        tests::unlink_fails(&path)?;
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
     }
 
@@ -3322,35 +3325,41 @@ impl Vault {
         Ok(hdr.plain_len())
     }
 
+    /// The file under `name` removed. An envelope that cannot be unlinked
+    /// leaves the name as it was, for a caller to ask again
+    /// (`db::Maint::unlink_retired`): the name gone first, nothing of this
+    /// open knew of the envelope left.
     fn remove(&self, name: &str) -> Result<()> {
         let mut files = self.files();
-        let e = files
-            .remove(name)
-            .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
-        if let Some(d) = e.disk {
+        let disk = files
+            .get(name)
+            .ok_or_else(|| Error::from(ErrorKind::NotFound))?
+            .disk
+            .clone();
+        if let Some(d) = disk {
+            let held = |x: &Disk| {
+                files
+                    .iter()
+                    .any(|(n, o)| n != name && o.disk.as_ref().is_some_and(|o| o.same(x)))
+            };
             // The envelope goes with the last name over it.
-            let shared = files
-                .values()
-                .any(|o| o.disk.as_ref().is_some_and(|x| x.same(&d)));
-            if !shared {
-                self.env_remove(&d.name());
+            if !held(&d) {
                 if d.kind == Kind::Seg {
                     // The form file beside a segment goes with it where no
                     // name of the store's holds it: one written and never
                     // attached by this open of the store (`companion`).
                     let z = Disk {
                         kind: Kind::Form,
-                        ..d
+                        ..d.clone()
                     };
-                    let held = files
-                        .values()
-                        .any(|o| o.disk.as_ref().is_some_and(|x| x.same(&z)));
-                    if !held {
-                        self.env_remove(&z.name());
+                    if !held(&z) {
+                        self.env_remove(&z.name())?;
                     }
                 }
+                self.env_remove(&d.name())?;
             }
         }
+        files.remove(name);
         Ok(())
     }
 
@@ -3527,7 +3536,7 @@ impl Vault {
         let opts = EncryptOptions::default();
         let file = self.env_create(name)?;
         self.envelope_into(file, mem, len, name, disk, &*aead, &opts, sync)
-            .inspect_err(|_| self.env_remove(name))
+            .inspect_err(|_| drop(self.env_remove(name)))
     }
 
     /// The envelope of the `len` bytes of `mem` written into `file`, made
@@ -3774,7 +3783,7 @@ impl Vault {
                     mem.with(|f| self.write_envelope(f, &disk, &key, true))
                         .inspect_err(|_| {
                             if let Some((_, odisk, _)) = &ahead {
-                                self.env_remove(&odisk.name());
+                                let _ = self.env_remove(&odisk.name());
                             }
                         })?;
                     made = true;
@@ -3797,7 +3806,7 @@ impl Vault {
                         self.settled(&mut files, seg, &mem, &disk, keep)?;
                     } else {
                         // Removed while its envelope was written: nobody's.
-                        self.env_remove(&disk.name());
+                        let _ = self.env_remove(&disk.name());
                     }
                     drop(files);
                     if let (Some(ord), Some((omem, odisk, okeep))) = (ord, ahead) {
@@ -3895,7 +3904,7 @@ impl Vault {
             self.settled(&mut files, ord, mem, odisk, keep)?;
         } else {
             // Removed while its envelope was written: nobody's.
-            self.env_remove(&odisk.name());
+            let _ = self.env_remove(&odisk.name());
         }
         Ok(())
     }
@@ -3972,12 +3981,12 @@ impl Vault {
                 // a writeback that fails is the envelope's, and fails the
                 // persist as its write would.
                 dropped = f.drop_held(0, 0, skip).inspect_err(|_| {
-                    self.env_remove(&tmp);
+                    let _ = self.env_remove(&tmp);
                 })?;
             }
         }
         self.env_rename(&tmp, &name).inspect_err(|_| {
-            self.env_remove(&tmp);
+            let _ = self.env_remove(&tmp);
         })?;
         let mut files = self.files();
         let held = match files.get_mut(form) {
@@ -3992,7 +4001,7 @@ impl Vault {
             self.settled(&mut files, form, &mem, &zdisk, keep)?;
         } else {
             // Removed while its envelope was written: nobody's.
-            self.env_remove(&name);
+            let _ = self.env_remove(&name);
         }
         Ok((held, dropped))
     }
@@ -7271,6 +7280,8 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
 }
 
 fn remove_only(path: &Path) -> Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    tests::unlink_fails(path)?;
     match behind(path) {
         Behind::Fitted(p) => remove_only(&p),
         Behind::Plain => std::fs::remove_file(path),
@@ -8416,6 +8427,23 @@ pub(crate) mod tests {
         through.join().unwrap();
     }
 
+    /// Unlinks to fail: of the files in a directory whose names hold a
+    /// word, so many of them.
+    pub(crate) static UNLINK_FAILS: Mutex<Vec<(PathBuf, &str, usize)>> = Mutex::new(Vec::new());
+
+    /// A test's failure of the unlink of `path` (`UNLINK_FAILS`).
+    pub(crate) fn unlink_fails(path: &Path) -> Result<()> {
+        let mut f = UNLINK_FAILS.lock().unwrap_or_else(|e| e.into_inner());
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        for (d, word, left) in f.iter_mut() {
+            if *left > 0 && path.parent() == Some(d) && name.contains(*word) && path.exists() {
+                *left -= 1;
+                return Err(Error::other("a test's failure of an unlink"));
+            }
+        }
+        Ok(())
+    }
+
     /// What a test does at a removal between the guard's unlink and the
     /// file's, or once a guard's link is made.
     type GuardHook = Box<dyn FnOnce() + Send>;
@@ -8510,6 +8538,45 @@ pub(crate) mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A segment whose envelope, or the envelope of the form file beside it
+    /// that no name of the store's holds, cannot be unlinked keeps its name,
+    /// and the removal says so; asked again it takes both.
+    #[cfg(feature = "cipher")]
+    #[test]
+    fn a_removal_that_cannot_unlink_an_envelope_keeps_the_name() {
+        for form in [false, true] {
+            let real = dir(&format!("keepname-{form}"));
+            let held = Vault::create(&real, &cipher(4)).unwrap();
+            let (d, v) = (held.dir(), held.vault());
+            put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
+            v.persist(&pair("par-1.sup", None), false).unwrap();
+            put(&d.join("zpg-1.zpg"), &b"a form file ".repeat(100));
+            assert!(v.persist_form("par-1.sup", "zpg-1.zpg", None).unwrap().0);
+            // Held by no name, as one no open of the store attached is.
+            let z = v.files().remove("zpg-1.zpg").unwrap().disk.unwrap().name();
+            let seg = v.files()["par-1.sup"].disk.clone().unwrap().name();
+            let word: &'static str = String::leak(if form { z.clone() } else { seg.clone() });
+            UNLINK_FAILS.lock().unwrap().push((real.clone(), word, 1));
+            // The segment's name is in its form's as well.
+            if !form {
+                std::fs::remove_file(real.join(&z)).unwrap();
+            }
+            assert!(remove_file(d.join("par-1.sup")).is_err(), "form {form}");
+            assert!(
+                v.files().contains_key("par-1.sup") && real.join(&seg).exists(),
+                "form {form}: forgotten, or taken without its form"
+            );
+            remove_file(d.join("par-1.sup")).unwrap();
+            assert!(!v.files().contains_key("par-1.sup"));
+            assert!(
+                !real.join(&seg).exists() && !real.join(&z).exists(),
+                "form {form}"
+            );
+            drop(held);
+            let _ = std::fs::remove_dir_all(&real);
+        }
     }
 
     /// A guard whose link fails is on no list.

@@ -671,6 +671,12 @@ pub struct Stats {
     pub upkeep_look_lives: u64,
     /// Replaced tables the published state keeps for that look.
     pub replaced_kept: usize,
+    /// Files the store retired whose unlink failed, over its life.
+    pub unlinks_failed: u64,
+    /// Of those, the ones still there, to be tried again at waits that
+    /// double. A store closed with some leaves them to its next open, which
+    /// removes every file no manifest names.
+    pub unlinks_owed: u64,
     /// What a store kept in one file has done with its data file, or
     /// `None` for a store of files (`Options::one_file`).
     pub one: Option<OneCounts>,

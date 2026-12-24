@@ -1893,6 +1893,8 @@ impl Db {
             table_lives,
             upkeep_look_lives: sh.upkeep_lives.load(AtomicOrdering::Relaxed),
             replaced_kept,
+            unlinks_failed: ld(&sh.seal_counts.unlinks_failed),
+            unlinks_owed: ld(&sh.seal_counts.unlinks_owed),
             one,
         }
     }
