@@ -1693,11 +1693,14 @@ impl Shared {
 
 /// Segment `s` put on a list of the segments whose advice is owed a change
 /// (`Shared::near`, `Maint::quiet`), which owns none of them: those that
-/// merges have retired since are let go before the list grows, so that it is
-/// bounded by the segments standing.
+/// merges have retired since are let go before the list grows, and the room
+/// they had with them, so that it is bounded by twice the segments that were
+/// alive as it was last full, a replaced state's till that is freed among
+/// them.
 pub(super) fn list_seg(list: &mut Vec<std::sync::Weak<Seg>>, s: &std::sync::Arc<Seg>) {
     if list.len() == list.capacity() {
         list.retain(|s| s.strong_count() > 0);
+        list.shrink_to(2 * list.len());
     }
     list.push(std::sync::Arc::downgrade(s));
 }

@@ -1520,6 +1520,15 @@ impl Db {
         self.shared.near().len()
     }
 
+    /// How many of those are alive: what the state has and what replaced
+    /// ones hold until they are freed.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn near_alive(&self) -> usize {
+        let near = self.shared.near();
+        near.iter().filter(|s| s.strong_count() > 0).count()
+    }
+
     /// The store's partitions in key order, each as its fences, its
     /// file's bytes and its keys: what a test holds the cuts to, wherever
     /// the store keeps its files and whatever the directory names them.
