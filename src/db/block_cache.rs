@@ -1741,6 +1741,11 @@ pub(super) enum Short {
     Bytes,
 }
 
+/// The longest a freeze waits for a landed table to go
+/// (`Db::landed_let_go`), and how often it looks.
+pub(super) const LET_GO_MOST: std::time::Duration = std::time::Duration::from_millis(100);
+pub(super) const LET_GO_LOOK: std::time::Duration = std::time::Duration::from_micros(100);
+
 /// A settle's asks for the heads ahead of its resolves
 /// (`OrdIndex::willneed_heads`). Where a batch is dense in a partition --
 /// each key's page the one before's or the next -- the asks are runs of
