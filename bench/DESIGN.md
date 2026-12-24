@@ -1129,9 +1129,10 @@ of whose engine cells has a band is *not judged*, and `bench gate` exits 3, as
 it does where a control withheld an engine cell's verdict. A row with a pass
 killed under its bound fails whatever its cells read, but for a kill in the
 `memory` pass, which is named and fails nothing. So does a row that holds fewer
-sizes or reps than its run was asked for (`Row::falls_short`), one that lacks
-the arm that stands for RocksDB (`cells::rocksdb_missing`), and one that lacks an
-engine cell all ten hold, unless the change that takes it away names it in
+sizes than its run was asked for, or an arm of it with fewer reps at a size,
+where no kill says why (`Row::falls_short`), one that lacks the arm that stands
+for RocksDB (`cells::rocksdb_missing`), and one that lacks an engine cell all
+ten hold, unless the change that takes it away names it in
 `gate::TAKEN_AWAY`. With `--cut`, for a row that is some of a run's sizes or
 arms by plan (`scripts/final_rows.py`), the cells of a size and an arm it holds
 nothing of are not looked for, RocksDB's among them, and the pass limit named beside it with
