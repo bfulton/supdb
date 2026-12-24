@@ -275,8 +275,8 @@ impl Open {
         }
     }
 
-    /// A part of `size` bytes of `h`, a slab of `slab` bytes, which has one and is on this list
-    /// unless it was its last.
+    /// A part of `size` bytes of `h`, a slab of `slab` bytes, which has one
+    /// and is on this list unless it was its last.
     ///
     /// # Safety
     /// `h` is on this list, of parts of `size` bytes.
