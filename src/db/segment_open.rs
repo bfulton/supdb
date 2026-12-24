@@ -66,8 +66,9 @@ impl Seg {
     /// from there from here on (`Options::heads_owned`): whether this call
     /// made the copy. The mapping's pages are asked for whole first, since
     /// the copy reads every one and the mapping is advised for seeks.
-    /// The copy given up before, where a snapshot has kept it since, is
-    /// taken again in the place of a new one (`RetireList::take_back`). A
+    /// The copy this segment gave up before, where a snapshot has kept it
+    /// since, is taken again in the place of a new one
+    /// (`RetireList::take_back`). A
     /// test's refusal (`blocks::Refusal`), the store's, is asked first.
     pub(super) fn own_heads(&self, shared: &Shared) -> bool {
         let refusal = shared.block_pool.as_deref().map(|p| &p.refusal);
@@ -79,9 +80,10 @@ impl Seg {
             return false;
         }
         let of = self.blob.id();
+        let born = self.born.load(AtomicOrdering::Relaxed);
         if let Some(buf) = shared
             .retired_heads
-            .take_back(&shared.readers, |b| b.of == of)
+            .take_back(&shared.readers, born, |b| b.of == of)
         {
             // SAFETY: a copy made whole below for this index, freed as one
             // made now is.

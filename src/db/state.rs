@@ -2590,8 +2590,10 @@ impl<T> RetireList<T> {
     /// `f` on every item, for `Reader::memory_census`: the list is taken
     /// as a sweep takes it, walked, and put back whole, so a sweep or a
     /// push meanwhile finds the list empty or adds to its front, and
-    /// nothing is freed that a sweep would not have.
-    pub(super) fn census(&self, mut f: impl FnMut(&T)) {
+    /// nothing is freed that a sweep would not have. The list is swept
+    /// after, as `take_back`'s is: a sweep that found it taken left its part,
+    /// and in a store at rest no other comes.
+    pub(super) fn census(&self, pins: &impl PinTable, mut f: impl FnMut(&T)) {
         let first = self
             .head
             .swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
@@ -2608,18 +2610,27 @@ impl<T> RetireList<T> {
             }
         }
         self.splice(first, last);
+        self.sweep(pins);
     }
 
     /// An item that waits here and that `want` says is wanted again, taken
     /// out for its caller to publish as it was: what a held snapshot keeps
     /// serves again, where a second beside it would wait for the snapshot
-    /// in its turn. The readers that held it hold it still, and it is
-    /// retired again at a later epoch than before. The list is swept after,
+    /// in its turn. Only one retired as published at `born`, which is what
+    /// its caller will retire it by again: the readers that held it hold it
+    /// still, since it is retired at a later epoch than before and by the
+    /// same birth. By a later one, a pin that ends between the two births
+    /// would hold it no more. The list is swept after,
     /// since a sweep that came while it was in these hands left its part
     /// (`asks`).
     #[cold]
     #[inline(never)]
-    pub(super) fn take_back(&self, pins: &impl PinTable, want: impl Fn(&T) -> bool) -> Option<T> {
+    pub(super) fn take_back(
+        &self,
+        pins: &impl PinTable,
+        born: u64,
+        want: impl Fn(&T) -> bool,
+    ) -> Option<T> {
         if self.len() == 0 {
             return None;
         }
@@ -2627,9 +2638,9 @@ impl<T> RetireList<T> {
         let mut found = None;
         while !p.is_null() {
             // SAFETY: taken off the list by the swap, so this call's alone.
-            let next = unsafe { (*p).next };
-            // SAFETY: as above.
-            if found.is_none() && want(unsafe { &(*p)._item }) {
+            let n = unsafe { &*p };
+            let next = n.next;
+            if found.is_none() && n.born == born && want(&n._item) {
                 // SAFETY: made by `push`, and in nobody else's hands.
                 let item = unsafe { Box::from_raw(p) }._item;
                 self.bytes

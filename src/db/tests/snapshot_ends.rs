@@ -1423,6 +1423,100 @@ fn what_is_replaced_beside_a_standing_cursor_goes_under_either_encryption() {
     }
 }
 
+/// What a segment gave up under a scan of an older snapshot's is not taken
+/// back by the segment returned in its place, which is stamped past that
+/// snapshot's end: given up again from there, no pin would hold it, and the
+/// scan still walks it. The form file and the copy of the heads.
+#[test]
+fn a_returned_segment_takes_nothing_an_older_snapshot_walks() {
+    let opts = Options {
+        zpages: ZPages::Always,
+        zpages_min_bytes: 0,
+        key_check: crate::KeyCheck::AtFirstRead,
+        ..inline()
+    };
+    let (dir, mut db) = fixture("snapshot-ends-returned-back", opts.clone());
+    fill(&mut db, 1);
+    db.zpages_settle().unwrap();
+    db.close().unwrap();
+    let mut db = Db::open(&dir, opts).unwrap();
+    let sh = db.shared.clone();
+    let first = |db: &Db| {
+        let _op = db.op();
+        db.segs()[0].clone()
+    };
+    let old = first(&db);
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let mut n = 0;
+    let mut f = |_: &[u8], v: &[u8]| {
+        assert_eq!(v, [1; 100]);
+        n += 1;
+        if n > 1 {
+            return;
+        }
+        // Released under the scan, as the hot-raw rule releases one.
+        let walked: *const zfile::ZFile = old.z.get().expect("premise: attached");
+        // SAFETY: the cell's count stands; this one is given up below.
+        let walked = unsafe {
+            std::sync::Arc::increment_strong_count(walked);
+            std::sync::Arc::from_raw(walked)
+        };
+        assert!(z_take_cell(&sh, &old, true), "premise: a form file");
+        assert!(old.own_heads(&sh), "premise: the heads copied");
+        let heads = old.heads.lock().unwrap().clone().unwrap();
+        assert!(heads_retire(&sh, &old));
+        let held = || {
+            let counts = std::sync::Arc::strong_count(&walked) > 1;
+            (counts, std::sync::Arc::strong_count(&heads) > 1)
+        };
+        waits(&sh);
+        assert_eq!(held(), (true, true), "premise: kept for the scan");
+        db.settle().unwrap();
+        let new = first(&db);
+        assert!(!std::sync::Arc::ptr_eq(&old, &new), "premise: returned");
+        assert!(new.z.get().is_none(), "premise: with no form file");
+        for round in 0..3 {
+            // Wanted again there, and given up again.
+            let _ = z_take_back(&sh, &new);
+            new.own_heads(&sh);
+            z_take_cell(&sh, &new, true);
+            assert!(heads_retire(&sh, &new), "round {round}: a copy of its own");
+            waits(&sh);
+            assert_eq!(held(), (true, true), "round {round}: under the scan");
+        }
+    };
+    r.scan(b"", usize::MAX, &mut f).unwrap();
+    assert_eq!(n, 4000);
+    r.release();
+    assert_eq!(waits(&sh), [0; 5]);
+    drop((old, r));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot let go while a census has the retired states in its hands:
+/// the release's sweep finds the list taken and leaves its part, and the
+/// census frees what waited, in a store that does nothing more.
+#[test]
+fn a_census_beside_a_release_leaves_nothing_behind() {
+    let rd = Readers::new(false);
+    let s = rd.claim().unwrap();
+    rd.pin(s);
+    let list = RetireList::new();
+    list.push(0, rd.bump(), 0u32);
+    list.sweep(&rd);
+    assert_eq!(list.len(), 1, "premise: the pin holds it");
+    let mut seen = 0;
+    list.census(&rd, |_| {
+        seen += 1;
+        rd.unpin(s);
+        list.sweep(&rd);
+        assert_eq!(list.len(), 1, "premise: the list was taken");
+    });
+    assert_eq!((seen, list.len()), (1, 0));
+}
+
 /// What commits and scans replace in place in the state a snapshot
 /// holds, while it is still the current one, is freed under it.
 #[test]
@@ -1625,7 +1719,7 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
         assert_eq!(
             {
                 let mut n = 0;
-                sh.retired_forms.census(|f| {
+                sh.retired_forms.census(&sh.readers, |f| {
                     // SAFETY: the walk's while it runs.
                     n += unsafe { &*f.0 }.bytes
                 });

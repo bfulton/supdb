@@ -98,8 +98,8 @@ impl Maint {
     /// A few partitions a look, every turn of the loop.
     pub(super) fn z_heads_look(&mut self) {
         // The copies given back at an earlier look, freed past the readers
-        // pinned before it: here and nowhere else, before this look pins,
-        // and whatever the gate reads now.
+        // that could hold them: before this look pins, and whatever the gate
+        // reads now.
         if self.shared.retired_heads.len() > 0 {
             self.shared.retired_heads.sweep(&self.shared.readers);
         }
