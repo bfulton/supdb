@@ -2344,22 +2344,13 @@ impl Paged {
         let Some(back) = self.back.get() else {
             return;
         };
-        let ps = page_size();
-        let from = back.hdr.stored_off(first as u64) as usize / ps * ps;
-        let to = (back.hdr.stored_off(last as u64) as usize + self.chunk_len(last) + TAG)
-            .min(back.map.len());
-        if to <= from {
-            return;
-        }
+        let at = pages_of(back.stored_at(first, last, self.chunk_len(last)));
         // SAFETY: an advice over pages of the envelope's mapping.
-        unsafe {
-            libc::madvise(
-                back.map.as_ptr().add(from).cast_mut().cast(),
-                to - from,
-                libc::MADV_WILLNEED,
-            );
+        let rc =
+            unsafe { libc::madvise(at.start as *mut libc::c_void, at.len(), libc::MADV_WILLNEED) };
+        if rc == 0 {
+            self.pager.counts.together.fetch_add(1, Ordering::Relaxed);
         }
-        self.pager.counts.together.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The first and the last of chunks `c..=b` that are not here, where
@@ -5124,6 +5115,14 @@ mod tests {
         assert_eq!(p.resident(2_100_000, 1_000_000), 1.0, "and none after it");
         assert!(p.willneed(1_000_000, 1_000_000) >= 1_000_000);
         crate::bytes::wait_for("the range back in the kernel's cache", || {
+            p.resident(1_000_000, 1_000_000) == 1.0
+        });
+        // A read of several chunks asks for them in one piece.
+        p.forget(1_000_000, 1_000_000);
+        assert!(p.resident(1_100_000, 800_000) < 0.05, "the premise");
+        p.ask_together(1_000_000 / CHUNK, 1_999_999 / CHUNK);
+        assert_eq!(pager.counts().together, 1, "the kernel took the ask");
+        crate::bytes::wait_for("what the read asked for", || {
             p.resident(1_000_000, 1_000_000) == 1.0
         });
         // And as a merge reads it: what a stream maps and asks for.
