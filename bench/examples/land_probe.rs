@@ -46,6 +46,30 @@ fn opts(pieces: usize, partition: usize) -> Options {
     }
 }
 
+/// Waits until this thread is the process's only one, allocating nothing, and
+/// looks seldom, since the looks are counted. A seal's thread frees blocks this
+/// one allocated, which are back in this one's heap once it has exited: a
+/// landing begun before then met one heap or another, and the allocator's
+/// counts with it, and took the landing's two steps apart or together.
+#[inline(never)]
+fn alone() {
+    for _ in 0..3_000 {
+        // SAFETY: a zeroed `stat` is a value of it, and the path is a C string.
+        let links = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::stat(c"/proc/self/task".as_ptr(), &mut st), 0);
+            st.st_nlink
+        };
+        // The directory's own two links, and one a thread.
+        if links <= 3 {
+            return;
+        }
+        // SAFETY: no memory of ours.
+        unsafe { libc::usleep(20_000) };
+    }
+    panic!("a thread of the store's did not exit within a minute");
+}
+
 /// `rounds` rounds of rewrites, seals and scans over `db`: what the
 /// toggle collects. The keys rewritten, the operations.
 #[inline(never)]
@@ -64,6 +88,7 @@ fn rounds(db: &mut Db, order: &[u64], per: usize, val: &[u8]) -> u64 {
         // the scan: inline, a landing falls at whichever of the writer's
         // operations finds the seal's thread done, and the scan reads
         // what has landed.
+        alone();
         db.settle().expect("the round settles");
         seen += db
             .scan(&key(chunk[0]), 100, |_, v| {
