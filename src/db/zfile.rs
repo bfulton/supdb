@@ -11475,6 +11475,8 @@ fn group_budget(
     let mut limit = total;
     // The group with the least left under its limit, and what is left.
     let mut least: Option<(u64, &Path, Budget)> = None;
+    // What the nearest group holds, which every group above it holds too.
+    let mut nearest = None;
     for at in dir.ancestors().take_while(|d| d.starts_with(mount)) {
         let stat = || read(&at.join("memory.stat"));
         let (own, stat) = if v1 {
@@ -11500,6 +11502,7 @@ fn group_budget(
         let own_limit = own.unwrap_or(total).min(total);
         limit = limit.min(own_limit);
         if let Some((anon, cache, shmem, refaults)) = stat {
+            nearest = nearest.or(Some(anon));
             let left = own_limit.saturating_sub(anon);
             let refaults = least.as_ref().map_or(refaults, |(_, _, b)| b.refaults);
             if least.as_ref().is_none_or(|(l, _, _)| left < *l) {
@@ -11530,7 +11533,7 @@ fn group_budget(
         kernel,
         cache: b.cache,
         shmem: b.shmem,
-        ..Budget::of(limit, limit.saturating_sub(left), b.refaults)
+        ..Budget::of(limit, limit.saturating_sub(left).max(nearest?), b.refaults)
     })
 }
 
@@ -12017,6 +12020,28 @@ mod tests {
                 "v1 {v1}"
             );
         }
+    }
+
+    /// A limit whose group does not say what it holds has what the groups
+    /// under it hold taken off it, and not nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_limit_whose_group_says_nothing_has_the_nearest_ones_memory_off_it() {
+        let gib = 1u64 << 30;
+        let stat = format!("anon {}\nfile 5\nshmem 6\n", 3 * gib);
+        let max = (4 * gib).to_string();
+        let files = [
+            ("/proc/self/cgroup", "0::/s/g\n"),
+            (
+                "/proc/self/mountinfo",
+                "30 23 0:26 / /cg rw - cgroup2 cgroup2 rw\n",
+            ),
+            ("/cg/s/g/memory.stat", stat.as_str()),
+            ("/cg/s/g/memory.max", "max\n"),
+            ("/cg/s/memory.max", max.as_str()),
+        ];
+        let b = budget_from(&files_of(&files), false).unwrap();
+        assert_eq!((b.limit, b.anon), (4 * gib, 3 * gib));
     }
 
     /// A v1 group's `rss` has its huge pages in it, and `rss_huge` is the
