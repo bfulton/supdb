@@ -214,12 +214,10 @@ pub fn one_file_switch() -> bool {
     *ON.get_or_init(|| std::env::var("SUPDB_TEST_ONEFILE").is_ok_and(|v| v == "1"))
 }
 
-/// `o` as a store of files, whatever the switch says: for a test of the
-/// directory's own files.
-#[allow(dead_code)]
 /// Whether `o` is a store under a cipher (`Encryption::Cipher`): never,
 /// in a build of the library without the `cipher` feature, which has no
 /// such variant.
+#[allow(dead_code)]
 pub fn is_cipher(o: &supdb::Options) -> bool {
     #[cfg(feature = "cipher")]
     return matches!(o.encryption, supdb::Encryption::Cipher(_));
@@ -230,6 +228,9 @@ pub fn is_cipher(o: &supdb::Options) -> bool {
     }
 }
 
+/// `o` as a store of files, whatever the switch says: for a test of the
+/// directory's own files.
+#[allow(dead_code)]
 pub fn files(o: supdb::Options) -> supdb::Options {
     supdb::Options {
         one_file: false,

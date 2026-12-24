@@ -1377,14 +1377,14 @@ fn every_step_under_always_reopens_to_what_returned() {
     // An ordered index has its name once it is synced, and the name waits
     // for the directory's next sync: reopens whose open rebuilt one, from a
     // cut dropped and from one torn by sector, are among those that
-    // answered right.
+    // answered right. In a store of one file an index has no name of its own.
     let now = ORD_REBUILT.with(|c| c.get());
     assert!(
         now[0] > at[0] && now[1] > at[1],
         "premise: an index rebuilt after a dropped cut and after a torn one: {at:?} to {now:?}"
     );
     assert!(
-        ORD_WHOLE.with(|c| c.get()) > 0,
+        common::one_file_switch() || ORD_WHOLE.with(|c| c.get()) > 0,
         "premise: an index under its name after a cut"
     );
 }
@@ -1451,9 +1451,10 @@ fn every_step_in_one_file_under_a_cipher_reopens_to_what_returned() {
 /// The forms the matrices run in, each with a control of its own: under a
 /// cipher too, where the library has one.
 fn forms() -> Vec<(&'static str, Options)> {
-    [("files", base()), ("one", one(base()))]
+    let files = || common::files(base());
+    [("files", files()), ("one", one(base()))]
         .into_iter()
-        .chain(ciphered([("cipher", base()), ("one-cipher", one(base()))]))
+        .chain(ciphered([("cipher", files()), ("one-cipher", one(base()))]))
         .collect()
 }
 
@@ -4582,9 +4583,10 @@ fn a_held_slot_that_reads_otherwise_once_copied_is_refused() {
 /// the envelope copied is of the file that was.
 #[test]
 fn a_held_segment_that_reads_otherwise_once_copied_is_refused() {
-    let forms = [("files", base())]
+    let files = || common::files(base());
+    let forms = [("files", files())]
         .into_iter()
-        .chain(ciphered([("cipher", base())]));
+        .chain(ciphered([("cipher", files())]));
     for (form, o) in forms {
         let o = Options {
             manifest_pending: true,
