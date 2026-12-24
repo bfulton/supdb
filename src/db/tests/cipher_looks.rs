@@ -1193,6 +1193,14 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
     // The other handle first: a handle made over a backlog settles it
     // where it is made.
     let g = db.reader().unwrap();
+    // The writer's rests cost it nothing here, so that no fill of a commit's
+    // is given up, however far behind the evictor is: the forms would go with
+    // it, and the scan have none to settle the backlog into.
+    SAID_RESTS.set(Some(SaidRests {
+        work: [std::time::Duration::ZERO; 2],
+        rest: std::time::Duration::ZERO,
+        made: 0,
+    }));
     for (c, i) in (0..n).step_by(60).enumerate() {
         db.append(&key(i), &val(i, 1));
         if c % 100 == 99 {
@@ -1217,7 +1225,13 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
         unfiled + 200 >= written,
         "{unfiled} of the backlog's {written} writes left for the scan to settle"
     );
+    SAID_RESTS.set(None);
     let pager = db.shared.pager.clone().expect("a store under a cipher");
+    assert_eq!(
+        pager.counts().given_up,
+        0,
+        "premise: forms for the scan to settle into"
+    );
     let first = key(n - 1);
     std::thread::scope(|s| {
         // The other reader, inside its callback until the channel's
@@ -1368,11 +1382,63 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The chunks decrypted between one hold's beginning and the next's on a
+/// thread that watches them (`held_anew`).
+struct Watched {
+    shared: std::sync::Arc<Shared>,
+    since: u64,
+    most: u64,
+    holds: u64,
+}
+
+impl Watched {
+    fn fills(&self) -> u64 {
+        self.shared.pager.as_ref().unwrap().counts().fills
+    }
+}
+
+std::thread_local! {
+    static WATCHED: std::cell::RefCell<Option<Watched>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's slot holds what it is lent from here and nothing from
+/// before (`Readers::page_pin_at`).
+pub(super) fn held_anew() {
+    WATCHED.with_borrow_mut(|w| {
+        if let Some(w) = w {
+            let now = w.fills();
+            w.most = w.most.max(now - w.since);
+            w.since = now;
+            w.holds += 1;
+        }
+    });
+}
+
+/// The most chunks `walk` had decrypted under one hold, those after its last
+/// included, and the holds it began. No other thread reads the store.
+fn most_under_a_hold(db: &Db, walk: impl FnOnce()) -> (u64, u64) {
+    let mut w = Watched {
+        shared: db.shared.clone(),
+        since: 0,
+        most: 0,
+        holds: 0,
+    };
+    w.since = w.fills();
+    WATCHED.set(Some(w));
+    walk();
+    held_anew();
+    let w = WATCHED.take().unwrap();
+    (w.most, w.holds - 1)
+}
+
 /// The walk of a table's bounds holds a rest's worth of the store and no
 /// more, whatever it passes, under the pin of the writer's operation as a
 /// landing makes it: the keys of the partition at its blocks' starts, the
 /// keys of a piece that tie with one, and of the heads between two starts a
 /// stride. What it answers is where each block's first key falls in the piece.
+/// Read by what is decrypted under one hold: what the cache holds beside it
+/// is the evictor's to give back, whom a writer that has rested its share
+/// waits for no longer (`Reader::bounds_rest`).
 #[test]
 fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
     const KEYS: u32 = 400_000;
@@ -1441,35 +1507,44 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
             "{what}: premise: a piece over a partition"
         );
         let (seg, p) = (&segs[0], &segs[1]);
-        let held = |of: &str| {
-            let peak = pager.counts().peak;
-            assert!(peak < 10 << 20, "{what}: {of} held {peak} bytes");
-            let _ = db.r.build_rest();
-            pager.restart_peak();
+        let held = |of: &str, (most, holds): (u64, u64)| {
+            // A stride of heads and a key, each of which may lie over two.
+            assert!(
+                most <= 4,
+                "{what}: {of} read {most} chunks under one of {holds} holds"
+            );
         };
-        let _ = db.r.build_rest();
-        pager.restart_peak();
         let before = pager.counts().fills;
         let last = key(2 * KEYS - 4);
-        assert_eq!(
-            advance_piece(p, 0, &last, &db.r),
-            p.blob.keys() - 2,
-            "{what}"
-        );
+        let step = most_under_a_hold(&db, || {
+            let at = advance_piece(p, 0, &last, &db.r);
+            assert_eq!(at, p.blob.keys() - 2, "{what}");
+        });
         if what == "heads" {
             let read = pager.counts().fills - before;
             assert!(read > 0, "premise: a step reads heads that were not here");
             assert!(read < 100, "a step over every key read {read} chunks");
         }
-        held("a step");
+        held("a step", step);
         let walks = AtomicU64::new(0);
-        bound_pieces_of(&segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
+        let walk = most_under_a_hold(&db, || {
+            bound_pieces_of(&segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
+        });
         assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "{what}");
         let at = p.bounds.get(seg.blob.id()).unwrap();
         for (b, &i) in at.iter().enumerate().skip(1).take(seg.blocks() - 1) {
             assert_eq!(i as usize, b * CACHE_BLOCK, "{what}: block {b}");
         }
-        held("the walk");
+        held("the walk", walk);
+        db.r.fs().abandoned.set(db.shared.scans_all());
+        assert!(db.r.abandon_pending(), "premise: a fill given up");
+        let again = most_under_a_hold(&db, || {
+            let key_at = |r, out: &mut Vec<u8>| raw_key_into(seg, r, out);
+            let again = piece_bounds_rested(seg, p, db.r.bounds_by_heads(), &db.r, &key_at);
+            assert_eq!(again.unwrap(), *at, "{what}");
+        });
+        held("the walk of a fill given up", again);
+        assert!(db.r.abandon_forms(), "{what}: the forms given up");
         drop(_op);
         drop(segs);
         drop(db);

@@ -736,11 +736,14 @@ impl Reader {
     /// The builder `a` told to stop and joined, its forms dropped, and its
     /// panic answered.
     pub(super) fn end_builder(&self, mut a: Ahead) -> Option<ThreadPanic> {
-        // Asked before the stop, on which a builder may end at once.
-        let ran = a.handle.as_ref().is_some_and(|h| !h.is_finished());
+        let h = a.handle.take();
+        // Before the word, which the thread may hear and end by at once.
+        let ran = h.as_ref().is_some_and(|h| !h.is_finished());
         a.stop
             .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
-        let h = a.handle.take()?;
+        let h = h?;
+        #[cfg(feature = "testing")]
+        hold_wait(|| self.shared.ahead_hold.load(AtomicOrdering::Acquire) && !h.is_finished());
         if ran {
             self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -2290,7 +2293,8 @@ impl Db {
     /// A test's: while `on`, a builder ahead waits with the first forms it
     /// has built in hand and none sent, so that the scan that started it
     /// returns with none of them installed, whichever thread runs first. A
-    /// builder that is stopped or whose store is crashed waits no longer.
+    /// builder that is stopped or whose store is crashed waits no longer; and
+    /// whoever stops it goes on once it has ended.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_ahead(&self, on: bool) {
@@ -2856,9 +2860,6 @@ impl Db {
             // test that crashes thousands of stores runs its process out of
             // mappings.
             // SAFETY: as above.
-            // And its handle, ended as it is: a thread nobody detaches or
-            // joins keeps its stack mapped, and a test binary that leaves a
-            // store so at every cut of a history runs out of mappings.
             MaintHome::Away(a) => unsafe {
                 drop(std::ptr::read(&a.tx));
                 drop(std::ptr::read(&a.handle));
@@ -2881,9 +2882,6 @@ impl Db {
             }
             drop(std::ptr::read(&me.loose_runs));
             drop(std::ptr::read(&me.drain_run));
-            if let Some(u) = &me.upkeeper {
-                drop(std::ptr::read(&u.handle));
-            }
         }
         me.lock.release();
         // The lock's own descriptions last, `LOCK`'s and the directory's, as

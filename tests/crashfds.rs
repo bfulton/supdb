@@ -131,7 +131,10 @@ fn a_crashed_store_holds_no_descriptor() {
             std::fs::create_dir_all(&d).unwrap();
             let before = held();
             let mut db = Db::create(&d, opts.clone()).unwrap();
-            for c in 0..8u32 {
+            // The last commit stands past the last seal: under a cipher it
+            // begins a run, whose memory file is there to be held whether or
+            // not the seal has landed.
+            for c in 0..9u32 {
                 for j in 0..3 {
                     db.append(
                         format!("k{:05}", c * 3 + j).as_bytes(),

@@ -4250,6 +4250,8 @@ impl Readers {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
             s.page.store(e, AtomicOrdering::SeqCst);
             if self.epoch.load(AtomicOrdering::SeqCst) == e {
+                #[cfg(all(test, target_os = "linux", feature = "cipher"))]
+                super::cipher_looks::held_anew();
                 return;
             }
         }

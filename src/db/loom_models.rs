@@ -15,7 +15,10 @@
 //! - a stripe's holds exclude each other, and a reader never keeps a copy
 //!   a hold overlapped (`a_stripe_*`);
 //! - the writer's upkeep is one side's at a time, and neither side sleeps
-//!   through the other's hand-over (`a_lent_upkeep_*`).
+//!   through the other's hand-over (`a_lent_upkeep_*`);
+//! - a slot that says it holds nothing of the store's files, and then that
+//!   it holds again, holds what it reads from there past an eviction
+//!   (`a_hold_taken_again_*`).
 //!
 //! A state a model frees is not given back to the allocator until the
 //! model's run ends, so that a protocol the model breaks is reported by
@@ -937,5 +940,44 @@ fn a_lent_upkeep_taken_back_past_a_sleep_wakes_at_the_next_lend() {
         }
         thread.join().unwrap();
         assert_eq!(l.take_back(), 2, "a commit named and never filed");
+    });
+}
+
+/// A read over a cursor at rest beside an eviction (`Reader::enter_marked`,
+/// `Reader::leave_marked`; `pager::Pager::give`): the slot stays pinned
+/// and says it holds nothing of the store's files; each read says it holds
+/// again, looks whether the unit is lent from, reads it where it is, and
+/// says it holds nothing; the evictor marks the unit, moves the epoch on,
+/// and frees the unit once no slot says it has held since before the move.
+/// A reader that finds the unit marked reads nothing here, where the
+/// engine's takes it back.
+#[test]
+fn a_hold_taken_again_over_a_cursor_holds_what_it_reads_beside_an_eviction() {
+    model(3, || {
+        let w = World::new(1);
+        let slot = w.claim();
+        let lent = Arc::new(AtomicBool::new(true));
+        let unit = w.make() as usize;
+        w.readers.pin(slot);
+        w.readers.page_set_at(&w.readers.slots[slot], u64::MAX);
+        let (r, l) = (w.clone(), lent.clone());
+        let reader = loom::thread::spawn(move || {
+            let s = &r.readers.slots[slot];
+            for _ in 0..2 {
+                r.readers.page_pin_at(s);
+                if l.load(SeqCst) {
+                    read(unit as *mut Payload);
+                }
+                r.readers.page_set_at(s, u64::MAX);
+            }
+        });
+        lent.store(false, SeqCst);
+        let era = w.readers.bump();
+        while w.readers.oldest_lent() < era {
+            loom::thread::yield_now();
+        }
+        drop(Gone(unit as *mut Payload));
+        reader.join().unwrap();
+        assert!(dead(unit as *mut Payload), "the unit was not freed");
     });
 }
