@@ -952,8 +952,11 @@ fn arm_of(series: &str) -> &str {
 /// which holds it to the arms and the sizes asked of it): a cell of an arm at
 /// a rung the row holds nothing of is no cell gone. One gone from an arm and a
 /// rung the row ran is, as in any row.
-pub fn gate_cut(row: &Row, runs: &Path) -> io::Result<Report> {
+///
+/// The limit its mixes ran under fails nothing where it is the one `asked`.
+pub fn gate_cut(row: &Row, runs: &Path, asked: Option<f64>) -> io::Result<Report> {
     let mut report = gate(row, runs)?;
+    report.limited = report.limited.filter(|(secs, _)| Some(*secs) != asked);
     let ran: std::collections::HashSet<String> = row
         .measurements
         .iter()
@@ -1340,7 +1343,7 @@ mod tests {
         );
         // A row cut by plan is held to the arms and the rungs it ran, and to
         // every cell of those.
-        let missing = |row: &Row| gate_cut(row, &dir).unwrap().gone;
+        let missing = |row: &Row| gate_cut(row, &dir, None).unwrap().gone;
         assert_eq!(missing(&new), ["read p99_us of supdb at 10000"]);
         let mut cut = new.clone();
         for m in &mut cut.measurements {
@@ -1354,6 +1357,14 @@ mod tests {
         }
         assert_eq!(gate(&cut, &dir).unwrap().gone.len(), 2);
         assert_eq!(missing(&cut), Vec::<String>::new());
+        // The limit it was asked with is no failure, and another's is, as
+        // one that nobody asked for.
+        cut.pass_limit_secs = Some(5.0);
+        let limited = |asked| gate_cut(&cut, &dir, asked).unwrap();
+        assert!(limited(Some(5.0)).limited.is_none() && !limited(Some(5.0)).failed());
+        for asked in [None, Some(6.0)] {
+            assert!(limited(asked).limited.is_some() && limited(asked).failed());
+        }
         // A cell with no sample in it is not there either.
         new.measurements[0].samples.clear();
         let held = |w: &str, a: &str, q: &str, n: usize| {

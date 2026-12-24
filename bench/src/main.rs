@@ -32,7 +32,7 @@ usage:
   bench long [--workloads a,b,...] [--arms a,b,...] [--size KEYS] [--secs SECS] [--runs N] [--every N]
              [--bound BYTES|--quarter] [--keys numbered|ids] [--value-size BYTES] [--out DIR|--row ROW.json]
   bench long --show ROW.json [--figures DIR]
-  bench gate ROW.json [--runs DIR] [--cut]
+  bench gate ROW.json [--runs DIR] [--cut [--pass-limit SECS]]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench cells [--runs DIR] [--scale quick|full|ooc] [--counts]
   bench cells --fixed|--encrypted ROW.json... [--counts]
@@ -746,7 +746,15 @@ fn cmd_gate(a: Args) -> i32 {
         }
     };
     let judged = if a.has("--cut") {
-        gate::gate_cut(&row, &runs)
+        let asked = match a.get("--pass-limit").map(str::parse::<f64>) {
+            Some(Err(e)) => {
+                eprintln!("--pass-limit: {e}\n\n{USAGE}");
+                return 2;
+            }
+            Some(Ok(secs)) => Some(secs),
+            None => None,
+        };
+        gate::gate_cut(&row, &runs, asked)
     } else {
         gate::gate(&row, &runs)
     };

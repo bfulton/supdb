@@ -29,6 +29,8 @@ back and not taken again until it passes; 2 refused, nothing started.
 
     python3 scripts/final_rows.py --self-test
 """
+import contextlib
+import io
 import json
 import os
 import re
@@ -65,6 +67,10 @@ class Row:
         if arms:
             o += ["--arms", ",".join(arms)]
         return o + self.extra
+
+    def pass_limit(self):
+        """The seconds a mix of the row may run for, where it was asked for."""
+        return float(self.extra[1]) if self.extra[:1] == ["--pass-limit"] else None
 
 
 class Long:
@@ -193,6 +199,8 @@ def wrong(row, arms, found):
         no.append("its guarantee is not what the name says: " + ", ".join(odd))
     if (found["machine"].get("mem_limit_bytes") or None) != row.limit:
         no.append(f"its memory limit is {found['machine'].get('mem_limit_bytes')}")
+    if found.get("pass_limit_secs") != row.pass_limit():
+        no.append(f"its pass limit is {found.get('pass_limit_secs')}")
     return no
 
 
@@ -267,10 +275,10 @@ def ledger_of(out):
     long_ = found_row(os.path.join(out, "long"))[0]
     if long_:
         return long_
-    at = os.path.join(out, "inflight")
-    dirs = [d for d in os.listdir(at) if os.path.isdir(os.path.join(at, d))] if os.path.isdir(at) else []
-    whole = [d for d in dirs if os.path.exists(os.path.join(at, d, "head.json"))]
-    return os.path.join(at, max(whole)) if whole else None
+    # A run under a pass limit has its ledger a directory further down.
+    whole = [at for at, _, files in os.walk(out)
+             if os.path.basename(os.path.dirname(at)) == "inflight" and "head.json" in files]
+    return max(whole, key=os.path.basename) if whole else None
 
 
 def state(name):
@@ -295,8 +303,10 @@ def finish(name, row, arms, bench, dir_, code):
     else:
         # The first version's is held to be whole and against no series.
         series = os.path.join(dir_, "no-series") if row.first else "runs"
+        asked = ["--pass-limit", str(row.pass_limit())] if row.pass_limit() else []
         gate = subprocess.run(
-            [bench, "gate", path, "--runs", series, "--cut"], cwd=HERE, capture_output=True, text=True
+            [bench, "gate", path, "--runs", series, "--cut", *asked],
+            cwd=HERE, capture_output=True, text=True,
         )
         said = gate.stdout
         stands, words = verdict(gate.returncode)
@@ -366,7 +376,7 @@ def take(name, cpu):
     roster = []
     if isinstance(row, Row):
         scale = ["--scale", row.scale] + (["--bound", str(row.limit)] if row.limit else [])
-        plan = out_of([bench, "run", *scale, "--top", str(row.top), "--print-plan"])
+        plan = out_of([bench, "run", *scale, "--top", str(row.top), *row.extra, "--print-plan"])
         roster = re.search(r"^arms (\S+)", plan, re.M)[1].split(",")
     arms = arms_of(row, roster)
     os.makedirs(dir_, exist_ok=True)
@@ -406,6 +416,107 @@ def run(said, log, cmd):
         f.write(str(code))
     os.replace(said + ".tmp", said)
     return code
+
+
+def stand_in(a):
+    """What the suite's binary answers to the calls made here, as strict as it
+    is: the first run of each row is cut after its first record."""
+    get = lambda flag, or_=None: a[a.index(flag) + 1] if flag in a else or_
+    if a == ["machine"]:
+        print(json.dumps({"cpu_model": processor()}) + "\nclass: none")
+    elif a == ["stamp"]:
+        print("abc1 rustc 1.2.3 (x)")
+    elif a[0] == "gate":
+        with open(a[1]) as f:
+            row = json.load(f)
+        first = any(m["arm"] == "supdb-v0" for m in row["measurements"])
+        assert "--cut" in a and (get("--runs") != "runs") == first, a
+        limit = row.get("pass_limit_secs")
+        return 1 if limit and str(limit) != get("--pass-limit") else 3
+    elif a[0] == "long":
+        path = get("--row") or os.path.join(get("--out"), "long", "r.json")
+        arms = {"supdb", "lmdb", "rocksdb", "supdb-heldpart"}
+        runs = [{"workload": get("--workloads"), "arm": x, "run": i} for x in arms for i in range(3)]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"machine": {"cpu_model": "A", "mem_limit_bytes": 1 if "--quarter" in a else None},
+                       "left_out": [["faster", get("--workloads"), "why"]],
+                       "runs": runs if "--row" in a else runs[:1]}, f)
+        if "--row" not in a:
+            os.kill(os.getpid(), signal.SIGKILL)
+    elif "--resume" in a:
+        at = get("--resume")
+        with open(f"{at}/head.json") as f:
+            asked = json.load(f)
+        guarantee = lambda x: "durable" if x in ("supdb", "lmdb", "supdb-v0") else "buffered"
+        ms = [{"arm": x, "guarantee": guarantee(x), "size": z} for x in asked["arms"] for z in asked["sizes"]]
+        shutil.rmtree(at)
+        to = os.path.join(os.path.dirname(os.path.dirname(at)), asked["scale"])
+        os.makedirs(to)
+        with open(f"{to}/r.json", "w") as f:
+            json.dump({"machine": {"cpu_model": "A", "mem_limit_bytes": asked["bound"]},
+                       "pass_limit_secs": asked["limit"], "measurements": ms}, f)
+    else:
+        bound = get("--bound")
+        roster = ["supdb", "lmdb", "supdb-nosync"]
+        # FASTER's binding takes values of 100 bytes alone.
+        roster += ["faster"] if get("--value-size", "100") == "100" else []
+        if "--print-plan" in a:
+            print("arms " + ",".join(roster))
+            return 0
+        arms = get("--arms", ",".join(roster)).split(",")
+        if set(arms) - {*roster, "supdb-v0", "supdb-v0held"}:
+            return 2
+        limit = get("--pass-limit")
+        at = os.path.join(get("--out"), *(["limited"] if limit else []), "inflight", "20-a")
+        os.makedirs(at)
+        top = int(get("--top"))
+        with open(f"{at}/head.json", "w") as f:
+            json.dump({"arms": arms, "sizes": [int(get("--bottom", top // 10)), top], "scale": get("--scale"),
+                       "bound": bound and int(bound), "limit": limit and float(limit)}, f)
+        os.kill(os.getpid(), signal.SIGKILL)
+    return 0
+
+
+def self_test_whole(name):
+    """A row from its first call to its verdict, cut once, in a tree that
+    stands in for the repository."""
+    global HERE, busy
+    was = HERE, busy, os.environ["PATH"]
+    with tempfile.TemporaryDirectory() as t:
+        me = f"{sys.executable} -I {os.path.realpath(__file__)} --stand-in"
+        for path, text in {
+            "bench/scripts/target.sh": f"echo {t}/built",
+            "bench/scripts/ooc.sh": f'b=$1; shift; exec {me} run --scale ooc --bound "$b" "$@"',
+            "scripts/deps.sh": "",
+            "rust-toolchain.toml": 'channel = "1.2.3"',
+            "bin/git": '[ "$1" = status ] || echo abc1',
+            "bin/cargo": "",
+            "built/release/bench": f'exec {me} "$@"',
+        }.items():
+            os.makedirs(os.path.dirname(f"{t}/{path}"), exist_ok=True)
+            with open(f"{t}/{path}", "w") as f:
+                f.write(text if path.endswith(".toml") else "#!/bin/sh\n" + text + "\n")
+            os.chmod(f"{t}/{path}", 0o755)
+        said = io.StringIO()
+        try:
+            HERE, busy = f"{t}/bench", lambda: []
+            os.environ["PATH"] = f"{t}/bin:" + was[2]
+            with contextlib.redirect_stdout(said):
+                codes = []
+                for _ in range(3):
+                    codes.append(take(name, processor()))
+                    with open(f"{t}/built/final/{name}/pid") as f:
+                        pid = int(f.read())
+                    if codes[-1] == RUNS:
+                        os.waitpid(pid, 0)
+        finally:
+            HERE, busy, os.environ["PATH"] = was
+        said = said.getvalue()
+        assert codes == [RUNS, RUNS, 0] and "taken up from" in said, (name, codes, said)
+        banked = re.search(r"^row: (.*)$", said, re.M)[1]
+        assert os.path.exists(f"{t}/{banked}"), (name, banked)
+        return banked
 
 
 def self_test():
@@ -466,6 +577,7 @@ def self_test():
     assert len(wrong(r, ["supdb", "lmdb", "faster"], made())) == 1
     for kw in ({"guarantee": "buffered"}, {"size": 10}, {"limit": None}):
         assert len(wrong(r, ["supdb"], made(**kw))) == 1, kw
+    assert len(wrong(r, ["supdb"], {**made(), "pass_limit_secs": 5.0})) == 1
     assert [verdict(c)[0] for c in (0, 3, 1, 2, 137)] == [True, True, False, False, False]
     # A run's exit is written once it ended, and not where a signal cut it.
     with tempfile.TemporaryDirectory() as t:
@@ -488,6 +600,10 @@ def self_test():
         assert ledger_of(t) == f"{t}/inflight/20-a"
         assert found_row(t) == (f"{t}/killed/ooc/x.json", True)
     assert not alive(os.getppid()) and not alive(1 << 30)
+    # Every row, cut once, taken up and told to stand.
+    banked = {n: self_test_whole(n) for n in all_}
+    assert banked["first-version"] == "bench/runs/first-version/quick/r.json", banked
+    assert banked["limit-1gib-3m"] == "bench/runs/ooc/r.json" and banked["held-out"] == "bench/runs/quick/r.json"
     print("final_rows.py self-test: ok")
     return 0
 
@@ -495,6 +611,8 @@ def self_test():
 def main(a):
     if a[:1] == ["--self-test"]:
         return self_test()
+    if a[:1] == ["--stand-in"]:
+        return stand_in(a[1:])
     if a[:1] == ["--run"]:
         return run(a[1], a[2], a[3:])
     if a == ["--machine"]:
