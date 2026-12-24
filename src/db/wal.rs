@@ -816,14 +816,22 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     let mut n = 0;
     for &id in ids {
         let path = Db::wal_path(dir, id);
-        let mut bytes = Vec::new();
-        if vault::open(&path)
-            .and_then(|mut f| f.read_to_end(&mut bytes))
-            .is_err()
-        {
+        // The sector first, and the megabytes behind it only where it is
+        // lost: every open passes here, and read whole at each the logs a
+        // killed store left took a seventh of its open's time.
+        let Ok(mut f) = vault::open(&path) else {
             continue;
-        }
-        if bytes.is_empty() || !wal_head_lost(&bytes) || !wal_commit_behind(&bytes, id) {
+        };
+        let mut bytes = Vec::with_capacity(WAL_LOST_SECTOR);
+        let sector = (&mut f)
+            .take(WAL_LOST_SECTOR as u64)
+            .read_to_end(&mut bytes);
+        if sector.is_err()
+            || bytes.is_empty()
+            || !wal_head_lost(&bytes)
+            || f.read_to_end(&mut bytes).is_err()
+            || !wal_commit_behind(&bytes, id)
+        {
             continue;
         }
         let aside = dir.join(format!("wal-{id:08}.aside"));
