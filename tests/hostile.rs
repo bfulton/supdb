@@ -495,6 +495,75 @@ fn a_run_of_other_values_than_its_count_is_refused() {
     }
 }
 
+/// A checksum row said to begin ahead of what it covers is refused at the
+/// open: the bytes past it were read under no checksum at all, though the
+/// open had verified the section.
+#[test]
+fn a_checksum_row_ahead_of_the_content_is_refused() {
+    let m: Model = (0..40u32)
+        .map(|i| {
+            (
+                vec![b'a' + (i / 26) as u8, b'a' + (i % 26) as u8],
+                vec![vec![7u8; 8]],
+            )
+        })
+        .collect();
+    let good = written("hostile-row", &m, 64, |_| ());
+    let (ko, co) = key_section(&good);
+    let h = flatindex::Header::parse(&good[ko..]).unwrap();
+    assert!(h.fence_n > 0, "premise: a fence");
+    let offs = (h.fence_n + 1) * 4;
+    let keys_at = ko + h.fence_offs_off + offs - 4;
+    let keys = u32::from_le_bytes(good[keys_at..keys_at + 4].try_into().unwrap()) as usize;
+    // The section again past the end of the file, one of its regions copied
+    // to be the last of it, and the row `short` bytes ahead of that one's end.
+    let moved = |word: usize, from: usize, n: usize, short: usize| {
+        let mut sec = good[ko..ko + co].to_vec();
+        sec.resize(sec.len().next_multiple_of(8), 0);
+        let at = sec.len();
+        sec.extend_from_within(from..from + n);
+        sec.resize(sec.len().next_multiple_of(4), 0);
+        let row_at = sec.len() - short;
+        sec[word..word + 8].copy_from_slice(&(at as u64).to_le_bytes());
+        sec[160..168].copy_from_slice(&(row_at as u64).to_le_bytes());
+        let mut b = good.clone();
+        b.resize(b.len().next_multiple_of(4096), 0);
+        let to = b.len();
+        let row = flatindex::checksum_row(&sec[..row_at], flatindex::PIECE_SHIFT, to as u64);
+        sec.resize(row_at + row.len().max(short), 0);
+        sec[row_at..row_at + row.len()].copy_from_slice(&row);
+        b.extend_from_slice(&sec);
+        for (word, v) in [(3, to), (4, sec.len()), (5, sec.len()), (12, b.len())] {
+            set_super(&mut b, word, v as u64);
+        }
+        b[1024..1024 + supdb::blob::SX_BYTES].fill(0);
+        forge_super(&mut b);
+        b
+    };
+    for (what, word, from, n, short) in [
+        ("the hash", 72, h.hash_off, h.hash_cap * 8, 4),
+        ("the directory", 80, h.dir_off, h.nkeys * 4, 4),
+        ("the records", 88, h.recs_off, h.recs_cap, 4),
+        ("the fence's keys", 120, h.fence_offs_off, offs + keys, 4),
+        ("the fence", 120, h.fence_offs_off, offs + keys, 4 + keys),
+    ] {
+        let short = short.next_multiple_of(4);
+        let whole = moved(word, from, n, 0);
+        assert_eq!(taken(&whole, b"aa").len(), 16, "premise: {what} last");
+        let b = moved(word, from, n, short);
+        for all in [true, false] {
+            let opts = supdb::blob::BlobOptions {
+                verify_index: all,
+                ..Default::default()
+            };
+            let lent = Blob::open_with(SliceBytes(&b), opts);
+            assert!(lent.is_err(), "a row ahead of the end of {what}, {all}");
+            let copied = Blob::open_with(Copying(b.clone()), opts);
+            assert!(copied.is_err(), "a row ahead of the end of {what}, {all}");
+        }
+    }
+}
+
 /// The key section's row computed again over the section as it stands.
 fn forge_row(b: &mut [u8]) {
     let (ko, co) = key_section(b);

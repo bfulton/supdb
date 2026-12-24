@@ -772,6 +772,16 @@ pub(crate) fn regions_apart(sec: &[u8], len: usize) -> Option<[(usize, usize); 3
             }
         }
     }
+    let crc_off = rd_usize(sec, W_CRC_OFF)?;
+    if crc_off != 0 {
+        let fence = match rd_usize(sec, 128)? {
+            0 => 0,
+            n => (rd_usize(sec, 120)?).checked_add(n.checked_add(1)?.checked_mul(4)?)?,
+        };
+        if fence > crc_off || regions.iter().any(|r| r.1 > crc_off) {
+            return None;
+        }
+    }
     Some(regions)
 }
 
@@ -3099,7 +3109,8 @@ impl FlatIndex {
         // verifies. Here: the row starts inside the section, past the header.
         let (crc_off, piece_shift) = match checksum_words(sec).ok()? {
             Some((off, shift)) => {
-                if off < HEADER || off > len {
+                // The fence's keys too are bytes the row covers.
+                if off < HEADER || off > len || fence_blob.1 > off {
                     return None;
                 }
                 (off, shift)
