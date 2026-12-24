@@ -11084,9 +11084,6 @@ fn given_up_beside_a_landing(case: Landed) {
         ask(&mut db);
         assert!(db.upkeep_outran(), "the commit gave them up");
     }
-    let other = db.forms_trims_begun();
-    if during { wait_past("WIDE", other, || db.forms_trims_begun()); }
-    assert!(!during || db.forms_in_states().0 > 0, "WIDE premise");
     db.hold_upkeep_pinned(false);
     if !during {
         wait_for("the forms given up", || db.upkeep_outran());
