@@ -914,3 +914,8 @@ scan_at_probe::scans
 +scan_long_z: supdb::db::zfile::ZCursor::walk_impl 290
 +scan_long_z: supdb::db::zfile::ZCursor::load_in 180
 +scan_long_z,scan_z: supdb::db::Reader::pwalk_seek 3.01
+# Registers, by instruction: no callee went in or out of either. The cold arm
+# of the forms' reads, in the scan beside them, has one value an entry kept on
+# the stack in `emit_unsealed` and one call's arguments pushed in `scan`.
++work: supdb::db::Reader::emit_unsealed 1.69
++work: supdb::db::Reader::scan 0.669
