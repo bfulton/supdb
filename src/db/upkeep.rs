@@ -2868,15 +2868,22 @@ impl Db {
     /// handle's first request has a thread to wake. Another store starts it
     /// where one is first asked for: at the segment work's look that finds
     /// it short (`Maint::short_look`) or finds enough resident to be worth
-    /// a look (`Maint::trim_ask`), and at a snapshot's release.
+    /// a look (`Maint::trim_ask`), at a snapshot's release, and where a
+    /// sweep has more to free than it does itself (`Freer`), which a store
+    /// with threads of its own lets it from here on.
     pub(super) fn start_trimmer(&mut self) {
+        if self.opts.publish_in_background {
+            let freer = &self.shared.readers.freer;
+            freer.arm(&self.shared, self.opts.forms_trim_bytes);
+        }
         if self.opts.forms_to_fit {
             start_trimmer(&self.shared, &self.opts);
         }
     }
 
     /// The trim thread stopped and joined, which waits out a trim in
-    /// progress, and the slot closed so that nothing starts it again. A
+    /// progress, and the slot closed so that nothing starts it again; what it
+    /// was handed and had not freed goes here (`Freer`). A
     /// test's hold on it is lifted first.
     pub(super) fn stop_trimmer(&mut self) {
         self.shared.trim_hold.store(false, AtomicOrdering::Release);
@@ -2898,6 +2905,8 @@ impl Db {
                 let _ = h.join();
             }
         }
+        let sh = &self.shared;
+        sh.readers.freer.close(|| sh.free_given());
     }
 
     /// Whether this process's allocator can say what it holds free, which

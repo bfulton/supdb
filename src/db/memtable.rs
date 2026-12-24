@@ -3886,6 +3886,8 @@ pub(crate) struct Readers {
     /// walks of the table the sweeps made.
     pub(super) block_hits: AtomicU64,
     pub(super) block_walks: AtomicU64,
+    /// Who frees what a sweep's own thread is not to (`RetireList::see_off`).
+    pub(super) freer: Freer,
 }
 
 /// The pins a sweep judges what was retired by, as one walk of the slots
@@ -4582,6 +4584,7 @@ impl Readers {
             block_epoch: crate::sync::AtomicU64::new(0),
             block_hits: AtomicU64::new(0),
             block_walks: AtomicU64::new(0),
+            freer: Freer::default(),
         }
     }
 

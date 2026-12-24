@@ -11917,7 +11917,9 @@ fn the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget() {
         };
         let mut db = Db::create(&d, opts).unwrap();
         let val = vec![7u8; 200];
-        for k in 0..5_000u32 {
+        // Less than a megabyte, which the thread is started to free the
+        // replaced files of.
+        for k in 0..2_500u32 {
             db.append(format!("key-{k:06}").as_bytes(), &val);
         }
         db.commit().unwrap();

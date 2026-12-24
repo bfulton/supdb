@@ -871,6 +871,8 @@ impl Db {
                 trimmer: std::sync::Mutex::new(TrimSlot::default()),
                 trim_hold: std::sync::atomic::AtomicBool::new(false),
                 trim_begun: AtomicU64::new(0),
+                #[cfg(test)]
+                free_hold: Default::default(),
             });
             shared.list()?;
             // The cache's evictor waits out this table's readers from here on
@@ -3055,6 +3057,8 @@ impl Db {
             trimmer: std::sync::Mutex::new(TrimSlot::default()),
             trim_hold: std::sync::atomic::AtomicBool::new(false),
             trim_begun: AtomicU64::new(0),
+            #[cfg(test)]
+            free_hold: Default::default(),
         });
         shared.list()?;
         // The cache's evictor waits out this table's readers from here on
