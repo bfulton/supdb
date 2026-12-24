@@ -1912,8 +1912,8 @@ pub fn check_coded_group(
 
 /// The key of a coded record, `head_i[4..]`, compared with `key` without
 /// assembling it: the part the shared prefix holds, then the suffix's. The
-/// prefix is within the first head: the caller has checked it, as
-/// `check_coded_group` has for every record of a verified group.
+/// prefix is within the first head: every caller checks it at the read, since
+/// the page's first check does not hold for bytes that changed after it.
 pub fn cmp_coded_key(head0: &[u8], r: &CodedRec<'_>, key: &[u8]) -> Ordering {
     let a = &head0[r.plen.min(4)..r.plen];
     let b = &r.suffix[4usize.saturating_sub(r.plen)..];
@@ -1940,6 +1940,11 @@ pub fn record_group_seek(payload: &[u8], count: usize, key: &[u8]) -> Result<Gro
             payload[2 * index],
             payload[2 * index + 1],
         ]));
+        // Held by the page's first check, which bytes that changed since are
+        // not: the compare slices the first head by it.
+        if r.plen > head0.len() {
+            return Err(REC_CUT);
+        }
         match cmp_coded_key(head0, &r, key) {
             Ordering::Less => {}
             Ordering::Equal => {

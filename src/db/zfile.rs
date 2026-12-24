@@ -15751,6 +15751,135 @@ mod tests {
         assert_eq!(zfile.verified_pages(), 0);
     }
 
+    /// A fixture's form file whose bytes a test changes under the mapping, and
+    /// the first page of it that holds records: a page read as verified, so a
+    /// byte changed in it meets no CRC.
+    struct Changed {
+        fx: Fixture,
+        zfile: ZFile,
+        file: std::fs::File,
+        good: Vec<u8>,
+        /// The page, the rank of its first record and its record count.
+        page: usize,
+        first: usize,
+        count: usize,
+    }
+
+    impl Changed {
+        fn new(fx: Fixture) -> Changed {
+            let zfile = fx.zfile();
+            let e = (0..zfile.fence.len())
+                .find(|&e| zfile.fence.page(e) != Some(ZNOPAGE))
+                .expect("a page of records");
+            let entry = zfile.fence.entry(e, zfile.nkeys as u32).unwrap();
+            let (page, first) = (entry.page as usize, entry.first_rank as usize);
+            let count = entry.count as usize;
+            let good = std::fs::read(&fx.out).unwrap();
+            let file = OpenOptions::new().write(true).open(&fx.out).unwrap();
+            let mut c = Changed {
+                fx,
+                zfile,
+                file,
+                good,
+                page,
+                first,
+                count,
+            };
+            c.fresh();
+            c
+        }
+
+        /// The page as it was built, attached anew and verified by a read.
+        fn fresh(&mut self) {
+            let at = self.page * ZPAGE;
+            self.file
+                .write_all_at(&self.good[at..at + ZPAGE], at as u64)
+                .unwrap();
+            // The memo off, as every test of a page that changes has it.
+            self.zfile = self.fx.attach_nomemo().unwrap();
+            let rec = &self.fx.recs[self.first];
+            assert_eq!(
+                z_values(&self.fx.memo, &self.zfile, &self.fx.blob, &rec.0).as_ref(),
+                Some(&rec.1),
+            );
+            assert!(bit(&self.zfile.verified, self.page) && !self.zfile.damaged());
+        }
+
+        fn good(&self, at: usize) -> u8 {
+            self.good[self.page * ZPAGE + at]
+        }
+
+        fn set(&self, at: usize, to: u8) {
+            let at = (self.page * ZPAGE + at) as u64;
+            self.file.write_all_at(&[to], at).unwrap();
+        }
+
+        /// Where the page's group `j` lies in it: its payload's offset, and
+        /// its first record and record count.
+        fn group(&self, j: usize) -> (usize, usize, usize) {
+            let page = &self.good[self.page * ZPAGE..(self.page + 1) * ZPAGE];
+            let view = page_view(page).unwrap();
+            let (g, payload) = (view.group(j).unwrap(), view.payload(j).unwrap());
+            let at = payload.as_ptr() as usize - page.as_ptr() as usize;
+            (at, usize::from(g.first), usize::from(g.count))
+        }
+    }
+
+    /// Records of keys whose length is no multiple of four, one value each,
+    /// as the suite's values are.
+    fn odd_keys(n: usize) -> Vec<Rec> {
+        let mut recs = suite(n, 71);
+        for (i, r) in recs.iter_mut().enumerate() {
+            r.0 = format!("odd-{i:013}").into_bytes();
+        }
+        assert_eq!(recs[0].0.len() % 4, 1);
+        recs
+    }
+
+    #[test]
+    fn a_coded_records_prefix_past_the_first_head_is_damage_in_a_page_that_changed() {
+        // A record's head is the first record's to a length and a suffix, and
+        // the length is a byte of the page. A page read again from the device
+        // after its check may give it changed: the seek over the heads sliced
+        // the first head by it and took the process down.
+        for (name, raw) in [("prefix-raw", true), ("prefix-lz4", false)] {
+            let fx = Fixture::with_shape(name, odd_keys(1200), 256, ZCODING_RECORD, raw);
+            let mut c = Changed::new(fx);
+            let (at, gfirst, count) = c.group(0);
+            assert!(count > 2 && count <= c.count, "{name}: a group of records");
+            for i in 1..count {
+                let slot = at + 2 * i;
+                let rec = at + usize::from(u16::from_le_bytes([c.good(slot), c.good(slot + 1)]));
+                let head0 = 4 + c.fx.recs[c.first].0.len();
+                assert!(usize::from(c.good(rec)) <= head0, "{name}: a prefix length");
+                let key = c.fx.recs[c.first + gfirst + i].0.clone();
+                for read in 0..4 {
+                    c.fresh();
+                    c.set(rec, head0 as u8 + 1);
+                    let (memo, zfile, raw) = (&c.fx.memo, &c.zfile, &c.fx.blob);
+                    match read {
+                        0 => assert_eq!(z_values(memo, zfile, raw, &key), None, "{name} {i}"),
+                        1 => assert_eq!(zfile.count(memo, &key), ZRead::Fallback, "{name} {i}"),
+                        2 => assert_eq!(zfile.seek(memo, &key), ZSeek::Fallback, "{name} {i}"),
+                        _ if !raw_tail_group_of(&c) => continue,
+                        _ => assert!(ZCursor::seek(memo, zfile, raw, &key).is_err()),
+                    }
+                    assert!(zfile.damaged(), "{name}: record {i}, read {read}");
+                }
+            }
+        }
+    }
+
+    /// Whether the page's first group is one a cursor reads in place.
+    fn raw_tail_group_of(c: &Changed) -> bool {
+        let page = &c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE];
+        let view = page_view(page).unwrap();
+        raw_tail_group(
+            view.payload(0).unwrap(),
+            usize::from(view.group(0).unwrap().count),
+        )
+    }
+
     #[test]
     fn a_verified_page_that_changes_underneath_is_never_answered_absent() {
         // Bit rot after the first decode: the page is read as verified, so
