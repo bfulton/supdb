@@ -3831,12 +3831,7 @@ impl Reader {
                     // From the form itself where it can be: every delta's
                     // run is in it, resolved, so the copy is a merge of the
                     // form with the block's records and reads no source.
-                    let from_form = if BuildCtx::overlay_count(table, b) <= WIDE {
-                        table.slots[b].clone()
-                    } else {
-                        None
-                    };
-                    self.unlist(pi, b, table);
+                    let from_form = self.unlist_to_copy(pi, b, table);
                     let t_build = std::time::Instant::now();
                     let built = if let Some(form) = from_form {
                         let Cached::Sparse(sb) = &*form else {
@@ -4758,6 +4753,7 @@ impl Reader {
     /// `unlist`, with the marker published for the block or, for a test
     /// that builds the state a drop into a replaced state leaves
     /// (`forget_form_unretracted`), not.
+    #[inline(never)]
     pub(super) fn unlist_as(
         &self,
         p: usize,
@@ -4765,9 +4761,36 @@ impl Reader {
         table: &mut BlockTable,
         retract: bool,
     ) -> usize {
-        let Some(c) = table.slots[b].take() else {
-            return 0;
-        };
+        self.unlist_kept(p, b, table, retract)
+            .map_or(0, |(_, bytes)| bytes)
+    }
+
+    /// The form of block `b` unlisted for the copy that takes its place, and
+    /// handed over where that is made from it, the overlay being no wider
+    /// than one. Taken and not cloned before: a clone is one more owner, and
+    /// `let_go` counts a form that others own.
+    #[inline(never)]
+    fn unlist_to_copy(
+        &self,
+        p: usize,
+        b: usize,
+        table: &mut BlockTable,
+    ) -> Option<std::sync::Arc<Cached>> {
+        let narrow = BuildCtx::overlay_count(table, b) <= WIDE;
+        let (form, _) = self.unlist_kept(p, b, table, true)?;
+        narrow.then_some(form)
+    }
+
+    /// `unlist_as`, and the form with its bytes.
+    #[inline(always)]
+    fn unlist_kept(
+        &self,
+        p: usize,
+        b: usize,
+        table: &mut BlockTable,
+        retract: bool,
+    ) -> Option<(std::sync::Arc<Cached>, usize)> {
+        let c = table.slots[b].take()?;
         if retract {
             self.let_go(p, b, &c, table);
         }
@@ -4788,14 +4811,15 @@ impl Reader {
                 }
             }
         }
-        bytes
+        Some((c, bytes))
     }
 
     /// The writer's form of block `b` of partition `p` gone from `table`:
     /// what was published for the block is not the writer's to keep current
     /// any more, and a reader builds it for itself, in this state and in one
     /// a landing may have made of it already (`BlockTable::marked`); and a
-    /// form a replaced state alone keeps is counted (`leave_form`).
+    /// form a replaced state alone keeps is counted (`leave_form`): whoever
+    /// calls holds no more of it than `form`, or it is counted as others'.
     fn let_go(&self, p: usize, b: usize, form: &std::sync::Arc<Cached>, table: &mut BlockTable) {
         if !self.opts.commit_forms() || self.slot.is_some() {
             return;
@@ -5716,19 +5740,18 @@ impl Reader {
     /// is one the store can do without: where the block's records do not
     /// read, the form stands as it was, and the scan or the commit whose
     /// settle this is goes on.
+    ///
+    /// Out of line, for the registers of the settle's loop.
+    #[inline(never)]
     pub(super) fn convert_settled(&self, at: usize, b: usize, table: &mut BlockTable) {
-        let Some(form) = table.slots[b].clone() else {
+        let Some(form) = table.slots[b].as_ref() else {
             return;
         };
-        let Cached::Sparse(sb) = &*form else {
+        let Cached::Sparse(sb) = &**form else {
             return;
         };
         // A copy is larger than the form, whoever holds it.
         if self.slot.is_none() && self.held_forms_past() {
-            return;
-        }
-        // Past the slot's and the one here, the state's or a reader's.
-        if std::sync::Arc::strong_count(&form) > 2 && self.copy_refused(at, b, &form) {
             return;
         }
         let np = self.segs().partition_point(|s| s.level > 0);
@@ -5758,6 +5781,11 @@ impl Reader {
                 return;
             }
         };
+        // The state's or a reader's too, and counted once there is a copy to
+        // take its place: let go for want of one, `unlist` counts it.
+        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(at, b, form) {
+            return;
+        }
         self.shared
             .convert_build_ns
             .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
