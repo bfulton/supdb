@@ -1093,6 +1093,24 @@ impl Reader {
         !self.shared.zgate.is_raw() && self.zc(seg).is_none()
     }
 
+    /// The raw records of the `n` ranks from `rank` on asked for ahead of
+    /// a scan's walk or a build's over them, where they are to be
+    /// (`blocks_willneed`), and counted; for the census too where the kernel
+    /// was asked (`zcensus_reads`), as the pieces' runs a build asks for
+    /// beside them are not: they come in together and are waited for once.
+    #[inline(always)]
+    pub(super) fn ask_records(&self, seg: &Seg, rank: usize, n: usize) {
+        if self.blocks_willneed(seg) {
+            let asked = seg.raw().willneed_ranks(rank, n, WILLNEED_CAP);
+            self.zbump(|s| &s.zblkwillneeds);
+            if asked > 0 {
+                self.zbump(|s| &s.zwillneedasks);
+                let asks = &self.fs().raw_asks;
+                asks.set(asks.get() + 1);
+            }
+        }
+    }
+
     /// The heads of ranks `lo..hi` of `seg` asked for ahead of a seek over
     /// them (`OrdIndex::willneed_heads`), counted on this handle's line.
     pub(super) fn ask_heads(&self, seg: &Seg, lo: usize, hi: usize) {
@@ -1409,12 +1427,13 @@ impl Reader {
     /// its seek touches a page of it: the pages of the `want` keys from
     /// `key` on, asked for together (`zfile::ZFile::ask_first`). What the
     /// scan holds of it through the partition, for the asks after it
-    /// (`ask_on`): nothing where its handle's asks are off, which is all a
-    /// scan over pages in memory pays.
+    /// (`ask_on`): nothing where its handle's asks are off and no look is
+    /// due, which is what a scan over pages in memory finds
+    /// (`zfile::ZMemo::scan_asks`).
     #[inline(always)]
     pub(super) fn ask_seek(&self, seg: &Seg, key: &[u8], want: usize) -> zfile::ZAsk {
         match self.zc(seg) {
-            Some(z) if self.zmemo.scan_asks(want) => {
+            Some(z) if self.zmemo.scan_asks(z, want) => {
                 let (ask, asked) = z.ask_first(&self.zmemo, key, want);
                 self.zbump_by(|s| &s.zprefetches, u64::from(!asked.is_empty()));
                 ask
@@ -1615,9 +1634,10 @@ impl Reader {
     }
 
     /// `scan_seek` through the form file (`cache_seek_exact`), for a scan
-    /// that wants `want` keys: between the ask for the pages it will read
-    /// (`ask_seek`) and the one for what the key's place in its page left
-    /// out of that, and what the scan holds of the two from there on.
+    /// that wants `want` keys, after the ask for the pages it will read
+    /// (`ask_seek`), and what the scan holds of that from there on: what the
+    /// key's place in its page left out of it is asked for as the walk
+    /// begins.
     #[inline(never)]
     pub(super) fn scan_seek_z(
         &self,
@@ -1625,11 +1645,8 @@ impl Reader {
         cursor: &[u8],
         want: usize,
     ) -> (usize, bool, zfile::ZAsk) {
-        let mut ask = self.ask_seek(seg, cursor, want);
+        let ask = self.ask_seek(seg, cursor, want);
         let (rank, same) = self.cache_seek_exact(seg, cursor, 0);
-        if rank >= ask.at {
-            self.ask_on(seg, &mut ask, rank, want);
-        }
         (rank, same, ask)
     }
 

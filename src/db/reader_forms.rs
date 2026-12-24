@@ -2025,6 +2025,7 @@ impl Reader {
             offs: Some(&self.fs().emit_offs),
             copy_dense: false,
             wide_copy: false,
+            asked: false,
             fit: self.fits(),
         }
     }
@@ -4959,13 +4960,7 @@ impl Reader {
         let seg = src.seg;
         let lo = b * CACHE_BLOCK;
         let hi = ((b + 1) * CACHE_BLOCK).min(seg.blob.keys());
-        if self.blocks_willneed(seg) {
-            let n = seg.raw().willneed_ranks(lo, hi - lo, WILLNEED_CAP);
-            self.zbump(|s| &s.zblkwillneeds);
-            if n > 0 {
-                self.zbump(|s| &s.zwillneedasks);
-            }
-        }
+        self.ask_records(seg, lo, hi - lo);
         let built = self.share_form(ctx.materialize(src, pr, table, b, unsealed)?);
         self.count_built_kind(&built);
         let bytes = self.fbytes(&built);

@@ -1436,8 +1436,8 @@ impl<'a> ZCursor<'a> {
     /// nothing past the rank. Out of line, so that the step's one test of the
     /// tag is not split into a test a variant; a record of a run the raw
     /// form reads pays the call where it is stepped by `advance`, the merge
-    /// path's step of a fallen cursor, and the walk over such a run steps by
-    /// `raw_step` and pays none.
+    /// path's step of a fallen cursor, and the walk over such a run steps on
+    /// its own and pays none (`walk_off_block`).
     #[inline(never)]
     fn step_off_block(&mut self) {
         if let Group::Stride(body) = self.group {
@@ -1477,9 +1477,7 @@ impl<'a> ZCursor<'a> {
     }
 
     /// `walk_until` for a block's reader (`PartReader::scan`, `scan_until`),
-    /// which reads its block in consecutive runs, any of them its last: an
-    /// opened group past each run's last record was 0.7% more groups decoded
-    /// in E.
+    /// which reads its block in consecutive runs and may stop after any.
     ///
     /// The reader expects to read `ahead` records more from this cursor
     /// after the run: a scan's runs end at a block's edge or at an
@@ -1736,39 +1734,27 @@ impl<'a> ZCursor<'a> {
                         }
                     }
                     self.raw().values_at(self.rank, &mut |v: &[u8]| f(k, v))?;
+                    // `advance`, which would send the step out of line
+                    // (`step_off_block`), less the group past the limit, left
+                    // to the next read (`resume`).
                     n += 1;
-                    self.raw_step();
+                    self.rank += 1;
+                    if self.rank >= self.end && n < limit {
+                        self.next_group();
+                    }
                 }
                 Ok((n, None))
             }
         }
     }
 
-    /// `advance` for a run the raw form reads, which is all of it there: the
-    /// rank on, and the next group at the run's end. Inline, for the walk
-    /// over such a run, a record a step, which `advance` would send through
-    /// its step out of line (`step_off_block`).
-    #[inline]
-    fn raw_step(&mut self) {
-        debug_assert!(matches!(self.group, Group::Raw));
-        self.last_ok = false;
-        self.rank += 1;
-        if self.rank >= self.end {
-            self.next_group();
-        }
-    }
-
-    /// A group a walk spent to its last record (`walk_until` at its limit):
-    /// the next group opened now, at its first record, where the walk left
-    /// it to whoever reads on. Every read from the position goes through
-    /// it first; `key` and `values` expect it done.
+    /// A group a walk spent to its last record, or a run the raw form reads
+    /// (`walk_until` at its limit): the next group opened now, at its first
+    /// record, where the walk left it to whoever reads on. Every read from
+    /// the position goes through it first; `key` and `values` expect it
+    /// done.
     pub(super) fn resume(&mut self) {
-        if self.rank >= self.end
-            && matches!(
-                self.group,
-                Group::Page(_) | Group::Buf(_) | Group::Memo(..) | Group::Coded(..)
-            )
-        {
+        if self.rank >= self.end && !matches!(self.group, Group::Stride(_) | Group::None) {
             self.next_group();
         }
     }
@@ -2006,8 +1992,7 @@ impl<'a> ZCursor<'a> {
 // (`StrideBody::lower_bound`), the path `ZFile::seek` takes. So every
 // placing -- `at`, `at_wanting`, `unplaced` then `skip_to`, either way,
 // `seek` -- is arithmetic, `resume` has no group to open, and the decode,
-// view and ahead counts stay at nothing; the prefetch count moves only
-// under the scan prefetch's gate, as the block walk's does. Each arm honours
+// view and ahead counts stay at nothing. Each arm honours
 // the file's being out of service before anything else, as the block paths
 // do where they place (`load`, `seek`, `skip_to`), and so does each step and
 // each value read at the position on its own, since a stride position holds
@@ -2552,39 +2537,40 @@ fn put_verify_buf(b: GroupBuf) {
 /// The pages one ask of a scan names at most, half a mebibyte, and the pages
 /// still ahead of its walk at which it asks for the next (`ZAsk`), so that
 /// what is asked for is on its way while the walk goes through what was
-/// asked for before it. Scans of ten thousand keys, at ten million under
-/// 256 MiB on one thread, read 901, 1,170, 1,395 and 1,602 a second at asks
-/// of 16, 32, 64 and 128 pages with half of each for the lead, and scans of
-/// a million keys no more at 256.
+/// asked for before it. Where a longer ask reads long scans no faster
+/// (`docs/measurements.md`, "Out of core").
 const ZASK_PAGES: u32 = 128;
 const ZASK_LEAD: u32 = 64;
-/// The pages' worth of keys a handle's scans go between two looks at
-/// whether what one is about to read is in memory (`ZFile::ask_pays`), and
-/// the looks its asks stand for after one that found two pages or more out
-/// of it. A look is a call into the kernel of 0.3 us, where that many pages
-/// in memory are 200 us of a walk; and an ask that finds its pages there
-/// costs a scan under a microsecond, where each page after the first that
-/// is waited for beside it and not by itself is some 45 us less, so the
-/// asks pay while one look in sixty-four finds a second page to wait for.
-const ZASK_LOOK: usize = 256;
+/// The pages a handle's scans go between two looks at whether what one is
+/// about to read is in memory (`ZFile::ask_pays`), in the mean
+/// (`ZMemo::ask_rest`), and the looks its asks stand for after one that
+/// found two pages or more out of it. A look is a call into the kernel, of
+/// a thousandth part of a walk of that many pages in memory. An ask that
+/// finds its pages there costs a scan of three pages a twentieth of its time
+/// and a long one a fiftieth, and a second page brought in with the first
+/// saves what sixty-four asks of thirty pages cost.
+const ZASK_LOOK: u32 = 256;
 const ZASK_PAID: u32 = 64;
 
-/// How far a scan has asked for the pages of a partition's form file, in
-/// ranks (`ZFile::ask_first`, `ZFile::ask_next`): the scan's own value, held
+/// How far a scan has asked for the pages of a partition's form file
+/// (`ZFile::ask_first`, `ZFile::ask_next`): the scan's own value, held
 /// across its walk of the partition, and no word of its handle's, which a
 /// scan made in its callback and the builds of its blocks go through too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ZAsk {
-    /// The rank at which the scan asks again: the lead short of what it
-    /// asked for, or the end of that where it was all the scan wanted,
-    /// which a walk over records a delete took the values of goes past.
-    /// After an ask by a key, where the seek is about to put the scan, so
-    /// that what the key's place in its page leaves out is asked for as
-    /// soon as the place is known. `usize::MAX` where nothing is left to
-    /// ask for.
+    /// The rank at which the scan asks again: the first to read of the page
+    /// the lead short of the end of what it asked for, or of the page past
+    /// that end where it was all the scan wanted, which a walk comes to
+    /// where it met deleted records, none of them a key it wants. After an
+    /// ask by a key whose place on its page is a guess, a rank at or before
+    /// where the seek will put the scan, so that what the guess left out is
+    /// asked for as soon as the place is known. `usize::MAX` where nothing
+    /// is left to ask for.
     pub(super) at: usize,
-    /// The first rank whose page it has not asked for.
-    to: usize,
+    /// The first page it has not settled, by its number in a stride form and
+    /// its entry in the block form's fence: those before it were asked for,
+    /// or left to be read as they are met (`ZFile::ask_pays`).
+    to: u32,
 }
 
 impl ZAsk {
@@ -2592,17 +2578,26 @@ impl ZAsk {
     /// form serves, and one whose handle's asks are off.
     pub(super) const NONE: ZAsk = ZAsk {
         at: usize::MAX,
-        to: usize::MAX,
+        to: 0,
     };
 }
 
+/// How many of the system's pages, of `unit` bytes each, a form file's
+/// `pages` lie in: a touch of a byte of one reads it whole, and the kernel is
+/// asked for whole ones.
+pub(super) fn system_pages(pages: &std::ops::Range<usize>, unit: usize) -> usize {
+    (pages.end * ZPAGE).div_ceil(unit) - pages.start * ZPAGE / unit
+}
+
+/// A test's: an ask made of a form file (`ZFile::ask_next`): the file, the
+/// pages asked for, and the pages of it that had been read by then.
+#[cfg(test)]
+pub(super) type Asked = (usize, std::ops::Range<usize>, Vec<usize>);
+
 #[cfg(test)]
 thread_local! {
-    /// A test's: every ask this thread's scans made of a form file
-    /// (`ZFile::ask_next`): the file, the pages asked for, and the pages of
-    /// it that had been read by then.
-    pub(super) static ASKED: RefCell<Vec<(usize, std::ops::Range<usize>, Vec<usize>)>> =
-        const { RefCell::new(Vec::new()) };
+    /// A test's: every ask this thread made.
+    pub(super) static ASKED: RefCell<Vec<Asked>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The memo's slots, its cap on the decoded bytes it holds, and the
@@ -3140,10 +3135,13 @@ pub(super) struct ZMemo {
     /// flag costs.
     track: Cell<bool>,
     /// What this handle's scans ask by (`ZFile::ask_pays`): the looks their
-    /// asks stand for, none while they ask nothing, and the keys they may
-    /// want before the next look, none in a handle that has not looked yet.
+    /// asks stand for, none while they ask nothing; what they may want
+    /// before the next look, in 65,536ths of a page (`ZFile::key_pages`),
+    /// none in a handle that has not looked yet; and the word the looks are
+    /// drawn from (`ask_rest`).
     ask_looks: Cell<u32>,
-    ask_left: Cell<usize>,
+    ask_left: Cell<u64>,
+    ask_draw: Cell<u32>,
     /// A point read's first touch of a block-coded group decodes it in
     /// part and the memo takes a group at its second
     /// (`Options::zpages_point_part`); the key table is kept and asked
@@ -3217,6 +3215,7 @@ impl ZMemo {
             track: Cell::new(false),
             ask_looks: Cell::new(0),
             ask_left: Cell::new(0),
+            ask_draw: Cell::new(0x9e37_79b9),
             point_part: false,
             point_keys: false,
             point_filter: true,
@@ -3493,26 +3492,39 @@ impl ZMemo {
     }
 
     /// Whether a scan of `want` keys by this handle has anything to ask or
-    /// to look at before it reads a form file: where the handle's asks stand,
-    /// and where its next look is due, which it always is where the files ask
-    /// whatever a look would find (`ZFile::ask_pays`). No for a scan over
-    /// pages that are in memory but for one in some hundreds, which is asked
-    /// for no more than this.
+    /// to look at before it reads `z`: where the handle's asks stand, and
+    /// where its next look is due, which it always is where the files ask
+    /// whatever a look would find (`ZFile::ask_pays`). This test is all that
+    /// a scan pays for the asks whose handle's pages are in memory, but for
+    /// one scan in `ZASK_LOOK` pages' worth of them.
     #[inline(always)]
-    pub(super) fn scan_asks(&self, want: usize) -> bool {
-        self.ask_looks.get() != 0 || !self.ask_spend(want)
+    pub(super) fn scan_asks(&self, z: &ZFile, want: usize) -> bool {
+        self.ask_looks.get() != 0 || !self.ask_spend((want as u64).saturating_mul(z.key_pages))
     }
 
-    /// `keys` of a scan's taken off what is left before the next look, or
+    /// As many 65,536ths of a page off what is left before the next look, or
     /// false where that is no more than they are: the look is due.
     #[inline(always)]
-    fn ask_spend(&self, keys: usize) -> bool {
+    fn ask_spend(&self, pages: u64) -> bool {
         let left = self.ask_left.get();
-        let more = keys < left;
+        let more = pages < left;
         if more {
-            self.ask_left.set(left - keys);
+            self.ask_left.set(left - pages);
         }
         more
+    }
+
+    /// The next look put off by `ZASK_LOOK` pages in the mean, from half of
+    /// them to half as many again, by a draw: counted off, the looks of a
+    /// handle whose scans go round by turns, one over pages in memory and
+    /// one over pages out of it, fell on one of the two for as long as it
+    /// ran wherever a round divided them (`zdrawn` has the census's).
+    fn ask_rest(&self) {
+        let mean = u64::from(ZASK_LOOK) << 16;
+        let mut draw = self.ask_draw.get();
+        let x = u64::from(super::xorshift(&mut draw));
+        self.ask_draw.set(draw);
+        self.ask_left.set(mean / 2 + ((x * mean) >> 32));
     }
 
     pub(super) fn track(&self, on: bool) {
@@ -3627,6 +3639,10 @@ pub(super) struct ZFile {
     key_hash: crate::flatindex::KeyHash,
     nkeys: usize,
     n_pages: usize,
+    /// The page a key takes, in 65,536ths: what a scan's keys take off its
+    /// handle's budget of pages (`ZMemo::scan_asks`), whose next scan may be
+    /// of a partition of longer values or of shorter ones.
+    key_pages: u64,
     /// The pages `verified` and `bad` hold a bit for: `n_pages`, and with
     /// them a sparse stride form's pages of its keys' numbers
     /// (`StrideBody::checked_pages`).
@@ -3759,8 +3775,9 @@ pub(super) struct ZFile {
     /// displace before it begins (`Memo::prefetch_victim`,
     /// `ZFile::open_group`), as the store attaches.
     memo_ahead: bool,
-    /// Whether a scan asks for the pages it will cross after its first
-    /// (`Options::zpages_scan_prefetch`).
+    /// Whether scans ask for their pages whatever a look at them would find
+    /// (`ZFile::ask_pays`): the option (`Options::zpages_scan_prefetch`), or
+    /// a source that lends by the piece.
     prefetch: bool,
     /// A test's: the file's bytes in a buffer of the test's own, read in
     /// place of the mapping from `skew` bytes in, so that a page can sit at
@@ -4072,6 +4089,7 @@ impl ZFile {
             key_hash: a.key_hash,
             nkeys: a.nkeys,
             n_pages: a.n_pages,
+            key_pages: ((a.n_pages as u64) << 16) / (a.nkeys as u64).max(1),
             checked,
             bind: a.bind,
             own_decoder: false,
@@ -5296,11 +5314,9 @@ impl ZFile {
     /// The first ask of a scan of `want` keys from `key` on: the pages it
     /// will read, the one its seek is about to touch among them, asked for
     /// by what the heap says of them (`ask_next`, `scan_start`), so that a
-    /// scan out of core waits once for them together. A seek and then a
-    /// walk that asked once it stood on its first page waited for that page
-    /// by itself and for the rest after it: under 256 MiB at ten million
-    /// keys a scan of a hundred waited twice for three pages. What the scan
-    /// holds from there on, and the pages asked for.
+    /// scan out of core waits once for them together: asked for once the
+    /// seek stood on the first, that page would be waited for by itself.
+    /// What the scan holds from there on, and the pages asked for.
     #[cold]
     #[inline(never)]
     pub(super) fn ask_first(
@@ -5309,52 +5325,72 @@ impl ZFile {
         key: &[u8],
         want: usize,
     ) -> (ZAsk, std::ops::Range<usize>) {
-        let (from, skip) = self.scan_start(key);
-        let mut ask = ZAsk { at: from, to: from };
+        let Some((from, skip)) = self.scan_start(key) else {
+            return (ZAsk { at: 0, to: 0 }, 0..0);
+        };
+        let mut ask = ZAsk { at: from, to: 0 };
         let asked = self.ask_next(memo, &mut ask, from, skip.saturating_add(want));
-        if ask.at >= ask.to {
+        if skip > 0 && ask.at >= self.first_on(ask.to) {
             ask.at = from;
         }
         (ask, asked)
     }
 
-    /// The ask of a walk of the `want` records from `rank` on that no scan
-    /// asked for: a block's build's. Whether it asked.
+    /// The ask of a read of the `want` records from `rank` on that no scan
+    /// asked for: a block's copy's (`BuildCtx::ask_block`). Whether it asked.
     pub(super) fn ask_run(&self, memo: &ZMemo, rank: usize, want: usize) -> bool {
-        let mut ask = ZAsk { at: rank, to: rank };
-        memo.scan_asks(want) && !self.ask_next(memo, &mut ask, rank, want).is_empty()
+        let mut ask = ZAsk { at: rank, to: 0 };
+        memo.scan_asks(self, want) && !self.ask_next(memo, &mut ask, rank, want).is_empty()
+    }
+
+    /// The first rank whose record reads of page `i`, by its number in a
+    /// stride form, where its slot may begin on the page before, and its
+    /// entry in the block form's fence; the key count past the last.
+    fn first_on(&self, i: u32) -> usize {
+        match self.stride() {
+            Some(body) => (body.rank_at_page(i) as usize).min(self.nkeys),
+            None => self
+                .fence
+                .first_rank(i as usize)
+                .map_or(self.nkeys, |rank| rank as usize),
+        }
     }
 
     /// Where a scan from `key` on begins, as far as the heap says: a rank at
     /// or before its first key's, and how many records past that rank the
-    /// key may lie. The block form's fence names the page and not the
-    /// record, and three of the page's records in four are taken to lie
-    /// below the key: what was asked for and not read, and what was read
-    /// and not asked for, cost a scan of a hundred keys about the same
-    /// there. None do below a page's own first key, nor below the first of
-    /// all. A stride form's place is arithmetic, or of a run its samples
-    /// name (`StrideBody::rank_near`).
-    fn scan_start(&self, key: &[u8]) -> (usize, usize) {
-        let (first, n) = match self.stride() {
-            Some(body) => body.rank_near(key),
-            None => {
-                let entry = self.fence.entry_of(key);
-                match entry.and_then(|e| self.fence.entry(e, self.nkeys as u32)) {
-                    Some(en) if en.key != key => (en.first_rank as usize, en.count as usize),
-                    Some(en) => (en.first_rank as usize, 0),
-                    None => (0, 0),
-                }
-            }
+    /// key may lie, none where the rank is its first key's own. The block
+    /// form's fence names the page and not the record, and three of the
+    /// page's records in four are taken to lie below the key: what was asked
+    /// for and not read, and what was read and not asked for, cost a scan of
+    /// a hundred keys about the same there. None do below a page's own first
+    /// key, nor below the first of all. A stride run's place is its codec's
+    /// to say, or, of a sparse run between two samples, a page of its
+    /// numbers': none here, and the scan asks once its seek has read that
+    /// (`Reader::ask_on`).
+    fn scan_start(&self, key: &[u8]) -> Option<(usize, usize)> {
+        if let Some(body) = self.stride() {
+            return body.rank_known(key).map(|rank| (rank as usize, 0));
+        }
+        let entry = self.fence.entry_of(key);
+        let Some(en) = entry.and_then(|e| self.fence.entry(e, self.nkeys as u32)) else {
+            return Some((0, 0));
         };
-        (first, n * 3 / 4)
+        let below = if en.key == key {
+            0
+        } else {
+            (en.count as usize * 3).div_ceil(4)
+        };
+        Some((en.first_rank as usize, below))
     }
 
     /// The next ask of a scan that stands at `rank` and wants `want` keys
-    /// from there on: the pages of those keys from the first not asked for,
+    /// from there on: the pages of those keys from the first not settled,
     /// `ZASK_PAGES` of them at most, where asking pays (`ask_pays`). Which
     /// it asked for, none where it did not. `MADV_WILLNEED` reads the pages
     /// in the background; a page the scan never reaches was a read the
-    /// device made for nothing, which is the bound's reason.
+    /// device made for nothing, which is the bound's reason. Of a sparse
+    /// stride form these are the pages of values: its pages of numbers are
+    /// waited for where they are met.
     #[cold]
     #[inline(never)]
     pub(super) fn ask_next(
@@ -5364,48 +5400,38 @@ impl ZFile {
         rank: usize,
         want: usize,
     ) -> std::ops::Range<usize> {
-        let from = ask.to.max(rank);
         let end = rank.saturating_add(want).min(self.nkeys);
         ask.at = usize::MAX;
-        if from >= end {
-            // All it wants has been asked for: the rank past that, where the
-            // scan has not come to it.
-            if rank < from && from < self.nkeys {
-                ask.at = from;
-            }
+        if rank >= end {
             return 0..0;
         }
         // What holds the records: a stride form's value pages, and the block
         // form's fence entries, of which one of a record no page holds names
         // none, the pages of the entries on either side of it adjoining.
-        let (body, fence) = (self.stride(), &self.fence);
-        let (first, last) = match body {
-            Some(body) => body.span_pages(from as u64, (end - from) as u64),
+        let (stride, fence) = (self.stride(), &self.fence);
+        let (on, last) = match stride {
+            Some(body) => body.span_pages(rank as u64, (end - rank) as u64),
             None => {
                 let entry = |rank: usize| fence.entry_at_rank(rank as u32);
-                let (Some(first), Some(last)) = (entry(from), entry(end - 1)) else {
+                let (Some(on), Some(last)) = (entry(rank), entry(end - 1)) else {
                     return 0..0;
                 };
-                (first as u32, last as u32)
+                (on as u32, last as u32)
             }
         };
-        let rank_of = |i: u32| match body {
-            Some(body) => (body.rank_on_page(i) as usize).min(self.nkeys),
-            None => fence
-                .first_rank(i as usize)
-                .map_or(self.nkeys, |r| r as usize),
-        };
+        // None of them where all it wants has been settled.
+        let first = ask.to.max(on);
         let z = last.min(first + ZASK_PAGES - 1);
-        ask.to = rank_of(z + 1);
-        let at = if z < last {
-            rank_of(first + ZASK_PAGES - ZASK_LEAD)
+        ask.to = first.max(z + 1);
+        let at = self.first_on(if z < last {
+            first + ZASK_PAGES - ZASK_LEAD
         } else {
             ask.to
-        };
+        });
         if at < self.nkeys {
             ask.at = at;
         }
-        let page = |i: u32| match body {
+        let page = |i: u32| match stride {
             Some(_) => Some(i),
             None => fence.page(i as usize).filter(|&p| p != ZNOPAGE),
         };
@@ -5414,7 +5440,7 @@ impl ZFile {
             return 0..0;
         };
         let (a, n) = (a as usize, (b - a) as usize + 1);
-        if !self.ask_pays(memo, a, n, ask.to - from, from == rank) {
+        if !self.ask_pays(memo, a, n, self.first_on(first) <= rank) {
             return 0..0;
         }
         #[cfg(test)]
@@ -5453,7 +5479,8 @@ impl ZFile {
         self.fail(p);
     }
 
-    /// A test's: the pages the records of the ranks lie in.
+    /// A test's: the pages the records of the ranks lie in, none for records
+    /// no page holds.
     #[cfg(test)]
     pub(super) fn pages_of(&self, ranks: std::ops::Range<usize>) -> std::ops::Range<usize> {
         if ranks.is_empty() {
@@ -5466,46 +5493,44 @@ impl ZFile {
         let entry = |r: usize| self.fence.entry_at_rank(r as u32).expect("a rank held");
         let page = |i: usize| self.fence.page(i).filter(|&p| p != ZNOPAGE);
         let mut pages = (entry(ranks.start)..=entry(ranks.end - 1)).filter_map(page);
-        let a = pages.next().map_or(0, |p| p as usize);
-        a..pages.last().map_or(a, |p| p as usize) + 1
+        let Some(a) = pages.next() else {
+            return 0..0;
+        };
+        a as usize..pages.last().unwrap_or(a) as usize + 1
     }
 
-    /// Whether a scan asks for the `n` pages from `p`, which hold `keys` of
-    /// its keys and the first of which it is `about` to read by itself. A
-    /// file that asks whatever its handle finds always does, but for that
-    /// page alone, which the read of it reads in one call into the kernel
-    /// where an ask and the read are two. Otherwise by what the kernel says
-    /// is in memory (`Bytes::resident_share`), looked at once in `ZASK_LOOK`
-    /// pages' worth of the handle's scans and before the ask, so that the
-    /// asks do not hide what they are for: a look that finds two of the
+    /// Whether a scan asks for the `n` pages from `p`, the first of which it
+    /// may be `about` to read by itself. A file that asks whatever its handle
+    /// finds always does, but for that page alone, which the read of it reads
+    /// in one call into the kernel where an ask and the read are two.
+    /// Otherwise by what the kernel says
+    /// is in memory (`Bytes::resident_share`), looked at once in some
+    /// `ZASK_LOOK` pages of the handle's scans: a look that finds two of the
     /// pages or more out of memory has the handle's scans ask for the next
     /// `ZASK_PAID` looks, and one that finds fewer ends the asks where those
     /// are spent. The pages looked at are asked for by what the look found
-    /// of them. The faults a scan takes were what decided this, by the
-    /// census's windows: an ask takes the faults away, so they said to stop
-    /// and then to go on again, window by window, and said nothing in a
-    /// handle's first window, on the writer's handle, or where the form
-    /// serves with no census kept (`ZPages::Always`).
-    fn ask_pays(&self, memo: &ZMemo, p: usize, n: usize, keys: usize, about: bool) -> bool {
-        let more = n > usize::from(about);
+    /// of them. A look, and before the ask, since it is the one thing that
+    /// says what the asks are for: the faults a scan takes stop with them.
+    fn ask_pays(&self, memo: &ZMemo, p: usize, n: usize, about: bool) -> bool {
+        let pages = system_pages(&(p..p + n), crate::bytes::os_page_size());
+        let more = pages > usize::from(about);
         if self.prefetch {
             return more;
         }
         let looks = memo.ask_looks.get();
-        if memo.ask_spend(keys) {
+        if memo.ask_spend((n as u64) << 16) {
             return more && looks > 0;
         }
         // A scan that reads one page has nothing to look for, and its look
         // is one that found it in memory.
         let held = more.then(|| self.map.resident_share((p * ZPAGE) as u64, n * ZPAGE));
-        let gone = ((1.0 - held.flatten().unwrap_or(1.0)) * n as f64).round() as usize;
+        let gone = ((1.0 - held.flatten().unwrap_or(1.0)) * pages as f64).round() as usize;
         memo.ask_looks.set(if gone > 1 {
             ZASK_PAID
         } else {
             looks.saturating_sub(1)
         });
-        let mean = (self.nkeys / self.n_pages.max(1)).max(1);
-        memo.ask_left.set(mean.saturating_mul(ZASK_LOOK));
+        memo.ask_rest();
         gone > usize::from(about)
     }
 
@@ -9852,20 +9877,26 @@ impl StrideBody {
         }
     }
 
-    /// Where a scan from `key` on begins, no page touched
-    /// (`ZFile::scan_start`): the rank for a whole run, and for a sparse
-    /// form the first rank of the run of numbers its samples put the key in
-    /// and that run's length, which of the numbers being what a page of them
-    /// says.
-    fn rank_near(&self, key: &[u8]) -> (usize, usize) {
-        let (n, codec) = (self.keys(), &self.trailer.codec);
+    /// The rank whose slot holds value page `p`'s first byte, the first to
+    /// read of the page: at or past the run's end for a page past its last.
+    fn rank_at_page(&self, p: u32) -> u64 {
+        u64::from(p) * ZPAGE as u64 / u64::from(self.trailer.w)
+    }
+
+    /// The rank a scan from `key` on begins at, where the heap says it: of a
+    /// whole run the codec's, and of a sparse one the first where `key` lies
+    /// at or below it, as a partition's lower bound does, or a sample's own.
+    fn rank_known(&self, key: &[u8]) -> Option<u64> {
+        let codec = &self.trailer.codec;
         if self.trailer.sparse.is_none() {
-            return (codec.lower_bound(key, n).0 as usize, 0);
+            return Some(codec.lower_bound(key, self.keys()).0);
         }
         let x = u64::try_from(codec.at_or_after(key).0).unwrap_or(u64::MAX);
-        let s = self.samples.partition_point(|&v| v <= x).saturating_sub(1);
-        let lo = s as u64 * STRIDE_SAMPLE;
-        (lo as usize, STRIDE_SAMPLE.min(n - lo) as usize)
+        match self.samples.binary_search(&x) {
+            Ok(s) => Some(s as u64 * STRIDE_SAMPLE),
+            Err(0) => Some(0),
+            Err(_) => None,
+        }
     }
 
     /// Where `key` falls in the run: the rank of the first key at or after
@@ -10883,42 +10914,50 @@ pub(super) struct ThreadReads {
     /// ahead of them alike, in blocks of 512 bytes: none for what was in
     /// memory, and none at all where the kernel does not count them.
     pub(super) blocks: u64,
-    /// The asks its handle's scans have made (`ZFile::ask_next`).
+    /// The asks its handle has made for what its scans and its blocks'
+    /// builds were to read of a partition (`Reader::zcensus_reads`).
     pub(super) asks: u64,
 }
 
 impl ThreadReads {
     /// How often an operation that began at `since` waited on the device:
-    /// its major faults, or its asks that had a page read where those are
-    /// more. The pages of an ask are waited for once and together, by a
+    /// its major faults, or as many of its asks as it had pages read where
+    /// those are more. The pages of an ask are waited for together, by a
     /// fault that finds them on their way, which a kernel that waits under
     /// the mapping's own lock does not count as a major one: by the faults
-    /// alone a scan that asked for all it read had found it in memory.
+    /// alone a scan that asked for all it read had found it in memory. An
+    /// ask made while the walk still had pages ahead of it may be waited for
+    /// by nobody and is counted all the same, which is why no price is taken
+    /// of such an operation (`ZWindow::asked`). A thread that has faulted
+    /// and has had no block read is under a kernel that does not count the
+    /// blocks, and its asks count as they are.
     pub(super) fn waits(self, since: ThreadReads) -> u64 {
         let faults = self.faults.saturating_sub(since.faults);
         let asks = self.asks.saturating_sub(since.asks);
         let page = (crate::bytes::os_page_size() as u64 / 512).max(1);
-        faults.max(asks.min(self.blocks.saturating_sub(since.blocks) / page))
+        let pages = match self.blocks {
+            0 if self.faults > 0 => asks,
+            blocks => blocks.saturating_sub(since.blocks) / page,
+        };
+        faults.max(asks.min(pages))
     }
 }
 
 /// The calling thread's major faults and the blocks it had read,
 /// cumulative, as the kernel counts them for the thread
-/// (`getrusage(RUSAGE_THREAD)`): the suite's own measure
-/// (`/proc/thread-self/stat`'s field), read through the call that costs a
-/// syscall and no file. `None` off Linux and where the call fails.
-/// `RUSAGE_THREAD` is Linux's 1, named here because the libc crate this
-/// tree builds with does not name it for this target.
+/// (`getrusage(RUSAGE_THREAD)`): the suite's own measures (the fault field
+/// of `/proc/thread-self/stat`, `read_bytes` of its `io`), read through the
+/// call that costs a syscall and no file. `None` off Linux and where the
+/// call fails.
 // The door (tests/data/door.txt): getrusage (G3: Memory).
 #[allow(clippy::disallowed_methods)]
 pub(super) fn thread_reads() -> Option<ThreadReads> {
     #[cfg(target_os = "linux")]
     {
-        const RUSAGE_THREAD: libc::c_int = 1;
         // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
         // write.
         let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(RUSAGE_THREAD, &mut ru) } == 0 {
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) } == 0 {
             return Some(ThreadReads {
                 faults: ru.ru_majflt as u64,
                 blocks: ru.ru_inblock as u64,
@@ -15644,8 +15683,7 @@ mod tests {
     /// turns -- walk to an unsealed key, read the record under the cursor,
     /// step past it, walk on -- are one walk with one open a group crossed;
     /// across the record no page holds, and under a flipped page, every
-    /// key still right; and a long walk asks ahead once where the prefetch
-    /// is on, a walk of one key never.
+    /// key still right.
     /// A raw-tail coded group is read where it lies (`Group::Coded`): the
     /// cursor's walk from every start hands over every key and value the raw
     /// form has, in order, over the suite's shape and over every record
@@ -15976,6 +16014,66 @@ mod tests {
         }
     }
 
+    /// A walk that ends on the last record of a group opens no other, which
+    /// may be a page nobody asked for and nobody reads: of a page's last
+    /// record, of one no page holds and of both, by the page's checks. A read
+    /// from where it stands comes to the record after it all the same.
+    #[test]
+    fn a_walk_to_its_last_key_opens_no_page_past_it() {
+        let mut recs = suite(1500, 11);
+        let big = b"0000000000000750-big";
+        recs.insert(750, (big.to_vec(), vec![Rng(79).bytes(6000)], false));
+        recs.sort_by(|a, b| a.0.cmp(&b.0));
+        let fx = Fixture::new("walk-end", recs, 1 << 20);
+        let zfile = fx.zfile();
+        let on = |rank: usize| -> Vec<usize> { zfile.pages_of(rank..rank + 1).collect() };
+        // The record no page holds is the one after its number's own.
+        let (before, after) = (on(750), on(752));
+        assert!(on(751).is_empty() && before.len() == 1 && after == [before[0] + 1]);
+        let last = (1..750).rfind(|&r| on(r - 1) != before).unwrap() - 1;
+        for (start, want, read) in [
+            (750, 1, &before[..]),
+            (751, 1, &[]),
+            (750, 2, &before),
+            (last, 1, &on(last)),
+        ] {
+            let what = format!("{want} from {start}");
+            zfile.unread();
+            let memo = ZMemo::new();
+            let mut c = ZCursor::at(&memo, &zfile, &fx.blob, start);
+            let (n, _) = c.walk_until(None, want, &mut |_, _| {}).unwrap();
+            assert_eq!((n, c.rank()), (want, start + want), "{what}");
+            assert_eq!(zfile.pages_read(), read, "{what}: its own pages");
+            c.resume();
+            assert_eq!(c.key(), fx.blob.key_at(start + want), "{what}: the next");
+            assert_eq!(c.rank(), start + want, "{what}: and no further");
+            let mut vals = Vec::new();
+            c.values(&mut |v: &[u8]| vals.push(v.to_vec())).unwrap();
+            assert_eq!(vals, fx.recs[start + want].1, "{what}: its values");
+            let mut whole: Vec<usize> = [read, &on(start + want)].concat();
+            whole.dedup();
+            assert_eq!(zfile.pages_read(), whole, "{what}: and its page");
+        }
+    }
+
+    /// The system's pages a form file's lie in, at the sizes systems have.
+    #[test]
+    fn a_form_files_pages_lie_in_pages_of_the_systems() {
+        for (pages, unit, count) in [
+            (0..1, 4096, 1),
+            (3..8, 4096, 5),
+            (0..4, 16384, 1),
+            (3..4, 16384, 1),
+            (3..5, 16384, 2),
+            (4..8, 16384, 1),
+            (5..13, 16384, 3),
+            (0..16, 65536, 1),
+            (15..17, 65536, 2),
+        ] {
+            assert_eq!(system_pages(&pages, unit), count, "{pages:?} of {unit}");
+        }
+    }
+
     /// How a form file lays its records in pages, by rank, read off the file
     /// a record at a time: what the tests of a scan's asks hold them to.
     struct Laid {
@@ -16061,12 +16159,13 @@ mod tests {
             Some(_) => None,
             None => z.fence.entry_of(key).and_then(|e| laid.pages[e]),
         };
-        assert!(memo.scan_asks(want), "{what}: the file asks");
+        assert!(memo.scan_asks(z, want), "{what}: the file asks");
+        let system = |p: &std::ops::Range<usize>| system_pages(p, crate::bytes::os_page_size());
         let (mut ask, first) = z.ask_first(&memo, key, want);
         let mut asks: Vec<std::ops::Range<usize>> = Vec::new();
         if !first.is_empty() {
             assert!(
-                first.len() > 1,
+                system(&first) > 1,
                 "{what}: one page alone asked for: {first:?}"
             );
             assert!(
@@ -16075,47 +16174,62 @@ mod tests {
             );
             asks.push(first);
         }
-        // The page the scan may read with no ask for it: what is left of what
-        // it wants where it has asked for nothing.
-        let mut alone = None;
+        // The pages the scan may read with no ask for them: where all that was
+        // left to ask for lay in one page of the system's. A place its first
+        // key was known to have is not asked about again.
+        let mut alone: Vec<usize> = Vec::new();
+        if asks.is_empty() && ask.at > start {
+            let wanted = laid.pages(start.min(n), start.saturating_add(want).min(n));
+            assert!(
+                wanted.is_empty() || system(&wanted) == 1,
+                "{what}: nothing asked of {wanted:?}"
+            );
+            alone.extend(wanted);
+        }
+        // The pages before `far` are settled, and the walk has read of those
+        // before `gone`.
+        let mut far = asks.last().map_or(0, |a| a.end);
+        far = far.max(alone.last().map_or(0, |p| p + 1));
+        let mut gone = 0;
         let (mut at, mut seen, mut walked) = (start, 0, false);
         while at < n && seen < want {
             if at >= ask.at {
-                let far = asks.last().map_or(0, |a| a.end);
                 let asked = z.ask_next(&memo, &mut ask, at, want - seen);
                 assert!(ask.at > at, "{what}: at {at} the next ask is at {}", ask.at);
                 let wanted = laid.pages(at, at.saturating_add(want - seen).min(n));
                 let mut left = wanted.start.max(far)..wanted.end;
                 if asked.is_empty() {
-                    assert!(left.len() < 2, "{what}: at {at} nothing asked of {left:?}");
-                    alone = left.next();
+                    assert!(
+                        left.is_empty() || system(&left) == 1,
+                        "{what}: at {at} nothing asked of {left:?}"
+                    );
                 } else {
                     // The page before is the scan's to read where it was all
                     // there was to ask for by the key.
-                    if asks.is_empty() && asked.start == left.start + 1 {
-                        alone = left.next();
+                    if far == 0 && asked.start > left.start {
+                        let before = left.start..asked.start;
+                        assert_eq!(system(&before), 1, "{what}: at {at} not asked");
+                        alone.extend(before);
+                        left.start = asked.start;
                     }
-                    // A stride run's last page may hold nothing but its last
-                    // slot's tail, and is asked for with the slot's page.
-                    let tail = asked.start + 1 == far && asked.end == laid.pages.len();
-                    assert!(
-                        asked.start == left.start || tail,
-                        "{what}: at {at} {asked:?} of {left:?}"
-                    );
+                    assert_eq!(asked.start, left.start, "{what}: at {at}");
                     let more = asked.end < left.end;
                     let most = ZASK_PAGES as usize;
                     assert!(
                         asked.len() <= most && (!more || asked.len() + laid.no_pages() >= most),
                         "{what}: at {at} {asked:?} of {left:?}"
                     );
-                    let lead = asked.start - wanted.start;
+                    let lead = asked.start - gone.min(asked.start);
                     assert!(
                         !walked || lead == 0 || lead + laid.no_pages() >= ZASK_LEAD as usize,
-                        "{what}: at {at} of page {} only now {asked:?}",
-                        wanted.start
+                        "{what}: at {at}, with {gone} pages read, only now {asked:?}"
                     );
+                    left = 0..0;
+                    far = asked.end;
                     asks.push(asked);
                 }
+                far = far.max(left.end);
+                alone.extend(left);
             }
             walked = true;
             // The walk to the next ask or the scan's end, whichever is first.
@@ -16124,28 +16238,24 @@ mod tests {
                 seen += usize::from(emptied == 0 || at % emptied != 0);
                 at += 1;
             }
-            // A stride slot across the end of what was asked for ends on a
-            // page the scan comes to past all it wanted, and waits for alone.
-            let last = at.checked_sub(1).map(|r| laid.units[r]);
-            let past = last.filter(|&(a, b)| emptied > 0 && a < b).map(|(_, b)| b);
             for p in laid.pages(from, at) {
                 assert!(
-                    [alone, past].contains(&Some(p)) || asks.iter().any(|a| a.contains(&p)),
+                    alone.contains(&p) || asks.iter().any(|a| a.contains(&p)),
                     "{what}: page {p} read, asked for {asks:?}, alone {alone:?}"
                 );
+                gone = p + 1;
             }
         }
         // What was asked for and not read: by the part of a page that the
         // first key's place was taken for, a page, or two where a record no
-        // page holds cut one short, or of a form whose samples name the place.
+        // page holds cut one short; and none where the place was known.
         if emptied == 0 {
             // From past the last key, the page the last one lies in.
             let start = start.min(n - 1);
             let read = laid.pages(start, at.max(start + 1)).end;
             let read = read.max(sought.map_or(0, |p| p + 1));
-            let far = asks.last().map_or(0, |a| a.end);
+            let far = asks.last().map_or(0, |a: &std::ops::Range<usize>| a.end);
             let over = match z.stride() {
-                Some(b) if b.trailer().sparse.is_some() => 2,
                 Some(_) => 0,
                 None => 1 + usize::from(laid.no_pages() > 0),
             };
@@ -16174,7 +16284,7 @@ mod tests {
         mixed.push((b"-".to_vec(), vec![rng.bytes(6000)], false));
         mixed.sort_by(|a, b| a.0.cmp(&b.0));
         type Made = (&'static str, Vec<Rec>, fn(&Fixture));
-        let forms: [Made; 4] = [
+        let forms: [Made; 5] = [
             ("ask-block", mixed, |fx| {
                 assert!(matches!(fx.build(), Outcome::Built(_)));
             }),
@@ -16185,6 +16295,9 @@ mod tests {
                 stride_built(fx);
             }),
             ("ask-sparse", gapped_recs(3, 30_000, 100, 9), |fx| {
+                sparse_built(fx);
+            }),
+            ("ask-sparse-wide", gapped_recs(3, 1_000, 3_000, 10), |fx| {
                 sparse_built(fx);
             }),
         ];
@@ -16258,22 +16371,33 @@ mod tests {
             let (ask, asked) = on.ask_first(&memo, &fx.recs[rank].0, want);
             (asked, ask.at, ask.to)
         };
-        // Slots 0 to 39 lie in page 0, slot 40 ends in page 1, and slot 41
-        // is page 1's first.
-        assert_eq!(first(0, 40), (0..0, 0, 41), "one page: the read's own");
-        assert_eq!(first(0, 41), (0..2, 0, 82), "slot 40 ends on page 1");
-        assert_eq!(first(40, 1), (0..2, 40, 82), "one slot across two pages");
-        assert_eq!(first(41, 40), (0..0, 41, 82), "page 1 alone");
-        assert_eq!(first(41, 42), (1..3, 41, 123), "slot 81 ends on page 2");
-        // An ask's worth, and the next at the first slot that starts on the
-        // page `ZASK_LEAD` short of its end: 64 pages of 4,096 bytes are
-        // 2,621 slots and part of one.
+        // Pages a scan is about to begin on are asked for where the system
+        // has them in two of its own or more: at 4 KB in as many.
+        let of = |pages: std::ops::Range<usize>| match crate::bytes::os_page_size() {
+            unit if system_pages(&pages, unit) > 1 => pages,
+            _ => 0..0,
+        };
+        // Slots 0 to 39 lie in page 0, slot 40 ends in page 1, slot 81 in
+        // page 2 and slot 122 in page 3: a walk that goes on asks before it
+        // reads the slot across the end of what it asked for.
+        assert_eq!(first(0, 40), (0..0, 40, 1), "one page: the read's own");
+        assert_eq!(first(0, 41), (of(0..2), 81, 2), "slot 40 ends on page 1");
+        assert_eq!(first(40, 1), (of(0..2), 81, 2), "one slot across two");
+        assert_eq!(first(41, 40), (0..0, 81, 2), "page 1 alone");
+        assert_eq!(first(41, 42), (of(1..3), 122, 3), "slot 81 ends on 2");
+        let (mut ask, _) = on.ask_first(&memo, &fx.recs[0].0, 41);
+        assert_eq!(on.ask_next(&memo, &mut ask, 81, 1), 0..0, "page 2 alone");
+        assert_eq!((ask.at, ask.to), (122, 3));
+        assert_eq!(on.ask_next(&memo, &mut ask, 122, 42), of(3..5));
+        // An ask's worth, and the next at the first slot to read of the page
+        // `ZASK_LEAD` short of its end: 64 pages of 4,096 bytes are 2,621
+        // slots and part of one.
         let (mut ask, asked) = on.ask_first(&memo, b"", usize::MAX);
-        assert_eq!((asked, ask.at), (0..128, 2622));
-        // The last page's one tail is of a slot that starts on the page
-        // before, asked for with it.
-        assert_eq!(on.ask_next(&memo, &mut ask, 2622, usize::MAX), 127..129);
-        assert_eq!((ask.at, ask.to), (usize::MAX, 5243), "nothing after it");
+        assert_eq!((asked, ask.at), (0..128, 2621));
+        // The last page holds the tail of a slot that starts on the page
+        // before, and is asked for by itself.
+        assert_eq!(on.ask_next(&memo, &mut ask, 2621, usize::MAX), 128..129);
+        assert_eq!((ask.at, ask.to), (usize::MAX, 129), "nothing after it");
         // Past the last key there is nothing to read.
         assert_eq!(on.ask_first(&memo, b"zzz", 100).1, 0..0);
 
@@ -16293,10 +16417,12 @@ mod tests {
             let (ask, asked) = on.ask_first(&memo, &fx.recs[rank].0, want);
             (asked, ask.at, ask.to)
         };
-        assert_eq!(ask_at(a, n), (0..0, a, b), "a page from its first key");
-        assert_eq!(ask_at(a, n + 1), (3..5, a, after), "and one key more");
-        assert_eq!(ask_at(a + 1, n - n * 3 / 4), (0..0, a, b));
-        assert_eq!(ask_at(a + 1, n - n * 3 / 4 + 1), (3..5, a, after));
+        assert_eq!(ask_at(a, n), (0..0, b, 4), "a page from its first key");
+        assert_eq!(ask_at(a, n + 1), (3..5, after, 5), "and one key more");
+        // Asked again once the seek has said where on its page the key lies.
+        let below = (n * 3).div_ceil(4);
+        assert_eq!(ask_at(a + 1, n - below), (0..0, a, 4));
+        assert_eq!(ask_at(a + 1, n - below + 1), (3..5, a, 5));
         // The seek said where the key lies: on the page's last record, so
         // that what it wants reaches past the pages asked for by a page.
         let (mut ask, asked) = on.ask_first(&memo, &fx.recs[b - 1].0, m + 2);
@@ -16307,13 +16433,31 @@ mod tests {
         let (mut ask, asked) = on.ask_first(&memo, &fx.recs[a + 1].0, n);
         assert_eq!(asked, 3..5);
         assert_eq!(on.ask_next(&memo, &mut ask, a + 1, n), 0..0);
-        assert_eq!((ask.at, ask.to), (after, after));
+        assert_eq!((ask.at, ask.to), (after, 5));
         // A scan that comes on past that asks from where it stands, the
         // pages it has left behind for nobody.
         let on_from = entry(9).0;
-        assert_eq!(on.ask_next(&memo, &mut ask, on_from + 2, 60), 9..11);
+        assert_eq!(on.ask_next(&memo, &mut ask, on_from + 2, 60), of(9..11));
         // A block's build asks for its records where they lie in two pages.
         assert!(!on.ask_run(&memo, a, n) && on.ask_run(&memo, a, n + 1));
+
+        // A sparse run's first key is found by a page of its numbers, but for
+        // one of its samples, a key in sixty-four, and one below them all:
+        // nothing is asked for before the seek has read that, and then by its
+        // rank.
+        let fx = Fixture::new("ask-by-number", gapped_recs(3, 2_000, 100, 9), 1 << 20);
+        sparse_built(&fx);
+        let on = fx.attach_opts(false, true, true).unwrap();
+        for (rank, pages, at) in [(0, 0..3, 122), (64, 1..5, 204), (131, 3..6, 245)] {
+            let (mut ask, mut asked) = on.ask_first(&memo, &fx.recs[rank].0, 100);
+            if rank == 131 {
+                assert_eq!((asked, ask.at), (0..0, 0), "from {rank}");
+                asked = on.ask_next(&memo, &mut ask, rank, 100);
+            }
+            assert_eq!((asked, ask.at), (pages, at), "from {rank}");
+        }
+        assert_eq!(on.ask_first(&memo, b"k000001", 100).1, 0..3, "below them");
+        assert_eq!(on.ask_first(&memo, b"", 100).1, 0..3, "and from the start");
     }
 
     /// The pages asked for come in behind the ask, and no others: a scan of
@@ -16371,11 +16515,100 @@ mod tests {
         assert_eq!(resident(asked.end..60).0, 0, "and none after");
     }
 
-    /// A handle's scans ask by what a look at the page cache finds, once in
-    /// `ZASK_LOOK` pages' worth of their keys: nothing over pages in memory;
-    /// from the first look that finds two of a scan's pages out of it, up to
-    /// the `ZASK_PAID`th look after it; and again once the pages are gone
-    /// again. Not under qemu-user, as the test above.
+    /// A handle's looks come by the pages its scans read, `ZASK_LOOK` of them
+    /// from one to the next in the mean and from half of them to half as many
+    /// again: over a file of forty values a page as over one of values of
+    /// most of a page, by scans of a key as by scans of some, and by turns
+    /// between the two, where a count of keys stood for as many pages of the
+    /// one as of the other.
+    #[test]
+    fn a_handles_looks_come_by_the_pages_its_scans_read() {
+        let narrow = stride_fixture("look-narrow", 9_000, 100, 1);
+        let wide = stride_fixture("look-wide", 900, 3_000, 2);
+        let files = [&narrow, &wide].map(|fx| {
+            stride_built(fx);
+            fx.attach_opts(false, true, false).unwrap()
+        });
+        let page = |z: &ZFile, keys: usize| (keys * z.pages()) as f64 / z.nkeys as f64;
+        let memo = ZMemo::new();
+        assert!(memo.scan_asks(&files[0], 1), "a handle's first");
+        for scans in [
+            &[(0, 1)][..],
+            &[(0, 37)],
+            &[(1, 1)],
+            &[(1, 10)],
+            &[(1, 10), (0, 10)],
+        ] {
+            let (mut sum, looks) = (0.0, 200);
+            let mut drawn = [0; 2];
+            for _ in 0..looks {
+                // As the look puts the next off (`ZFile::ask_pays`).
+                memo.ask_rest();
+                let mut pages = 0.0;
+                for &(file, keys) in scans.iter().cycle() {
+                    if memo.scan_asks(&files[file], keys) {
+                        break;
+                    }
+                    pages += page(&files[file], keys);
+                }
+                assert!((119.0..385.0).contains(&pages), "{scans:?}: {pages} pages");
+                sum += pages;
+                drawn[0] += usize::from(pages < 192.0);
+                drawn[1] += usize::from(pages > 320.0);
+            }
+            let mean = sum / f64::from(looks);
+            assert!((236.0..266.0).contains(&mean), "{scans:?}: {mean} pages");
+            assert!(drawn.iter().all(|n| (30..70).contains(n)), "{drawn:?}");
+        }
+    }
+
+    /// Of scans that go round by turns, some over pages in memory and some
+    /// over pages out of it, the looks fall on the ones as on the others,
+    /// though a round is a whole part of the pages between two looks: their
+    /// distance is drawn. Not under qemu-user, as the test above.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn a_look_falls_on_each_scan_of_a_round() {
+        let fx = Fixture::new("look-rounds", suite(6000, 12), 1 << 20);
+        assert!(matches!(fx.build(), Outcome::Built(_)));
+        evict(&fx.out);
+        let off = fx.attach_opts(true, true, false).unwrap();
+        let sampled = sample_pages(off.pages());
+        let clear = |u: &usize| !(*u..*u + 4).any(|p| sampled.contains(&p));
+        let there = (0..off.pages() - 4).find(clear).unwrap();
+        let gone = (there + 40..off.pages() - 4).find(clear).unwrap();
+        for p in there..there + 4 {
+            std::hint::black_box(off.map.slice_at((p * ZPAGE) as u64, 1).unwrap()[0]);
+        }
+        // Four pages a scan, and so a round of eight in 256.
+        let keys = ((4u64 << 16) / off.key_pages) as usize;
+        let mut most = 0;
+        for draw in 1..=64u32 {
+            for turn in [0, 1] {
+                let memo = ZMemo::new();
+                memo.ask_draw.set(draw.wrapping_mul(0x9e37_79b9));
+                // A handle that has looked, at pages in memory.
+                assert!(!off.ask_pays(&memo, there, 4, true));
+                let (mut looks, mut scan) = (0, turn);
+                while memo.ask_looks.get() == 0 && looks < 40 {
+                    if memo.scan_asks(&off, keys) {
+                        let p = [there, gone][scan % 2];
+                        assert_eq!(off.ask_pays(&memo, p, 4, true), p == gone);
+                        looks += 1;
+                    }
+                    scan += 1;
+                }
+                most = most.max(looks);
+                assert!(looks < 40, "{looks} looks fell on the pages in memory");
+            }
+        }
+        assert!((2..14).contains(&most), "one in two in the mean: {most}");
+    }
+
+    /// A handle's scans ask by what a look at the page cache finds: nothing
+    /// over pages in memory; from the first look that finds two of a scan's
+    /// pages out of it, up to the `ZASK_PAID`th look after it; and again once
+    /// the pages are gone again. Not under qemu-user, as the test above.
     #[cfg(all(target_os = "linux", not(supdb_emulated)))]
     #[test]
     fn a_handles_scans_ask_while_a_look_finds_two_of_their_pages_gone() {
@@ -16402,17 +16635,27 @@ mod tests {
         // A scan's part in this: whether it asked, and whether it looked.
         let scan = |memo: &ZMemo, want: usize| -> (bool, bool) {
             let left = memo.ask_left.get();
-            let asked = memo.scan_asks(want) && !off.ask_first(memo, key, want).1.is_empty();
+            let asked = memo.scan_asks(&off, want) && !off.ask_first(memo, key, want).1.is_empty();
             (asked, memo.ask_left.get() > left)
         };
-        // A look, and as many scans after it as their keys come to less than
-        // what it stands for.
-        let turn = (mean * ZASK_LOOK).div_ceil(want);
+        // The scans up to the next look, each of which `asks` or not, and
+        // whether the one that looks asks.
+        let turn = |memo: &ZMemo, asks: bool, what: &str| -> bool {
+            for scans in 0..60 {
+                let (asked, looked) = scan(memo, want);
+                if looked {
+                    return asked;
+                }
+                assert_eq!(asked, asks, "{what}: scan {scans} after a look");
+            }
+            panic!("{what}: no look")
+        };
         let _whole = std::fs::read(&fx.out).unwrap();
         assert_eq!(gone(0..off.pages()), 0, "in memory");
         let memo = ZMemo::new();
-        for i in 0..5 * turn {
-            assert_eq!(scan(&memo, want), (false, i % turn == 0), "in memory: {i}");
+        assert_eq!(scan(&memo, want), (false, true), "a handle's first scan");
+        for _ in 0..5 {
+            assert!(!turn(&memo, false, "in memory"));
         }
         // Between two looks a scan asks by what the last one found, on its way
         // as at its start: for nothing after one that found all it looked for.
@@ -16422,7 +16665,7 @@ mod tests {
         evict(&fx.out);
         let mut ask = ZAsk {
             at: first(u),
-            to: first(u),
+            to: u as u32,
         };
         assert_eq!(off.ask_next(&found, &mut ask, first(u), want), 0..0);
         // A look the kernel refuses finds nothing gone: where it cannot say,
@@ -16431,21 +16674,20 @@ mod tests {
         assert_eq!(scan(&ZMemo::new(), want), (false, true));
         crate::bytes::tests::REFUSE_LOOKS.set(false);
         assert!(gone(u..u + 10) >= 7, "the scan's pages are gone");
-        assert_eq!(scan(&memo, want), (true, true));
+        assert!(turn(&memo, false, "gone, and not looked at yet"));
         crate::bytes::wait_for("the pages asked for", || gone(u..u + 10) == 0);
         // In memory again, and asked for all the same up to the look that is
         // `ZASK_PAID` after that one; the looks between ask nothing
         // themselves, having found the pages there.
-        for i in 1..ZASK_PAID as usize * turn {
-            let look = i % turn == 0;
-            assert_eq!(scan(&memo, want), (!look, look), "paid for: {i}");
+        for look in 0..ZASK_PAID {
+            assert!(!turn(&memo, true, "paid for"), "look {look}");
         }
-        for i in 0..2 * turn {
-            assert_eq!(scan(&memo, want), (false, i % turn == 0), "spent: {i}");
+        for _ in 0..2 {
+            assert!(!turn(&memo, false, "spent"));
         }
         // Gone again, and found so by the next look, whose asks begin anew.
         evict(&fx.out);
-        assert_eq!(scan(&memo, want), (true, true));
+        assert!(turn(&memo, false, "gone again"));
         assert_eq!(memo.ask_looks.get(), ZASK_PAID);
         crate::bytes::wait_for("the pages asked for again", || gone(u..u + 10) == 0);
     }
@@ -16489,31 +16731,30 @@ mod tests {
         for from in [u, u - 1] {
             // Looked at by a scan that asks nothing of the kernel.
             let memo = ZMemo::new();
-            let key = &fx.recs[first(from)].0;
-            assert!(memo.scan_asks(4 * mean), "a look is due");
-            assert!(off.ask_pays(&memo, from, 4, 4 * mean, true));
+            assert!(memo.scan_asks(&off, 4 * mean), "a look is due");
+            assert!(off.ask_pays(&memo, from, 4, true));
             assert_eq!(memo.ask_looks.get(), ZASK_PAID, "from page {from}");
-            assert!(memo.scan_asks(4 * mean) && !key.is_empty());
+            assert!(memo.scan_asks(&off, 4 * mean), "the asks are on");
         }
         but(&[u]);
         // From the page itself, and from the one before it.
         for from in [u, u - 1] {
             let memo = ZMemo::new();
-            assert!(memo.scan_asks(4 * mean), "a look is due");
+            assert!(memo.scan_asks(&off, 4 * mean), "a look is due");
             let (_, asked) = off.ask_first(&memo, &fx.recs[first(from)].0, 4 * mean);
             assert_eq!((asked, memo.ask_looks.get()), (0..0, 0), "from page {from}");
-            assert!(!memo.scan_asks(4 * mean), "looked");
+            assert!(!memo.scan_asks(&off, 4 * mean), "looked");
         }
         // A scan of one page: the look it stood for is not due again until
-        // the scans after it have wanted as many keys as another's.
+        // the scans after it have read as many pages as after another's.
         let memo = ZMemo::new();
-        let key = &fx.recs[first(u)].0;
-        assert!(memo.scan_asks(1));
-        assert_eq!(off.ask_first(&memo, key, 1).1, 0..0);
-        for i in 1..mean * ZASK_LOOK {
-            assert!(!memo.scan_asks(1), "scan {i} of one key looked");
+        assert!(memo.scan_asks(&off, 1));
+        assert_eq!(off.ask_first(&memo, &fx.recs[first(u)].0, 1).1, 0..0);
+        for i in 1..mean * ZASK_LOOK as usize / 2 {
+            assert!(!memo.scan_asks(&off, 1), "scan {i} of one key looked");
         }
-        assert!(memo.scan_asks(1), "and then it is");
+        let rest = (0..mean * ZASK_LOOK as usize + 1).any(|_| memo.scan_asks(&off, 1));
+        assert!(rest, "and then it is");
         assert!(gone(u), "none of them asked for the page");
         // Further along a scan has the page brought in: its walk would come
         // to it and wait.
@@ -16521,7 +16762,7 @@ mod tests {
         let at = first(u - 2);
         let mut ask = ZAsk {
             at,
-            to: first(u - 1),
+            to: u as u32 - 1,
         };
         assert_eq!(off.ask_next(&memo, &mut ask, at, 5 * mean).start, u - 1);
         assert_eq!(memo.ask_looks.get(), 0, "for this once");
@@ -16529,30 +16770,80 @@ mod tests {
     }
 
     /// A thread's readings are the kernel's account of what it had read, by
-    /// its asks as by its faults: pages asked for and not touched count.
+    /// its asks as by its faults, and of nothing another thread had read:
+    /// held to the thread's own files under `/proc`, each read between two
+    /// readings, since the thread may have a page of the program itself read
+    /// at any of them.
     #[cfg(all(target_os = "linux", not(supdb_emulated)))]
     #[test]
     fn a_threads_reads_are_the_kernels_account_of_them() {
-        let account = || -> Option<u64> {
+        // The pages it had read from a device, and its major faults, the
+        // twelfth field of its stat and the tenth after its name.
+        let account = || -> Option<(u64, u64)> {
             let io = std::fs::read_to_string("/proc/thread-self/io").ok()?;
-            let bytes = |l: &str| l.strip_prefix("read_bytes: ")?.parse().ok();
-            io.lines().find_map(bytes)
+            let bytes = |l: &str| l.strip_prefix("read_bytes: ")?.parse::<u64>().ok();
+            let stat = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
+            let faults = stat.rsplit_once(") ")?.1.split(' ').nth(9)?.parse().ok();
+            Some((io.lines().find_map(bytes)? / ZPAGE as u64, faults?))
         };
+        let of = |r: ThreadReads| (r.blocks * 512 / ZPAGE as u64, r.faults);
+        let read = || -> (u64, u64) {
+            let (was, account, now) = (thread_reads(), account(), thread_reads());
+            // A kernel that keeps no such account has none to hold them to.
+            let now = of(now.unwrap());
+            if let (Some(was), Some(account)) = (was.map(of), account) {
+                assert!(was.0 <= account.0 && account.0 <= now.0, "{account:?}");
+                assert!(was.1 <= account.1 && account.1 <= now.1, "{account:?}");
+            }
+            now
+        };
+        if account().is_none() {
+            return;
+        }
         let fx = Fixture::new("thread-reads", suite(6000, 12), 1 << 20);
         assert!(matches!(fx.build(), Outcome::Built(_)));
-        evict(&fx.out);
-        let map = MmapBytes::open_store(&fx.out).unwrap();
-        // A kernel that keeps no such account has none to hold them to.
-        let (Some(was), Some(since)) = (account(), thread_reads()) else {
-            return;
+        let round = || {
+            evict(&fx.out);
+            let map = MmapBytes::open_store(&fx.out).unwrap();
+            map.advise_random();
+            let touch = |p: usize| {
+                std::hint::black_box(map.slice_at((p * ZPAGE) as u64, 1).unwrap()[0]);
+            };
+            let mut at = read();
+            let mut since = |now: (u64, u64)| {
+                let was = std::mem::replace(&mut at, now);
+                (now.0 - was.0, now.1 - was.1)
+            };
+            // Another thread's asks and faults are none of this one's.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    map.advise_willneed(0, 10 * ZPAGE);
+                    touch(20);
+                });
+            });
+            let others = since(read());
+            // Pages asked for and not touched are read, and by no fault.
+            map.advise_willneed((30 * ZPAGE) as u64, 10 * ZPAGE);
+            let asked = since(read());
+            // A page in memory is touched by no fault that reads, and one
+            // out of it by one that does.
+            touch(20);
+            let there = since(read());
+            touch(50);
+            [others, asked, there, since(read())]
         };
-        map.advise_willneed(0, 40 * ZPAGE);
-        let read = thread_reads().unwrap().blocks - since.blocks;
-        assert_eq!(read * 512, account().unwrap() - was);
-        assert!(
-            read * 512 >= 40 * ZPAGE as u64,
-            "the pages were out of memory"
-        );
+        // To the page in one round of some, and in none short of it.
+        let counts = [(0, 0), (10, 0), (0, 0), (1, 1)];
+        let mut rounds = Vec::new();
+        while rounds.last() != Some(&counts) {
+            assert!(rounds.len() < 8, "{rounds:?}");
+            rounds.push(round());
+            let last = &rounds[rounds.len() - 1];
+            assert!(last
+                .iter()
+                .zip(&counts)
+                .all(|(n, c)| n.0 >= c.0 && n.1 >= c.1));
+        }
     }
 
     /// What an operation waited for, by its thread's readings: its major
@@ -16591,6 +16882,23 @@ mod tests {
                 "{faults} faults, {pages} pages, {asks} asks"
             );
         }
+        // Under a kernel that counts no blocks an ask is a wait: no page of
+        // the thread's faults was read for all it says.
+        for (faults, asks, waits) in [(0, 0, 0), (0, 2, 2), (3, 2, 3), (1, 0, 1)] {
+            let since = ThreadReads { blocks: 0, ..since };
+            let now = ThreadReads {
+                faults: since.faults + faults,
+                blocks: 0,
+                asks: since.asks + asks,
+            };
+            assert_eq!(now.waits(since), waits, "{faults} faults, {asks} asks");
+        }
+        // And under one that does, a thread that never faulted read nothing.
+        let asked = ThreadReads {
+            asks: 4,
+            ..ThreadReads::default()
+        };
+        assert_eq!(asked.waits(ThreadReads::default()), 0);
         // Less than a page is none, and a reading below the first is none.
         let part = ThreadReads {
             blocks: since.blocks + page - 1,

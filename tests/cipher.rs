@@ -2954,11 +2954,17 @@ fn a_walk_through_a_form_file_under_a_cipher_asks_for_the_pages_it_will_cross() 
                 stride,
                 "{name}: the body the values call for: {z:?}"
             );
+            // In the clear a handle's scans go by what its looks find: every
+            // page read into memory, and a handle that has not looked.
+            if clear {
+                db.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+            }
+            let r = db.reader().unwrap();
             // Short walks: inside a page, nothing to ask for.
             let before = db.zpage_counts();
             for i in (0..n).step_by(997) {
                 let mut seen = 0;
-                db.scan(&k(i), 2, kv(&mut |_, _| seen += 1)).unwrap();
+                r.scan(&k(i), 2, kv(&mut |_, _| seen += 1)).unwrap();
                 assert!(seen >= 1);
             }
             let short = db.zpage_counts();
@@ -2970,7 +2976,7 @@ fn a_walk_through_a_form_file_under_a_cipher_asks_for_the_pages_it_will_cross() 
             let mut walks = 0u64;
             for i in (0..n - 1000).step_by(997) {
                 let mut seen = 0u32;
-                db.scan(
+                r.scan(
                     &k(i),
                     600,
                     kv(&mut |key, _| {
@@ -2986,7 +2992,7 @@ fn a_walk_through_a_form_file_under_a_cipher_asks_for_the_pages_it_will_cross() 
             assert_eq!(long.fallbacks, 0, "{name}: {long:?}");
             if clear {
                 assert_eq!(
-                    long.prefetches, 0,
+                    long.prefetches, before.prefetches,
                     "{name}: a mapped file in memory: {long:?}"
                 );
             } else {
@@ -3000,6 +3006,7 @@ fn a_walk_through_a_form_file_under_a_cipher_asks_for_the_pages_it_will_cross() 
                     long.prefetches - short.prefetches
                 );
             }
+            drop(r);
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
         }

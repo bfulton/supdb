@@ -335,8 +335,8 @@ pub(super) const AHEAD_REST: u8 = 2;
 /// outside, from the thread's own counters, and not by timing lookups
 /// against a threshold. A window brackets `n` operations, or as many as
 /// three census ticks hold for a sparse handle, and holds what the
-/// operations it stamped read at their own starts and ends: their
-/// thread's major faults, its CPU and the wall. It is opened by the first
+/// operations it stamped read at their own starts and ends: what their
+/// thread had the device read, its CPU and the wall. It is opened by the first
 /// operation under a gate other than the raw one, closed by the first
 /// operation past its end, and its sums go onto the slot's census words
 /// if it counted: under one gate, and by class, since a scan of a hundred
@@ -387,11 +387,16 @@ pub(super) struct ZWindow {
     /// head's first and the tail's second (`head`): their busy wall, ns,
     /// and, by class within each, a read's first and a scan's second,
     /// their thread's CPU, ns, and their faults: how often they waited on
-    /// the device (`zfile::ThreadReads::waits`).
+    /// the device (`zfile::ThreadReads::waits`). And those of the faults
+    /// that were an operation's that asked for pages: an ask is waited for
+    /// as its pages are, together, or by nobody, so such an operation says
+    /// nothing of the price of a fault, and what it waited is left out of
+    /// the busy wall as its faults are left out of what divides it.
     pub(super) opened: std::time::Instant,
     pub(super) busy: [u64; 2],
     pub(super) opcpu: [[u64; 2]; 2],
     pub(super) opflt: [[u64; 2]; 2],
+    pub(super) asked: [u64; 2],
     /// The operation in progress began at, by the wall, by its thread's
     /// CPU clock and by what its thread had read by then (`None`: unread),
     /// and whether it is one the window counted: the
@@ -458,15 +463,22 @@ pub(super) const ZBUSY_HEAD: u32 = zselect::MIN_EVIDENCE_OPS as u32;
 /// always and scaled with the rest, stood for sixteen of them: the first
 /// operation of a handle that had sat idle, which faults where the ones
 /// after it do not, read as sixteen faults. `draw` is the handle's word,
-/// stepped at each draw (xorshift) and never zero.
+/// stepped at each draw (`xorshift`).
 #[inline]
 pub(super) fn zdrawn(draw: &mut u32, stride: u32) -> bool {
+    (u64::from(xorshift(draw)) * u64::from(stride)) >> 32 == 0
+}
+
+/// `draw` stepped to the next word of its round, which goes through every
+/// word but zero and is begun at none.
+#[inline]
+pub(super) fn xorshift(draw: &mut u32) -> u32 {
     let mut x = *draw;
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
     *draw = x;
-    (u64::from(x) * u64::from(stride)) >> 32 == 0
+    x
 }
 
 /// The two clocks a stamped operation reads at its start and again at its
@@ -505,6 +517,7 @@ impl ZWindow {
             busy: [0; 2],
             opcpu: [[0; 2]; 2],
             opflt: [[0; 2]; 2],
+            asked: [0; 2],
             t0: now,
             c0: 0,
             r0: None,
@@ -780,6 +793,9 @@ pub(super) struct FormsState {
     /// of the heads' read (`Reader::scan_seek`), the window
     /// empty or not: one a scan's start on the block path.
     pub(super) dir_prefetches: std::cell::Cell<u64>,
+    /// The asks this handle's scans and builds made of the kernel for a raw
+    /// partition's records (`Reader::ask_records`), for its census.
+    pub(super) raw_asks: std::cell::Cell<u64>,
     /// Scans that started a copy walk at the seek's rank, and that
     /// searched the copy.
     pub(super) copy_starts: Counts<2>,
@@ -973,6 +989,7 @@ impl FormsState {
             wide_walks: std::cell::Cell::new(0),
             sheds: std::cell::Cell::new(0),
             dir_prefetches: std::cell::Cell::new(0),
+            raw_asks: std::cell::Cell::new(0),
             copy_starts: Counts::new(),
             copy_patches: Counts::new(),
             copy_packs: Counts::new(),

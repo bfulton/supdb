@@ -180,6 +180,10 @@ pub(super) struct BuildCtx<'s> {
     /// (`Options::forms_copy_hot_wide`), where the build would answer the
     /// wide form.
     pub(super) wide_copy: bool,
+    /// A scan is behind the build and has asked for the pages it reads
+    /// (`Reader::ask_seek`), but for a block's it does not come to: the
+    /// build asks for none again (`ask_block`).
+    pub(super) asked: bool,
     /// See `Options::forms_to_fit`.
     pub(super) fit: bool,
 }
@@ -189,6 +193,18 @@ impl<'s> BuildCtx<'s> {
     /// records where its entries allow it (`Options::copy_packed`).
     pub(super) fn packs(&self) -> bool {
         self.rd.opts.copy_packed
+    }
+    /// The pages of a block's records asked for together where the form file
+    /// serves them (`zfile::ZFile::ask_run`), before a copy is built of them
+    /// that no scan asked for.
+    fn ask_block(&self, seg: &Seg, ranks: &std::ops::Range<usize>) {
+        if self.asked {
+            return;
+        }
+        if let Some(z) = self.rd.zc(seg) {
+            let asked = z.ask_run(&self.rd.zmemo, ranks.start, ranks.len());
+            self.rd.zbump_by(|s| &s.zprefetches, u64::from(asked));
+        }
     }
     /// A copy as its build finished it, counted where it came out packed.
     pub(super) fn built(&self, build: CopyBuild) -> CachedBlock {
@@ -1671,6 +1687,7 @@ impl<'s> BuildCtx<'s> {
         // entry on a key change, and a key without values still gets one.
         // The two closures never run at once; the cell is for the borrow
         // checker.
+        self.ask_block(src.seg, &ranks);
         self.prefetch_overlay(ov);
         let n = ranks.len() + ov.over.len();
         let (lo, hi) = (ranks.start, ranks.end);
@@ -1730,6 +1747,7 @@ impl<'s> BuildCtx<'s> {
     ) -> Result<CachedBlock> {
         let seg = src.seg;
         let (lo, hi) = (ranks.start, ranks.end);
+        self.ask_block(seg, &ranks);
         // Sized to the form plus the records it does not replace: a copy
         // with room for a record's worth more per record fits no chunk the
         // forms before it freed and faults in fresh pages for the whole
@@ -1972,11 +1990,6 @@ impl<'a> PartReader<'a> {
             return None;
         };
         self.close();
-        // A build has no scan's asks before it: its own, for the records of
-        // the block it is about to read (`Reader::ask_seek` is a scan's).
-        if self.left == usize::MAX && z.ask_run(&self.rd.zmemo, rank, want) {
-            self.rd.zbump(|s| &s.zprefetches);
-        }
         // Placed for the run the caller is about to walk: the group the
         // rank falls in is decoded only as far as the run reads where that
         // is short of it (`ZCursor::at_wanting`).

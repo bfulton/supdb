@@ -735,7 +735,8 @@ pub struct Options {
     /// will read before its seek touches the first of them, and for more as
     /// its walk comes near the end of what it asked for (`MADV_WILLNEED`,
     /// `zfile::ZFile::ask_first`, `ask_next`), so that out of core it finds
-    /// them coming in instead of faulting on each; in core the advice is a
+    /// them coming in instead of faulting on each, but for a sparse stride
+    /// form's pages of numbers; in core the advice is a
     /// syscall for pages that are there. Off, a handle's scans ask where a
     /// look at the page cache has lately found two of a scan's pages or more
     /// out of it, and not otherwise (`zfile::ZFile::ask_pays`). On is the

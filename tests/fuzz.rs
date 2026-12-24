@@ -492,8 +492,9 @@ struct Cfg {
     flush_partitions: bool,
     /// Every scan through the form asks for its pages
     /// (`Options::zpages_scan_prefetch`), in a quarter of the seeds under
-    /// `ZFUZZ_OPTVARY`; otherwise a handle asks by what it finds out of
-    /// memory, which in a store of this size is nothing.
+    /// `ZFUZZ_OPTVARY` and where the form is forced, the one place a store of
+    /// this size has form files to ask of; otherwise a handle asks by what it
+    /// finds out of memory, which is nothing here.
     scan_asks: bool,
     /// A merge's cut ahead of a key short of the key section's limit
     /// (`Db::set_merge_cut_bytes`): in half the seeds under
@@ -921,7 +922,7 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         settle_quiet: vary && settle_quiet,
         // A generator of its own, as `stride`'s, so that no draw moves.
         flush_partitions: !(vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0003).chance(25)),
-        scan_asks: vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0004).chance(25),
+        scan_asks: (vary || zpages_forced()) && Rng::new(rng.0 ^ 0x5791_DE57_0000_0004).chance(25),
         merge_cut: (vary && cut_low).then(|| [300, 2 << 10, 16 << 10, 40 << 10][cut_pick]),
         stride,
     }
@@ -3442,8 +3443,12 @@ struct Stats {
     /// (`Options::identity_by_keys`), what says a run with the cache on
     /// carried a copy's claim across a merge and used it; then the copies
     /// packed into one stream of fixed-size records at their build and
-    /// the packed copies a patch unpacked (`Options::copy_packed`).
-    point: [u64; 18],
+    /// the packed copies a patch unpacked (`Options::copy_packed`); then the
+    /// seals' pieces laid a batch of records at a time
+    /// (`Options::seal_lays_runs`); then the asks scans and builds made for
+    /// pages of the form (`Options::zpages_scan_prefetch`), what says the
+    /// seeds that drew them walked by them.
+    point: [u64; 19],
     /// The puts the `z` store overwrote where the value lay
     /// (`Options::put_in_place`), summed over its opens as `kept` is: what
     /// says a run under `ZFUZZ_OPTVARY` reached the overwrite.
@@ -3637,6 +3642,7 @@ fn count_point(st: &mut Stats, db: &Db) {
     // The seals' pieces laid a batch of records at a time
     // (`Options::seal_lays_runs`).
     st.point[17] += db.seal_waits().seal_laid;
+    st.point[18] += c.prefetches;
 }
 
 /// Under `ZFUZZ_CENSUS`, the store read as out of core: the census gate,
@@ -3859,7 +3865,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         heads: [0; 2],
         held: [0; 2],
         reads: [0; 3],
-        point: [0; 18],
+        point: [0; 19],
         stride: StrideStats::default(),
         paged: [0; 4],
         rolled: [0; 5],
@@ -4808,13 +4814,14 @@ fn run_range() {
         (Vec::new(), 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recuts = 0u64;
     let mut cuts = 0u64;
-    let mut point = [0u64; 18];
+    let mut point = [0u64; 19];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
     let mut frameless = 0u64;
     let mut held_due = 0u64;
     let (mut unpartitioned, mut owed) = (0u64, 0u64);
+    let mut asking = 0u64;
     let mut in_place = [0u64; 2];
     let mut share = [0u64; 7];
     let mut cond = [0u64; 7];
@@ -4845,6 +4852,7 @@ fn run_range() {
         if !drawn.flush_partitions {
             unpartitioned += 1;
         }
+        asking += u64::from(drawn.scan_asks);
         if drawn.in_place {
             in_place[0] += 1;
         }
@@ -4957,6 +4965,18 @@ fn run_range() {
     if bad.is_empty() && unpartitioned > 0 && owed == 0 {
         bad.push(format!(
             "{unpartitioned} seeds flushed without partitioning and no drain found a merge in flight"
+        ));
+    }
+    eprintln!(
+        "seeds {from}..{to}: scans that ask for their pages {asking} seeds, asks {}",
+        point[18]
+    );
+    // Nor did one whose scans were to ask, over form files, and never did
+    // test a walk by its asks: in a range of the gate's length, since a
+    // seed's scans may all be of a page.
+    if bad.is_empty() && ran >= 24 && zpages_forced() && asking > 0 && point[18] == 0 {
+        bad.push(format!(
+            "no scan asked for a page of a form file in {asking} seeds whose scans were to"
         ));
     }
     // The pages are held to the model wherever the deletes stand: a range

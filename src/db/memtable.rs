@@ -3331,9 +3331,10 @@ pub(super) struct Slot {
     /// The census (`ZPages::Auto`, `zselect` S2): what this handle's
     /// windows summed, written by the handle alone at a window's close
     /// and read by the controller's tick, which differences them. By
-    /// class, the operations of the windows that counted and the major
-    /// faults they took; over the windows with no commit inside, the
-    /// operations' busy wall and their thread's CPU inside them,
+    /// class, the operations of the windows that counted and how often
+    /// they waited on the device (`zfile::ThreadReads::waits`); over the
+    /// windows with no commit inside, of the operations that asked for no
+    /// pages, their busy wall and their thread's CPU inside them,
     /// nanoseconds, and their faults, for the price of a fault; the least
     /// CPU an operation took
     /// in a window the raw form served and in one the compact form

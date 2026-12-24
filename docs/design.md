@@ -424,7 +424,7 @@ takes the time and its inputs from its caller, so a test feeds it a trace.
 | `B`, the memory for file pages | the cgroup's limit or the machine's memory, or `Options::memory_budget`, less the process's anonymous memory and a margin |
 | `raw`, faults a read in the raw form | a model: two sets of pages, the partitions' hash tables and records, each read uniformly under an LRU cache of size `B` (Che's approximation); zero while both fit |
 | `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in `B`, with the form's size taken from a sample of partitions |
-| faults and operations | counted by the handles' threads each 100 ms, only while `raw` says the store may not fit |
+| faults and operations | counted by the handles each 100 ms, asks as faults, while `raw` says the store may not fit |
 | `t_f`, `t_z`, `t_hit` | the time of a page fault, of a read that decodes and of one that does not: measured, with priors until then |
 
 The rules follow from one quantity, the break-even saving *s*: the faults a

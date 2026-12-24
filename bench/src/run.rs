@@ -2593,8 +2593,8 @@ pub fn run(
                             .unwrap_or_else(|| "-".into());
                         // A bounded pass's self-check per phase: the operating
                         // threads' device bytes cover their major faults, and the
-                        // process's the group's refaults, or the counts are odd and
-                        // the line says so before anyone reads the cells.
+                        // process's device bytes the group's refaults, or the counts
+                        // are odd and the line says so before anyone reads the cells.
                         let counts = one.counts_verdicts();
                         log(&format!(
                             "{:>7}s  size {size:>9}  rep {rep}{}  {arm:<15} load {:>10.0} ops/s  read {:>10.0}/s  {top}t {:>10.0}/s  scan {:>11.0}/s  {top}t {:>11.0}/s  ycsb-A {:>9.0}/s  prime {:>5.2} us/pg  rss {rss}{counts}",

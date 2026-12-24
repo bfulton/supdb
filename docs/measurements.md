@@ -773,7 +773,7 @@ read,read-threaded,scan,scan-threaded,mixes --ops-div 10` at `436040c`.
 
 `ZPages::Auto`, the default, runs a selector that reads no clock: it models
 whether the raw form fits the memory the platform gives the store, counts
-the handles' major faults only where it may not, and buys the form when
+the handles' waits on the device only where it may not, and buys the form when
 the faults it would save have paid for the build. A read asks one word, the
 gate.
 

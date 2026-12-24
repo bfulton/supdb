@@ -4478,6 +4478,12 @@ fn the_prefetch_arm_scans_the_same_and_asks_before_it_reads() {
     db.zpages_settle().unwrap();
     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
     let begun = db.zpage_counts();
+    // The scans that want more than a page of the system's.
+    let more = if supdb::bytes::os_page_size() > 4096 {
+        300
+    } else {
+        57
+    };
     let (mut long, mut asked) = (0u64, 0u64);
     for (i, start) in keys.iter().step_by(97).enumerate() {
         let limit = [1usize, 3, 57, 300][i % 4];
@@ -4495,11 +4501,12 @@ fn the_prefetch_arm_scans_the_same_and_asks_before_it_reads() {
             asks <= most,
             "{asks} asks of {walks} walks for {limit} from {start:?}"
         );
-        long += u64::from(limit >= 57);
-        asked += u64::from(limit >= 57 && asks > 0);
+        long += u64::from(limit >= more);
+        asked += u64::from(limit >= more && asks > 0);
     }
     let after = db.zpage_counts();
-    // All but one that ends a partition's last page and the next one's first.
+    // All but the few that read a partition's last page and the next one's
+    // first.
     assert!(
         long >= 10 && asked + 3 >= long,
         "{asked} of {long} long scans asked: {after:?}"
@@ -4512,11 +4519,14 @@ fn the_prefetch_arm_scans_the_same_and_asks_before_it_reads() {
     db.close().unwrap();
     let off = Db::open(&dir, forced(|o| o.partition_bytes = Some(160 << 10))).unwrap();
     assert_eq!(off.zpage_counts().prefetches, 0);
-    // Its pages in memory, by a scan of them all.
+    // Its pages in memory, by a scan of them all, and then the first look of
+    // a handle, whose scans go by what it finds.
     off.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
     let read = off.zpage_counts().prefetches;
-    off.scan(b"", 500, kv(&mut |_, _| {})).unwrap();
+    let fresh = off.reader().unwrap();
+    fresh.scan(b"", 500, kv(&mut |_, _| {})).unwrap();
     assert_eq!(off.zpage_counts().prefetches, read, "off, and in memory");
+    drop(fresh);
     drop(off);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4707,8 +4717,8 @@ fn a_stores_scans_ask_while_their_pages_are_out_of_memory_and_stop_once_they_are
         let (size, left) = resident_under(&dir, "zpg-");
         assert!(left * 10 < size, "evicted: {left} of {size} left");
     };
-    // The keys a handle's scans go between two looks: `ZASK_LOOK` pages'
-    // worth, and one scan past them.
+    // The keys a handle's scans go between two looks in the mean, `ZASK_LOOK`
+    // pages' worth, drawn from half of them to half as many again.
     let look = 256 * (keys.len() as u64 / c.pages) as usize;
     for (r, who) in [(&db as &Reader, "the writer's"), (&reader, "a reader's")] {
         // How many of `scans` scans of 500 keys asked.
@@ -4727,11 +4737,12 @@ fn a_stores_scans_ask_while_their_pages_are_out_of_memory_and_stop_once_they_are
         // The first look is a handle's first scan's.
         assert_eq!(asked(1), 1, "{who}: out of memory, from its first scan");
         r.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
-        // In memory, and paid for up to the sixty-fourth look.
+        // In memory, and paid for up to the sixty-fourth look, whose draws
+        // come to sixty-four turns give or take three.
         assert!(asked(40 * turn) > 30 * turn, "{who}: paid for");
-        asked(30 * turn);
+        asked(45 * turn);
         assert_eq!(asked(3 * turn), 0, "{who}: in memory");
-        // Gone again, and found so within a look's worth of keys.
+        // Gone again, and found so by the next look.
         cold();
         assert!(asked(2 * turn) > 0, "{who}: out of memory again");
     }
@@ -14068,13 +14079,12 @@ fn a_window_is_stamped_whole_under_a_thousand_and_twenty_four_operations() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The census counts an ask that had pages read as a fault of its
-/// operation's, however many it had read: the scan waits for them once,
-/// together, and the pages come in without a fault the kernel counts, so
-/// that by its faults a scan that asked for all it read had found it in
-/// memory, and the form was measured as fitting where it did not. An ask
-/// that had nothing read is none, and an operation's own faults count where
-/// they are more than its asks.
+/// The census counts an operation's waits on the device: its major faults, or
+/// its asks where those are more, as many of them as it had pages read. A scan
+/// waits once for all the pages of an ask, together, and they come in without
+/// a fault the kernel counts, so that by its faults a scan that asked for all
+/// it read had found it in memory, and the form was measured as fitting where
+/// it did not.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_census_counts_an_ask_that_had_pages_read_as_one_fault() {
@@ -14120,6 +14130,58 @@ fn the_census_counts_an_ask_that_had_pages_read_as_one_fault() {
     let c = db.zpage_counts();
     assert_eq!(c.census_read_faults - b.census_read_faults, 0, "{c:?}");
     assert_eq!((c.gate, c.census_moved), (2, moved), "{c:?}");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fault is priced by the operations that asked for nothing: what one waits
+/// for a page is the wall of its faults over their count, where a scan that
+/// asked waited for all of its pages at once, a longer time and counted once.
+/// Reads of two faults and forty microseconds of waiting beside scans that wait
+/// as long for one ask price a fault at twenty microseconds, and with the scans
+/// among them it was twenty-six and more. In a window stamped whole as in one
+/// whose stamps stand for the operations between them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fault_is_priced_by_the_operations_that_asked_for_nothing() {
+    use std::sync::atomic::Ordering::Release;
+    let (dir, db, _model, inject, r, keys, _) =
+        compact_store_with("census-asks-price", 1 << 20, |o| {
+            o.zpages_scan_prefetch = true;
+        });
+    // The faults the price is of, which are counted nowhere else.
+    let priced = |c: &supdb::db::ZCounts| {
+        ((c.census_busy_ns - c.census_cpu_ns) as f64 / c.census_t_f_ns as f64).round()
+    };
+    inject.op_wall_ns.store(50_000, Release);
+    inject.op_cpu_ns.store(10_000, Release);
+    inject.fault_cost_ns.store(0, Release);
+    for ops in [512, 2_048usize] {
+        inject.window_ops.store(ops as u64, Release);
+        close_window(&db, &r, &keys[0]);
+        let b = db.zpage_counts();
+        for i in 0..ops {
+            let key = &keys[(i * 13) % keys.len()];
+            if i % 4 == 3 {
+                inject.add_asked(40);
+                r.scan(key, 500, kv(&mut |_, _| {})).unwrap();
+            } else {
+                inject.add_faults(2);
+                r.count(key).unwrap();
+            }
+        }
+        close_window(&db, &r, &keys[0]);
+        let c = db.zpage_counts();
+        assert_eq!((c.gate, c.census_moved), (2, b.census_moved), "{c:?}");
+        let faults = priced(&c) - priced(&b);
+        let spent = (c.census_busy_ns - b.census_busy_ns) - (c.census_cpu_ns - b.census_cpu_ns);
+        let each = spent as f64 / faults;
+        assert!(
+            faults > 1.4 * ops as f64 && (19_900.0..=20_100.0).contains(&each),
+            "windows of {ops}: {each} ns a fault over {faults}: {c:?}"
+        );
+    }
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

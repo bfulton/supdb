@@ -1556,6 +1556,18 @@ such citation to its commit.
   segment's index holds by their first bytes alone it asks for nothing.
   Done when such a scan past memory asks before its seek, as one through
   the form does, or the skip looks past the first page.
+- [ ] **The sparse stride form's asks.** A scan of a sparse run asks for
+  its pages of values, once its seek has read the page of numbers they
+  follow from; the pages of numbers themselves, one for every 512 keys,
+  nobody asks for (`ZFile::ask_next`). Done when a scan past memory asks
+  for both before it reads either, or the form is gone: it is off
+  (`Options::zpages_stride_sparse`).
+- [ ] **A cold point read's ask under a cipher.** Where the page a point
+  read wants lies across two chunks of its envelope, the pager asks for
+  both together (`ask_together`), and the read that waits for them takes no
+  fault that a kernel which waits under the mapping's own lock counts as a
+  major one: the census reads it as one that hit. Done when such a read
+  counts as one wait (`ThreadReads::waits`), held by a test.
 - [ ] **Values out of line under a scan.** A value over
   `Options::inline_bytes` lies in the raw file whatever form serves its
   record, and a scan reads it with a fault of its own. Done when a scan

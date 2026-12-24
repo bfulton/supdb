@@ -350,8 +350,8 @@ pub struct ZCounts {
     /// other's operations was stamped) and the ones dropped
     /// as moved, and by class the
     /// operations of the windows that counted and their faults, a major
-    /// one or an ask that had a page read (`prefetches`), whichever an
-    /// operation had more of:
+    /// one or an ask that had a page read, whichever an operation had more
+    /// of:
     /// the stamped operations' own, scaled to the class's operations
     /// where the draws skipped some; then the costs the
     /// tick last measured, nanoseconds (0: none): a fault, a point read

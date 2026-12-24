@@ -587,7 +587,8 @@ reads went through the form files), and `supdb-nocachezpagesnodrop`,
 with one of its options moved: the build's release of the raw records off,
 the warm of a form file after its attach off, every build left to the
 settle of the form rather than started as its partition lands, the memo of
-decoded groups off, and a scan's prefetch of the pages it will cross on;
+decoded groups off, and every scan asking for its pages whatever its
+handle's looks would find;
 and `supdb-nocacheautozpageseager` is `supdb-nocache` with the controller
 buying the form at SUSPECT on the model's prediction, once the sampler has
 priced it and the partitions have stood for the settle, instead of after
@@ -620,7 +621,7 @@ where the partition does not qualify (`Options::zpages_stride` at
 `Forced`); a pass refuses it after the ordered load unless the store holds
 a stride file, beside the forced arm's own rules, and the `zpage_stride_*`
 counters say what the stride files served and why a partition declined;
-`supdb-nocachezstrideprefetch` is it with a walk's pages asked for ahead
+`supdb-nocachezstrideprefetch` is it with every scan asking for its pages
 (`Options::zpages_scan_prefetch`), and `supdb-cache64tofitzstride` and
 `supdb-cache64tofitzstrideprefetch` are `supdb-cache64tofitzpages` with the
 stride form, and with the ask beside it; `supdb-cache64tofitzstridedrop` is

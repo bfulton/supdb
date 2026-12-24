@@ -206,7 +206,10 @@ impl Reader {
         let complete = canonical && st.forms_complete.load(AtomicOrdering::Acquire);
         // One context for the scan: its tombstone flag is a walk over every
         // segment, which a context per block paid on every sparse walk.
-        let ctx = self.build_ctx();
+        let ctx = BuildCtx {
+            asked: true,
+            ..self.build_ctx()
+        };
         // The per-block bookkeeping is dead under the default
         // options -- the shed that reads `touched` returns at once with
         // no budget, and `dense` is written only by a promotion -- and
@@ -214,9 +217,6 @@ impl Reader {
         // an allocation of its own, so reading one is a cold line of its
         // own on a scan that streams past the cache.
         let bookkeep = self.cache_binds();
-        // One short of no limit, which is how a partition's reader has it that
-        // there is no scan behind it (`PartReader::left`).
-        let limit = limit.min(usize::MAX - 1);
         let mut seen = 0usize;
         let mut cursor: &[u8] = from;
         // The partitions tile the key space in order, so the first that
@@ -271,13 +271,7 @@ impl Reader {
                 // tenth slower, in first touches and bookkeeping.
                 if rank < keys {
                     let want = (keys - rank).min(limit - seen);
-                    if self.blocks_willneed(seg) {
-                        let n = seg.raw().willneed_ranks(rank, want, WILLNEED_CAP);
-                        self.zbump(|s| &s.zblkwillneeds);
-                        if n > 0 {
-                            self.zbump(|s| &s.zwillneedasks);
-                        }
-                    }
+                    self.ask_records(seg, rank, want);
                     seen += if shared.on {
                         self.scan_run_z(seg, &mut ask, rank, want, &mut *f)?
                     } else {
@@ -299,14 +293,15 @@ impl Reader {
             // same span from the same rank, issued twice.
             let mut fetched = false;
             let mut takes = 0u64;
-            // The first block past where the scan next asks for pages.
-            let mut upto = ask.at.div_ceil(CACHE_BLOCK);
+            // The block in which the scan next asks for pages: at its first
+            // record, before the walk comes to where the ask falls due.
+            let mut upto = ask.at / CACHE_BLOCK;
             while seen < limit && b < nblocks {
                 let lo = b * CACHE_BLOCK;
                 let hi = ((b + 1) * CACHE_BLOCK).min(keys);
                 if b >= upto {
-                    self.ask_on(seg, &mut ask, lo, limit - seen);
-                    upto = ask.at.div_ceil(CACHE_BLOCK);
+                    self.ask_on(seg, &mut ask, rank.max(lo), limit - seen);
+                    upto = ask.at / CACHE_BLOCK;
                 }
                 let mut own = (!self.opts.zpages_scan_cursor()).then(|| PartReader::new(self, seg));
                 let pr: &mut PartReader<'_> = match own.as_mut() {
@@ -373,6 +368,7 @@ impl Reader {
                             dense_from: 1,
                             copy_dense: true,
                             wide_copy,
+                            asked: true,
                             ..self.build_ctx()
                         }
                         .materialize(src, None, table, b, unsealed)?,
@@ -1796,9 +1792,17 @@ impl Reader {
         scratch: &mut Vec<usize>,
         f: &mut F,
     ) -> Result<usize> {
+        // Whether the record under the cursor was handed over with an unsealed
+        // key: stepped past once a key more is wanted, and what the step may
+        // read asked for first, as the merged scan's step (`scan_merged`).
+        let mut step = false;
         while seen < limit {
-            if c.rank() >= ask.at {
-                self.ask_on(seg, &mut ask, c.rank(), limit - seen);
+            let at = c.rank() + usize::from(step);
+            if at >= ask.at {
+                self.ask_on(seg, &mut ask, at, limit - seen);
+            }
+            if std::mem::take(&mut step) {
+                c.advance();
             }
             let next = unsealed.peek(*mc);
             // To the scan's limit, or to where it asks for more pages.
@@ -1833,9 +1837,7 @@ impl Reader {
                 same.then_some(PartVals::Cursor(&c)),
                 unsealed,
             )?;
-            if same {
-                c.advance();
-            }
+            step = same;
             unsealed.advance(mc);
             seen += usize::from(answered);
         }

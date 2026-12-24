@@ -45,10 +45,12 @@
 //!
 //! **S2, the census**, arrives on every step outside FITS (the handles run
 //! none in FITS, and a census, a sampler's reading or a footprint that comes
-//! then is not read): the operations the handles ran and the major faults
-//! they took, per class (point reads and counts; scans), summed over the
-//! handles' valid windows. A major fault is the one thing the engine cannot
-//! see from inside a lookup, and it is counted from the thread's own counters
+//! then is not read): the operations the handles ran and how often they
+//! waited on the device, per class (point reads and counts; scans), summed
+//! over the handles' valid windows. Those waits, called faults here, are an
+//! operation's major faults, or its asks that had pages read where those are
+//! more (`ThreadReads::waits` in `zfile`): the one thing the engine cannot
+//! see from inside a lookup, counted from the thread's own counters
 //! and not timed. S1 only decides whether to count; S2 decides whether to
 //! switch. A skewed workload on a store far larger than its cache is SUSPECT
 //! at the price of a countdown and never builds, because its census shows no
@@ -844,13 +846,13 @@ impl Class {
     }
 }
 
-/// The operations a class ran in one census interval and the major faults they
+/// The operations a class ran in one census interval and the faults they
 /// took, over the handles' valid windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Window {
     /// Valid operations.
     pub ops: u64,
-    /// Major faults those operations took.
+    /// How often those operations waited on the device.
     pub faults: u64,
 }
 
@@ -877,8 +879,8 @@ impl Window {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Costs {
     /// A major fault, as this machine charges it: `(d wall - d cpu) / d faults`
-    /// over windows with no commit in them, or the sampler's timed cold
-    /// touches where none has been seen.
+    /// over windows with no commit in them, of the operations that asked for
+    /// no pages, or the sampler's timed cold touches where none has been seen.
     pub t_f: Option<f64>,
     /// A point read that hits: the least CPU a read has taken in any window
     /// the raw form served. A census that measured it under the compact form
@@ -1339,7 +1341,7 @@ impl<T: Copy + Default, const N: usize> Ring<T, N> {
 struct Seen {
     /// The group's refaults over the interval.
     refaults: u64,
-    /// The store's major faults over the interval, both classes.
+    /// The store's faults over the interval, both classes.
     faults: u64,
     /// The point reads of the interval.
     reads: Window,

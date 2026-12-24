@@ -1171,11 +1171,11 @@ pub struct Supdb {
     /// prices the memo, a decode saved on every read of a page the thread
     /// decoded before.
     zpages_nomemo: bool,
-    /// A scan's prefetch of the pages it will cross after its first
+    /// Every scan asking for its pages, whatever a look at them would find
     /// (`Options::zpages_scan_prefetch` on): the pair
     /// `supdb-nocachezpagesprefetch` against `supdb-nocachezpages` prices
-    /// it, out of core on the scan cells and in core where it is a syscall
-    /// for nothing.
+    /// the looks a handle's scans go by, out of core, and in core the
+    /// advice, a syscall for nothing.
     zpages_prefetch: bool,
     /// Every build left to the settle of the form rather than started as
     /// its partition lands (`Options::zpages_eager` off):
@@ -1730,7 +1730,7 @@ struct Policy {
     /// Its memo of decoded groups off (`Options::zpages_memo` off):
     /// `supdb-nocachezpagesnomemo`.
     zpages_nomemo: bool,
-    /// Its scans asking ahead for their pages
+    /// Every scan of it asking for its pages
     /// (`Options::zpages_scan_prefetch` on): `supdb-nocachezpagesprefetch`.
     zpages_prefetch: bool,
     /// Its builds left to the settle (`Options::zpages_eager` off):
@@ -2089,7 +2089,7 @@ impl Policy {
         }
     }
 
-    /// `supdb-nocachezpagesprefetch`: a walk's pages asked for ahead.
+    /// `supdb-nocachezpagesprefetch`: every scan asks for its pages.
     fn nocache_zpages_prefetch() -> Policy {
         Policy {
             zpages_prefetch: true,
@@ -2133,7 +2133,7 @@ impl Policy {
         }
     }
 
-    /// `supdb-cache64tofitzstrideprefetch`: and a walk's pages asked ahead.
+    /// `supdb-cache64tofitzstrideprefetch`: and every scan asks for its pages.
     fn cache64_tofit_zstride_prefetch() -> Policy {
         Policy {
             zpages_prefetch: true,
@@ -4132,7 +4132,7 @@ impl Supdb {
         Supdb::with_policy(path, Policy::cache64_tofit_zstride())
     }
 
-    /// `supdb-cache64tofitzstride` with a walk's pages asked for ahead
+    /// `supdb-cache64tofitzstride` with every scan asking for its pages
     /// (`Options::zpages_scan_prefetch` on), `supdb-cache64tofitzstrideprefetch`:
     /// the pair against `supdb-cache64tofitzstride`, the ask priced under the
     /// cache as `supdb-nocachezstrideprefetch` prices it under none.
@@ -4308,11 +4308,12 @@ impl Supdb {
         )
     }
 
-    /// `supdb-nocachezpages` with a scan's prefetch of the pages it will
-    /// cross (`Options::zpages_scan_prefetch` on): the pair against
-    /// `supdb-nocachezpages` differs by that one option and prices the
-    /// advice, which out of core brings the walk's pages in behind its
-    /// first and in core is a syscall for pages that are there. Chosen by
+    /// `supdb-nocachezpages` with every scan asking for its pages
+    /// (`Options::zpages_scan_prefetch` on), where without it a handle's
+    /// scans ask while its looks find pages gone: the pair against
+    /// `supdb-nocachezpages` differs by that one option and prices the looks
+    /// out of core and in core the advice, a syscall for pages that are
+    /// there. Chosen by
     /// hand, as `ab --arms supdb-nocachezpages,supdb-nocachezpagesprefetch`,
     /// on the scan passes and the E mix under a bound.
     pub fn create_nocache_zpages_prefetch(path: &Path) -> Res<Supdb> {
@@ -4334,12 +4335,11 @@ impl Supdb {
         Supdb::with_policy(path, Policy::nocache_zstride())
     }
 
-    /// `supdb-nocachezstride` with a walk's pages asked for ahead
+    /// `supdb-nocachezstride` with every scan asking for its pages
     /// (`Options::zpages_scan_prefetch` on), `supdb-nocachezstrideprefetch`:
-    /// a stride walk asks only behind the block walk's gate, off by default,
-    /// so without it a covered scan faults its value pages one at a time.
-    /// The pair against `supdb-nocachezstride` prices the ask on the stride
-    /// form as `supdb-nocachezpagesprefetch` prices it on the block form.
+    /// the pair against `supdb-nocachezstride` prices the looks and the
+    /// advice on the stride form as `supdb-nocachezpagesprefetch` prices
+    /// them on the block form.
     pub fn create_nocache_zstride_prefetch(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(path, Policy::nocache_zstride_prefetch())
     }
@@ -14617,7 +14617,7 @@ mod tests {
     /// `supdb-nocachezpagesnomemo` and `supdb-nocachezpagesprefetch` are
     /// each `supdb-nocachezpages` with one option moved -- the warm of a
     /// form file after its attach off, every build left to the settle,
-    /// the memo of decoded groups off, a scan's prefetch of its pages on
+    /// the memo of decoded groups off, every scan asking for its pages
     /// -- and nothing else: named, durable like it, opened
     /// under their names by the dispatch, on options that differ from the
     /// arm's in that option alone, and forced like it.
@@ -14778,8 +14778,8 @@ mod tests {
         // room decides which builds ask for it; an arm that forces the
         // compact form prices a form by itself, the block form unless it
         // names the other (`with_policy`), which is what the siblings here
-        // are. It trusts this process's builds and asks nothing ahead of a
-        // walk, and an arm that pins neither follows both.
+        // are. It trusts this process's builds and has scans ask by what
+        // their looks find, and an arm that pins neither follows both.
         assert_eq!(supdb::Options::default().zpages_stride, Forced);
         assert!(supdb::Options::default().zpages_stride_trust_built);
         assert!(!supdb::Options::default().zpages_scan_prefetch);

@@ -614,10 +614,10 @@ impl Reader {
             Some(d) => d,
             None => t1.saturating_duration_since(w.t0),
         };
+        let mut wall = wall.as_nanos().min(u64::MAX as u128) as u64;
         // The operation that ends is the handle's outermost: one begun
         // inside it began nothing of the census's (`zcensus_outermost`).
         let (h, c) = (usize::from(w.tail), usize::from(w.scan));
-        w.busy[h] = w.busy[h].saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
         w.opcpu[h][c] = w.opcpu[h][c].saturating_add(cpu);
         // The operation's faults: by its thread's reads at its end and its
         // thread's at its start, one thread's, since an operation holds
@@ -625,10 +625,17 @@ impl Reader {
         // window has a stamped operation whose faults nobody knows.
         match (w.r0, r1) {
             (Some(r0), Some(r1)) => {
-                w.opflt[h][c] = w.opflt[h][c].saturating_add(r1.waits(r0));
+                let waits = r1.waits(r0);
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(waits);
+                // No price of a fault (`ZWindow::asked`).
+                if r1.asks != r0.asks {
+                    w.asked[h] = w.asked[h].saturating_add(waits);
+                    wall = cpu;
+                }
             }
             _ => w.lost = true,
         }
+        w.busy[h] = w.busy[h].saturating_add(wall);
         w.counting = false;
         self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         self.zwin.set(w);
@@ -645,7 +652,8 @@ impl Reader {
 
     /// What the thread has had the device read, from the seam where a test
     /// injects it and from the platform otherwise, with the asks the
-    /// handle's scans have made; `None` where the one asked has none, and a
+    /// handle's scans and builds have made, for a form file's pages and for
+    /// a raw partition's records; `None` where the one asked has none, and a
     /// window with a stamped operation unread is dropped as moved.
     pub(super) fn zcensus_reads(&self) -> Option<zfile::ThreadReads> {
         let read = match self.opts.inject() {
@@ -653,7 +661,7 @@ impl Reader {
             None => zfile::thread_reads(),
         };
         read.map(|r| zfile::ThreadReads {
-            asks: self.own().zprefetches.load(AtomicOrdering::Relaxed),
+            asks: self.own().zprefetches.load(AtomicOrdering::Relaxed) + self.fs().raw_asks.get(),
             ..r
         })
     }
@@ -684,6 +692,7 @@ impl Reader {
         w.busy = [0; 2];
         w.opcpu = [[0; 2]; 2];
         w.opflt = [[0; 2]; 2];
+        w.asked = [0; 2];
         w.t0 = now;
     }
 
@@ -782,7 +791,8 @@ impl Reader {
         // and no stamp among them would have no mean of its own.
         let whole = |head: u64, of_tail: u64| head.saturating_add(scale(of_tail, tail, drawn));
         let both = |x: &[u64; 2]| x[0].saturating_add(x[1]);
-        let flt = whole(both(&w.opflt[0]), both(&w.opflt[1]));
+        let paid = |h: usize| both(&w.opflt[h]).saturating_sub(w.asked[h]);
+        let flt = whole(paid(0), paid(1));
         // The CPU of the window's operations, and of nothing their thread
         // did between them: read over the window whole, it was the
         // caller's work too, and a store inside a server, whose query is
