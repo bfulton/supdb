@@ -695,12 +695,18 @@ impl Reader {
     /// which leaves the rest of the fill owed, so that the commit waits for
     /// a block's build and the pass over its own writes.
     pub(super) fn commit_waits(&self) -> bool {
-        self.understudy && self.shared.upkeep.paced.load(AtomicOrdering::Relaxed)
+        // What is filed is this thread's own word.
+        let lend = &self.shared.upkeep;
+        self.understudy
+            && lend.filed.load(AtomicOrdering::Relaxed) < lend.paced.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether the fill stops before the block it would build next, for a
-    /// commit that waits: counted, and owed to the next pass as one a posted
-    /// commit put off is (`fill_deferred`).
+    /// commit that waits: counted, and owed to the pass that files the
+    /// commit's writes, as one a posted commit put off is (`fill_deferred`).
+    /// That pass is due by it where nothing else makes it due: a batch below
+    /// the backlog's bound, where not every write is filed at its commit
+    /// (`Options::forms_settle_every`).
     fn fill_left(&self) -> bool {
         Reader::upkeep_held(&self.shared, 64);
         if !self.commit_waits() {
