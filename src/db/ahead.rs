@@ -384,15 +384,6 @@ pub(super) struct AtCommit {
 }
 
 impl Reader {
-    /// PROTOTYPE: the builder ahead of the reader, on a handle of its
-    /// own: a state under the mark `gen` (`State::forms_gen`) held under the last commit's
-    /// watermark `wm`, a snapshot of the `live_len` entries that commit
-    /// covers, and every block a piece or an unsealed key overlays built
-    /// from the partitions, the pieces and the memtables, each form sent
-    /// back as it is built. Stops when told, when the state has moved on
-    /// before it held it, or when the store has dropped the channel's
-    /// other end. A block with no overlay is clean and needs no form;
-    /// one past the wide bound is the store's to walk.
     /// Whether the builder ahead builds a partition's blocks: the share of
     /// the pages a build reads -- the form file's where one serves, else
     /// the record region's -- that the page cache holds is at least
@@ -410,6 +401,17 @@ impl Reader {
         share * 100.0 >= f64::from(pct)
     }
 
+    /// PROTOTYPE: the builder ahead of the reader, on a handle of its
+    /// own: a state under the mark `gen` (`State::forms_gen`) held under the last commit's
+    /// watermark `wm`, a snapshot of the `live_len` entries that commit
+    /// covers, and every block a piece or an unsealed key overlays built
+    /// from the partitions, the pieces and the memtables, each form sent
+    /// back as it is built. Stops when told, when the state has moved on
+    /// before it held it, or when the store has dropped the channel's
+    /// other end. A block with no overlay is clean and needs no form;
+    /// one past the wide bound is the store's to walk.
+    /// One that cannot be built, and a partition whose bounds do not read,
+    /// is counted (`form_not_made`) and left to the scans that meet it.
     pub(super) fn build_ahead_job(
         &self,
         at: AtCommit,
@@ -451,7 +453,13 @@ impl Reader {
                 continue;
             }
             let nblocks = seg.blocks();
-            let (pieces, piece_ranks) = ctx.table_bounds(seg, l0, met)?;
+            let (pieces, piece_ranks) = match ctx.table_bounds(seg, l0, met) {
+                Ok(at) => at,
+                Err(e) => {
+                    self.form_not_made(&e);
+                    continue;
+                }
+            };
             let table = BlockTable {
                 slots: (0..nblocks).map(|_| None).collect(),
                 dense: (0..nblocks).map(|_| None).collect(),
@@ -478,7 +486,10 @@ impl Reader {
             if table.clean_throughout() {
                 continue;
             }
-            table.snap_at(self, seg, &unsealed)?;
+            if let Err(e) = table.snap_at(self, seg, &unsealed) {
+                self.form_not_made(&e);
+                continue;
+            }
             let src = Sources { seg, l0 };
             let mut forms: Vec<AheadForm> = Vec::with_capacity(AHEAD_BATCH);
             for b in 0..=nblocks {
@@ -528,7 +539,13 @@ impl Reader {
                     self.shared.forms_events[8].fetch_add(1, AtomicOrdering::Relaxed);
                     continue;
                 }
-                let form = ctx.materialize(src, None, &table, b, &unsealed)?;
+                let form = match ctx.materialize(src, None, &table, b, &unsealed) {
+                    Ok(form) => form,
+                    Err(e) => {
+                        self.form_not_made(&e);
+                        continue;
+                    }
+                };
                 if matches!(form, Cached::Clean | Cached::Wide(_)) {
                     self.shared.forms_events[8].fetch_add(1, AtomicOrdering::Relaxed);
                     continue;

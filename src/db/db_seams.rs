@@ -688,7 +688,9 @@ impl Reader {
                 log: from,
                 len: live_len,
             };
-            let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
+            if let Err(e) = r.build_ahead_job(at, &flag, &tx, &post, &held) {
+                r.form_not_made(&e);
+            }
             drop(tx);
             post.store(true, std::sync::atomic::Ordering::Release);
         });
