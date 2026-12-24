@@ -3118,6 +3118,10 @@ pub(super) struct Slab<T> {
     /// written in any order by their claimants, and a number read through
     /// the index before the length covers it.
     pub(super) shared: bool,
+    /// The one writer has made a block, for an entry to follow: a word in
+    /// place, as the length is, for a read that asks whether there was ever
+    /// one (`MemTable::holds_none`), since the block's own is a load more.
+    pub(super) made: std::sync::atomic::AtomicBool,
     /// The most entries ever published, which a truncation leaves where
     /// it was: a reader that loaded the length before a truncation may
     /// still read any entry below it (`truncate`), so that is what `get`
@@ -3144,6 +3148,7 @@ impl<T> Slab<T> {
             src,
             len: AtomicUsize::new(0),
             shared,
+            made: std::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
             pushed: AtomicUsize::new(0),
         }
@@ -3258,6 +3263,7 @@ impl<T> Slab<T> {
     pub(super) fn grow(&self, b: usize) -> std::io::Result<()> {
         let p = self.src.alloc(Self::block_bytes(), false)? as *mut T;
         self.blocks[b].store(p, AtomicOrdering::Release);
+        self.made.store(true, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -3303,12 +3309,6 @@ impl<T> Slab<T> {
         // SAFETY: a published entry in a block that lives as long as the
         // slab.
         unsafe { &*p.add(id & (SLAB_BLOCK - 1)) }
-    }
-
-    /// Whether the slab has made no block, and so holds no entry.
-    #[inline(always)]
-    pub(super) fn is_unmade(&self) -> bool {
-        self.blocks[0].load(AtomicOrdering::Acquire).is_null()
     }
 
     /// Writer: forget the entries from `n` on. Only for a table that will
@@ -4857,7 +4857,7 @@ impl MemTable {
     #[inline(always)]
     pub(super) fn holds_none(&self) -> bool {
         if self.slim_entries {
-            return self.slim.is_unmade();
+            return !self.slim.made.load(AtomicOrdering::Acquire);
         }
         self.is_empty()
     }
