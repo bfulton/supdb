@@ -2371,6 +2371,13 @@ fn drop_batch(
     let was = dropped(z, r);
     let way = rng.below(if always { 4 } else { 3 });
     match way {
+        // A commit of nothing writes no frames to fail: with a sync due, the
+        // write a failure would meet is the header's chaining on the way to
+        // it (`Wal::chain`), which the store keeps rather than puts back.
+        1 if staged.is_empty() => {
+            z.rollback().map_err(|e| format!("rollback z: {e}"))?;
+            r.rollback().map_err(|e| format!("rollback r: {e}"))?;
+        }
         0 => {
             z.rollback().map_err(|e| format!("rollback z: {e}"))?;
             r.rollback().map_err(|e| format!("rollback r: {e}"))?;
