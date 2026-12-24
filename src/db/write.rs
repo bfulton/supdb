@@ -775,10 +775,7 @@ impl Db {
             Err(e) => return Ok(Some(Err(e))),
             Ok(blob) => blob,
         };
-        let keys = key_row_crc(&blob).and_then(|_| {
-            blob.for_each_record_key(|_| {})
-                .map_err(std::io::Error::from)
-        });
+        let keys = key_row_crc(&blob).and_then(|_| blob.for_each_record_key(|_| {}));
         if keys.is_err() {
             return Ok(Some(keys.map(|_| ())));
         }
