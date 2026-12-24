@@ -23789,9 +23789,24 @@ fn an_open_removes_no_merges_input_before_its_output_has_opened() {
 /// a store, refused by the creation and left as found.
 #[test]
 fn a_creation_v010_never_finished_is_no_store() {
-    for one_file in [false, true] {
-        let opts = Options { one_file, ..base() };
-        let d = scratch(&format!("dur-bare-create-{one_file}"));
+    #[cfg(all(feature = "cipher", target_os = "linux"))]
+    let sealed: &[bool] = &[false, true];
+    #[cfg(not(all(feature = "cipher", target_os = "linux")))]
+    let sealed: &[bool] = &[false];
+    for (one_file, sealed) in [false, true]
+        .into_iter()
+        .flat_map(|o| sealed.iter().map(move |&s| (o, s)))
+    {
+        #[cfg_attr(
+            not(all(feature = "cipher", target_os = "linux")),
+            allow(unused_mut, reason = "a cipher is set on Linux alone")
+        )]
+        let mut opts = Options { one_file, ..base() };
+        #[cfg(all(feature = "cipher", target_os = "linux"))]
+        if sealed {
+            opts.encryption = Encryption::Cipher(StoreCipher::new(Gcm::new(&[0x5a; 32]), Gcm::new));
+        }
+        let d = scratch(&format!("dur-bare-create-{one_file}-{sealed}"));
         Db::create(&d, opts.clone()).unwrap().crash();
         for n in ["manifest", "manifest.alt"] {
             std::fs::remove_file(d.join(n)).unwrap();
@@ -23799,15 +23814,21 @@ fn a_creation_v010_never_finished_is_no_store() {
         let made: Vec<String> = common::store_names(&d);
         assert!(made.contains(&"wal-00000000".to_string()), "{made:?}");
         assert_eq!(made.contains(&"store.one".to_string()), one_file);
+        assert_eq!(made.contains(&"supdb.cipher".to_string()), sealed);
+        // Where the log's page 0 begins: behind the file's own header, whose
+        // sealed form is longer.
+        let first = std::fs::read(d.join("wal-00000000")).unwrap();
+        let page = first.windows(4).position(|w| w == b"SUPG").expect("paged");
+        assert_eq!(page > 8, sealed);
         let state = |what: &str| {
-            let c = scratch(&format!("dur-bare-{one_file}-{what}"));
+            let c = scratch(&format!("dur-bare-{one_file}-{sealed}-{what}"));
             std::fs::create_dir_all(&c).unwrap();
             for n in &made {
                 std::fs::copy(d.join(n), c.join(n)).unwrap();
             }
             c
         };
-        for what in ["log", "slot", "prewritten", "no-log"] {
+        for what in ["log", "slot", "prewritten", "no-log", "mark"] {
             let c = state(what);
             let log = c.join("wal-00000000");
             match what {
@@ -23817,6 +23838,7 @@ fn a_creation_v010_never_finished_is_no_store() {
                     b.resize(1 << 18, 0);
                     std::fs::write(&log, b).unwrap();
                 }
+                "mark" => std::fs::write(c.join("dir-lost"), []).unwrap(),
                 "no-log" => std::fs::write(&log, []).unwrap(),
                 _ => {}
             }
@@ -23836,7 +23858,7 @@ fn a_creation_v010_never_finished_is_no_store() {
         let c = state("word");
         let log = c.join("wal-00000000");
         let mut b = std::fs::read(&log).unwrap();
-        b[12] ^= 1;
+        b[page + 4] ^= 1;
         std::fs::write(&log, &b).unwrap();
         let e = Db::create(&c, opts.clone()).err().expect("word");
         assert!(e.to_string().contains("holds a store"), "word: {e}");

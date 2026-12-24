@@ -613,12 +613,14 @@ pub(super) const MANIFEST_SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
 /// directory's own as the slots are (`vault`).
 pub(super) const CREATE_TEMP: &str = "manifest.tmp";
 
-/// Whether a directory's `names` are what a creation a crash ended before
-/// its first slot landed left, and nothing else: no slot, its temp name or
+/// Whether a directory's `names` are ones a creation a crash ended before
+/// its first slot landed leaves, and nothing else: no slot, its temp name or
 /// a cipher's marker, and only names a creation writes before its slot --
 /// the lock, the temp name, the first log file and its spare, the first
 /// run's file made ahead, the data file of a store in one file, and a
-/// cipher's marker under its own temp name or its own.
+/// cipher's marker under its own temp name or its own. A store's marker
+/// stands for its whole life, so where it alone says a creation was begun
+/// the bytes are asked as well (`dir_verdict_at`).
 pub(super) fn unfinished_create(names: &[String]) -> bool {
     names.iter().any(|n| begins_create(n))
         && names.iter().all(|n| before_slot(n) || begins_create(n))
@@ -686,31 +688,40 @@ pub(super) fn dir_verdict(names: &[String]) -> DirVerdict {
 }
 
 /// The verdict on the directory `dir` of `names`: by the names
-/// (`dir_verdict`), and by the bytes where they are those the release
-/// v0.1.0 made ahead of its first slot, with no temp name to say so
-/// (`bare_create`).
+/// (`dir_verdict`), and by the bytes where the names are ones a creation
+/// writes and its temp name is not among them (`bare_create`): the release
+/// v0.1.0 made none ahead of its first slot, and a store whose slots are gone
+/// has the rest. This release's creation makes the temp name behind the
+/// marker and ahead of all else.
 pub(super) fn dir_verdict_at(dir: &Path, names: &[String]) -> DirVerdict {
     match dir_verdict(names) {
-        DirVerdict::Store if bare_create(dir, names).unwrap_or(false) => DirVerdict::Unfinished,
+        DirVerdict::Store | DirVerdict::Unfinished if !names.iter().any(|n| n == CREATE_TEMP) => {
+            // Files that cannot be read are taken for a store's.
+            match bare_create(dir, names) {
+                Ok(true) => DirVerdict::Unfinished,
+                _ => DirVerdict::Store,
+            }
+        }
         v => v,
     }
 }
 
 /// Whether `dir` holds what a creation by the release v0.1.0 left that was
 /// killed before its first slot was written, and nothing a store ever wrote
-/// into: the first log file and its spare with no frame, the first run's
+/// into: the lock, a cipher's marker, the mark of a failed sync of the
+/// directory, the first log file and its spare with no frame, the first run's
 /// file and the first slot empty, and a data file that ends at its head.
 /// Any byte past those is a store's, whose loss a creation over it would be.
 fn bare_create(dir: &Path, names: &[String]) -> Result<bool> {
     for n in names {
         let p = dir.join(n);
         let bare = match n.as_str() {
-            StoreLock::NAME => true,
+            StoreLock::NAME | vault::DIR_LOST_MARK => true,
             "wal-00000000" | "spare-00000000" => Wal::holds_nothing(&p)?,
             onefile::NAME => vault::len(&p)? <= onefile::HEAD,
             "direct-00000000.tmp" => vault::len(&p)? == 0,
             n if n == MANIFEST_SLOTS[0] => vault::len(&p)? == 0,
-            _ => false,
+            n => begins_create(n),
         };
         if !bare {
             return Ok(false);
@@ -3123,6 +3134,12 @@ mod store_format {
             if slot.is_none() {
                 for n in &m.names {
                     let _ = std::fs::remove_file(d.join(n));
+                }
+                // Nor a log laid in pages, which is one's too.
+                for n in vault::names(&d).unwrap() {
+                    if Db::log_id(&n).is_some() {
+                        std::fs::write(d.join(n), WAL_MAGIC).unwrap();
+                    }
                 }
             }
             let before = the_directory(&d);

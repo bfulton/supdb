@@ -9237,6 +9237,76 @@ fn a_creation_over_anything_but_nothing_or_an_unfinished_creation_is_refused() {
     }
 }
 
+/// The slots of a store taken away leave no unfinished creation, whatever
+/// says one was begun: a cipher's marker stands for a store's whole life. The
+/// open and the creation are refused and the directory left as found, with
+/// the log's commits in it, of files and in one file, in the clear and under a
+/// cipher, before a flush and after one; and the slots put back, every commit
+/// reads. The open names the log file that stands, where nothing else says
+/// that a slot did.
+#[test]
+fn a_store_whose_slots_are_gone_is_no_unfinished_creation() {
+    for (name, opts) in [("slots-gone", base()), ("slots-gone-one", one(base()))]
+        .into_iter()
+        .chain(ciphered([
+            ("slots-gone-cipher", base()),
+            ("slots-gone-one-cipher", one(base())),
+        ]))
+    {
+        // One commit, whose records are in the log's first page alone, under a
+        // page header that says nothing before it was durable; and more.
+        for (commits, flushed) in [(1, false), (50, false), (50, true)] {
+            let tag = format!("{name}, {commits} commits, flushed {flushed}");
+            let d = scratch(name);
+            let mut db = Db::create(
+                &d,
+                Options {
+                    sync: SyncPolicy::Always,
+                    seal_bytes: 4 << 20,
+                    ..no_runs(opts.clone())
+                },
+            )
+            .unwrap();
+            for c in 0..commits {
+                write(&mut db, c);
+                db.commit().unwrap();
+            }
+            if flushed {
+                db.flush().unwrap();
+                db.close().unwrap();
+            } else {
+                db.crash();
+            }
+            let slots: Vec<(PathBuf, Vec<u8>)> = ["manifest", "manifest.alt"]
+                .iter()
+                .map(|n| d.join(n))
+                .map(|p| (p.clone(), std::fs::read(&p).unwrap()))
+                .collect();
+            for (p, _) in &slots {
+                std::fs::remove_file(p).unwrap();
+            }
+            let before = listing(&d);
+            let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+            assert_ne!(e.kind(), supdb::ErrorKind::NoStore, "{tag}: {e}");
+            assert!(
+                e.to_string().contains("no manifest slot can be read"),
+                "{tag}: {e}"
+            );
+            if !flushed {
+                assert!(e.to_string().contains("wal-00000000"), "{tag}: {e}");
+            }
+            let e = Db::create(&d, opts.clone()).map(drop).unwrap_err();
+            assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{tag}: {e}");
+            assert!(listing(&d) == before, "{tag}: the directory changed");
+            for (p, b) in &slots {
+                std::fs::write(p, b).unwrap();
+            }
+            holds_a_prefix(&d, &opts, commits, commits).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// A creation refused at any step after its lock puts back what it made
 /// -- the vault's marker, the data file of a store in one file, the log
 /// and its spare, the creation's temp name, the first slot and the second,

@@ -1383,19 +1383,21 @@ impl Wal {
     }
 
     /// Whether the first log file, or its spare, at `path` holds no frame
-    /// and no word of one: nothing, or zeroes, or a header whose page names
-    /// no durable sequence with zeroes behind it. A header that does not
-    /// check out is a file something was lost from.
+    /// and no word of one: nothing, or zeroes, or a header, a plain log's or
+    /// a sealed one's of either form, whose page names no durable sequence
+    /// with zeroes behind it. A header that does not check out is a file
+    /// something was lost from. A sealed header's key is not asked for: a
+    /// record behind it is no zeroes.
     pub(super) fn holds_nothing(path: &Path) -> Result<bool> {
         let mut f = vault::open(path)?;
         let zero = |b: &[u8]| b.iter().all(|&b| b == 0);
         let mut head = Vec::new();
-        (&mut f)
-            .take(8 + WAL_PAGE_HEAD as u64)
-            .read_to_end(&mut head)?;
-        let fresh = head.starts_with(WAL_HEAD)
-            && wal_page_durable(head.get(8..).unwrap_or_default(), 0, 0) == Some(0);
-        if !fresh && !zero(&head) {
+        (&mut f).take(WAL_PAGE).read_to_end(&mut head)?;
+        let own = Wal::head_len(&head).unwrap_or(0);
+        let rest = head.split_off((own + WAL_PAGE_HEAD).min(head.len()));
+        let fresh =
+            own > 0 && wal_page_durable(head.get(own..).unwrap_or_default(), 0, 0) == Some(0);
+        if !(fresh || zero(&head)) || !zero(&rest) {
             return Ok(false);
         }
         let mut b = vec![0u8; 1 << 16];
@@ -1406,6 +1408,17 @@ impl Wal {
                 _ => return Ok(false),
             }
         }
+    }
+
+    /// Whether the log file at `path` begins with a header that says it is
+    /// laid in pages (`WAL_PAGED`), as this release and v0.1.0 write one and
+    /// no store of format version 1 has: a log of a store with slots.
+    pub(super) fn of_slots(path: &Path) -> Result<bool> {
+        let mut head = Vec::new();
+        vault::open(path)?
+            .take(WAL_MAGIC.len() as u64)
+            .read_to_end(&mut head)?;
+        Ok(Wal::head_len(&head).is_some() && wal_paged(&head))
     }
 
     /// Take a retired file as the new WAL: write a fresh header over its

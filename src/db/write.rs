@@ -379,10 +379,11 @@ impl Db {
     /// and before any segment is renamed into place: a `par-` or `pcs-`
     /// file -- names only a store with a manifest writes -- a data file
     /// that holds segments, or under a cipher a segment's envelope, which
-    /// only a slot names, is a store whose manifest is gone; anything else
-    /// is a store from before manifests, of format version 1, which this
-    /// release does not read (`STORE_FORMAT_OLDEST`), refused by `named`,
-    /// the directory the caller named.
+    /// only a slot names, or a log file laid in pages (`Wal::of_slots`), is
+    /// a store whose manifest is gone; anything else is a store from before
+    /// manifests, of format version 1, which this release does not read
+    /// (`STORE_FORMAT_OLDEST`), refused by `named`, the directory the caller
+    /// named.
     pub(super) fn no_slot_refusal(
         dir: &Path,
         named: &Path,
@@ -424,6 +425,14 @@ impl Db {
                 "refused: no manifest slot can be read, beside the envelopes of \
                      segments only a slot names; nothing was removed",
             ));
+        }
+        for n in listed.iter().filter(|n| Db::log_id(n).is_some()) {
+            if Wal::of_slots(&dir.join(n))? {
+                return Ok(err(&format!(
+                    "refused: no manifest slot can be read, beside the log file {n}, of a \
+                     store that had one from its creation; nothing was removed"
+                )));
+            }
         }
         Ok(check_store_format(named, 1).expect_err("version 1 is refused"))
     }
