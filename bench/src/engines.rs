@@ -7915,7 +7915,7 @@ enum Tuned {
 /// it differs from, and the setting it moves. The rosters hold
 /// `-smallbuffers` everywhere, `-memtable` in core and
 /// `rocksdb-tuned-lz4-block4k` under a bound.
-const ROCKS_PRICED: [(&str, Tuned, Moved); 31] = [
+const ROCKS_PRICED: [(&str, Tuned, Moved); 32] = [
     (
         "rocksdb-tuned-smallbuffers",
         Tuned::Durable,
@@ -8023,6 +8023,11 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 31] = [
     ),
     ("rocksdb-tuned-lz4-block4k", Tuned::Lz4, Moved::Block4k),
     ("rocksdb-tuned-lz4-memtable", Tuned::Lz4, Moved::Memtable),
+    (
+        "rocksdb-tuned-lz4-norecyclelog",
+        Tuned::Lz4,
+        Moved::NoRecycleLog,
+    ),
 ];
 
 /// `arm`'s row of `ROCKS_PRICED`.
@@ -8102,14 +8107,14 @@ fn rocks_settings(s: &Sizing, sync: bool, moved: Option<Moved>) -> Res<RocksSett
         // Not on the page: RocksDB's own `options.h` has it "more efficient
         // because the blocks are already allocated and fdatasync does not
         // need to update the inode after each write". So of a store that
-        // syncs each commit, and in core, where it is paired: without a
-        // sync a log kept is one more the kernel writes to the device,
+        // syncs each commit, in core and under a bound: without a sync a
+        // log kept is one more the kernel writes to the device,
         // where a new one is deleted before its writeback.
         recycle: match moved {
             Some(Moved::NoRecycleLog) => None,
             Some(Moved::RecycleOne) => Some(1),
             Some(Moved::RecycleFour) => Some(4),
-            _ => (sync && bound == 0).then_some(1),
+            _ => sync.then_some(1),
         },
     })
 }
@@ -8309,8 +8314,9 @@ impl Rocks {
     /// Tuning" sets it. In core the cache is RocksDB's lock-free one, and
     /// one retired log is kept to be written over, each by a pairing
     /// (`EVIDENCE.md`). The write side is RocksDB's own, its memtables
-    /// flushed and its compactions waited out at `sync` (see `with`). Not a tuning contest: one stated
-    /// configuration a reader can recognise as a deployment.
+    /// flushed and its compactions waited out at `sync` (see `with`). Not a
+    /// tuning contest: one stated configuration a reader can recognise as a
+    /// deployment.
     pub fn create_tuned(path: &Path) -> Res<Rocks> {
         Rocks::with(path, RocksShape::TUNED)
     }
@@ -8318,7 +8324,7 @@ impl Rocks {
     /// The tuned configuration with commits that do not reach the device:
     /// the buffered group's RocksDB, in the durable group's configuration.
     /// It differs from `rocksdb-tuned` in the sync and in what a sync
-    /// decides, the logs recycled in core.
+    /// decides, the logs recycled.
     pub fn create_tuned_nosync(path: &Path) -> Res<Rocks> {
         Rocks::with(
             path,
@@ -14373,7 +14379,7 @@ mod tests {
         }
         let bound = of("rocksdb-tuned", Some(1 << 30));
         assert!(bound.ends_with("; block cache a third of the memory"));
-        assert!(!bound.contains("recycle_log_file_num"), "{bound}");
+        assert!(bound.contains("recycle_log_file_num=1; "), "{bound}");
         assert_eq!(of("rocksdb-nosync", None), "block cache 33554432");
         assert!(of("rocksdb-none", None).starts_with("not read: "));
         // And FASTER's arms their pages, but the one on FASTER's own, and
