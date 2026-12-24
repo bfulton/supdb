@@ -280,9 +280,10 @@ impl Maint {
 
     /// The ranges that hold no key given to neighbours where a settle landed
     /// the last merge that was due, and no small partition joined, which is
-    /// a landing's to ask for.
+    /// a landing's to ask for. Not where a join or a fold failed before,
+    /// which no settle makes again.
     pub(super) fn fold_emptied(&mut self) -> Result<()> {
-        if self.joins_now() {
+        if self.joins_now() && !self.failing.iter().any(|f| f.join) {
             self.fold_ranges(false)?;
         }
         Ok(())
