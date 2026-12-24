@@ -144,11 +144,12 @@ fn a_writer_maps_a_block_past_its_first_for_a_huge_page_where_one_is_quick() {
             let advised = flags.split_whitespace().any(|f| f == "hg");
             assert_eq!(advised, huge && thp, "block {i} of {large}: {flags}");
             let ready = a.tail.with(writing(), |t| t.ready) - i * block;
-            let whole = i > 0 && blocks::resident_of(p, block) == block;
-            let to = match (whole, large) {
-                (true, true) => block - STREAM_AHEAD,
-                (true, false) => block,
-                _ => STREAM_STEP,
+            // The kernel may give small pages for the one asked for.
+            let whole = huge && blocks::resident_of(p, block) == block;
+            let to = if whole {
+                block - STREAM_AHEAD
+            } else {
+                STREAM_STEP
             };
             assert_eq!(ready, to, "block {i} of {large}");
         }
@@ -192,6 +193,9 @@ fn a_huge_page_is_made_ahead_of_the_blocks_end() {
                 had + usize::from(large)
             );
             assert_eq!(there(i + 1), large, "{large} {i}");
+            // Nothing is left to ask on the way to the end.
+            let (ready, whole) = a.tail.with(writing(), |t| (t.ready, t.whole));
+            assert!(!whole || ready == end, "{large} {i}: {ready} of {end}");
             if large && !cfg!(supdb_emulated) {
                 let p = a.blocks[i + 1].load(AtomicOrdering::Relaxed);
                 let came = blocks::resident_of(p, block);
@@ -266,6 +270,9 @@ fn a_block_used_before_is_given_no_pages() {
         a.tail.with(writing(), |t| (t.at, t.ready))
     };
     assert_eq!(take(block + 1), (block + 1, block + STREAM_STEP));
+    a.rewind(writing(), block / 2);
+    let again = (block / 2 + 2 * STREAM_STEP, block);
+    assert_eq!(take(2 * STREAM_STEP), again, "in the block it went back to");
     a.rewind(writing(), 10);
     assert_eq!(take(block), (block + 10, 2 * block), "come to again");
     assert_eq!(a.recycle_below(writing(), block, &rd), 1);

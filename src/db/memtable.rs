@@ -2544,13 +2544,15 @@ impl ByteArena {
     }
 
     /// Writer: the pages of `at` in the block at `p` made, and whether all of
-    /// the block's came with its first.
+    /// the block's came with its first, which is asked where the block is
+    /// mapped for one page alone.
     ///
     /// # Safety
     ///
     /// `at` is inside the block, and holds nobody's bytes.
     unsafe fn make(&self, p: *mut u8, at: std::ops::Range<usize>) -> bool {
-        let first = (at.start == 0).then(std::time::Instant::now);
+        let first =
+            (at.start == 0 && self.src.large(self.block_len())).then(std::time::Instant::now);
         // SAFETY: the caller's.
         unsafe { blocks::populate_write(p.add(at.start), at.len()) };
         first.is_some_and(|since| self.src.came_whole(p, self.block_len(), since.elapsed()))

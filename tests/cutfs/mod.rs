@@ -1804,11 +1804,12 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
             return Some(Asked::Kept);
         }
         let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let mut asked = Asked::Kernel;
         if let Some((_, came)) = s.keeps_once.as_mut().filter(|(n, _)| name.starts_with(n)) {
-            return Some(match std::mem::replace(came, true) {
-                false => Asked::Kept,
-                true => Asked::All,
-            });
+            if !std::mem::replace(came, true) {
+                return Some(Asked::Kept);
+            }
+            asked = Asked::All;
         }
         if let Some((_, synced, lost)) = s.lossy.get_mut(&id) {
             let now = own_read_fd("an ask for its pages", fd);
@@ -1834,7 +1835,7 @@ pub unsafe extern "C" fn posix_fadvise(fd: c_int, at: i64, len: i64, advice: c_i
                 }
             }
         }
-        Some(Asked::Kernel)
+        Some(asked)
     });
     match asked.flatten() {
         Some(Asked::Kept) => 0,
@@ -1864,8 +1865,9 @@ enum Asked {
     All,
 }
 
-/// Whether a page of `[at, at + len)` of `fd` is in the cache, a length of
-/// nothing reaching the file's end: by `mincore` over a mapping nothing reads.
+/// Whether a page the kernel gives back for `[at, at + len)` of `fd` is in the
+/// cache: the whole ones of the range and the file's last, a length of nothing
+/// reaching its end. By `mincore` over a mapping nothing reads.
 fn cached(fd: c_int, at: i64, len: i64) -> bool {
     // SAFETY: plain integers, for which zeroes are a value; `fd` is open for
     // the length of the call that asks, and the mapping is this function's.
@@ -1873,12 +1875,12 @@ fn cached(fd: c_int, at: i64, len: i64) -> bool {
         let mut st: libc::stat = std::mem::zeroed();
         assert_eq!(libc::fstat(fd, &mut st), 0);
         let page = libc::sysconf(libc::_SC_PAGESIZE);
-        let to = if len == 0 {
-            st.st_size
-        } else {
-            st.st_size.min(at + len)
+        let to = match at + len {
+            _ if len == 0 => st.st_size,
+            end if end == st.st_size => end,
+            end => st.st_size.min(end / page * page),
         };
-        let from = at / page * page;
+        let from = (at + page - 1) / page * page;
         if to <= from {
             return false;
         }
