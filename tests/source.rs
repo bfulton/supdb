@@ -9091,15 +9091,17 @@ fn a_writers_key_made_elsewhere_fails() {
 //   through;
 // - the ends are what they are taken for: `Reader::end_slow` asks the
 //   cache's check, and `Entered::finish` goes to it through the end's
-//   look (`Entered::look`), as the cursor's `Entered::finish_apart` does.
+//   look (`Entered::look`), as the cursor's `Entered::finish_apart` does,
+//   and `Reader::end_below`, the end of a read a write is made over, by
+//   itself.
 //
 // What it cannot see: a read written with none of the listed functions,
 // one that walks the segments itself and hands nothing to a callback, and
 // whether the answer returned is the one the end gave back.
 
 /// The functions of `Reader` that read a key's records from the store's
-/// sources for a caller's answer: the point read's, the scan's and the
-/// count's. Each is a fn of `src/db.rs` by this name, once.
+/// sources for a caller's answer: the point read's, the scan's, the count's
+/// and a condition's. Each is a fn of `src/db.rs` by this name, once.
 const RECORD_READS: &[&str] = &[
     "read_all_in",
     "read_shared_records",
@@ -9111,6 +9113,7 @@ const RECORD_READS: &[&str] = &[
     "read_sources",
     "scan_in",
     "count_in",
+    "newest_in",
 ];
 
 /// A caller of a record read whose end is the read's own, with the words
@@ -9185,7 +9188,9 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
         live.iter().any(|(i, l, s)| {
             s == scope
                 && *i >= from
-                && (l.flat.contains(".end_slow(")
+                && ([".end_slow(", ".end_below("]
+                    .iter()
+                    .any(|end| l.flat.contains(end))
                     || guards.iter().any(|g| {
                         ["finish", "finish_apart"]
                             .iter()
@@ -9305,8 +9310,10 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
     }
     // `Entered::finish` and the cursor's `Entered::finish_apart` share
     // the end's look (`Entered::look`), which goes to it.
-    if !has("Entered::look", ".end_slow(") {
-        bad.push("Entered::look does not go to Reader::end_slow".to_string());
+    for end in ["Entered::look", "Reader::end_below"] {
+        if !has(end, ".end_slow(") {
+            bad.push(format!("{end} does not go to Reader::end_slow"));
+        }
     }
     for end in ["Entered::finish", "Entered::finish_apart"] {
         if !has(end, ".look(") {
@@ -9344,7 +9351,22 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         (
             "            self.end_slow(read)\n",
             "            read\n",
+            "Reader::end_below does not go to Reader::end_slow",
+        ),
+        (
+            "        self.end_below(read).map(|_| ())\n",
+            "        read.map(|_| ())\n",
             "Reader::read_values: line ",
+        ),
+        (
+            "            if (self.end_below(n)? > 0)",
+            "            if (n? > 0)",
+            "Reader::cond_shared: line ",
+        ),
+        (
+            "        let n = entered.finish(n)?;\n",
+            "        drop(entered);\n        let n = n?;\n",
+            "Reader::holds_newest: line ",
         ),
         (
             "        let r = entered.r.scan_in(from, limit, f);\n        entered.finish(r).map_err(crate::Error::from)\n",

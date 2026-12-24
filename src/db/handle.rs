@@ -2539,13 +2539,7 @@ impl Reader {
             };
             self.read_begin();
             let n = self.newest_in::<true>(st, key, &mut newest);
-            // As `read_values` ends its read.
-            let n = if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
-                self.end_slow(n)?
-            } else {
-                n?
-            };
-            if (n > 0).then_some(newest.as_slice()) != expect {
+            if (self.end_below(n)? > 0).then_some(newest.as_slice()) != expect {
                 return Ok(CondWrite::Refused);
             }
             if let Some(done) = self.cond_insert(l, mem, i, hash, key, w) {
@@ -2574,18 +2568,21 @@ impl Reader {
             vals.extend_from_slice(v);
             ends.push(vals.len());
         });
-        // The read ends here, its answer in hand, and the write on its
-        // condition comes after it: in a store under a cipher the answer
-        // is the failure a file of the store met while it was read
-        // (`end_slow`), at any depth, and nothing is written, or refused,
-        // on the word of a key whose values did not read. Behind the
-        // handle's byte, which a store in the clear has zero in.
-        let read = if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
+        self.end_below(read).map(|_| ())
+    }
+
+    /// The end of a read below the live table a conditional write is made
+    /// over, its answer in hand and the write after it: in a store under a
+    /// cipher the answer is the failure a file of the store met while it was
+    /// read (`end_slow`), at any depth, and nothing is written, or refused,
+    /// on the word of a key whose values did not read. Behind the handle's
+    /// byte, which a store in the clear has zero in.
+    fn end_below(&self, read: Result<u64>) -> Result<u64> {
+        if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
             self.end_slow(read)
         } else {
             read
-        };
-        read.map(|_| ())
+        }
     }
 
     /// A conditional write's insert of a key the table lacked, at the slot
