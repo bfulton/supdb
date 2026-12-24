@@ -2531,15 +2531,16 @@ impl Reader {
         }
         let hash = mem.hash(key);
         let rd = Some(&self.shared.readers);
-        let (mut vals, mut ends) = (Vec::new(), Vec::new());
+        let mut newest = Vec::new();
         loop {
             let i = match mem.write_shared_if(l, rd, hash, key, w, Expect::Newest(expect)) {
                 // Full may be for a block refused.
                 SharedIf::Done(done) => return mem.refused_or(done),
                 SharedIf::Vacant(i) => i,
             };
-            self.read_values(st, key, None, &mut vals, &mut ends)?;
-            if newest_of(&vals, &ends) != expect {
+            self.read_begin();
+            let n = self.newest_in::<true>(st, key, &mut newest);
+            if (self.end_below(n)? > 0).then_some(newest.as_slice()) != expect {
                 return Ok(CondWrite::Refused);
             }
             if let Some(done) = self.cond_insert(l, mem, i, hash, key, w) {
@@ -2551,9 +2552,12 @@ impl Reader {
     /// `key`'s values in `st`, read in this pin into `vals`, the end of
     /// each in `ends`, oldest first as `read_all` gives them: those below
     /// the live table, with the slot its partition's read takes asked for
-    /// ahead where `pre` says (`read_below`). The
-    /// read a conditional write draws its condition from, through the one
-    /// closure, so that the read path is compiled once for every caller.
+    /// ahead where `pre` says (`read_below`). The read a put that answers
+    /// what it replaced is made over (`rmw_spread`).
+    ///
+    /// Out of line: inlined there, it puts the read's frame in
+    /// `Reader::rmw`, whose overwrite in place takes no read.
+    #[inline(never)]
     pub(super) fn read_values(
         &self,
         st: &State,
@@ -2569,18 +2573,21 @@ impl Reader {
             vals.extend_from_slice(v);
             ends.push(vals.len());
         });
-        // The read ends here, its answer in hand, and the write on its
-        // condition comes after it: in a store under a cipher the answer
-        // is the failure a file of the store met while it was read
-        // (`end_slow`), at any depth, and nothing is written, or refused,
-        // on the word of a key whose values did not read. Behind the
-        // handle's byte, which a store in the clear has zero in.
-        let read = if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
+        self.end_below(read).map(|_| ())
+    }
+
+    /// The end of a read below the live table a conditional write is made
+    /// over, its answer in hand and the write after it: in a store under a
+    /// cipher the answer is the failure a file of the store met while it was
+    /// read (`end_slow`), at any depth, and nothing is written, or refused,
+    /// on the word of a key whose values did not read. Behind the handle's
+    /// byte, which a store in the clear has zero in.
+    fn end_below(&self, read: Result<u64>) -> Result<u64> {
+        if self.attn.get() & (ATTN_PAGED | ATTN_LAZY) != 0 {
             self.end_slow(read)
         } else {
             read
-        };
-        read.map(|_| ())
+        }
     }
 
     /// A conditional write's insert of a key the table lacked, at the slot
